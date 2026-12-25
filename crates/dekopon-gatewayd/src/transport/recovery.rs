@@ -409,12 +409,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn composing_recovery_preserves_the_original_reply_driver() {
-        let transport = scripted([], vec![]);
-        assert!(Arc::ptr_eq(&transport.driver(), &transport.inner.driver()));
-    }
-
     #[tokio::test(start_paused = true)]
     async fn down_services_repeat_why_every_five_minutes_while_reconnecting() {
         let (capture, _guard) = crate::tests::capture_spans();

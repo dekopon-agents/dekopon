@@ -104,7 +104,8 @@ async fn anthropic_streams_before_stop_and_counts_cache_tokens_once() {
             cache_write_tokens: Some(11),
             output_tokens: Some(8),
             total_tokens: Some(127),
-            reasoning_output_tokens: None
+            reasoning_output_tokens: None,
+            cost: None,
         }
     );
     use base64::Engine as _;
@@ -143,6 +144,12 @@ async fn only_anthropic_credit_errors_allow_failover_on_bad_requests() {
             .await
             .unwrap_err();
         assert_eq!(error.allows_failover(), expected);
+        let class = expected.then_some(crate::error::FailureClass::OutOfCredit);
+        assert_eq!(error.class(), class);
+        assert_eq!(
+            call.trace.field("error.class"),
+            class.map(|class| format!("{:?}", class.as_str()))
+        );
         assert!(matches!(&error, InferenceError::Provider(failure) if failure.status == Some(400)));
         assert!(!format!("{error:?} {}", call.trace.text()).contains("fixture-key"));
         assert!(call.retries.is_empty());
@@ -154,6 +161,25 @@ async fn only_anthropic_credit_errors_allow_failover_on_bad_requests() {
         ))
         .allows_failover()
     );
+}
+
+#[tokio::test]
+async fn an_anthropic_billing_or_size_refusal_is_classed_by_its_status() {
+    use crate::error::FailureClass::{ContextTooLong, OutOfCredit};
+    for (status, kind, class) in [
+        (402, "billing_error", OutOfCredit),
+        (413, "request_too_large", ContextTooLong),
+    ] {
+        let server = MockServer::start(vec![MockResponse::failure(
+            status,
+            json!({"type":"error","error":{"type":kind,"message":"refused"}}),
+        )]);
+        let error = ModelCall::default()
+            .generate(&client(&server), &control())
+            .await
+            .unwrap_err();
+        assert_eq!(error.class(), Some(class));
+    }
 }
 
 #[tokio::test(start_paused = true)]

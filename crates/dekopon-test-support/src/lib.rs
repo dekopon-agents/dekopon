@@ -17,30 +17,21 @@ mod bash;
 mod broker;
 mod brokerd;
 mod capture;
-mod driver;
 mod exported;
+mod invoker;
 mod model;
-#[cfg(feature = "agent-runtime")]
-mod runtime;
 mod transcripts;
+mod worker;
 
 pub use bash::bash_52;
 pub use broker::{BrokerFixture, Reply, next_broker_reply};
 pub use brokerd::brokerd_path;
 pub use capture::{CaptureLayer, Fields, Record};
-pub use driver::{
-    DriverCall, FailureKind, ProgressCall, RecordingCancelButton, RecordingDriver,
-    RecordingProgress, RecordingReaction, RecordingStatus, RecordingSteerAck, RecordingStream,
-    RecordingTyping, StreamCall,
-};
 pub use exported::ExportedSpans;
+pub use invoker::run_parsed;
 pub use model::{ScriptedStreamModel, scripted_text};
-#[cfg(feature = "agent-runtime")]
-pub use runtime::BlockedRuntime;
-pub use transcripts::{
-    CODEX_RESPONSES_TOOL_CALL, CODEX_RESPONSES_TWO_DELTAS, OPENAI_CHAT_COMPLETIONS_TOOL_CALL,
-    OPENAI_CHAT_COMPLETIONS_TWO_DELTAS,
-};
+pub use transcripts::{CODEX_RESPONSES_TWO_DELTAS, OPENAI_CHAT_COMPLETIONS_TWO_DELTAS};
+pub use worker::{serve_as_the_worker, supply_worker, worker_program};
 
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -58,8 +49,29 @@ pub fn assert_child_test_passed(output: &std::process::Output) {
     );
 }
 
+// A line one byte over a power of two is held in twice its room, so the memory limit comes before
+// the step limit.
+macro_rules! endless_long_lines {
+    ($reader:literal) => {
+        concat!(
+            "echo said; awk 'BEGIN { line = \"a\"; while (length(line) < 65536) line = line line; while (1) print line }' | ",
+            $reader
+        )
+    };
+}
+
+pub const GREEDY_SCRIPTS: [&str; 4] = [
+    "grow() { x=aaaaaaaa; while true; do x=\"$x$x\"; done; }; echo said; grow",
+    "echo said; awk 'BEGIN { text = \"aaaaaaaa\"; while (1) text = text text }'",
+    endless_long_lines!("sort"),
+    endless_long_lines!("tail -n 1000000000"),
+];
+
+pub const GREEDY_OUTPUT: &str = "said\ndekopon-shell: the script needed more than 256 MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.";
+
 #[must_use]
 pub fn shell_threads() -> dekopon_process::ShellThreads {
+    worker::supply_worker();
     static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)

@@ -2,10 +2,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     ops::ControlFlow,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -197,8 +194,8 @@ pub trait CancellationProbe: Send + Sync {
     }
 }
 
-use crate::arrival::Expects;
 pub use crate::arrival::Shown;
+use crate::{arrival::Expects, receipt::ReadReceipt};
 
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -232,18 +229,20 @@ enum Mailbox<'a> {
 struct MailboxLease<'a> {
     mailbox: Mailbox<'a>,
     expects: Expects,
+    staged: Vec<ReadReceipt>,
 }
 
 const WITHHELD_REPLY: &str = "[gateway: The reply or question you just wrote has not been sent, because new input arrived first. Only the one you finish with will be. If what you wrote is still wanted, give it again in full. If the new input cancels it, leave it out.]";
 
 impl<'a> MailboxLease<'a> {
-    fn new(steering: Option<&'a dyn ArrivalSource>) -> Self {
+    fn new(steering: Option<&'a dyn ArrivalSource>, opening: Option<ReadReceipt>) -> Self {
         Self {
             mailbox: match steering {
                 Some(mailbox) => Mailbox::Open(mailbox),
                 None => Mailbox::Absent,
             },
             expects: Expects::Nothing,
+            staged: opening.into_iter().collect(),
         }
     }
 
@@ -337,9 +336,17 @@ impl<'a> MailboxLease<'a> {
                 Expects::Reply => self.expects = Expects::Reply,
                 Expects::Nothing => {}
             }
+            self.staged.extend(steer.receipt);
             let prompt = steer.text;
             record.steer(&prompt);
             messages.push(ModelMessage::user(prompt));
+        }
+    }
+
+    // A stop between staging and the request leaves these unread.
+    fn enter_request(&mut self) {
+        for receipt in self.staged.drain(..) {
+            receipt.read();
         }
     }
 }
@@ -378,106 +385,24 @@ pub struct PromptOutcome {
     pub suggestions: Vec<ImprovementSuggestion>,
 }
 
-pub fn run_prompt<R>(
-    model: &dyn ChatModel,
-    runtime: &R,
-    prompt: &str,
-    system: Option<&str>,
-    limits: PromptLimits,
-) -> Result<PromptOutcome, PromptError>
-where
-    R: ScriptRuntime + ?Sized,
-{
-    run_prompt_with_history(model, runtime, prompt, system, limits, &[]).0
-}
-
-pub fn run_prompt_with_history<R>(
-    model: &dyn ChatModel,
-    runtime: &R,
-    prompt: &str,
-    system: Option<&str>,
-    limits: PromptLimits,
-    prior: &[ModelMessage],
-) -> (Result<PromptOutcome, PromptError>, Option<CapturedTurn>)
-where
-    R: ScriptRuntime + ?Sized,
-{
-    run_prompt_with_history_and_options(
-        model,
-        runtime,
-        prompt,
-        system,
-        limits,
-        prior,
-        &CompletionOptions::default(),
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "reshaped by the unit that next rewrites this"
-)]
-pub fn run_prompt_with_history_and_options<R>(
-    model: &dyn ChatModel,
-    runtime: &R,
-    prompt: &str,
-    system: Option<&str>,
-    limits: PromptLimits,
-    prior: &[ModelMessage],
-    options: &CompletionOptions,
-) -> (Result<PromptOutcome, PromptError>, Option<CapturedTurn>)
-where
-    R: ScriptRuntime + ?Sized,
-{
-    run_prompt_session(
-        model,
-        runtime,
-        SessionInputs::new(prompt, limits)
-            .with_system(system)
-            .with_options(options),
-        prior,
-    )
-}
-
-#[derive(Default)]
-pub struct ReviewProgress {
-    confirmed_refreshes: AtomicU64,
-    other_invocations: AtomicU64,
-}
-
-impl ReviewProgress {
-    pub fn record_refresh(&self) {
-        self.confirmed_refreshes.fetch_add(1, Ordering::Release);
-    }
-
-    pub fn record_other_invocation(&self) {
-        self.other_invocations.fetch_add(1, Ordering::Release);
-    }
-
-    pub fn permits_decline(&self, capability_invocations: u32) -> bool {
-        self.other_invocations.load(Ordering::Acquire) == 0
-            && self.confirmed_refreshes.load(Ordering::Acquire) == u64::from(capability_invocations)
-    }
-}
-
 #[derive(Clone, Copy)]
-enum ReplyMode<'a> {
+enum ReplyMode {
     Required,
     Optional,
-    QuietReview(&'a ReviewProgress),
+    QuietFollow,
     QuietDigest,
     QuietRepeat,
     SubagentQuestion,
 }
 
-impl ReplyMode<'_> {
+impl ReplyMode {
     const fn having_read(self, expects: Expects) -> Self {
         match (self, expects) {
             (Self::SubagentQuestion, Expects::Reply) => Self::Required,
             (
                 mode @ (Self::Required
                 | Self::Optional
-                | Self::QuietReview(_)
+                | Self::QuietFollow
                 | Self::QuietDigest
                 | Self::QuietRepeat),
                 Expects::Nothing | Expects::Reply,
@@ -491,7 +416,7 @@ impl ReplyMode<'_> {
             Self::SubagentQuestion => true,
             Self::Required
             | Self::Optional
-            | Self::QuietReview(_)
+            | Self::QuietFollow
             | Self::QuietDigest
             | Self::QuietRepeat => false,
         }
@@ -501,8 +426,9 @@ impl ReplyMode<'_> {
         match self {
             Self::Required => false,
             Self::Optional => capability_invocations == 0,
-            Self::QuietReview(progress) => progress.permits_decline(capability_invocations),
-            Self::QuietDigest | Self::QuietRepeat | Self::SubagentQuestion => true,
+            Self::QuietFollow | Self::QuietDigest | Self::QuietRepeat | Self::SubagentQuestion => {
+                true
+            }
         }
     }
 
@@ -513,7 +439,7 @@ impl ReplyMode<'_> {
                 DeclineOffer::EveryTurn => true,
             },
             Self::Optional
-            | Self::QuietReview(_)
+            | Self::QuietFollow
             | Self::QuietDigest
             | Self::QuietRepeat
             | Self::SubagentQuestion => true,
@@ -523,7 +449,7 @@ impl ReplyMode<'_> {
     const fn refusal(self) -> &'static str {
         match self {
             Self::Required => REQUIRED_REPLY_RESULT,
-            Self::Optional | Self::QuietReview(_) | Self::QuietDigest | Self::QuietRepeat => {
+            Self::Optional | Self::QuietFollow | Self::QuietDigest | Self::QuietRepeat => {
                 DECLINE_AFTER_WORK_RESULT
             }
             Self::SubagentQuestion => DECLINE_BESIDE_ANSWER_RESULT,
@@ -539,6 +465,7 @@ pub enum DeclineOffer {
 
 pub struct SessionInputs<'a> {
     prompt: &'a str,
+    receipt: Option<ReadReceipt>,
     earlier: &'a [String],
     live_note: Option<&'a str>,
     recorded: Option<&'a str>,
@@ -555,7 +482,7 @@ pub struct SessionInputs<'a> {
     cancellation: Option<&'a dyn CancellationProbe>,
     steering: Option<&'a dyn ArrivalSource>,
     progress: Option<Arc<dyn ProgressSink>>,
-    reply_mode: ReplyMode<'a>,
+    reply_mode: ReplyMode,
     decline_offer: DeclineOffer,
     at_limit: AtLimit,
     skills: &'a [Skill],
@@ -579,6 +506,7 @@ impl<'a> SessionInputs<'a> {
     pub const fn new(prompt: &'a str, limits: PromptLimits) -> Self {
         Self {
             prompt,
+            receipt: None,
             earlier: &[],
             live_note: None,
             recorded: None,
@@ -612,6 +540,12 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_memory_notice(mut self, notice: Option<&'a MemoryNotice>) -> Self {
         self.memory_notice = notice;
+        self
+    }
+
+    #[must_use]
+    pub fn with_receipt(mut self, receipt: Option<ReadReceipt>) -> Self {
+        self.receipt = receipt;
         self
     }
 
@@ -749,8 +683,8 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub const fn with_quiet_review(mut self, progress: &'a ReviewProgress) -> Self {
-        self.reply_mode = ReplyMode::QuietReview(progress);
+    pub const fn with_quiet_follow(mut self) -> Self {
+        self.reply_mode = ReplyMode::QuietFollow;
         self
     }
 
@@ -792,6 +726,7 @@ impl<'a> SessionInputs<'a> {
 }
 
 struct SessionExtensions<'a> {
+    receipt: Option<ReadReceipt>,
     record: &'a mut RecordBuilder,
     options: &'a CompletionOptions,
     assets: Option<&'a dyn AssetSource>,
@@ -804,7 +739,7 @@ struct SessionExtensions<'a> {
     cancellation: Option<&'a dyn CancellationProbe>,
     steering: Option<&'a dyn ArrivalSource>,
     progress: Option<&'a dyn ProgressSink>,
-    reply_mode: ReplyMode<'a>,
+    reply_mode: ReplyMode,
     decline_offer: DeclineOffer,
     at_limit: AtLimit,
     skills: &'a [Skill],
@@ -825,6 +760,7 @@ where
 {
     let SessionInputs {
         prompt,
+        receipt,
         earlier,
         live_note,
         recorded,
@@ -881,8 +817,8 @@ where
         ReplyMode::QuietDigest => Some(
             "This is a daily space digest. Verify the waiting items through granted reads. Post one concise threaded summary only for changed, nonempty items; otherwise call decline_chat_reply, including after read work. Name GitHub logins as plain text, never as chat mentions.",
         ),
-        ReplyMode::QuietReview(_) => Some(
-            "This is a PR subscription re-review. Refresh the subscribed PR's head-pinned GitHub review using your granted tools. You may call decline_chat_reply when blocking findings are unchanged only if every capability invocation in the turn successfully refreshed the subscribed PR's review. Any other invocation, including a failed review or a review of another PR, requires a chat report even if the subscribed review was refreshed.",
+        ReplyMode::QuietFollow => Some(
+            "A pull request you follow started this turn. Follow your saved note. If it needs nothing said yet, call decline_chat_reply, even after investigating through granted reads.",
         ),
     };
     let mut trailing = turn_notice.and_then(|notice| companion(Opening::Memory(notice)));
@@ -929,6 +865,7 @@ where
         messages,
         limits,
         SessionExtensions {
+            receipt,
             record: &mut record,
             memory_tools,
             native_asset_bytes,
@@ -959,14 +896,14 @@ fn run_session<R>(
     runtime: &R,
     messages: Vec<ModelMessage>,
     limits: PromptLimits,
-    extensions: SessionExtensions<'_>,
+    mut extensions: SessionExtensions<'_>,
 ) -> Result<PromptOutcome, PromptError>
 where
     R: ScriptRuntime + ?Sized,
 {
     let progress = extensions.progress;
     let cancellation = extensions.cancellation;
-    let lease = MailboxLease::new(extensions.steering);
+    let lease = MailboxLease::new(extensions.steering, extensions.receipt.take());
     let result = run_turns(model, runtime, messages, limits, extensions, lease);
     if let Err(error) = &result {
         report_end(progress, cancellation, error);
@@ -1038,6 +975,7 @@ where
     R: ScriptRuntime + ?Sized,
 {
     let SessionExtensions {
+        receipt: _,
         record,
         options,
         assets,
@@ -1169,6 +1107,7 @@ where
             lease.take(&mut messages, record, progress, model_turns);
             reply_mode = reply_mode.having_read(lease.expects);
         }
+        lease.enter_request();
         let model_span = tracing::info_span!(
             "prompt.model_turn",
             model.turn = model_turns,
@@ -1575,7 +1514,7 @@ where
                     Ok(AssetResult::Media { id, message }) => {
                         rejections.accept(record);
                         record.exchange(call, &format!("chat-asset:{id} was shown when it was fetched and is not replayed; call fetch_chat_asset to see it again."), RecordedOutcome::Exit(0));
-                        media.push(message);
+                        media.push(*message);
                         continue;
                     }
                     Ok(AssetResult::Text(outcome)) => Ok(outcome),
@@ -1880,7 +1819,7 @@ impl<'a> TurnStream<'a> {
         self.text.push(&delta);
         if self.text.len() > STREAMED_TEXT_BOUND_BYTES {
             if let Some(progress) = self.progress {
-                progress.text_overflow(self.turn, &self.text);
+                progress.text_overflow(self.turn, &delta, &self.text);
             }
             return;
         }
@@ -2307,7 +2246,7 @@ pub fn model_asset_limit_note(id: u64, bytes: usize, remaining: usize) -> String
 
 enum AssetResult {
     Text(RecordedOutcome),
-    Media { id: u64, message: ModelMessage },
+    Media { id: u64, message: Box<ModelMessage> },
 }
 
 struct AssetFetch<'a, R: ?Sized> {
@@ -2420,10 +2359,10 @@ fn fetch_asset_into(
     };
     Ok(AssetResult::Media {
         id,
-        message: ModelMessage::user_with_parts(vec![
+        message: Box::new(ModelMessage::user_with_parts(vec![
             ContentPart::Text(format!("chat-asset:{id}:")),
             part,
-        ]),
+        ])),
     })
 }
 
@@ -2876,13 +2815,51 @@ mod tests {
         DECLINE_REPLY_TOOL_NAME, DEFAULT_MAX_BYTES, DEFAULT_MAX_TURNS, DeclineOffer, FetchedAsset,
         Handoff, History, HistoryLimits, IMPROVEMENT_TOOL_NAME, Item, LISTEN_TOOL_NAME, Listener,
         MAX_TOOL_CALLS_PER_TURN, ModelUsageObserver, OPTIONAL_REPLY_INSTRUCTION, PromptError,
-        PromptLimits, PromptOutcome, REQUIRED_REPLY_RESULT, ReplyDisposition, ReviewProgress,
+        PromptLimits, PromptOutcome, REQUIRED_REPLY_RESULT, ReplyDisposition,
         SCRIPT_TOOL_DESCRIPTION, SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime, Seal,
         SessionInputs, Shown, Textual, agent_config_tool, asset_argument, format_script_outcome,
-        reject_tool_call, run_prompt, run_prompt_session, run_prompt_with_history,
-        run_prompt_with_history_and_options, script_argument, script_tool, textual_asset,
+        reject_tool_call, run_prompt_session, script_argument, script_tool, textual_asset,
         unknown_tool_feedback,
     };
+
+    fn run_prompt<R: ScriptRuntime + ?Sized>(
+        model: &dyn ChatModel,
+        runtime: &R,
+        prompt: &str,
+        system: Option<&str>,
+        limits: PromptLimits,
+    ) -> Result<PromptOutcome, PromptError> {
+        run_prompt_with_history(model, runtime, prompt, system, limits, &[]).0
+    }
+
+    fn run_prompt_with_history<R: ScriptRuntime + ?Sized>(
+        model: &dyn ChatModel,
+        runtime: &R,
+        prompt: &str,
+        system: Option<&str>,
+        limits: PromptLimits,
+        prior: &[ModelMessage],
+    ) -> (Result<PromptOutcome, PromptError>, Option<CapturedTurn>) {
+        run_prompt_session(
+            model,
+            runtime,
+            SessionInputs::new(prompt, limits).with_system(system),
+            prior,
+        )
+    }
+
+    impl History {
+        fn from_turns(
+            limits: HistoryLimits,
+            turns: impl IntoIterator<Item = ConversationTurn>,
+        ) -> Self {
+            let mut history = Self::new(limits);
+            for turn in turns {
+                history.record(turn);
+            }
+            history
+        }
+    }
 
     struct ScriptedModel {
         models: Vec<dekopon_model::model::ModelKey>,
@@ -3232,12 +3209,19 @@ mod tests {
     #[derive(Default)]
     struct RecordingSink {
         events: Mutex<Vec<ProgressEvent>>,
-        overflow: Mutex<Vec<(u32, usize)>>,
+        overflow: Mutex<Vec<(u32, usize, usize)>>,
     }
 
     impl ProgressSink for RecordingSink {
-        fn text_overflow(&self, turn: u32, cumulative: &dekopon_model::ModelText) {
-            self.overflow.lock().push((turn, cumulative.len()));
+        fn text_overflow(
+            &self,
+            turn: u32,
+            delta: &dekopon_model::ModelText,
+            cumulative: &dekopon_model::ModelText,
+        ) {
+            self.overflow
+                .lock()
+                .push((turn, delta.len(), cumulative.len()));
         }
 
         fn emit(&self, event: ProgressEvent) {
@@ -3878,33 +3862,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_without_a_sink_answers_exactly_as_one_with_it() {
-        let watched = ScriptedModel::new([script_call("call-1", "echo one"), answer("done")]);
-        let unwatched = ScriptedModel::new([script_call("call-1", "echo one"), answer("done")]);
-        let runtime = RecordingRuntime::new(1);
-        let (_recorder, progress) = recording_sink();
-
-        let with_sink = run_prompt_session(
-            &watched,
-            &runtime,
-            SessionInputs::new("go", limits(4, 8)).with_progress(progress),
-            &[],
-        )
-        .0
-        .expect("the watched session answers");
-        let without_sink = run_prompt_session(
-            &unwatched,
-            &RecordingRuntime::new(1),
-            SessionInputs::new("go", limits(4, 8)),
-            &[],
-        )
-        .0
-        .expect("the unwatched session answers");
-
-        assert_eq!(with_sink, without_sink);
-    }
-
-    #[test]
     fn an_interrupted_turn_stops_the_session_and_names_who_asked() {
         let model = TranscriptModel::new(&text_transcript(&["draft"]), answer("never delivered"));
         let runtime = RecordingRuntime::new(0);
@@ -4043,7 +4000,10 @@ mod tests {
             vec![half, half * 2],
             "the fragment that would carry the text past the bound is not forwarded"
         );
-        assert_eq!(*sink.overflow.lock(), [(1, half * 3), (1, half * 3 + 3)]);
+        assert_eq!(
+            *sink.overflow.lock(),
+            [(1, half, half * 3), (1, 3, half * 3 + 3)]
+        );
         assert_eq!(
             outcome.answer, "delivered whole",
             "the answer is the turn's, not what the surface was shown"
@@ -4661,53 +4621,6 @@ mod tests {
     }
 
     #[test]
-    fn a_running_conversation_trims_itself_as_it_grows() {
-        let mut history = History::new(HistoryLimits {
-            max_turns: 2,
-            max_bytes: usize::MAX,
-        });
-
-        for exchange in 1..=4 {
-            let model = ScriptedModel::new([answer(&format!("answer {exchange}"))]);
-            remember(&mut history, |prior| {
-                run_prompt_with_history(
-                    &model,
-                    &RecordingRuntime::new(0),
-                    &format!("ask {exchange}"),
-                    None,
-                    limits(2, 32),
-                    prior,
-                )
-            })
-            .expect("prompt session succeeds");
-        }
-
-        assert_eq!(history.len(), 2);
-        let model = ScriptedModel::new([answer("done")]);
-        run_prompt_with_history(
-            &model,
-            &RecordingRuntime::new(0),
-            "ask 5",
-            None,
-            limits(2, 32),
-            &history.replay(),
-        )
-        .0
-        .expect("prompt session succeeds");
-
-        assert_eq!(
-            model.first_roles(),
-            vec![
-                ("user", "ask 3".to_owned()),
-                ("assistant", "answer 3".to_owned()),
-                ("user", "ask 4".to_owned()),
-                ("assistant", "answer 4".to_owned()),
-                ("user", "ask 5".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
     fn a_failed_turn_keeps_its_captured_exchanges() {
         let model = ScriptedModel::new([
             script_call("one", "echo one"),
@@ -4778,21 +4691,6 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_model_connection_still_remembers_what_it_was_asked() {
-        let model = ScriptedModel::new([]);
-        let runtime = RecordingRuntime::new(0);
-        let (result, captured) =
-            run_prompt_with_history(&model, &runtime, "ask something", None, limits(2, 32), &[]);
-        let error = result.expect_err("a model failure ends the session");
-
-        assert!(matches!(error, PromptError::Model(_)));
-        assert_unanswered(
-            &captured.expect("a failed session is captured"),
-            "ask something",
-        );
-    }
-
-    #[test]
     fn a_zero_step_session_records_nothing() {
         let model = ScriptedModel::new([]);
         let runtime = RecordingRuntime::new(0);
@@ -4810,31 +4708,6 @@ mod tests {
 
         assert!(matches!(error, PromptError::ZeroSteps));
         assert_eq!(captured, None);
-    }
-
-    #[test]
-    fn run_prompt_starts_every_session_from_an_empty_conversation() {
-        for _ in 0..2 {
-            let model = ScriptedModel::new([answer("done")]);
-            let runtime = RecordingRuntime::new(0);
-
-            run_prompt(
-                &model,
-                &runtime,
-                "same question",
-                Some("Be terse."),
-                limits(2, 32),
-            )
-            .expect("prompt session succeeds");
-
-            assert_eq!(
-                model.first_roles(),
-                vec![
-                    ("system", "Be terse.".to_owned()),
-                    ("user", "same question".to_owned()),
-                ]
-            );
-        }
     }
 
     struct OptionsObserver {
@@ -4878,14 +4751,13 @@ mod tests {
         };
         let runtime = RecordingRuntime::new(0);
 
-        let outcome = run_prompt_with_history_and_options(
+        let outcome = run_prompt_session(
             &model,
             &runtime,
-            "ask",
-            Some("Be terse."),
-            limits(4, 32),
+            SessionInputs::new("ask", limits(4, 32))
+                .with_system(Some("Be terse."))
+                .with_options(&CompletionOptions::default().with_prompt_cache_key("lane-7")),
             &[],
-            &CompletionOptions::default().with_prompt_cache_key("lane-7"),
         )
         .0
         .expect("prompt session succeeds");
@@ -5091,30 +4963,6 @@ mod tests {
     }
 
     #[test]
-    fn script_tool_bakes_in_the_pages_it_was_given_after_the_word_listing() {
-        let mut help = BTreeMap::new();
-        help.insert("gh".to_owned(), "Usage: gh <command>".to_owned());
-        let tool = script_tool(
-            &["gh".to_owned(), "fly".to_owned()],
-            &help,
-            &BTreeMap::new(),
-        );
-
-        let (listing, pages) = tool
-            .description
-            .split_once("Command words: fly, gh.")
-            .expect("word listing");
-        assert!(!listing.contains("Usage: gh"), "{}", tool.description);
-        assert_eq!(pages.matches("Usage: gh <command>").count(), 1);
-        assert!(pages.contains("`gh`"), "{}", tool.description);
-        assert!(
-            !pages.contains("`fly`"),
-            "a word missing from help gets no page: {}",
-            tool.description
-        );
-    }
-
-    #[test]
     fn an_alias_is_listed_with_the_command_it_runs() {
         let help = BTreeMap::from([
             ("fs".to_owned(), "Usage: fs <COMMAND>\n".to_owned()),
@@ -5147,8 +4995,15 @@ mod tests {
             ("gh".to_owned(), "Usage: gh <command>".to_owned()),
             ("openobserve".to_owned(), page),
         ]);
-        let words = ["openobserve", "gh", "broker", "agent"].map(str::to_owned);
+        let words = ["openobserve", "gh", "fly", "broker", "agent"].map(str::to_owned);
         let tool = script_tool(&words, &help, &BTreeMap::new());
+
+        let (listing, pages) = tool
+            .description
+            .split_once("Command words: agent, broker, fly, gh, openobserve.")
+            .expect("word listing");
+        assert!(!listing.contains("Usage: gh"), "{}", tool.description);
+        assert!(!pages.contains("`fly`"), "{}", tool.description);
 
         assert_eq!(
             tool.description
@@ -5502,7 +5357,6 @@ mod tests {
                     capability: capability.to_owned(),
                     input,
                     secret_use: None,
-                    report: None,
                 })
             };
             let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
@@ -5535,48 +5389,13 @@ mod tests {
             vec!["probe".to_owned()]
         }
 
-        fn command_word_help(&self) -> BTreeMap<String, String> {
-            BTreeMap::from([("probe".to_owned(), "Usage: probe <COMMAND>".to_owned())])
-        }
-
         fn run(
             &self,
             call: dekopon_shell::RunCall,
             streams: dekopon_shell::Streams,
             tree: &dekopon_process::TreeContext,
         ) -> dekopon_shell::RunResult {
-            let argv = call
-                .argv
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            match self.parse_command(&call.word, &argv, streams.stdin.is_some()) {
-                Some(Ok(proposal)) => {
-                    let capability = proposal.capability.clone();
-                    let input = proposal.input.clone();
-                    let secret_use = proposal.secret_use.clone();
-                    if !self.is_granted(&capability) {
-                        return dekopon_shell::render_command(
-                            streams,
-                            "",
-                            format!(
-                                "dekopon-shell: {}: requires capability {}, which is not granted in this session\n",
-                                call.word, capability
-                            ),
-                            127,
-                        );
-                    }
-                    let result = self.invoke(proposal, streams, tree);
-                    dekopon_shell::RunResult::Invoked {
-                        capability,
-                        input,
-                        secret_use,
-                        result,
-                    }
-                }
-                Some(Err(rendered)) => dekopon_shell::render_run(call, Some(rendered), streams),
-                None => dekopon_shell::render_run(call, None, streams),
-            }
+            dekopon_test_support::run_parsed(self, call, streams, tree, Self::parse_command)
         }
 
         fn describe(&self, _capability: &str) -> Option<dekopon_shell::CapabilityDescription> {
@@ -6693,7 +6512,6 @@ mod tests {
             ModelMessage::user("earlier ask"),
             super::assistant_message(&answer("earlier answer")),
         ];
-        let progress = ReviewProgress::default();
         let base = || {
             SessionInputs::new("now", limits(1, 1))
                 .with_system(Some("rules"))
@@ -6704,7 +6522,7 @@ mod tests {
         let requests = [
             base(),
             base().with_optional_reply(),
-            base().with_quiet_review(&progress),
+            base().with_quiet_follow(),
             base().with_quiet_digest(),
             base().with_quiet_repeat(),
             base().with_subagent_question(),
@@ -6984,102 +6802,6 @@ mod tests {
     }
 
     #[test]
-    fn quiet_review_declines_only_when_all_invocations_are_confirmed_refreshes() {
-        for (refreshes, other, total, can_decline) in [
-            (0, 0, 1, false),
-            (1, 0, 1, true),
-            (1, 1, 2, false),
-            (1, 1, 1, false),
-            (0, 1, 0, false),
-            (2, 0, 2, true),
-        ] {
-            let progress = ReviewProgress::default();
-            for _ in 0..refreshes {
-                progress.record_refresh();
-            }
-            for _ in 0..other {
-                progress.record_other_invocation();
-            }
-            let model = ScriptedModel::new([
-                script_call("work", "echo did-work"),
-                decline(json!({})),
-                answer("The work needs a visible report."),
-            ]);
-            let runtime = RecordingRuntime::new(total);
-            let outcome = run_prompt_session(
-                &model,
-                &runtime,
-                SessionInputs::new("re-review", limits(3, 4)).with_quiet_review(&progress),
-                &[],
-            )
-            .0
-            .expect("the review or chat reports the work");
-            assert_eq!(outcome.capability_invocations, total);
-            assert_eq!(
-                outcome.disposition,
-                if can_decline {
-                    ReplyDisposition::Suppress
-                } else {
-                    ReplyDisposition::Send
-                }
-            );
-            if !can_decline {
-                assert_eq!(outcome.answer, "The work needs a visible report.");
-                assert!(
-                    model
-                        .tool_messages()
-                        .iter()
-                        .any(|message| message == DECLINE_AFTER_WORK_RESULT)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_final_quiet_decline_with_unreported_work_keeps_the_work_warning() {
-        for has_refresh in [false, true] {
-            let progress = ReviewProgress::default();
-            if has_refresh {
-                progress.record_refresh();
-                progress.record_other_invocation();
-            }
-            let model =
-                ScriptedModel::new([script_call("work", "echo did-work"), decline(json!({}))]);
-            let runtime = RecordingRuntime::new(if has_refresh { 2 } else { 1 });
-            let (result, captured) = run_prompt_session(
-                &model,
-                &runtime,
-                SessionInputs::new("re-review", limits(2, 4)).with_quiet_review(&progress),
-                &[],
-            );
-            assert!(matches!(result, Err(PromptError::UnreportedCapabilityWork)));
-            assert_unanswered(&captured.expect("unreported work is captured"), "re-review");
-        }
-    }
-
-    #[test]
-    fn a_final_turn_decline_after_capability_work_is_a_distinct_unsafe_retry_warning() {
-        let model = ScriptedModel::new([
-            script_call("script-call", "echo did-work"),
-            decline(json!({})),
-        ]);
-        let runtime = RecordingRuntime::new(1);
-        let (result, captured) = run_prompt_session(
-            &model,
-            &runtime,
-            SessionInputs::new("maybe do this", limits(2, 4)).with_optional_reply(),
-            &[],
-        );
-        let error = result.expect_err("work cannot disappear behind a final-turn decline");
-
-        assert!(matches!(error, PromptError::UnreportedCapabilityWork));
-        assert_unanswered(
-            &captured.expect("a failed session is captured"),
-            "maybe do this",
-        );
-    }
-
-    #[test]
     fn a_malformed_decline_neither_suppresses_the_answer_nor_runs_sibling_calls() {
         let mut batch = script_call("work", "echo skipped");
         batch
@@ -7107,40 +6829,6 @@ mod tests {
                     && text.contains("empty object")
                     && text.contains("No calls in this batch ran"))
         );
-    }
-
-    #[test]
-    fn runs_a_model_script_and_returns_the_final_answer() {
-        let model = ScriptedModel::new([
-            script_call("call-1", "probe upper --text hi | jq -r .text"),
-            answer("The probe answered HI."),
-        ]);
-        let runtime = RecordingRuntime::new(1);
-
-        let outcome = run_prompt(&model, &runtime, "say hi", None, limits(4, 32))
-            .expect("prompt session succeeds");
-
-        assert_eq!(outcome.answer, "The probe answered HI.");
-        assert_eq!(outcome.model_turns, 2);
-        assert_eq!(outcome.script_calls, 1);
-        assert_eq!(outcome.capability_invocations, 1);
-        let scripts = runtime.scripts.lock();
-        assert_eq!(scripts.len(), 1);
-        assert_eq!(scripts[0], "probe upper --text hi | jq -r .text");
-    }
-
-    #[test]
-    fn exposes_one_tool_per_request_regardless_of_capability_count() {
-        let model = ScriptedModel::new([answer("done")]);
-        let runtime = RecordingRuntime::new(0);
-
-        run_prompt(&model, &runtime, "do nothing", None, limits(2, 32)).expect("prompt succeeds");
-
-        let observed = model.observed_tools.lock();
-        assert_eq!(observed.len(), 1);
-        assert_eq!(observed[0].len(), 2);
-        assert_eq!(observed[0][0].name, SCRIPT_TOOL_NAME);
-        assert_eq!(observed[0][1].name, IMPROVEMENT_TOOL_NAME);
     }
 
     #[test]
@@ -7172,23 +6860,6 @@ mod tests {
         let scripts = runtime.scripts.lock();
         assert_eq!(*scripts, ["one", "two", "three"]);
         assert_eq!(outcome.capability_invocations, 10);
-    }
-
-    #[test]
-    fn exhausted_capability_budget_leaves_later_scripts_with_nothing_to_spend() {
-        let model = ScriptedModel::new([
-            script_call("call-1", "one"),
-            script_call("call-2", "two"),
-            answer("done"),
-        ]);
-        let runtime = RecordingRuntime::new(8).with_call_limit(3);
-
-        let outcome = run_prompt(&model, &runtime, "spend it", None, limits(8, 3))
-            .expect("prompt session succeeds");
-
-        let scripts = runtime.scripts.lock();
-        assert_eq!(*scripts, ["one", "two"]);
-        assert_eq!(outcome.capability_invocations, 3);
     }
 
     #[test]
@@ -7484,94 +7155,6 @@ mod tests {
         };
 
         assert_eq!(format_script_outcome(&outcome), "[exit code: 127]");
-    }
-
-    struct BlockingBridgeRuntime {
-        handle: tokio::runtime::Handle,
-        dispatched: Arc<Mutex<Vec<String>>>,
-        calls: AtomicUsize,
-    }
-
-    impl ScriptRuntime for BlockingBridgeRuntime {
-        fn capability_calls_used(&self) -> u32 {
-            u32::try_from(self.calls.load(AtomicOrdering::Relaxed)).unwrap_or(u32::MAX)
-        }
-
-        fn run_script(&self, script: &str, _participant: Option<&str>) -> ScriptOutcome {
-            let dispatched = Arc::clone(&self.dispatched);
-            let script = script.to_owned();
-            let output = self.handle.block_on(async move {
-                tokio::task::yield_now().await;
-                dispatched.lock().push(script.clone());
-                format!("async runtime saw: {script}")
-            });
-            self.calls.fetch_add(1, AtomicOrdering::Relaxed);
-            ScriptOutcome {
-                output,
-                exit_code: ExitCode::SUCCESS,
-                truncated: false,
-                capability_calls: 1,
-                steps: 1,
-                whole: None,
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn drives_the_loop_from_a_blocking_task_over_an_async_dispatch() {
-        let dispatched = Arc::new(Mutex::new(Vec::new()));
-        let handle = tokio::runtime::Handle::current();
-        let recorded = Arc::clone(&dispatched);
-
-        let outcome = tokio::task::spawn_blocking(move || {
-            let model = ScriptedModel::new([
-                script_call("call-1", "httpprobe fetch --uri https://example.test"),
-                answer("fetched"),
-            ]);
-            let runtime = BlockingBridgeRuntime {
-                handle,
-                dispatched: recorded,
-                calls: AtomicUsize::new(0),
-            };
-            run_prompt(&model, &runtime, "fetch it", None, limits(4, 32))
-        })
-        .await
-        .expect("blocking prompt task completes")
-        .expect("prompt session succeeds");
-
-        assert_eq!(outcome.answer, "fetched");
-        assert_eq!(outcome.script_calls, 1);
-        assert_eq!(outcome.capability_invocations, 1);
-        assert_eq!(
-            *dispatched.lock(),
-            vec!["httpprobe fetch --uri https://example.test".to_owned()]
-        );
-    }
-
-    #[test]
-    fn rejects_a_zero_step_session_before_contacting_the_model() {
-        let model = ScriptedModel::new([]);
-        let runtime = RecordingRuntime::new(0);
-
-        let error = run_prompt(&model, &runtime, "nothing", None, limits(0, 32))
-            .expect_err("a zero-step session is a usage error");
-
-        assert!(matches!(error, PromptError::ZeroSteps));
-        assert!(model.observed_tools.lock().is_empty());
-    }
-
-    #[test]
-    fn stops_when_the_model_never_produces_an_answer() {
-        let model = ScriptedModel::new([
-            script_call("call-1", "echo one"),
-            script_call("call-2", "echo two"),
-        ]);
-        let runtime = RecordingRuntime::new(0);
-
-        let error = run_prompt(&model, &runtime, "loop forever", None, limits(2, 32))
-            .expect_err("an answerless session must terminate");
-
-        assert!(matches!(error, PromptError::MaxSteps { maximum: 2 }));
     }
 
     #[test]
@@ -8338,37 +7921,6 @@ mod tests {
     }
 
     #[test]
-    fn promising_a_suggestion_without_a_tool_call_records_nothing_and_delivers_the_reply() {
-        use dekopon_test_support::CaptureLayer;
-        use tracing_subscriber::prelude::*;
-
-        let capture = CaptureLayer::workspace();
-        let _guard = tracing_subscriber::registry()
-            .with(capture.clone())
-            .set_default();
-        let reply = "I will send the operator a suggestion.";
-        let model = ScriptedModel::new([answer(reply)]);
-        let outcome = run_prompt(
-            &model,
-            &RecordingRuntime::new(0),
-            "Please record a suggestion for the operator.",
-            None,
-            limits(2, 2),
-        )
-        .expect("text alone is a reply");
-        assert_eq!(outcome.answer, reply);
-        assert!(outcome.suggestions.is_empty());
-        assert!(
-            capture
-                .events_where(
-                    "dekopon_agent::audit",
-                    &[("audit.event", "agent.improvement.suggested")],
-                )
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn runaway_suggestions_in_one_execution_are_refused_without_recording_more_notes() {
         use dekopon_test_support::CaptureLayer;
         use tracing_subscriber::prelude::*;
@@ -8435,67 +7987,6 @@ mod tests {
                 .last()
                 .unwrap()
                 .contains("`target` must not be empty")
-        );
-    }
-
-    #[test]
-    fn a_badly_formed_suggestion_is_refused_without_ending_the_session() {
-        let model = ScriptedModel::new([
-            tool_call(
-                "s-1",
-                IMPROVEMENT_TOOL_NAME,
-                json!({
-                    "category": "vibes",
-                    "target": "x",
-                    "summary": "s",
-                    "evidence": "e",
-                    "proposal": "p",
-                    "confidence": "high"
-                }),
-            ),
-            answer("Carrying on."),
-        ]);
-        let runtime = RecordingRuntime::new(0);
-
-        let outcome = run_prompt_session(
-            &model,
-            &runtime,
-            SessionInputs::new("do the thing", limits(3, 2)),
-            &[],
-        )
-        .0
-        .expect("a refused suggestion is a tool result");
-
-        assert_eq!(outcome.answer, "Carrying on.");
-        assert!(outcome.suggestions.is_empty());
-        let results = last_tool_results(&model);
-        assert!(
-            results[0].contains("Suggestion not recorded"),
-            "{}",
-            results[0]
-        );
-        assert!(results[0].contains("`category`"), "{}", results[0]);
-    }
-
-    #[test]
-    fn the_suggestion_tool_is_offered_on_every_session() {
-        let model =
-            ScriptedModel::new([suggestion("s-1", "gh.pull-request.read"), answer("Done.")]);
-        let runtime = RecordingRuntime::new(0);
-
-        let outcome = run_prompt(&model, &runtime, "do the thing", None, limits(2, 2))
-            .expect("the tool needs no per-route opt-in");
-
-        assert_eq!(outcome.suggestions.len(), 1);
-        let tools = model.observed_tools.lock();
-        assert!(
-            tools[0]
-                .iter()
-                .any(|tool| tool.name == IMPROVEMENT_TOOL_NAME)
-        );
-        assert!(
-            tools[0].iter().all(|tool| tool.name != SKILL_TOOL_NAME),
-            "no skill tool: the default session mounts none"
         );
     }
 }

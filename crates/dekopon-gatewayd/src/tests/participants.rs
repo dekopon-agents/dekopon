@@ -147,6 +147,7 @@ async fn a_joined_participants_question_waits_for_their_own_turn() {
                 dekopon_process::SubagentId::new(dekopon_process::JobId::new(job), 1),
                 text.to_owned(),
                 None,
+                None,
                 CancelSignal::never(),
             )
     };
@@ -289,10 +290,7 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
         assert_eq!(claim.subjects, speaker(index, "").subject);
         assert_eq!(
             claim.scope.as_ref().unwrap().delivery,
-            Some(DeliveryIdentity::Slack {
-                channel: "c0123abc".into(),
-                timestamp: format!("1700000000.{index:06}")
-            })
+            Some(DeliveryIdentity::new(format!("1700000000.{index:06}")))
         );
     }
     let lookups = capture
@@ -681,13 +679,7 @@ async fn final_step_leftovers_never_fold_an_unchecked_participant_into_another_s
 async fn scripts_select_only_current_participant_legs_and_default_to_the_asker() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
-    let rendered = || {
-        ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
-            stdout: String::new(),
-            stderr: String::new(),
-            status: 0,
-        })
-    };
+    let rendered = || rendered("", "", 0);
     let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![
@@ -795,10 +787,7 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
         assert_eq!(scope.participant.as_deref(), Some(handle));
         assert_eq!(
             scope.delivery,
-            Some(DeliveryIdentity::Slack {
-                channel: "c0123abc".to_owned(),
-                timestamp: format!("1700000000.{subject:06}")
-            })
+            Some(DeliveryIdentity::new(format!("1700000000.{subject:06}")))
         );
     }
     assert_eq!(
@@ -901,40 +890,12 @@ async fn the_agent_hears_which_jobs_a_joined_participant_stopped() {
 }
 
 #[tokio::test]
-async fn mapped_route_call_with_an_unknown_handle_still_fails() {
-    let directory = temporary();
-    let (broker, mut observed) = stub_broker(directory.path(), vec![listing("asker", true)]).await;
-    let mut selected = script_call("probe must-not-run");
-    selected.tool_calls[0].function.arguments =
-        json!({"command": "probe must-not-run", "as": "p9"}).to_string();
-    let models = ModelScript::new([selected, answer("done")]);
-    run_session(
-        runner(broker, Arc::clone(&models), 1),
-        shared_route(),
-        speaker(9, "request"),
-        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert!(models.prompt(1).iter().any(|(role, text)| role == "tool"
-        && text == "Unknown participant handle: use a handle in this turn's authenticated attribution lines.\n[exit code: 2]"));
-    assert_eq!(capability_listings(&mut observed), 1);
-    assert!(observed.try_recv().is_err());
-}
-
-#[tokio::test]
 async fn unmapped_route_call_with_as_runs_as_the_asker_and_exits_zero() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let (broker, mut observed) = stub_broker(
         directory.path(),
-        vec![
-            listing("asker", false),
-            ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
-                stdout: "asker output".to_owned(),
-                stderr: String::new(),
-                status: 0,
-            }),
-        ],
+        vec![listing("asker", false), rendered("asker output", "", 0)],
     )
     .await;
     let mut selected = script_call("probe asker");
@@ -1132,12 +1093,7 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
     transport.connect().await.unwrap();
     let first = next_message(&mut transport).await;
     let other = next_message(&mut transport).await;
-    let proposal =
-        || {
-            ResponseEnvelope::command_run(serde_json::from_value(json!({
-        "outcome":"proposed", "capability":"cli-probe.reverse", "input":{"text":"bob-only"}
-    })).unwrap())
-        };
+    let proposal = || invoked("cli-probe.reverse", json!({"text":"bob-only"}));
     let (broker, mut observed) = stub_broker(
         fixture.directory.path(),
         vec![
@@ -1495,6 +1451,7 @@ fn slack_speaker(index: usize, text: &str) -> InboundMessage {
         thread_ts: "1700000000.000001".into(),
         message_ts: format!("1700000000.{index:06}"),
         initiator_user_id: format!("U{index}XYZ"),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     inbound

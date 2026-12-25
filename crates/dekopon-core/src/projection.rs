@@ -10,7 +10,7 @@ use thiserror::Error;
 
 const DATA_LINK: &str = "..data";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Projection {
     entry: PathBuf,
     root: PathBuf,
@@ -44,6 +44,14 @@ impl Projection {
     #[must_use]
     pub fn is_claimed(entry: &Path) -> bool {
         entry.parent().is_some_and(Self::is_root)
+    }
+
+    #[must_use]
+    pub fn root_of(real: &Path) -> Option<&Path> {
+        real.ancestors().skip(1).find(|root| {
+            fs::read_link(root.join(DATA_LINK))
+                .is_ok_and(|generation| real.starts_with(root.join(generation)))
+        })
     }
 
     pub fn resolve(entry: &Path, expected_uid: u32) -> Result<Self, ProjectionError> {

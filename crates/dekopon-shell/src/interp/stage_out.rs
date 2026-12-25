@@ -26,14 +26,8 @@ pub(crate) struct StageOut {
     mode: OutputMode,
     deferred: bool,
     bytes: Vec<u8>,
-    charges: Vec<dekopon_process::RetainedBytes>,
     pending: Vec<u8>,
     truncated: bool,
-}
-
-pub(super) struct Mark {
-    bytes: usize,
-    charges: usize,
 }
 
 pub(super) struct WriteTarget<'a> {
@@ -44,7 +38,8 @@ pub(super) struct WriteTarget<'a> {
     stdout: &'a mut Option<PipeWriter<StageObservation>>,
     reader_gone: &'a mut bool,
     captures: &'a mut Vec<Substitution>,
-    storage: BufferStorage<'a>,
+    buffers: &'a mut Arc<BTreeMap<String, CapturedBytes>>,
+    written: &'a mut WrittenFiles,
 }
 
 impl<'a> WriteTarget<'a> {
@@ -61,14 +56,21 @@ impl<'a> WriteTarget<'a> {
                 stdout: &mut evaluator.stdout,
                 reader_gone: &mut evaluator.reader_gone,
                 captures: &mut evaluator.captures,
-                storage: BufferStorage {
-                    buffers: &mut evaluator.buffers,
-                    charges: &mut evaluator.buffer_charges,
-                    shared_charges: &mut evaluator.shared_charges,
-                    written: &mut evaluator.jobs.written,
-                },
+                buffers: &mut evaluator.buffers,
+                written: &mut evaluator.jobs.written,
             },
         )
+    }
+
+    fn append_buffer(&mut self, name: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        Arc::make_mut(self.buffers)
+            .entry(name.to_owned())
+            .or_default()
+            .append(bytes, Omitted::default());
+        self.written.mark_command(name, Change::Appended);
     }
 }
 
@@ -161,7 +163,6 @@ impl StageOut {
             mode,
             deferred,
             bytes: Vec::new(),
-            charges: Vec::new(),
             pending: Vec::new(),
             truncated: false,
         }
@@ -171,21 +172,17 @@ impl StageOut {
         Self::with_destination(Destination::Capture, OutputMode::Lines, true)
     }
 
-    pub(super) fn into_collected(self) -> (Vec<u8>, Vec<dekopon_process::RetainedBytes>) {
-        (self.bytes, self.charges)
+    pub(super) fn into_collected(self) -> Vec<u8> {
+        self.bytes
     }
 
-    pub(super) fn mark(&self) -> Mark {
-        Mark {
-            bytes: self.bytes.len(),
-            charges: self.charges.len(),
-        }
+    pub(super) fn collected(&self) -> usize {
+        self.bytes.len()
     }
 
-    pub(super) fn roll_back(&mut self, mark: Mark) {
-        self.bytes.truncate(mark.bytes);
+    pub(super) fn roll_back(&mut self, collected: usize) {
+        self.bytes.truncate(collected);
         self.bytes.shrink_to_fit();
-        self.charges.truncate(mark.charges);
     }
 
     pub(super) fn end_file(&mut self) -> Result<(), CommandFailure> {
@@ -247,9 +244,7 @@ impl StageOut {
             return Ok(());
         }
         if self.terminal()
-            && let Some(bytes) = evaluator
-                .output
-                .reserve_preview(id, result, &evaluator.budget)?
+            && let Some(bytes) = evaluator.output.reserve_preview(id, result)
         {
             telemetry::stage_write(bytes, true, &None);
             return Ok(());
@@ -279,7 +274,7 @@ impl StageOut {
         }
         if !text.is_empty() {
             if let Destination::Buffer(name, Stream::Stdout) = &self.destination {
-                evaluator.flush_buffer_diagnostics(name)?;
+                evaluator.flush_buffer_diagnostics(name);
             }
             let unterminated = !text.ends_with('\n');
             if !unterminated {
@@ -290,7 +285,6 @@ impl StageOut {
             if let Destination::Capture = self.destination {
                 if let Some(capture) = evaluator.captures.iter_mut().find(|c| c.jobs.contains(&id))
                 {
-                    retain_value(&evaluator.budget, &result.value, &mut result.retained)?;
                     capture.values.push(result);
                 }
             } else {
@@ -328,15 +322,10 @@ impl StageOut {
         }
     }
 
-    fn capture_value(
-        evaluator: &mut Evaluator<'_>,
-        mut result: CommandResult,
-    ) -> Result<(), LimitExceeded> {
-        retain_value(&evaluator.budget, &result.value, &mut result.retained)?;
+    fn capture_value(evaluator: &mut Evaluator<'_>, result: CommandResult) {
         if let Some(capture) = evaluator.captures.last_mut() {
             capture.values.push(result);
         }
-        Ok(())
     }
 
     pub(super) fn value(
@@ -358,9 +347,6 @@ impl StageOut {
                 if !result.suppress_newline {
                     prefix.push(b'\n');
                 }
-                if let Destination::Diagnostics = self.destination {
-                    drop(result.retained);
-                }
                 self.merged(
                     evaluator,
                     CapturedBytes {
@@ -369,7 +355,7 @@ impl StageOut {
                     },
                 )?;
             }
-            Destination::Capture => Self::capture_value(evaluator, result)?,
+            Destination::Capture => Self::capture_value(evaluator, result),
             Destination::Pipe => {
                 if let Some(stdout) = evaluator.stdout.as_mut() {
                     let written = match write_display(stdout, &result.value) {
@@ -417,7 +403,7 @@ impl StageOut {
             Destination::Diagnostics => {
                 bytes.write(&mut evaluator.stderr_capture, &mut evaluator.output)
             }
-            Destination::Buffer(name, _) => evaluator.append_buffer(name, bytes)?,
+            Destination::Buffer(name, _) => evaluator.append_buffer(name, bytes),
             Destination::Terminal => {
                 telemetry::stage_write(bytes.prefix.len(), true, &None);
                 bytes.write(&mut [], &mut evaluator.output);
@@ -438,7 +424,7 @@ impl StageOut {
                     .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
                 let mut result = CommandResult::value(Value::String(text));
                 result.suppress_newline = !terminated;
-                Self::capture_value(evaluator, result)?;
+                Self::capture_value(evaluator, result);
             }
         }
         Ok(())
@@ -465,17 +451,7 @@ impl StageOut {
         match &self.destination {
             Destination::Discard => return Ok(true),
             Destination::Buffer(name, _) if !self.deferred => {
-                append_buffer_bytes(
-                    evaluator.budget,
-                    BufferStorage {
-                        buffers: evaluator.storage.buffers,
-                        charges: evaluator.storage.charges,
-                        shared_charges: evaluator.storage.shared_charges,
-                        written: evaluator.storage.written,
-                    },
-                    name,
-                    bytes,
-                )?;
+                evaluator.append_buffer(name, bytes);
                 return Ok(true);
             }
             Destination::Diagnostics if !self.deferred => {
@@ -507,8 +483,6 @@ impl StageOut {
             | Destination::Terminal => {}
         }
         if self.deferred {
-            self.charges
-                .push(evaluator.budget.charge_value_bytes(bytes.len() as u64)?);
             self.bytes.extend_from_slice(bytes);
             return Ok(true);
         }
@@ -543,9 +517,7 @@ impl StageOut {
         if captured && complete > 0 {
             let text = std::str::from_utf8(&self.pending[..complete])
                 .map_err(|_invalid_utf8| invalid_utf8())?;
-            let charge = evaluator.budget.charge_value_bytes(complete as u64)?;
-            let mut result = CommandResult::value(Value::String(text.to_owned())).without_newline();
-            result.retained.push(charge);
+            let result = CommandResult::value(Value::String(text.to_owned())).without_newline();
             if let Some(capture) = evaluator.captures.last_mut() {
                 capture.values.push(result);
             }
@@ -586,9 +558,7 @@ impl StageOut {
         let bytes = &buffer.prefix;
         match &self.destination {
             Destination::Discard => {}
-            Destination::Buffer(destination, _) => {
-                evaluator.append_named_buffer(name, destination)?
-            }
+            Destination::Buffer(destination, _) => evaluator.append_named_buffer(name, destination),
             Destination::Diagnostics => {
                 buffer.write(&mut evaluator.stderr_capture, &mut evaluator.output)
             }
@@ -602,13 +572,8 @@ impl StageOut {
             }
             Destination::Capture => {
                 let text = std::str::from_utf8(bytes).map_err(|_invalid_utf8| invalid_utf8())?;
-                let charge = evaluator.budget.charge_value_bytes(bytes.len() as u64)?;
-                let mut result =
-                    CommandResult::value(Value::String(text.to_owned())).without_newline();
-                result.retained.push(charge);
-                if let Some(capture) = evaluator.captures.last_mut() {
-                    capture.values.push(result);
-                }
+                let result = CommandResult::value(Value::String(text.to_owned())).without_newline();
+                Self::capture_value(evaluator, result);
             }
             Destination::Terminal => buffer.write(&mut [], &mut evaluator.output),
         }
@@ -656,9 +621,7 @@ impl StageOut {
             }
         }
         if self.mode == OutputMode::Copy {
-            let mut result = CommandResult::status(status).without_newline();
-            retain_value(&evaluator.budget, &result.value, &mut result.retained)?;
-            return Ok(result);
+            return Ok(CommandResult::status(status).without_newline());
         }
         if self.bytes.is_empty() || (self.mode == OutputMode::Base64 && status != ExitCode::SUCCESS)
         {
@@ -666,7 +629,11 @@ impl StageOut {
         }
         match &self.destination {
             Destination::Buffer(name, _) => {
-                evaluator.append_charged_buffer_bytes(name, &self.bytes, self.charges)?;
+                let bytes = CapturedBytes {
+                    prefix: self.bytes,
+                    omitted: Omitted::default(),
+                };
+                evaluator.append_buffer(name, bytes);
                 Ok(CommandResult::status(status))
             }
             Destination::Diagnostics | Destination::Capture => {
@@ -684,7 +651,6 @@ impl StageOut {
                     value: Value::String(text),
                     status,
                     suppress_newline: true,
-                    retained: self.charges,
                     merged: CapturedBytes::default(),
                 })
             }

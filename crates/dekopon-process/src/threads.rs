@@ -152,6 +152,17 @@ impl ThreadPermit {
         name: ThreadName,
         run: impl FnOnce() -> T + Send + 'scope,
     ) -> io::Result<ScopedJoinHandle<'scope, T>> {
+        self.spawn_answering(scope, name, run, |result| result)
+    }
+
+    // The permit goes back before `answer`, since whoever hears it may ask for a thread at once.
+    pub fn spawn_answering<'scope, T, A: Send + 'scope>(
+        self,
+        scope: &'scope Scope<'scope, '_>,
+        name: ThreadName,
+        run: impl FnOnce() -> T + Send + 'scope,
+        answer: impl FnOnce(T) -> A + Send + 'scope,
+    ) -> io::Result<ScopedJoinHandle<'scope, A>> {
         let Self { permit, runtime } = self;
         #[expect(
             clippy::disallowed_methods,
@@ -161,9 +172,10 @@ impl ThreadPermit {
             .name(name.0.to_owned())
             .stack_size(ShellThreads::STACK_BYTES)
             .spawn_scoped(scope, move || {
-                let _permit = permit;
                 let _runtime = runtime.enter();
-                run()
+                let result = run();
+                drop(permit);
+                answer(result)
             })
     }
 }

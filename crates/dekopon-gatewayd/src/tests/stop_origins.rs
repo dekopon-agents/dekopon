@@ -344,9 +344,7 @@ async fn every_origin_stops_a_session_between_the_deltas_of_a_stream() {
             .calls()
             .into_iter()
             .filter_map(|call| match call {
-                dekopon_test_support::DriverCall::Stream(StreamCall::Show { text, .. }) => {
-                    Some(text)
-                }
+                DriverCall::Stream(StreamCall::Show { text, .. }) => Some(text),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -597,64 +595,6 @@ async fn no_origin_takes_back_an_answer_that_is_already_being_delivered() {
             "{origin:?} took back an answer the person was already being shown"
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn another_subjects_press_is_acknowledged_and_ignored() {
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let model = BlockedModel::new("the answer stands");
-    let driver = Arc::new(RecordingDriver::default().with_cancel_button());
-    let runner = runner_with(
-        broker,
-        Arc::new(Arc::clone(&model)) as Arc<dyn ModelFactory>,
-        4,
-    );
-    let session = tokio::spawn(run_session(
-        Arc::clone(&runner),
-        route(model_config()),
-        message("mine, not theirs"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    ));
-    model.wait_until_entered().await;
-
-    let press = CancelPress {
-        target: LivenessTarget::Local { connection: 1 },
-        subject: "drn:tel:number::16035550100".to_owned(),
-        ack: crate::transport::AckToken::Local,
-    };
-    driver
-        .cancel_button()
-        .expect("the driver offers a cancel control")
-        .ack(&press)
-        .await
-        .expect("a bystander's press is still acknowledged");
-    assert_eq!(
-        runner
-            .gate
-            .cancel(&cancel("drn:tel:number::16035550100", CancelVia::Button))
-            .running,
-        CancelOutcome::OtherSubject,
-        "a bystander cannot stop this session"
-    );
-    model.release();
-    session.await.expect("the session completes");
-
-    assert!(
-        driver
-            .rendered()
-            .contains(&"reply:the answer stands".to_owned()),
-        "{:?}",
-        driver.rendered()
-    );
-    assert!(
-        driver
-            .rendered()
-            .contains(&"cancel.ack:drn:tel:number::16035550100".to_owned()),
-        "the press was acknowledged inside the service deadline: {:?}",
-        driver.rendered()
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

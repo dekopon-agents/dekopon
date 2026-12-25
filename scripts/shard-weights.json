@@ -1,6 +1,4 @@
 {
-  "dekopon-agent:example:compare_models:crates/dekopon-agent/examples/compare_models.rs": 0.0,
-  "dekopon-agent:example:script_tool_eval:crates/dekopon-agent/examples/script_tool_eval.rs": 0.51,
   "dekopon-agent:lib:dekopon_agent:crates/dekopon-agent/src/lib.rs": 1.1,
   "dekopon-agent:test:compare_models:crates/dekopon-agent/tests/compare_models.rs": 0.02,
   "dekopon-broker-host:lib:dekopon_broker_host:crates/dekopon-broker-host/src/lib.rs": 3.64,
@@ -20,7 +18,6 @@
   "dekopon-broker:test:integration:crates/dekopon-broker/tests/integration/main.rs": 2.85,
   "dekopon-broker:test:refusal_logging:crates/dekopon-broker/tests/refusal_logging.rs": 1.04,
   "dekopon-broker:test:space_authority_records:crates/dekopon-broker/tests/space_authority_records.rs": 1.71,
-  "dekopon-broker:test:span_parenting:crates/dekopon-broker/tests/span_parenting.rs": 0.4,
   "dekopon-broker:test:span_payloads:crates/dekopon-broker/tests/span_payloads.rs": 1.54,
   "dekopon-broker:test:span_status:crates/dekopon-broker/tests/span_status.rs": 3.85,
   "dekopon-broker:test:upstream_request_id:crates/dekopon-broker/tests/upstream_request_id.rs": 4.44,
@@ -82,7 +79,6 @@
   "dekopon-telemetry:test:memory_store_filter:crates/dekopon-telemetry/tests/memory_store_filter.rs": 0.0,
   "dekopon-telemetry:test:trace_ids_log_level:crates/dekopon-telemetry/tests/trace_ids_log_level.rs": 0.0,
   "dekopon-test-support:lib:dekopon_test_support:crates/dekopon-test-support/src/lib.rs": 0.0,
-  "dekopon-test-support:test:chat_fixtures:crates/dekopon-test-support/tests/chat_fixtures.rs": 0.6,
   "dekopon-test-support:test:pooled_fixture:crates/dekopon-test-support/tests/pooled_fixture.rs": 0.09,
   "dekopon-tui:lib:dekopon_tui:crates/dekopon-tui/src/lib.rs": 1.77,
   "dekopon-tui:test:broker:crates/dekopon-tui/tests/broker.rs": 15.9,

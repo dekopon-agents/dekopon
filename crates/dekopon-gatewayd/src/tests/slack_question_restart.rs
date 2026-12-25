@@ -47,6 +47,7 @@ fn inbound(chat: Chat, text: &str) -> InboundMessage {
         thread_ts: ROOT.into(),
         message_ts: ROOT.into(),
         initiator_user_id: "U1".into(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     inbound

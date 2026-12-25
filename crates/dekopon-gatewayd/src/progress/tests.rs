@@ -343,6 +343,7 @@ impl ProgressMessage for Surfaces {
             return Err(TransportError::Undelivered {
                 confirmed: 0,
                 fate: crate::transport::PostFate::Unconfirmed,
+                files: crate::transport::PostFate::Refused,
                 source: Box::new(TransportError::Response),
             });
         }
@@ -620,7 +621,6 @@ fn inputs(
     max_duration: Option<Duration>,
 ) -> ProgressInputs {
     ProgressInputs {
-        tracking: Default::default(),
         driver,
         target: Some(LivenessTarget::Local { connection: 1 }),
         reply: ReplyTarget::Local {
@@ -1333,7 +1333,6 @@ fn note_adapter() -> (
     let counters = Arc::new(super::adapter::ProgressCounters::default());
     (
         ProgressAdapter::new(
-            Default::default(),
             "local".to_owned(),
             super::adapter::CallLines {
                 driver: Arc::new(crate::transport::local::LocalDriver::default()),
@@ -3005,6 +3004,42 @@ fn a_switch_names_the_answering_model_and_children_and_keeps_the_attempted_model
     assert_eq!(models, ["model-a", "model-b", "child"]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_names_its_model_once_and_joins_the_parents_footer() {
+    use crate::children::tests::{Fixture, claim, direct, task};
+
+    let fixture = Fixture::new(false, Vec::new(), 1).await;
+    let (adapter, mut events, _) = note_adapter();
+    let adapter = Arc::new(adapter);
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register_reporting(
+        &claim(
+            "writer",
+            dekopon_broker_protocol::ChatTransportKind::Local,
+            direct("second"),
+            None,
+        ),
+        &tree,
+        Some(Arc::clone(&adapter) as Arc<dyn ProgressSink>),
+    );
+    fixture
+        .children
+        .run(fixture.call(&parent), "local-qwen", task("say hi"))
+        .await
+        .unwrap();
+
+    let ProgressEvent::Note { text, .. } = events.try_recv().unwrap().event else {
+        panic!("expected the child's note")
+    };
+    assert_eq!(text.as_str(), "local-qwen is working on it");
+    assert!(events.try_recv().is_err());
+    adapter.emit(finished());
+    assert_eq!(
+        adapter.take_footer().unwrap().line(),
+        "model-a + child-upstream · 1 step · 1 s"
+    );
+}
+
 #[test]
 fn a_finished_footer_survives_a_full_progress_queue() {
     let (adapter, _events, counters) = note_adapter();
@@ -3018,157 +3053,6 @@ fn a_finished_footer_survives_a_full_progress_queue() {
         "model-a · 1 step · 1 s"
     );
     assert!(adapter.take_footer().is_none());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_spawned_child_names_its_model_once_and_joins_the_parents_footer() {
-    use std::ops::ControlFlow;
-
-    use dekopon_agent::prompt::{PromptLimits, ScriptRuntime, SessionInputs, run_prompt_session};
-    use dekopon_broker_protocol::ChatTransportKind;
-    use dekopon_model::{
-        TurnEvent,
-        error::InferenceError,
-        model::{
-            AssistantTurn, Backend, ChatModel, CompletionOptions, ModelFunctionCall, ModelKey,
-            ModelMessage, ModelTool, ModelToolCall,
-        },
-    };
-
-    use crate::{
-        calls::ParentCall,
-        children::{
-            Children,
-            tests::{Fixture, claim, direct, task},
-        },
-    };
-
-    struct Parent;
-
-    impl ChatModel for Parent {
-        fn model_key(&self) -> ModelKey {
-            ModelKey::new(Backend::OpenAiCompatible, "parent-upstream")
-        }
-
-        fn complete(
-            &self,
-            messages: &[ModelMessage],
-            _tools: &[ModelTool],
-            _options: &CompletionOptions,
-            _on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
-        ) -> Result<AssistantTurn, InferenceError> {
-            if messages
-                .iter()
-                .any(|message| matches!(message, ModelMessage::ToolResults { .. }))
-            {
-                return Ok(AssistantTurn::new(
-                    Some("done".to_owned()),
-                    Vec::new(),
-                    None,
-                ));
-            }
-            Ok(AssistantTurn::new(
-                None,
-                vec![ModelToolCall {
-                    id: "spawn-call".into(),
-                    kind: "function".to_owned(),
-                    function: ModelFunctionCall {
-                        name: "bash".to_owned(),
-                        arguments: serde_json::json!({"command": "dekopon agent spawn"})
-                            .to_string(),
-                    },
-                }],
-                None,
-            ))
-        }
-    }
-
-    struct Spawner {
-        children: Arc<Children>,
-        parent: Arc<ParentCall>,
-        runtime: tokio::runtime::Handle,
-    }
-
-    impl ScriptRuntime for Spawner {
-        fn run_script(
-            &self,
-            _script: &str,
-            _participant: Option<&str>,
-        ) -> dekopon_shell::ScriptOutcome {
-            let output = self
-                .runtime
-                .block_on(
-                    self.children
-                        .run(Arc::clone(&self.parent), "local-qwen", task("say hi")),
-                )
-                .unwrap();
-            dekopon_shell::ScriptOutcome {
-                output,
-                exit_code: 0.into(),
-                truncated: false,
-                capability_calls: 0,
-                steps: 1,
-                whole: None,
-            }
-        }
-
-        fn capability_calls_used(&self) -> u32 {
-            0
-        }
-    }
-
-    let fixture = Fixture::new(false, Vec::new(), 1).await;
-    let (adapter, mut events, _counters) = note_adapter();
-    let adapter = Arc::new(adapter);
-    let tree = fixture.tree(Duration::from_secs(60));
-    let parent = fixture.register_reporting(
-        &claim("writer", ChatTransportKind::Local, direct("second"), None),
-        &tree,
-        Some(Arc::clone(&adapter) as Arc<dyn ProgressSink>),
-    );
-    let spawner = Spawner {
-        children: Arc::clone(&fixture.children),
-        parent: fixture.call(&parent),
-        runtime: tokio::runtime::Handle::current(),
-    };
-    let sink = Arc::clone(&adapter) as Arc<dyn ProgressSink>;
-    adapter.custom_footer(templated(
-        "{{ model }} · {{ steps }} steps · {{ model_time is defined }}",
-    ));
-
-    let outcome = tokio::task::spawn_blocking(move || {
-        run_prompt_session(
-            &Parent,
-            &spawner,
-            SessionInputs::new(
-                "ask a child",
-                PromptLimits {
-                    max_steps: 4,
-                    max_capability_calls: 4,
-                },
-            )
-            .with_progress(sink),
-            &[],
-        )
-        .0
-    })
-    .await
-    .unwrap()
-    .unwrap();
-
-    assert_eq!(outcome.answer, "done");
-    let mut notes = Vec::new();
-    while let Ok(QueuedEvent { event, .. }) = events.try_recv() {
-        if let ProgressEvent::Note { text, .. } = event {
-            notes.push(text.as_str().to_owned());
-        }
-    }
-    assert_eq!(notes, ["local-qwen is working on it"]);
-    let footer = adapter.take_footer().unwrap();
-    assert_eq!(
-        footer.line(),
-        "parent-upstream + child-upstream · 2 steps · True"
-    );
 }
 
 #[test]
@@ -3809,6 +3693,7 @@ fn start_slack() -> (ProgressPolicy, Arc<ProgressAdapter>, Arc<Recorder>) {
         thread_ts: SLACK_THREAD.to_owned(),
         message_ts: SLACK_THREAD.to_owned(),
         initiator_user_id: "U9XYZ".to_owned(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: "d0123abc".to_owned(),
     });
     input.reply = ReplyTarget::Slack {
@@ -3958,6 +3843,7 @@ async fn a_failure_line_slack_refuses_is_not_reported_as_an_undelivered_answer()
     *recorder.refuse_reply.lock() = Some(TransportError::Undelivered {
         confirmed: 0,
         fate: crate::transport::PostFate::Refused,
+        files: crate::transport::PostFate::Refused,
         source: Box::new(TransportError::Service {
             code: "msg_too_long".into(),
         }),
@@ -4015,6 +3901,7 @@ fn listed(fields: &str) -> super::CustomFooter {
         fields: Some(serde_json::from_str(fields).unwrap()),
         template: None,
         timing: super::TurnTiming::start(tokio::time::Instant::now(), None),
+        tally: Arc::default(),
     }
 }
 
@@ -4028,6 +3915,7 @@ fn templated(source: &str) -> super::CustomFooter {
             conversation: "first".to_owned(),
         }),
         timing: super::TurnTiming::start(tokio::time::Instant::now(), None),
+        tally: Arc::default(),
     }
 }
 
@@ -4170,6 +4058,189 @@ fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries(
             )
         );
     }
+}
+
+fn priced(dollars: f64) -> Option<dekopon_model_token_governor::ModelUsage> {
+    Some(dekopon_model_token_governor::ModelUsage {
+        cost: dekopon_model_token_governor::Cost::from_dollars(dollars),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn failed_attempts_count_their_price_and_a_paid_call_without_one_makes_a_floor() {
+    use dekopon_model::inference::{
+        AttemptOutcome::{self, Cancelled, Failed, Succeeded},
+        AttemptTiming,
+    };
+
+    let began = || AttemptTiming {
+        first_content: Some(tokio::time::Instant::now()),
+        ..untimed()
+    };
+    let tokens = || Some(Default::default());
+    type Calls = Vec<(AttemptOutcome, AttemptTiming)>;
+    let cases: [(Calls, &str, &str); 9] = [
+        (
+            vec![
+                (Succeeded(priced(0.01)), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.03",
+            "0.03",
+        ),
+        (
+            vec![
+                (Failed(priced(0.01)), untimed()),
+                (Cancelled(priced(0.03)), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.06",
+            "0.06",
+        ),
+        (
+            vec![
+                (Failed(None), untimed()),
+                (Cancelled(None), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.02",
+            "0.02",
+        ),
+        (
+            vec![
+                (Failed(None), began()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.02+",
+            "0.02",
+        ),
+        (
+            vec![
+                (Cancelled(tokens()), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.02+",
+            "0.02",
+        ),
+        (
+            vec![
+                (Succeeded(None), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.02+",
+            "0.02",
+        ),
+        (vec![(Succeeded(tokens()), untimed())], "1 step", "?"),
+        (
+            vec![(Succeeded(priced(0.0)), untimed())],
+            "1 step · $0.00",
+            "0.0",
+        ),
+        (
+            vec![(Succeeded(priced(0.003_21)), untimed())],
+            "1 step · $0.0032",
+            "0.00321",
+        ),
+    ];
+    for (calls, line, variable) in cases {
+        for (footer, expected) in [
+            (listed(r#"["steps","cost"]"#), line.to_owned()),
+            (
+                templated("{{ cost|default('?') }} {{ helper_cost|default('?') }}"),
+                format!("{variable} ?"),
+            ),
+        ] {
+            let (adapter, _events, _) = note_adapter();
+            adapter.custom_footer(footer);
+            for (outcome, timing) in &calls {
+                adapter.attempt(*outcome, *timing, None, None);
+            }
+            adapter.emit(finished());
+            assert_eq!(adapter.take_footer().unwrap().line(), expected, "{calls:?}");
+        }
+    }
+}
+
+#[test]
+fn a_list_of_only_the_cost_prints_no_line_without_a_price_and_the_model_still_reads_unknown() {
+    for (fields, models, line) in [
+        (r#"["cost"]"#, vec!["model-a".to_owned()], None),
+        (r#"["cost"]"#, Vec::new(), None),
+        (r#"["model","cost"]"#, Vec::new(), Some("?")),
+    ] {
+        let (adapter, _events, _) = note_adapter();
+        adapter.custom_footer(listed(fields));
+        let mut event = finished();
+        if let ProgressEvent::Finished { models: named, .. } = &mut event {
+            *named = models;
+        }
+        adapter.emit(event);
+        assert_eq!(
+            adapter.take_footer().as_ref().map(super::Footer::line),
+            line,
+            "{fields}"
+        );
+    }
+}
+
+#[test]
+fn a_helper_that_ends_before_its_own_helper_makes_a_floor() {
+    use dekopon_model::inference::AttemptOutcome::Succeeded;
+
+    let (adapter, _events, _) = note_adapter();
+    let footer = listed(r#"["cost"]"#);
+    let tally = Arc::clone(&footer.tally);
+    adapter.custom_footer(footer);
+    let helper = tally.helper();
+    helper.tally.call(Succeeded(priced(0.09)), untimed());
+    let _nested = helper.tally.helper();
+    drop(helper);
+    adapter.emit(finished());
+    assert_eq!(
+        adapter.take_footer().unwrap().line(),
+        "$0.09+, helpers $0.09+"
+    );
+}
+
+#[test]
+fn a_listening_models_price_joins_the_cost_and_not_the_helpers() {
+    use crate::metering::{ChatProviderGovernor, Reports};
+    use dekopon_model::model::{AssistantTurn, CompletionOptions, ModelMessage};
+
+    let mut heard = AssistantTurn::new(Some("a cat".to_owned()), Vec::new(), None);
+    heard.usage = priced(0.02);
+    let (adapter, _events, _) = note_adapter();
+    let adapter = Arc::new(adapter);
+    adapter.custom_footer(listed(r#"["steps","cost"]"#));
+    let listener = ChatProviderGovernor::wrap(
+        Arc::new(crate::tests::ScriptedModel(crate::tests::ModelScript::new(
+            [heard],
+        ))),
+        &Arc::new(dekopon_model_token_governor::Metering::new(
+            Vec::new(),
+            dekopon_model_token_governor::Metering::system_clock(),
+        )),
+        &"reviewer".parse().unwrap(),
+        &crate::tests::model_config(),
+        Some(Reports::Listening(Arc::clone(&adapter))),
+    );
+    listener
+        .complete(
+            &[ModelMessage::user("listen")],
+            &[],
+            &CompletionOptions::default(),
+            &mut |_| std::ops::ControlFlow::Continue(()),
+        )
+        .unwrap();
+    adapter.attempt(
+        dekopon_model::inference::AttemptOutcome::Succeeded(priced(0.01)),
+        untimed(),
+        None,
+        None,
+    );
+    adapter.emit(finished());
+    assert_eq!(adapter.take_footer().unwrap().line(), "1 step · $0.03");
 }
 
 #[tokio::test]

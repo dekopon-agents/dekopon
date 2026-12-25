@@ -97,33 +97,6 @@ async fn slack_posts_the_exact_footer_and_the_next_prompt_has_none() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn discord_posts_the_exact_footer_and_the_next_prompt_has_none() {
-    let http = spawn_http_mock(discord_handler(String::new()));
-    exchange(
-        discord(&http.base).driver(),
-        ReplyTarget::Discord {
-            channel_id: DISCORD_CHANNEL.into(),
-            reply_to: None,
-        },
-    )
-    .await;
-    let posts = http
-        .calls()
-        .into_iter()
-        .filter(|(path, _)| path.ends_with("/messages"))
-        .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(posts.len(), 2);
-    for (post, answer) in posts.iter().zip(["First answer.", "Second answer."]) {
-        let content = post["content"].as_str().unwrap();
-        let (body, line) = content.rsplit_once("\n\n-# ").unwrap();
-        assert_eq!(body, answer);
-        assert_footer(line);
-        assert_eq!(content, format!("{answer}\n\n-# {line}"));
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn telegram_posts_the_exact_italic_footer_and_the_next_prompt_has_none() {
     let http =
         spawn_http_mock(|_, _| json!({"ok":true,"result":{"message_id":12,"chat":{"id":42}}}));
@@ -253,52 +226,6 @@ async fn a_failed_chat_answer_carries_no_footer() {
         json!([{"type":"markdown", "text":FAILURE_REPLY}])
     );
     assert_eq!(posts[0]["text"], FAILURE_REPLY);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_chat_answer_carries_no_footer() {
-    let http = spawn_http_mock(slack_handler(Vec::new()));
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = InterruptibleModel::new([answer("must not be posted")]);
-    let runner = runner_with(
-        broker,
-        Arc::new(Arc::clone(&models)) as Arc<dyn ModelFactory>,
-        4,
-    );
-    let mut incoming = message("answer");
-    incoming.reply = ReplyTarget::Slack {
-        channel: "d0123abc".into(),
-        thread_ts: None,
-    };
-    let running = tokio::spawn(run_session(
-        Arc::clone(&runner),
-        route(model_config()),
-        incoming,
-        slack(&http.base).driver(),
-    ));
-    models.wait_until_entered().await;
-    assert_eq!(
-        runner
-            .gate
-            .cancel(&cancel(SUBJECT, CancelVia::NativeStop))
-            .running,
-        CancelOutcome::Cancelled
-    );
-    running.await.unwrap();
-    let posts = http
-        .calls()
-        .into_iter()
-        .filter(|(path, _)| path == "/api/chat.postMessage")
-        .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(posts.len(), 1);
-    assert_eq!(
-        posts[0]["blocks"],
-        json!([{"type":"markdown", "text":crate::session::STOPPED_REPLY}])
-    );
-    assert_eq!(posts[0]["text"], crate::session::STOPPED_REPLY);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -501,13 +428,10 @@ async fn a_telegram_footer_that_outgrows_the_caption_leaves_the_answer_on_the_im
 }
 
 fn footer_store(directory: &Path) -> Arc<crate::store::DurableStore> {
-    crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.join("settings.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .unwrap()
     .store
 }

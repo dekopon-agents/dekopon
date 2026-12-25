@@ -1,6 +1,6 @@
 use crate::interp::telemetry::StageObservation;
+use dekopon_process::ExitCode;
 use dekopon_process::pipe::{PipeReader, ReadOutcome};
-use dekopon_process::{ExitCode, RetainedBytes};
 use std::cmp::Ordering;
 
 use clap::{Arg, ArgAction, Command};
@@ -28,25 +28,21 @@ pub(crate) fn run_parsed(
         state.count(reader, budget)?;
     } else {
         let mut pending = Vec::new();
-        let mut pending_charge = None;
         while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
             budget.charge_step()?;
             let mut rest = chunk.as_slice();
             while !rest.is_empty() {
                 let end = rest.iter().position(|byte| *byte == b'\n').map(|at| at + 1);
                 let part = &rest[..end.unwrap_or(rest.len())];
-                let charge = budget.charge_entry::<()>(pending_charge.take(), part.len() as u64)?;
                 pending.extend_from_slice(part);
                 rest = &rest[part.len()..];
-                if end.is_none() {
-                    pending_charge = Some(charge);
-                } else if !state.line(std::mem::take(&mut pending), charge, budget, &mut emit)? {
+                if end.is_some() && !state.line(std::mem::take(&mut pending), budget, &mut emit)? {
                     return Ok(ExitCode::SUCCESS);
                 }
             }
         }
-        if let Some(charge) = pending_charge {
-            state.line(pending, charge, budget, &mut emit)?;
+        if !pending.is_empty() {
+            state.line(pending, budget, &mut emit)?;
         }
     }
     state.finish(budget, &mut emit)?;
@@ -268,14 +264,11 @@ fn flags_over(
     parse_flags(grammar.arg(operands), args, command.name(), command.help())
 }
 
-type SortedLine = (Vec<u8>, RetainedBytes);
-
 struct State {
     operation: Operation,
     previous: Vec<u8>,
-    previous_charge: Option<RetainedBytes>,
     run: usize,
-    sorted: Vec<SortedLine>,
+    sorted: Vec<Vec<u8>>,
     lines: usize,
     words: usize,
     bytes: usize,
@@ -288,7 +281,6 @@ impl State {
         Self {
             operation,
             previous: Vec::new(),
-            previous_charge: None,
             run: 0,
             sorted: Vec::new(),
             lines: 0,
@@ -375,9 +367,7 @@ impl State {
     fn line(
         &mut self,
         bytes: Vec<u8>,
-        charge: RetainedBytes,
         budget: &mut Budget,
-
         emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
     ) -> Result<bool, CommandFailure> {
         let line = std::str::from_utf8(bytes.strip_suffix(b"\n").unwrap_or(&bytes)).map_err(
@@ -398,14 +388,12 @@ impl State {
                 }
                 if self.run == 0 {
                     self.previous = bytes;
-                    self.previous_charge = Some(charge);
                 }
                 self.run = self.run.saturating_add(1);
                 Ok(true)
             }
             Operation::Sort { .. } => {
-                let charge = budget.charge_entry::<SortedLine>(Some(charge), 0)?;
-                self.sorted.push((bytes, charge));
+                self.sorted.push(bytes);
                 Ok(true)
             }
             Operation::Wc(_) => unreachable!(),
@@ -415,7 +403,6 @@ impl State {
     fn flush_run(
         &mut self,
         budget: &mut Budget,
-
         emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
     ) -> Result<bool, CommandFailure> {
         let Operation::Uniq {
@@ -442,7 +429,6 @@ impl State {
             }
         }
         drop(std::mem::take(&mut self.previous));
-        self.previous_charge = None;
         self.run = 0;
         Ok(true)
     }
@@ -450,7 +436,6 @@ impl State {
     fn finish(
         &mut self,
         budget: &mut Budget,
-
         emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
     ) -> Result<(), CommandFailure> {
         match self.operation {
@@ -462,7 +447,7 @@ impl State {
                 numeric,
                 unique,
             } => {
-                self.sorted.sort_by(|(left, _), (right, _)| {
+                self.sorted.sort_by(|left, right| {
                     let left = left.strip_suffix(b"\n").unwrap_or(left);
                     let right = right.strip_suffix(b"\n").unwrap_or(right);
                     let compare = if numeric {
@@ -478,7 +463,7 @@ impl State {
                     if reverse { compare.reverse() } else { compare }
                 });
                 let mut last: Option<&[u8]> = None;
-                for (line, _charge) in &self.sorted {
+                for line in &self.sorted {
                     budget.charge_step()?;
                     let line = line.strip_suffix(b"\n").unwrap_or(line);
                     if unique
@@ -612,35 +597,5 @@ fn number(line: &[u8]) -> Key<'_> {
         negative,
         whole,
         fraction,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dekopon_process::Limits;
-
-    #[test]
-    fn completed_uniq_run_drops_its_allocation_before_refunding() {
-        let mut budget = Budget::start(Limits {
-            max_value_bytes: 3,
-            ..Limits::default()
-        });
-        let mut state = State::new(Operation::Uniq {
-            count: false,
-            duplicates: false,
-            unique: false,
-        });
-        let charge = budget.charge_value_bytes(3).expect("one line fits");
-        state.previous = b"aa\n".to_vec();
-        state.previous_charge = Some(charge);
-        state.run = 1;
-        assert!(
-            state
-                .flush_run(&mut budget, &mut |_| Ok(true))
-                .expect("run emits")
-        );
-        assert_eq!(state.previous.capacity(), 0);
-        assert!(budget.charge_value_bytes(3).is_ok());
     }
 }

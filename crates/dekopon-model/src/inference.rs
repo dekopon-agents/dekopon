@@ -34,6 +34,7 @@ pub struct AttemptTiming {
     pub duration: Duration,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub enum AttemptOutcome {
     Succeeded(Option<ModelUsage>),
     Cancelled(Option<ModelUsage>),
@@ -173,7 +174,9 @@ impl InferenceError {
     }
 
     pub fn long_retry_after(&self) -> Option<Duration> {
-        retry_delay(self, StreamEnd::Read(None)).filter(|delay| *delay > MAX_RETRY_WAIT)
+        retry_delay(self, StreamEnd::Read(None))
+            .or_else(|| self.provider_failure()?.plan_reset())
+            .filter(|delay| *delay > MAX_RETRY_WAIT)
     }
 }
 

@@ -840,6 +840,7 @@ struct Timing {
     grant_progress: Option<bool>,
     indicators: Indicators,
     fetch_host: Option<String>,
+    script_timeout_ms: Option<u64>,
     steering: Option<&'static str>,
     shutdown_grace_ms: Option<u64>,
     keep_alive: Option<Value>,
@@ -882,6 +883,7 @@ fn configure_gateway_actions(
             "schedule-digest",
             "list-wakes",
             "cancel-wake",
+            "subscribe",
             "list-subscriptions",
             "cancel-subscription",
             "check-watch",
@@ -941,10 +943,6 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
         }
     }
     #[cfg(feature = "fauxlack")]
-    if let Some(settings) = &timing.subscriptions {
-        settings.configure_broker(&mut broker_document, &mut policies);
-    }
-    #[cfg(feature = "fauxlack")]
     if timing.wakes.is_some() && timing.fauxlack.is_some() {
         digests::configure_broker(
             &mut broker_document,
@@ -981,6 +979,31 @@ when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
         timing.grant_progress,
     );
     (broker_document, policies)
+}
+
+#[cfg_attr(not(feature = "fauxlack"), expect(unused_variables))]
+fn fixture_catalog(timing: &Timing) -> String {
+    let catalog = catalog_text();
+    #[cfg(feature = "fauxlack")]
+    if timing.subscriptions.is_some() {
+        return subscriptions::with_route_agent(catalog);
+    }
+    catalog
+}
+
+fn configure_limits(route: &mut Value, timing: &Timing) {
+    if let Some(max_duration) = timing.max_duration_ms {
+        route["limits"]["maxDurationMs"] = json!(max_duration);
+    }
+    if timing.spawn_provider.is_some() {
+        route["limits"]["maxCapabilityCalls"] = json!(16);
+    }
+    if let Some(timeout) = timing.script_timeout_ms {
+        route["limits"]["scriptTimeoutMs"] = json!(timeout);
+    }
+    if timing.jobs {
+        route["limits"]["backgroundJobMaxRuntimeMs"] = json!(20_000);
+    }
 }
 
 async fn boot_with(
@@ -1021,7 +1044,7 @@ async fn boot_with(
 
     write_owner_only(
         &directory.path().join("dekopon.yaml"),
-        catalog_text().as_bytes(),
+        fixture_catalog(timing).as_bytes(),
     );
     let SpawnedModel {
         endpoint,
@@ -1055,9 +1078,6 @@ async fn boot_with(
             "meters": [{"kind": "rolling", "limit": limit, "period": "5h"}]
         }}});
     }
-    if let Some(max_duration) = timing.max_duration_ms {
-        config["routes"][0]["limits"]["maxDurationMs"] = json!(max_duration);
-    }
     #[cfg(feature = "fauxlack")]
     if timing.fauxlack.is_some() {
         fauxlack::configure_gateway(&mut config, &timing.fauxlack_servers);
@@ -1084,15 +1104,10 @@ async fn boot_with(
     if timing.grant_progress.is_some() {
         config["transports"][0]["indicators"]["progress"] = json!("off");
     }
-    if timing.spawn_provider.is_some() {
-        config["routes"][0]["limits"]["maxCapabilityCalls"] = json!(16);
-    }
     if timing.only_person {
         config["transports"][0]["allowedSubjects"] = json!([MAPPED_SUBJECT]);
     }
-    if timing.jobs {
-        config["routes"][0]["limits"]["backgroundJobMaxRuntimeMs"] = json!(20_000);
-    }
+    configure_limits(&mut config["routes"][0], timing);
     timing.indicators.configure(&mut config);
     write_owner_only(
         &gateway_path,
@@ -1411,63 +1426,6 @@ async fn a_chat_message_reaches_a_provider_under_the_senders_own_principal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_persistent_route_answers_a_follow_up_with_the_exchange_before_it() {
-    let audit = Audit::exclusive().await;
-    let fixture = boot(vec![
-        final_answer("Two things broke."),
-        final_answer("The second one was the database."),
-    ])
-    .await;
-
-    let socket = fixture.socket();
-    let asked = socket.clone();
-    let first = tokio::task::spawn_blocking(move || ask(&asked, MAPPED_SUBJECT, "what broke?"))
-        .await
-        .expect("the first request completes");
-    assert_eq!(first, "Two things broke.");
-    let second = tokio::task::spawn_blocking(move || {
-        ask_in(&socket, None, MAPPED_SUBJECT, "and the second one?")
-    })
-    .await
-    .expect("the follow-up completes");
-    assert_eq!(second, "The second one was the database.");
-
-    let mut follow_up = fixture.prompt(1);
-    let (_, current) = follow_up.last_mut().expect("current user context");
-    let (payload, sample) = current
-        .rsplit_once("\n\n[gateway: time ")
-        .expect("gateway time reference follows the current payload");
-    assert!(sample.ends_with("Z]") && !sample.contains('\n'));
-    *current = payload.to_owned();
-    assert_eq!(
-        follow_up
-            .iter()
-            .map(|(role, content)| (role.as_str(), content.as_str()))
-            .collect::<Vec<_>>(),
-        vec![
-            (
-                "system",
-                "Answer in one short sentence. You have no authority of your own."
-            ),
-            (
-                "user",
-                "[gateway: authenticated participant: cpetersen]\nwhat broke?"
-            ),
-            ("assistant", "Two things broke."),
-            ("system", FIDELITY_NOTICE),
-            (
-                "user",
-                "[gateway: authenticated participant: cpetersen]\nand the second one?"
-            ),
-        ]
-    );
-
-    let _directory = fixture.shutdown().await;
-    let records = audit.broker_records().concat();
-    assert!(!records.contains("what broke"), "{records}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_thread_replays_attributed_history_across_two_principals() {
     let audit = Audit::exclusive().await;
     let fixture = boot_any_kind(vec![
@@ -1558,6 +1516,8 @@ async fn a_thread_replays_attributed_history_across_two_principals() {
         "the second participant still receives an independent broker decision: {:#?}",
         audit.records()
     );
+    let records = audit.broker_records().concat();
+    assert!(!records.contains("what broke"), "{records}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2102,68 +2062,6 @@ async fn shutdown_replies_once_to_each_local_socket_before_closing_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_second_local_message_steers_one_run_and_reaches_its_second_model_request() {
-    let audit = Audit::exclusive().await;
-    let hold = ModelHold::new();
-    let fixture = boot_streaming(
-        vec![
-            final_answer("complete draft"),
-            final_answer("Both received."),
-        ],
-        &hold,
-    )
-    .await;
-    let socket = fixture.socket();
-    let stream = UnixStream::connect(&socket).expect("first connection");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("read bound");
-    let asking = tokio::task::spawn_blocking(move || {
-        ask_lines_on(stream, MAPPED_SUBJECT, "first input", |value| {
-            value.get("reply").is_some()
-        })
-    });
-    hold.wait_until_entered().await;
-    let stream = UnixStream::connect(&socket).expect("steering connection");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("read bound");
-    let seen = tokio::task::spawn_blocking(move || {
-        ask_lines_on(stream, MAPPED_SUBJECT, "second input", |value| {
-            value["reaction"] == true
-        })
-    })
-    .await
-    .expect("steer acknowledged");
-    assert_eq!(seen, [json!({"reaction": true})]);
-    hold.release();
-    let lines = asking.await.expect("answer received");
-    let replies: Vec<_> = lines
-        .iter()
-        .filter_map(|value| value["reply"].as_str())
-        .collect();
-    assert_eq!(replies, ["Both received."]);
-    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 2);
-    let prompt = fixture.prompt(1);
-    let [.., (first, input), (assistant, draft), (user, arrival)] = prompt.as_slice() else {
-        panic!("missing messages: {prompt:?}");
-    };
-    assert_eq!(first, "user");
-    assert!(input.contains("first input"));
-    assert_eq!(assistant, "assistant");
-    assert_eq!(draft, "complete draft");
-    assert_eq!(user, "user");
-    assert!(arrival.ends_with("second input\n\n[gateway: The reply or question you just wrote has not been sent, because new input arrived first. Only the one you finish with will be. If what you wrote is still wanted, give it again in full. If the new input cancels it, leave it out.]"), "{arrival}");
-    fixture.shutdown().await;
-    assert!(
-        audit
-            .find("gateway.admission", &[("outcome", "\"steered\"")])
-            .is_some()
-    );
-    assert_eq!(audit.agent_turns(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_stop_word_cancels_the_session_running_in_that_conversation() {
     let audit = Audit::exclusive().await;
     let hold = ModelHold::new();
@@ -2550,7 +2448,7 @@ mod script_process;
 mod subscriptions;
 
 #[cfg(feature = "fauxlack")]
-fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
+fn configure_store(directory: &Path, config: &mut Value) {
     let state = directory.join("state");
     config["sessions"]["wakes"] = json!({});
     config["sessions"]["durable"] = json!({"path": state.join("state.sqlite")});
@@ -2560,23 +2458,64 @@ fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
         route["memory"] = json!({"mode": "persistent", "summaries": "off"});
     }
     fs::create_dir_all(&state).unwrap();
-    for name in [
-        "state.sqlite",
-        "state.sqlite-wal",
-        "state.sqlite-shm",
-        "wakes.jsonl.converted",
-    ] {
+}
+
+#[cfg(feature = "fauxlack")]
+fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
+    configure_store(directory, config);
+    let state = directory.join("state");
+    for name in ["state.sqlite", "state.sqlite-wal", "state.sqlite-shm"] {
         match fs::remove_file(state.join(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => panic!("reset {name}: {error}"),
         }
     }
-    let encoded = rows
-        .iter()
-        .map(|row| format!("{row}\n"))
-        .collect::<String>();
-    write_owner_only(&state.join("wakes.jsonl"), encoded.as_bytes());
+    if !rows.is_empty() {
+        seed_wakes(&state.join("state.sqlite"), rows);
+    }
+}
+
+#[cfg(feature = "fauxlack")]
+fn seed_wakes(path: &Path, rows: &[Value]) {
+    let mut chats = std::collections::BTreeMap::<String, Vec<&Value>>::new();
+    for row in rows {
+        let chat = &row["anchor"]["conversation"];
+        let key = json!([chat["container"], chat["id"], chat["thread"]]);
+        let transport = row["anchor"]["transport"].as_str().unwrap();
+        chats
+            .entry(format!("{transport}:{key}"))
+            .or_default()
+            .push(row);
+    }
+    let connection = rusqlite::Connection::open(path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE conversations (
+                key TEXT PRIMARY KEY NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot TEXT NOT NULL,
+                updated_ms INTEGER NOT NULL
+            ) STRICT;
+            CREATE TABLE retained_follows (
+                key TEXT PRIMARY KEY NOT NULL,
+                marker TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE meta (
+                name TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL
+            ) STRICT;
+            PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    for (key, wakes) in chats {
+        connection
+            .execute(
+                "INSERT INTO conversations VALUES (?1, 1, ?2, 0)",
+                [key, json!({"wakes": wakes}).to_string()],
+            )
+            .unwrap();
+    }
 }
 
 #[cfg(feature = "fauxlack")]
@@ -2599,45 +2538,11 @@ fn stored_wakes(directory: &Path) -> Vec<Value> {
                 .cloned()
                 .unwrap_or_default()
         })
-        .map(legacy_row)
         .collect();
     rows.sort_by_key(|row| row["id"].as_u64());
     rows
 }
 
-#[cfg(feature = "fauxlack")]
-fn legacy_row(row: Value) -> Value {
-    let mut legacy = row["anchor"].clone();
-    for field in ["id", "note", "nextAtMs"] {
-        legacy[field] = row[field].clone();
-    }
-    let space = legacy["subject"]
-        .as_str()
-        .is_some_and(|subject| subject.contains(":channel:"));
-    let kind = &row["kind"];
-    match kind["type"].as_str() {
-        Some("watch") => {
-            let mut watch = kind.clone();
-            watch.as_object_mut().unwrap().remove("type");
-            legacy["watch"] = watch;
-        }
-        Some("digest") => {
-            let mut watch = kind.clone();
-            watch.as_object_mut().unwrap().remove("type");
-            watch["script"] = json!(format!(
-                "# dekopon: daily-digest\n{}",
-                watch["script"].as_str().unwrap()
-            ));
-            legacy["watch"] = watch;
-        }
-        Some("subscription") => legacy["subscription"] = kind["target"].clone(),
-        _ => {}
-    }
-    if space && legacy.get("subscription").is_none() {
-        legacy["run_as"] = json!("space");
-    }
-    legacy
-}
 #[cfg(feature = "fauxlack")]
 #[path = "gateway/digests.rs"]
 mod digests;

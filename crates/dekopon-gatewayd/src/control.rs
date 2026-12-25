@@ -41,7 +41,7 @@ use crate::{
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ControlConfig {
-    bind: SocketAddr,
+    pub(crate) bind: SocketAddr,
     cert_file: PathBuf,
     key_file: PathBuf,
     issuer: String,
@@ -212,7 +212,7 @@ pub fn openapi() -> serde_json::Value {
     })
 }
 
-fn inline_schema<T: schemars::JsonSchema>() -> schemars::Schema {
+pub(crate) fn inline_schema<T: schemars::JsonSchema>() -> schemars::Schema {
     schemars::generate::SchemaSettings::draft2020_12()
         .with(|settings| settings.inline_subschemas = true)
         .into_generator()
@@ -221,13 +221,13 @@ fn inline_schema<T: schemars::JsonSchema>() -> schemars::Schema {
 
 fn settings_openapi() -> serde_json::Value {
     let response = serde_json::json!({
-        "description": "The conversation's line template and, in a Slack direct message, the owned settings table and its schema. In a Slack channel or group direct message, the room's progressDetail",
+        "description": "The conversation's line template and, in a Slack direct message, the owned settings table and its schema. In a Slack channel or group direct message, the room's progressDetail. A read also says what a reaction on an answer does there",
         "content": {"application/json": {"schema": inline_schema::<crate::settings::Reply>()}}
     });
     serde_json::json!({
         "get": {
             "operationId": "readPersonalSettings",
-            "summary": "Read the line template for the authenticated conversation and, in Slack, the room's progressDetail or the person's described settings table",
+            "summary": "Read the line template and what a reaction on an answer does for the authenticated conversation and, in Slack, the room's progressDetail or the person's described settings table",
             "security": [{"brokerAssertion": []}],
             "responses": {
                 "200": response,

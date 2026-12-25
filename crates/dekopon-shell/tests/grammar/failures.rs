@@ -1,4 +1,4 @@
-use super::{ExitCode, Limits, code, ifs::compare, output, run, run_with};
+use super::{ExitCode, code, ifs::compare, output, run};
 
 #[test]
 fn a_substitution_ends_with_the_status_its_return_or_exit_named() {
@@ -293,31 +293,19 @@ fn unset_refuses_what_it_cannot_remove_and_removes_nothing() {
 }
 
 #[test]
-fn an_unset_item_refunds_its_bytes() {
+fn setting_and_unsetting_an_item_in_a_loop_leaves_no_items() {
     let turns = |undo: &str| {
-        run_with(
-            &format!(
-                "a=(keep); i=0; while [ $i -lt 600 ]; do a[1]={}; {undo}; i=$((i+1)); a[2]=; {undo}; unset 'a[2]'; done; echo \"${{#a[@]}}\"",
-                "x".repeat(400)
-            ),
-            Limits {
-                max_value_bytes: 8 * 1024,
-                ..Limits::default()
-            },
-        )
+        run(&format!(
+            "a=(keep); i=0; while [ $i -lt 600 ]; do a[1]={}; {undo}; i=$((i+1)); a[2]=; {undo}; unset 'a[2]'; done; echo \"${{#a[@]}}\"",
+            "x".repeat(400)
+        ))
     };
     let outcome = turns("unset 'a[1]'");
     assert_eq!(outcome.output, "1", "{outcome:?}");
-    let grown = run_with(
-        &format!(
-            "a=(); i=0; while [ $i -lt 600 ]; do a+=({}); unset 'a[-1]'; i=$((i+1)); done; echo \"${{#a[@]}}\"",
-            "x".repeat(400)
-        ),
-        Limits {
-            max_value_bytes: 8 * 1024,
-            ..Limits::default()
-        },
-    );
+    let grown = run(&format!(
+        "a=(); i=0; while [ $i -lt 600 ]; do a+=({}); unset 'a[-1]'; i=$((i+1)); done; echo \"${{#a[@]}}\"",
+        "x".repeat(400)
+    ));
     assert_eq!(grown.output, "0", "{grown:?}");
 }
 

@@ -49,9 +49,7 @@ use dekopon_broker::{
 };
 pub use dekopon_broker_host::enable_test_component_memoization;
 use dekopon_broker_host::{BrokerProviderRegistry, CompiledCacheCounts};
-use dekopon_broker_protocol::{
-    Generation, GenerationOutcome, ResponseEnvelope, gateway_control::ConfigFile,
-};
+use dekopon_broker_protocol::{Generation, GenerationOutcome, gateway_control::ConfigFile};
 use dekopon_capability::EffectKind;
 use dekopon_concurrency::offload;
 use dekopon_core::{AgentId, PrincipalId, SecretDrn, bounded_problems, error_chain};
@@ -80,62 +78,7 @@ pub use socket::{SocketError, SocketGuard, current_uid};
 
 pub const HARD_MAX_PROVIDERS: usize = 64;
 
-#[derive(Debug, PartialEq, Eq)]
-struct FdBudget {
-    spools_per_invocation: usize,
-    wasm_providers: usize,
-    nominal_in_flight: usize,
-    max_concurrent_invocations: usize,
-    worst_case_in_flight: usize,
-    in_flight_saturated: bool,
-    fd_soft_limit: u64,
-    fd_hard_limit: u64,
-    fd_soft_unlimited: bool,
-    fd_hard_unlimited: bool,
-}
-
-impl FdBudget {
-    fn new(
-        spools_per_invocation: usize,
-        wasm_providers: usize,
-        max_concurrent_invocations: usize,
-        limits: rustix::process::Rlimit,
-    ) -> Self {
-        let nominal = wasm_providers.checked_mul(spools_per_invocation);
-        let worst_case = max_concurrent_invocations.checked_mul(spools_per_invocation);
-        Self {
-            spools_per_invocation,
-            wasm_providers,
-            nominal_in_flight: nominal.unwrap_or(usize::MAX),
-            max_concurrent_invocations,
-            worst_case_in_flight: worst_case.unwrap_or(usize::MAX),
-            in_flight_saturated: nominal.is_none() || worst_case.is_none(),
-            fd_soft_limit: limits.current.unwrap_or(u64::MAX),
-            fd_hard_limit: limits.maximum.unwrap_or(u64::MAX),
-            fd_soft_unlimited: limits.current.is_none(),
-            fd_hard_unlimited: limits.maximum.is_none(),
-        }
-    }
-
-    fn log(&self) {
-        tracing::info!(
-            event = "broker_fd_budget",
-            spools_per_invocation = self.spools_per_invocation,
-            wasm_providers = self.wasm_providers,
-            nominal_in_flight = self.nominal_in_flight,
-            max_concurrent_invocations = self.max_concurrent_invocations,
-            worst_case_in_flight = self.worst_case_in_flight,
-            in_flight_saturated = self.in_flight_saturated,
-            fd_soft_limit = self.fd_soft_limit,
-            fd_hard_limit = self.fd_hard_limit,
-            fd_soft_unlimited = self.fd_soft_unlimited,
-            fd_hard_unlimited = self.fd_hard_unlimited,
-            "broker.fd_budget"
-        );
-    }
-}
-
-fn raise_nofile_limit() -> rustix::process::Rlimit {
+fn raise_nofile_limit() {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
     let limits = getrlimit(Resource::Nofile);
@@ -154,7 +97,6 @@ fn raise_nofile_limit() -> rustix::process::Rlimit {
             error: &error
         );
     }
-    getrlimit(Resource::Nofile)
 }
 
 pub async fn telemetry_settings(
@@ -184,25 +126,7 @@ async fn serve<F>(
 where
     F: Future<Output = ()> + Send,
 {
-    serve_with_reload(config_path, shutdown, deadline, poll, |lock, uid| {
-        lock.map(|lock| self_reload::watch_lock(lock, uid, poll))
-    })
-    .await
-}
-
-async fn serve_with_reload<F, S, R>(
-    config_path: impl AsRef<Path>,
-    shutdown: F,
-    deadline: ShutdownDeadline,
-    poll: Duration,
-    seed: S,
-) -> Result<(), BrokerdError>
-where
-    F: Future<Output = ()> + Send,
-    S: FnOnce(Option<lock_watch::LoadedLock>, u32) -> Option<R>,
-    R: Future<Output = self_reload::BrokerStop> + Send + 'static,
-{
-    let fd_limits = raise_nofile_limit();
+    raise_nofile_limit();
     let (candidate, report) = load_candidate(config_path.as_ref(), Mode::Boot).await;
     for warning in &report.warnings {
         warning.log();
@@ -213,20 +137,9 @@ where
             return Err(BrokerdError::from_problems(report.problems));
         }
     };
-    FdBudget::new(
-        candidate.assets.as_ref().map_or(
-            dekopon_http_host::asset::AssetDirectory::default_max_live_spools(),
-            dekopon_http_host::asset::AssetDirectory::max_live_spools_per_invocation,
-        ),
-        candidate.ready.registry.manifests().len(),
-        candidate.limits.max_connections,
-        fd_limits,
-    )
-    .log();
     let uid = current_uid();
     let limits = candidate.limits;
     let socket_path = candidate.socket_path.clone();
-    let provider_lock = candidate.provider_lock.clone();
     let storage = candidate.storage.clone();
     let coordination = Arc::new(Coordination::new(
         config_path.as_ref().to_path_buf(),
@@ -241,9 +154,6 @@ where
     tracing::info!(event = "broker_started", "broker.started");
     let mut reload = tokio::task::JoinSet::new();
     reload.spawn(self_reload::poll(Arc::clone(&coordination), poll));
-    if let Some(task) = seed(provider_lock, uid) {
-        reload.spawn(task);
-    }
     let mut reload_stop = Ok(());
     let stop = async {
         tokio::select! {
@@ -1976,8 +1886,6 @@ async fn prepare(
         .into_iter()
         .filter_map(|(id, entry)| entry.github_login.map(|login| (id, login)))
         .collect();
-    validate_capability_responses(&broker, &identities, &github_logins, max_frame_bytes)
-        .map_err(|error| vec![error])?;
     let credential_access = if secrets_unchecked {
         let access = broker.credential_access_without_bindings();
         (!access.warnings.is_empty()).then_some(access)
@@ -2201,71 +2109,6 @@ impl StartupWarning {
     }
 }
 
-fn validate_capability_responses(
-    broker: &Broker,
-    identities: &BTreeMap<u32, MappedPeer>,
-    github_logins: &GithubLogins,
-    maximum: usize,
-) -> Result<(), BrokerdError> {
-    for peer in identities.values() {
-        let (capabilities, command_words, command_word_help) =
-            broker.capability_view(&peer.context);
-        let response =
-            ResponseEnvelope::capabilities(capabilities, command_words, command_word_help);
-        let length = encoded_capability_response(&response)?;
-        if length > maximum {
-            return Err(BrokerdError::CapabilityResponseTooLarge { length, maximum });
-        }
-    }
-    // Direct peers are granted almost nothing in a gateway deployment; the real capability sets are
-    // reachable only through attested sessions that can't be enumerated at startup, so the broker
-    // bounds their worst case instead.
-    let (capabilities, command_words, command_word_help) = broker.capability_ceiling();
-    let space = capabilities
-        .iter()
-        .map(|available| available.capability.id.clone())
-        .collect();
-    let retired = broker
-        .workspace_isolations(&capabilities)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|isolation| {
-            server::retired(dekopon_storage_host::RetiredWorkspace {
-                generation: "f".repeat(dekopon_storage_host::GENERATION_CHARS),
-                at: std::time::SystemTime::now(),
-                isolation,
-                empty: false,
-            })
-        })
-        .collect();
-    let response = ResponseEnvelope::chat_capabilities(
-        capabilities,
-        command_words,
-        command_word_help,
-        broker.principal_ceiling(),
-    )
-    .with_continuity_policy(broker.chat_memory().continuity_policy)
-    .with_github_login(
-        github_logins
-            .values()
-            .max_by_key(|login| login.as_str().len())
-            .cloned(),
-    )
-    .with_space(Some(space))
-    .with_retired_workspaces(retired);
-    let length = encoded_capability_response(&response)?;
-    if length > maximum {
-        return Err(BrokerdError::CapabilityCeilingTooLarge { length, maximum });
-    }
-    Ok(())
-}
-
-fn encoded_capability_response(response: &ResponseEnvelope) -> Result<usize, BrokerdError> {
-    Ok(serde_json::to_vec(response)
-        .map_err(|source| BrokerdError::CapabilityResponse { source })?
-        .len())
-}
-
 fn validate_manifest_metadata(
     registry: &BrokerProviderRegistry,
     maximum: usize,
@@ -2327,17 +2170,6 @@ pub enum BrokerdError {
     },
     #[error("broker provider metadata is {length} bytes; maximum is {maximum}")]
     ManifestMetadataTooLarge { length: usize, maximum: usize },
-    #[error("broker capability response could not be encoded")]
-    CapabilityResponse {
-        #[source]
-        source: serde_json::Error,
-    },
-    #[error("broker capability response is {length} bytes; frame maximum is {maximum}")]
-    CapabilityResponseTooLarge { length: usize, maximum: usize },
-    #[error(
-        "broker could answer a session with a {length}-byte capability response; frame maximum is {maximum}"
-    )]
-    CapabilityCeilingTooLarge { length: usize, maximum: usize },
     #[error("broker policy could not start")]
     Broker(#[source] dekopon_broker::BrokerBuildError),
     #[error("broker policy set is invalid")]

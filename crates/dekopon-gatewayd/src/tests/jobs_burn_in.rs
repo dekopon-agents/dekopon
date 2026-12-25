@@ -92,6 +92,7 @@ async fn a_third_start_runs_in_the_foreground_until_another_person_releases_a_sl
     assert_eq!(finished(&runner.jobs.list(&oa)[0]).0, JobOutcome::Killed);
     let output = tool_output_of(&runner, &models, route, b).await;
     assert!(output.lines().any(|line| line == "status=0"), "{output}");
+    assert!(notices.try_recv().is_err());
     assert_eq!(
         finished(&runner.jobs.list(&ob)[1]),
         (JobOutcome::Succeeded, ExitCode::SUCCESS)
@@ -223,12 +224,7 @@ async fn each_jobs_output_reaches_only_its_own_notice_in_its_own_conversation() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jobs_write_is_proposed_on_a_leg_attested_as_job_and_its_notice_turn_too() {
     let directory = temporary();
-    let proposal = ResponseEnvelope::command_run(
-        serde_json::from_value(
-            json!({"outcome":"proposed", "capability":"cli-probe.write", "input":{"text":"x"}}),
-        )
-        .unwrap(),
-    );
+    let proposal = invoked("cli-probe.write", json!({"text":"x"}));
     let listing = || {
         ResponseEnvelope::capabilities(
             vec![capability("cli-probe.write")],
@@ -311,7 +307,12 @@ async fn a_jobs_write_is_proposed_on_a_leg_attested_as_job_and_its_notice_turn_t
 async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_job_gets_a_fresh_one()
  {
     let directory = temporary();
-    let mut responses = vec![probe_listing(), probe_listing()];
+    let mut responses = vec![
+        probe_listing(),
+        upper_proposal("turn"),
+        ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+        probe_listing(),
+    ];
     for text in ["a", "b"] {
         responses.extend([
             upper_proposal(text),
@@ -332,7 +333,7 @@ async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_j
         super::jobs_e2e::host_stub_broker(directory.path(), responses).await;
     let models = ModelScript::new([
         script_call(
-            "h() { sleep 1; probe upper --text c; probe upper --text d; }\ng() { probe upper --text a; probe upper --text b; h &\nwait; }\ng &",
+            "probe upper --text turn\nh() { sleep 1; probe upper --text c; probe upper --text d; }\ng() { probe upper --text a; probe upper --text b; h &\nwait; }\ng &",
         ),
         answer("started"),
         script_call("probe upper --text e &"),
@@ -343,7 +344,7 @@ async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_j
     let inbound = message("start");
     let owner = JobOwner::of(&inbound);
     let mut route = job_route(Duration::from_secs(5), Duration::from_secs(10));
-    route.limits.max_capability_calls = 3;
+    route.limits.max_capability_calls = 4;
     tool_output_of(&runner, &models, route.clone(), inbound.clone()).await;
     notices_until(&mut notices, 1, Duration::from_secs(3)).await;
     let rows = settled(&runner.jobs, &owner, Duration::from_secs(3)).await;
@@ -362,7 +363,7 @@ async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_j
         .collect();
     assert_eq!(
         first,
-        ["a", "b", "c"].map(|text| vec![
+        ["turn", "a", "b", "c"].map(|text| vec![
             Arg::Text("upper".to_owned()),
             Arg::Text("--text".to_owned()),
             Arg::Text(text.to_owned())

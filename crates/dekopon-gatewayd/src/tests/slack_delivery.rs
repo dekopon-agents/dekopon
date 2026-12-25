@@ -456,6 +456,7 @@ async fn a_lost_question_is_quoted_only_to_a_turn_that_shares_its_history() {
                 thread_ts: "1700000000.000001".into(),
                 message_ts: "1700000000.000002".into(),
                 initiator_user_id: "U9XYZ".into(),
+                initiator_team_id: "T0123ABC".to_owned(),
                 conversation_id: first.conversation.key(),
             });
             let mut second = owned_slack_message("second question", false);

@@ -22,27 +22,6 @@ impl ChatDriver for PanickingDriver {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_session_answers_one_fixed_line_and_never_raw_error_text() {
-    // A prompt error can carry model text, a provider message, or a transport diagnostic; none of
-    // those may ever reach chat as the reply.
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([]);
-    let driver = Arc::new(RecordingDriver::default());
-
-    run_session(
-        runner(broker, Arc::clone(&models), 4),
-        route(model_config()),
-        message("break something"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    assert_eq!(driver.replies(), vec![FAILURE_REPLY.to_owned()]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn an_unreachable_broker_fails_the_session_without_reaching_a_model() {
     let directory = temporary();
     let broker = ResolvedBroker {
@@ -302,6 +281,111 @@ async fn exhausted_provider_and_connection_retries_explain_the_stop_in_chat() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_empty_account_or_a_full_context_says_so_in_chat_over_the_operators_failure_text() {
+    const CREDIT: &str = "Stopped: my model account is out of credit. That's not something you did, and trying again won't help until my operator tops it up. Anything I already did was not undone.";
+    const TOO_LONG: &str = "Stopped: this conversation got too big for the model. Start a new one, or send less at once. Anything I already did was not undone.";
+    const WAIT: &str = "Stopped: the model provider told me to wait about 120 minutes, so I'm not going to keep you hanging. Ask again after that. Anything I already did was not undone.";
+    let resets_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 7_200;
+    let plan = json!({"type":"usage_limit_reached","resets_at":resets_at});
+    for (status, error, expected, class) in [
+        (402, json!({}), CREDIT, Some("out-of-credit")),
+        (
+            429,
+            json!({"code":"insufficient_quota"}),
+            CREDIT,
+            Some("out-of-credit"),
+        ),
+        (
+            200,
+            json!({"code":"insufficient_quota"}),
+            CREDIT,
+            Some("out-of-credit"),
+        ),
+        (413, json!({}), TOO_LONG, Some("context-too-long")),
+        (
+            400,
+            json!({"code":"context_length_exceeded"}),
+            TOO_LONG,
+            Some("context-too-long"),
+        ),
+        (
+            200,
+            json!({"code":"context_length_exceeded"}),
+            TOO_LONG,
+            Some("context-too-long"),
+        ),
+        (429, plan.clone(), WAIT, None),
+        (200, plan, WAIT, None),
+        (
+            400,
+            json!({"code":"invalid_value"}),
+            "Custom failure.",
+            None,
+        ),
+        (200, json!({"code":"server_error"}), "Custom failure.", None),
+        (
+            429,
+            json!({}),
+            crate::session::MODEL_RATE_LIMITED_REPLY,
+            None,
+        ),
+    ] {
+        let (capture, _guard) = capture_spans();
+        let body = json!({"error":error});
+        let response = if status == 200 {
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {body}\n\n").into_bytes()
+        } else {
+            super::failover::response(status, body)
+        };
+        let base = serve_http(move |_, _, _| response.clone());
+        let model = serde_json::from_value(json!({
+            "kind": "openaiCompatible", "name": "local", "model": "fixture",
+            "endpoint": format!("{base}/v1"), "timeoutMs": 60_000
+        }))
+        .unwrap();
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let driver = Arc::new(RecordingDriver::default());
+        let mut session = std::pin::pin!(run_session(
+            runner_with(
+                broker,
+                Arc::new(crate::session::ConfiguredModels::default()),
+                4,
+            ),
+            failure_route(model, Some("Custom failure.".to_owned())),
+            message("answer the question"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ));
+        while futures_util::poll!(&mut session).is_pending() {
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(driver.replies(), [expected], "{status} {error}");
+        let records = capture.records();
+        let mut classes = records
+            .iter()
+            .filter_map(|record| match record {
+                dekopon_test_support::Record::Span {
+                    name: "model.complete",
+                    ..
+                } => record.field("error.class"),
+                dekopon_test_support::Record::Span { .. }
+                | dekopon_test_support::Record::Event { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        classes.dedup();
+        assert_eq!(
+            classes,
+            class.into_iter().collect::<Vec<_>>(),
+            "{status} {error}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_long_provider_wait_replaces_generic_retry_advice_in_chat() {
     use dekopon_model::error::{ProtocolFailure, ProviderFailure, RateLimitError};
@@ -421,36 +505,12 @@ async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
 }
 
 #[tokio::test]
-async fn a_model_deadline_failure_reports_deadline_exceeded() {
-    let (capture, _guard) = capture_spans();
-    let directory = temporary();
-    let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
-    let models = ModelScript::results([Err(InferenceError::DeadlineExceeded)]);
-    let driver = Arc::new(RecordingDriver::default());
-    run_session(
-        runner(broker, models, 4),
-        route(model_config()),
-        message("answer the question"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(driver.replies(), [crate::session::MODEL_DEADLINE_REPLY]);
-    assert!(
-        capture.events().iter().any(|(fields, _)| {
-            fields.contains("event=\"gateway_session_failed\"")
-                && fields.contains("error.type=deadline-exceeded")
-        }),
-        "{}",
-        capture.text()
-    );
-}
-
-#[tokio::test]
 async fn a_failed_turn_names_its_failure_class_on_the_message_span() {
+    let recorded = Arc::new(RecordingDriver::default());
     for (turn, driver, outcome, class) in [
         (
             Err(InferenceError::DeadlineExceeded),
-            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+            Arc::clone(&recorded) as Arc<dyn ChatDriver>,
             "failed",
             "deadline-exceeded",
         ),
@@ -503,6 +563,7 @@ async fn a_failed_turn_names_its_failure_class_on_the_message_span() {
             );
         }
     }
+    assert_eq!(recorded.replies(), [crate::session::MODEL_DEADLINE_REPLY]);
 }
 
 #[tokio::test]

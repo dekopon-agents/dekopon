@@ -6,15 +6,16 @@ use std::{
     time::Duration,
 };
 
-use crate::script_process::worker::Printer;
+use crate::script_process::worker::Control;
 use crate::window::{Counts, Window, ceiling};
 use dekopon_concurrency::{Mutex, MutexGuard};
 use dekopon_core::spool::{CopyStatus, Receipt};
 use dekopon_core::tool_output::{Form, Keep, Strategy, Text, Unit};
-use dekopon_process::{JobId, LimitExceeded, Limits, RetainedBytes, TreeContext};
+use dekopon_process::{JobAssets, JobId, LimitExceeded, Limits, TreeContext};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug)]
-enum Audience {
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(crate) enum Audience {
     Model,
     Internal,
     Child,
@@ -22,10 +23,10 @@ enum Audience {
 
 #[derive(Debug)]
 pub struct Budget {
-    audience: Audience,
+    pub(crate) audience: Audience,
     pub(crate) limits: Limits,
     tree: TreeContext,
-    printer: Option<Printer>,
+    gateway: Option<Arc<Control>>,
 }
 
 impl Budget {
@@ -48,22 +49,21 @@ impl Budget {
             audience: Audience::Model,
             limits,
             tree,
-            printer: None,
+            gateway: None,
         }
     }
 
-    pub(crate) fn printing_to(mut self, printer: Printer) -> Self {
-        self.printer = Some(printer);
+    pub(crate) fn through(mut self, gateway: Arc<Control>) -> Self {
+        self.gateway = Some(gateway);
         self
     }
 
-    pub(crate) fn internal(mut self) -> Self {
-        self.audience = Audience::Internal;
-        self
+    pub(crate) fn gateway(&self) -> Option<&Arc<Control>> {
+        self.gateway.as_ref()
     }
 
-    pub(crate) fn child(mut self) -> Self {
-        self.audience = Audience::Child;
+    pub(crate) fn read_by(mut self, audience: Audience) -> Self {
+        self.audience = audience;
         self
     }
 
@@ -77,12 +77,25 @@ impl Budget {
 
     pub(crate) fn output(&self) -> OutputBuffer {
         let mut output = OutputBuffer::new(&self.limits);
-        output.printer = self.printer.clone();
         match self.audience {
             Audience::Child => output.child = Some(ChildOutput::default()),
             Audience::Model | Audience::Internal => {
                 output = output.spooling(self.strategy().cloned())
             }
+        }
+        if let Some(gateway) = &self.gateway {
+            output.copy = Spill::Disabled;
+            output.gateway = Some(Arc::clone(gateway));
+        }
+        output
+    }
+
+    // The gateway shows what a job prints while it runs, so a job's process keeps none of it back.
+    pub(crate) fn job_output(&self, progress: JobProgress) -> OutputBuffer {
+        let mut output = OutputBuffer::for_job(&self.limits, progress);
+        if let Some(gateway) = &self.gateway {
+            output.copy = Spill::Disabled;
+            output.gateway = Some(Arc::clone(gateway));
         }
         output
     }
@@ -103,29 +116,19 @@ impl Budget {
             audience: self.audience,
             limits: self.limits,
             tree: self.tree.clone(),
-            printer: None,
+            gateway: self.gateway.clone(),
         }
+    }
+
+    pub(crate) fn for_job(&self, assets: JobAssets) -> Self {
+        let mut job = self.fork().read_by(Audience::Model);
+        job.tree.job_assets = Some(assets);
+        job
     }
 
     pub fn charge_step(&mut self) -> Result<(), LimitExceeded> {
         self.tree.charge_step()?;
         self.check_deadline()
-    }
-
-    pub fn charge_value_bytes(&self, bytes: u64) -> Result<RetainedBytes, LimitExceeded> {
-        self.tree.retain(bytes)
-    }
-
-    pub fn charge_entry<T>(
-        &self,
-        charge: Option<RetainedBytes>,
-        bytes: u64,
-    ) -> Result<RetainedBytes, LimitExceeded> {
-        let bytes = bytes.saturating_add(size_of::<T>() as u64);
-        match charge {
-            Some(mut charge) => charge.grow(bytes).map(|()| charge),
-            None => self.charge_value_bytes(bytes),
-        }
     }
 
     pub fn check_deadline(&self) -> Result<(), LimitExceeded> {
@@ -154,16 +157,6 @@ impl Budget {
     pub fn steps(&self) -> u64 {
         self.tree.steps()
     }
-
-    #[must_use]
-    pub fn value_bytes(&self) -> u64 {
-        self.tree.value_bytes()
-    }
-
-    #[must_use]
-    pub fn max_value_bytes(&self) -> u64 {
-        self.tree.limits().max_value_bytes
-    }
 }
 
 const MAX_STOPPED_CALL_BYTES: usize = 1024;
@@ -182,8 +175,20 @@ pub struct OutputBuffer {
     pending_truncated: bool,
     whole: Option<Arc<Mutex<Capture>>>,
     copy: Spill,
+    previewed: usize,
     child: Option<ChildOutput>,
-    printer: Option<Printer>,
+    gateway: Option<Arc<Control>>,
+}
+
+// What a script's process did to its output, for the gateway to do to its own.
+#[derive(Deserialize, Serialize)]
+pub(crate) enum Printed {
+    Bytes(#[serde(with = "crate::script_process::bytes")] Vec<u8>),
+    Omitted(Counts),
+    Preview(JobId),
+    ShowPreviews,
+    Reserve(usize),
+    Stopped(String),
 }
 
 #[derive(Debug, Default)]
@@ -226,7 +231,6 @@ struct JobPreview {
     at: usize,
     id: JobId,
     result: Arc<crate::JobResult>,
-    _charge: RetainedBytes,
 }
 
 // Held in memory until the output passes the spool size, so a short result never opens a file.
@@ -537,7 +541,11 @@ fn shared(capture: Capture) -> Arc<Mutex<Capture>> {
 }
 
 impl JobProgress {
-    pub(crate) fn new(strategy: Arc<Strategy>) -> Self {
+    pub(crate) fn for_job(tree: &TreeContext, limits: &Limits) -> Self {
+        let strategy = tree
+            .tool_output
+            .clone()
+            .unwrap_or_else(|| Arc::new(byte_strategy(limits.max_output_bytes)));
         Self(shared(Capture::new(strategy)))
     }
 
@@ -580,8 +588,9 @@ impl OutputBuffer {
             pending_truncated: false,
             whole: None,
             copy: Spill::Held,
+            previewed: 0,
             child: None,
-            printer: None,
+            gateway: None,
         }
     }
 
@@ -607,7 +616,17 @@ impl OutputBuffer {
         }
     }
 
+    fn relay(&self, printed: impl FnOnce() -> Printed) {
+        if let Some(gateway) = &self.gateway {
+            gateway.print(printed());
+        }
+    }
+
     pub(crate) fn capture(&mut self, bytes: &[u8]) -> bool {
+        if self.child.is_none() && self.whole.is_none() {
+            return false;
+        }
+        self.relay_bytes(bytes);
         if let Some(child) = &mut self.child {
             child.push(bytes);
         } else if let Some(whole) = &self.whole {
@@ -616,13 +635,12 @@ impl OutputBuffer {
             if capture.bound.is_some() && !capture.gap {
                 self.copy.spill(capture, bytes, rest);
             }
-        } else {
-            return false;
         }
         true
     }
 
     pub(crate) fn omitted(&mut self, omitted: Counts) {
+        self.relay(|| Printed::Omitted(omitted));
         if let Some(child) = &mut self.child {
             child.dropped = child.dropped.saturating_add(omitted.bytes);
         }
@@ -650,27 +668,39 @@ impl OutputBuffer {
         &mut self,
         id: JobId,
         result: &Arc<crate::JobResult>,
-        budget: &Budget,
-    ) -> Result<Option<usize>, LimitExceeded> {
-        let Some(capture) = &mut self.whole else {
-            return Ok(None);
-        };
-        let mut capture = capture.lock();
-        if capture.bound.is_some() || result.output.receipt.bytes == 0 {
-            return Ok(None);
+    ) -> Option<usize> {
+        if self.whole.as_ref()?.lock().bound.is_some() || result.output.receipt.bytes == 0 {
+            return None;
         }
-        let bytes = result.output.retained_bytes();
-        let at = capture.head.len();
-        capture.previews.push(JobPreview {
-            at,
-            id,
-            result: Arc::clone(result),
-            _charge: budget.charge_value_bytes(bytes as u64)?,
-        });
-        Ok(Some(bytes))
+        // Each preview keeps its job's result in the gateway until the script ends.
+        if self.previewed == crate::FINISHED_JOBS {
+            self.show_previews();
+            return None;
+        }
+        self.previewed += 1;
+        self.push_preview(id, Arc::clone(result));
+        Some(result.output.retained_bytes())
+    }
+
+    // A result printed whole is fitted to the room left, which counts only what is already shown.
+    pub(crate) fn show_previews(&mut self) {
+        self.relay(|| Printed::ShowPreviews);
+        if let Some(whole) = &self.whole {
+            whole.lock().expand_previews();
+        }
+    }
+
+    pub(crate) fn push_preview(&mut self, id: JobId, result: Arc<crate::JobResult>) {
+        self.relay(|| Printed::Preview(id));
+        if let Some(whole) = &self.whole {
+            let mut capture = whole.lock();
+            let at = capture.head.len();
+            capture.previews.push(JobPreview { at, id, result });
+        }
     }
 
     pub(crate) fn fit_job_metadata(&mut self, bytes: usize) {
+        self.relay(|| Printed::Reserve(bytes));
         if let Some(capture) = &mut self.whole {
             let mut capture = capture.lock();
             if capture.total.bytes == 0 {
@@ -729,7 +759,7 @@ impl OutputBuffer {
     }
 
     pub(crate) fn show_fragment(&mut self, fragment: &str) {
-        self.print(fragment);
+        self.relay_bytes(fragment.as_bytes());
         for (index, part) in fragment.split('\n').enumerate() {
             if index != 0 {
                 self.flush_pending();
@@ -751,8 +781,14 @@ impl OutputBuffer {
     pub fn push_block(&mut self, block: &str) {
         self.push_fragment(block);
         if !self.capture(b"\n") {
-            self.print("\n");
+            self.relay_bytes(b"\n");
             self.flush_pending();
+        }
+    }
+
+    pub(crate) fn hold_closing(&self) {
+        if let Some(gateway) = &self.gateway {
+            gateway.hold_closing();
         }
     }
 
@@ -769,18 +805,24 @@ impl OutputBuffer {
             self.push_block("");
         }
         self.push_block(&calls.join("\n"));
+        let stopped = calls
+            .iter()
+            .map(|call| clamp_line(call, MAX_STOPPED_CALL_BYTES))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.keep_stopped(stopped);
+    }
+
+    pub(crate) fn keep_stopped(&mut self, stopped: String) {
+        self.relay(|| Printed::Stopped(stopped.clone()));
         if let Some(whole) = &self.whole {
-            whole.lock().stopped = calls
-                .iter()
-                .map(|call| clamp_line(call, MAX_STOPPED_CALL_BYTES))
-                .collect::<Vec<_>>()
-                .join("\n");
+            whole.lock().stopped = stopped;
         }
     }
 
-    fn print(&self, text: &str) {
-        if let Some(printer) = &self.printer {
-            printer.print(text);
+    fn relay_bytes(&self, bytes: &[u8]) {
+        for part in crate::script_process::bytes::parts(bytes) {
+            self.relay(|| Printed::Bytes(part.to_vec()));
         }
     }
 
@@ -918,7 +960,7 @@ pub struct WholeOutput {
     window: Window,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Kept {
     Nowhere,
     Spooled { id: String },
@@ -933,6 +975,15 @@ pub(crate) fn path(receipt: &Receipt) -> Option<String> {
 }
 
 impl WholeOutput {
+    pub(crate) fn of_copy(file: File, kept: u64) -> Self {
+        Self {
+            copy: Spill::Spilled(SpoolCopy { file, kept }),
+            bytes: kept,
+            lines: 0,
+            window: Window::new(Arc::default(), Counts::default(), Unit::Bytes, &[], &[]),
+        }
+    }
+
     #[must_use]
     pub fn copy(&self) -> Option<(&File, u64)> {
         match &self.copy {
@@ -1056,24 +1107,6 @@ mod tests {
         );
         assert_eq!(budget.steps(), 0);
         assert_eq!(budget.capability_calls(), 1);
-    }
-
-    #[test]
-    fn retained_bytes_are_shared_and_refunded_on_drop() {
-        let first = Budget::start(Limits {
-            max_value_bytes: 10,
-            ..Limits::default()
-        });
-        let second = Budget::start_tree(Limits::default(), first.tree.clone());
-        let retained = first.charge_value_bytes(6).expect("fits");
-        assert!(matches!(
-            second.charge_value_bytes(6),
-            Err(LimitExceeded::ValueBytes { maximum: 10 })
-        ));
-        assert_eq!(second.value_bytes(), 6);
-        drop(retained);
-        assert_eq!(second.value_bytes(), 0);
-        assert!(second.charge_value_bytes(6).is_ok());
     }
 
     #[test]
@@ -1547,5 +1580,41 @@ mod tests {
             assert_eq!(buffer.render(), "é\n12/7/3/3/6/2/lines\n🙂");
             assert!(buffer.take_whole().unwrap().copy().is_none());
         }
+    }
+
+    #[test]
+    fn a_script_keeps_the_results_of_no_more_jobs_than_the_gateway_does() {
+        use dekopon_core::spool::{CopyStatus, Receipt};
+        let mut buffer = spooling();
+        let result = std::sync::Arc::new(crate::JobResult {
+            outcome: dekopon_process::JobOutcome::Succeeded,
+            exit: dekopon_process::ExitCode::SUCCESS,
+            output: crate::JobOutput::inline(
+                "said".to_owned(),
+                Receipt {
+                    bytes: 5,
+                    lines: 1,
+                    copy: CopyStatus::NotKept {
+                        reason: "inline".to_owned(),
+                    },
+                },
+                None,
+            ),
+            assets: Vec::new(),
+            asset_errors: Vec::new(),
+        });
+        let mut ids = (1..).map(dekopon_process::JobId::new);
+        for id in ids.by_ref().take(crate::FINISHED_JOBS) {
+            assert!(buffer.reserve_preview(id, &result).is_some());
+        }
+        assert_eq!(
+            std::sync::Arc::strong_count(&result),
+            1 + crate::FINISHED_JOBS
+        );
+        for id in ids.take(2) {
+            assert_eq!(buffer.reserve_preview(id, &result), None);
+            assert_eq!(std::sync::Arc::strong_count(&result), 1);
+        }
+        assert_eq!(buffer.render(), ["said"; crate::FINISHED_JOBS].join("\n"));
     }
 }

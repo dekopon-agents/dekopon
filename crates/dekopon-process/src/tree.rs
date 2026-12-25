@@ -1,8 +1,10 @@
 use std::{
     fmt,
+    num::NonZeroU64,
+    os::fd::OwnedFd,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
     task::Poll,
@@ -10,6 +12,7 @@ use std::{
 };
 
 use crate::{CancelSignal, LimitExceeded, Limits, ShellThreads, UsageMeter};
+use dekopon_concurrency::{AsyncMutex, Backpressure};
 use serde::{Deserialize, Serialize};
 use tokio::time::Sleep;
 
@@ -47,6 +50,11 @@ impl CallBudget {
     }
 
     #[must_use]
+    pub fn left(&self) -> u32 {
+        self.maximum.saturating_sub(self.used())
+    }
+
+    #[must_use]
     pub fn is_spent(&self) -> bool {
         self.used() >= self.maximum
     }
@@ -67,8 +75,14 @@ impl CallBudget {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum AssetChange {
+    Attached(u64),
+    Removed(u64),
+}
+
 #[derive(Clone, Debug)]
-pub struct JobAssets(Arc<dekopon_concurrency::Mutex<Vec<u64>>>);
+pub struct JobAssets(Arc<dekopon_concurrency::Mutex<Vec<AssetChange>>>);
 
 impl Default for JobAssets {
     fn default() -> Self {
@@ -81,19 +95,71 @@ impl Default for JobAssets {
 
 impl JobAssets {
     pub fn record(&self, id: u64) {
-        self.0.lock().push(id);
+        self.0.lock().push(AssetChange::Attached(id));
     }
 
     pub fn remove(&self, id: u64) {
-        self.0.lock().retain(|number| *number != id);
+        self.0.lock().push(AssetChange::Removed(id));
+    }
+
+    pub fn take_changes(&self) -> Vec<AssetChange> {
+        std::mem::take(&mut *self.0.lock())
+    }
+
+    pub fn apply(&self, changes: Vec<AssetChange>) {
+        self.0.lock().extend(changes);
     }
 
     pub fn take(&self) -> Vec<u64> {
-        std::mem::take(&mut *self.0.lock())
+        let mut attached = Vec::new();
+        for change in self.take_changes() {
+            match change {
+                AssetChange::Attached(id) => attached.push(id),
+                AssetChange::Removed(id) => attached.retain(|number| *number != id),
+            }
+        }
+        attached
     }
 }
 
-pub type Lender = Box<dyn Fn(u64) -> Option<u64> + Send + Sync>;
+pub type Lender = Box<dyn Fn(Shortfall<'_>) -> bool + Send + Sync>;
+
+pub struct Shortfall<'a> {
+    allowance: &'a Allowance,
+    amount: u64,
+}
+
+impl Shortfall<'_> {
+    // Another thread's loan can have covered this one while it waited to ask.
+    pub fn now(&self) -> Option<NonZeroU64> {
+        let free = self.allowance.maximum.saturating_sub(self.allowance.used());
+        NonZeroU64::new(self.amount.saturating_sub(free))
+    }
+
+    pub fn give(&self, granted: u64) {
+        self.allowance.give(granted);
+    }
+}
+
+// Why a script must end, told to it by whoever runs it. The first reason stands.
+#[derive(Clone, Debug, Default)]
+pub struct StopNotice(Arc<OnceLock<LimitExceeded>>);
+
+impl StopNotice {
+    pub fn give(&self, reason: LimitExceeded) {
+        self.0.get_or_init(|| reason);
+    }
+
+    fn given(&self) -> Option<LimitExceeded> {
+        self.0.get().copied()
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ScriptEnd {
+    Timer(Arc<Pin<Box<Sleep>>>),
+    Notice(StopNotice),
+}
 
 struct Allowance {
     used: AtomicU64,
@@ -142,11 +208,15 @@ impl Allowance {
                     used.checked_add(amount)
                         .filter(|next| *next <= self.maximum)
                 });
-            let Err(used) = taken else { return true };
-            let short = amount.saturating_sub(self.maximum.saturating_sub(used));
-            match self.lender.as_ref().and_then(|lend| lend(short)) {
-                Some(granted) => self.give(granted),
-                None => return false,
+            if taken.is_ok() {
+                return true;
+            }
+            let shortfall = Shortfall {
+                allowance: self,
+                amount,
+            };
+            if !self.lender.as_ref().is_some_and(|lend| lend(shortfall)) {
+                return false;
             }
         }
     }
@@ -174,66 +244,24 @@ impl Allowance {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-pub struct Unused {
-    pub steps: u64,
-    pub value_bytes: u64,
-}
+// A write end of the socket to the process a script runs in. A script that one of its commands'
+// providers starts joins that process through it.
+#[derive(Clone, Debug)]
+pub struct ProcessLink(pub Arc<AsyncMutex<OwnedFd, Backpressure>>);
 
 #[derive(Clone, Debug)]
 pub struct TreeContext {
     cancel: Vec<CancelSignal>,
-    cancel_deadline: Option<Arc<Pin<Box<Sleep>>>>,
+    script_end: Option<ScriptEnd>,
     deadline: Instant,
     calls: CallBudget,
     steps: Arc<Allowance>,
-    retained: Arc<Allowance>,
     limits: Limits,
     threads: ShellThreads,
     usage: UsageMeter,
     pub job_assets: Option<JobAssets>,
     pub tool_output: Option<Arc<dekopon_core::tool_output::Strategy>>,
-}
-
-#[derive(Debug)]
-#[must_use]
-pub struct RetainedBytes {
-    allowance: Arc<Allowance>,
-    bytes: u64,
-}
-
-impl RetainedBytes {
-    pub fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    pub fn shrink(&mut self, bytes: u64) {
-        debug_assert!(bytes <= self.bytes);
-        self.bytes -= bytes;
-        self.allowance.give(bytes);
-    }
-
-    pub fn grow(&mut self, bytes: u64) -> Result<(), LimitExceeded> {
-        if !self.allowance.take(bytes) {
-            return Err(LimitExceeded::ValueBytes {
-                maximum: self.allowance.maximum,
-            });
-        }
-        self.bytes += bytes;
-        Ok(())
-    }
-
-    pub fn lend(&mut self, short: u64, batch: u64) -> Option<u64> {
-        let granted = self.allowance.lend(short, batch)?;
-        self.bytes += granted;
-        Some(granted)
-    }
-}
-
-impl Drop for RetainedBytes {
-    fn drop(&mut self) {
-        self.allowance.give(self.bytes);
-    }
+    pub process: Option<ProcessLink>,
 }
 
 impl TreeContext {
@@ -242,31 +270,27 @@ impl TreeContext {
         let started = Instant::now();
         Self {
             cancel: Vec::new(),
-            cancel_deadline: None,
+            script_end: None,
             deadline: started.checked_add(limits.timeout).unwrap_or(started),
             calls,
             steps: Allowance::own(limits.max_steps),
-            retained: Allowance::own(limits.max_value_bytes),
             limits,
             threads,
             usage: UsageMeter::default(),
             job_assets: None,
             tool_output: None,
+            process: None,
         }
     }
 
     #[must_use]
-    pub fn borrowing(mut self, steps: Lender, value_bytes: Lender) -> Self {
+    pub fn borrowing(mut self, steps: Lender) -> Self {
         self.steps = Allowance::borrowed(self.limits.max_steps, steps);
-        self.retained = Allowance::borrowed(self.limits.max_value_bytes, value_bytes);
         self
     }
 
-    pub fn take_unused(&self) -> Unused {
-        Unused {
-            steps: self.steps.take_unused(),
-            value_bytes: self.retained.take_unused(),
-        }
+    pub fn take_unused_steps(&self) -> u64 {
+        self.steps.take_unused()
     }
 
     pub fn lend_steps(&self, short: u64, batch: u64) -> Option<u64> {
@@ -309,12 +333,20 @@ impl TreeContext {
     }
 
     pub fn with_script_timer(mut self, timer: Option<Pin<Box<Sleep>>>) -> Self {
-        self.cancel_deadline = timer.map(Arc::new);
+        self.script_end = timer.map(|timer| ScriptEnd::Timer(Arc::new(timer)));
+        self
+    }
+
+    pub fn ending_after(mut self, remaining: Duration, or_at: StopNotice) -> Self {
+        let now = Instant::now();
+        self.deadline = now.checked_add(remaining).unwrap_or(now);
+        self.script_end = Some(ScriptEnd::Notice(or_at));
         self
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel.iter().any(CancelSignal::is_cancelled)
+            || self.script_ended() == Some(LimitExceeded::Cancelled)
     }
 
     pub async fn cancelled(&self) {
@@ -340,10 +372,8 @@ impl TreeContext {
         if self.is_cancelled() {
             return Err(LimitExceeded::Cancelled);
         }
-        if self.script_timer_elapsed() {
-            return Err(LimitExceeded::Deadline {
-                timeout_ms: self.limits.timeout.as_millis(),
-            });
+        if let Some(limit) = self.script_ended() {
+            return Err(limit);
         }
         if self.steps.take(1) {
             Ok(())
@@ -354,21 +384,8 @@ impl TreeContext {
         }
     }
 
-    pub fn retain(&self, bytes: u64) -> Result<RetainedBytes, LimitExceeded> {
-        let mut retained = RetainedBytes {
-            allowance: Arc::clone(&self.retained),
-            bytes: 0,
-        };
-        retained.grow(bytes)?;
-        Ok(retained)
-    }
-
     pub fn steps(&self) -> u64 {
         self.steps.used()
-    }
-
-    pub fn value_bytes(&self) -> u64 {
-        self.retained.used()
     }
 
     pub fn check_active(&self) -> Result<(), LimitExceeded> {
@@ -379,19 +396,26 @@ impl TreeContext {
     }
 
     pub fn check_deadline(&self) -> Result<(), LimitExceeded> {
-        if Instant::now() >= self.deadline || self.script_timer_elapsed() {
-            Err(LimitExceeded::Deadline {
-                timeout_ms: self.limits.timeout.as_millis(),
-            })
-        } else {
-            Ok(())
+        if let Some(limit) = self.script_ended() {
+            return Err(limit);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(self.past_deadline());
+        }
+        Ok(())
+    }
+
+    fn past_deadline(&self) -> LimitExceeded {
+        LimitExceeded::Deadline {
+            timeout_ms: self.limits.timeout.as_millis(),
         }
     }
 
-    fn script_timer_elapsed(&self) -> bool {
-        self.cancel_deadline
-            .as_ref()
-            .is_some_and(|timer| timer.is_elapsed())
+    fn script_ended(&self) -> Option<LimitExceeded> {
+        match self.script_end.as_ref()? {
+            ScriptEnd::Timer(timer) => timer.is_elapsed().then(|| self.past_deadline()),
+            ScriptEnd::Notice(notice) => notice.given(),
+        }
     }
 
     #[must_use]
@@ -402,13 +426,15 @@ impl TreeContext {
     #[must_use]
     pub fn remaining(&self) -> Duration {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
-        self.cancel_deadline.as_ref().map_or(remaining, |timer| {
-            remaining.min(
+        match &self.script_end {
+            Some(ScriptEnd::Timer(timer)) => remaining.min(
                 timer
                     .deadline()
                     .saturating_duration_since(tokio::time::Instant::now()),
-            )
-        })
+            ),
+            Some(ScriptEnd::Notice(notice)) if notice.given().is_some() => Duration::ZERO,
+            Some(ScriptEnd::Notice(_)) | None => remaining,
+        }
     }
 
     #[must_use]

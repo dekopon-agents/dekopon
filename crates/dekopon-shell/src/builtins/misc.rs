@@ -8,7 +8,11 @@ use std::{
 use serde_json::Value;
 
 use super::{BuiltinContext, CommandFailure, CommandResult, unsupported_flag};
-use crate::{interp::telemetry::StageObservation, limits::Budget};
+use crate::{
+    CapabilityInvoker,
+    interp::{reads_workspace, telemetry::StageObservation},
+    limits::Budget,
+};
 
 pub(super) const ECHO_HELP: &str = "-n -e -E";
 
@@ -184,7 +188,6 @@ fn escape<'a>(
 pub(crate) fn printf(
     budget: &mut crate::limits::Budget,
     arguments: &mut [String],
-    expanded: &mut Vec<dekopon_process::RetainedBytes>,
 ) -> Result<CommandResult, CommandFailure> {
     let arguments = match arguments {
         [first, rest @ ..] if first == "--" => rest,
@@ -200,29 +203,22 @@ pub(crate) fn printf(
     {
         budget.charge_step()?;
         let (tail, _) = format_pass(suffix, &[])?;
-        crate::interp::retain_bytes(budget, (text.len() + tail.len()) as u64, expanded)?;
         let mut output = std::mem::take(text);
         output.push_str(&tail);
-        let mut result = CommandResult::value(Value::String(output)).without_newline();
-        result.retained = std::mem::take(expanded);
-        return Ok(result);
+        return Ok(CommandResult::value(Value::String(output)).without_newline());
     }
     let mut output = String::new();
-    let mut charges = Vec::new();
     let mut remaining = &values[..];
     loop {
         budget.charge_step()?;
         let (pass, consumed) = format_pass(format, remaining)?;
-        charges.push(budget.charge_value_bytes(pass.len() as u64)?);
         output.push_str(&pass);
         remaining = &remaining[consumed..];
         if consumed == 0 || remaining.is_empty() {
             break;
         }
     }
-    let mut result = CommandResult::value(Value::String(output)).without_newline();
-    result.retained = charges;
-    Ok(result)
+    Ok(CommandResult::value(Value::String(output)).without_newline())
 }
 
 #[allow(
@@ -284,15 +280,15 @@ fn format_pass(format: &str, values: &[String]) -> Result<(String, usize), Comma
 pub(super) const TEST_HELP: &str = "! -z -n = == != < > -eq -ne -lt -le -gt -ge";
 
 pub(crate) fn test(
-    _context: &mut BuiltinContext<'_>,
+    context: &mut BuiltinContext<'_>,
     arguments: &[String],
     _input: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
-    evaluate_test("test", arguments)
+    evaluate_test("test", arguments, context.invoker)
 }
 
 pub(crate) fn test_bracket(
-    _context: &mut BuiltinContext<'_>,
+    context: &mut BuiltinContext<'_>,
     arguments: &[String],
     _input: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
@@ -302,12 +298,13 @@ pub(crate) fn test_bracket(
     if last != "]" {
         return Err(CommandFailure::usage("[: missing closing `]`"));
     }
-    evaluate_test("[", rest)
+    evaluate_test("[", rest, context.invoker)
 }
 
 pub(crate) fn evaluate_test(
     command: &str,
     arguments: &[String],
+    invoker: &dyn CapabilityInvoker,
 ) -> Result<CommandResult, CommandFailure> {
     // Leading !s are counted in a loop, not recursion: argv length is attacker-controlled via array
     // expansion, and one stack frame per ! could build a 20,000-deep stack and abort the process.
@@ -326,9 +323,13 @@ pub(crate) fn evaluate_test(
             "-z" => operand.is_empty(),
             "-n" => !operand.is_empty(),
             "-f" | "-d" | "-e" | "-r" | "-w" | "-x" | "-s" => {
-                return Err(CommandFailure::usage(format!(
-                    "{command}: file test {flag} is not supported: this shell has no filesystem"
-                )));
+                return Err(CommandFailure::usage(if reads_workspace(invoker) {
+                    format!("{command}: file test {flag} is not supported; use `fs stat PATH`")
+                } else {
+                    format!(
+                        "{command}: file test {flag} is not supported: this agent can't read a workspace"
+                    )
+                }));
             }
             other => {
                 return Err(CommandFailure::usage(format!(
@@ -605,11 +606,12 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::{
-        CapabilityCallResult, CapabilityInvoker, Interpreter,
+        CapabilityCallResult, CapabilityInvoker,
         builtins::{
             CommandFailure,
             test_support::{cat as Cat, run_builtin, run_builtin_with, run_builtin_with_invoker},
         },
+        in_place::Interpreter,
     };
     use dekopon_process::Limits;
 
@@ -625,7 +627,7 @@ mod tests {
         arguments: &[String],
         _input: Option<Value>,
     ) -> Result<super::CommandResult, CommandFailure> {
-        super::printf(context.budget, &mut arguments.to_vec(), &mut Vec::new())
+        super::printf(context.budget, &mut arguments.to_vec())
     }
 
     #[derive(Default)]
@@ -849,20 +851,6 @@ mod tests {
     }
 
     #[test]
-    fn printf_charges_every_pass_against_the_value_budget() {
-        let limits = Limits {
-            max_value_bytes: 64,
-            ..Limits::default()
-        };
-        let format = format!("{}%s", "x".repeat(16));
-        let mut arguments = vec![format.as_str()];
-        arguments.extend(["", "", "", "", "", "", "", ""]);
-        let failure = run_builtin_with(Printf, &arguments, None, limits)
-            .expect_err("nine 16-byte passes exceed a 64-byte budget");
-        assert!(matches!(failure, CommandFailure::Fatal(_)));
-    }
-
-    #[test]
     fn test_evaluates_string_and_numeric_comparisons() {
         let status = |arguments: &[&str]| {
             run_builtin(Test, arguments, None)
@@ -903,16 +891,6 @@ mod tests {
             ExitCode::SUCCESS
         );
         assert!(run_builtin(TestBracket, &["a", "=", "a"], None).is_err());
-    }
-
-    #[test]
-    fn file_tests_are_rejected_because_there_is_no_filesystem() {
-        let failure = run_builtin(Test, &["-f", "/etc/passwd"], None)
-            .expect_err("file tests are not supported");
-        let CommandFailure::Status { message, .. } = failure else {
-            panic!("a file test must stay recoverable");
-        };
-        assert!(message.contains("no filesystem"), "{message}");
     }
 
     #[test]

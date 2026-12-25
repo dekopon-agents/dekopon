@@ -1,13 +1,10 @@
 use super::{
-    AwkError, ChargedRegex, RuntimeError, RuntimeKind, compile,
+    AwkError, RuntimeError, RuntimeKind, compile, compile_regex,
     eval::Value,
     format, lex,
     parse::{self, Binary, ExprKind, GawkSyntax, GawkVariable, Refusal, StmtKind, Unary},
 };
-use crate::{
-    builtins::{CommandFailure, FatalError},
-    limits::Budget,
-};
+use crate::{builtins::CommandFailure, limits::Budget};
 use dekopon_process::{ExitCode, LimitExceeded, Limits};
 
 fn refused(source: &str) -> Refusal {
@@ -250,7 +247,7 @@ fn every_refusal_class_has_its_exact_message() {
             .map(|s| format!("'{}'", s.replace('\'', "'\\''")))
             .collect::<Vec<_>>()
             .join(" ");
-        let outcome = crate::Interpreter::new(Limits::default(), crate::test_threads()).run(
+        let outcome = crate::in_place::Interpreter::new(Limits::default(), crate::test_threads()).run(
             &format!("printf 'hi\\n' | {{ awk {argv} 2>error; status=$?; cat; cat error; exit $status; }}"),
             &crate::builtins::test_support::NoCapabilities,
         );
@@ -270,7 +267,7 @@ fn every_refusal_class_has_its_exact_message() {
     assert_eq!(CommandFailure::from(AwkError::Runtime(RuntimeError { kind: RuntimeKind::Refused(dynamic), record: 7.0 })), CommandFailure::Status {
         message: "awk: `sprintf` precision 4097 is more than 4096; use a precision of at most 4096 (record 7)".into(), status: ExitCode::SYNTAX,
     });
-    let outcome = crate::Interpreter::new(Limits::default(), crate::test_threads()).run(
+    let outcome = crate::in_place::Interpreter::new(Limits::default(), crate::test_threads()).run(
         "printf 'x\\nx\\nx\\nx\\nx\\nx\\nx\\n' | awk -v fmt=%.4097f 'NR==7{print 1;print sprintf(fmt,2)}'",
         &crate::builtins::test_support::NoCapabilities,
     );
@@ -430,82 +427,42 @@ fn source_recursion_and_ast_bounds_are_independent() {
 }
 
 #[test]
-fn parser_and_regex_reservations_refund_on_all_return_paths() {
-    let budget = Budget::start(Limits {
-        max_value_bytes: 2 * 1024 * 1024 - 1,
-        ..Limits::default()
-    });
-    assert!(matches!(
-        compile("1", &budget),
-        Err(AwkError::Limit(LimitExceeded::ValueBytes { .. }))
-    ));
-    assert_eq!(budget.value_bytes(), 0);
-    let budget = Budget::start(Limits::default());
-    assert!(matches!(
-        compile("(", &budget),
-        Err(AwkError::Syntax { .. })
-    ));
-    assert_eq!(budget.value_bytes(), 0);
-    let compiled = compile("/(a)/", &budget).unwrap();
-    assert_eq!(budget.value_bytes(), 256 * 1024);
-    assert_eq!(compiled.regexes[0].regex.captures_len(), 1);
-    drop(compiled);
-    assert_eq!(budget.value_bytes(), 0);
-    assert!(matches!(
-        compile(&"/a/;".repeat(200), &budget),
-        Err(AwkError::Limit(LimitExceeded::ValueBytes { .. }))
-    ));
-    assert_eq!(budget.value_bytes(), 0);
-    assert!(matches!(
-        CommandFailure::from(AwkError::Limit(LimitExceeded::ValueBytes { maximum: 1 })),
-        CommandFailure::Fatal(FatalError::Limit(LimitExceeded::ValueBytes { maximum: 1 }))
-    ));
-}
-
-#[test]
 fn groups_compile_non_capturing() {
-    let budget = Budget::start(Limits::default());
     for source in ["(a)(b)".to_owned(), "((a))+".to_owned(), "(a)".repeat(341)] {
-        let regex = ChargedRegex::compile(&source, &budget).unwrap();
-        assert_eq!(regex.regex.captures_len(), 1);
+        let regex = compile_regex(&source).unwrap();
+        assert_eq!(regex.captures_len(), 1);
         let original = crate::builtins::text::extended_pattern("awk", &source, false).unwrap();
         let input = "ab".repeat(400) + &"a".repeat(400);
         assert_eq!(
-            regex.regex.find(&input).map(|m| m.range()),
+            regex.find(&input).map(|m| m.range()),
             original.find(&input).map(|m| m.range())
         );
     }
     for source in ["[(]", "[^(]", "[])(]", "[[:alpha:](]", r"\(", r"[\](]"] {
         assert_eq!(lex::rewrite_regex(source).unwrap(), source);
-        let regex = ChargedRegex::compile(source, &budget).unwrap();
-        assert_eq!(regex.regex.captures_len(), 1);
+        let regex = compile_regex(source).unwrap();
+        assert_eq!(regex.captures_len(), 1);
         if source == "[^(]" {
-            assert!(!regex.regex.is_match("("));
-            assert!(regex.regex.is_match("a"));
+            assert!(!regex.is_match("("));
+            assert!(regex.is_match("a"));
         } else {
-            assert!(regex.regex.is_match("("));
+            assert!(regex.is_match("("));
         }
         if source == r"[\](]" {
-            assert!(regex.regex.is_match("]"));
+            assert!(regex.is_match("]"));
         }
     }
     for source in ["(?i)a", "(?:a)", "(?P<n>a)"] {
         assert_eq!(lex::rewrite_regex(source), Err(Refusal::RegexExtension));
     }
-    let optional = ChargedRegex::compile(r"\(?[0-9]{3}\)?", &budget).unwrap();
-    assert!(optional.regex.is_match("(555)"));
-    assert!(optional.regex.is_match("555"));
-    assert!(
-        ChargedRegex::compile("[(?]", &budget)
-            .unwrap()
-            .regex
-            .is_match("?")
-    );
+    let optional = compile_regex(r"\(?[0-9]{3}\)?").unwrap();
+    assert!(optional.is_match("(555)"));
+    assert!(optional.is_match("555"));
+    assert!(compile_regex("[(?]").unwrap().is_match("?"));
 }
 
 #[test]
 fn regex_escapes_keep_code_points_and_leave_hex_to_the_engine() {
-    let budget = Budget::start(Limits::default());
     for (source, rewritten, matched) in [
         (r"\400", "\u{100}", "\u{100}"),
         (r"\777", "\u{1ff}", "\u{1ff}"),
@@ -513,12 +470,12 @@ fn regex_escapes_keep_code_points_and_leave_hex_to_the_engine() {
         (r"[\x7e~]", r"[\x7e~]", "~"),
     ] {
         assert_eq!(lex::rewrite_regex(source).unwrap(), rewritten);
-        let regex = ChargedRegex::compile(source, &budget).unwrap();
-        assert!(regex.regex.is_match(matched));
-        assert!(!regex.regex.is_match("\0"));
+        let regex = compile_regex(source).unwrap();
+        assert!(regex.is_match(matched));
+        assert!(!regex.is_match("\0"));
     }
     assert_eq!(lex::rewrite_regex(r"\xA").unwrap(), r"\xA");
-    assert!(ChargedRegex::compile(r"\xA", &budget).is_err());
+    assert!(compile_regex(r"\xA").is_err());
 }
 
 #[test]
@@ -531,16 +488,15 @@ fn escapes_and_original_regex_diagnostics_survive_translation() {
         compile(r#"BEGIN{print "\377"}"#, &Budget::start(Limits::default())),
         Err(AwkError::Syntax { .. })
     ));
-    let outcome = crate::Interpreter::new(Limits::default(), crate::test_threads()).run(
+    let outcome = crate::in_place::Interpreter::new(Limits::default(), crate::test_threads()).run(
         r"awk -v x='\342\234\223' 'BEGIN{print x}'",
         &crate::builtins::test_support::NoCapabilities,
     );
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
     assert_eq!(outcome.output, "\u{2713}");
-    let budget = Budget::start(Limits::default());
-    let regex = ChargedRegex::compile(r"[\101\b]", &budget).unwrap();
-    assert!(regex.regex.is_match("A"));
-    assert!(regex.regex.is_match("\x08"));
+    let regex = compile_regex(r"[\101\b]").unwrap();
+    assert!(regex.is_match("A"));
+    assert!(regex.is_match("\x08"));
     assert_eq!(
         refused("/(a/"),
         Refusal::Regex(crate::builtins::text::extended_pattern("awk", "(a", false).unwrap_err())
@@ -677,7 +633,7 @@ fn literal_regex_source_and_nesting_are_bounded() {
 }
 
 #[test]
-fn parser_thread_admission_is_a_fatal_limit_and_refunds_the_stack() {
+fn parser_thread_admission_is_a_fatal_limit() {
     let limits = Limits::default();
     let tree = dekopon_process::TreeContext::new(
         limits,
@@ -689,7 +645,6 @@ fn parser_thread_admission_is_a_fatal_limit_and_refunds_the_stack() {
         compile("1", &budget),
         Err(AwkError::Limit(LimitExceeded::ShellThreads { maximum: 0 }))
     ));
-    assert_eq!(budget.value_bytes(), 0);
 }
 
 #[test]

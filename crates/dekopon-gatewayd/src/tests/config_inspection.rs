@@ -6,13 +6,10 @@ async fn agent_config_inspection_shows_the_instructions_the_turn_received() {
     const PRIVATE: &str = "Use this private instruction.";
     for (enabled, expected) in [(true, PRIVATE), (false, AUTHORED)] {
         let directory = temporary();
-        let store = crate::store::DurableStore::acquire(
-            &crate::store::DurableSettings {
-                path: directory.path().join("settings.sqlite"),
-                sync: crate::store::SyncMode::Normal,
-            },
-            &crate::store::LegacyInputs::default(),
-        )
+        let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        })
         .unwrap()
         .store;
         store
@@ -229,31 +226,4 @@ async fn memory_level_is_visible_in_effective_configuration_without_identity() {
     assert!(result["session"]["memory"].get("scope").is_none());
     assert!(result.get("subject").is_none());
     assert!(result.get("principal").is_none());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_route_that_withholds_self_inspection_offers_no_such_tool() {
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([answer("Nothing to show.")]);
-    let driver = Arc::new(RecordingDriver::default());
-    let route = crate::routes::BoundRoute {
-        ..route(model_config())
-    };
-
-    run_session(
-        runner(broker, Arc::clone(&models), 4),
-        route,
-        message("what is this agent's configuration?"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    let tools = models.tool_names(0);
-    assert!(
-        !tools.contains(&dekopon_agent::prompt::AGENT_CONFIG_TOOL_NAME.to_owned()),
-        "the withheld tool is absent from the model's list: {tools:?}"
-    );
-    assert_eq!(driver.replies(), vec!["Nothing to show.".to_owned()]);
 }

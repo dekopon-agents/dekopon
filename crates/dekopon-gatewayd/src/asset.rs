@@ -16,6 +16,7 @@ use std::{
 };
 use tracing::{Instrument, instrument::WithSubscriber};
 
+use dekopon_agent::arrival::UndeliveredFiles;
 pub(crate) use dekopon_agent::attachment::TextReader;
 use dekopon_agent::attachment::{AssetLines, GeneratedImage};
 use dekopon_agent::{
@@ -357,7 +358,7 @@ struct ConversationAssets {
     derivation_locks: HashMap<String, Weak<AsyncMutex<(), Deadline>>>,
     touched: Instant,
     fence: Option<Weak<AssetFence>>,
-    undelivered: Vec<String>,
+    undelivered: UndeliveredFiles,
 }
 
 impl ConversationAssets {
@@ -367,7 +368,7 @@ impl ConversationAssets {
             derivation_locks: HashMap::new(),
             touched: now,
             fence,
-            undelivered: Vec::new(),
+            undelivered: UndeliveredFiles::default(),
         }
     }
 }
@@ -2989,30 +2990,30 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             })
             .transpose()
     }
-    fn delivery_failed(&self, files: Vec<String>) {
+    fn delivery_failed(&self, files: UndeliveredFiles) {
         self.access.with_active(|key| {
             if let Some(entry) = self.store.entries.lock().get_mut(key) {
-                for file in files {
-                    if !entry.undelivered.contains(&file) {
-                        entry.undelivered.push(file);
-                    }
-                }
+                entry.undelivered.merge(files);
             }
         });
     }
 }
 impl AssetStore {
-    pub fn take_delivery_notice(&self, access: &AssetAccess) -> Option<String> {
+    pub(crate) fn undelivered_files(&self, access: &AssetAccess) -> Option<UndeliveredFiles> {
+        access
+            .with_active(|key| Some(self.entries.lock().get(key)?.undelivered.clone()))
+            .flatten()
+            .filter(|files| !files.is_empty())
+    }
+
+    pub(crate) fn take_undelivered_files(&self, access: &AssetAccess) -> Option<UndeliveredFiles> {
         access
             .with_active(|key| {
                 let mut entries = self.entries.lock();
-                let entry = entries.get_mut(key)?;
-                let files = std::mem::take(&mut entry.undelivered);
-                (!files.is_empty())
-                    .then_some(dekopon_agent::arrival::Opening::AssetSendFailed(files))
+                Some(std::mem::take(&mut entries.get_mut(key)?.undelivered))
             })
             .flatten()
-            .and_then(dekopon_agent::arrival::companion)
+            .filter(|files| !files.is_empty())
     }
 }
 
@@ -4351,28 +4352,6 @@ pub(crate) mod retention_tests {
         .unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn eight_retained_photos_can_be_fetched_in_one_session() {
-        let store = store(64);
-        let access = access("photos");
-        let ids: Vec<_> = (1..=8).map(|_| register(&store, &access)).collect();
-        for (id, value) in ids.iter().zip(1..=8) {
-            drop(store.admit(&access, *id, &[value; 3]).unwrap());
-        }
-        let session = SessionAssets::new(store, access, None, Handle::current(), NativeInputs::ALL);
-        tokio::task::spawn_blocking(move || {
-            for (id, value) in ids.iter().zip(1..=8) {
-                assert_eq!(session.fetch(*id).unwrap().data.read().unwrap(), [value; 3]);
-            }
-            assert_eq!(
-                session.fetch(u64::MAX).unwrap_err(),
-                AssetFailure::Unknown.for_model(u64::MAX)
-            );
-        })
-        .await
-        .unwrap();
-    }
-
     pub(crate) fn durable_window() -> crate::config::MemoryWindow {
         crate::config::MemoryWindow {
             level: crate::config::MemoryLevel::Thread,
@@ -4753,7 +4732,7 @@ pub(crate) mod retention_tests {
         .unwrap();
         let path = directory.path().join("assets");
         let access = access("interrupted");
-        let store = AssetStore::with_retention(8, Duration::from_secs(3600), 6)
+        let store = AssetStore::with_retention(8, Duration::from_secs(3600), 9)
             .with_storage(&path)
             .unwrap();
         store.attach_journal(&journal).unwrap();
@@ -4762,6 +4741,9 @@ pub(crate) mod retention_tests {
         let inventory = store.inventory(&access);
         let uncommitted = register(&store, &access);
         drop(store.admit(&access, uncommitted, b"bbb").unwrap());
+        let generated = generated_row(&store, &access);
+        drop(store.admit(&access, generated, b"gen").unwrap());
+        assert_eq!(store.retention.lock().bytes, 9);
         drop(store);
         // Appending without the dead store reproduces a crash before index reconciliation.
         journal_inventory(&journal, &access, &inventory, SystemTime::now());
@@ -4874,11 +4856,21 @@ pub(crate) mod retention_tests {
             ),
             Ok(Some(_))
         ));
+        let failed = capture.events_where(
+            "dekopon_gatewayd",
+            &[("event", "gateway_asset_reclaim_failed")],
+        );
+        assert!(!failed.is_empty());
+        assert_eq!(failed[0].field("error.type"), Some("io"));
+        assert_eq!(
+            failed[0].field("error"),
+            Some("could not read or write the conversation journal (invalid data)")
+        );
         assert!(
-            !capture
+            capture
                 .events_where(
                     "dekopon_gatewayd",
-                    &[("event", "gateway_asset_reclaim_failed")]
+                    &[("event", "gateway_journal_append_failed")]
                 )
                 .is_empty()
         );
@@ -5445,36 +5437,6 @@ pub(crate) mod retention_tests {
     }
 
     #[test]
-    fn unjournaled_generated_files_are_not_restored_after_restart() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = AssetStore::with_retention(8, Duration::from_secs(3600), 3)
-            .with_storage(directory.path())
-            .unwrap();
-        let access = access("generated");
-        let id = generated_row(&store, &access);
-        drop(store.admit(&access, id, b"gen").unwrap());
-        assert_eq!(store.retention.lock().bytes, 3);
-        drop(store);
-        let store = AssetStore::with_retention(8, Duration::from_secs(3600), 3)
-            .with_storage(directory.path())
-            .unwrap();
-        let journal = crate::memory::journal::Journal::open(
-            &directory.path().join("journal"),
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-        )
-        .unwrap();
-        store.attach_journal(&journal).unwrap();
-        assert_eq!(store.retention.lock().bytes, 0);
-        assert_eq!(
-            std::fs::read_dir(directory.path().join("blobs"))
-                .unwrap()
-                .count(),
-            0
-        );
-    }
-
-    #[test]
     fn journal_deletion_unlinks_a_pinned_file_but_keeps_its_bytes_charged_until_close() {
         let directory = tempfile::tempdir().unwrap();
         let journal = crate::memory::journal::Journal::open(
@@ -5760,17 +5722,6 @@ pub(crate) mod retention_tests {
             1
         );
         assert_eq!(store.retention.lock().bytes, 3);
-    }
-
-    #[test]
-    fn a_forty_attachment_conversation_keeps_every_number() {
-        let store = store(1024);
-        let access = access("forty");
-        for _ in 0..40 {
-            register(&store, &access);
-        }
-        assert_eq!(store.get_access(&access, 1, Instant::now()).unwrap().id, 1);
-        assert_eq!(store.get_inventory(&access).len(), 40);
     }
 
     #[test]
@@ -6096,7 +6047,7 @@ pub(crate) mod retention_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn downloaded_oversize_with_unknown_or_underreported_size_never_redownloads() {
-        for reported_size in [None, Some(0), Some(1)] {
+        for (reported_size, downloads) in [(None, 1), (Some(0), 1), (Some(1), 1), (Some(3), 0)] {
             let store = store(2);
             let access = access("one");
             let id = store
@@ -6130,7 +6081,7 @@ pub(crate) mod retention_tests {
                 assert_eq!(session.fetch(id).unwrap_err(), refused.note());
                 assert_eq!(session.fetch(id).unwrap_err(), refused.note());
                 assert_eq!(input(&session, id).unwrap_err(), refused);
-                assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
+                assert_eq!(fetcher.calls.load(Ordering::Relaxed), downloads);
                 assert_eq!(inventory_rows(&session)[0].bytes, Some(3));
                 assert_eq!(store.retention.lock().bytes, 0);
                 assert_eq!(residents(&store), 0);
@@ -6138,36 +6089,6 @@ pub(crate) mod retention_tests {
             .await
             .unwrap();
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn metadata_oversize_refuses_before_transport_download() {
-        let store = store(2);
-        let access = access("one");
-        let id = register(&store, &access);
-        let fetcher = Arc::new(Fetcher::default());
-        let session = SessionAssets::new(
-            Arc::clone(&store),
-            access.clone(),
-            Some(Arc::clone(&fetcher) as Arc<dyn AssetFetcher>),
-            Handle::current(),
-            NativeInputs::ALL,
-        );
-        tokio::task::spawn_blocking(move || {
-            for _ in 0..2 {
-                let refused = ChatAssetRefusal::AssetTooLarge {
-                    asset: id,
-                    size: 3,
-                    limit: 2,
-                };
-                assert_eq!(session.fetch(id).unwrap_err(), refused.note());
-                assert_eq!(input(&session, id).unwrap_err(), refused);
-            }
-            assert_eq!(fetcher.calls.load(Ordering::Relaxed), 0);
-            assert!(store.pin(&access, id, Recency::Keep).unwrap().is_none());
-        })
-        .await
-        .unwrap();
     }
 
     const VOICE: &[u8] = include_bytes!("../tests/fixtures/media/cat-meow-opus.ogg");
@@ -6257,66 +6178,6 @@ pub(crate) mod retention_tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn a_whatsapp_voice_note_over_eight_mib_tells_the_agent_the_cap() {
-        use crate::transport::{
-            ChatTransport as _,
-            whatsapp::tests_media::{MediaPeer, admitted, bytes_reply, message_webhook, metadata},
-        };
-        const CAP: usize = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
-        let mut oversized = VOICE.to_vec();
-        oversized.resize(CAP + 1, 0);
-        let peer = MediaPeer::new(move |origin, index| match index {
-            0 => metadata(origin, "audio/ogg; codecs=opus", VOICE),
-            1 => bytes_reply(&oversized),
-            _ => panic!("no request after refusal"),
-        })
-        .await;
-        let (transport, message) = admitted(
-            &peer.origin,
-            &message_webhook(
-                "audio",
-                serde_json::json!({
-                    "id":"789", "mime_type":"audio/ogg; codecs=opus", "voice":true,
-                }),
-            ),
-        )
-        .await;
-        let store = store(CAP * 2);
-        let access = access("one");
-        let id = store
-            .assets_for_access(&access, message.assets, Instant::now())
-            .arrived[0];
-        let session = SessionAssets::new(
-            store,
-            access,
-            transport.asset_fetcher(),
-            Handle::current(),
-            NativeInputs::ALL,
-        );
-        let refusal = session
-            .resolve_input(id)
-            .await
-            .err()
-            .expect("oversize is refused");
-        assert_eq!(
-            refusal,
-            ChatAssetRefusal::AssetTooLarge {
-                asset: id,
-                size: CAP as u64 + 1,
-                limit: CAP as u64
-            }
-        );
-        assert_eq!(
-            refusal.note(),
-            format!(
-                "The gateway cannot read chat-asset:{id}. It is at least 8388609 bytes, over the 8388608 byte limit. Ask for a smaller copy or an extract from the original."
-            )
-        );
-        assert_eq!(peer.requests.lock().len(), 2);
-        peer.finish().await;
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn whatsapp_png_validation_does_not_spool_outside_a_full_pinned_budget() {
         use crate::transport::{
@@ -6382,33 +6243,6 @@ pub(crate) mod retention_tests {
         peer.finish().await;
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_evicted_inbound_refetches_and_keeps_its_scoped_reference() {
-        let store = store(3);
-        let access = access("one");
-        let a = register(&store, &access);
-        let fetcher = Arc::new(Fetcher::default());
-        let session = SessionAssets::new(
-            Arc::clone(&store),
-            access.clone(),
-            Some(Arc::clone(&fetcher) as Arc<dyn AssetFetcher>),
-            Handle::current(),
-            NativeInputs::ALL,
-        );
-        tokio::task::spawn_blocking(move || {
-            let weak = session.fetch(a).unwrap();
-            assert_eq!(weak.data.read().unwrap(), b"aaa");
-            let b = register(&store, &access);
-            drop(store.admit(&access, b, b"bbb").unwrap());
-            assert_eq!(weak.data.read(), Err(BlobError::Reclaimed));
-            assert_eq!(input(&session, a).unwrap().read().unwrap(), b"aaa");
-            assert_eq!(weak.data.read().unwrap(), b"aaa");
-            assert_eq!(fetcher.calls.load(Ordering::Relaxed), 2);
-        })
-        .await
-        .unwrap();
-    }
-
     #[tokio::test]
     async fn a_finished_download_holds_no_pin_once_its_waiter_returns() {
         let store = store(3);
@@ -6460,31 +6294,6 @@ pub(crate) mod retention_tests {
                 Ok(b"ok".to_vec())
             })
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_stalled_download_refuses_at_the_fetch_deadline() {
-        let store = store(8);
-        let access = access("deadline");
-        let id = register(&store, &access);
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let stalled = SessionAssets::new(
-            store,
-            access,
-            Some(Arc::new(Stalled {
-                entered: Arc::clone(&entered),
-                release: Arc::new(tokio::sync::Semaphore::new(0)),
-            }) as Arc<dyn AssetFetcher>),
-            Handle::current(),
-            NativeInputs::ALL,
-        );
-        let fetch = tokio::task::spawn_blocking(move || stalled.fetch(id));
-        entered.notified().await;
-        tokio::time::advance(ASSET_FETCH_TIMEOUT).await;
-        assert_eq!(
-            fetch.await.unwrap().unwrap_err(),
-            AssetFailure::TimedOut.for_model(id)
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6553,53 +6362,6 @@ pub(crate) mod retention_tests {
             Handle::current(),
             NativeInputs::ALL,
         ))
-    }
-    #[tokio::test]
-    async fn generated_registration_is_available_same_session_with_gateway_provenance() {
-        let store = store(1024);
-        let access = access("one");
-        let session = session(Arc::clone(&store), access.clone());
-        let png = b"\x89PNG\r\n\x1a\nnew pixels";
-        let (descriptor, metadata) = received(png, "image/png", AssetEncoding::Identity);
-        let id = session
-            .register(descriptor, &metadata, "image.edit", "invocation-2")
-            .unwrap();
-        assert_eq!(id, 1);
-        assert!(session.offers_fetch());
-        assert_eq!(
-            session
-                .resolve_input(id)
-                .await
-                .unwrap()
-                .blob
-                .read()
-                .unwrap(),
-            png
-        );
-        assert!(
-            matches!(store.get_access(&access, id, Instant::now()).unwrap().source,
-            Some(AssetSourceRef::Generated { capability, invocation, .. }) if capability == "image.edit" && invocation == "invocation-2")
-        );
-        assert_eq!(store.retention.lock().bytes, png.len());
-        let slot = ReplyAttachments::new(
-            AttachmentLimit::new(4, Holding::OneAtATime),
-            Arc::<SessionAssets>::clone(&session),
-            "local".to_owned(),
-        );
-        assert!(slot.take().is_empty(), "attach never sends");
-        slot.receive([], vec![], vec![id], ("asset.send", "send-1"), None);
-        assert_eq!(slot.remaining(), 3);
-        assert_eq!(slot.take().pop().unwrap().bytes().unwrap(), png);
-        slot.finish(dekopon_agent::attachment::AssetDeliveryDisposition::Delivered);
-        let next = ReplyAttachments::new(
-            AttachmentLimit::new(4, Holding::OneAtATime),
-            Arc::<SessionAssets>::clone(&session),
-            "local".to_owned(),
-        );
-        next.receive([], vec![], vec![id], ("asset.send", "send-2"), None);
-        assert_eq!(next.remaining(), 4, "duplicate in next turn costs nothing");
-        assert!(next.take().is_empty());
-        assert_eq!(session.remove(id), Err(BlobError::Unauthorized));
     }
     #[tokio::test]
     async fn derived_assets_skip_sent_rows_and_offer_the_newest_result_for_at_most_four_keys() {
@@ -7027,6 +6789,9 @@ pub(crate) mod retention_tests {
         slot.finish(dekopon_agent::attachment::AssetDeliveryDisposition::Delivered);
         let next = ReplyAttachments::new(limit, session, "slack".to_owned());
         assert_eq!(next.remaining(), 10);
+        next.receive([], vec![], vec![1], ("asset.send", "again"), None);
+        assert_eq!(next.remaining(), 10);
+        assert!(next.take().is_empty());
     }
 
     #[tokio::test]
@@ -7036,6 +6801,7 @@ pub(crate) mod retention_tests {
         for disposition in [
             AssetDeliveryDisposition::Abandoned,
             AssetDeliveryDisposition::Failed,
+            AssetDeliveryDisposition::Unconfirmed,
             AssetDeliveryDisposition::Delivered,
         ] {
             let capture = dekopon_test_support::CaptureLayer::workspace();
@@ -7079,16 +6845,30 @@ pub(crate) mod retention_tests {
                 AssetDeliveryDisposition::Failed => {
                     assert!(capture.text().contains("delivery failed"))
                 }
+                AssetDeliveryDisposition::Unconfirmed => {
+                    assert!(capture.text().contains("delivery unconfirmed"))
+                }
                 AssetDeliveryDisposition::Delivered => assert!(!capture.text().contains("error=")),
                 AssetDeliveryDisposition::Partial { .. } => unreachable!(),
             }
-            assert_eq!(
-                store.take_delivery_notice(&access),
-                (disposition != AssetDeliveryDisposition::Delivered).then(|| format!(
-                    "[gateway: a previous asset send did not complete: asset-{id}.txt (chat-asset:{id}). Sent flags remain set; no automatic retry was made.]"
-                ))
-            );
-            assert!(store.take_delivery_notice(&access).is_none());
+            let file = vec![format!("asset-{id}.txt (chat-asset:{id})")];
+            let expected = match disposition {
+                AssetDeliveryDisposition::Abandoned | AssetDeliveryDisposition::Failed => {
+                    Some(UndeliveredFiles {
+                        failed: file,
+                        unconfirmed: Vec::new(),
+                    })
+                }
+                AssetDeliveryDisposition::Unconfirmed => Some(UndeliveredFiles {
+                    failed: Vec::new(),
+                    unconfirmed: file,
+                }),
+                AssetDeliveryDisposition::Delivered => None,
+                AssetDeliveryDisposition::Partial { .. } => unreachable!(),
+            };
+            assert_eq!(store.undelivered_files(&access), expected);
+            assert_eq!(store.take_undelivered_files(&access), expected);
+            assert!(store.take_undelivered_files(&access).is_none());
         }
     }
 

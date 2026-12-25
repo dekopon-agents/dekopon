@@ -9,15 +9,11 @@ use tracing::{
 };
 use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
 
-use super::{
-    COMMAND_SPAN, SCRIPT_SPAN, labelled_command_span, next_pipeline, record_job_finished,
-    script_span,
-};
+use super::{COMMAND_SPAN, SCRIPT_SPAN, labelled_command_span, next_pipeline, script_span};
 
 const OUTCOME: &str = "outcome";
 const CLOSE_REASON: &str = "shell.command.close_reason";
 const PIPELINE: &str = "shell.command.pipeline_id";
-const JOB_FINISHED: &str = "job.finished";
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -115,9 +111,7 @@ where
     F: Fn(TraceEvent) + 'static,
 {
     fn enabled(&self, metadata: &Metadata<'_>, _: Context<'_, S>) -> bool {
-        let ours =
-            metadata.target().starts_with("dekopon_shell") || metadata.name() == JOB_FINISHED;
-        ours && *metadata.level() <= tracing::Level::DEBUG
+        metadata.target().starts_with("dekopon_shell") && *metadata.level() <= tracing::Level::DEBUG
     }
 
     fn on_new_span(&self, attributes: &Attributes<'_>, id: &Id, context: Context<'_, S>) {
@@ -236,14 +230,7 @@ impl Replay {
 }
 
 fn log(warning: bool, name: &str, fields: &Fields) {
-    if name == JOB_FINISHED {
-        record_job_finished(
-            fields.text("job.id"),
-            fields.text("job.outcome"),
-            fields.number("job.exit_code"),
-            fields.number("duration_ms"),
-        );
-    } else if warning {
+    if warning {
         dekopon_core::warn_event!(
             event: "shell_script_process_warning",
             class: fields.text("class"),

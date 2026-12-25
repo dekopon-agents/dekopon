@@ -168,7 +168,7 @@ impl GrepConfig {
     ) -> Result<bool, CommandFailure> {
         for pattern in &self.patterns {
             budget.check_deadline()?;
-            if pattern.matches_charged(line, budget)? {
+            if pattern.matches(line) {
                 return Ok(!self.invert);
             }
         }
@@ -393,6 +393,23 @@ mod tests {
         let words = ["one.txt", "-e", "x", "two.txt"].map(str::to_owned);
         let (_, files) = super::GrepConfig::parse(&words, None).expect("both words are files");
         assert_eq!(files, ["one.txt", "two.txt"]);
+    }
+
+    #[test]
+    fn grouped_flags_apply_and_two_hyphens_end_the_options() {
+        let input = json!("apple\n--=X\n-in");
+        for (arguments, expected) in [
+            (&["-in", "APPLE"][..], "1:apple"),
+            (&["-in", "--", "--=x"], "2:--=X"),
+            (&["--", "-in"], "-in"),
+        ] {
+            assert_eq!(
+                grep(arguments, input.clone()).value,
+                json!(expected),
+                "{arguments:?}"
+            );
+        }
+        assert!(run_test(Builtin::Grep, &["-in", "--=x"], input).is_err());
     }
 
     #[test]

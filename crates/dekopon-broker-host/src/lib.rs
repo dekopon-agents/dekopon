@@ -71,11 +71,11 @@ pub use allowance::{CallAllowance, OpenCall};
 use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
-    AssertionScope, Header as HttpHeader, HostLogin, HostLogins, HttpHostCeilings,
-    HttpRequestFacts, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, PolicyViolation,
-    Request as HttpRequest, RequestAuthorizer, RequestRefusal, RequestRules, SECRET_DENIED,
-    SECRET_UNBOUND, UnusableLogin, VmLogin, VmLoginRefusal, check_basic_secret, check_token_secret,
-    is_vm_exec_path, vm_login_message,
+    AskedLogin, AssertionScope, Header as HttpHeader, HostLogin, HostLogins, HttpHostCeilings,
+    HttpRequestFacts, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, MailCheck,
+    MailRefusal, PolicyViolation, Request as HttpRequest, RequestAuthorizer, RequestDenial,
+    RequestRefusal, RequestRules, SECRET_DENIED, SECRET_UNBOUND, UnusableLogin, VmLogin,
+    VmLoginRefusal, check_basic_secret, check_token_secret, is_vm_exec_path, vm_login_message,
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,
@@ -199,7 +199,6 @@ impl fmt::Display for StorageRejection {
 pub const PROVIDER_WIT: &str = include_str!("../wit/deps/provider.wit");
 pub const HTTP_WIT: &str = include_str!("../wit/deps/http.wit");
 pub const STORAGE_WIT: &str = include_str!("../wit/deps/storage.wit");
-pub const STDIO_WIT: &str = include_str!("../wit/deps/stdio.wit");
 
 pub const HARD_MAX_PROVIDER_COMPONENT_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_HTTP_REQUESTS: u32 = 32;

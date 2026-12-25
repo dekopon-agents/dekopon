@@ -33,27 +33,16 @@ impl CapabilityInvoker for Invoker {
 }
 
 #[test]
-fn a_worker_without_an_executable_fails_the_stage() {
-    let outcome =
-        Interpreter::new(Limits::default(), shell_threads()).run("jq .; echo alive", &Invoker);
-    assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
-    assert!(
-        outcome.output.contains("no worker executable supplied"),
-        "{outcome:?}"
-    );
-    assert!(outcome.output.ends_with("alive"), "{outcome:?}");
-}
-
-#[test]
-fn a_check_without_an_executable_never_runs_in_the_gateway() {
-    let outcome = Interpreter::new(Limits::default(), shell_threads()).run_probe(
-        "echo ran",
-        ProbeRun::Tick(""),
-        &Invoker,
-    );
-    assert_eq!(outcome.exit_code.get(), 2, "{outcome:?}");
-    assert_eq!(
-        outcome.output,
-        "dekopon-shell: no program was supplied to run the script in"
-    );
+fn a_script_without_an_executable_never_runs_in_the_gateway() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for outcome in [
+        shell.run("echo ran", &Invoker),
+        shell.run_probe("echo ran", ProbeRun::Tick(""), &Invoker),
+    ] {
+        assert_eq!(outcome.exit_code.get(), 2, "{outcome:?}");
+        assert_eq!(
+            outcome.output,
+            "dekopon-shell: no program was supplied to run the script in"
+        );
+    }
 }

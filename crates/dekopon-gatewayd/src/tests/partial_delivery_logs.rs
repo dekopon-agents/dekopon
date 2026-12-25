@@ -8,7 +8,6 @@ async fn partial_reply_event(
 
     let (capture, _guard) = capture_spans();
     let (mut policy, _sink) = ProgressPolicy::start(ProgressInputs {
-        tracking: Default::default(),
         driver,
         target: None,
         reply,

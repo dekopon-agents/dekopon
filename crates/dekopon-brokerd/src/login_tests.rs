@@ -702,7 +702,10 @@ async fn a_named_login_is_used_beside_two_defaults_without_picking_one_of_them()
             elsewhere.result.outcome,
             elsewhere.result.detail.map(|detail| detail.message)
         ),
-        refused(&format!("{UNBOUND} for {}", a.authority))
+        refused(&format!(
+            "{UNBOUND} for {}. {LOGIN_A} covers it.",
+            a.authority
+        ))
     );
     assert_eq!(a.authorizations(), []);
 }
@@ -760,8 +763,9 @@ async fn check_warns_of_a_command_whose_login_can_only_be_named() {
     assert_eq!(
         warning.to_string(),
         "REFUSED: agents.reader.credentials.http-probe has no default login for http-probe.fetch, \
-         http-probe.purge, only logins to name with --secret; a call that names none is refused: \
-         name one, or list a default or a `sink: none` entry"
+         http-probe.purge, only picks; a call that names none uses the one pick open to the \
+         person asking, and is refused when that is none or several: list a default or a \
+         `sink: none` entry, or permit each person one"
     );
 
     deployment.list("http-probe", json!({"default": [LOGIN_A]}));

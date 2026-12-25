@@ -48,7 +48,7 @@ struct WaiterId(u64);
 struct Waiter {
     id: WaiterId,
     since: tokio::time::Instant,
-    spot: Spot,
+    thread: Thread,
     call: Call,
 }
 
@@ -56,11 +56,6 @@ struct Waiter {
 enum Call {
     Pending(oneshot::Sender<Called>),
     Made,
-}
-
-enum Spot {
-    Thread(Thread),
-    SubscriptionCheck,
 }
 
 pub(super) struct Thread {
@@ -185,10 +180,7 @@ impl Line {
     }
 
     fn threads(&self) -> impl Iterator<Item = &Thread> {
-        self.waiters.iter().filter_map(|waiter| match &waiter.spot {
-            Spot::Thread(thread) => Some(thread),
-            Spot::SubscriptionCheck => None,
-        })
+        self.waiters.iter().map(|waiter| &waiter.thread)
     }
 
     fn pending(&self) -> usize {
@@ -203,7 +195,7 @@ impl Line {
 
     fn join(
         &mut self,
-        spot: Spot,
+        thread: Thread,
         since: tokio::time::Instant,
         permits: &Semaphore<Refuse>,
     ) -> Result<(WaiterId, oneshot::Receiver<Called>), Unserved> {
@@ -224,7 +216,7 @@ impl Line {
             Waiter {
                 id,
                 since,
-                spot,
+                thread,
                 call: Call::Pending(call),
             },
         );
@@ -253,10 +245,7 @@ impl Line {
     }
 
     fn held_back(&self, index: usize, holders: &BTreeMap<AdmissionKey, Holder>) -> bool {
-        let thread = match &self.waiters[index].spot {
-            Spot::Thread(thread) => thread,
-            Spot::SubscriptionCheck => return false,
-        };
+        let thread = &self.waiters[index].thread;
         let running = match holders.get(&thread.key) {
             Some(Holder::Session(mailbox)) => mailbox.active.iter().any(|turn| {
                 !thread.independent
@@ -265,15 +254,14 @@ impl Line {
             Some(Holder::Probe) | None => false,
         };
         running
-            || self
-                .waiters
-                .iter()
-                .any(|other| match (&other.call, &other.spot) {
-                    (Call::Made, Spot::Thread(called)) => {
-                        called.excludes(&thread.key, thread.independent, &thread.conversation)
-                    }
-                    (Call::Made, Spot::SubscriptionCheck) | (Call::Pending(_), _) => false,
-                })
+            || self.waiters.iter().any(|other| match other.call {
+                Call::Made => {
+                    other
+                        .thread
+                        .excludes(&thread.key, thread.independent, &thread.conversation)
+                }
+                Call::Pending(_) => false,
+            })
     }
 
     fn remove(&mut self, id: WaiterId) -> Option<Waiter> {
@@ -288,10 +276,7 @@ impl Line {
         holders: &mut BTreeMap<AdmissionKey, Holder>,
     ) -> Option<(Call, Vec<FollowUp>)> {
         let waiter = self.remove(id)?;
-        let thread = match waiter.spot {
-            Spot::Thread(thread) => thread,
-            Spot::SubscriptionCheck => return Some((waiter.call, Vec::new())),
-        };
+        let thread = waiter.thread;
         let Some(Holder::Session(mailbox)) = holders.get_mut(&thread.key) else {
             return Some((waiter.call, Vec::new()));
         };
@@ -372,17 +357,7 @@ impl Waiting {
         }
     }
 
-    pub(crate) async fn subscription_check(&mut self) -> Result<(), Unserved> {
-        match self.seated().await {
-            Seated::Place => {
-                record_wait("started", self.since);
-                Ok(())
-            }
-            Seated::TurnedAway(why, _no_thread) => Err(why),
-            Seated::Stopped => Err(Unserved::Shutdown),
-        }
-    }
-
+    #[cfg(test)]
     pub(crate) fn has_place(&mut self) -> bool {
         if self.permit.is_none()
             && let Ok(Called::Place(permit)) = self.called.try_recv()
@@ -398,8 +373,8 @@ impl Waiting {
         withheld: impl Fn(&InboundMessage) -> bool,
     ) -> Vec<Next<T>> {
         let mut floor = self.gate.in_flight.lock();
-        match floor.line.remove(self.id).map(|waiter| waiter.spot) {
-            Some(Spot::Thread(thread)) => {
+        match floor.line.remove(self.id).map(|waiter| waiter.thread) {
+            Some(thread) => {
                 let permit = self.permit.take();
                 let asked = floor.asks(&thread);
                 let next = self.gate.start_ready(
@@ -421,7 +396,7 @@ impl Waiting {
                 self.span.in_scope(|| record_wait(outcome, self.since));
                 next
             }
-            Some(Spot::SubscriptionCheck) | None => Vec::new(),
+            None => Vec::new(),
         }
     }
 }
@@ -445,7 +420,7 @@ impl SessionGate {
         entry: &FollowUp,
     ) -> Result<Waiting, Unserved> {
         let (id, called) = line.join(
-            Spot::Thread(Thread::of(key, &entry.route, &entry.message)),
+            Thread::of(key, &entry.route, &entry.message),
             entry.admitted_at,
             &self.permits,
         )?;
@@ -466,25 +441,6 @@ impl SessionGate {
                 Attendance::Person => SignInputs::of(&entry.route, &entry.message).map(Box::new),
                 Attendance::Followed | Attendance::Unattended => None,
             },
-        })
-    }
-
-    pub(crate) fn wait_for_subscription_check(&self) -> Result<Waiting, Unserved> {
-        let since = tokio::time::Instant::now();
-        let mut floor = self.in_flight.lock();
-        let Floor { holders, line } = &mut *floor;
-        let (id, called) = line
-            .join(Spot::SubscriptionCheck, since, &self.permits)
-            .inspect_err(|why| record_wait(why.label(), since))?;
-        line.serve(holders, &self.permits);
-        Ok(Waiting {
-            gate: self.clone(),
-            id,
-            since,
-            called,
-            permit: None,
-            span: tracing::Span::none(),
-            sign: None,
         })
     }
 
@@ -515,11 +471,9 @@ impl SessionGate {
             .line
             .waiters
             .iter()
-            .filter(|waiter| match (&waiter.spot, &waiter.call) {
-                (Spot::Thread(thread), Call::Pending(_)) => {
-                    thread.key == *key && !floor.asks(thread)
-                }
-                (Spot::SubscriptionCheck, Call::Pending(_)) | (_, Call::Made) => false,
+            .filter(|waiter| match waiter.call {
+                Call::Pending(_) => waiter.thread.key == *key && !floor.asks(&waiter.thread),
+                Call::Made => false,
             })
             .map(|waiter| waiter.id)
             .collect();

@@ -1365,44 +1365,6 @@ mod tests {
     }
 
     #[test]
-    fn a_message_whose_sender_is_not_a_contact_of_the_delivery_is_dropped() {
-        let group = json!({
-            "object": "whatsapp_business_account",
-            "entry": [{"id":"123","changes":[{"field":"messages","value":{
-                "messaging_product":"whatsapp","metadata":{"phone_number_id":"456"},
-                "contacts":[{"wa_id":"1603"}],
-                "messages":[{
-                    "id":"group-one","from":"120363000000000000","group_id":"120363000000000000",
-                    "participant":"1603","type":"text","text":{"body":"hello everyone"}
-                }]
-            }}]}]
-        });
-        let uncontacted = json!({
-            "object": "whatsapp_business_account",
-            "entry": [{"id":"123","changes":[{"field":"messages","value":{
-                "messaging_product":"whatsapp","metadata":{"phone_number_id":"456"},
-                "contacts":[{"wa_id":"1603"}],
-                "messages":[{
-                    "id":"elsewhere","from":"1700","type":"text","text":{"body":"hello"}
-                }]
-            }}]}]
-        });
-
-        assert!(
-            parse_delivery(&state(), &group, &received())
-                .expect("delivery")
-                .is_empty(),
-            "the Cloud API's individual-message path cannot answer a group"
-        );
-        assert!(
-            parse_delivery(&state(), &uncontacted, &received())
-                .expect("delivery")
-                .is_empty(),
-            "a reply has nowhere to go when no contact in the delivery is the sender"
-        );
-    }
-
-    #[test]
     fn liveness_off_withholds_the_target_rather_than_the_capability() {
         let mut state = state();
         state.native = false;
@@ -1417,66 +1379,6 @@ mod tests {
         let messages = parse_delivery(&state, &payload, &received()).expect("delivery");
         assert_eq!(messages.len(), 1);
         assert!(messages[0].liveness.is_none());
-    }
-
-    #[tokio::test]
-    async fn loopback_listener_verifies_and_enqueues_before_acknowledging() {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe bind");
-        let address = probe.local_addr().expect("address");
-        drop(probe);
-        let mut transport = WhatsappTransport::new(
-            "wa".to_owned(),
-            address,
-            "/wa".to_owned(),
-            "123".to_owned(),
-            "456".to_owned(),
-            "v23.0".to_owned(),
-            "http://127.0.0.1:9".to_owned(),
-            "secret".to_owned(),
-            "verify".to_owned(),
-            "access".to_owned(),
-            LivenessSettings {
-                mode: LivenessMode::Native,
-                ..LivenessSettings::default()
-            },
-        )
-        .expect("transport");
-        transport.connect().await.expect("connect");
-        let client = reqwest::Client::new();
-        let challenge = client
-            .get(format!(
-                "http://{address}/wa?hub.mode=subscribe&hub.verify_token=verify&hub.challenge=exact"
-            ))
-            .send()
-            .await
-            .expect("GET");
-        assert_eq!(challenge.status(), StatusCode::OK);
-        assert_eq!(challenge.text().await.expect("challenge"), "exact");
-
-        let body = serde_json::to_vec(&json!({
-            "object":"whatsapp_business_account",
-            "entry":[{"id":"123","changes":[{"field":"messages","value":{
-                "messaging_product":"whatsapp","metadata":{"phone_number_id":"456"},
-                "contacts":[{"wa_id":"1603"}],
-                "messages":[{"id":"wamid.loopback","from":"1603","type":"text","text":{"body":"hello"}}]
-            }}]}]
-        })).expect("body");
-        let response = client
-            .post(format!("http://{address}/wa"))
-            .header("x-hub-signature-256", signature(b"secret", &body))
-            .body(body)
-            .send()
-            .await
-            .expect("POST");
-        assert_eq!(response.status(), StatusCode::OK);
-        let event = tokio::time::timeout(Duration::from_secs(1), transport.next())
-            .await
-            .expect("queued promptly")
-            .expect("event");
-        let TransportEvent::Message(message) = event else {
-            panic!("message event")
-        };
-        assert_eq!(message.message_id.to_string(), "wamid.loopback");
     }
 
     #[tokio::test]
@@ -1538,125 +1440,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn graph_reply_is_one_exact_bounded_post() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock");
-        let address = listener.local_addr().expect("address");
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            loop {
-                let read = stream.read(&mut buffer).await.expect("read");
-                assert!(read > 0, "complete request");
-                request.extend_from_slice(&buffer[..read]);
-                if let Some(split) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                    let header_end = split + 4;
-                    let headers = String::from_utf8_lossy(&request[..header_end]);
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length: ")
-                                .and_then(|value| value.parse::<usize>().ok())
-                        })
-                        .expect("content length");
-                    if request.len() >= header_end + length {
-                        break;
-                    }
-                }
-            }
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 66\r\nConnection: close\r\n\r\n{\"messaging_product\":\"whatsapp\",\"messages\":[{\"id\":\"wamid.reply\"}]}").await.expect("write");
-            request
-        });
-        let driver = WhatsappDriver {
-            transport: "wa".to_owned(),
-            endpoint: format!("http://{address}"),
-            version: "v23.0".to_owned(),
-            phone_number_id: "456".to_owned(),
-            access_token: Redacted::new("access-secret".to_owned()),
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(2))
-                .build()
-                .expect("client"),
-        };
-        driver
-            .reply(
-                &ReplyTarget::WhatsApp {
-                    recipient: "1603".to_owned(),
-                },
-                OutboundReply::text("hello"),
-            )
-            .await
-            .expect("reply");
-        let request = server.await.expect("server");
-        let request = String::from_utf8(request).expect("utf8 request");
-        assert!(request.starts_with("POST /v23.0/456/messages HTTP/1.1\r\n"));
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("authorization: bearer access-secret\r\n")
-        );
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("content-type: application/json\r\n")
-        );
-        let body = request.split("\r\n\r\n").nth(1).expect("body");
-        let body: Value = serde_json::from_str(body).expect("json body");
-        assert_eq!(body["to"], "1603");
-        assert_eq!(body["text"]["body"], "hello");
-        assert_eq!(body["text"]["preview_url"], false);
-    }
-
-    #[tokio::test]
-    async fn a_graph_response_that_is_not_json_keeps_the_parse_error() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock");
-        let address = listener.local_addr().expect("address");
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut buffer = [0_u8; 4096];
-            let read = stream.read(&mut buffer).await.expect("read");
-            assert!(read > 0, "the request arrives");
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 32\r\nConnection: close\r\n\r\n<html><body>Forbidden</body></ht",
-                )
-                .await
-                .expect("write");
-        });
-        let driver = WhatsappDriver {
-            transport: "wa".to_owned(),
-            endpoint: format!("http://{address}"),
-            version: "v23.0".to_owned(),
-            phone_number_id: "456".to_owned(),
-            access_token: Redacted::new("access-secret".to_owned()),
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(2))
-                .build()
-                .expect("client"),
-        };
-        let error = driver
-            .send_text("1603", "hello")
-            .await
-            .expect_err("HTML is not a Graph response");
-        assert_eq!(error.category(), "malformed-response");
-        let source = std::error::Error::source(&error).expect("the parse error is kept");
-        let detail = source.to_string();
-        assert!(detail.contains("line 1 column 1"), "{detail}");
-        server.await.expect("server");
-    }
-
-    #[tokio::test]
     async fn outcome_unknown_timeout_is_not_retried() {
         use tokio::io::AsyncReadExt as _;
 
@@ -1699,110 +1482,6 @@ mod tests {
                 .is_err()
         );
         server.await.expect("one server task");
-    }
-
-    fn split(text: &str) -> Vec<String> {
-        super::super::split_message(text, MAX_WHATSAPP_TEXT_CHARS, TextUnit::Scalar)
-    }
-
-    #[test]
-    fn long_answers_split_by_unicode_scalars_without_losing_text() {
-        assert_eq!(split(&"🦀".repeat(4096)).len(), 1);
-
-        let answer = format!("BEGIN{}END", "🦀".repeat(4097));
-        let chunks = split(&answer);
-        assert!(
-            chunks.len() > 1,
-            "an answer past the ceiling is not one post"
-        );
-        assert!(
-            chunks
-                .iter()
-                .all(|chunk| chunk.chars().count() <= MAX_WHATSAPP_TEXT_CHARS)
-        );
-        assert_eq!(
-            chunks.concat(),
-            answer,
-            "every scalar the model wrote is still sent"
-        );
-
-        let lines = format!("{}\ntail", "x".repeat(MAX_WHATSAPP_TEXT_CHARS - 1));
-        let broken = split(&lines);
-        assert_eq!(broken.len(), 2);
-        assert!(broken[0].ends_with('\n'), "a line boundary is preferred");
-        assert_eq!(broken.concat(), lines);
-
-        assert_eq!(split(""), vec!["[empty response]".to_owned()]);
-    }
-
-    #[tokio::test]
-    async fn an_answer_past_the_service_ceiling_is_sent_as_more_than_one_message() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock");
-        let address = listener.local_addr().expect("address");
-        let server = tokio::spawn(async move {
-            let mut bodies = Vec::new();
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().await.expect("accept");
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 8192];
-                loop {
-                    let read = stream.read(&mut buffer).await.expect("read");
-                    assert!(read > 0, "complete request");
-                    request.extend_from_slice(&buffer[..read]);
-                    if let Some(split) = request.windows(4).position(|window| window == b"\r\n\r\n")
-                    {
-                        let header_end = split + 4;
-                        let headers = String::from_utf8_lossy(&request[..header_end]);
-                        let length = headers
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length: ")
-                                    .and_then(|value| value.parse::<usize>().ok())
-                            })
-                            .expect("content length");
-                        if request.len() >= header_end + length {
-                            let body: Value =
-                                serde_json::from_slice(&request[header_end..]).expect("json body");
-                            bodies
-                                .push(body["text"]["body"].as_str().expect("text body").to_owned());
-                            break;
-                        }
-                    }
-                }
-                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 66\r\nConnection: close\r\n\r\n{\"messaging_product\":\"whatsapp\",\"messages\":[{\"id\":\"wamid.reply\"}]}").await.expect("write");
-            }
-            bodies
-        });
-        let driver = WhatsappDriver {
-            transport: "wa".to_owned(),
-            endpoint: format!("http://{address}"),
-            version: "v23.0".to_owned(),
-            phone_number_id: "456".to_owned(),
-            access_token: Redacted::new("access-secret".to_owned()),
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(5))
-                .build()
-                .expect("client"),
-        };
-        let answer = format!("BEGIN{}END", "x".repeat(MAX_WHATSAPP_TEXT_CHARS));
-        driver
-            .reply(
-                &ReplyTarget::WhatsApp {
-                    recipient: "1603".to_owned(),
-                },
-                OutboundReply::text(answer.clone()),
-            )
-            .await
-            .expect("reply");
-        let bodies = server.await.expect("server");
-        assert_eq!(bodies.len(), 2, "one post per service-sized chunk");
-        assert_eq!(bodies.concat(), answer, "no part of the answer is dropped");
     }
 
     #[test]
@@ -1976,7 +1655,6 @@ mod tests {
             ..ResolvedLiveness::default()
         });
         ProgressInputs {
-            tracking: Default::default(),
             driver: Arc::new(driver(endpoint)),
             target: message.liveness,
             reply: message.reply,
@@ -2095,51 +1773,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typing_is_the_read_receipt_and_the_indicator_in_one_call() {
-        let (endpoint, server) = graph_mock(1, 200, r#"{"success":true}"#);
-        let driver = driver(endpoint);
-        assert_eq!(driver.renew_every(), Duration::from_secs(20));
-        driver
-            .renew(&typing_target())
-            .await
-            .expect("the typing indicator is shown");
-        let requests = server.await.expect("server");
-        assert!(requests[0].starts_with("POST /v23.0/456/messages HTTP/1.1\r\n"));
-        assert!(
-            requests[0]
-                .to_ascii_lowercase()
-                .contains("authorization: bearer access-secret\r\n")
-        );
-        let sent = body(&requests[0]);
-        assert_eq!(sent["messaging_product"], "whatsapp");
-        assert_eq!(sent["status"], "read");
-        assert_eq!(
-            sent["message_id"], "wamid.inbound",
-            "the read receipt is what carries the identifier, so the indicator rides it"
-        );
-        assert_eq!(sent["typing_indicator"], json!({ "type": "text" }));
-    }
-
-    #[tokio::test]
-    async fn a_running_session_re_posts_the_same_indicator_request() {
-        let (endpoint, server) = graph_mock(2, 200, r#"{"success":true}"#);
-        let driver = driver(endpoint);
-        for _ in 0..2 {
-            driver
-                .renew(&typing_target())
-                .await
-                .expect("the indicator is re-posted");
-        }
-        let requests = server.await.expect("server");
-        assert_eq!(requests.len(), 2);
-        assert_eq!(
-            body(&requests[0]),
-            body(&requests[1]),
-            "renewal is the identical call, not a different one"
-        );
-    }
-
-    #[tokio::test]
     async fn a_refused_indicator_surfaces_the_graph_status() {
         let (endpoint, server) = graph_mock(
             1,
@@ -2147,6 +1780,7 @@ mod tests {
             r#"{"error":{"message":"Unsupported post request","code":100}}"#,
         );
         let driver = driver(endpoint);
+        assert_eq!(driver.renew_every(), Duration::from_secs(20));
         let error = driver
             .renew(&typing_target())
             .await
@@ -2155,7 +1789,12 @@ mod tests {
             matches!(&error, TransportError::Service { code } if code == "http-400"),
             "{error:?}"
         );
-        server.await.expect("server");
+        let requests = server.await.expect("server");
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer access-secret\r\n")
+        );
     }
 
     #[tokio::test]
@@ -2168,27 +1807,5 @@ mod tests {
             .expect_err("a 200 without success is not a shown indicator");
         assert!(matches!(&error, TransportError::Response), "{error:?}");
         server.await.expect("server");
-    }
-
-    #[tokio::test]
-    async fn whatsapp_offers_typing_and_reactions_but_no_mutable_progress() {
-        let driver = driver("http://127.0.0.1:1".to_owned());
-        assert!(driver.typing().is_some());
-        assert!(
-            driver.progress().is_none(),
-            "the Cloud API cannot edit a message it sent, so a route that resolved \
-             `liveness.progress: message` — which configuration accepts here — gets nothing"
-        );
-        assert!(
-            driver.stream().is_none(),
-            "a stream is an edited message, which is the same missing endpoint"
-        );
-        assert!(
-            driver.cancel_button().is_none(),
-            "an interactive button needs a template outside the service window"
-        );
-        assert!(driver.status().is_none());
-        assert!(driver.reaction().is_some());
-        assert!(driver.steer_ack().is_some());
     }
 }

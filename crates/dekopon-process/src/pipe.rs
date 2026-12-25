@@ -10,36 +10,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{LimitExceeded, RetainedBytes, TreeContext};
-
-pub struct ChargedBytes {
-    pub bytes: Vec<u8>,
-    charges: Vec<RetainedBytes>,
-}
-
-impl ChargedBytes {
-    pub fn into_parts(self) -> (Vec<u8>, Vec<RetainedBytes>) {
-        (self.bytes, self.charges)
-    }
-
-    fn new() -> Self {
-        Self {
-            bytes: Vec::new(),
-            charges: Vec::new(),
-        }
-    }
-
-    fn extend(
-        &mut self,
-        chunk: impl IntoIterator<Item = u8>,
-        len: usize,
-        budget: &TreeContext,
-    ) -> Result<(), LimitExceeded> {
-        self.charges.push(budget.retain(len as u64)?);
-        self.bytes.extend(chunk);
-        Ok(())
-    }
-}
+use crate::{LimitExceeded, TreeContext};
 
 pub const CHUNK_BYTES: usize = 4 * 1024;
 
@@ -108,14 +79,20 @@ impl<C> PipeReader<C> {
         context: C,
         observe: fn(usize, &C),
     ) -> std::io::Result<Self> {
+        // The timeout belongs to the socket, so it crosses to another process with it. macOS
+        // refuses to set one after the writer has gone.
         socket.set_read_timeout(Some(POLL))?;
-        Ok(Self {
+        Ok(Self::from_timed_socket(socket, context, observe))
+    }
+
+    pub fn from_timed_socket(socket: UnixStream, context: C, observe: fn(usize, &C)) -> Self {
+        Self {
             source: Source::Socket(socket),
             pending: VecDeque::new(),
             ended: Arc::default(),
             context,
             observe,
-        })
+        }
     }
 
     pub fn from_bytes(bytes: Vec<u8>, context: C, observe: fn(usize, &C)) -> Self {
@@ -125,6 +102,13 @@ impl<C> PipeReader<C> {
             ended: Arc::new(AtomicBool::new(true)),
             context,
             observe,
+        }
+    }
+
+    pub fn into_socket(self) -> Option<UnixStream> {
+        match self.source {
+            Source::Socket(socket) => Some(socket),
+            Source::Channel(_) | Source::Fixed => None,
         }
     }
 
@@ -226,24 +210,20 @@ impl<C> PipeReader<C> {
         }
     }
 
-    pub fn read_line(
-        &mut self,
-        budget: &TreeContext,
-    ) -> Result<Option<ChargedBytes>, LimitExceeded> {
-        let mut line = ChargedBytes::new();
+    pub fn read_line(&mut self, budget: &TreeContext) -> Result<Option<Vec<u8>>, LimitExceeded> {
+        let mut line = Vec::new();
         loop {
             if let Some(offset) = self.pending.iter().position(|byte| *byte == b'\n') {
-                line.extend(self.pending.drain(..=offset), offset + 1, budget)?;
-                self.observe(line.bytes.len());
+                line.extend(self.pending.drain(..=offset));
+                self.observe(line.len());
                 return Ok(Some(line));
             }
-            let len = self.pending.len();
-            line.extend(self.pending.drain(..), len, budget)?;
+            line.extend(self.pending.drain(..));
             match self.fetch(budget, &AtomicBool::new(false))? {
                 ReadOutcome::Bytes(chunk) => self.pending.extend(chunk),
-                ReadOutcome::End if line.bytes.is_empty() => return Ok(None),
+                ReadOutcome::End if line.is_empty() => return Ok(None),
                 ReadOutcome::End => {
-                    self.observe(line.bytes.len());
+                    self.observe(line.len());
                     return Ok(Some(line));
                 }
             }
@@ -296,10 +276,7 @@ mod tests {
         assert_eq!(writer.write(b"a\nbc"), WriteOutcome::Accepted);
         drop(writer);
         assert_eq!(
-            reader
-                .read_line(&budget)
-                .expect("reads")
-                .map(|line| line.bytes),
+            reader.read_line(&budget).expect("reads"),
             Some(b"a\n".to_vec())
         );
         assert_eq!(
@@ -319,11 +296,7 @@ mod tests {
             CallBudget::new(32),
             crate::tests::threads(),
         );
-        let mut seen = reader
-            .read_line(&budget)
-            .expect("reads")
-            .expect("a line")
-            .bytes;
+        let mut seen = reader.read_line(&budget).expect("reads").expect("a line");
         while let ReadOutcome::Bytes(chunk) = reader.read(&budget).expect("reads") {
             seen.extend(chunk);
         }
@@ -346,26 +319,6 @@ mod tests {
         let mut reader = PipeReader::from_bytes(b"a\nbc".to_vec(), Arc::clone(&observed), count);
         assert_eq!(drain_lines_then_reads(&mut reader), b"a\nbc".to_vec());
         assert_eq!(observed.load(atomic::Ordering::Relaxed), 4);
-    }
-
-    #[test]
-    fn a_growing_line_and_drain_are_charged_before_appending() {
-        let budget = TreeContext::new(
-            Limits {
-                max_value_bytes: 12,
-                ..Limits::default()
-            },
-            CallBudget::new(32),
-            crate::tests::threads(),
-        );
-        let (mut writer, mut reader) = pipe((), (), |_, _| {}, |_, _, _| {});
-        assert_eq!(writer.write(b"1234567890123456"), WriteOutcome::Accepted);
-        drop(writer);
-        assert!(matches!(
-            reader.read_line(&budget),
-            Err(LimitExceeded::ValueBytes { maximum: 12 })
-        ));
-        assert_eq!(budget.value_bytes(), 0);
     }
 
     #[test]

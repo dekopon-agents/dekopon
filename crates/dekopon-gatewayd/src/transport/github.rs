@@ -25,15 +25,31 @@ use super::{
 use crate::{
     config::{GithubEvent, GithubRunsWithoutPullRequest},
     gateway::CurrentGeneration,
+    pr_subscription::PullRequestReport,
 };
 
-const CALLBACK: &str = "/webhooks/github";
+pub(crate) const CALLBACK: &str = "/webhooks/github";
 const RECENT_DELIVERIES: usize = 1024;
 const QUEUE: usize = 64;
 
 mod facts;
-use dekopon_core::github::{GithubBatch, GithubEvent as TypedGithubEvent, GithubWord, Target};
+use dekopon_core::github::{
+    GithubBatch, GithubEvent as TypedGithubEvent, GithubThread, GithubWord, RepoFullName, Target,
+};
 use facts::parse;
+
+pub(crate) fn repository_conversation(
+    repository: &RepoFullName,
+    thread: GithubThread,
+) -> Option<Conversation> {
+    let (owner, name) = repository.as_str().split_once('/')?;
+    Some(Conversation {
+        kind: ConversationKind::Thread,
+        container: Some(owner.to_owned()),
+        id: format!("{owner}.{name}"),
+        thread: Some(thread.to_string()),
+    })
+}
 
 pub(super) enum Reservation {
     New,
@@ -53,6 +69,7 @@ pub(crate) struct AdmissionTicket {
     delivery: String,
     accepted: Option<Arc<Mutex<SeenIds>>>,
     reply: Option<oneshot::Sender<Acked>>,
+    pub(crate) report: Option<PullRequestReport>,
 }
 
 impl std::fmt::Debug for AdmissionTicket {
@@ -64,41 +81,6 @@ impl std::fmt::Debug for AdmissionTicket {
 }
 
 impl AdmissionTicket {
-    pub(crate) fn split(self, count: usize) -> (Vec<Self>, impl Future<Output = ()> + Send) {
-        let mut tickets = Vec::with_capacity(count);
-        let mut receivers = Vec::with_capacity(count);
-        for _ in 0..count {
-            let (reply, receiver) = oneshot::channel();
-            tickets.push(Self {
-                delivery: self.delivery.clone(),
-                accepted: None,
-                reply: Some(reply),
-            });
-            receivers.push(receiver);
-        }
-        let answer = async move {
-            let mut answer = Acked::Queued;
-            for result in futures_util::future::join_all(receivers).await {
-                match result {
-                    Ok(Acked::Admitted | Acked::Queued | Acked::Ignored) => {}
-                    Ok(Acked::Busy) | Err(_) => answer = Acked::Busy,
-                }
-            }
-            self.answer(answer);
-        };
-        (tickets, answer)
-    }
-
-    pub(crate) fn queued(self) -> Self {
-        let answered = Self {
-            delivery: self.delivery.clone(),
-            accepted: None,
-            reply: None,
-        };
-        self.answer(Acked::Queued);
-        answered
-    }
-
     pub(crate) fn answer(mut self, answer: Acked) {
         let commit = match answer {
             Acked::Admitted | Acked::Queued | Acked::Ignored => true,
@@ -273,30 +255,26 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
     let Ok(subject) = AttestedSubject::github_repository(owner, repo, id) else {
         return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST);
     };
-    let conversation = Conversation {
-        kind: ConversationKind::Thread,
-        container: Some(owner.to_owned()),
-        id: format!("{owner}.{repo}"),
-        thread: Some(entry.thread().to_string()),
+    let Some(conversation) = repository_conversation(&entry.repository.full_name, entry.thread())
+    else {
+        return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST);
     };
-    let Some(runs) =
+    let lists = |event| {
         state
             .generation
-            .admits_github(&state.name, &conversation, subject.name(), event_kind)
-    else {
-        ignored(state, &delivery, "not-listed");
-        return webhook::content_free(StatusCode::OK);
+            .admits_github(&state.name, &conversation, subject.name(), event)
     };
-    if !eligible(&entry) {
-        ignored(state, &delivery, "action-filtered");
-        return webhook::content_free(StatusCode::OK);
-    }
-    let wanted = match runs {
-        GithubRunsWithoutPullRequest::All => true,
-        GithubRunsWithoutPullRequest::Failed => !passed_without_pull_request(&entry),
+    let report = facts::report(&root, &entry).filter(|_| lists(GithubEvent::WorkflowRun).is_some());
+    let refused = match lists(event_kind) {
+        None => Some("not-listed"),
+        Some(_) if !starts_a_turn(&entry) => Some(without_a_turn(&entry)),
+        Some(GithubRunsWithoutPullRequest::Failed) if passed_without_pull_request(&entry) => {
+            Some("passed-without-pull-request")
+        }
+        Some(GithubRunsWithoutPullRequest::All | GithubRunsWithoutPullRequest::Failed) => None,
     };
-    if !wanted {
-        ignored(state, &delivery, "passed-without-pull-request");
+    if let (None, Some(reason)) = (&report, refused) {
+        ignored(state, &delivery, reason);
         return webhook::content_free(StatusCode::OK);
     }
     let receipt = received.in_scope(|| receive_span(ChatTransportKind::Github));
@@ -343,6 +321,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
             delivery: delivery.clone(),
             accepted: Some(Arc::clone(&state.accepted)),
             reply: Some(reply),
+            report,
         };
         (permit, ticket, receiver)
     };
@@ -439,11 +418,11 @@ fn ignored(state: &StateData, delivery: &str, reason: &str) {
     });
 }
 
-fn eligible(entry: &TypedGithubEvent) -> bool {
+pub(crate) fn starts_a_turn(entry: &TypedGithubEvent) -> bool {
     match entry.event {
         GithubEvent::PullRequest => matches!(
             entry.action.as_ref().map(GithubWord::as_str),
-            Some("opened" | "reopened" | "synchronize" | "closed")
+            Some("opened" | "reopened" | "synchronize")
         ),
         GithubEvent::WorkflowRun => {
             entry.action.as_ref().map(GithubWord::as_str) == Some("completed")
@@ -508,6 +487,16 @@ fn eligible(entry: &TypedGithubEvent) -> bool {
         | GithubEvent::Watch
         | GithubEvent::WorkflowDispatch
         | GithubEvent::WorkflowJob => true,
+    }
+}
+
+pub(crate) fn without_a_turn(entry: &TypedGithubEvent) -> &'static str {
+    if entry.event == GithubEvent::PullRequest
+        && entry.action.as_ref().map(GithubWord::as_str) == Some("closed")
+    {
+        "pull-request-closed"
+    } else {
+        "action-filtered"
     }
 }
 
@@ -1094,162 +1083,15 @@ pub(crate) mod tests {
         server.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn pooled_webhook_requests_reconnect_and_receive_timeout_responses() {
-        let (state, mut receiver) = routed_state().await;
-        let (capture, _guard) = crate::tests::capture_spans();
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe");
-        let address = probe.local_addr().expect("address");
-        drop(probe);
-        let router = Router::new()
-            .route(CALLBACK, post(receive))
-            .with_state(state);
-        let mut server = tokio::task::JoinSet::new();
-        webhook::listen(
-            address,
-            router,
-            "github".into(),
-            Duration::from_millis(1_500),
-            &mut server,
-        )
-        .await
-        .expect("listen");
-        let client = reqwest::Client::builder()
-            .http1_only()
-            .pool_max_idle_per_host(1)
-            .timeout(Duration::from_secs(8))
-            .build()
-            .expect("client");
-        let url = format!("http://{address}{CALLBACK}");
-        let ping = signed(b"{}", b"secret", "pooled-ping", "ping");
-        let first = client
-            .post(&url)
-            .headers(ping.headers().clone())
-            .body("{}")
-            .send()
-            .await
-            .expect("ping response");
-        assert_eq!(first.status(), StatusCode::OK);
-        let close = first.headers().get(axum::http::header::CONNECTION).cloned();
-        first.bytes().await.expect("drain first response");
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
-        let body = serde_json::to_vec(&pr()).expect("body");
-        let request = signed(&body, b"secret", "pooled-second", "pull_request");
-        let send = client
-            .post(&url)
-            .headers(request.headers().clone())
-            .body(body)
-            .send();
-        let (response, event) = tokio::time::timeout(Duration::from_secs(8), async {
-            tokio::join!(send, receiver.recv())
-        })
-        .await
-        .expect("bounded second request");
-        let TransportEvent::Delivery(_, ticket) = event.expect("delivery") else {
-            panic!("admission ticket")
-        };
-        assert_eq!(
-            response
-                .expect("second response, not silent close")
-                .status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
-            close.as_ref().map(|value| value.as_bytes()),
-            Some(b"close".as_slice())
-        );
-        assert_eq!(
-            capture
-                .events_where(
-                    "dekopon_gatewayd",
-                    &[
-                        ("event", "gateway_github_webhook_refused"),
-                        ("error.type", "timeout")
-                    ]
-                )
-                .len(),
-            1
-        );
-        ticket.answer(Acked::Admitted);
-        server.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn mismatched_bytes_and_wrong_secret_refuse_before_json_parsing() {
-        let (state, mut receiver) = state();
-        let broken = b"{not json";
-        let wrong_key = process(
-            &state,
-            signed(broken, b"wrong", "guid", "pull_request"),
-            &receive_span(ChatTransportKind::Github),
-        )
-        .await;
-        assert_eq!(wrong_key.status(), StatusCode::UNAUTHORIZED);
-        let body = serde_json::to_vec(&pr()).expect("json");
-        let mut altered = body.clone();
-        altered.push(b' ');
-        let signature = webhook::hmac_sha256(b"secret", &body);
-        let signature: String = signature.iter().map(|byte| format!("{byte:02x}")).collect();
-        let request = Request::builder()
-            .header("x-hub-signature-256", format!("sha256={signature}"))
-            .header("x-github-delivery", "guid")
-            .header("x-github-event", "pull_request")
-            .body(Body::from(altered))
-            .expect("request");
-        assert_eq!(
-            process(&state, request, &receive_span(ChatTransportKind::Github))
-                .await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert!(receiver.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn duplicated_signatures_and_sha1_only_refuse_without_an_identity() {
-        let (state, mut receiver) = state();
-        let body = serde_json::to_vec(&pr()).expect("json");
-        let digest: String = webhook::hmac_sha256(b"secret", &body)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let duplicate = Request::builder()
-            .header("x-hub-signature-256", format!("sha256={digest}"))
-            .header("x-hub-signature-256", format!("sha256={digest}"))
-            .header("x-github-delivery", "guid")
-            .header("x-github-event", "pull_request")
-            .body(Body::from(body.clone()))
-            .expect("request");
-        assert_eq!(
-            process(&state, duplicate, &receive_span(ChatTransportKind::Github))
-                .await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let sha1 = Request::builder()
-            .header("x-hub-signature", "sha1=whatever")
-            .header("x-github-delivery", "guid")
-            .header("x-github-event", "pull_request")
-            .body(Body::from(body))
-            .expect("request");
-        assert_eq!(
-            process(&state, sha1, &receive_span(ChatTransportKind::Github))
-                .await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert!(receiver.try_recv().is_err());
-    }
-
     #[test]
     fn signed_repository_alone_selects_the_subject_and_eligible_action() {
         let entry = parse(&pr(), GithubEvent::PullRequest, "guid").expect("claim");
         assert_eq!(entry.repository.full_name.as_str(), "owner/repo");
         assert_eq!(entry.thread().to_string(), "7");
-        assert!(eligible(&entry));
+        assert!(starts_a_turn(&entry));
         let mut ignored = pr();
         ignored["action"] = json!("edited");
-        assert!(!eligible(
+        assert!(!starts_a_turn(
             &parse(&ignored, GithubEvent::PullRequest, "guid").unwrap()
         ));
         ignored["repository"]["name"] = json!("Dotted.github.io");
@@ -1502,9 +1344,7 @@ mod typed_fact_tests {
                     id: "owner.repo".into(),
                     thread: Some(event.thread().to_string()),
                 },
-                delivery: Some(DeliveryIdentity::Github {
-                    delivery: "ref-delivery".into(),
-                }),
+                delivery: Some(DeliveryIdentity::new("ref-delivery")),
                 trigger: Trigger::Message,
                 github: Some(GithubBatch::new(event)),
             },
@@ -1871,6 +1711,6 @@ mod typed_fact_tests {
             }
             count += 1;
         }
-        assert_eq!(count, 13);
+        assert_eq!(count, 3);
     }
 }

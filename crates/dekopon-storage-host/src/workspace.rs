@@ -30,7 +30,7 @@ mod reclaim;
 use activity::Activity;
 pub use queue::{CommitRefusal, Expect, Op};
 use queue::{Location, Pending, Roots, apply, resolve};
-pub use reclaim::{GENERATION_CHARS, RetiredWorkspace};
+pub use reclaim::RetiredWorkspace;
 
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
 const BLOCK: u64 = 4_096;
@@ -1955,6 +1955,7 @@ mod tests {
         pub(super) static REMOVE_RETIRED: std::cell::RefCell<Option<RemoveRetired>> = const { std::cell::RefCell::new(None) };
         pub(super) static LIST_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
         pub(super) static APPLY_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+        pub(super) static RESERVE_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
         pub(super) static FAIL_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static CARRY_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
@@ -2688,6 +2689,112 @@ mod tests {
                     assert_eq!((call.pool.ledger.used(), call.pool.ledger.files()), (0, 0));
                 }
             }
+        }
+    }
+
+    fn full_budget() -> (tempfile::TempDir, Arc<Workspace>, WorkspaceSession) {
+        let root = tempfile::tempdir().unwrap();
+        let limits = reclaim_limits();
+        let workspace = Workspace::boot(root.path(), &limits, writer_lock()).unwrap();
+        let writer = pool(&workspace);
+        put(&writer, "x", b"new");
+        let victim = channel_pool(&workspace, "old");
+        victim.touch();
+        put(&victim, "f", b"old");
+        let call =
+            WorkspaceSession::begin(writer, "queue".parse().unwrap(), StorageAccess::ReadWrite);
+        (root, workspace, call)
+    }
+
+    #[test]
+    fn a_write_whose_condition_already_fails_leaves_idle_workspaces_alone() {
+        for changed in [false, true] {
+            let (_root, workspace, mut call) = full_budget();
+            let opened = call.open("x").unwrap();
+            fs::remove_file(host(&call.pool, "x")).unwrap();
+            fs::write(host(&call.pool, "x"), b"new").unwrap();
+            let (expect, failure) = if changed {
+                (Expect::Unchanged(&opened), Failure::Changed)
+            } else {
+                (Expect::Absent, Failure::AlreadyExists)
+            };
+            let refusal = call.queue(&[Op::Write {
+                path: "x",
+                bytes: b"two",
+                expect,
+            }]);
+            let victim = channel_pool(&workspace, "old");
+            assert_eq!(victim.open("f").unwrap().read_at(0, 3).unwrap(), b"old");
+            let Err(QueueError::Entry(error)) = refusal else {
+                panic!("expected {failure:?}, got {refusal:?}");
+            };
+            assert_eq!((error.path.as_str(), error.failure), ("/x", failure));
+            assert!(!workspace.records.exists());
+            assert_eq!(workspace.used_bytes(), 6);
+            assert_eq!((call.pool.ledger.used(), call.pool.ledger.files()), (3, 1));
+        }
+    }
+
+    #[test]
+    fn a_queue_over_its_own_limit_leaves_idle_workspaces_alone_when_room_appears() {
+        let root = tempfile::tempdir().unwrap();
+        let mut limits = reclaim_limits();
+        limits.fs.per_pool.max_bytes = 4;
+        limits.fs.per_pool.max_file_bytes = 4;
+        let workspace = Workspace::boot(root.path(), &limits, writer_lock()).unwrap();
+        let writer = pool(&workspace);
+        put(&writer, "x", b"ab");
+        put(&writer, "y", b"c");
+        let victim = channel_pool(&workspace, "old");
+        victim.touch();
+        put(&victim, "f", b"old");
+        let kept = host(&victim, "f");
+        drop(victim);
+        let mut call = WorkspaceSession::begin(
+            Arc::clone(&writer),
+            "queue".parse().unwrap(),
+            StorageAccess::ReadWrite,
+        );
+        RESERVE_GAP.set(Some(Box::new(move || writer.remove("y").unwrap())));
+        let refusal = call.queue(&[Op::Write {
+            path: "x",
+            bytes: b"12",
+            expect: Expect::Absent,
+        }]);
+        assert_eq!(fs::read(kept).unwrap(), b"old");
+        assert!(!workspace.records.exists());
+        let Err(QueueError::Entry(error)) = refusal else {
+            panic!("expected a refusal, got {refusal:?}");
+        };
+        assert_eq!(refused(error).limit, QuotaLimit::PoolBytes);
+        assert_eq!((call.pool.ledger.used(), call.pool.ledger.files()), (2, 1));
+        assert_eq!(workspace.used_bytes(), 5);
+    }
+
+    #[test]
+    fn a_remove_queued_before_a_create_still_makes_room_for_it() {
+        let remove = || Op::Remove {
+            path: "x",
+            unchanged: None,
+        };
+        let create = || Op::Write {
+            path: "x",
+            bytes: b"two",
+            expect: Expect::Absent,
+        };
+        for calls in [
+            vec![vec![remove(), create()]],
+            vec![vec![remove()], vec![create()]],
+        ] {
+            let (_root, workspace, mut call) = full_budget();
+            for ops in &calls {
+                call.queue(ops).unwrap();
+            }
+            let writer = call.pool();
+            call.finish(true).unwrap();
+            assert_eq!(writer.open("x").unwrap().read_at(0, 3).unwrap(), b"two");
+            let victim = channel_pool(&workspace, "old");
+            assert!(victim.stat("f").unwrap().is_none());
         }
     }
 

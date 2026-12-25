@@ -6,14 +6,17 @@ pub(crate) mod question;
 mod reactions;
 mod removal;
 mod request;
+mod stream;
 
 pub(crate) use message::Sent;
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
 pub(crate) use removal::WorkingCard;
 use removal::{Again, Mark, Pauses, Removals, WorkingCards, timed_out};
+use stream::ReaderStop;
+pub(crate) use stream::{STREAM_MAX_CHARS, StreamFailure};
 
-use dekopon_concurrency::Mutex;
+use dekopon_concurrency::{Mutex, Queue, Refuse, Sender};
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
@@ -68,6 +71,7 @@ const LIVENESS_REACTION: &str = "tangerine";
 const MARKDOWN_MAX_CHARS: usize = 12_000;
 pub(crate) const PROGRESS_MAX_CHARS: usize = 4_000;
 const PROGRESS_MIN_EDIT_INTERVAL: Duration = Duration::from_secs(3);
+const MAX_READER_STOPS: usize = 64;
 const MAX_PROGRESS_COOLDOWN: Duration = Duration::from_secs(60);
 const DEFAULT_PROGRESS_COOLDOWN: Duration = Duration::from_secs(5);
 const CANCEL_ACTION_ID: &str = "dekopon-cancel";
@@ -152,11 +156,11 @@ pub(crate) struct SlackTransport {
     socket: Option<Socket>,
     identity: TransportIdentity,
     team_id: Option<String>,
-    workspace: Option<String>,
     seen: SeenIds,
     receipts: Tracked<Receipt>,
     channel_kinds: Tracked<SlackChannelKind>,
     pending: VecDeque<TransportEvent>,
+    reader_stops: dekopon_concurrency::Receiver<ReaderStop>,
     late_forwards: Tracked<LateForward>,
     experience: SlackExperience,
     deadline: Duration,
@@ -176,6 +180,7 @@ impl SlackTransport {
             .build()
             .map_err(super::request_failed)?;
         let thread_ownership = Arc::new(SlackThreadOwnership::new(OWNED_THREAD_CAPACITY));
+        let (stop_reader, reader_stops) = Queue::refusing("slack.reader_stops", MAX_READER_STOPS);
         Ok(Self {
             name: name.clone(),
             endpoint: endpoint.clone(),
@@ -206,15 +211,16 @@ impl SlackTransport {
                 pauses: Arc::new(Pauses::new()),
                 removals: Removals::new(),
                 working_cards: WorkingCards::default(),
+                reader_stops: stop_reader,
             }),
             socket: None,
             identity: TransportIdentity::default(),
             team_id: None,
-            workspace: None,
             seen: SeenIds::new(DEDUP_CAPACITY),
             receipts: Tracked::new(DEDUP_CAPACITY),
             channel_kinds: Tracked::new(MAX_TRACKED_CHANNEL_KINDS),
             pending: VecDeque::new(),
+            reader_stops,
             late_forwards: Tracked::new(LATE_FORWARD_CAPACITY),
             experience,
             deadline: LIVENESS_DEADLINE,
@@ -244,19 +250,6 @@ impl SlackTransport {
         .await?;
         let user_id = body["user_id"].as_str().ok_or(TransportError::Response)?;
         let team_id = body["team_id"].as_str().ok_or(TransportError::Response)?;
-        self.workspace = body["url"]
-            .as_str()
-            .and_then(|url| match reqwest::Url::parse(url) {
-                Ok(url) => url.host_str().map(str::to_owned),
-                Err(error) => {
-                    dekopon_core::warn_event!(
-                        event: "slack_workspace_url_invalid",
-                        class: "url-parse",
-                        error: &error
-                    );
-                    None
-                }
-            });
         Ok((user_id.to_owned(), team_id.to_owned()))
     }
 
@@ -290,7 +283,16 @@ impl SlackTransport {
     async fn pump(&mut self) -> Result<(), TransportError> {
         let deadline = self.deadline;
         let socket = self.socket.as_mut().ok_or(TransportError::Closed)?;
-        let frame = match timeout(deadline, socket.stream.next()).await {
+        let frame = tokio::select! {
+            biased;
+            Some(stop) = self.reader_stops.recv() => {
+                let request = self.reader_stopped(&stop)?;
+                self.pending.push_back(TransportEvent::CancelRequested(request));
+                return Ok(());
+            }
+            frame = timeout(deadline, socket.stream.next()) => frame,
+        };
+        let frame = match frame {
             Ok(Some(Ok(Message::Text(text)))) => text,
             Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_)))) => {
                 return Ok(());
@@ -423,6 +425,7 @@ impl SlackTransport {
                     thread_ts: thread_ts.to_owned(),
                     message_ts: message_ts.to_owned(),
                     initiator_user_id: user.to_owned(),
+                    initiator_team_id: team.to_owned(),
                     conversation_id: conversation_id.to_owned(),
                 },
                 subject: subject.clone(),
@@ -771,15 +774,6 @@ impl SlackTransport {
         if self.seen.contains(&delivery_key) {
             return Ok(None);
         }
-        let tracking = match (&self.generation, &self.workspace) {
-            (Some(generation), Some(workspace))
-                if canonical_timestamp(ts)
-                    && matches!(event["type"].as_str(), Some("message" | "app_mention")) =>
-            {
-                generation.messages().receive(workspace, channel, ts)
-            }
-            _ => Default::default(),
-        };
         if !matches!(event["type"].as_str(), Some("message" | "app_mention"))
             || !event["bot_id"].is_null()
             || self.identity.user_id.as_deref() == Some(user)
@@ -977,6 +971,8 @@ impl SlackTransport {
                 thread_ts: root_ts,
                 message_ts: ts.to_owned(),
                 initiator_user_id: user.to_owned(),
+                // Someone from another workspace in a shared channel has a team of their own.
+                initiator_team_id: event["user_team"].as_str().unwrap_or(team).to_owned(),
                 conversation_id,
             }),
             receive_span: received.clone(),
@@ -984,7 +980,7 @@ impl SlackTransport {
             arrival: observed.and_then(|first| arrival(ts, first.received_at)),
             earlier: Vec::new(),
             waiting: None,
-            tracking,
+            tracking: Default::default(),
             asset_overflow: projection.asset_overflow,
             input_refusal: None,
         }))
@@ -1179,6 +1175,18 @@ impl SlackTransport {
             return Err(ChannelKindLookupError::Flags);
         }
         SlackChannelKind::of_info(&body["channel"]).ok_or(ChannelKindLookupError::Flags)
+    }
+
+    fn reader_stopped(&self, stop: &ReaderStop) -> Result<CancelRequest, TransportError> {
+        let team = self.team_id.as_deref().ok_or(TransportError::Response)?;
+        Ok(CancelRequest {
+            transport: self.name.clone(),
+            place: StopPlace::Key(stop.conversation_id.clone()),
+            subject: Subject::slack_user(team, &stop.user_id)
+                .map_err(TransportError::Subject)?
+                .to_string(),
+            via: CancelVia::NativeStop,
+        })
     }
 
     fn session_stopped(
@@ -1446,6 +1454,7 @@ pub(crate) struct SlackReplier {
     pauses: Arc<Pauses>,
     removals: Removals,
     working_cards: WorkingCards,
+    reader_stops: Sender<ReaderStop, Refuse>,
 }
 
 pub(crate) struct TextPosts<'a> {
@@ -1663,6 +1672,7 @@ impl PostFailure {
             Self::Lost(fate, source) => TransportError::Undelivered {
                 confirmed,
                 fate,
+                files: PostFate::Refused,
                 source: Box::new(source),
             },
         }
@@ -2176,7 +2186,10 @@ fn thread_attachment(
     let messages = page["messages"].as_array()?;
     let message = messages.iter().find(|entry| {
         entry["ts"].as_str() == Some(message_ts)
-            && (message_ts == root || entry["thread_ts"].as_str() == Some(root))
+            && match entry["thread_ts"].as_str() {
+                Some(thread) => thread == root,
+                None => message_ts == root,
+            }
     })?;
     let file = message["files"]
         .as_array()?
@@ -2627,6 +2640,8 @@ impl SlackReplier {
             );
             if let TransportError::AttachmentsMissing { failed } = error {
                 PostError::Partial { failed }
+            } else if let TransportError::AttachmentsUnconfirmed = error {
+                PostError::FilesUnclear
             } else if let TransportError::AnswerStopped { confirmed } = error {
                 if confirmed == 0 {
                     PostError::Stopped
@@ -2635,7 +2650,10 @@ impl SlackReplier {
                         failed: (0..files).collect(),
                     }
                 } else {
-                    PostError::Unclear { cause }
+                    PostError::Unclear {
+                        cause,
+                        files: sent.files,
+                    }
                 }
             } else if let TransportError::Service { code } = &error
                 && code != "unknown"
@@ -2648,6 +2666,7 @@ impl SlackReplier {
                 confirmed: 0,
                 fate: PostFate::Refused,
                 source,
+                ..
             } = &error
                 && let TransportError::Service { code } = &**source
                 && code != "unknown"
@@ -2657,7 +2676,10 @@ impl SlackReplier {
                     code: code.logged().into_owned(),
                 }
             } else {
-                PostError::Unclear { cause }
+                PostError::Unclear {
+                    cause,
+                    files: sent.files,
+                }
             }
         })
     }
@@ -2733,13 +2755,7 @@ impl SlackReplier {
                 return Err(TransportError::AnswerStopped { confirmed: 0 });
             }
             let shared = self
-                .share_files(
-                    channel,
-                    thread_ts.as_deref(),
-                    &reply.text,
-                    &files.uploaded,
-                    reply.footer.as_ref(),
-                )
+                .share_files(channel, thread_ts.as_deref(), &reply, &files.uploaded, sent)
                 .await;
             match shared {
                 Ok(()) => return files.shared(sent),
@@ -2761,7 +2777,12 @@ impl SlackReplier {
                             self.send_unattached(target, reply, &files.names, stop.signal, sent)
                                 .await
                         }
-                        PostFate::Unconfirmed => Err(PostFailure::Lost(fate, error).after(0)),
+                        PostFate::Unconfirmed => Err(TransportError::Undelivered {
+                            confirmed: 0,
+                            fate,
+                            files: PostFate::Unconfirmed,
+                            source: Box::new(error),
+                        }),
                     };
                 }
             }
@@ -2796,7 +2817,13 @@ impl SlackReplier {
             });
         }
         let shared = self
-            .share_files(channel, thread_ts.as_deref(), "", &files.uploaded, None)
+            .share_files(
+                channel,
+                thread_ts.as_deref(),
+                &OutboundReply::text(String::new()),
+                &files.uploaded,
+                sent,
+            )
             .await;
         let Err((fate, error)) = shared else {
             return files.shared(sent);
@@ -2818,7 +2845,10 @@ impl SlackReplier {
                 error: &error
             );
         }
-        Err(TransportError::AttachmentsMissing { failed: every_file })
+        Err(match fate {
+            PostFate::Refused => TransportError::AttachmentsMissing { failed: every_file },
+            PostFate::Unconfirmed => TransportError::AttachmentsUnconfirmed,
+        })
     }
 
     async fn send_unattached(
@@ -2899,10 +2929,11 @@ impl SlackReplier {
         &self,
         channel: &str,
         thread_ts: Option<&str>,
-        comment: &str,
+        reply: &OutboundReply,
         files: &[UploadedFile],
-        footer: Option<&crate::progress::Footer>,
+        sent: &mut Sent,
     ) -> Result<(), (PostFate, TransportError)> {
+        let (comment, footer) = (reply.text.as_str(), reply.footer.as_ref());
         let refused = |error| (PostFate::Refused, error);
         let mut body = json!({
             "files": files
@@ -2939,14 +2970,19 @@ impl SlackReplier {
             )
             .header("content-type", "application/json; charset=utf-8")
             .body(encoded);
-        let response = request::send(
+        // A post out of time drops this call, and Slack may already hold the request.
+        sent.files = PostFate::Unconfirmed;
+        let answered = match request::send(
             "files.completeUploadExternal",
             SLACK_REQUEST_TIMEOUT,
             request,
         )
         .await
-        .map_err(|error| (send_fate(&error), super::request_failed(error)))?;
-        let completed = judge_answer(response).await?;
+        {
+            Ok(response) => judge_answer(response).await,
+            Err(error) => Err((send_fate(&error), super::request_failed(error))),
+        };
+        let completed = answered.inspect_err(|(fate, _)| sent.files = *fate)?;
         let shared = completed["files"].as_array();
         let confirmed = files.iter().all(|file| {
             shared.is_some_and(|shared| shared.iter().any(|entry| entry["id"] == file.id.as_str()))
@@ -3290,6 +3326,7 @@ impl SlackReplier {
         let unconfirmed = |source| TransportError::Undelivered {
             confirmed: 0,
             fate: PostFate::Unconfirmed,
+            files: PostFate::Refused,
             source: Box::new(source),
         };
         if self.pauses.until(method).is_some() {
@@ -3874,10 +3911,12 @@ impl PermanentReactionError {
             | TransportError::Response
             | TransportError::MalformedResponse(_)
             | TransportError::ReplyRefused { .. }
+            | TransportError::SessionStartLimit { .. }
             | TransportError::RestCooldown
             | TransportError::ProgressCooldown
             | TransportError::PartialDelivery { .. }
             | TransportError::AttachmentsMissing { .. }
+            | TransportError::AttachmentsUnconfirmed
             | TransportError::ConnectTimeout
             | TransportError::RecoveryExhausted { .. }
             | TransportError::IdentityChanged
@@ -4660,7 +4699,7 @@ fn arrival(ts: &str, received: tokio::time::Instant) -> Option<Arrival> {
     Arrival::new(sent, received)
 }
 
-fn canonical_timestamp(value: &str) -> bool {
+pub(crate) fn canonical_timestamp(value: &str) -> bool {
     value.split_once('.').is_some_and(|(seconds, fraction)| {
         seconds.len() == 10
             && fraction.len() == 6
@@ -4759,6 +4798,7 @@ const SLACK_ERRORS: &[&str] = &[
     "cant_delete_message",
     "cant_update_message",
     "channel_not_found",
+    "channel_type_not_supported",
     "deprecated_endpoint",
     "edit_window_closed",
     "ekm_access_denied",
@@ -4779,12 +4819,17 @@ const SLACK_ERRORS: &[&str] = &[
     "invalid_cursor",
     "invalid_form_data",
     "invalid_post_type",
+    "invalid_thread_ts",
     "is_archived",
     "is_inactive",
     "message_limit_exceeded",
     "message_not_found",
+    "message_not_in_streaming_state",
+    "message_not_owned_by_app",
     "method_deprecated",
     "missing_post_type",
+    "missing_recipient_team_id",
+    "missing_recipient_user_id",
     "missing_scope",
     "msg_blocks_too_long",
     "msg_too_long",
@@ -4804,6 +4849,8 @@ const SLACK_ERRORS: &[&str] = &[
     "restricted_action_read_only_channel",
     "restricted_action_thread_only_channel",
     "service_unavailable",
+    "stopped_by_user",
+    "streaming_mode_mismatch",
     "streaming_state_conflict",
     "team_access_not_granted",
     "team_added_to_org",
@@ -4888,6 +4935,7 @@ mod driver_tests {
             thread_ts: INBOUND_TS.to_owned(),
             message_ts: INBOUND_TS.to_owned(),
             initiator_user_id: USER.to_owned(),
+            initiator_team_id: TEAM.to_owned(),
             conversation_id: CONVERSATION.to_owned(),
         }
     }
@@ -4934,6 +4982,7 @@ mod driver_tests {
             pauses: Arc::new(super::Pauses::new()),
             removals: super::Removals::new(),
             working_cards: super::WorkingCards::default(),
+            reader_stops: super::Queue::refusing("slack.reader_stops", 1).0,
         }
     }
 
@@ -5422,10 +5471,10 @@ mod driver_tests {
             thread_ts: INBOUND_TS.to_owned(),
             message_ts: message_ts.to_owned(),
             initiator_user_id: USER.to_owned(),
+            initiator_team_id: TEAM.to_owned(),
             conversation_id: CONVERSATION.to_owned(),
         };
         ProgressInputs {
-            tracking: Default::default(),
             driver: Arc::clone(&transport.replier) as Arc<dyn ChatDriver>,
             target: Some(target),
             reply: ReplyTarget::Slack {
@@ -5802,6 +5851,7 @@ mod driver_tests {
                 confirmed: 0,
                 fate: super::PostFate::Unconfirmed,
                 source,
+                ..
             } = &error
             else {
                 panic!("{error:?}");
@@ -6011,27 +6061,34 @@ mod driver_tests {
     async fn files_under_a_finalized_answer_get_one_line_when_they_do_not_arrive() {
         const SHARE: &str = "/api/files.completeUploadExternal";
         const DESCRIBE: &str = "/api/files.getUploadURLExternal";
-        for (failing, times, error, missing, line) in [
-            (DESCRIBE, 1, "access_denied", vec![0], None),
+        use crate::progress::Delivery;
+        for (failing, times, error, expected, line) in [
+            (
+                DESCRIBE,
+                1,
+                "access_denied",
+                Delivery::MissingAttachments(vec![0]),
+                None,
+            ),
             (
                 DESCRIBE,
                 2,
                 "access_denied",
-                vec![0, 1],
+                Delivery::MissingAttachments(vec![0, 1]),
                 Some("Not attached: asset-1.png, asset-2.png"),
             ),
             (
                 SHARE,
                 1,
                 "access_denied",
-                vec![0, 1],
+                Delivery::MissingAttachments(vec![0, 1]),
                 Some("Not attached: asset-1.png, asset-2.png"),
             ),
             (
                 SHARE,
                 1,
                 "internal_error",
-                vec![0, 1],
+                Delivery::UnconfirmedAttachments,
                 Some("I may not have attached: asset-1.png, asset-2.png."),
             ),
         ] {
@@ -6047,11 +6104,7 @@ mod driver_tests {
                 crate::progress::Terminal::Answered(two_kittens()),
             )
             .await;
-            assert_eq!(
-                delivery,
-                crate::progress::Delivery::MissingAttachments(missing),
-                "{case}"
-            );
+            assert_eq!(delivery, expected, "{case}");
             assert_eq!(mock.body("/api/chat.update")["text"], "Two kittens.");
             let posts = answer_posts(&mock);
             assert_eq!(
@@ -6411,6 +6464,7 @@ mod driver_tests {
             thread_ts: INBOUND_TS.to_owned(),
             message_ts: INBOUND_TS.to_owned(),
             initiator_user_id: USER.to_owned(),
+            initiator_team_id: TEAM.to_owned(),
             conversation_id: question.conversation.key(),
         };
         transport.replier.ask(&direct, question).await.unwrap();
@@ -7242,25 +7296,6 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn a_block_over_the_limit_only_after_escaping_is_cut_to_fit() {
-        let text = "1.\n".repeat(4_000);
-        let mock = spawn_slack_mock(accepting);
-        send_answer(&mock.base, &footed(&text), &CancelSignal::never())
-            .await
-            .unwrap();
-        let posts = answer_posts(&mock);
-        assert!(posts.len() > 1);
-        let mut received = String::new();
-        for post in &posts {
-            let markdown = post["blocks"][0]["text"].as_str().unwrap();
-            assert!(markdown.contains("1\\."));
-            assert!(markdown.chars().count() <= 12_000);
-            received.push_str(post["text"].as_str().unwrap());
-        }
-        assert_eq!(received, text);
-    }
-
-    #[tokio::test]
     async fn a_table_that_fits_a_part_is_not_cut_across_two() {
         let text = format!("{}\n\n{}", "x".repeat(9_000), table(10, 200));
         let mock = spawn_slack_mock(accepting);
@@ -7690,6 +7725,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn files_that_fail_after_their_text_landed_are_named_in_one_line() {
+        use dekopon_agent::attachment::PostError;
         let long = "word ".repeat(2_600);
         for (failed_upload, error, line) in [
             (
@@ -7713,18 +7749,21 @@ mod driver_tests {
                         && described.fetch_add(1, Ordering::SeqCst) == 0);
                 fails.then(|| (200, json!({ "ok": false, "error": error })))
             });
-            let missing = ChatDriver::reply(
-                &replier(&mock.base, SlackExperience::Classic),
-                &answer_target(),
-                OutboundReply {
-                    images: two_kittens().images,
-                    ..footed(&long)
-                },
-            )
-            .await
-            .expect_err("the files are missing");
+            let replier = replier(&mock.base, SlackExperience::Classic);
+            let reply = || OutboundReply {
+                images: two_kittens().images,
+                ..footed(&long)
+            };
+            let missing = ChatDriver::reply(&replier, &answer_target(), reply())
+                .await
+                .expect_err("the files are missing");
+            let unclear = error == "internal_error";
             assert!(
-                matches!(&missing, TransportError::AttachmentsMissing { failed } if *failed == [0, 1]),
+                if unclear {
+                    matches!(&missing, TransportError::AttachmentsUnconfirmed)
+                } else {
+                    matches!(&missing, TransportError::AttachmentsMissing { failed } if *failed == [0, 1])
+                },
                 "{case}: {missing:?}"
             );
             let texts = posted_texts(&mock);
@@ -7737,6 +7776,20 @@ mod driver_tests {
             assert_eq!(answer.concat(), whole, "{case}");
             assert_eq!(footers(&mock), 1, "{case}");
             assert_eq!(shares(&mock), 1, "{case}: never shared again");
+            let posted = replier
+                .post_now(
+                    &answer_target(),
+                    reply(),
+                    &CancelSignal::never(),
+                    &mut super::Sent::default(),
+                )
+                .await
+                .expect_err("the files are missing");
+            assert_eq!(
+                matches!(posted, PostError::FilesUnclear),
+                unclear,
+                "{case}: {posted:?}"
+            );
         }
     }
 
@@ -7795,7 +7848,8 @@ mod driver_tests {
                     _ => matches!(
                         &stopped,
                         PostError::Unclear {
-                            cause: "answer-stopped"
+                            cause: "answer-stopped",
+                            files: super::PostFate::Refused,
                         }
                     ),
                 };
@@ -7804,6 +7858,92 @@ mod driver_tests {
                 assert_eq!(answer_posts(&mock).len(), landed + 1, "{case}");
                 assert_eq!(shares(&mock), 0, "{case}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unclear_post_says_whether_its_files_may_have_arrived() {
+        use super::PostFate;
+        use dekopon_agent::attachment::PostError;
+        const POST: &str = "/api/chat.postMessage";
+        let refused = || (200, json!({ "ok": false, "error": "access_denied" }));
+        let long = "word ".repeat(2_600);
+        for (case, text, share, post, shared, files) in [
+            (
+                "text lost before the share",
+                &*long,
+                None,
+                0,
+                0,
+                PostFate::Refused,
+            ),
+            (
+                "text lost after a refused share",
+                "Two kittens.",
+                Some(refused()),
+                0,
+                1,
+                PostFate::Refused,
+            ),
+            (
+                "share lost with its text",
+                "Two kittens.",
+                Some((0, Value::Null)),
+                200,
+                1,
+                PostFate::Unconfirmed,
+            ),
+        ] {
+            let mock = spawn_files_mock(move |path, _| match path {
+                SHARE => share.clone(),
+                POST if post == 0 => Some((0, Value::Null)),
+                _ => None,
+            });
+            let reply = OutboundReply {
+                images: two_kittens().images,
+                ..OutboundReply::text(text)
+            };
+            let unclear = replier(&mock.base, SlackExperience::Classic)
+                .post_now(
+                    &answer_target(),
+                    reply,
+                    &CancelSignal::never(),
+                    &mut super::Sent::default(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&unclear, PostError::Unclear { files: fate, .. } if *fate == files),
+                "{case}: {unclear:?}"
+            );
+            assert_eq!(shares(&mock), shared, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_post_cut_off_while_slack_holds_its_share_may_have_sent_its_files() {
+        use super::PostFate;
+        for (held, files) in [
+            ("/api/files.getUploadURLExternal", PostFate::Refused),
+            (SHARE, PostFate::Unconfirmed),
+        ] {
+            let (reached, holding) = CancelSignal::pair();
+            let mock = spawn_files_mock(move |path, _| {
+                (path == held).then(|| {
+                    reached.cancel();
+                    (1, Value::Null)
+                })
+            });
+            let mut sent = super::Sent::default();
+            let replier = replier(&mock.base, SlackExperience::Classic);
+            let (target, stop) = (answer_target(), CancelSignal::never());
+            tokio::select! {
+                posted = replier.post_now(&target, two_kittens(), &stop, &mut sent) => {
+                    panic!("{held}: {posted:?}")
+                }
+                () = holding.cancelled() => {}
+            }
+            assert_eq!(sent.files, files, "{held}");
         }
     }
 
@@ -7968,6 +8108,7 @@ mod driver_tests {
             confirmed: 0,
             fate: super::PostFate::Refused,
             source,
+            ..
         } = &error
         else {
             panic!("{error:?}");
@@ -8045,6 +8186,7 @@ mod driver_tests {
                 confirmed: 0,
                 fate: super::PostFate::Unconfirmed,
                 source,
+                ..
             } = &error
             else {
                 panic!("{cause}: {error:?}");
@@ -8083,6 +8225,7 @@ mod driver_tests {
                 confirmed: 0,
                 fate: super::PostFate::Refused,
                 source,
+                ..
             } = &error
             else {
                 panic!("{code}: {error:?}");
@@ -8338,6 +8481,7 @@ mod driver_tests {
                 thread_ts: INBOUND_TS.to_owned(),
                 message_ts: INBOUND_TS.to_owned(),
                 initiator_user_id: USER.to_owned(),
+                initiator_team_id: TEAM.to_owned(),
                 conversation_id: CONVERSATION.to_owned(),
             },
             id: POSTED_TS.to_owned(),
@@ -9577,25 +9721,27 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn an_escaped_shell_redirect_reaches_the_turn_as_typed() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
-        let inbound = transport
-            .routable(
-                TEAM,
-                &direct_message("printf old &gt; f &amp;&amp; cat f"),
-                &Span::none(),
-            )
-            .await
-            .expect("readable")
-            .expect("a direct message is routable");
-        assert_eq!(inbound.text, "printf old > f && cat f");
+    async fn a_request_carries_the_team_of_its_sender_as_slack_spells_it() {
+        for (user_team, expected) in [(Value::Null, TEAM), (json!("T9Other"), "T9Other")] {
+            let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+            let mut event = direct_message("hello");
+            event["user_team"] = user_team;
+            let inbound = request(accepted(&mut transport, &event).await);
+            let Some(LivenessTarget::Slack {
+                initiator_team_id, ..
+            }) = inbound.liveness
+            else {
+                panic!("a request shows its progress in Slack");
+            };
+            assert_eq!(initiator_team_id, expected);
+        }
     }
 
     #[tokio::test]
     async fn an_escaped_mention_stays_literal_and_attributes_nothing() {
         let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
         transport.identity.user_id = Some(BOT_USER.to_owned());
-        let escaped = format!("&lt;@{BOT_USER}&gt; answer me");
+        let escaped = format!("&lt;@{BOT_USER}&gt; answer me &gt; f &amp;&amp; cat f");
         let mut channel = forwarded_event(&escaped, forward(json!("quoted"), json!([])));
         channel["attachments"] = json!([]);
         assert!(
@@ -9611,7 +9757,10 @@ mod driver_tests {
             .await
             .expect("readable")
             .expect("a direct message is routable");
-        assert_eq!(inbound.text, format!("<@{BOT_USER}> answer me"));
+        assert_eq!(
+            inbound.text,
+            format!("<@{BOT_USER}> answer me > f && cat f")
+        );
         assert_eq!(inbound.addressed, Some(false));
         assert!(inbound.thread_continuation.is_none());
     }

@@ -1,17 +1,21 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    fs::File,
+    io::{BufReader, BufWriter, Read, Seek as _, Write as _},
+    os::{fd::OwnedFd, unix::fs::FileExt as _},
+    sync::{Arc, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
-use crate::{ast::Statement, interp::JobScope};
 use dekopon_process::{
     ExitCode, JobId, JobOutcome, JobState, JobSummary, LimitExceeded, TreeContext,
 };
 
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Error, PartialEq, Serialize)]
 pub enum JobRefusal {
     #[error("shell thread admission refused: {0:?}")]
     Limit(LimitExceeded),
@@ -23,6 +27,10 @@ pub enum JobRefusal {
     Finished(JobId),
     #[error("background jobs are unavailable")]
     Off,
+    #[error("the gateway could not take this job request; run the command without `&`")]
+    Unserved,
+    #[error("a process of its own could not start with a copy of the variables")]
+    Uncopied,
 }
 
 impl From<LimitExceeded> for JobRefusal {
@@ -36,29 +44,42 @@ impl JobRefusal {
         match self {
             Self::Full { maximum: 0 } => Some("no background slots here".to_owned()),
             Self::Full { maximum: 1 } => Some("the only background slot is busy".to_owned()),
-            Self::Full { .. } => Some(self.to_string()),
+            Self::Full { .. } | Self::Uncopied => Some(self.to_string()),
             Self::Limit(LimitExceeded::ShellThreads { .. }) => Some("no thread is free".to_owned()),
             Self::Off => Some("the gateway is shutting down".to_owned()),
-            Self::Limit(_) | Self::NotYours(_) | Self::Finished(_) => None,
+            Self::Limit(_) | Self::NotYours(_) | Self::Finished(_) | Self::Unserved => None,
         }
     }
 }
 
 pub const FINISHED_JOBS: usize = 256;
 
+#[derive(Deserialize, Serialize)]
 pub struct JobRoom {
     pub free: usize,
     pub maximum: usize,
     pub runtime: Duration,
+    pub calls_left: u32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+impl JobRoom {
+    pub(crate) fn none(tree: &TreeContext) -> Self {
+        Self {
+            free: 0,
+            maximum: 0,
+            runtime: tree.remaining(),
+            calls_left: tree.calls().left(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JobOutput {
     text: JobText,
     pub receipt: dekopon_core::spool::Receipt,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 enum JobText {
     Inline(String, Option<Arc<dekopon_core::tool_output::Strategy>>),
     Cut(crate::window::Window),
@@ -178,7 +199,7 @@ impl JobOutput {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JobResult {
     pub outcome: JobOutcome,
     pub exit: ExitCode,
@@ -187,7 +208,7 @@ pub struct JobResult {
     pub asset_errors: Vec<String>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum JobRead {
     Running(Box<JobOutput>),
     Finished(Arc<JobResult>),
@@ -202,7 +223,7 @@ impl JobRead {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum JobWait {
     Exited(Arc<JobResult>),
     Interrupted,
@@ -210,6 +231,8 @@ pub enum JobWait {
 
 pub trait JobControl: Send + Sync {
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal>;
+
+    fn refresh(&self, _ids: &[JobId]) {}
 
     fn keep_output(
         &self,
@@ -229,11 +252,7 @@ pub trait JobControl: Send + Sync {
     }
 
     fn room(&self, tree: &TreeContext) -> JobRoom {
-        JobRoom {
-            free: 0,
-            maximum: 0,
-            runtime: tree.remaining(),
-        }
+        JobRoom::none(tree)
     }
 
     fn list(&self) -> Vec<JobSummary>;
@@ -341,7 +360,7 @@ impl JobControl for LocalJobs {
 }
 
 #[derive(Clone, Default)]
-pub struct JobCompletion(Arc<std::sync::OnceLock<std::sync::Weak<JobResult>>>);
+pub struct JobCompletion(Arc<OnceLock<Weak<JobResult>>>);
 
 impl JobCompletion {
     pub fn publish(&self, result: &Arc<JobResult>) {
@@ -353,12 +372,64 @@ impl JobCompletion {
     }
 }
 
+// JSON in an unnamed file, so whoever passes its descriptor on never holds what is in it.
+#[derive(Debug)]
+pub(crate) struct Stored {
+    pub(crate) file: File,
+    pub(crate) bytes: u64,
+}
+
+// Threads and processes share the descriptor's own position, so each reader keeps one for itself.
+struct ReadAt<'a> {
+    file: &'a File,
+    at: u64,
+}
+
+impl Read for ReadAt<'_> {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read_at(into, self.at)?;
+        self.at += read as u64;
+        Ok(read)
+    }
+}
+
+impl Stored {
+    pub(crate) fn received((bytes, file): (u64, OwnedFd)) -> Self {
+        let file = File::from(file);
+        Self { file, bytes }
+    }
+
+    pub(crate) fn of<T: Serialize>(value: &T) -> std::io::Result<Self> {
+        let mut writer = BufWriter::new(tempfile::tempfile()?);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+        let mut file = writer.into_inner().map_err(std::io::Error::from)?;
+        let bytes = file.stream_position()?;
+        Ok(Self { file, bytes })
+    }
+
+    pub(crate) fn read<T: DeserializeOwned>(&self) -> std::io::Result<T> {
+        let file = &self.file;
+        let reader = ReadAt { file, at: 0 }.take(self.bytes);
+        Ok(serde_json::from_reader(BufReader::new(reader))?)
+    }
+}
+
+// Which of its script's definitions a job runs. Any parse of the same text numbers them alike.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct JobPart {
+    pub(crate) statement: usize,
+    pub(crate) functions: BTreeMap<String, usize>,
+}
+
 pub struct JobSeed {
     pub completion: JobCompletion,
     pub(crate) progress: crate::JobProgress,
-    pub(crate) statement: Arc<Statement>,
     pub(crate) text: Arc<str>,
-    pub(crate) scope: JobScope,
+    pub(crate) script: Arc<str>,
+    pub(crate) part: JobPart,
+    pub(crate) variables: Stored,
+    pub(crate) files: Weak<ReturnedFiles>,
     pub(crate) tree: TreeContext,
 }
 
@@ -379,20 +450,20 @@ impl JobSeed {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) enum Writer {
     Jobs,
     Command,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) enum Change {
     Created,
     Appended,
     Replaced,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub(crate) struct Written {
     pub(crate) by: Writer,
     pub(crate) change: Change,
@@ -443,11 +514,18 @@ impl WrittenFiles {
 pub(crate) struct ReturnedFile {
     pub(crate) written: Written,
     pub(crate) bytes: crate::interp::CapturedBytes,
-    pub(crate) charge: dekopon_process::RetainedBytes,
 }
 
 pub(crate) type Files = BTreeMap<String, ReturnedFile>;
-pub(crate) type ReturnedFiles = std::sync::OnceLock<Result<Files, LimitExceeded>>;
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct FinishedFile<'a> {
+    pub(crate) written: Written,
+    pub(crate) bytes: Cow<'a, crate::interp::CapturedBytes>,
+}
+
+pub(crate) type FinishedFiles<'a> = BTreeMap<String, FinishedFile<'a>>;
+pub(crate) type ReturnedFiles = OnceLock<Stored>;
 
 pub(crate) struct Started {
     pub(crate) completion: JobCompletion,

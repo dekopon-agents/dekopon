@@ -20,7 +20,6 @@ pub(crate) struct CommandResult {
     pub value: Value,
     pub status: ExitCode,
     pub suppress_newline: bool,
-    pub retained: Vec<dekopon_process::RetainedBytes>,
     pub merged: crate::interp::CapturedBytes,
 }
 
@@ -30,7 +29,6 @@ impl CommandResult {
             value,
             status: ExitCode::SUCCESS,
             suppress_newline: false,
-            retained: Vec::new(),
             job: None,
             merged: Default::default(),
         }
@@ -41,7 +39,6 @@ impl CommandResult {
             value: Value::Null,
             status,
             suppress_newline: false,
-            retained: Vec::new(),
             job: None,
             merged: Default::default(),
         }
@@ -233,6 +230,8 @@ Little gained on quick reads. Putting `a; b` in one script saves more than runni
 because each extra step costs more than a read.
 Costs: jobs share this turn's capability calls, and all chats share the slots. With no slot free the
 job runs in the foreground: same output, no time saved. It ends with the script and sends no notice.
+Each job has 256 MiB of its own. One that needs more, is killed or runs out of time ends alone, and
+--result still shows what it printed.
 A background job you don't wait for keeps running after your reply, with the same permissions and only the calls
 that are left. Its output starts another turn for you.
 In a watch's script or a digest, jobs can only read, and any still running when it ends are stopped.";
@@ -274,6 +273,12 @@ impl Builtin {
             Self::Jq => Some(operands!("jq -s length a.json b.json")),
             Self::Sed => Some(concat!(
                 one_operand!(),
+                "\nThe commands are `p`, `d`, `q` and `s/PATTERN/TEXT/FLAGS`, separated by `;`, a \
+                 newline or another `-e`. An address before a command picks its lines: `2`, `$`, \
+                 `/PATTERN/` or a range such as `2,/PATTERN/`; `!` after it picks the others. In TEXT \
+                 `&` is the match and `\\1` a group. FLAGS are `g`, `i`, `p` and a number. \
+                 `sed '/BEGIN/,/END/!d;/^#/d' notes.txt` prints the lines from BEGIN to END without \
+                 the comments.",
                 patterns!("echo ab | sed -E 's/a|ab/X/'` prints `Xb")
             )),
             Self::Awk | Self::Cut | Self::Uniq | Self::Sort => Some(one_operand!()),
@@ -436,98 +441,6 @@ pub(crate) fn help_result(name: &str, help: &str, operand: Option<&str>) -> Comm
 }
 
 #[cfg(test)]
-mod clap_spike {
-    use clap::{Arg, ArgAction, Command};
-
-    use super::{CommandFailure, parse_flags};
-
-    #[test]
-    fn paired_values_keep_empty_and_hyphen_led_words() {
-        let grammar = || {
-            Command::new("jq").arg(
-                Arg::new("arg")
-                    .long("arg")
-                    .num_args(2)
-                    .allow_hyphen_values(true),
-            )
-        };
-        for value in ["", "-hello", "--=x"] {
-            let args = ["--arg", "s", value].map(str::to_owned);
-            let matches = parse_flags(grammar(), &args, "jq", "").unwrap();
-            assert_eq!(
-                matches
-                    .get_many::<String>("arg")
-                    .unwrap()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-                ["s", value]
-            );
-        }
-    }
-
-    #[test]
-    fn option_terminator_and_attached_clusters_are_distinct() {
-        let grammar = || {
-            Command::new("grep")
-                .arg(Arg::new("i").short('i').action(ArgAction::SetTrue))
-                .arg(Arg::new("n").short('n').action(ArgAction::SetTrue))
-                .arg(Arg::new("pattern").required(true))
-        };
-        for (words, expected) in [
-            (vec!["-in", "-"], "-"),
-            (vec!["-in", "--", "--=x"], "--=x"),
-            (vec!["--", "-in"], "-in"),
-        ] {
-            let matches = parse_flags(
-                grammar(),
-                &words.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-                "grep",
-                "-i -n",
-            )
-            .unwrap();
-            assert_eq!(matches.get_one::<String>("pattern").unwrap(), expected);
-        }
-        assert!(matches!(
-            parse_flags(grammar(), &["--=x".into()], "grep", "-i -n"),
-            Err(CommandFailure::Status { .. })
-        ));
-    }
-
-    #[test]
-    fn trailing_child_argv_is_not_parsed_and_bad_options_do_not_exit() {
-        let grammar = || {
-            Command::new("xargs")
-                .arg(Arg::new("n").short('n').num_args(1))
-                .arg(
-                    Arg::new("child")
-                        .required(true)
-                        .num_args(1..)
-                        .trailing_var_arg(true),
-                )
-        };
-        let args = ["-n1", "grep", "-in", "P"].map(str::to_owned);
-        let matches = parse_flags(grammar(), &args, "xargs", "-n").unwrap();
-        assert_eq!(
-            matches
-                .get_many::<String>("child")
-                .unwrap()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["grep", "-in", "P"]
-        );
-        let failure =
-            parse_flags(Command::new("grep"), &["--bogus".into()], "grep", "-i").unwrap_err();
-        assert!(matches!(
-            failure,
-            CommandFailure::Status {
-                status: dekopon_process::ExitCode::SYNTAX,
-                ..
-            }
-        ));
-    }
-}
-
-#[cfg(test)]
 pub(crate) mod test_support {
     use crate::interp::telemetry::StageObservation;
     pub(crate) fn cancel_after_first_step<T>(
@@ -611,7 +524,10 @@ pub(crate) mod test_support {
             "cat",
             Some(reader),
             context.invoker,
-            context.budget.fork().internal(),
+            context
+                .budget
+                .fork()
+                .read_by(crate::limits::Audience::Internal),
         );
         let mut result = CommandResult::value(Value::String(outcome.output)).without_newline();
         result.status = outcome.exit_code;
@@ -667,7 +583,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use crate::{CapabilityCallResult, CapabilityInvoker, Interpreter};
+    use crate::{CapabilityCallResult, CapabilityInvoker, in_place::Interpreter};
     use dekopon_process::ExitCode;
     use dekopon_process::Limits;
 
@@ -741,7 +657,7 @@ mod tests {
         );
         assert_eq!(
             run("sed --help").output,
-            "sed: -n -e -E\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`.\nWithout `-E` a pattern is a basic one and works as in GNU: `\\|`, `\\+`, `\\?`, `\\(` and `\\{` are operators, and the bare characters are text. Where alternatives overlap, the first one written wins: `echo ab | sed -E 's/a|ab/X/'` prints `Xb`."
+            "sed: -n -e -E\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`.\nThe commands are `p`, `d`, `q` and `s/PATTERN/TEXT/FLAGS`, separated by `;`, a newline or another `-e`. An address before a command picks its lines: `2`, `$`, `/PATTERN/` or a range such as `2,/PATTERN/`; `!` after it picks the others. In TEXT `&` is the match and `\\1` a group. FLAGS are `g`, `i`, `p` and a number. `sed '/BEGIN/,/END/!d;/^#/d' notes.txt` prints the lines from BEGIN to END without the comments.\nWithout `-E` a pattern is a basic one and works as in GNU: `\\|`, `\\+`, `\\?`, `\\(` and `\\{` are operators, and the bare characters are text. Where alternatives overlap, the first one written wins: `echo ab | sed -E 's/a|ab/X/'` prints `Xb`."
         );
         assert_eq!(run("true --help").output, "true: no flags");
         assert_eq!(
@@ -1007,7 +923,7 @@ impl Builtin {
     ) -> Result<text::stream::Operation, CommandFailure> {
         match self {
             Self::Grep => text::stream::grep(arguments, None).map(|(grep, _)| grep),
-            Self::Sed => text::stream::sed(arguments).map(|(sed, _)| sed),
+            Self::Sed => text::stream::sed(arguments, None).map(|(sed, _)| sed),
             Self::Awk
             | Self::Echo
             | Self::Printf

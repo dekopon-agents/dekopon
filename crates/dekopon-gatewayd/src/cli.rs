@@ -21,7 +21,8 @@ pub struct Cli {
     /// Retire idle blocking threads after this duration (default: 10s).
     #[arg(long, env = "DEKOPON_BLOCKING_KEEP_ALIVE", value_name = "DURATION")]
     pub blocking_keep_alive: Option<humantime::Duration>,
-    /// Maximum native shell threads shared by the process.
+    /// Maximum shell threads in the gateway, shared by all chats: each command a script asks for
+    /// takes one. A script's own process has the same number again for its pipes.
     #[arg(
         long,
         env = "DEKOPON_SHELL_THREADS",
@@ -45,14 +46,6 @@ pub struct Cli {
 /// Isolated operator operations.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Look up a recent Slack message as the running gateway's OS user.
-    MessageStatus {
-        /// Slack Copy Link URL. Quote links containing query parameters.
-        link: String,
-        /// Select a gateway when several run as this user.
-        #[arg(long)]
-        pid: Option<u32>,
-    },
     /// Send a running gateway a message from this terminal and print the agent's answer.
     ///
     /// The message takes the same path as one from a chat service: the same person, route and
@@ -475,6 +468,31 @@ mod tests {
     }
 
     #[test]
+    fn runtime_sizing_flags_parse_and_shell_threads_default_to_32() {
+        let cli = Cli::try_parse_from([
+            "dekopon-gatewayd",
+            "--config=unused.yaml",
+            "--worker-threads=3",
+            "--blocking-threads=4",
+            "--blocking-keep-alive=500ms",
+            "--shell-threads=5",
+        ])
+        .unwrap();
+        assert_eq!(cli.worker_threads.unwrap().get(), 3);
+        assert_eq!(cli.blocking_threads.unwrap().get(), 4);
+        assert_eq!(cli.blocking_keep_alive.unwrap().as_millis(), 500);
+        assert_eq!(cli.shell_threads.get(), 5);
+
+        // The parsed default would read DEKOPON_SHELL_THREADS from whoever runs the tests.
+        let command = Cli::command();
+        let shell_threads = command
+            .get_arguments()
+            .find(|argument| argument.get_id() == "shell_threads")
+            .unwrap();
+        assert_eq!(shell_threads.get_default_values(), ["32"]);
+    }
+
+    #[test]
     fn parses_chatgpt_auth_commands() {
         let cli = Cli::try_parse_from([
             "dekopon-gatewayd",
@@ -532,6 +550,17 @@ mod tests {
 
         assert!(refused.to_string().contains("--expose-credential"));
 
+        let quiet = [
+            "auth",
+            "chatgpt",
+            "export",
+            "--expose-credential",
+            "--quiet",
+        ];
+        let refused = Cli::try_parse_from(["dekopon-gatewayd"].into_iter().chain(quiet))
+            .expect_err("a quiet export would print nothing");
+        assert!(refused.to_string().contains("--quiet"));
+
         let cli = Cli::try_parse_from([
             "dekopon-gatewayd",
             "auth",
@@ -567,6 +596,20 @@ mod tests {
         assert!(dns_subdomain("Upper").is_err());
         assert!(dns_subdomain("double..dot").is_err());
         assert!(dns_subdomain(&"a".repeat(254)).is_err());
+
+        let export = ["auth", "chatgpt", "export", "--expose-credential"];
+        let named = |name| {
+            Cli::try_parse_from(
+                ["dekopon-gatewayd"]
+                    .into_iter()
+                    .chain(export)
+                    .chain(["--secret-name", name]),
+            )
+        };
+        assert!(named("a-b.c9.d").is_ok());
+        for name in ["Not_A_Name", "a.-b.c", "a-.b"] {
+            assert!(named(name).is_err(), "{name}");
+        }
 
         assert!(dns_label("dekopon").is_ok());
         assert!(dns_label("dekopon.agents").is_err());

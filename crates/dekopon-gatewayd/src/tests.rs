@@ -39,11 +39,6 @@ use dekopon_model::{
     },
 };
 use dekopon_process::CancelSignal;
-use dekopon_test_support::{
-    FailureKind, ProgressCall, RecordingCancelButton, RecordingDriver, RecordingProgress,
-    RecordingReaction, RecordingStatus, RecordingSteerAck, RecordingStream, RecordingTyping,
-    StreamCall,
-};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::{net::UnixListener, sync::mpsc};
@@ -74,6 +69,8 @@ use crate::{
         TypingLease, bound_inbound, bound_outbound, credential_value, discord::MessageContent,
     },
 };
+
+dekopon_test_support::script_worker!();
 
 mod support;
 pub(crate) use support::*;
@@ -113,14 +110,12 @@ mod footer;
 mod github_burst;
 #[path = "tests/github_http_invocation.rs"]
 mod github_http_invocation;
-#[path = "tests/github_invocation.rs"]
-mod github_invocation;
 mod github_webhook;
-#[path = "tests/grant_holds.rs"]
-mod grant_holds;
 mod group_turns;
 mod help;
 mod history_replay;
+#[path = "tests/job_processes.rs"]
+mod job_processes;
 mod job_turn_liveness;
 #[path = "tests/jobs_burn_in.rs"]
 mod jobs_burn_in;
@@ -146,7 +141,6 @@ mod memory_continuity;
 mod memory_forget;
 #[path = "tests/memory_notice.rs"]
 mod memory_notice;
-mod message_status;
 mod message_traces;
 mod model_binding;
 mod model_probe;
@@ -192,6 +186,8 @@ mod slack_room_journal;
 mod slack_room_stop;
 mod slack_sender;
 mod slack_socket;
+mod slack_stream;
+mod slack_thread_import;
 mod slack_threads;
 mod slack_uploads;
 pub(crate) mod spooled_output;

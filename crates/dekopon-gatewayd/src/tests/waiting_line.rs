@@ -1,7 +1,6 @@
 use super::*;
 use crate::session::{Admit, MAILBOX_CAPACITY, RESTARTING_REPLY, STOPPED_REPLY, WALL_CLOCK_REPLY};
 use dekopon_agent::{BudgetLimit, CancelSource};
-use dekopon_test_support::DriverCall;
 use tracing::instrument::WithSubscriber as _;
 
 const FIVE_MINUTES: Duration = Duration::from_secs(5 * 60);
@@ -760,6 +759,7 @@ fn asked_until(from: &InboundMessage, ended: CancelSignal) -> InboundMessage {
             dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1),
             "which release?".to_owned(),
             None,
+            None,
             ended,
         )
 }
@@ -793,8 +793,9 @@ async fn wait_with_a_question(
                 crate::session::Serving {
                     digest: Default::default(),
                     calls: None,
+                    routes: Arc::default(),
                 },
-                Some(crate::session::Asker::Subagent(landed)),
+                Some(crate::session::Asker::Subagent(landed, None)),
                 None,
             ),
             |_, _| None,

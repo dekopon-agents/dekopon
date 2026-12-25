@@ -10,6 +10,7 @@ use dekopon_agent::arrival::{
     AnswerBy, Arrival as _, Cause, Opening, RunsAs, Shown, StoppedJob as ToldJob,
 };
 use dekopon_agent::attachment::{AttachmentLimit, ChatAssetInputs, ReplyAttachments};
+use dekopon_agent::receipt::Sent;
 use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
 use dekopon_broker_protocol::{DeliveryIdentity, TraceParent, Trigger};
 use dekopon_concurrency::{Mutex, Permit, Refuse, Semaphore, Sender, TryAcquireError};
@@ -23,7 +24,7 @@ use dekopon_process::{
 };
 use dekopon_shell::{
     FINISHED_JOBS, Interpreter, JobControl, JobOutput, JobProgress, JobRead, JobRefusal, JobResult,
-    JobRoom, JobSeed, JobWait,
+    JobRoom, JobSeed, JobWait, StartedSeed,
 };
 use tokio::sync::oneshot;
 
@@ -519,69 +520,98 @@ impl Jobs {
         text: Arc<str>,
         threads: &dekopon_process::ShellThreads,
     ) -> Result<Admitted, JobRefusal> {
+        let starter = Starter {
+            trace,
+            tree: &TreeContext::new(ShellLimits::default(), CallBudget::new(1), threads.clone()),
+            job: None,
+            invitation: None,
+            history: None,
+        };
         self.admit_from(
-            Starter {
-                trace,
-                tree: &TreeContext::new(
-                    ShellLimits::default(),
-                    CallBudget::new(1),
-                    threads.clone(),
-                ),
-                job: None,
-                invitation: None,
-                history: None,
-            },
+            starter,
             (owner, turn_received_at),
             anchor,
             (text, JobProgress::default()),
         )
     }
 
+    fn refusal(table: &Table, starter: &Starter<'_>, owner: &JobOwner) -> Option<JobRefusal> {
+        let invitation_ended = starter
+            .invitation
+            .is_some_and(|invitation| invitation.signal.is_cancelled());
+        if starter.tree.is_cancelled() || invitation_ended || owner.keeper.has_ended(&table.runs) {
+            return Some(JobRefusal::Limit(dekopon_process::LimitExceeded::Cancelled));
+        }
+        table.sealed.then_some(JobRefusal::Off)
+    }
+
+    // Held while the job's process starts, which is before anyone can see the job.
+    fn reserve(&self, starter: &Starter<'_>, owner: &JobOwner) -> Result<Slot, JobRefusal> {
+        if let Some(refusal) = Self::refusal(&self.table.lock(), starter, owner) {
+            return Err(refusal);
+        }
+        let permit = match self.permits.try_acquire() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::Refused(_) | TryAcquireError::Closed(_)) => {
+                return Err(JobRefusal::Full {
+                    maximum: self.maximum,
+                });
+            }
+        };
+        let thread = self
+            .thread_owner
+            .reserve(starter.tree.shell_threads())
+            .map_err(JobRefusal::Limit)?;
+        Ok(Slot {
+            permit,
+            thread,
+            started: Instant::now(),
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn admit_from(
         self: &Arc<Self>,
+        starter: Starter<'_>,
+        owner: (JobOwner, Instant),
+        anchor: Anchor,
+        printed: (Arc<str>, JobProgress),
+    ) -> Result<Admitted, JobRefusal> {
+        let slot = self.reserve(&starter, &owner.0)?;
+        self.admit_to(slot, starter, owner, anchor, printed)
+    }
+
+    fn admit_to(
+        self: &Arc<Self>,
+        Slot {
+            permit,
+            thread,
+            started,
+        }: Slot,
         starter: Starter<'_>,
         (owner, turn_received_at): (JobOwner, Instant),
         anchor: Anchor,
         (text, progress): (Arc<str>, JobProgress),
     ) -> Result<Admitted, JobRefusal> {
+        let mut table = self.table.lock();
+        // A stop cancels the starter before it takes this lock, so a job it doesn't find is refused here.
+        if let Some(refusal) = Self::refusal(&table, &starter, &owner) {
+            return Err(refusal);
+        }
         let Starter {
             trace,
-            tree,
+            tree: _,
             job,
             invitation,
             history,
         } = starter;
-        let full = JobRefusal::Full {
-            maximum: self.maximum,
-        };
-        let mut table = self.table.lock();
-        // A stop cancels the starter before it takes this lock, so a job it doesn't find is refused here.
-        if tree.is_cancelled()
-            || invitation.is_some_and(|invitation| invitation.signal.is_cancelled())
-        {
-            return Err(JobRefusal::Limit(dekopon_process::LimitExceeded::Cancelled));
-        }
-        if owner.keeper.has_ended(&table.runs) {
-            return Err(JobRefusal::Limit(dekopon_process::LimitExceeded::Cancelled));
-        }
-        if table.sealed {
-            return Err(JobRefusal::Off);
-        }
-        let permit = match self.permits.try_acquire() {
-            Ok(permit) => permit,
-            Err(TryAcquireError::Refused(_) | TryAcquireError::Closed(_)) => return Err(full),
-        };
-        let thread = self
-            .thread_owner
-            .reserve(tree.shell_threads())
-            .map_err(JobRefusal::Limit)?;
         let (handle, signal) = CancelSignal::pair();
         let keeper = owner.keeper;
         let row = table.insert(
             (owner, turn_received_at),
             &anchor,
             text,
-            Instant::now(),
+            started,
             RowState::Running {
                 subagents: Vec::new(),
                 progress,
@@ -1079,6 +1109,7 @@ impl Jobs {
         asker: SubagentId,
         text: String,
         asked_in: Option<TraceParent>,
+        sent: Option<Sent>,
     ) -> Result<oneshot::Receiver<Landed>, MessageRefusal> {
         if text.trim().is_empty() {
             return Err(MessageRefusal::MissingText);
@@ -1100,7 +1131,7 @@ impl Jobs {
         };
         let (landed, answer) = oneshot::channel();
         let question = Question {
-            message: anchor.question_inbound(asker, text, asked_in, ended),
+            message: anchor.question_inbound(asker, text, asked_in, sent, ended),
             landed,
         };
         self.notices
@@ -1118,6 +1149,7 @@ impl Jobs {
         to: To,
         text: &str,
         when: crate::session::When,
+        sent: Option<&Sent>,
     ) -> Result<Reached, MessageRefusal> {
         if text.trim().is_empty() {
             return Err(MessageRefusal::MissingText);
@@ -1190,7 +1222,7 @@ impl Jobs {
                 .words()
                 .at_arrival()
                 .ok_or(MessageRefusal::MissingText)?;
-            match child.arrive(&lands, &Shown::new(shown)) {
+            match child.arrive(&lands, &Shown::new(shown), sent) {
                 Ok(()) => {
                     child.answered();
                     accepted += 1;
@@ -1264,7 +1296,7 @@ impl TurnQuestions {
             let Some(shown) = fact.words().at_arrival() else {
                 continue;
             };
-            let told = match child.arrive(&lands, &Shown::new(shown)) {
+            let told = match child.arrive(&lands, &Shown::new(shown), None) {
                 Ok(()) => "told",
                 Err(Refused::Full) => "full",
                 Err(Refused::Finished) => "finished",
@@ -1343,6 +1375,27 @@ pub(crate) enum MessageRefusal {
     InvitationEnded,
 }
 
+impl MessageRefusal {
+    pub(crate) const fn name(&self) -> &'static str {
+        match self {
+            Self::NotYours(..) => "not-yours",
+            Self::JobEnded(_) => "job-ended",
+            Self::NotStarted(_) => "not-started",
+            Self::NoSubagent(_) => "no-subagent",
+            Self::SubagentEnded(_) => "subagent-ended",
+            Self::Full(_) => "full",
+            Self::MissingText => "missing-text",
+            Self::NoParent => "no-parent",
+            Self::SteeredParent => "steered-parent",
+            Self::NoJobs => "no-jobs",
+            Self::ParentOnly => "parent-only",
+            Self::ParentWaiting => "parent-waiting",
+            Self::ParentBusy => "parent-busy",
+            Self::InvitationEnded => "invitation-ended",
+        }
+    }
+}
+
 pub(crate) enum Arrived {
     Finished(InboundMessage, Option<crate::wake::DeliveryTicket>),
     Asked(Question),
@@ -1378,6 +1431,12 @@ impl Landed {
             Self::NewTurn => "new-turn",
         }
     }
+}
+
+struct Slot {
+    permit: Permit,
+    thread: crate::threads::Ticket,
+    started: Instant,
 }
 
 pub(crate) struct Admitted {
@@ -1725,15 +1784,7 @@ impl JobContext {
         broker: ResolvedBroker,
         limits: ShellLimits,
     ) -> Self {
-        let participant_delivery = match &message.message_id {
-            MessageId::Native(id) | MessageId::QuestionAnswer(id) | MessageId::Follow(id, _) => {
-                crate::session::delivery_identity(message, id, &anchor.claim(Trigger::Job))
-            }
-            MessageId::Job { .. }
-            | MessageId::Subagent { .. }
-            | MessageId::Wake { .. }
-            | MessageId::Github(_) => None,
-        };
+        let participant_delivery = message.message_id.native_id().map(DeliveryIdentity::new);
         Self {
             jobs,
             owner: JobOwner::of(message),
@@ -1901,12 +1952,16 @@ impl JobContext {
 
     fn tree(&self, seed: &JobSeed) -> TreeContext {
         match self.origin {
-            Origin::Turn(_) => TreeContext::new(
-                self.limits,
-                seed.tree().calls().clone(),
-                seed.tree().shell_threads().clone(),
-            )
-            .with_usage(seed.tree().usage().clone()),
+            Origin::Turn(_) => {
+                let mut tree = TreeContext::new(
+                    self.limits,
+                    seed.tree().calls().clone(),
+                    seed.tree().shell_threads().clone(),
+                )
+                .with_usage(seed.tree().usage().clone());
+                tree.tool_output = seed.tree().tool_output.clone();
+                tree
+            }
             Origin::Tree(_) => seed.tree().clone(),
         }
     }
@@ -1920,13 +1975,13 @@ impl JobContext {
 
     fn run(
         &self,
-        seed: JobSeed,
+        seed: StartedSeed,
         tree: &TreeContext,
         signal: CancelSignal,
         identifiers: IdSequence,
         work: &Arc<WorkScope>,
     ) -> Ended {
-        let mut tree = if self.trigger() == Trigger::Probe {
+        let tree = if self.trigger() == Trigger::Probe {
             tree.clone().with_parent_cancel(signal.clone())
         } else {
             let mut signals = vec![signal.clone()];
@@ -1937,7 +1992,6 @@ impl JobContext {
             );
             tree.clone().with_cancel(signals).with_script_timer(None)
         };
-        tree.tool_output = seed.tree().tool_output.clone();
         if tree.is_cancelled() {
             return Ended::abandoned("[gateway: the job was cancelled before it started]");
         }
@@ -1954,8 +2008,7 @@ impl JobContext {
                 .with_provider_attachments(slot)
                 .with_chat_asset_inputs(ChatAssetInputs::new(Arc::<SessionAssets>::clone(assets)));
         }
-        let outcome =
-            Interpreter::new(self.limits, tree.shell_threads().clone()).run_seed(seed, &leg, &tree);
+        let outcome = seed.run(&leg, &tree);
         let expired = tree.expired();
         Ended {
             exit: outcome.exit_code,
@@ -1973,7 +2026,7 @@ impl JobContext {
 struct Started {
     context: JobContext,
     run: JobRun,
-    seed: JobSeed,
+    seed: StartedSeed,
     tree: TreeContext,
     signal: CancelSignal,
 }
@@ -2026,26 +2079,32 @@ impl Started {
 
 impl JobControl for JobContext {
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal> {
+        let starter_tree = seed.tree().clone();
+        let starter = Starter {
+            trace: current_trace_parent(),
+            tree: &starter_tree,
+            job: self.job,
+            invitation: self.invitation.as_ref(),
+            history: self.history.clone(),
+        };
+        let slot = self.jobs.reserve(&starter, &self.owner)?;
+        let tree = self.tree(&seed);
+        let started =
+            Interpreter::new(self.limits, tree.shell_threads().clone()).start_seed(seed, &tree)?;
+        let text = &Arc::clone(started.seed().text());
         let Admitted {
             mut run,
             signal,
             thread,
-        } = self.jobs.admit_from(
-            Starter {
-                trace: current_trace_parent(),
-                tree: seed.tree(),
-                job: self.job,
-                invitation: self.invitation.as_ref(),
-                history: self.history.clone(),
-            },
+        } = self.jobs.admit_to(
+            slot,
+            starter,
             (self.owner.clone(), self.turn_received_at),
             self.anchor.clone(),
-            (Arc::clone(seed.text()), seed.progress()),
+            (Arc::clone(text), started.seed().progress()),
         )?;
-        run.completion = Some(seed.completion.clone());
+        run.completion = Some(started.seed().completion.clone());
         let id = run.id;
-        let tree = self.tree(&seed);
-        let text = seed.text();
         self.jobs.record(&self.anchor, || {
             crate::store::Change::JobStarted(crate::store::JobRow {
                 id,
@@ -2072,7 +2131,7 @@ impl JobControl for JobContext {
         let started = Started {
             context,
             run,
-            seed,
+            seed: started,
             tree,
             signal,
         };
@@ -2158,6 +2217,7 @@ impl JobControl for JobContext {
             free,
             maximum: self.jobs.maximum,
             runtime,
+            calls_left: tree.calls().left(),
         }
     }
 
@@ -2393,6 +2453,7 @@ pub(crate) mod tests {
                     route,
                 ))),
             );
+            dekopon_test_support::supply_worker();
             let threads = dekopon_process::ShellThreads::new(8, tokio::runtime::Handle::current());
             let turn = tokio::task::spawn_blocking(move || {
                 tracing::dispatcher::with_default(&dispatch, || {
@@ -2467,10 +2528,7 @@ pub(crate) mod tests {
         assert_eq!(chat.participant.as_deref(), Some("p2"));
         assert_eq!(
             chat.delivery,
-            Some(DeliveryIdentity::Slack {
-                channel: "second".to_owned(),
-                timestamp: "1700000000.000200".to_owned(),
-            })
+            Some(DeliveryIdentity::new("1700000000.000200"))
         );
         let answer = job
             .fixture
@@ -2515,7 +2573,7 @@ pub(crate) mod tests {
         let steer = crate::session::When::Interrupt;
         let reached = job
             .jobs
-            .message(&scope, To::All(id), "redirect", steer)
+            .message(&scope, To::All(id), "redirect", steer, None)
             .unwrap();
         assert_eq!(reached.accepted, 1);
         assert!(settled(|| job.fixture.script.stopped()).await);

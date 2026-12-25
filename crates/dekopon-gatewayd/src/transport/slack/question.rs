@@ -83,6 +83,7 @@ pub(crate) struct Press {
     timestamp: String,
     action_ts: String,
     user: String,
+    team: String,
     index: usize,
     shown: Result<Box<Pending>, Unreadable>,
 }
@@ -174,6 +175,7 @@ impl SlackTransport {
             timestamp: ts.to_owned(),
             action_ts: action_ts.to_owned(),
             user: user.to_owned(),
+            team: team.to_owned(),
             index,
             shown,
         }))
@@ -545,6 +547,7 @@ impl SlackReplier {
                 thread_ts: press.thread.clone().unwrap_or(press.timestamp),
                 message_ts: press.action_ts,
                 initiator_user_id: press.user,
+                initiator_team_id: press.team,
                 conversation_id,
             }),
             reply: ReplyTarget::Slack {

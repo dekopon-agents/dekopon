@@ -27,7 +27,6 @@ mod memory;
 use memory::journal;
 mod message_status;
 mod metering;
-pub use message_status::{LookupError, lookup as message_status};
 mod probe;
 mod progress;
 mod proxy;
@@ -63,11 +62,11 @@ use tokio::task::JoinSet;
 pub use config::{
     CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
     DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewayChanges, GatewaydConfig,
-    HARD_MAX_CONFIG_BYTES, IndicatorSurface, KeepAliveConfig, LivenessConfig, LivenessMode,
-    LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel, MemoryPolicy, MemoryWindow,
-    ProgressSurface, ReactionConfig, ResolvedConfig, ResolvedJournal, ResolvedRoute,
-    ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig, TemplateOverrides,
-    TransportConfig, WorkingReaction,
+    HARD_MAX_CONFIG_BYTES, IndicatorSurface, KeepAliveConfig, Listener, ListenerOwner,
+    LivenessConfig, LivenessMode, LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel,
+    MemoryPolicy, MemoryWindow, ProgressSurface, ReactionConfig, ResolvedConfig, ResolvedJournal,
+    ResolvedRoute, ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig,
+    TemplateOverrides, TransportConfig, WorkingReaction,
 };
 pub use probe::{NotProbed, ProbeError, ProbeProblem, ProbeScope};
 pub use routes::{RouteError, RouteProblem};
@@ -107,47 +106,6 @@ pub fn current_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-fn open_command_sockets(
-    config: &ResolvedConfig,
-    generation: &gateway::CurrentGeneration,
-    tasks: &mut JoinSet<()>,
-) -> std::io::Result<Option<tempfile::TempDir>> {
-    let has_slack = config.transports.iter().any(|transport| {
-        transport.chat_kind() == dekopon_broker_protocol::ChatTransportKind::Slack
-    });
-    let chats: Vec<_> = config
-        .transports
-        .iter()
-        .filter_map(TransportConfig::local_socket)
-        .collect();
-    if !has_slack && chats.is_empty() {
-        return Ok(None);
-    }
-    let opened = message_status::directory().and_then(|directory| {
-        message_status::link_chats(directory.path(), chats.into_iter())?;
-        Ok(directory)
-    });
-    match opened {
-        Ok(directory) => {
-            if has_slack {
-                let history = Arc::clone(generation.messages());
-                message_status::listen(directory.path(), history, tasks)?;
-            }
-            Ok(Some(directory))
-        }
-        Err(error) if has_slack => Err(error),
-        // `chat --socket` still reaches this gateway.
-        Err(error) => {
-            dekopon_core::warn_event!(
-                event: "gateway_chat_discovery_failed",
-                class: error.kind(),
-                error: &error
-            );
-            Ok(None)
-        }
-    }
-}
-
 pub async fn telemetry_settings(
     config_path: impl AsRef<Path>,
     uid: u32,
@@ -173,22 +131,12 @@ async fn boot_candidate_with_service(
         service,
     )
     .await;
-    let Some((candidate, prepared)) = candidate.and_then(|mut candidate| {
-        candidate
-            .prepared
-            .take()
-            .map(|prepared| (candidate, prepared))
-    }) else {
-        return Err(GatewaydError::from_problems(report.problems));
-    };
-    if !candidate
-        .sources
-        .still_current(config_path, &candidate.config.catalog_path, current_uid())
-        .await?
-    {
-        return Err(config::ConfigError::ChangedDuringLoad.into());
-    }
-    Ok((candidate, prepared))
+    candidate
+        .and_then(|mut candidate| {
+            let prepared = candidate.prepared.take()?;
+            Some((candidate, prepared))
+        })
+        .ok_or_else(|| GatewaydError::from_problems(report.problems))
 }
 
 pub async fn run<F>(
@@ -223,6 +171,8 @@ where
         shutdown,
         &config::InProcess {
             fauxlack: Some(fauxlack),
+            #[cfg(test)]
+            disk: tests::ScriptedDisk::default(),
         },
         shell_threads,
     )
@@ -464,8 +414,7 @@ where
     let runner_threads = runner.shell_threads.clone();
     let live_calls = Arc::new(calls::LiveCalls::default());
     let children = Arc::new(children::Children::new(Arc::clone(&live_calls), &runner));
-    let _command_sockets = open_command_sockets(config, &generation, &mut owned_tasks)
-        .map_err(GatewaydError::MessageStatus)?;
+    let _command_sockets = chat::gateways::open_command_sockets(config);
     let gateway = gateway::Gateway::serving(
         runner,
         generation.clone(),
@@ -611,14 +560,7 @@ async fn acquire_store(
 > {
     let task = |source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source));
     let settings = config.durable.clone();
-    let legacy = store::LegacyInputs {
-        wakes: settings
-            .as_ref()
-            .and_then(|settings| settings.path.parent())
-            .map(|directory| directory.join(LEGACY_WAKES)),
-        journal: config.journal.as_ref().map(|journal| journal.dir.clone()),
-    };
-    let persistence = offload(move || store::Persistence::at_boot(settings.as_ref(), &legacy))
+    let persistence = offload(move || store::Persistence::at_boot(settings.as_ref()))
         .await
         .map_err(task)??;
     let mut restored = RestoredState {
@@ -651,9 +593,19 @@ async fn acquire_store(
         store.schema = %report.schema,
         store.migrated.from = report.migration.as_ref().map(|migrated| migrated.from.to_string()),
         store.backup = report.migration.as_ref().map(|migrated| migrated.backup.display().to_string()),
-        store.converted = report.conversion.is_some(),
         "gateway.store.acquired"
     );
+    if let Some(old) = &report.old_wakes {
+        dekopon_core::warn_event!(
+            event: "gateway_old_wakes_unread",
+            class: "unsupported",
+            path = %old.display(),
+            remedy = "this release doesn't read this file. If a release from 0.100 to 0.131 has \
+                already run with sessions.durable set to this store, it imported the wakes and \
+                there is nothing to do. If not, stop the gateway, move the store aside, start \
+                0.131 once with the same sessions.durable, then start this release again"
+        );
+    }
     let reading = Arc::clone(&store);
     let rows = offload(move || reading.restore(SystemTime::now()))
         .await
@@ -807,8 +759,6 @@ async fn open_journal(
     })?;
     Ok(Some((Arc::new(journal.0), journal.1)))
 }
-
-const LEGACY_WAKES: &str = "wakes.jsonl";
 
 fn follow_table(
     enabled: bool,
@@ -1029,22 +979,37 @@ pub(crate) async fn load_candidate_against(
     load_candidate_with_service(config_path, catalog_path, mode, probe, active, &service).await
 }
 
-async fn load_candidate_with_service(
+struct ReadSources {
+    settings: config::SourceSnapshot,
+    catalog_sources: config::SourceSnapshot,
+    config: Option<ResolvedConfig>,
+    catalog: Option<LocalCatalog>,
+    report: CheckReport,
+}
+
+fn read_sources(
     config_path: &Path,
     catalog_path: Option<&Path>,
     mode: config::LoadMode,
-    probe: Option<(&ProbeScope, &probe::Vendor)>,
-    active: Option<(&ResolvedConfig, &config::GatewaySources, &RoutingTable)>,
+    probing: bool,
     service: &config::InProcess,
-) -> (Option<Candidate>, CheckReport) {
+) -> ReadSources {
+    let uid = current_uid();
+    let mut reader = service.reader(uid);
     let mut report = CheckReport::default();
-    let before_config = config::source_snapshot(config_path, None, current_uid()).await;
-    let (mut config, refusals) =
-        config::load_reporting_with_service(config_path, current_uid(), mode, service).await;
-    report
-        .problems
-        .extend(refusals.into_iter().map(GatewaydError::from));
-    if probe.is_some()
+    let settings = reader.settings(config_path);
+    let mut config = match &settings {
+        Ok(sources) => {
+            let (config, refusals) =
+                config::load_settings(config_path, sources, uid, mode, service);
+            report
+                .problems
+                .extend(refusals.into_iter().map(GatewaydError::from));
+            config
+        }
+        Err(_) => None,
+    };
+    if probing
         && mode == config::LoadMode::Check
         && let Some(candidate) = &mut config
         && let Err(error) = candidate.load_model_ca_bundles()
@@ -1053,30 +1018,123 @@ async fn load_candidate_with_service(
         config = None;
     }
     let catalog_path = catalog_path.or(config.as_ref().map(|config| config.catalog_path.as_path()));
-    let catalog = match catalog_path {
-        Some(path) => match LocalCatalog::load(path) {
-            Ok(catalog) => Some(catalog),
-            Err(error) => {
-                report.problems.push(GatewaydError::Catalog(error));
-                None
-            }
-        },
-        None => {
+    let loaded = catalog_path.map(|path| LocalCatalog::load_with(path, &mut reader));
+    let catalog = match (loaded, reader.confirm()) {
+        (Some(_), Err(moved)) => {
+            report.problems.push(moved.into());
+            None
+        }
+        (Some(Ok(catalog)), Ok(())) => Some(catalog),
+        (Some(Err(error)), Ok(())) => {
+            report.problems.extend(catalog_problems(error));
+            None
+        }
+        (None, _) => {
             report.skipped(Stage::Catalog);
             None
         }
     };
-    let raw_catalog = match (&catalog, catalog_path) {
-        (Some(catalog), _) => {
-            Some(config::source_snapshot(catalog.source(), Some(catalog), current_uid()).await)
-        }
-        (None, Some(path)) => Some(config::source_snapshot(path, None, current_uid()).await),
-        (None, None) => None,
+    let catalog_sources = reader.take();
+    report.raw = config::RawCandidate::of(settings.as_ref(), &catalog_sources);
+    let settings = settings.unwrap_or_else(|error| {
+        report.problems.insert(0, error.into());
+        config::SourceSnapshot::default()
+    });
+    ReadSources {
+        settings,
+        catalog_sources,
+        config,
+        catalog,
+        report,
+    }
+}
+
+// A refused source is reported as the gateway's own refusal, which names the file wherever it is
+// shown; a catalog error is logged without its text.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only refused sources are taken out; every other problem stays as the catalog reported it"
+)]
+fn catalog_problems(error: dekopon_config::ConfigError) -> Vec<GatewaydError> {
+    use dekopon_config::{CatalogProblem, ConfigError, SkillError};
+    let refused = |refusal| GatewaydError::Config(config::ConfigError::from(refusal));
+    let (path, problems) = match error {
+        ConfigError::Refused(refusal) => return vec![refused(refusal)],
+        ConfigError::Invalid { path, problems } => (path, problems),
+        other => return vec![GatewaydError::Catalog(other)],
     };
-    report.raw = config::RawCandidate::of(
-        before_config.as_ref(),
-        raw_catalog.as_ref().map(Result::as_ref),
-    );
+    let mut reported = Vec::new();
+    let mut kept = Vec::new();
+    for problem in problems {
+        match problem {
+            CatalogProblem::InstructionsRefused { source, .. } => reported.push(refused(source)),
+            CatalogProblem::Skill {
+                agent,
+                path,
+                source,
+            } => match *source {
+                SkillError::Refused(refusal) => reported.push(refused(refusal)),
+                other => kept.push(CatalogProblem::Skill {
+                    agent,
+                    path,
+                    source: Box::new(other),
+                }),
+            },
+            other => kept.push(other),
+        }
+    }
+    if !kept.is_empty() {
+        reported.push(GatewaydError::Catalog(ConfigError::Invalid {
+            path,
+            problems: kept,
+        }));
+    }
+    reported
+}
+
+async fn load_candidate_with_service(
+    config_path: &Path,
+    catalog_path: Option<&Path>,
+    mode: config::LoadMode,
+    probe: Option<(&ProbeScope, &probe::Vendor)>,
+    active: Option<(&ResolvedConfig, &config::GatewaySources, &RoutingTable)>,
+    service: &config::InProcess,
+) -> (Option<Candidate>, CheckReport) {
+    let refused = |error: config::ConfigError| {
+        let mut report = CheckReport::default();
+        report.problems.push(error.into());
+        (None, report)
+    };
+    let config_path = match config::absolute(config_path) {
+        Ok(path) => path,
+        Err(error) => return refused(error),
+    };
+    let read = offload({
+        let config_path = config_path.clone();
+        let catalog_path = catalog_path.map(Path::to_path_buf);
+        let probing = probe.is_some();
+        let service = service.clone();
+        move || {
+            read_sources(
+                &config_path,
+                catalog_path.as_deref(),
+                mode,
+                probing,
+                &service,
+            )
+        }
+    })
+    .await;
+    let ReadSources {
+        settings,
+        catalog_sources,
+        config,
+        catalog,
+        mut report,
+    } = match read {
+        Ok(read) => read,
+        Err(join) => return refused(config::ConfigError::interrupted(&config_path, join)),
+    };
     let routes = match (&config, &catalog) {
         (Some(config), Some(catalog)) => match RoutingTable::bind(config, catalog) {
             Ok(routes) => Some(routes),
@@ -1138,43 +1196,31 @@ async fn load_candidate_with_service(
     }
     let candidate = match (config, routes, catalog) {
         (Some(config), Some(routes), Some(catalog)) if report.problems.is_empty() => {
-            let loaded =
-                config::serving_sources(config_path, &catalog, &config.ca_sources, current_uid())
-                    .await;
-            match (before_config, loaded) {
-                (Ok(before), Ok((sources, files))) if before == sources.config => {
-                    let changes = active.map(|(_, old, _)| old.changes(&sources)).transpose();
-                    match changes {
-                        Ok(Some(changes)) if !changes.restart_required.is_empty() => {
-                            report.problems.push(
-                                config::ConfigError::RestartRequired {
-                                    categories: changes.restart_required,
-                                }
-                                .into(),
-                            );
-                            None
+            let sources = config::GatewaySources {
+                config: settings,
+                catalog: catalog_sources,
+                ca_bundles: config.ca_sources.clone(),
+            };
+            let changes = active.map(|(_, old, _)| old.changes(&sources)).transpose();
+            match (changes, config::serving_files(&sources.config, &catalog)) {
+                (Ok(Some(changes)), _) if !changes.restart_required.is_empty() => {
+                    report.problems.push(
+                        config::ConfigError::RestartRequired {
+                            categories: changes.restart_required,
                         }
-                        Ok(_) => Some(Candidate {
-                            files,
-                            sources,
-                            config,
-                            routes,
-                            prepared,
-                        }),
-                        Err(error) => {
-                            report.problems.push(error.into());
-                            None
-                        }
-                    }
-                }
-                (Err(error), _) | (_, Err(error)) => {
-                    report.problems.push(error.into());
+                        .into(),
+                    );
                     None
                 }
-                _ => {
-                    report
-                        .problems
-                        .push(config::ConfigError::ChangedDuringLoad.into());
+                (Ok(_), Ok(files)) => Some(Candidate {
+                    files,
+                    sources,
+                    config,
+                    routes,
+                    prepared,
+                }),
+                (Err(error), _) | (_, Err(error)) => {
+                    report.problems.push(error.into());
                     None
                 }
             }
@@ -1830,8 +1876,6 @@ pub enum GatewaydError {
     Store(#[from] StoreError),
     #[error("guest model proxy could not start")]
     Proxy(#[source] proxy::ProxyStartError),
-    #[error("could not open the Slack message status socket")]
-    MessageStatus(#[source] std::io::Error),
     #[error("could not start the gateway control API")]
     ControlApi(#[source] dekopon_model_proxy::tls::ListenError),
     #[error(transparent)]

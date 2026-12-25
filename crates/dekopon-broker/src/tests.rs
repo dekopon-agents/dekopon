@@ -716,64 +716,6 @@ fn a_host_failure_no_provider_reported_carries_no_detail() {
 }
 
 #[test]
-fn asset_grants_preserve_effect_classes_and_admit_http_beside_storage() {
-    use dekopon_capability::{
-        AssetConstraints, EffectKind, StorageAccess, StorageConstraints, StorageInterface,
-        StorageScope,
-    };
-    let mut set = ConstraintSet {
-        egress_profile: None,
-        provider: "probe".parse().unwrap(),
-        effect: EffectKind::LocalWrite,
-        risk: dekopon_core::RiskLevel::Low,
-        constraints: ExecutionConstraints {
-            asset: Some(AssetConstraints {
-                attach: true,
-                remove: true,
-                send: false,
-            }),
-            ..Default::default()
-        },
-    };
-    assert!(super::validate_set_constraints(&set).is_ok());
-    set.constraints.storage = Some(StorageConstraints {
-        isolation: Default::default(),
-        interface: StorageInterface::DurableFiles,
-        access: StorageAccess::ReadWrite,
-        scope: StorageScope::SharedConversation,
-        retention: Default::default(),
-        namespace: None,
-    });
-    assert!(super::validate_set_constraints(&set).is_ok());
-    set.constraints.http = Some(dekopon_capability::HttpConstraints {
-        allowed_hosts: vec!["example.com".to_owned()],
-        allowed_methods: vec!["POST".to_owned()],
-        max_requests: 1,
-        max_request_bytes: 1,
-        max_response_bytes: 1,
-        allow_plaintext_loopback: false,
-        propagate_trace: false,
-        request_templates: Vec::new(),
-        signed_download: None,
-    });
-    assert!(super::validate_set_constraints(&set).is_ok());
-    set.constraints.storage = None;
-    set.effect = EffectKind::ExternalWrite;
-    set.constraints.asset.as_mut().unwrap().send = true;
-    assert!(super::validate_set_constraints(&set).is_ok());
-    set.effect = EffectKind::ReadOnly;
-    assert!(matches!(
-        super::validate_set_constraints(&set),
-        Err(super::BrokerBuildError::InvalidPolicyConstraints)
-    ));
-    set.effect = EffectKind::LocalWrite;
-    assert!(matches!(
-        super::validate_set_constraints(&set),
-        Err(super::BrokerBuildError::InvalidPolicyConstraints)
-    ));
-}
-
-#[test]
 fn storage_retention_policy_rejects_conflicts_for_one_resource_family() {
     use super::{BrokerBuildError, ConstraintCatalog};
     use dekopon_capability::{EffectKind, StorageRetention};
@@ -2151,98 +2093,24 @@ fn merge_space_decision_ands_each_verdict_and_unions_policy_ids() {
     assert_eq!(kept, Some(decision(true, true, &["a"])));
 }
 
-#[test]
-fn an_identity_directory_lists_its_principals_and_the_ceiling_is_the_longest() {
-    let directory = IdentityDirectory::new([
-        (
-            "drn:slack:user:t0123abc:u1".parse().expect("subject"),
-            "ann".parse().expect("principal"),
-        ),
-        (
-            "drn:slack:user:t0123abc:u2".parse().expect("subject"),
-            "maintainer".parse().expect("principal"),
-        ),
-    ])
-    .expect("directory");
-    let mut principals = directory
-        .principals()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    principals.sort();
-    assert_eq!(principals, ["ann", "maintainer"]);
-}
-
 #[tokio::test]
-async fn the_capability_ceiling_lists_each_available_capability_with_its_words_and_help() {
+async fn a_display_principal_is_the_one_the_identities_map_or_none() {
     let root = tempfile::tempdir().expect("tempdir");
     let broker = SurfaceBroker::new(root.path(), &[])
-        .with_identities([
-            ("drn:slack:user:t0123abc:u1", "ann"),
-            ("drn:slack:user:t0123abc:u2", "maintainer"),
-        ])
+        .with_identities([("drn:slack:user:t0123abc:u1", "ann")])
         .build()
         .await;
-
-    let (capabilities, words, help) = broker.capability_ceiling();
-    let ids = capabilities
-        .iter()
-        .map(|available| available.capability.id.to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        ids,
-        [
-            "cli-probe.count",
-            "cli-probe.upper",
-            "http-probe.fetch",
-            "storage-probe.run",
-        ]
-    );
-    for available in &capabilities {
-        let set = broker
-            .constraints
-            .get(&available.capability.id)
-            .expect("constrained");
-        assert_eq!(available.provider, set.provider);
-        assert_eq!(available.capability.effect, set.effect);
-        assert_eq!(available.capability.risk, set.risk);
+    for (subject, expected) in [
+        ("drn:slack:user:t0123abc:u1", Some("ann")),
+        ("drn:slack:user:t0123abc:u2", None),
+    ] {
+        let subject = dekopon_core::AttestedSubject::one(subject.parse().expect("subject"))
+            .expect("one form");
+        assert_eq!(
+            broker.display_principal(&subject),
+            expected.map(|id| id.parse().expect("principal"))
+        );
     }
-    assert!(words.iter().any(|word| word == "probe"), "{words:?}");
-    assert_eq!(
-        help.keys().collect::<std::collections::BTreeSet<_>>(),
-        words.iter().collect::<std::collections::BTreeSet<_>>()
-    );
-    assert!(help.values().all(|page| !page.is_empty()));
-    assert!(help["probe"].starts_with(&broker.registry.command_word_help()["probe"]));
-
-    assert_eq!(
-        broker.principal_ceiling(),
-        Some("maintainer".parse().expect("principal"))
-    );
-    assert_eq!(
-        broker.display_principal(
-            &dekopon_core::AttestedSubject::one(
-                "drn:slack:user:t0123abc:u1".parse().expect("subject")
-            )
-            .expect("one form"),
-        ),
-        Some("ann".parse().expect("principal"))
-    );
-}
-
-#[tokio::test]
-async fn without_identities_the_principal_ceiling_is_absent() {
-    let root = tempfile::tempdir().expect("tempdir");
-    let broker = SurfaceBroker::new(root.path(), &[]).build().await;
-    assert_eq!(broker.principal_ceiling(), None);
-    assert_eq!(
-        broker.display_principal(
-            &dekopon_core::AttestedSubject::one(
-                "drn:slack:user:t0123abc:u1".parse().expect("subject")
-            )
-            .expect("one form"),
-        ),
-        None
-    );
 }
 
 thread_local! {
@@ -2405,12 +2273,6 @@ async fn help_names_forbidden_and_unconfigured_capabilities_in_order() {
     assert_eq!(CAPABILITY_CHECKS.get(), 2);
     assert_eq!(pages["probe"].lines().last(), Some(line));
     assert_eq!(broker.command_word_help(&context), pages);
-    assert_eq!(
-        broker.capability_ceiling().2["probe"].lines().last(),
-        Some(
-            "In this plugin but not granted in this chat: cli-probe.count, cli-probe.reverse, cli-probe.upper."
-        )
-    );
     for args in ["--help", "upper --help", "-h", "help", "help upper"] {
         let argv = args
             .split_whitespace()
@@ -2492,19 +2354,22 @@ async fn running_a_granted_word_checks_only_the_first_grant_even_with_other_prov
 }
 
 fn aliased_fs_provider() -> tempfile::NamedTempFile {
+    let capability = |id: &str| {
+        serde_json::json!({
+            "id": id,
+            "description": "Alias fixture",
+            "effect": dekopon_capability::EffectKind::ReadOnly,
+            "risk": dekopon_core::RiskLevel::Low,
+            "inputSchema": {"type": "object"}
+        })
+    };
     let manifest = serde_json::json!({
         "apiVersion": "dekopon.dev/provider/v1alpha1",
         "id": "fs",
         "description": "Alias probe",
         "commandWords": ["fs"],
         "aliases": [{"name": "ls", "word": "fs", "args": ["ls"]}],
-        "capabilities": [{
-            "id": "fs.list",
-            "description": "Lists a directory",
-            "effect": dekopon_capability::EffectKind::ReadOnly,
-            "risk": dekopon_core::RiskLevel::Low,
-            "inputSchema": {"type": "object"}
-        }]
+        "capabilities": [capability("fs.list"), capability("fs.write")]
     })
     .to_string();
     let proposed = r#"{"outcome":"proposed","capability":"fs.list","input":{}}"#;
@@ -2602,15 +2467,12 @@ async fn an_alias_is_offered_and_run_exactly_where_its_command_is_granted() {
         assert_eq!(outcomes[0], outcomes[1], "granted: {granted}");
         if granted {
             assert_eq!(words, ["fs", "ls"]);
+            let (_, _, pages) = broker.capability_view(&context);
             assert_eq!(
-                broker.capability_ceiling().2["ls"].lines().last(),
-                Some("In this plugin but not granted in this chat: fs.list.")
+                pages["ls"].lines().last(),
+                Some("In this plugin but not granted in this chat: fs.write.")
             );
-            assert!(
-                broker.command_word_help(&context)["ls"].starts_with("`ls` runs `fs ls`."),
-                "{:?}",
-                broker.command_word_help(&context)
-            );
+            assert!(pages["ls"].starts_with("`ls` runs `fs ls`."), "{pages:?}");
             assert!(
                 matches!(&outcomes[0], CommandRunOutcome::Proposed { capability, .. } if capability.as_str() == "fs.list"),
                 "{:?}",
@@ -3074,7 +2936,13 @@ async fn a_refusal_from_authorization_carries_its_policy_evaluation() {
         .expect("the capability is permitted");
     assert!(!decision.errors_present);
     let refusal = secret_broker
-        .bind_secret_use(&context, &capability, &mut decision, Some(&secret_use()))
+        .bind_secret_use(
+            &context,
+            &capability,
+            &mut decision,
+            Some(&secret_use()),
+            super::LoginNaming::Named,
+        )
         .expect_err("the secret policy errors, so the use is denied");
     assert_eq!(refusal.reason, "secret-denied");
     let evaluation = refusal

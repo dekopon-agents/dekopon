@@ -16,7 +16,7 @@ use dekopon_broker_protocol::gateway_control::{
     SPAWN_OPERATION, SUBAGENTS_PATH,
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
-use dekopon_model_token_governor::{ModelUsage, Tokens};
+use dekopon_model_token_governor::{Cost, ModelUsage, Tokens};
 use dekopon_test_support::{CaptureLayer, provider_fixture, shutdown_on};
 use tracing_subscriber::prelude::*;
 
@@ -430,13 +430,10 @@ async fn listing_tracks_the_private_thread_choice_and_a_live_failover() {
     let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
     let broker = mounted.broker.clone();
     let serving = mounted.serve(&generation, &fixture.live, Arc::clone(&fixture.children));
-    let store = crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let mut bound = route(&routes, "writer");
@@ -1184,9 +1181,48 @@ impl AskingRoom {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
+#[test]
+fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
     for parent in [ParentTurn::Running, ParentTurn::Ended] {
+        let messages = Messages::of(traced(assert_asks_and_finishes(parent)));
+        let sends = messages.sends();
+        let said = |name: &str| {
+            sends
+                .iter()
+                .map(|send| attribute(send, name))
+                .collect::<Vec<_>>()
+        };
+        let asker = attribute(sends[0], "agent.message.from").unwrap();
+        assert!(asker.starts_with("job 1."), "{asker}");
+        let some = |values: [&str; 3]| values.map(|value| Some(value.to_owned()));
+        assert_eq!(said("agent.message.from"), some([&asker, "turn", "turn"]));
+        assert_eq!(said("agent.message.to"), some(["parent", &asker, &asker]));
+        assert_eq!(said("agent.message.bytes"), some(["14", "6", "6"]));
+        assert_eq!(
+            said("agent.message.outcome"),
+            some(["accepted", "accepted", "no-subagent"])
+        );
+        assert_eq!(said("agent.message.receivers"), some(["1", "1", "0"]));
+        for (send, reads) in sends.iter().zip([1, 1, 0]) {
+            assert_eq!(messages.parent(send), Some("http.request"), "{parent:?}");
+            assert_eq!(
+                messages.reads(send),
+                vec![("read".to_owned(), Some("prompt.session")); reads],
+                "{parent:?}"
+            );
+        }
+        assert_ne!(
+            sends[0].span_context.trace_id(),
+            sends[1].span_context.trace_id(),
+            "{parent:?}: the turn that answers keeps a trace of its own"
+        );
+        messages.assert_leave_out("which release?");
+        messages.assert_leave_out("r-7313");
+    }
+}
+
+async fn assert_asks_and_finishes(parent: ParentTurn) {
+    {
         let directory = temporary();
         let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
         let room = AskingRoom::open(
@@ -1530,8 +1566,22 @@ async fn an_answer_reaches_only_the_subagent_that_asked_and_a_job_message_reache
         .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_question_waiting_behind_a_results_turn_goes_when_its_subagent_ends() {
+#[test]
+fn a_question_waiting_behind_a_results_turn_goes_when_its_subagent_ends() {
+    let messages = Messages::of(traced(assert_a_waiting_question_goes()));
+    let sends = messages.sends();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(
+        attribute(sends[0], "agent.message.outcome").as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(
+        messages.reads(sends[0]),
+        [("unread".to_owned(), Some("transport.receive"))]
+    );
+}
+
+async fn assert_a_waiting_question_goes() {
     let directory = temporary();
     let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
     let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Write the notes.").await;
@@ -1743,6 +1793,208 @@ async fn a_subagent_with_no_calls_left_is_never_told_to_ask() {
         }
         serving.finish(requests).await;
     }
+}
+
+fn costing(mut turn: AssistantTurn, dollars: f64) -> AssistantTurn {
+    turn.usage = Some(ModelUsage {
+        cost: Cost::from_dollars(dollars),
+        ..ModelUsage::default()
+    });
+    turn
+}
+
+struct Priced {
+    script: &'static str,
+    helper: Vec<AssistantTurn>,
+    helper_outlives_turn: bool,
+    line: &'static str,
+}
+
+impl Priced {
+    async fn assert_line_and_silent_next_prompt(self) {
+        let Self {
+            script,
+            helper,
+            helper_outlives_turn,
+            line,
+        } = self;
+        let directory = temporary();
+        let mounted = Mounted::new(directory.path()).await;
+        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+        let started = Arc::clone(&reviewer);
+        writer
+            .then(move |_| costing(script_call(script), 0.01))
+            .then(move |_| {
+                wait_for("the helper starts", || started.asked() > 0);
+                costing(answer("Reviewed."), 0.02)
+            })
+            .then(|_| answer("You're welcome."));
+        let spawns = 1 + helper
+            .iter()
+            .filter(|turn| !turn.tool_calls.is_empty())
+            .count();
+        for turn in helper {
+            let asked = Arc::clone(&writer);
+            reviewer.then(move |_| {
+                if helper_outlives_turn {
+                    wait_for("the next turn asks", || asked.asked() == 3);
+                }
+                turn
+            });
+        }
+        let mut runner = journaled_runner(
+            mounted.broker.clone(),
+            Arc::new(Models {
+                writer: Arc::new(Arc::clone(&writer)),
+                reviewer: Arc::new(Arc::clone(&reviewer)),
+            }),
+            &directory.path().join("journal"),
+        );
+        let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        })
+        .unwrap()
+        .store;
+        store
+            .patch_settings(
+                &"alice".parse().unwrap(),
+                &"writer".parse().unwrap(),
+                serde_json::from_value(json!({"set":{"footer":["steps","cost"]}})).unwrap(),
+            )
+            .unwrap();
+        Arc::get_mut(&mut runner).unwrap().durable = Some(store);
+        let calls = Arc::new(LiveCalls::default());
+        let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
+        let routes = routes().await;
+        let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+        let serving = mounted.serve(&generation, &calls, children);
+        let mut bound = route(&routes, "writer");
+        bound.memory_knobs = journal_route().memory_knobs;
+        let http = spawn_http_mock(slack_handler(Vec::new()));
+        let driver = slack(&http.base).driver();
+        for (id, text) in [
+            ("1700000000.000001", "Review this."),
+            ("1700000000.000002", "Thanks."),
+        ] {
+            let mut inbound = message_from(SUBJECT, text);
+            inbound.transport_kind = dekopon_broker_protocol::ChatTransportKind::Slack;
+            inbound.message_id = MessageId::Native(id.into());
+            inbound.conversation = direct("d0123abc");
+            inbound.conversation.container = Some("t0123abc".into());
+            inbound.reply = ReplyTarget::Slack {
+                channel: "d0123abc".into(),
+                thread_ts: None,
+            };
+            run_session_serving(
+                Arc::clone(&runner),
+                bound.clone(),
+                inbound,
+                Arc::clone(&driver),
+                (generation.load().serving(Some(&calls)), None, None),
+                |_, _| None,
+            )
+            .await;
+        }
+        runner.thread_owner.drain().await;
+        let lines = http
+            .calls()
+            .into_iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
+            .map(|post| {
+                post["blocks"][1]["elements"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                format!("\u{203a} 2 steps · {line}"),
+                "\u{203a} 1 step".into()
+            ],
+            "{script}"
+        );
+        for asked in [&writer, &reviewer] {
+            for prompt in &*asked.prompts.lock() {
+                assert!(
+                    prompt
+                        .iter()
+                        .all(|(_, text)| !text.contains("$0.") && !text.contains("helpers")),
+                    "{prompt:?}"
+                );
+            }
+        }
+        assert!(
+            writer
+                .prompt(2)
+                .iter()
+                .any(|(_, text)| text.contains("Reviewed."))
+        );
+        serving
+            .finish(&vec![("POST", "/v1/subagents/local-qwen"); spawns])
+            .await;
+    }
+}
+
+const SPAWN: &str = "dekopon agent spawn --model local-qwen review";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answer_line_adds_every_helpers_cost_and_the_next_request_never_sees_it() {
+    for (script, helper, line) in [
+        (
+            SPAWN,
+            vec![costing(answer("Fine."), 0.09)],
+            "$0.12, helpers $0.09",
+        ),
+        (
+            "dekopon agent spawn --model local-qwen review & wait",
+            vec![costing(answer("Fine."), 0.09)],
+            "$0.12, helpers $0.09",
+        ),
+        (
+            SPAWN,
+            vec![
+                costing(script_call(SPAWN), 0.04),
+                costing(answer("Nested."), 0.03),
+                costing(answer("Fine."), 0.02),
+            ],
+            "$0.12, helpers $0.09",
+        ),
+        (SPAWN, vec![answer("Fine.")], "$0.03+"),
+        (
+            SPAWN,
+            vec![
+                costing(script_call(SPAWN), 0.04),
+                answer("Nested."),
+                costing(answer("Fine."), 0.05),
+            ],
+            "$0.12+, helpers $0.09+",
+        ),
+    ] {
+        Priced {
+            script,
+            helper,
+            helper_outlives_turn: false,
+            line,
+        }
+        .assert_line_and_silent_next_prompt()
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_still_working_is_left_out_and_the_line_says_so_far() {
+    Priced {
+        script: "dekopon agent spawn --model local-qwen review &",
+        helper: vec![costing(answer("Fine."), 0.09)],
+        helper_outlives_turn: true,
+        line: "$0.03, helpers so far $0.00",
+    }
+    .assert_line_and_silent_next_prompt()
+    .await;
 }
 
 pub(super) fn git_file(directory: &Path, path: &str) -> ConfigFile {

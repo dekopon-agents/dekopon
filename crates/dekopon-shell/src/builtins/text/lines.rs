@@ -8,7 +8,6 @@ use crate::{
     builtins::{CommandFailure, files, named_files, parse_flags, unsupported_flag},
     limits::Budget,
 };
-use dekopon_process::RetainedBytes;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Selection {
@@ -116,8 +115,6 @@ fn flags(
     )
 }
 
-type KeptLine = (Vec<u8>, RetainedBytes);
-
 pub(crate) struct Heading<'a> {
     pub(crate) name: &'a str,
     pub(crate) printed: &'a mut bool,
@@ -188,8 +185,7 @@ pub(crate) fn run(
         return Ok(());
     }
     let mut pending = Vec::new();
-    let mut pending_charge = None;
-    let mut kept: VecDeque<KeptLine> = VecDeque::new();
+    let mut kept: VecDeque<Vec<u8>> = VecDeque::new();
     let mut line_number = 0usize;
     while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
         budget.charge_step()?;
@@ -213,7 +209,6 @@ pub(crate) fn run(
             {
                 kept.pop_front();
             }
-            let charge = budget.charge_entry::<()>(pending_charge.take(), part.len() as u64)?;
             pending.extend_from_slice(part);
             rest = &rest[part.len()..];
             if end.is_some() {
@@ -226,8 +221,7 @@ pub(crate) fn run(
                     }
                     Selection::Last(count) => {
                         if count > 0 {
-                            let charge = budget.charge_entry::<KeptLine>(Some(charge), 0)?;
-                            kept.push_back((std::mem::take(&mut pending), charge));
+                            kept.push_back(std::mem::take(&mut pending));
                             while kept.len() > count {
                                 kept.pop_front();
                             }
@@ -239,19 +233,16 @@ pub(crate) fn run(
                     | Selection::FromByte(_) => {}
                 }
                 pending.clear();
-            } else {
-                pending_charge = Some(charge);
             }
         }
     }
-    if let Some(charge) = pending_charge {
+    if !pending.is_empty() {
         match selection {
             Selection::First(_) => {
                 emit(&pending)?;
             }
             Selection::Last(count) if count > 0 => {
-                let charge = budget.charge_entry::<KeptLine>(Some(charge), 0)?;
-                kept.push_back((pending, charge));
+                kept.push_back(pending);
                 while kept.len() > count {
                     kept.pop_front();
                 }
@@ -263,7 +254,7 @@ pub(crate) fn run(
             | Selection::FromByte(_) => {}
         }
     }
-    for (line, _charge) in kept {
+    for line in kept {
         budget.charge_step()?;
         if !emit(&line)? {
             break;
@@ -280,14 +271,10 @@ fn last_bytes(
     mut emit: impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<(), CommandFailure> {
     let mut window = VecDeque::new();
-    let mut charge = None;
     while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
         budget.charge_step()?;
         let keep = &chunk[chunk.len().saturating_sub(count)..];
         let grown = keep.len().min(count - window.len());
-        if grown > 0 {
-            charge = Some(budget.charge_entry::<()>(charge.take(), grown as u64)?);
-        }
         window.drain(..keep.len() - grown);
         window.extend(keep);
     }

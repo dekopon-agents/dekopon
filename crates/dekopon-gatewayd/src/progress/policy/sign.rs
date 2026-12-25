@@ -71,7 +71,6 @@ impl Shown {
         let (_no_text, text) = watch::channel(StreamedText::default());
         let mut live = Box::new(Live::new(
             ProgressInputs {
-                tracking: crate::message_status::Tracking::default(),
                 driver,
                 target: Some(self.inputs.target),
                 reply: self.inputs.reply,

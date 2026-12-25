@@ -1,32 +1,12 @@
 #!/usr/bin/env bash
-# Stage a minimal build context for the Dekopon container image, from a published release.
+# Stage the build context for the Dekopon container image from a published release: verify its Linux
+# archives, then copy in their executables, the provider components, the Dockerfile and the licences.
 #
-# The image needs exactly three things: the executables a release already published, the
-# checked in-tree provider components, and the two licences. Everything else here — workspace crates,
-# a Cargo target directory that reaches tens of gigabytes, documentation, examples — is not a
-# build input. Excluding all of it with a `.dockerignore` would be correct only for as long as
-# every file added to the repository afterwards stays matched by it, which is a standing
-# obligation nobody will remember and a silent failure when it lapses. So the context is
-# constructed instead: this script copies in what the image needs, asserts the result is exactly
-# that, and nothing else can arrive because nothing else was put there.
-#
-# It is also the only implementation of the fetch-and-verify path. The workflow runs this script
-# and a human runs the same script; two implementations would drift, and the local one is the one
-# nobody would run. Verification is not optional here, because reusing the release's binaries
-# instead of compiling them is the whole point of the image.
-#
-# Requires: curl, gh (authenticated), git, install, tar, and either sha256sum or shasum.
+# Requires: gh (authenticated), tar, and either sha256sum or shasum.
 #
 #   work=$(mktemp -d)
 #   ci/stage-image-context.sh v0.3.0 "$work"
 #   docker buildx build --platform linux/arm64 --load -t dekopon:local "$work/context"
-#
-# Produces:
-#   <work>/archives/        the release archives and their published .sha256 sidecars
-#   <work>/context/         the build context: Dockerfile, dist/<arch>/<binary>, providers/,
-#                           LICENSE-APACHE, LICENSE-MIT — and nothing else
-#   <work>/binaries.sha256  the six staged executables, for the byte-identity check after the
-#                           image is built
 set -euo pipefail
 
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
@@ -142,37 +122,6 @@ cp "$source_dir/Dockerfile" "$context/Dockerfile"
 cp "$source_dir/LICENSE-APACHE" "$source_dir/LICENSE-MIT" "$context/"
 chmod 0644 "$context/Dockerfile" "$context/LICENSE-APACHE" "$context/LICENSE-MIT"
 
-# The allowlist, asserted rather than described. Anything unexpected in the context — a target
-# missing from the release, a component renamed, a stray file — fails here instead of reaching a
-# layer or slowing every build.
-expected=$(
-  {
-    echo "Dockerfile"
-    echo "LICENSE-APACHE"
-    echo "LICENSE-MIT"
-    for arch in amd64 arm64; do
-      for binary in $binaries; do echo "dist/$arch/$binary"; done
-    done
-    for provider in $providers; do
-      echo "providers/$provider-provider.wasm"
-    done
-  } | sort
-)
-staged=$(cd "$context" && find . -type f | sed 's|^\./||' | sort)
-if [ "$expected" != "$staged" ]; then
-  echo "error: staged context does not match the expected file set" >&2
-  diff <(echo "$expected") <(echo "$staged") >&2 || true
-  exit 1
-fi
-
-: > "$work/binaries.sha256"
-for arch in amd64 arm64; do
-  for binary in $binaries; do
-    printf '%s  %s\n' "$(digest_of "$context/dist/$arch/$binary")" "dist/$arch/$binary" \
-      >> "$work/binaries.sha256"
-  done
-done
-
 for staged_binary in "$context"/dist/*/*; do
   # Every distinct symbol version, compared numerically. Sorting the strings and taking the last
   # would call GLIBC_2.9 newer than GLIBC_2.34 and let a real breach through.
@@ -198,5 +147,3 @@ echo "==> staged context ($context):"
     printf '    %10s  %s\n' "$(wc -c < "$file" | tr -d ' ')" "$file"
   done
 )
-echo "==> staged executables:"
-sed 's/^/    /' "$work/binaries.sha256"

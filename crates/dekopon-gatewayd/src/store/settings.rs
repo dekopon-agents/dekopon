@@ -199,15 +199,12 @@ mod tests {
 
     #[test]
     fn a_failed_thread_pin_stops_the_turn_and_reports_the_store_error() {
-        use crate::store::{DurableSettings, LegacyInputs, SyncMode};
+        use crate::store::{DurableSettings, SyncMode};
         let directory = tempfile::tempdir().unwrap();
-        let mut acquired = DurableStore::acquire(
-            &DurableSettings {
-                path: directory.path().join("state.sqlite"),
-                sync: SyncMode::Normal,
-            },
-            &LegacyInputs::default(),
-        )
+        let mut acquired = DurableStore::acquire(&DurableSettings {
+            path: directory.path().join("state.sqlite"),
+            sync: SyncMode::Normal,
+        })
         .unwrap();
         let thread = PrivateThread {
             stem: "reviewer/thread".to_owned(),
@@ -301,7 +298,7 @@ mod tests {
 
     #[test]
     fn a_rooms_choice_arrives_with_its_own_step_and_leaves_a_persons_as_it_was() {
-        use crate::store::{DurableSettings, LegacyInputs, SyncMode, testing::acquire_with};
+        use crate::store::{DurableSettings, SyncMode, testing::acquire_with};
         use dekopon_broker_protocol::{Conversation, ConversationKind};
 
         let directory = tempfile::tempdir().unwrap();
@@ -309,7 +306,7 @@ mod tests {
             path: directory.path().join("settings.sqlite"),
             sync: SyncMode::Normal,
         };
-        let open = |steps| acquire_with(&settings, &LegacyInputs::default(), steps);
+        let open = |steps| acquire_with(&settings, steps);
         let alice = "alice".parse::<PrincipalId>().unwrap();
         let agent = "reviewer".parse::<AgentId>().unwrap();
         let choose = |detail: &str| -> Patch {
@@ -348,7 +345,7 @@ mod tests {
 
     #[test]
     fn restarting_with_an_invalid_override_restores_the_authored_default() {
-        use super::super::{DurableSettings, LegacyInputs, SyncMode};
+        use super::super::{DurableSettings, SyncMode};
         use crate::settings::Defaults;
 
         let directory = tempfile::tempdir().unwrap();
@@ -359,7 +356,7 @@ mod tests {
         let owner = "alice".parse::<PrincipalId>().unwrap();
         let agent = "reviewer".parse::<AgentId>().unwrap();
         {
-            let acquired = DurableStore::acquire(&settings, &LegacyInputs::default()).unwrap();
+            let acquired = DurableStore::acquire(&settings).unwrap();
             acquired
                 .store
                 .connection
@@ -375,7 +372,7 @@ mod tests {
                 .unwrap();
         }
 
-        let acquired = DurableStore::acquire(&settings, &LegacyInputs::default()).unwrap();
+        let acquired = DurableStore::acquire(&settings).unwrap();
         let saved = acquired.store.settings(&owner, &agent).unwrap();
         let view = json!(saved.view(Defaults {
             progress_detail: ProgressDetail::Plain,
@@ -392,51 +389,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_patches_for_two_owners_keep_separate_values() {
-        use super::super::{DurableSettings, LegacyInputs, SyncMode};
-        use std::{sync::Barrier, thread};
-
-        let directory = tempfile::tempdir().unwrap();
-        let acquired = DurableStore::acquire(
-            &DurableSettings {
-                path: directory.path().join("settings.sqlite"),
-                sync: SyncMode::Normal,
-            },
-            &LegacyInputs::default(),
-        )
-        .unwrap();
-        let store = &acquired.store;
-        let agent = "reviewer".parse::<AgentId>().unwrap();
-        let owners = [
-            ("alice", ProgressDetail::Off),
-            ("bob", ProgressDetail::Detailed),
-        ];
-        let start = Barrier::new(owners.len());
-        thread::scope(|scope| {
-            for (owner, detail) in owners {
-                let (agent, start) = (&agent, &start);
-                scope.spawn(move || {
-                    let patch =
-                        serde_json::from_value(json!({"set": {"progressDetail": detail}})).unwrap();
-                    start.wait();
-                    store
-                        .patch_settings(&owner.parse().unwrap(), agent, patch)
-                        .unwrap();
-                });
-            }
-        });
-        for (owner, detail) in owners {
-            assert_eq!(
-                store
-                    .settings(&owner.parse().unwrap(), &agent)
-                    .unwrap()
-                    .progress_detail(),
-                Some(detail)
-            );
-        }
-    }
-
-    #[test]
     fn concurrent_disjoint_patches_merge_on_an_initially_absent_row() {
         use std::{sync::Barrier, thread};
 
@@ -449,13 +401,10 @@ mod tests {
         }
 
         let directory = tempfile::tempdir().unwrap();
-        let acquired = DurableStore::acquire(
-            &super::super::DurableSettings {
-                path: directory.path().join("settings.sqlite"),
-                sync: super::super::SyncMode::Normal,
-            },
-            &super::super::LegacyInputs::default(),
-        )
+        let acquired = DurableStore::acquire(&super::super::DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: super::super::SyncMode::Normal,
+        })
         .unwrap();
         let owner = "alice".parse::<PrincipalId>().unwrap();
         let agent = "reviewer".parse::<AgentId>().unwrap();

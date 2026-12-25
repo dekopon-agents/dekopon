@@ -78,7 +78,7 @@ jobs:
             providers+=("$(basename "$(dirname "$script")")")
           done
           if [ ${#providers[@]} -eq 0 ]; then
-            echo 'no provider workspaces matched examples/providers/*/build.sh' >&2
+            echo 'no providers matched examples/providers/*/build.sh' >&2
             exit 1
           fi
           # Git holds every component except the gateway's two, and no component whose source was
@@ -114,9 +114,7 @@ jobs:
               exit 1
             fi
 
-            core=$(find "examples/providers/$provider/target/wasm32-unknown-unknown/release" \
-              -maxdepth 1 -type f -name '*.wasm' -print -quit)
-            test -n "$core"
+            core="examples/providers/target/wasm32-unknown-unknown/release/dekopon_${provider//-/_}_provider.wasm"
             wasm-tools metadata show "$core" \
               > "target/wit-package/provider-inspection/$provider.core-producers.txt"
             wasm-tools metadata show "$artifact" \
@@ -161,40 +159,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for mirror in \
-            crates/dekopon-broker-host/wit/deps/provider.wit \
-            examples/providers/cli-probe/wit/deps/provider.wit \
-            examples/providers/clock-probe/wit/deps/provider.wit \
-            examples/providers/clock-raw-probe/wit/deps/provider.wit \
-            examples/providers/http-probe/wit/deps/provider.wit \
-            examples/providers/http-raw-probe/wit/deps/provider.wit \
-            examples/providers/memory-reservation-probe/wit/deps/provider.wit \
-            examples/providers/storage-probe/wit/deps/provider.wit
-          do
-            cmp crates/dekopon-provider-sdk/wit/provider.wit "$mirror"
-          done
+          cmp crates/dekopon-provider-sdk/wit/provider.wit crates/dekopon-broker-host/wit/deps/provider.wit
           for mirror in \
             wit/http/deps/asset.wit \
             crates/dekopon-provider-sdk/wit/deps/asset.wit \
-            crates/dekopon-broker-host/wit/deps/asset.wit \
-            examples/providers/http-probe/wit/deps/asset.wit \
-            examples/providers/http-raw-probe/wit/deps/asset.wit
+            crates/dekopon-broker-host/wit/deps/asset.wit
           do
             cmp wit/asset/asset.wit "$mirror"
           done
           for mirror in \
             crates/dekopon-provider-sdk/wit/deps/http.wit \
-            crates/dekopon-broker-host/wit/deps/http.wit \
-            examples/providers/http-probe/wit/deps/http.wit \
-            examples/providers/http-raw-probe/wit/deps/http.wit
+            crates/dekopon-broker-host/wit/deps/http.wit
           do
             cmp wit/http/http.wit "$mirror"
           done
           for mirror in \
             crates/dekopon-broker-host/wit/deps/clock.wit \
-            crates/dekopon-provider-sdk/wit/deps/clock.wit \
-            examples/providers/clock-probe/wit/deps/clock.wit \
-            examples/providers/clock-raw-probe/wit/deps/clock.wit
+            crates/dekopon-provider-sdk/wit/deps/clock.wit
           do
             cmp wit/clock/clock.wit "$mirror"
           done
@@ -204,12 +185,7 @@ jobs:
           do
             cmp wit/random/random.wit "$mirror"
           done
-          for mirror in \
-            crates/dekopon-broker-host/wit/deps/storage.wit \
-            examples/providers/storage-probe/wit/deps/storage.wit
-          do
-            cmp wit/storage/storage.wit "$mirror"
-          done
+          cmp wit/storage/storage.wit crates/dekopon-broker-host/wit/deps/storage.wit
           for mirror in \
             crates/dekopon-provider-sdk/wit/deps/spawn.wit \
             crates/dekopon-broker-host/wit/deps/spawn.wit
@@ -219,14 +195,7 @@ jobs:
           for mirror in \
             wit/spawn/deps/stdio.wit \
             crates/dekopon-provider-sdk/wit/deps/stdio.wit \
-            crates/dekopon-broker-host/wit/deps/stdio.wit \
-            examples/providers/cli-probe/wit/deps/stdio.wit \
-            examples/providers/clock-probe/wit/deps/stdio.wit \
-            examples/providers/clock-raw-probe/wit/deps/stdio.wit \
-            examples/providers/http-probe/wit/deps/stdio.wit \
-            examples/providers/http-raw-probe/wit/deps/stdio.wit \
-            examples/providers/memory-reservation-probe/wit/deps/stdio.wit \
-            examples/providers/storage-probe/wit/deps/stdio.wit
+            crates/dekopon-broker-host/wit/deps/stdio.wit
           do
             cmp wit/stdio/stdio.wit "$mirror"
           done

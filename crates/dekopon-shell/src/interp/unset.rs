@@ -88,8 +88,8 @@ impl Evaluator<'_> {
                     }
                 }
                 Target::Name(name) => match kind {
-                    Kind::Variable => self.unset_variable(name)?,
-                    Kind::Either if self.declared(name) => self.unset_variable(name)?,
+                    Kind::Variable => self.unset_variable(name),
+                    Kind::Either if self.declared(name) => self.unset_variable(name),
                     Kind::Either | Kind::Function => {
                         self.functions.remove(name);
                         self.function_names.remove(name);
@@ -100,16 +100,14 @@ impl Evaluator<'_> {
         Ok(CommandResult::status(status))
     }
 
-    fn unset_variable(&mut self, name: &str) -> Result<(), LimitExceeded> {
+    fn unset_variable(&mut self, name: &str) {
         let Some(index) = self
             .frames
             .iter()
             .rposition(|frame| frame.locals.contains_key(name))
         else {
-            self.unshare_globals()?;
             Arc::make_mut(&mut self.globals).remove(name);
-            self.global_charges.remove(name);
-            return Ok(());
+            return;
         };
         let current = self.frames[index].kind == FrameKind::Function
             && !self.frames[index + 1..]
@@ -121,8 +119,6 @@ impl Evaluator<'_> {
         } else {
             frame.locals.remove(name);
         }
-        frame.local_charges.remove(name);
-        Ok(())
     }
 
     fn unset_element(&mut self, name: &str, subscript: &str) -> Result<bool, CommandFailure> {
@@ -133,16 +129,16 @@ impl Evaluator<'_> {
         match self.binding(name) {
             None => Ok(true),
             Some(Binding::Scalar(_)) if index == 0 => {
-                self.unset_variable(name)?;
+                self.unset_variable(name);
                 Ok(true)
             }
             Some(Binding::Scalar(_)) => Ok(false),
             Some(Binding::Indexed(array)) => {
                 let index = array::resolve(name, index, array.items.len())?;
                 self.budget.charge_step()?;
-                self.with_binding::<LimitExceeded>(name, |_, slot, charges| {
+                self.with_binding::<LimitExceeded>(name, |_, slot| {
                     match slot {
-                        Some(Binding::Indexed(array)) => array.clear(index, charges),
+                        Some(Binding::Indexed(array)) => array.clear(index),
                         Some(Binding::Scalar(_)) | None => {}
                     }
                     Ok(())

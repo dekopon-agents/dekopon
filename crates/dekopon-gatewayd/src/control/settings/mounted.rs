@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use dekopon_broker::{
     Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
     ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog,
-    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
@@ -33,7 +33,7 @@ use crate::{
         router,
         tests::{routes_with_authored_prompt, scope, signing_fixture, stores},
     },
-    store::{DurableSettings, LegacyInputs, SyncMode},
+    store::{DurableSettings, SyncMode},
 };
 
 use super::*;
@@ -61,9 +61,9 @@ impl SecretResolver for SettingsSigner {
                 return Err(SecretResolutionError::permanent("unknown-settings-fixture"));
             }
         };
-        Ok(SecretMaterial::control(
+        Ok(SecretMaterial::signed(
             self.0.clone(),
-            Arc::new(BTreeMap::from([(id.into(), operation.into())])),
+            SignedLogin::Control(Arc::new(BTreeMap::from([(id.into(), operation.into())]))),
         ))
     }
 }
@@ -71,13 +71,10 @@ impl SecretResolver for SettingsSigner {
 #[tokio::test]
 async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches() {
     let directory = tempfile::tempdir().unwrap();
-    let store = DurableStore::acquire(
-        &DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: SyncMode::Normal,
-        },
-        &LegacyInputs::default(),
-    )
+    let store = DurableStore::acquire(&DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let tls = rcgen::generate_simple_self_signed(vec!["settings.test".to_owned()]).unwrap();
@@ -305,6 +302,10 @@ fn assert_private_view(bytes: &[u8], progress_detail: &str, source: &str, hidden
             .is_none()
     );
     assert!(view["schema"]["description"].is_string());
+    assert_eq!(
+        view["reactionsOnMyAnswersHere"].is_object(),
+        view["footerTemplate"].is_object()
+    );
     let response = String::from_utf8_lossy(bytes);
     for text in hidden {
         assert!(!response.contains(text));

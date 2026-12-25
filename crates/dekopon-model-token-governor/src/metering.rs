@@ -274,23 +274,6 @@ impl Metering {
         Ok(self.admission(call, estimate, held))
     }
 
-    pub fn admit_up_to(
-        self: &Arc<Self>,
-        call: Call,
-        want: Tokens,
-    ) -> Result<Admission, NotAdmitted> {
-        let asked = Estimate {
-            input: want,
-            output_reserve: Tokens(0),
-        };
-        let held = self.hold(&call, asked, |budget, now| budget.reserve_up_to(now, want))?;
-        let estimate = held.as_ref().map_or(asked, |held| Estimate {
-            input: held.reservation.tokens(),
-            output_reserve: Tokens(0),
-        });
-        Ok(self.admission(call, estimate, held))
-    }
-
     fn admission(
         self: &Arc<Self>,
         call: Call,
@@ -338,7 +321,7 @@ impl Metering {
             agent: &call.agent,
             model: &call.model,
             at,
-            estimate: reservation.tokens(),
+            estimate: asked.total(),
             metering: self,
         });
         match saved {
@@ -522,6 +505,7 @@ impl Charge {
                 output_tokens: None,
                 reasoning_output_tokens: None,
                 total_tokens: None,
+                cost: None,
             },
             source: "estimated",
             outcome: "refused",

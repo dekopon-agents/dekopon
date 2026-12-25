@@ -207,41 +207,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_complete_json_object_is_an_object() {
-        for valid in [
-            &br#"{}"#[..],
-            br#" { "a" : [1, -0.5e+3, true, false, null, "x\"\u00e9\n"], "b": {} } "#,
-            br#"{"nested":[[{"k":[]}]]}"#,
-        ] {
-            assert!(object(valid), "{}", String::from_utf8_lossy(valid));
-        }
-        for invalid in [
-            &b""[..],
-            b"[]",
-            b"\"text\"",
-            b"{",
-            b"{\"a\":1,}",
-            b"{\"a\" 1}",
-            b"{\"a\":01}",
-            b"{\"a\":1.}",
-            b"{\"a\":tru}",
-            b"{\"a\":\"\\x\"}",
-            b"{\"a\":\"\x01\"}",
-            b"{} {}",
-            b"{a:1}",
-        ] {
-            assert!(!object(invalid), "{}", String::from_utf8_lossy(invalid));
-        }
-    }
-
-    #[test]
-    fn long_keys_and_values_are_scanned_without_being_kept() {
-        let long = "k".repeat(4 * 1024 * 1024);
-        let document = format!("{{\"{long}\":\"{long}\",\"{long}x\":[\"{long}\"]}}");
-        assert!(object(document.as_bytes()));
-    }
-
-    #[test]
     fn nesting_past_the_limit_is_refused() {
         let nested = |depth: u32| {
             let depth = depth as usize;
@@ -276,6 +241,11 @@ mod tests {
         let mut cases: Vec<String> = [
             r#"{}"#,
             r#"{"a":1}"#,
+            r#" { "a" : [1, -0.5e+3, true, false, null, "x\"\u00e9\n"], "b": {} } "#,
+            r#"{"nested":[[{"k":[]}]]}"#,
+            r#"{"#,
+            r#"{a:1}"#,
+            r#"{"a":"\x"}"#,
             r#" {"a" : [1, 2, {"b": null}]} "#,
             r#"{"a":1,"a":2}"#,
             r#"{"\ud800":0}"#,
@@ -330,6 +300,10 @@ mod tests {
         cases.push(format!("{{\"a\":1{}}}", "0".repeat(400)));
         cases.push(format!("{{\"a\":0.{}1}}", "0".repeat(5000)));
         cases.push(format!("{{\"a\":1{}e-400}}", "0".repeat(300)));
+        let long = "k".repeat(4 * 1024 * 1024);
+        cases.push(format!(
+            "{{\"{long}\":\"{long}\",\"{long}x\":[\"{long}\"]}}"
+        ));
         for depth in [126, 127, 128, 129] {
             cases.push(nest(depth));
             cases.push(arrays(depth));

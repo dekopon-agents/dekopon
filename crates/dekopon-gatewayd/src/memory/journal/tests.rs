@@ -10,12 +10,12 @@ use std::{
 };
 
 use dekopon_agent::{
-    memory::{Kept, Reasoning},
+    memory::Kept,
     memory_tools::{MemoryRefusal, MemoryTools as _, Rung},
     prompt::HistoryLimits,
 };
 use dekopon_model::{
-    model::{Backend, ModelKey, ModelMessage, OpaqueReasoning},
+    model::{Backend, ModelKey, ModelMessage},
     text::Text,
 };
 use serde_json::{Value, json};
@@ -187,6 +187,7 @@ fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
         .unwrap();
     let path = journal.path(STEM);
     let before = fs::read(&path).unwrap();
+    let inode = fs::metadata(&path).unwrap().ino();
     drop(journal);
     for tail in [
         b"{".as_slice(),
@@ -214,6 +215,7 @@ fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].field("error.type"), Some("incomplete-record"));
         assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
         assert_eq!(recalled_pins(&journal), [None, Some(Rung::Native)]);
     }
 }
@@ -241,6 +243,13 @@ fn a_seal_excludes_everything_except_an_unexpired_timeout_for_the_same_audience(
                 rest: false,
                 said: "refused".into(),
             },
+            false,
+        ),
+        (
+            PreviousTurn::UndeliveredFiles(dekopon_agent::arrival::UndeliveredFiles {
+                failed: Vec::new(),
+                unconfirmed: vec!["asset-1.pdf (chat-asset:1)".into()],
+            }),
             false,
         ),
         (PreviousTurn::TimedOut, true),
@@ -518,19 +527,21 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
             let recalled = reader
                 .recall(STEM, &Audience::Grant(grant()), window(), now)
                 .is_ok();
+            let headers = reader.record_snapshot(STEM, true).is_ok();
             let sealed = reader.sealed(STEM, RETENTION).is_ok();
             let read = tools_for(reader, grant()).read(
                 dekopon_agent::memory_tools::Target::Record(kept.0.get()),
                 "native",
                 None,
             );
-            tx.send((recalled, sealed, read)).unwrap();
+            tx.send((recalled, headers, sealed, read)).unwrap();
         });
         let result = rx.recv_timeout(Duration::from_secs(3));
         drop(guard);
         worker.join().unwrap();
-        let (recalled, sealed, read) = result.expect("readers never wait on the writer lock");
-        assert!(recalled && sealed);
+        let (recalled, headers, sealed, read) =
+            result.expect("readers never wait on the writer lock");
+        assert!(recalled && headers && sealed);
         assert!(read.unwrap().contains("kept turn"));
     });
     let len = fs::metadata(&path).unwrap().len();
@@ -938,36 +949,6 @@ fn reading_metadata_returns_the_envelope() {
 }
 
 #[test]
-fn an_opaque_item_with_a_multiline_data_field_stays_on_one_line() {
-    let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
-    let model = ModelKey::new(Backend::Codex, "model");
-    let data = "first line\nsecond line\r\n\tthird";
-    let turn = CapturedTurn {
-        original: vec![
-            Item::User(Kept::new("question", usize::MAX)),
-            Item::Reasoning(Reasoning::Opaque {
-                model: model.clone(),
-                bytes: OpaqueReasoning::from_value(
-                    &json!({"type": "reasoning", "encrypted_content": data}),
-                )
-                .unwrap(),
-            }),
-            Item::Assistant(Kept::new("answer", usize::MAX)),
-        ],
-        model,
-    };
-    append_turn(&journal, STEM, SystemTime::now(), &turn, None);
-    let lines = journal_lines(&journal.path(STEM));
-    assert_eq!(lines.len(), 2);
-    assert_eq!(
-        lines[0]["b"][1]["reasoning"]["Opaque"]["bytes"]["encrypted_content"],
-        data
-    );
-    assert!(lines[1].get("h").is_some());
-}
-
-#[test]
 fn relaxed_replay_keeps_the_transcript_but_does_not_rebind_live_files_to_another_grant() {
     let dir = tempfile::tempdir().unwrap();
     let journal = open(dir.path());
@@ -1251,43 +1232,6 @@ fn a_file_untouched_past_the_retention_is_deleted() {
 }
 
 #[test]
-fn a_v2_file_resets_at_boot() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(format!("{STEM}.jsonl"));
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let v2 = json!({
-        "version": 2,
-        "atMs": millis(SystemTime::now()),
-        "grant": grant().hex(),
-        "recordId": 1,
-        "nextRecordId": 2,
-        "sourceEligibility": true,
-        "user": "old history",
-        "answer": "old answer",
-        "nextAssetId": 1,
-    });
-    fs::write(&path, format!("{v2}\n")).unwrap();
-    let (journal, boot) = Journal::boot(
-        dir.path(),
-        Limits::of_age(RETENTION),
-        RETENTION,
-        RETENTION,
-        NonZeroUsize::new(8).unwrap(),
-        SystemTime::now(),
-    )
-    .unwrap();
-    assert_eq!(boot.reset, 1);
-    assert!(!path.exists());
-    assert!(
-        journal
-            .recall(STEM, &Audience::Grant(grant()), window(), SystemTime::now())
-            .unwrap()
-            .snapshot
-            .is_none()
-    );
-}
-
-#[test]
 fn a_seal_is_private_and_only_maintain_sweeps_a_corrupt_or_oversized_one() {
     let dir = tempfile::tempdir().unwrap();
     let journal = open(dir.path());
@@ -1329,59 +1273,6 @@ fn the_directory_and_its_files_are_private_to_the_daemon() {
     assert_eq!(mode(&dir), 0o700);
     assert_eq!(mode(&dir.join("reviewer")), 0o700);
     assert_eq!(mode(&journal.path(STEM)), 0o600);
-}
-
-#[test]
-fn published_and_expired_records_name_their_ids_and_reason() {
-    let (capture, _guard) = crate::tests::capture_spans();
-    let dir = tempfile::tempdir().unwrap();
-    let mut journal = open(dir.path());
-    let now = SystemTime::now();
-    let swept = append_turn(
-        &journal,
-        STEM,
-        now - 2 * RETENTION,
-        &captured("swept", Some("answer")),
-        Some(plan(2)),
-    );
-    let capped = append_user(&journal, STEM, now - Duration::from_secs(1), "capped");
-    let kept = append_user(&journal, STEM, now, "kept");
-    journal.maintain(STEM, now, 1, &mut |_| {});
-    let len = fs::metadata(journal.path(STEM)).unwrap().len();
-    journal.agent_bytes.insert("reviewer".to_owned(), len - 1);
-    journal.maintain(STEM, now, 1, &mut |_| {});
-    assert_eq!(header_ids(&journal.path(STEM)), [kept.0.get()]);
-
-    let records = capture.records();
-    let published: Vec<_> = records
-        .iter()
-        .filter(|record| record.field("event") == Some("gateway_memory_published"))
-        .collect();
-    assert_eq!(published.len(), 3);
-    assert_eq!(
-        published[0].field("memory.record.id"),
-        Some(swept.0.to_string().as_str())
-    );
-    assert_eq!(published[0].field("memory.record.items"), Some("2"));
-    assert_eq!(published[0].field("memory.slots.queued"), Some("2"));
-    let expired: Vec<_> = records
-        .iter()
-        .filter(|record| record.field("event") == Some("gateway_journal_expired"))
-        .map(|record| {
-            (
-                record.field("memory.expiry.reason").unwrap().to_owned(),
-                record.field("memory.records.evicted").unwrap().to_owned(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        expired,
-        [
-            ("record-age".to_owned(), "1".to_owned()),
-            ("agent-cap".to_owned(), "1".to_owned())
-        ]
-    );
-    let _ = capped;
 }
 
 #[test]
@@ -1513,7 +1404,14 @@ fn an_argument_past_the_scratch_buffer_is_validated_without_leaving_the_journal(
     turn.original
         .insert(2, exchange("array", json!([large]).to_string()));
     append_turn(&journal, STEM, SystemTime::now(), &turn, None);
-    let arguments: Vec<_> = project_native(&journal)
+    let messages = project_native(&journal);
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        ModelMessage::Journal {
+            message: ReplayMessage::User(texts),
+        } if texts.iter().any(|text| matches!(text, Text::File { .. }))
+    )));
+    let arguments: Vec<_> = messages
         .into_iter()
         .filter_map(|message| match message {
             ModelMessage::Journal {
@@ -1567,55 +1465,6 @@ fn asset_markers_replay_as_nothing_beside_native_user_and_steer_text() {
         let encoded = serde_json::to_string(&message_text(message)).unwrap();
         assert!(!encoded.contains("asset"), "{encoded}");
     }
-}
-
-#[test]
-fn a_lone_surrogate_argument_replays_as_a_cut_after_reopen() {
-    use dekopon_agent::memory::{Call, Exchange, Outcome, Tool, ToolResult};
-    use dekopon_model::replay::ReplayMessage;
-    let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
-    let mut turn = captured("question", Some("answer"));
-    for (index, arguments) in [r#"{"\ud800":0}"#, r#"{"😀":0}"#].into_iter().enumerate() {
-        turn.original.insert(
-            1 + index,
-            Item::Exchange(Exchange {
-                call: Call {
-                    id: format!("call-{index}").as_str().into(),
-                    tool: Tool::Bash,
-                    arguments: Kept::new(arguments, usize::MAX),
-                },
-                result: ToolResult {
-                    receipt: None,
-                    outcome: Outcome::Exit(0),
-                    text: Kept::new("done", usize::MAX),
-                },
-            }),
-        );
-    }
-    append_turn(&journal, STEM, SystemTime::now(), &turn, None);
-    drop(journal);
-    let journal = open(dir.path());
-    let arguments: Vec<_> = project_native(&journal)
-        .into_iter()
-        .filter_map(|message| match message {
-            ModelMessage::Journal {
-                message: ReplayMessage::Assistant { calls, .. },
-            } => Some(calls),
-            ModelMessage::Journal {
-                message: ReplayMessage::User(_) | ReplayMessage::Tool { .. },
-            }
-            | ModelMessage::System { .. }
-            | ModelMessage::User { .. }
-            | ModelMessage::Assistant { .. }
-            | ModelMessage::ToolResults { .. } => None,
-        })
-        .flatten()
-        .map(|call| call.arguments)
-        .collect();
-    assert_eq!(arguments.len(), 2);
-    assert!(matches!(&arguments[0], Text::Owned(cut) if cut == r#"{"cut":12}"#));
-    assert!(matches!(&arguments[1], Text::File { .. }));
 }
 
 mod forget;

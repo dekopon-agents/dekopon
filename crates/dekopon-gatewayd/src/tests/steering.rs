@@ -256,7 +256,7 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
         .await;
         let expected = connection
             .filter(|_| seen && !master_off)
-            .map(|connection| dekopon_test_support::DriverCall::Seen {
+            .map(|connection| DriverCall::Seen {
                 target: format!("local:{connection}"),
             })
             .into_iter()
@@ -780,6 +780,7 @@ fn question_until(from: &InboundMessage, job: u64, stopped: CancelSignal) -> Inb
     anchor.question_inbound(
         dekopon_process::SubagentId::new(dekopon_process::JobId::new(job), 1),
         "which release?".to_owned(),
+        None,
         None,
         stopped,
     )

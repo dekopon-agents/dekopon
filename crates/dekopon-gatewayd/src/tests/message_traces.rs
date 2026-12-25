@@ -298,7 +298,7 @@ async fn a_failed_message_exports_an_error_status_and_an_answered_one_none() {
 
     let (provider, exported) = exporting_provider();
     let _subscriber = tracing_subscriber::registry()
-        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-status-test")))
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-trace-test")))
         .set_default();
 
     answer_once(message("answer this")).await;

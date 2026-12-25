@@ -38,6 +38,8 @@ CASES = [
     ("Cargo.lock", "rust build"),
     ("crates/x/Cargo.toml", "rust build"),
     ("crates/x/build.rs", "rust build"),
+    ("examples/providers/Cargo.lock", "rust build"),
+    ("examples/providers/Cargo.toml", "rust build"),
     ("deny.toml", "rust build"),
     ("rust-toolchain.toml", "rust build"),
     (".cargo/wasmtime-optimization.toml", "rust build"),

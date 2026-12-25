@@ -9,8 +9,8 @@ use crate::{
     },
     limits::Budget,
 };
+use dekopon_process::ExitCode;
 use dekopon_process::pipe::{PipeReader, ReadOutcome};
-use dekopon_process::{ExitCode, RetainedBytes};
 
 pub(crate) const STANDARD_INPUT: &str = "(standard input)";
 
@@ -21,8 +21,12 @@ pub(crate) fn grep(
     GrepConfig::parse(arguments, directory_search)
         .map(|(config, files)| (Operation::Grep(config), files))
 }
-pub(crate) fn sed(arguments: &[String]) -> Result<(Operation, Option<String>), CommandFailure> {
-    super::sed::parse_arguments(arguments).map(|(script, input)| (Operation::Sed(script), input))
+pub(crate) fn sed(
+    arguments: &[String],
+    file_edit: Option<&str>,
+) -> Result<(Operation, Option<String>), CommandFailure> {
+    super::sed::parse_arguments(arguments, file_edit)
+        .map(|(script, input)| (Operation::Sed(script), input))
 }
 
 pub(crate) enum Operation {
@@ -90,7 +94,7 @@ struct LineProgress<'a> {
     sed: SedState,
 }
 
-type BeforeLine = (usize, Vec<u8>, RetainedBytes);
+type BeforeLine = (usize, Vec<u8>);
 
 pub(crate) fn run_parsed(
     operation: &Operation,
@@ -105,8 +109,7 @@ pub(crate) fn run_parsed(
     }
     let lookahead = operation.reads_last_line();
     let mut pending = Vec::new();
-    let mut pending_charge = None;
-    let mut held: Option<(Vec<u8>, RetainedBytes)> = None;
+    let mut held: Option<Vec<u8>> = None;
     let mut progress = LineProgress {
         file,
         ..LineProgress::default()
@@ -115,10 +118,10 @@ pub(crate) fn run_parsed(
         budget.charge_step()?;
         let mut rest = chunk.as_slice();
         while !rest.is_empty() {
-            if let Some((line, charge)) = held.take() {
+            if let Some(line) = held.take() {
                 if !process_line(
                     operation,
-                    (&line, charge),
+                    &line,
                     Place::Earlier,
                     &mut progress,
                     budget,
@@ -131,20 +134,18 @@ pub(crate) fn run_parsed(
             }
             let end = rest.iter().position(|byte| *byte == b'\n').map(|at| at + 1);
             let part = &rest[..end.unwrap_or(rest.len())];
-            let charge = budget.charge_entry::<()>(pending_charge.take(), part.len() as u64)?;
             pending.extend_from_slice(part);
             rest = &rest[part.len()..];
             if end.is_none() {
-                pending_charge = Some(charge);
                 continue;
             }
             if lookahead {
-                held = Some((std::mem::take(&mut pending), charge));
+                held = Some(std::mem::take(&mut pending));
                 continue;
             }
             if !process_line(
                 operation,
-                (&pending, charge),
+                &pending,
                 Place::Earlier,
                 &mut progress,
                 budget,
@@ -155,12 +156,10 @@ pub(crate) fn run_parsed(
             pending.clear();
         }
     }
-    if let Some((line, charge)) =
-        held.or_else(|| pending_charge.map(|charge| (std::mem::take(&mut pending), charge)))
-    {
+    if let Some(line) = held.or_else(|| (!pending.is_empty()).then_some(pending)) {
         process_line(
             operation,
-            (&line, charge),
+            &line,
             Place::Last,
             &mut progress,
             budget,
@@ -208,14 +207,13 @@ fn finish(
 
 fn process_line(
     operation: &Operation,
-    line_bytes: (&[u8], RetainedBytes),
+    bytes: &[u8],
     place: Place,
     progress: &mut LineProgress<'_>,
     budget: &mut Budget,
 
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<bool, CommandFailure> {
-    let (bytes, charge) = line_bytes;
     progress.index += 1;
     let text = std::str::from_utf8(bytes).map_err(|_invalid_utf8| {
         CommandFailure::failed("standard input is not valid UTF-8 text")
@@ -243,7 +241,7 @@ fn process_line(
         GrepMode::Lines => {}
     }
     let shown = if selected {
-        for (index, saved, _charge) in std::mem::take(&mut progress.before) {
+        for (index, saved) in std::mem::take(&mut progress.before) {
             if !emit_grep(
                 config,
                 progress,
@@ -260,10 +258,7 @@ fn process_line(
         Shown::Context(bytes)
     } else {
         if config.before > 0 {
-            let charge = budget.charge_entry::<BeforeLine>(Some(charge), 0)?;
-            progress
-                .before
-                .push_back((progress.index, bytes.to_vec(), charge));
+            progress.before.push_back((progress.index, bytes.to_vec()));
             if progress.before.len() > config.before {
                 progress.before.pop_front();
             }
@@ -432,42 +427,6 @@ mod tests {
     use dekopon_process::{LimitExceeded, Limits};
 
     #[test]
-    fn case_insensitive_sed_charges_unicode_fold_and_offset_map_before_allocation() {
-        let arguments = ["s/i/y/i".to_owned()];
-        let input = "İ\n".as_bytes().to_vec();
-        let mut reader =
-            PipeReader::from_bytes(input.clone(), None, crate::interp::telemetry::stage_read);
-        let mut budget = Budget::start(Limits {
-            max_value_bytes: 37,
-            ..Limits::default()
-        });
-        let error = Builtin::Sed
-            .run_text(&arguments, &mut reader, &mut budget, |_| Ok(true))
-            .expect_err("offset map exceeds retention after pending input and folded scratch");
-        assert!(matches!(
-            error,
-            CommandFailure::Fatal(crate::builtins::FatalError::Limit(
-                LimitExceeded::ValueBytes { maximum: 37 }
-            ))
-        ));
-
-        let mut reader = PipeReader::from_bytes(input, None, crate::interp::telemetry::stage_read);
-        let mut budget = Budget::start(Limits {
-            max_value_bytes: 38,
-            ..Limits::default()
-        });
-        let mut output = Vec::new();
-        let status = Builtin::Sed
-            .run_text(&arguments, &mut reader, &mut budget, |chunk| {
-                output.extend_from_slice(chunk);
-                Ok(true)
-            })
-            .expect("pending input, folded scratch and offset map fit");
-        assert_eq!(status, ExitCode::SUCCESS);
-        assert_eq!(output, "İ\n".as_bytes());
-    }
-
-    #[test]
     fn a_text_builtin_notices_cancellation_between_fixed_input_chunks() {
         for command in [Builtin::Grep, Builtin::Sed] {
             let args = match command {
@@ -544,16 +503,13 @@ mod tests {
     }
 
     #[test]
-    fn quiet_grep_does_not_retain_before_context() {
+    fn quiet_grep_prints_no_context() {
         let mut reader = PipeReader::from_bytes(
             b"abc\nabc\nmatch\n".to_vec(),
             None,
             crate::interp::telemetry::stage_read,
         );
-        let mut budget = Budget::start(Limits {
-            max_value_bytes: 7,
-            ..Limits::default()
-        });
+        let mut budget = Budget::start(Limits::default());
         let status = Builtin::Grep
             .run_text(
                 &["-q".to_owned(), "-B2".to_owned(), "match".to_owned()],
@@ -561,35 +517,8 @@ mod tests {
                 &mut budget,
                 |_| panic!("quiet grep must not emit context"),
             )
-            .expect("quiet grep needs no retained before window");
+            .expect("quiet grep runs");
         assert_eq!(status, ExitCode::SUCCESS);
-    }
-
-    #[test]
-    fn grep_before_window_retains_charges() {
-        let mut reader = PipeReader::from_bytes(
-            b"abc\nabc\nabc\nmatch\n".to_vec(),
-            None,
-            crate::interp::telemetry::stage_read,
-        );
-        let mut budget = Budget::start(Limits {
-            max_value_bytes: 7,
-            ..Limits::default()
-        });
-        let failure = Builtin::Grep
-            .run_text(
-                &["-B2".to_owned(), "match".to_owned()],
-                &mut reader,
-                &mut budget,
-                |_| Ok(true),
-            )
-            .expect_err("two retained context lines exceed the budget");
-        assert!(matches!(
-            failure,
-            CommandFailure::Fatal(crate::builtins::FatalError::Limit(
-                LimitExceeded::ValueBytes { maximum: 7 }
-            ))
-        ));
     }
 
     #[test]
@@ -608,10 +537,7 @@ mod tests {
             bytes.extend(std::iter::repeat_n(b'x', pipe::CHUNK_BYTES * 2));
             let mut reader =
                 PipeReader::from_bytes(bytes, None, crate::interp::telemetry::stage_read);
-            let mut budget = Budget::start(Limits {
-                max_value_bytes: 16,
-                ..Limits::default()
-            });
+            let mut budget = Budget::start(Limits::default());
             let args = format!("{flags} hit")
                 .split_whitespace()
                 .map(str::to_owned)
@@ -622,9 +548,13 @@ mod tests {
                     output.extend_from_slice(part);
                     Ok(true)
                 })
-                .expect("only the selected lines and requested context must fit");
+                .expect("grep runs");
             assert_eq!(status, ExitCode::SUCCESS, "{flags}");
             assert_eq!(output, expected.as_bytes(), "{flags}");
+            assert!(
+                matches!(reader.read(budget.tree()), Ok(ReadOutcome::Bytes(_))),
+                "{flags}"
+            );
         }
     }
 
@@ -666,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_replacements_emit_bounded_chunks_without_retaining_output() {
+    fn repeated_replacements_emit_bounded_chunks() {
         let replacement = "y".repeat(8 * 1024);
         let script = format!("s/x/{replacement}/g");
         let mut reader = PipeReader::from_bytes(
@@ -674,10 +604,7 @@ mod tests {
             None,
             crate::interp::telemetry::stage_read,
         );
-        let mut budget = Budget::start(Limits {
-            max_value_bytes: 9 * 1024,
-            ..Limits::default()
-        });
+        let mut budget = Budget::start(Limits::default());
         let mut total = 0;
         let status = Builtin::Sed
             .run_text(&[script], &mut reader, &mut budget, |bytes| {
@@ -685,7 +612,7 @@ mod tests {
                 total += bytes.len();
                 Ok(true)
             })
-            .expect("only the pending input is retained");
+            .expect("sed runs");
         assert_eq!(status, ExitCode::SUCCESS);
         assert_eq!(total, 40 * 1024);
     }
@@ -732,59 +659,6 @@ mod tests {
                 ExitCode::SUCCESS
             );
         });
-    }
-
-    #[test]
-    fn text_builtins_release_completed_lines_before_reading_more() {
-        for command in [Builtin::Grep, Builtin::Sed] {
-            let args = match command {
-                Builtin::Grep => vec!["x".to_owned()],
-                Builtin::Sed => vec!["s/x/y/".to_owned()],
-                Builtin::Awk
-                | Builtin::Echo
-                | Builtin::Printf
-                | Builtin::Test
-                | Builtin::TestBracket
-                | Builtin::True
-                | Builtin::False
-                | Builtin::Ask
-                | Builtin::Wake
-                | Builtin::Progress
-                | Builtin::Sleep
-                | Builtin::Cat
-                | Builtin::Jobs
-                | Builtin::Wait
-                | Builtin::Kill
-                | Builtin::Cap
-                | Builtin::Head
-                | Builtin::Tail
-                | Builtin::Cut
-                | Builtin::Uniq
-                | Builtin::Wc
-                | Builtin::Sort
-                | Builtin::Jq
-                | Builtin::Base64
-                | Builtin::Xargs => panic!("not a grep/sed test"),
-            };
-            let mut reader = PipeReader::from_bytes(
-                b"x\nx\nx\nx\nx\n".to_vec(),
-                None,
-                crate::interp::telemetry::stage_read,
-            );
-            let mut budget = Budget::start(Limits {
-                max_value_bytes: 3,
-                ..Limits::default()
-            });
-            let mut output = Vec::new();
-            let status = command
-                .run_text(&args, &mut reader, &mut budget, |bytes| {
-                    output.extend_from_slice(bytes);
-                    Ok(true)
-                })
-                .expect("completed lines refund their retained bytes");
-            assert_eq!(status, ExitCode::SUCCESS);
-            assert_eq!(output.len(), 10);
-        }
     }
 
     #[test]

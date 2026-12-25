@@ -21,11 +21,12 @@ use tokio::{
 
 use crate::{
     cli::ChatArgs,
-    message_status,
     transport::local::wire::{
         FILE_CHUNK_BYTES, FileChunk, FileHeader, MAX_LINE_BYTES, Outcome, Request, conversation,
     },
 };
+
+pub(crate) mod gateways;
 
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
@@ -137,7 +138,7 @@ async fn connect(socket: Option<&Path>) -> Result<UnixStream, ChatError> {
                 source,
             });
     }
-    let mut found = message_status::chats(Path::new(message_status::GATEWAYS))
+    let mut found = gateways::chats(Path::new(gateways::GATEWAYS))
         .await
         .map_err(ChatError::Search)?;
     if found.len() > 1 {

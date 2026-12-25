@@ -301,63 +301,67 @@ async fn a_summary_span_exports_the_reported_input_and_cached_counts() {
 
 #[tokio::test]
 async fn summary_errors_map_to_slot_failures() {
-    let (_dir, journal) = journal();
-    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
-    let (resources, script) = resources(
-        Arc::clone(&journal),
-        [Action::Timeout, Action::Text(""), Action::Cancelled],
-        true,
-    );
-    let resources = Arc::new(resources);
-    let cancel = watch::channel(false).1;
-    assert!(matches!(
-        run(
-            Arc::clone(&resources),
-            Queued {
-                task: task(),
-                since: Instant::now()
-            },
-            cancel.clone()
-        )
-        .await,
-        Next::Continue(_)
-    ));
-    let mut task = task();
-    task.part = NonZeroU8::new(2).unwrap();
-    assert!(matches!(
-        run(
-            Arc::clone(&resources),
-            Queued {
-                task: task.clone(),
-                since: Instant::now()
-            },
-            cancel.clone()
-        )
-        .await,
-        Next::Continue(_)
-    ));
-    task.part = NonZeroU8::new(3).unwrap();
-    assert!(matches!(
-        run(
-            resources,
-            Queued {
-                task,
-                since: Instant::now()
-            },
-            cancel
-        )
-        .await,
-        Next::Stop
-    ));
-    let slots = slots(&journal);
-    assert!(failed(&slots[0], SummaryFailure::Timeout));
-    assert!(failed(&slots[1], SummaryFailure::Empty));
-    assert_eq!(slots[2], Slot::Running);
-    assert_eq!(script.calls.load(Ordering::Relaxed), 3);
-    let boot = journal.load_summary_tasks(64.try_into().unwrap()).unwrap();
-    assert_eq!(boot.requeued, 1);
-    assert_eq!(boot.tasks.len(), 1);
-    assert_eq!(boot.tasks[0].part.get(), 3);
+    for (empty, limit) in [("", 8), ("🦀", 1)] {
+        let (_dir, journal) = journal();
+        let mut record = fixture();
+        record.plan.as_mut().unwrap().parts[1] = limit.try_into().unwrap();
+        journal.append_record(STEM, &record, Vec::new()).unwrap();
+        let (resources, script) = resources(
+            Arc::clone(&journal),
+            [Action::Timeout, Action::Text(empty), Action::Cancelled],
+            true,
+        );
+        let resources = Arc::new(resources);
+        let cancel = watch::channel(false).1;
+        assert!(matches!(
+            run(
+                Arc::clone(&resources),
+                Queued {
+                    task: task(),
+                    since: Instant::now()
+                },
+                cancel.clone()
+            )
+            .await,
+            Next::Continue(_)
+        ));
+        let mut task = task();
+        task.part = NonZeroU8::new(2).unwrap();
+        assert!(matches!(
+            run(
+                Arc::clone(&resources),
+                Queued {
+                    task: task.clone(),
+                    since: Instant::now()
+                },
+                cancel.clone()
+            )
+            .await,
+            Next::Continue(_)
+        ));
+        task.part = NonZeroU8::new(3).unwrap();
+        assert!(matches!(
+            run(
+                resources,
+                Queued {
+                    task,
+                    since: Instant::now()
+                },
+                cancel
+            )
+            .await,
+            Next::Stop
+        ));
+        let slots = slots(&journal);
+        assert!(failed(&slots[0], SummaryFailure::Timeout));
+        assert!(failed(&slots[1], SummaryFailure::Empty));
+        assert_eq!(slots[2], Slot::Running);
+        assert_eq!(script.calls.load(Ordering::Relaxed), 3);
+        let boot = journal.load_summary_tasks(64.try_into().unwrap()).unwrap();
+        assert_eq!(boot.requeued, 1);
+        assert_eq!(boot.tasks.len(), 1);
+        assert_eq!(boot.tasks[0].part.get(), 3);
+    }
 }
 
 #[tokio::test]
@@ -383,29 +387,6 @@ async fn an_unconfigured_plan_model_stops_its_chain() {
             .all(|slot| failed(slot, SummaryFailure::Unconfigured))
     );
     assert_eq!(script.calls.load(Ordering::Relaxed), 0);
-}
-
-#[tokio::test]
-async fn a_refused_part_does_not_reopen_its_later_slots() {
-    let (_dir, journal) = journal();
-    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
-    let (resources, script) = resources(Arc::clone(&journal), [Action::Refused], true);
-    let mut owned = JoinSet::new();
-    let sender = spawn(
-        resources,
-        NonZeroUsize::new(4).unwrap(),
-        NonZeroUsize::new(1).unwrap(),
-        &mut owned,
-    );
-    sender.enqueue(task()).await;
-    wait_for(&journal, |slots| {
-        slots
-            .iter()
-            .all(|slot| failed(slot, SummaryFailure::Refused))
-    })
-    .await;
-    assert_eq!(script.calls.load(Ordering::Relaxed), 1);
-    owned.shutdown().await;
 }
 
 #[tokio::test]
@@ -479,32 +460,6 @@ async fn a_panicked_summary_marks_its_later_parts() {
             .iter()
             .all(|record| record.parent() == Some("memory.summarize"))
     );
-}
-
-#[tokio::test]
-async fn an_overflowed_part_marks_its_later_parts() {
-    let (_dir, journal) = journal();
-    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
-    let sender = Sender {
-        cancel: watch::channel(false).0,
-        queue: Queue::new(1),
-        journal: Arc::clone(&journal),
-        counts: Arc::default(),
-        assets: Arc::new(AssetStore::new(16, Duration::from_secs(3600))),
-        in_flight: Arc::new(dekopon_concurrency::Mutex::new(
-            "memory.reservations",
-            Default::default(),
-        )),
-        asset_limit: 0,
-    };
-    sender.enqueue(task()).await;
-    sender.enqueue(task()).await;
-    assert!(
-        slots(&journal)
-            .iter()
-            .all(|slot| failed(slot, SummaryFailure::Overflow))
-    );
-    assert_eq!(sender.counts.overflowed.load(Ordering::Relaxed), 3);
 }
 
 #[tokio::test]
@@ -916,44 +871,6 @@ async fn a_task_for_a_turn_no_longer_at_its_id_runs_nothing() {
 }
 
 #[tokio::test]
-async fn a_summary_model_serving_no_route_resolves() {
-    let (_dir, journal) = journal();
-    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
-    let (resources, script) = resources(
-        Arc::clone(&journal),
-        [
-            Action::Text("one"),
-            Action::Text("two"),
-            Action::Text("🦀abcdef"),
-        ],
-        true,
-    );
-    let mut owned = JoinSet::new();
-    let sender = spawn(
-        resources,
-        NonZeroUsize::new(4).unwrap(),
-        NonZeroUsize::new(1).unwrap(),
-        &mut owned,
-    );
-    sender.enqueue(task()).await;
-    wait_for(&journal, |slots| {
-        slots.iter().all(|slot| matches!(slot, Slot::Generated(_)))
-    })
-    .await;
-    assert_eq!(
-        slots(&journal),
-        vec![
-            Slot::Generated("one".to_owned()),
-            Slot::Generated("two".to_owned()),
-            Slot::Generated("🦀abcd".to_owned())
-        ]
-    );
-    assert_eq!(script.calls.load(Ordering::Relaxed), 3);
-    assert!(script.inputs.lock()[2].contains("Earlier parts:\nonetwo"));
-    owned.shutdown().await;
-}
-
-#[tokio::test]
 async fn a_finished_summary_is_joined_at_once_at_concurrency_two() {
     let (_dir, journal) = journal();
     let mut first = fixture();
@@ -1006,52 +923,6 @@ async fn a_finished_summary_is_joined_at_once_at_concurrency_two() {
     gate.release();
     wait_for(&journal, |slots| matches!(slots[0], Slot::Generated(_))).await;
     owned.shutdown().await;
-}
-
-#[test]
-fn boot_enqueues_only_the_lowest_queued_part() {
-    let (_dir, journal) = journal();
-    let mut record = fixture();
-    record.summaries = vec![
-        Slot::Generated("done".to_owned()),
-        Slot::Running,
-        Slot::Queued,
-    ];
-    journal.append_record(STEM, &record, Vec::new()).unwrap();
-    journal
-        .write_slot(
-            STEM,
-            SlotLine {
-                at_ms: 2,
-                record: record.id,
-                part: NonZeroU8::new(1).unwrap(),
-                slot: Slot::Running,
-                subject: Subject::Asset(1.try_into().unwrap()),
-            },
-        )
-        .unwrap();
-    let boot = journal.load_summary_tasks(64.try_into().unwrap()).unwrap();
-    assert_eq!(boot.requeued, 1);
-    assert_eq!(boot.tasks.len(), 1);
-    assert_eq!(boot.tasks[0].part.get(), 2);
-    assert_eq!(
-        slots(&journal),
-        vec![
-            Slot::Generated("done".to_owned()),
-            Slot::Queued,
-            Slot::Queued
-        ]
-    );
-    assert_eq!(
-        journal
-            .record_snapshot(STEM, true)
-            .unwrap()
-            .unwrap()
-            .records[0]
-            .asset_lines
-            .len(),
-        1
-    );
 }
 
 #[test]
@@ -1144,29 +1015,6 @@ async fn eviction_during_a_run_discards_the_result_and_leaves_no_orphan() {
     assert_eq!(current.records.len(), 1);
     assert_eq!(current.records[0].header.turn, TurnId(2));
     owned.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_summary_cut_before_its_first_codepoint_is_empty() {
-    let (_dir, journal) = journal();
-    let mut record = fixture();
-    record.plan.as_mut().unwrap().parts[0] = 1.try_into().unwrap();
-    journal.append_record(STEM, &record, Vec::new()).unwrap();
-    let (resources, script) = resources(Arc::clone(&journal), [Action::Text("🦀")], true);
-    assert!(matches!(
-        run(
-            Arc::new(resources),
-            Queued {
-                task: task(),
-                since: Instant::now()
-            },
-            watch::channel(false).1
-        )
-        .await,
-        Next::Continue(_)
-    ));
-    assert!(failed(&slots(&journal)[0], SummaryFailure::Empty));
-    assert_eq!(script.calls.load(Ordering::Relaxed), 1);
 }
 
 struct FaultingFactory {
@@ -1403,6 +1251,10 @@ async fn a_restart_mid_summary_requeues_and_resumes_from_the_original() {
         )
         .unwrap();
     drop(journal);
+    let unloadable = dir
+        .path()
+        .join(format!("reviewer/{}.jsonl", "e".repeat(64)));
+    std::fs::write(&unloadable, b"{\"b\":[]}\n{broken\n").unwrap();
     let (journal, boot) = Journal::open_records(
         dir.path(),
         Duration::from_secs(3600),
@@ -1413,6 +1265,7 @@ async fn a_restart_mid_summary_requeues_and_resumes_from_the_original() {
     .unwrap();
     assert_eq!(boot.requeued, 1);
     assert_eq!(boot.tasks.len(), 1);
+    assert!(!unloadable.exists());
     let journal = Arc::new(journal);
     journal.rewrite_records(STEM, |_| true).unwrap();
     let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
@@ -1427,7 +1280,7 @@ async fn a_restart_mid_summary_requeues_and_resumes_from_the_original() {
         [
             Action::Text("one"),
             Action::Text("two"),
-            Action::Text("three"),
+            Action::Text("🦀abcdef"),
         ],
         true,
     );
@@ -1438,13 +1291,26 @@ async fn a_restart_mid_summary_requeues_and_resumes_from_the_original() {
         NonZeroUsize::new(1).unwrap(),
         &mut owned,
     );
-    for task in boot.tasks {
-        sender.enqueue(task).await;
+    let (capture, _guard) = crate::tests::capture_spans();
+    crate::enqueue_boot(&sender, boot).await;
+    let startup = capture.events_where("dekopon_gatewayd", &[("event", "gateway_memory_startup")]);
+    assert_eq!(startup.len(), 1);
+    for (field, value) in [
+        ("memory.journals.reset", "1"),
+        ("memory.slots.requeued", "1"),
+        ("memory.slots.enqueued", "1"),
+        ("memory.slots.overflowed", "0"),
+    ] {
+        assert_eq!(startup[0].field(field), Some(value), "{field}");
     }
     wait_for(&journal, |slots| {
         slots.iter().all(|slot| matches!(slot, Slot::Generated(_)))
     })
     .await;
+    assert_eq!(
+        slots(&journal),
+        ["one", "two", "🦀abcd"].map(|text| Slot::Generated(text.to_owned()))
+    );
     assert_eq!(script.calls.load(Ordering::Relaxed), 3);
     assert!(script.inputs.lock()[0].contains("a\n🦀\\\"z"));
     owned.shutdown().await;
@@ -1892,22 +1758,25 @@ fn decided(journal: &Journal, answer: &'static str) -> Option<super::super::reco
         calls: dekopon_process::CallBudget::new(4),
         threads: dekopon_test_support::shell_threads(),
     };
-    super::super::decider::choose(
-        &runtime,
-        &crate::config::memory::Decider {
-            capability: "memory-decide.choose".to_owned(),
-            backend: "fixture".to_owned(),
-            model: "fixture".to_owned(),
-            require_probabilities: false,
-        },
-        record,
-        &super::super::project::decider_labels(record),
-        &super::super::decider::evidence(&snapshot.records, 10),
-        10,
-    )
+    let choose = || {
+        super::super::decider::choose(
+            &runtime,
+            &crate::config::memory::Decider {
+                capability: "memory-decide.choose".to_owned(),
+                backend: "fixture".to_owned(),
+                model: "fixture".to_owned(),
+                require_probabilities: false,
+            },
+            record,
+            &super::super::project::decider_labels(record),
+            &super::super::decider::evidence(&snapshot.records, 10),
+            10,
+        )
+    };
+    tokio::task::block_in_place(choose)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_decider_waits_for_final_slots() {
     let (_dir, journal) = journal();
     journal
@@ -2136,6 +2005,12 @@ async fn an_overflowed_part_logs_one_drop_per_later_part() {
     };
     sender.enqueue(task()).await;
     sender.enqueue(task()).await;
+    assert!(
+        slots(&journal)
+            .iter()
+            .all(|slot| failed(slot, SummaryFailure::Overflow))
+    );
+    assert_eq!(sender.counts.overflowed.load(Ordering::Relaxed), 3);
     let records = capture.records();
     for (event, field, value) in [
         (

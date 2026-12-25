@@ -78,17 +78,14 @@ fn four_text_commands_notice_cancellation_between_chunks() {
 }
 
 #[test]
-fn cut_selects_characters_from_a_near_limit_line_without_retaining_copies() {
+fn cut_selects_characters_from_a_long_line() {
     let text = "é".repeat(2048);
     let mut reader = PipeReader::from_bytes(
         text.as_bytes().to_vec(),
         None,
         crate::interp::telemetry::stage_read,
     );
-    let mut budget = Budget::start(Limits {
-        max_value_bytes: text.len() as u64,
-        ..Limits::default()
-    });
+    let mut budget = Budget::start(Limits::default());
     let mut output = Vec::new();
     let result = Builtin::Cut.run_text(
         &["-c".into(), "2-3".into()],
@@ -99,12 +96,8 @@ fn cut_selects_characters_from_a_near_limit_line_without_retaining_copies() {
             Ok(true)
         },
     );
-    assert_eq!(
-        result.expect("only the pending line needs retention"),
-        ExitCode::SUCCESS
-    );
+    assert_eq!(result.expect("cut runs"), ExitCode::SUCCESS);
     assert_eq!(output, "éé\n".as_bytes());
-    assert!(budget.charge_value_bytes(text.len() as u64).is_ok());
 }
 
 #[test]
@@ -284,49 +277,6 @@ fn streaming_sort_keeps_integers_beyond_f64_precision_in_numeric_order() {
 fn streaming_sort_refuses_unsupported_flags() {
     let failure = sorted(&["-k", "2"], "a\n").expect_err("key sorting is unsupported");
     assert!(matches!(failure, CommandFailure::Status { message, .. } if message.contains("-k")));
-}
-
-#[test]
-fn sorted_lines_hold_their_charges_until_the_command_finishes() {
-    let entry = 2 + size_of::<(Vec<u8>, dekopon_process::RetainedBytes)>() as u64;
-    let mut budget = Budget::start(Limits {
-        max_value_bytes: 2 * entry - 1,
-        ..Limits::default()
-    });
-    let mut reader = PipeReader::from_bytes(
-        b"a\nb\n".to_vec(),
-        None,
-        crate::interp::telemetry::stage_read,
-    );
-    let failure = Builtin::Sort
-        .run_text(&[], &mut reader, &mut budget, |_| Ok(true))
-        .expect_err("two retained two-byte entries do not fit one byte short of their charge");
-    assert!(matches!(
-        failure,
-        CommandFailure::Fatal(FatalError::Limit(LimitExceeded::ValueBytes { .. }))
-    ));
-    let mut reader = PipeReader::from_bytes(
-        b"a\nb\n".to_vec(),
-        None,
-        crate::interp::telemetry::stage_read,
-    );
-    let mut budget = Budget::start(Limits {
-        max_value_bytes: 2 * entry,
-        ..Limits::default()
-    });
-    for _ in 0..2 {
-        assert_eq!(
-            Builtin::Sort
-                .run_text(&[], &mut reader, &mut budget, |_| Ok(true))
-                .expect("retained bytes are refunded"),
-            ExitCode::SUCCESS
-        );
-        reader = PipeReader::from_bytes(
-            b"a\nb\n".to_vec(),
-            None,
-            crate::interp::telemetry::stage_read,
-        );
-    }
 }
 
 #[test]

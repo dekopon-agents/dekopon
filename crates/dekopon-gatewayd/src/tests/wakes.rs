@@ -22,6 +22,7 @@ use dekopon_agent::{
 use dekopon_broker_protocol::Trigger;
 use dekopon_process::ExitCode;
 use dekopon_shell::ScriptOutcome;
+use dekopon_test_support::{GREEDY_OUTPUT, GREEDY_SCRIPTS};
 
 use super::*;
 use crate::{
@@ -55,7 +56,7 @@ pub(super) fn wake_store_with_horizon(directory: &Path, horizon: Duration) -> Ar
 }
 
 fn wake_bounds(horizon: Duration) -> WakeBounds {
-    worker_executable();
+    dekopon_test_support::supply_worker();
     WakeBounds {
         max_subscriptions_per_agent: 64,
         subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
@@ -66,13 +67,10 @@ fn wake_bounds(horizon: Duration) -> WakeBounds {
 }
 
 pub(super) fn restored_wakes(directory: &Path, bounds: WakeBounds) -> Arc<WakeStore> {
-    let acquired = crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.join("wakes").join("state.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    let acquired = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.join("wakes").join("state.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .expect("the store opens");
     let rows = acquired
         .store
@@ -139,7 +137,7 @@ fn runner_with_wakes(
 }
 
 fn probe_tree() -> dekopon_process::TreeContext {
-    worker_executable();
+    dekopon_test_support::supply_worker();
     let limits = dekopon_process::Limits::default();
     dekopon_process::TreeContext::new(
         limits,
@@ -151,11 +149,12 @@ fn probe_tree() -> dekopon_process::TreeContext {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_granted() {
     let page = |word: &str| {
-        let help = dekopon_shell::Interpreter::new(
+        let shell = dekopon_shell::Interpreter::new(
             dekopon_process::Limits::default(),
             dekopon_test_support::shell_threads(),
-        )
-        .run(&format!("{word} --help"), &NoProviders);
+        );
+        let help =
+            tokio::task::block_in_place(|| shell.run(&format!("{word} --help"), &NoProviders));
         format!("--help for `{word}`:\n{}", help.output)
     };
     let pages = [page("wake"), page("ask")];
@@ -204,11 +203,11 @@ async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_gran
 }
 
 fn checks_example() -> String {
-    let help = dekopon_shell::Interpreter::new(
+    let shell = dekopon_shell::Interpreter::new(
         dekopon_process::Limits::default(),
         dekopon_test_support::shell_threads(),
-    )
-    .run("wake --help", &NoProviders);
+    );
+    let help = tokio::task::block_in_place(|| shell.run("wake --help", &NoProviders));
     help.output
         .lines()
         .find(|line| line.starts_with("    wake when '"))
@@ -418,25 +417,27 @@ fn watch_baselines_and_ticks_use_the_probe_limit_instead_of_the_route_window() {
 
 #[test]
 fn a_check_out_of_memory_tells_why_ends_a_watch_and_keeps_a_repeat() {
-    worker_executable();
-    const GROWS: &str = "x=aaaaaaaa; while true; do x=\"$x$x\"; done";
-    const SAID: &str = "the script needed more than 256 MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.";
-    let limits = dekopon_process::Limits {
-        max_steps: u64::MAX,
-        max_value_bytes: u64::MAX,
-        ..dekopon_process::Limits::default()
-    };
+    dekopon_test_support::supply_worker();
+    std::thread::scope(|scope| {
+        for greedy in GREEDY_SCRIPTS {
+            scope.spawn(|| a_greedy_check_tells_why(greedy));
+        }
+    });
+}
+
+fn a_greedy_check_tells_why(greedy: &str) {
+    let limits = dekopon_process::Limits::default();
     let threads = dekopon_test_support::shell_threads();
-    let turn = dekopon_process::TreeContext::new(
-        limits,
-        dekopon_process::CallBudget::new(1),
-        threads.clone(),
-    );
-    let shell = &dekopon_shell::Interpreter::new(limits, threads);
+    let shell = &dekopon_shell::Interpreter::new(limits, threads.clone());
     for baseline in [Baseline::Watch, Baseline::Recurring] {
-        let refused = Probe::baseline(baseline, &turn, GROWS.into(), &NoProviders, shell);
+        let turn = dekopon_process::TreeContext::new(
+            limits,
+            dekopon_process::CallBudget::new(1),
+            threads.clone(),
+        );
+        let refused = Probe::baseline(baseline, &turn, greedy.into(), &NoProviders, shell);
         assert!(
-            matches!(&refused, Err(WakeRefusal::Broken { exit: 2, output }) if output.ends_with(SAID)),
+            matches!(&refused, Err(WakeRefusal::Broken { exit: 2, output }) if output.ends_with(GREEDY_OUTPUT)),
             "{refused:?}"
         );
     }
@@ -444,7 +445,7 @@ fn a_check_out_of_memory_tells_why_ends_a_watch_and_keeps_a_repeat() {
     let directory = temporary();
     let store = wake_store(directory.path());
     let now = SystemTime::now();
-    let probe = Probe::scripted_for_test(GROWS);
+    let probe = Probe::scripted_for_test(greedy);
     let every = Duration::from_secs(60);
     let watch = Schedule::Watch {
         probe: probe.clone(),
@@ -466,7 +467,7 @@ fn a_check_out_of_memory_tells_why_ends_a_watch_and_keeps_a_repeat() {
         let Resolved::Fired(told) = tick.resolve(&store, verdict, due).unwrap() else {
             panic!("the failure is told")
         };
-        assert!(told.fired.into_inbound().text.contains(SAID));
+        assert!(told.fired.into_inbound().text.contains(GREEDY_OUTPUT));
         told.ticket
             .settle(crate::wake::DeliveryDisposition::Handled)
             .unwrap();
@@ -691,12 +692,15 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
         (anchor(), std::time::Instant::now()),
         IdSequence::for_session(),
         Arc::clone(&store),
-        ResolvedBroker {
-            socket_path: directory.path().join("absent.sock"),
-            server_uid: crate::current_uid(),
-            frame: FrameLimits::default(),
-            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
-        },
+        (
+            ResolvedBroker {
+                socket_path: directory.path().join("absent.sock"),
+                server_uid: crate::current_uid(),
+                frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
+            },
+            Arc::default(),
+        ),
         dekopon_shell::Interpreter::new(
             dekopon_process::Limits::default(),
             dekopon_test_support::shell_threads(),
@@ -979,13 +983,7 @@ async fn run_next_tick(runner: &SessionRunner) -> Option<crate::wake::Delivery> 
 async fn failed_pr_checks_resume_the_dm_with_the_request_and_promised_follow_up() {
     let directory = temporary();
     let listing = || ResponseEnvelope::capabilities(vec![], vec!["gh".to_owned()], BTreeMap::new());
-    let checks = |status| {
-        ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
-            stdout: "check table".into(),
-            stderr: String::new(),
-            status,
-        })
-    };
+    let checks = |status| rendered("check table", "", status);
     let (broker, mut observed) = host_stub_broker(
         directory.path(),
         vec![
@@ -1695,44 +1693,6 @@ fn a_wake_or_job_from_a_github_turn_re_attests_the_stored_twin() {
     assert_eq!(fired.fired.into_inbound().subject, twin);
 }
 
-#[test]
-fn a_pre_drn_legacy_wake_line_refuses_conversion_naming_the_line() {
-    let directory = temporary();
-    let folder = directory.path().join("wakes");
-    fs::create_dir_all(&folder).expect("folder");
-    let path = folder.join("wakes.jsonl");
-    for legacy in ["slack.t0123abc.w9xyz", "github.owner.repo"] {
-        let line = json!({
-            "id": 1,
-            "transport": "dev",
-            "kind": "slack",
-            "subject": legacy,
-            "conversation": {"kind": "directMessage", "id": "d0123abc"},
-            "reply": {"slack": {"channel": "d0123abc"}},
-            "agent": "reviewer",
-            "note": "kept",
-            "nextAtMs": 1,
-        });
-        let text = format!("{line}\n");
-        fs::write(&path, &text).expect("pre-DRN store");
-
-        assert!(matches!(
-            crate::store::DurableStore::acquire(
-                &crate::store::DurableSettings {
-                    path: folder.join("state.sqlite"),
-                    sync: crate::store::SyncMode::Normal,
-                },
-                &crate::store::LegacyInputs {
-                    wakes: Some(path.clone()),
-                    journal: None,
-                },
-            ),
-            Err(crate::store::StoreError::LegacyWakes { line: 1, .. })
-        ));
-        assert_eq!(fs::read_to_string(&path).expect("store text"), text);
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_repeat_wakes_once_per_finding_across_restarts_and_can_read_quietly() {
     let directory = temporary();
@@ -2298,6 +2258,40 @@ async fn a_repeat_goes_with_one_message_only_when_its_person_or_channel_lost_acc
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_follow_goes_with_one_message_when_its_person_or_channel_lost_access() {
+    for anchor in [anchor(), subscriptions::subscription_anchor()] {
+        let directory = temporary();
+        let refused = ResponseEnvelope::session_refused(
+            &dekopon_broker_protocol::SessionRefusal::UnmappedSubject,
+        );
+        let (broker, _observed) = stub_broker(directory.path(), vec![refused]).await;
+        let store = wake_store(directory.path());
+        let now = SystemTime::now();
+        let id = subscriptions::follow(&store, anchor, now).id;
+        store.hear(&subscriptions::finished(1, 1), now).unwrap();
+        let delivery = store.take_due(now).unwrap().fired.pop().unwrap();
+        let driver = Arc::new(RecordingDriver::default());
+        crate::session::run_session_resolving(
+            runner_with_wakes(broker, ModelScript::forbidden(), &store),
+            journal_route(),
+            delivery.fired.into_inbound(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (String::new(), None, Some(delivery.ticket)),
+            |_, _| None,
+        )
+        .await;
+        assert_eq!(
+            driver.replies(),
+            [format!(
+                "I removed subscription {id}, because the person or channel it ran for no longer has access here."
+            )]
+        );
+        drop(store);
+        assert!(stored_wakes(&wake_store(directory.path())).is_empty());
+    }
+}
+
 #[test]
 fn a_repeat_cancelled_before_its_refusal_settles_has_nothing_to_report() {
     let directory = temporary();
@@ -2648,6 +2642,7 @@ async fn each_ungranted_wake_names_its_own_capability() {
         ("digest true --every 1d --for 2d report", "schedule-digest"),
         ("list", "list-wakes"),
         ("cancel 1", "cancel-wake"),
+        ("pr acme/widget#1 note", "subscribe"),
         ("subscriptions", "list-subscriptions"),
         ("subscriptions cancel 1", "cancel-subscription"),
     ];

@@ -13,9 +13,9 @@ use dekopon_agent::{
     prompt::{
         ArrivalSource, CancellationProbe, ConversationTurn, Handoff, History, Limit, Listener,
         MemoryFact, MemoryNotice, OmissionReason, PromptError, ReplaySource, ReplyDisposition,
-        ReviewProgress, Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under,
-        run_prompt_session,
+        Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under, run_prompt_session,
     },
+    receipt::ReadReceipt,
 };
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, ClientError, ContinuityPolicy, Conversation,
@@ -59,17 +59,17 @@ use crate::{
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
         record::{GrantDigest, RetirementTold, RoomMessage},
     },
-    message_status::{Stage, Tracking, TurnEnd},
+    message_status::{Tracking, TurnEnd},
     metering::{ChatProviderGovernor, Reports},
     progress::{
         AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ShownSign, StopCause,
         Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, stopped_partway,
     },
-    routes::BoundRoute,
+    routes::{BoundRoute, RoutingTable},
     settings::{Overrides, Owner, PrivateThread, ThreadTurn},
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
-        ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
+        PostFate, ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
         credential_from, same_conversation,
     },
     wake::{Anchor, DeliveryDisposition, SessionWakes},
@@ -113,6 +113,8 @@ pub(crate) const MODEL_DEADLINE_REPLY: &str = "Stopped: the model took too long 
 pub(crate) const MODEL_RATE_LIMITED_REPLY: &str = "Stopped: the model provider is rate-limiting me. That's not something you did. Try again in a few minutes. Anything I already did was not undone.";
 pub(crate) const MODEL_DECLINED_REPLY: &str = "Stopped: the model provider's own rules turned this request down, so trying the same words again won't help. Rewording it might. Anything I already did was not undone.";
 pub(crate) const MODEL_AUTHENTICATION_REPLY: &str = "Stopped: my model credentials didn't work, and trying again won't help until my operator fixes them. Anything I already did was not undone.";
+pub(crate) const MODEL_OUT_OF_CREDIT_REPLY: &str = "Stopped: my model account is out of credit. That's not something you did, and trying again won't help until my operator tops it up. Anything I already did was not undone.";
+pub(crate) const MODEL_CONTEXT_TOO_LONG_REPLY: &str = "Stopped: this conversation got too big for the model. Start a new one, or send less at once. Anything I already did was not undone.";
 pub(crate) const EMPTY_ANSWER_REPLY: &str = "Stopped: the model came back with nothing. That's not something you did. Ask again. Anything I already did was not undone.";
 pub(crate) const MAX_STEPS_REPLY: &str = "Stopped: this needed more steps than I get per message. Ask me to carry on, or split it up. Anything I already did was not undone.";
 pub(crate) const SESSION_TASK_REPLY: &str = "Stopped: I lost track of this session on my side. That's not something you did. Ask again. Anything I already did was not undone.";
@@ -1585,6 +1587,7 @@ struct TurnStart {
     timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
     calls: Option<TurnCalls>,
+    routes: Arc<RoutingTable>,
     questions: Arc<TurnQuestions>,
     sign: Option<WaitingSign>,
     arriving: Vec<crate::asset::PendingAsset>,
@@ -1593,6 +1596,7 @@ struct TurnStart {
 pub(crate) struct Serving {
     pub(crate) digest: String,
     pub(crate) calls: Option<TurnCalls>,
+    pub(crate) routes: Arc<RoutingTable>,
 }
 
 pub(crate) struct SessionAdmission {
@@ -2384,6 +2388,7 @@ pub(crate) fn run_session_resolving(
             Serving {
                 digest,
                 calls: None,
+                routes: Arc::default(),
             },
             ticket.map(Asker::Github),
             delivery,
@@ -2395,6 +2400,7 @@ pub(crate) fn run_session_resolving(
                     Serving {
                         digest,
                         calls: None,
+                        routes: Arc::default(),
                     },
                 )
             })
@@ -2600,7 +2606,10 @@ async fn turn_away(
 
 pub(crate) enum Asker {
     Github(crate::transport::github::AdmissionTicket),
-    Subagent(tokio::sync::oneshot::Sender<crate::jobs::Landed>),
+    Subagent(
+        tokio::sync::oneshot::Sender<crate::jobs::Landed>,
+        Option<ReadReceipt>,
+    ),
 }
 
 impl Asker {
@@ -2612,13 +2621,16 @@ impl Asker {
                 Admit::Queued | Admit::Waiting(_) => Acked::Queued,
                 Admit::Steered | Admit::Full(..) | Admit::Saturated(..) => Acked::Busy,
             }),
-            Self::Subagent(landed) => {
+            Self::Subagent(landed, receipt) => {
                 let place = match admitted {
                     Admit::Admitted(..) => Landed::NewTurn,
                     Admit::Steered => Landed::NextStep,
                     Admit::Queued | Admit::Waiting(_) => Landed::NextTurn,
                     Admit::Full(..) | Admit::Saturated(..) => return,
                 };
+                if let Some(receipt) = receipt {
+                    receipt.accept();
+                }
                 if landed.send(place).is_err() {
                     tracing::debug!(delivery = place.delivery(), "gateway.question.asker.ended");
                 }
@@ -2790,7 +2802,6 @@ async fn run_admitted(
         record_admission(&message, "started", 0, None);
     }
     let cancellation = admission.cancellation();
-    message.tracking.set(Stage::Processing);
     let questions = Arc::new(TurnQuestions::new(Arc::clone(&runner.jobs)));
     questions.read(&message);
     let session_span = tracing::info_span!(
@@ -2828,6 +2839,7 @@ async fn run_admitted(
             cancellation,
             timing,
             calls: serving.calls.clone(),
+            routes: Arc::clone(&serving.routes),
             questions: Arc::clone(&questions),
             sign,
             arriving,
@@ -3069,7 +3081,8 @@ impl SessionSteers {
                 participants::Authorized::Speech(message) => {
                     self.questions.read(&message);
                     self.raw_texts.lock().push(TakenSteer::Notice);
-                    shown.push(Shown::new(message.text));
+                    let receipt = message.message_id.receipt();
+                    shown.push(Shown::new(message.text).with_receipt(receipt));
                 }
                 participants::Authorized::Notice(notice, deliveries) => {
                     for ticket in deliveries {
@@ -3252,6 +3265,17 @@ async fn session(
             }
         };
     }
+    if let MessageId::Wake {
+        notice,
+        origin: crate::wake::WakeOrigin::Subscription,
+        turn,
+        ..
+    } = &mut message.message_id
+        && let Some(words) = turn.start_retold()
+    {
+        *notice = words.notice;
+        message.text = words.text;
+    }
     let cancellation = start.cancellation.clone();
     runner.assets.finish_publications().await;
     let mut publication = None;
@@ -3297,6 +3321,7 @@ async fn session_turn(
         timing,
         cancellation,
         calls: turn_calls,
+        routes,
         questions,
         sign,
         arriving,
@@ -3337,13 +3362,14 @@ async fn session_turn(
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
     let subagent_asked = matches!(message.message_id, MessageId::Subagent { .. });
+    let receipt = message.message_id.receipt();
     let is_space_wake = crate::wake::space_wake(message);
     let repeating_check = match message.message_id.wake_origin() {
         Some(crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))) => true,
         Some(
             crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed))
-            | crate::wake::WakeOrigin::Subscription(_)
+            | crate::wake::WakeOrigin::Subscription
             | crate::wake::WakeOrigin::Digest(_),
         )
         | None => false,
@@ -3358,7 +3384,7 @@ async fn session_turn(
             crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready)
             | crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat(_)
-            | crate::wake::WakeOrigin::Subscription(_),
+            | crate::wake::WakeOrigin::Subscription,
         )
         | None => false,
     };
@@ -3765,7 +3791,12 @@ async fn session_turn(
         route.limits,
         route.memory,
         &leg,
-    );
+    )
+    .with_reactions(route.reactions(
+        message.transport_kind,
+        &message.conversation,
+        runner.follow.as_ref(),
+    ));
 
     let mut memory_facts = Vec::new();
     let room_message = slack_history::source(message)
@@ -3999,7 +4030,23 @@ async fn session_turn(
     let text_reader = leg.text_reader();
     let journal_access = asset_access.clone();
     let asked_in = asset_access.clone();
-    let delivery_notice = runner.assets.take_delivery_notice(&asset_access);
+    let (recalled_files, recalled_notice) = match recalled_notice {
+        Some(PreviousTurn::UndeliveredFiles(files)) => (Some(files), None),
+        answer @ (None
+        | Some(
+            PreviousTurn::TimedOut
+            | PreviousTurn::Stopped { .. }
+            | PreviousTurn::StoppedPartway { .. }
+            | PreviousTurn::Refused { .. }
+            | PreviousTurn::Unconfirmed { .. },
+        )) => (None, answer),
+    };
+    // A running gateway holds the same files in the store and in the last record, so only one is told.
+    let delivery_notice = runner
+        .assets
+        .take_undelivered_files(&asset_access)
+        .or(recalled_files)
+        .and_then(|files| companion(Opening::Previous(PreviousTurn::UndeliveredFiles(files))));
     let previous_stop = runner
         .pending_notices
         .lock()
@@ -4247,6 +4294,12 @@ async fn session_turn(
     } else {
         detail
     };
+    // On Slack a turn nobody addressed answers whole.
+    if driver.slack().is_some()
+        && (reply_optional || unaddressed || message.message_id.is_from_job())
+    {
+        settings.stream = false;
+    }
     let slack_follow_note = is_follow
         && matches!(
             message.liveness,
@@ -4283,13 +4336,15 @@ async fn session_turn(
         detail,
         visibility,
     );
-    let live_text = match crate::progress::active_stream(
+    let live_text = if crate::progress::shows_live_text(
         driver.as_ref(),
         settings,
         message.liveness.as_ref(),
+        &message.reply,
     ) {
-        Some(_) => LiveText::Shown,
-        None => LiveText::Hidden,
+        LiveText::Shown
+    } else {
+        LiveText::Hidden
     };
     let options = options.with_live_text(live_text);
     let slack_turn = !is_digest
@@ -4301,7 +4356,6 @@ async fn session_turn(
     // wake ahead of the terminal reply being sent.
     let _cancel_on_drop = CancellationOnDrop(cancellation.clone());
     let (mut progress, sink) = ProgressPolicy::start(ProgressInputs {
-        tracking: message.tracking.clone(),
         driver: Arc::clone(driver),
         target: message.liveness.clone(),
         reply: message.reply.clone(),
@@ -4363,7 +4417,7 @@ async fn session_turn(
         attachments
     });
     let thread_asset_import = thread_assets::ThreadAssets::for_turn(message, driver, &assets);
-    let leg = leg
+    let mut leg = leg
         .with_provider_attachments(Arc::clone(&attachments))
         .with_thread_asset_import(thread_asset_import.clone())
         .with_chat_asset_inputs(ChatAssetInputs::new(
@@ -4381,6 +4435,10 @@ async fn session_turn(
             fields,
             template,
             timing,
+            tally: turn_calls
+                .as_ref()
+                .map(TurnCalls::tally)
+                .unwrap_or_default(),
         });
     }
     sink.emit(ProgressEvent::Started {
@@ -4413,11 +4471,6 @@ async fn session_turn(
     let session_attachments = Arc::clone(&attachments);
     let progress_sink = Arc::clone(&sink) as Arc<dyn ProgressSink>;
     let calls = CallBudget::new(limits.max_capability_calls);
-    let grants = Arc::new(dekopon_agent::grant::SessionGrants::new(
-        Arc::clone(&runner.metering),
-        route.agent.clone(),
-    ));
-    let mut leg = leg.with_grants(Arc::clone(&grants));
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
         let running = if chain.is_some() {
@@ -4453,31 +4506,16 @@ async fn session_turn(
         ));
     }
     let space_access = leg.space_grants().is_some() && !is_space_wake;
-    let review_progress = message
-        .message_id
-        .wake_origin()
-        .is_some_and(|origin| match origin {
-            crate::wake::WakeOrigin::Subscription(_) => true,
-            crate::wake::WakeOrigin::Scheduled
-            | crate::wake::WakeOrigin::Repeat(_)
-            | crate::wake::WakeOrigin::Digest(_) => false,
-        })
-        .then(|| Arc::new(ReviewProgress::default()));
-    let subscriptions = if let (
-        Some(progress),
-        MessageId::Wake {
-            origin: crate::wake::WakeOrigin::Subscription(target),
-            ..
-        },
-    ) = (&review_progress, &message.message_id)
-    {
-        Some(crate::wake::ReviewSubscriptions::Refresh {
-            target: target.clone(),
-            progress: Arc::clone(progress),
-        })
-    } else {
-        None
-    };
+    let follows_pull_request =
+        message
+            .message_id
+            .wake_origin()
+            .is_some_and(|origin| match origin {
+                crate::wake::WakeOrigin::Subscription => true,
+                crate::wake::WakeOrigin::Scheduled
+                | crate::wake::WakeOrigin::Repeat(_)
+                | crate::wake::WakeOrigin::Digest(_) => false,
+            });
     let wakes = runner
         .wakes
         .as_ref()
@@ -4487,7 +4525,7 @@ async fn session_turn(
                 (anchor, message.asked_at().into_std()),
                 identifiers.clone(),
                 Arc::clone(store),
-                runner.broker.clone(),
+                (runner.broker.clone(), routes),
                 dekopon_shell::Interpreter::new(
                     ShellLimits {
                         timeout: store.bounds().watch_probe_max_runtime,
@@ -4631,8 +4669,7 @@ async fn session_turn(
             None
         },
     )
-    .with_admission(invitation.as_ref().map(|invitation| invitation.id))
-    .with_subscriptions(subscriptions);
+    .with_admission(invitation.as_ref().map(|invitation| invitation.id));
     let leave_request = invoker.leave_request();
     let pending_follows = invoker.pending_follows();
     let knobs = route.memory_knobs.clone();
@@ -4725,7 +4762,6 @@ async fn session_turn(
             let model_key = model.model_key();
             let runtime = participants::Runtime {
                 tool_output,
-                tracking: &session_steers.tracking,
                 asker: ShellRuntime {
                     invoker,
                     limits: shell,
@@ -4961,6 +4997,7 @@ async fn session_turn(
                 }
             }
             let mut inputs = SessionInputs::new(&text, limits)
+                .with_receipt(receipt)
                 .with_earlier(&earlier)
                 .with_live_note(live_note.as_deref())
                 .with_native_asset_bytes(native_asset_bytes)
@@ -5019,7 +5056,7 @@ async fn session_turn(
                             &metering,
                             &agent_id,
                             config,
-                            Some(Reports::Helping(Arc::clone(&progress_sink))),
+                            Some(Reports::Listening(Arc::clone(&adapter))),
                         )
                     })
                     .inspect_err(|error| {
@@ -5051,8 +5088,8 @@ async fn session_turn(
             if is_follow {
                 inputs = inputs.without_closing_answer();
             }
-            if let Some(progress) = review_progress.as_deref() {
-                inputs = inputs.with_quiet_review(progress);
+            if follows_pull_request {
+                inputs = inputs.with_quiet_follow();
             } else if is_digest && !failed_digest {
                 inputs = inputs.with_quiet_digest();
             } else if repeating_check {
@@ -5107,7 +5144,6 @@ async fn session_turn(
         .await;
 
     participant_worker.finish().await;
-    grants.release_all();
     left_work.settle();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
     if message.slack_private_follow && !deferred.follows.is_empty() {
@@ -5306,11 +5342,18 @@ async fn session_turn(
                     next_notice: if shared_room {
                         None
                     } else {
-                        runner
+                        let answer = runner
                             .pending_notices
                             .lock()
                             .get(&key)
-                            .map(|notice| notice.told_to(&journal_access))
+                            .map(|notice| notice.told_to(&journal_access));
+                        answer.or_else(|| {
+                            // Only Slack says which files may have arrived; a file another service
+                            // took without answering is still called failed.
+                            let files = slack_turn
+                                .then(|| runner.assets.undelivered_files(&journal_access))?;
+                            files.map(PreviousTurn::UndeliveredFiles)
+                        })
                     },
                     access: journal_access,
                     retirements_told: told,
@@ -5677,6 +5720,42 @@ async fn session_turn(
         Ok(outcome) => Some(outcome.answer.as_str()),
         Err(_) => posts.as_deref(),
     };
+    let stopped = matches!(delivery, Delivery::Stopped { .. });
+    let turn_failure = outcome.as_ref().err().map(SessionError::category);
+    let model_away =
+        !progress.model_answered() && outcome.as_ref().is_err_and(SessionError::model_unavailable);
+    let reply_failure = delivery.failure();
+    // The turn's record saves the files this leaves undelivered.
+    attachments.finish(match (&outcome, delivery) {
+        (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
+        (Ok(_), Delivery::MissingAttachments(failed))
+        | (
+            Ok(_),
+            Delivery::Partial {
+                failed_attachments: failed,
+                ..
+            },
+        ) => AssetDeliveryDisposition::Partial { failed },
+        (
+            Ok(_),
+            Delivery::UnconfirmedAttachments
+            | Delivery::Undelivered {
+                files: PostFate::Unconfirmed,
+                ..
+            },
+        ) => AssetDeliveryDisposition::Unconfirmed,
+        (
+            Ok(_),
+            Delivery::Stopped { .. }
+            | Delivery::Undelivered {
+                files: PostFate::Refused,
+                ..
+            }
+            | Delivery::Failed { .. }
+            | Delivery::NotDelivered,
+        ) => AssetDeliveryDisposition::Failed,
+        (Err(_), _) => AssetDeliveryDisposition::Abandoned,
+    });
     commit_turn(&mut deferred, captured, answer);
     slack_history::keep_reply(
         runner,
@@ -5691,30 +5770,6 @@ async fn session_turn(
         accepted.as_deref(),
     )
     .await;
-    let stopped = matches!(delivery, Delivery::Stopped { .. });
-    let turn_failure = outcome.as_ref().err().map(SessionError::category);
-    let model_away =
-        !progress.model_answered() && outcome.as_ref().is_err_and(SessionError::model_unavailable);
-    let reply_failure = delivery.failure();
-    attachments.finish(match (&outcome, delivery) {
-        (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
-        (Ok(_), Delivery::MissingAttachments(failed))
-        | (
-            Ok(_),
-            Delivery::Partial {
-                failed_attachments: failed,
-                ..
-            },
-        ) => AssetDeliveryDisposition::Partial { failed },
-        (
-            Ok(_),
-            Delivery::Stopped { .. }
-            | Delivery::Undelivered { .. }
-            | Delivery::Failed { .. }
-            | Delivery::NotDelivered,
-        ) => AssetDeliveryDisposition::Failed,
-        (Err(_), _) => AssetDeliveryDisposition::Abandoned,
-    });
     if delivered {
         let answered = completed_outcome.is_answer();
         if let Some((table, key, target)) = leave {
@@ -6430,7 +6485,7 @@ fn chat_claim_for(
         .transport
         .parse()
         .map_err(SessionError::TransportId)?;
-    let mut claim = Attestation::for_chat(
+    Ok(Attestation::for_chat(
         subject,
         route.agent.clone(),
         ChatScopeClaim {
@@ -6441,16 +6496,12 @@ fn chat_claim_for(
             conversation: message.conversation.clone(),
             delivery: match &message.message_id {
                 MessageId::Github(batch) => {
-                    Some(dekopon_broker_protocol::DeliveryIdentity::Github {
-                        delivery: batch.lead().delivery.to_string(),
-                    })
+                    Some(DeliveryIdentity::new(batch.lead().delivery.as_str()))
                 }
-                MessageId::Native(_)
-                | MessageId::QuestionAnswer(_)
-                | MessageId::Subagent { .. }
-                | MessageId::Follow(..)
-                | MessageId::Wake { .. }
-                | MessageId::Job { .. } => None,
+                MessageId::Native(id)
+                | MessageId::QuestionAnswer(id)
+                | MessageId::Follow(id, _) => Some(DeliveryIdentity::new(id)),
+                MessageId::Subagent { .. } | MessageId::Wake { .. } | MessageId::Job { .. } => None,
             },
             github: match &message.message_id {
                 MessageId::Github(batch) => Some((**batch).clone()),
@@ -6463,70 +6514,7 @@ fn chat_claim_for(
             },
             trigger: message.message_id.trigger(),
         },
-    );
-    if let Some(id) = message.message_id.native_id() {
-        let delivery = delivery_identity(message, id, &claim);
-        if let Some(scope) = &mut claim.scope {
-            scope.delivery = delivery;
-        }
-    }
-    Ok(claim)
-}
-
-pub(crate) fn delivery_identity(
-    message: &InboundMessage,
-    message_id: &str,
-    claim: &Attestation,
-) -> Option<DeliveryIdentity> {
-    let scope = claim.scope.as_ref()?;
-    let conversation = &scope.conversation;
-    match message.transport_kind {
-        dekopon_broker_protocol::ChatTransportKind::Fauxlack => Some(DeliveryIdentity::Fauxlack {
-            channel: conversation.id.clone(),
-            message: message_id.to_owned(),
-        }),
-        dekopon_broker_protocol::ChatTransportKind::Slack => Some(DeliveryIdentity::Slack {
-            channel: conversation.id.clone(),
-            timestamp: message_id.to_owned(),
-        }),
-        dekopon_broker_protocol::ChatTransportKind::Discord => Some(DeliveryIdentity::Discord {
-            channel: conversation
-                .api_channel(dekopon_broker_protocol::ChatTransportKind::Discord)
-                .to_owned(),
-            message: message_id.to_owned(),
-        }),
-        dekopon_broker_protocol::ChatTransportKind::Telegram => Some(DeliveryIdentity::Telegram {
-            chat: conversation.id.clone(),
-            topic: conversation.thread.clone(),
-            message: message_id.to_owned(),
-        }),
-        dekopon_broker_protocol::ChatTransportKind::Whatsapp => {
-            let container = conversation.container.as_deref()?;
-            let (waba, phone_number) = container.split_once(':')?;
-            if phone_number.contains(':') {
-                return None;
-            }
-            Some(DeliveryIdentity::Whatsapp {
-                waba: waba.to_owned(),
-                phone_number: phone_number.to_owned(),
-                message: message_id.to_owned(),
-            })
-        }
-        dekopon_broker_protocol::ChatTransportKind::Github => None,
-        dekopon_broker_protocol::ChatTransportKind::Local => {
-            let mut fields = message_id.rsplitn(3, '-');
-            let sequence = fields.next()?.parse().ok()?;
-            let connection = fields.next()?.parse().ok()?;
-            let boot_nonce = fields.next()?.to_owned();
-            Some(DeliveryIdentity::Local {
-                transport: scope.transport.clone(),
-                conversation: conversation.key(),
-                boot_nonce,
-                connection,
-                sequence,
-            })
-        }
-    }
+    ))
 }
 
 pub(crate) async fn answer_outside_session(
@@ -6547,7 +6535,6 @@ async fn answer(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &s
 }
 
 async fn post(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str) -> Delivery {
-    message.tracking.set(Stage::Answering);
     let result = driver
         .reply(&message.reply, OutboundReply::text(bound_outbound(text)))
         .await;
@@ -6662,6 +6649,7 @@ mod answer_record_tests {
                 rest: false,
                 said: "deadline".to_owned(),
             },
+            files: PostFate::Refused,
         };
         assert!(only_confirmed_text(&lost, true, false));
         assert!(only_confirmed_text(&lost, true, true));
@@ -7029,11 +7017,14 @@ mod inventory_prompt_tests {
             principal: "mapped-participant-with-a-longer-name".parse().unwrap(),
             github_login: None,
         };
-        let delivery = companion(Opening::AssetSendFailed(
-            (1..=11)
-                .map(|n| format!("asset-{n}.png (chat-asset:{n})"))
-                .collect(),
-        ))
+        let delivery = companion(Opening::Previous(PreviousTurn::UndeliveredFiles(
+            dekopon_agent::arrival::UndeliveredFiles {
+                failed: (1..=11)
+                    .map(|n| format!("asset-{n}.png (chat-asset:{n})"))
+                    .collect(),
+                unconfirmed: Vec::new(),
+            },
+        )))
         .unwrap();
         assert!(delivery.contains("asset-10.png (chat-asset:10) and 1 more. Sent"));
         let stop = companion(Opening::Previous(StopCause::MaxSteps.notice())).unwrap();

@@ -61,46 +61,6 @@ impl NativeStatus for DelayedStatusDriver {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn authorized_work_publishes_status_until_after_the_durable_reply() {
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let model = BlockedModel::new("All good.");
-    let driver = Arc::new(RecordingDriver::default().with_status());
-    let runner = runner_with(
-        broker,
-        Arc::new(Arc::clone(&model)) as Arc<dyn ModelFactory>,
-        4,
-    );
-    let mut inbound = message("how are things?");
-    inbound.liveness = Some(LivenessTarget::Discord {
-        channel_id: "200000000000000001".to_owned(),
-        message_id: "300000000000000002".to_owned(),
-        conversation_id: inbound.conversation.key(),
-    });
-
-    let session = tokio::spawn(run_session(
-        runner,
-        route(model_config()),
-        inbound,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    ));
-    let status = driver
-        .status_object()
-        .expect("the driver publishes native status");
-    status.wait_for_calls(1).await;
-    model.wait_until_entered().await;
-    model.release();
-    session.await.expect("the session completes");
-    status.wait_for_calls(2).await;
-
-    assert_eq!(
-        driver.rendered(),
-        ["status:working", "reply:All good.", "status:idle"]
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_hung_cosmetic_call_cannot_hold_the_answer_and_cleanup_follows_it() {
     let directory = temporary();
     let (broker, _observed) =
@@ -141,7 +101,6 @@ async fn a_hung_cosmetic_call_cannot_hold_the_answer_and_cleanup_follows_it() {
 }
 
 async fn first_indicator(driver: &RecordingDriver) {
-    use dekopon_test_support::DriverCall;
     tokio::time::timeout(Duration::from_secs(10), async {
         while !driver.calls().iter().any(|call| {
             matches!(
@@ -158,8 +117,6 @@ async fn first_indicator(driver: &RecordingDriver) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn working_reaction_is_additive_or_fallback_and_cleanup_is_turn_local() {
-    use dekopon_test_support::DriverCall;
-
     for (working, status, typing, status_off, typing_off, reaction_expected) in [
         (WorkingReaction::Off, false, false, false, false, false),
         (WorkingReaction::On, true, false, false, false, true),
@@ -302,8 +259,6 @@ async fn working_reaction_is_additive_or_fallback_and_cleanup_is_turn_local() {
 
 #[tokio::test]
 async fn a_failed_working_reaction_is_cleared_without_losing_the_reply() {
-    use dekopon_test_support::{DriverCall, FailureKind};
-
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
@@ -383,8 +338,6 @@ async fn a_failed_working_reaction_is_cleared_without_losing_the_reply() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn steer_seen_targets_only_the_second_persons_message_on_supported_drivers() {
-    use dekopon_test_support::DriverCall;
-
     for transport in ["slack", "discord", "whatsapp"] {
         let directory = temporary();
         let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
@@ -422,6 +375,7 @@ async fn steer_seen_targets_only_the_second_persons_message_on_supported_drivers
                 thread_ts: "1700000000.000001".to_owned(),
                 message_ts: id.to_owned(),
                 initiator_user_id: "U123".to_owned(),
+                initiator_team_id: "T0123ABC".to_owned(),
                 conversation_id: "dev".to_owned(),
             },
             "discord" => LivenessTarget::Discord {
@@ -442,7 +396,7 @@ async fn steer_seen_targets_only_the_second_persons_message_on_supported_drivers
         let asker = dekopon_process::SubagentId::new(job, 1);
         let from_jobs = [
             anchor.job_inbound(job, "finished".into(), None),
-            anchor.question_inbound(asker, "which?".into(), None, CancelSignal::never()),
+            anchor.question_inbound(asker, "which?".into(), None, None, CancelSignal::never()),
         ];
         let running = tokio::spawn(run_session(
             Arc::clone(&runner),

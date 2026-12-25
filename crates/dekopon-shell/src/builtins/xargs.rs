@@ -73,13 +73,6 @@ impl Pieces {
         }
         Ok(None)
     }
-
-    pub(crate) fn open_bytes(&self) -> u64 {
-        match self {
-            Self::Lines | Self::Words { open: None } => 0,
-            Self::Words { open: Some(word) } => word.len() as u64,
-        }
-    }
 }
 
 fn unmatched(quote: char) -> CommandFailure {
@@ -147,28 +140,6 @@ impl Template {
         }
     }
 
-    pub(crate) fn expanded_bytes(&self, element: &str) -> Option<u64> {
-        let mut total = 0u64;
-        for word in &self.words {
-            let length = match self.placeholder.as_deref() {
-                Some(token) => {
-                    let count = u64::try_from(word.matches(token).count()).ok()?;
-                    let original = u64::try_from(word.len()).ok()?;
-                    let removed = count.checked_mul(u64::try_from(token.len()).ok()?)?;
-                    original
-                        .checked_sub(removed)?
-                        .checked_add(count.checked_mul(u64::try_from(element.len()).ok()?)?)?
-                }
-                None => u64::try_from(word.len()).ok()?,
-            };
-            total = total.checked_add(length)?;
-        }
-        if self.placeholder.is_none() {
-            total = total.checked_add(u64::try_from(element.len()).ok()?)?;
-        }
-        Some(total)
-    }
-
     pub(crate) fn expand(&self, element: Cow<'_, str>) -> Vec<String> {
         let mut invocation: Vec<String> = self
             .words
@@ -190,10 +161,9 @@ mod tests {
     use super::parse;
 
     #[test]
-    fn replacement_size_is_checked_before_expansion() {
+    fn a_placeholder_is_replaced_each_time_it_appears() {
         let words = vec!["-I".into(), "x".into(), "echo".into(), "xx".into()];
         let template = parse(&words).expect("template");
-        assert_eq!(template.expanded_bytes("abc"), Some(10));
         assert_eq!(template.expand("abc".into()), ["echo", "abcabc"]);
     }
 

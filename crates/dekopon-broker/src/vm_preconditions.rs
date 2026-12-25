@@ -4,17 +4,20 @@ use std::{
 };
 
 use dekopon_broker_host::{
-    BoundCredential, HttpConfigurationError, LOGIN_CLOSED, VmLogin, VmLoginRefusal,
-    is_vm_exec_path, vm_login_message,
+    BoundCredential, HttpConfigurationError, VmLogin, VmLoginRefusal, is_vm_exec_path,
+    vm_login_message,
 };
 use dekopon_capability::{HttpPathRule, SecretUseGrant};
 use dekopon_core::{
-    CapabilityId, InvocationId, ProviderFailureDetail, SecretBytes, SecretSinkKind, VmPrecondition,
+    BoundedDisplay, CapabilityId, InvocationId, ProviderFailureDetail, SecretBytes, SecretDrn,
+    SecretSinkKind, SecretUseProposal, VmPrecondition,
     base64::{Engine as _, URL_SAFE_NO_PAD},
+    bounded_display,
 };
 use serde::Serialize;
 use thiserror::Error;
 use tracing::Instrument as _;
+use url::Url;
 
 use crate::{
     Broker, CredentialFailure, LoginFailure, SecretResolutionError, SecretUseBinding,
@@ -38,6 +41,48 @@ pub enum VmLoginError {
     Permanent(&'static str),
     #[error("{0} (retryable=true)")]
     Retry(&'static str),
+    #[error(
+        "{secret} is good for one site of https://*.{domain} at a time. Name it: {secret}@https://NAME.{domain}"
+    )]
+    NoSite { secret: SecretDrn, domain: String },
+    #[error(
+        "{secret} is good only for a site of https://*.{domain}. Name one, with no port or path: {secret}@https://NAME.{domain}"
+    )]
+    OutsideFamily { secret: SecretDrn, domain: String },
+    #[error("{secret} is good only for {aud}. Leave the site out: {secret}")]
+    OtherSite { secret: SecretDrn, aud: String },
+}
+
+#[must_use]
+pub fn is_exact_https_origin(text: &str) -> bool {
+    Url::parse(text)
+        .is_ok_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == text)
+}
+
+// A site is recorded before it is checked, and a pasted URL can carry a token in its query or userinfo.
+fn recorded_site(slot: &VmPrecondition) -> Option<BoundedDisplay> {
+    let site = slot.site.as_deref()?;
+    Some(bounded_display(&if is_exact_https_origin(site) {
+        site
+    } else {
+        "[not an exact HTTPS origin]"
+    }))
+}
+
+pub(super) type NamedSite = (SecretDrn, BoundedDisplay);
+
+pub(super) fn named_sites(proposal: Option<&SecretUseProposal>) -> Vec<NamedSite> {
+    let Some(
+        SecretUseProposal::VmPreconditions { preconditions, .. }
+        | SecretUseProposal::VmPreconditionsWithDefault { preconditions },
+    ) = proposal
+    else {
+        return Vec::new();
+    };
+    preconditions
+        .iter()
+        .filter_map(|slot| Some((slot.secret.clone(), recorded_site(slot)?)))
+        .collect()
 }
 
 #[derive(Debug, Error, Eq, Ord, PartialEq, PartialOrd)]
@@ -48,10 +93,8 @@ enum Problem {
     Name,
     #[error("duplicate slot (retryable=false)")]
     Duplicate,
-    #[error("secret-denied (retryable=false)")]
-    Denied,
-    #[error("{} (retryable=false)", LOGIN_CLOSED)]
-    Closed,
+    #[error("this login can't be used here (retryable=false)")]
+    Unusable,
     #[error(transparent)]
     Signing(VmLoginError),
     #[error("no shared exec scope with runner bearer (retryable=false)")]
@@ -64,10 +107,8 @@ enum Problem {
 
 #[derive(Debug, Error)]
 enum RunnerFailure {
-    #[error("secret-denied (retryable=false)")]
-    Denied,
-    #[error("{} (retryable=false)", LOGIN_CLOSED)]
-    Closed,
+    #[error("{0} (retryable=false)")]
+    Refused(String),
     #[error("{}", .0.failure)]
     Resolution(#[from] SecretResolutionError),
     #[error("use a runner bearer (retryable=false)")]
@@ -81,8 +122,7 @@ enum RunnerFailure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LoginAccess {
     Open,
-    Closed,
-    Unlisted,
+    Refused,
 }
 
 #[derive(Debug, Default)]
@@ -93,16 +133,12 @@ pub(super) struct Failures {
 
 impl Failures {
     pub(super) fn check(
-        runner: LoginAccess,
+        runner: Option<String>,
         slots: &[VmPrecondition],
         mut access: impl FnMut(&VmPrecondition) -> LoginAccess,
     ) -> Self {
         let mut failures = Self {
-            runner: match runner {
-                LoginAccess::Open => None,
-                LoginAccess::Closed => Some(RunnerFailure::Closed),
-                LoginAccess::Unlisted => Some(RunnerFailure::Denied),
-            },
+            runner: runner.map(RunnerFailure::Refused),
             ..Self::default()
         };
         if slots.is_empty() {
@@ -128,8 +164,7 @@ impl Failures {
             }
             let problem = match access(slot) {
                 LoginAccess::Open => continue,
-                LoginAccess::Closed => Problem::Closed,
-                LoginAccess::Unlisted => Problem::Denied,
+                LoginAccess::Refused => Problem::Unusable,
             };
             failures.slots.entry(problem).or_default().push(index);
         }
@@ -214,7 +249,7 @@ impl Broker {
         bearer: &SecretUseGrant,
     ) -> Result<BoundCredential, RunnerFailure> {
         let runner = self.secrets.resolver.resolve(&bearer.secret).await?;
-        if runner.control.is_some() || runner.chatgpt_account.is_some() {
+        if runner.signing.is_some() || runner.chatgpt_account.is_some() {
             return Err(RunnerFailure::WrongSource);
         }
         Ok(BoundCredential::secret_bearer(runner.bytes, bearer)
@@ -249,6 +284,19 @@ impl Broker {
                 .slots
                 .insert(Problem::Disjoint, (0..slots.len()).collect());
         }
+        for (index, slot) in slots.iter().enumerate() {
+            if let Err(error) = self
+                .secrets
+                .resolver
+                .check_vm_site(&slot.secret, slot.site.as_deref())
+            {
+                failures
+                    .slots
+                    .entry(Problem::Signing(error))
+                    .or_default()
+                    .push(index);
+            }
+        }
         if let Some(detail) = failures.detail(slots) {
             return Err(CredentialFailure::Preconditions(detail));
         }
@@ -256,16 +304,18 @@ impl Broker {
         let mut logins = BTreeMap::new();
         let mut json = vec![b'['];
         for (index, (slot, binding)) in slots.iter().zip(bindings).enumerate() {
+            let site = recorded_site(slot);
             let span = tracing::info_span!(
                 "broker.vm_login",
                 secret = %slot.secret,
                 secret.jti = tracing::field::Empty,
                 slot = %slot.name,
+                site = site.as_ref().map(BoundedDisplay::text),
             );
             let IssuedToken { token, jti, exp } = match self
                 .secrets
                 .resolver
-                .vm_login(&slot.secret)
+                .vm_login(&slot.secret, slot.site.as_deref())
                 .instrument(span.clone())
                 .await
             {

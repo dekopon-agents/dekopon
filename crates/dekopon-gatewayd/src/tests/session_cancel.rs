@@ -19,6 +19,7 @@ async fn a_native_stop_wins_the_race_and_suppresses_the_answer_and_journals_the_
         thread_ts: "1700000000.000001".to_owned(),
         message_ts: "1700000000.000001".to_owned(),
         initiator_user_id: "u9xyz".to_owned(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     let route = persistent_route(model_config(), window());

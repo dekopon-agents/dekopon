@@ -29,6 +29,7 @@ pub(crate) struct ProgressCounters {
     pub cooldown_skips: AtomicU32,
     pub note_generation: AtomicU64,
     pub steps: Option<watch::Sender<Steps>>,
+    pub live_answer: bool,
 }
 
 pub(crate) struct QueuedEvent {
@@ -55,7 +56,6 @@ pub(super) struct CallLines {
 }
 
 pub(crate) struct ProgressAdapter {
-    tracking: crate::message_status::Tracking,
     transport: String,
     calls: CallLines,
     events: Sender<QueuedEvent, Refuse>,
@@ -69,7 +69,6 @@ pub(crate) struct ProgressAdapter {
 
 impl ProgressAdapter {
     pub(super) fn new(
-        tracking: crate::message_status::Tracking,
         transport: String,
         calls: CallLines,
         events: Sender<QueuedEvent, Refuse>,
@@ -77,7 +76,6 @@ impl ProgressAdapter {
         counters: Arc<ProgressCounters>,
     ) -> Self {
         Self {
-            tracking,
             transport,
             calls,
             events,
@@ -130,6 +128,16 @@ impl ProgressAdapter {
         }
     }
 
+    pub(crate) fn listened(
+        &self,
+        outcome: dekopon_model::inference::AttemptOutcome,
+        timing: dekopon_model::inference::AttemptTiming,
+    ) {
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.listened(outcome, timing);
+        }
+    }
+
     pub(crate) fn switched(&self, from: &str, to: &str) {
         self.models.lock().switched = Some(Switch {
             from: from.to_owned(),
@@ -143,16 +151,21 @@ impl ProgressAdapter {
 }
 
 impl ProgressSink for ProgressAdapter {
-    fn text_overflow(&self, turn: u32, text: &ModelText) {
+    fn text_overflow(&self, turn: u32, delta: &ModelText, text: &ModelText) {
         self.text.send_if_modified(|stream| {
-            let Some(card) = &mut stream.card else {
+            let live_answer = self.counters.live_answer;
+            if stream.card.is_none() && !live_answer {
                 return false;
-            };
-            if self.turn.swap(turn, Ordering::Relaxed) != turn {
-                stream.generation += 1;
-                stream.text = ModelText::default();
             }
-            card.overflow(text);
+            if self.turn.swap(turn, Ordering::Relaxed) != turn {
+                stream.restart();
+            }
+            if live_answer {
+                stream.text.push(delta);
+            }
+            if let Some(card) = &mut stream.card {
+                card.overflow(text);
+            }
             true
         });
     }
@@ -189,7 +202,6 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn emit(&self, mut event: ProgressEvent) {
-        self.tracking.progress(&event);
         if let Some(call) = CallLine::of(&event) {
             let CallLines {
                 driver,
@@ -297,6 +309,13 @@ impl ProgressSink for ProgressAdapter {
             self.counters.steers.fetch_add(1, Ordering::Relaxed);
             self.text.send_modify(StreamedText::restart);
             self.turn.store(NO_TURN, Ordering::Relaxed);
+        }
+        // Text that led to a command was not the answer, so the message it was written in goes.
+        if self.counters.live_answer
+            && let ProgressEvent::Answered { tool_calls, .. } = event
+            && tool_calls > 0
+        {
+            self.text.send_modify(StreamedText::restart);
         }
         if let ProgressEvent::StepStarted { .. } | ProgressEvent::StepFinished { .. } = event {
             if self.counters.steps.is_some() {

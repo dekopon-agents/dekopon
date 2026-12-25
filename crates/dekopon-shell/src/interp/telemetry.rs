@@ -356,7 +356,6 @@ pub(crate) fn fatal_exit_code(fatal: &FatalError) -> ExitCode {
         FatalError::Limit(LimitExceeded::Steps { .. })
         | FatalError::Limit(LimitExceeded::RecursionDepth { .. })
         | FatalError::Limit(LimitExceeded::CapabilityCalls { .. })
-        | FatalError::Limit(LimitExceeded::ValueBytes { .. })
         | FatalError::Limit(LimitExceeded::ShellThreads { .. })
         | FatalError::OutOfMemory
         | FatalError::Process(_)
@@ -373,7 +372,6 @@ pub(crate) fn fatal_outcome(fatal: &FatalError) -> &'static str {
         FatalError::Limit(LimitExceeded::Steps { .. })
         | FatalError::Limit(LimitExceeded::RecursionDepth { .. })
         | FatalError::Limit(LimitExceeded::CapabilityCalls { .. })
-        | FatalError::Limit(LimitExceeded::ValueBytes { .. })
         | FatalError::Limit(LimitExceeded::ShellThreads { .. }) => "limit-exceeded",
         FatalError::OutOfMemory => "out-of-memory",
         FatalError::Process(_) => "process-failed",

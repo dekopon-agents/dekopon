@@ -57,7 +57,7 @@ pub(super) fn fs_component() -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_first_request_and_shell_share_the_bounded_page_for_each_grant() {
+async fn the_first_request_bounds_each_grants_page_and_a_typed_help_prints_it_whole() {
     let directory = temporary();
     let root = directory.path().canonicalize().unwrap();
     let component = root.join("fs.wasm");
@@ -130,7 +130,7 @@ async fn the_first_request_and_shell_share_the_bounded_page_for_each_grant() {
         assert!(description.contains(&format!("--help for `ls`:\n{alias_page}")));
         assert_eq!(
             tool_message(&models, turn * 2 + 1),
-            format!("{page}\n[exit code: 0]")
+            format!("{}{suffix}\n[exit code: 0]", "x".repeat(2049))
         );
         descriptions.push(description);
     }
@@ -141,6 +141,118 @@ async fn the_first_request_and_shell_share_the_bounded_page_for_each_grant() {
         tool_message(&models, senders.len() * 2 + 1),
         "dekopon-shell: fs: fs.write isn't granted in this chat. Granted here: fs.read. `fs --help` shows command syntax.\n[exit code: 127]"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_speakers_share_one_tool_page_and_each_types_help_for_their_own_logins() {
+    const HOST: &str = "api.example.com";
+    let directory = temporary();
+    let root = directory.path().canonicalize().unwrap();
+    let secret = |name: &str, path: &str| {
+        json!({
+            "drn": format!("drn:secret:tracker/{name}"),
+            "source": {"kind": "secureFile", "path": root.join("token")},
+            "destinations": [HOST],
+            "bindings": [{
+                "id": name, "capabilities": ["http-probe.fetch"], "sink": "httpBearer",
+                "allowedHosts": [HOST], "allowedMethods": ["GET"],
+                "allowedPaths": [{"match": "exact", "path": path}],
+            }],
+        })
+    };
+    let map = json!({
+        "apiVersion": dekopon_brokerd::SECRET_MAP_API_VERSION,
+        "mapRevision": "help-fixture",
+        "secrets": [secret("support", "/v1/tickets"), secret("audit", "/v1/audit")],
+    });
+    publish_file(&root.join("token"), b"tracker-fixture-token");
+    publish_file(
+        &root.join("secrets.json"),
+        &serde_json::to_vec(&map).unwrap(),
+    );
+    let config = json!({
+        "providers": [dekopon_test_support::provider_fixture("http-probe-provider.wasm")],
+        "secretMapPath": root.join("secrets.json"),
+        "principals": {
+            "alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]},
+            "bob": {"subjects": ["drn:slack:user:t0123abc:u8xyz"]},
+        },
+        "agents": {"reviewer": {"credentials": {"http-probe": {
+            "pick": ["drn:secret:tracker/support", "drn:secret:tracker/audit"],
+        }}}},
+        "capabilities": {"http-probe": {
+            "constraints": {"timeoutMs": 30000, "http": {
+                "allowedHosts": [HOST], "allowedMethods": ["GET"], "maxRequests": 1,
+                "maxRequestBytes": 1024, "maxResponseBytes": 1024,
+            }},
+            "capabilities": {"http-probe.fetch": {}},
+        }},
+    });
+    let policy = r#"
+        @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+        @id("fetch") permit(principal, action == Dekopon::Action::"http-probe.fetch", resource);
+        @id("alices") permit(principal == Dekopon::Principal::"alice",
+            action == Dekopon::Action::"secret.use",
+            resource == Dekopon::Secret::"drn:secret:tracker/support");
+        @id("bobs") permit(principal == Dekopon::Principal::"bob",
+            action == Dekopon::Action::"secret.use",
+            resource == Dekopon::Secret::"drn:secret:tracker/audit");
+    "#;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, task) = start_chat_broker(&root, policy, config, stopped).await;
+    let speakers = [
+        (
+            9,
+            "support  used when you name none    GET api.example.com/v1/tickets",
+        ),
+        (
+            8,
+            "audit  used when you name none    GET api.example.com/v1/audit",
+        ),
+    ];
+    let models = ModelScript::new(
+        speakers
+            .iter()
+            .flat_map(|_| [script_call("httpprobe --help"), answer("Done")]),
+    );
+    let runner = runner(broker, Arc::clone(&models), 1);
+    for (turn, (speaker, _)) in speakers.iter().enumerate() {
+        let mut message = participants::speaker(*speaker, "Which logins do you hold?");
+        message.message_id = MessageId::Native(format!("1700000000.{turn:06}"));
+        run_settled(
+            Arc::clone(&runner),
+            participants::shared_route(),
+            message,
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap();
+
+    let tools = models.tools.lock();
+    let page = |turn: usize| {
+        let tool = tools[turn * 2].iter().find(|tool| tool.name == "bash");
+        tool.unwrap().description.as_str()
+    };
+    assert_eq!(page(0), page(1));
+    assert!(page(0).contains("`--help` lists the logins you hold for this command."));
+    assert!(!page(0).contains("drn:secret:tracker"), "{}", page(0));
+    for (turn, (_, own)) in speakers.iter().enumerate() {
+        let printed = tool_message(&models, turn * 2 + 1);
+        assert!(
+            printed.ends_with(&format!(
+                "Logins you hold for `httpprobe`. The broker sends them; you never see a key.\n  \
+                 drn:secret:tracker/{own}\n[exit code: 0]"
+            )),
+            "{printed}"
+        );
+        assert_eq!(
+            printed.matches("drn:secret:tracker").count(),
+            1,
+            "{printed}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -820,9 +820,6 @@ fn diff_problem(problem: &dekopon_brokerd::BrokerdError) -> String {
         | BrokerdError::Snapshot { .. }
         | BrokerdError::ManifestMetadata { .. }
         | BrokerdError::ManifestMetadataTooLarge { .. }
-        | BrokerdError::CapabilityResponse { .. }
-        | BrokerdError::CapabilityResponseTooLarge { .. }
-        | BrokerdError::CapabilityCeilingTooLarge { .. }
         | BrokerdError::Broker(_)
         | BrokerdError::Context(_)
         | BrokerdError::UnreachablePeerUids { .. }

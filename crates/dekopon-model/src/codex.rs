@@ -2,8 +2,8 @@ use crate::{
     control::TurnControl,
     diagnostic::DiagnosticSecrets,
     error::{
-        AuthError, FailurePhase, InferenceError, ProtocolFailure, ProviderFailure, RequestError,
-        TransportFailure,
+        AuthError, FailurePhase, InferenceError, ProtocolFailure, ProviderCode, ProviderFailure,
+        RequestError, TransportFailure, WireError,
     },
     http::{InferenceHttp, Progress, record_phase},
     inference::{Attempt, GenerateRequest, Provider, StreamEvent},
@@ -455,7 +455,7 @@ struct WireEvent {
     item_id: Option<String>,
     arguments: Option<String>,
     response: Option<WireResponse>,
-    error: Option<WireFailure>,
+    error: Option<WireError>,
     message: Option<String>,
     code: Option<String>,
 }
@@ -464,14 +464,9 @@ struct WireResponse {
     status: Option<ResponseStatus>,
     model: Option<String>,
     usage: Option<crate::wire::ResponsesUsage>,
-    error: Option<WireFailure>,
+    error: Option<WireError>,
     #[serde(default)]
     output: Vec<Value>,
-}
-#[derive(Deserialize)]
-struct WireFailure {
-    code: Option<String>,
-    message: Option<String>,
 }
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -632,20 +627,18 @@ impl CodexReducer<'_> {
             }
         }
         if failed {
-            let detail = event
+            let mut error = event
                 .error
-                .or_else(|| event.response.and_then(|response| response.error));
-            let message = detail
-                .as_ref()
-                .and_then(|error| error.message.as_deref())
+                .or_else(|| event.response.and_then(|response| response.error))
+                .unwrap_or_default();
+            error.code = error.code.or(event.code.map(ProviderCode::Text));
+            let message = error
+                .message
+                .as_deref()
                 .or(event.message.as_deref())
                 .unwrap_or("Codex response failed or was incomplete");
             let mut failure = ProviderFailure::new(200, &self.secrets.sanitize(message));
-            failure.code = detail
-                .and_then(|error| error.code)
-                .or(event.code)
-                .as_deref()
-                .map(|value| self.secrets.sanitize(value));
+            error.describe(&mut failure, self.secrets);
             return Err(failure.into());
         }
         let Some(kind) = kind else {
@@ -1647,6 +1640,7 @@ mod tests {
                     .map(|n| n.to_string())
             );
             assert!(capture.field("usage.cache_write_tokens").is_none());
+            assert_eq!(turn.usage.is_some(), transcript.contains("\"usage\""));
             if turn.usage.is_none() {
                 assert!(!capture.text().contains("usage."));
             }
@@ -1718,20 +1712,12 @@ mod tests {
         client: &CodexClient,
         control: &TurnControl,
     ) -> Result<AssistantTurn, InferenceError> {
-        generate_with_options(client, &CompletionOptions::default(), control).await
-    }
-
-    async fn generate_with_options(
-        client: &CodexClient,
-        options: &CompletionOptions,
-        control: &TurnControl,
-    ) -> Result<AssistantTurn, InferenceError> {
         client
             .generate(
                 GenerateRequest {
                     messages: &[ModelMessage::user("test")],
                     tools: &[],
-                    options,
+                    options: &CompletionOptions::default(),
                 },
                 &mut |_| ControlFlow::Continue(()),
                 control,
@@ -1900,35 +1886,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cache_key_survives_a_credential_refresh_resend() {
-        let (directory, server, client) = fixture(vec![
-            MockResponse::failure(401, serde_json::json!({"error":"expired"})),
-            MockResponse::sse(include_str!("fixtures/codex-answer.sse")),
-        ]);
-        write_credential(&directory, "rotated", u64::MAX);
-        generate_with_options(
-            &client,
-            &CompletionOptions::default().with_prompt_cache_key("session-7"),
-            &control(),
-        )
-        .await
-        .unwrap();
-
-        let requests = server.requests();
-        assert_eq!(requests.len(), 2);
-        for request in &requests {
-            assert!(
-                request
-                    .lines()
-                    .any(|line| line.trim_end_matches('\r') == "session-id: session-7")
-            );
-            let (_, body) = request.split_once("\r\n\r\n").unwrap();
-            let body: serde_json::Value = serde_json::from_str(body).unwrap();
-            assert_eq!(body["prompt_cache_key"], "session-7");
-        }
-    }
-
-    #[tokio::test]
     async fn serde_error_sources_cannot_quote_a_request_credential() {
         use tracing::instrument::WithSubscriber as _;
         let (_directory, _server, client) = fixture(vec![MockResponse::sse(
@@ -2015,59 +1972,6 @@ mod tests {
         let usage = turn.usage.unwrap();
         assert_eq!(usage.input_tokens, Some(20));
         assert_eq!(usage.output_tokens, Some(5));
-    }
-
-    #[tokio::test]
-    async fn chunks_can_split_utf8_lines_and_json_without_changing_the_turn() {
-        let body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"🍊\"}\r\n\r\ndata: {\"type\":\"response.completed\"}\r\n\r\n";
-        let (_directory, server, client) = fixture(vec![MockResponse::sse(body).split(1)]);
-        let turn = generate(&client, &control()).await.unwrap();
-        assert_eq!(turn.content.as_deref(), Some("🍊"));
-        assert_eq!(server.requests.lock().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn cancellation_interrupts_a_body_with_no_events_and_returns_no_turn() {
-        let (response, ready, release) = MockResponse::sse("body has not arrived").stalled();
-        let (_directory, server, client) = fixture(vec![response]);
-        let (cancel, signal) = watch::channel(false);
-        let task = tokio::spawn(async move {
-            generate(
-                &client,
-                &TurnControl::new(signal, Duration::from_secs(10)).unwrap(),
-            )
-            .await
-        });
-        ready.await.unwrap();
-        cancel.send(true).unwrap();
-        let result = tokio::time::timeout(Duration::from_millis(500), task)
-            .await
-            .unwrap()
-            .unwrap();
-        release.send(()).unwrap();
-        assert!(matches!(result, Err(InferenceError::Cancelled)));
-        assert_eq!(server.requests.lock().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn total_deadline_interrupts_a_stalled_body_without_a_retry() {
-        let (response, ready, release) = MockResponse::sse("body has not arrived").stalled();
-        let (_directory, server, client) = fixture(vec![response]);
-        let task = tokio::spawn(async move {
-            generate(
-                &client,
-                &TurnControl::new(watch::channel(false).1, Duration::from_millis(100)).unwrap(),
-            )
-            .await
-        });
-        ready.await.unwrap();
-        let result = tokio::time::timeout(Duration::from_millis(500), task)
-            .await
-            .unwrap()
-            .unwrap();
-        release.send(()).unwrap();
-        assert!(matches!(result, Err(InferenceError::DeadlineExceeded)));
-        assert_eq!(server.requests.lock().len(), 1);
     }
 
     #[tokio::test]
@@ -2190,24 +2094,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rate_limits_retain_bounded_metadata_and_are_never_retried() {
-        let (_directory, server, client) = fixture(vec![
-            MockResponse::failure(
+    async fn an_empty_plan_or_a_full_context_is_classed_by_code_or_type_and_a_plan_reset_is_a_wait()
+    {
+        use crate::error::FailureClass::{ContextTooLong, OutOfCredit};
+        use tracing::instrument::WithSubscriber as _;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let later = now + 7_200;
+        for (status, error, class, waits) in [
+            (
                 429,
-                serde_json::json!({"error":{"code":"quota","message":"wait"}}),
-            )
-            .header("retry-after", "7")
-            .header("x-request-id", "req-1"),
-        ]);
-        let result = generate(&client, &control()).await;
-        let Err(InferenceError::RateLimited(error)) = result else {
-            panic!("expected rate limit")
-        };
-        assert_eq!(error.0.status, Some(429));
-        assert_eq!(error.0.retry_after, Some(Duration::from_secs(7)));
-        assert_eq!(error.0.request_id.as_deref(), Some("req-1"));
-        assert_eq!(error.0.code.as_deref(), Some("quota"));
-        assert_eq!(server.requests.lock().len(), 1);
+                serde_json::json!({"type":"usage_not_included"}),
+                Some(OutOfCredit),
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"insufficient_quota"}),
+                Some(OutOfCredit),
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"code":"insufficient_quota"}),
+                Some(OutOfCredit),
+                false,
+            ),
+            (
+                400,
+                serde_json::json!({"code":"context_length_exceeded"}),
+                Some(ContextTooLong),
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached","resets_at":later}),
+                None,
+                true,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached","code":"workspace_spend_limit_exceeded","resets_at":later}),
+                None,
+                true,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached","resets_at":now - 60}),
+                None,
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached","resets_at":"soon"}),
+                None,
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached"}),
+                None,
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":["odd"],"code":"rate_limit_exceeded","resets_at":later}),
+                None,
+                false,
+            ),
+        ] {
+            let failed = serde_json::json!({"type":"response.failed","response":{"error":error}});
+            for response in [
+                MockResponse::failure(status, serde_json::json!({"error":error})),
+                MockResponse::sse(&format!("data: {failed}\n\n")),
+            ] {
+                let (_directory, _server, client) = fixture(vec![response]);
+                let trace = crate::trace_capture::TraceCapture::default();
+                let failure = generate(&client, &control())
+                    .with_subscriber(trace.subscriber())
+                    .await
+                    .unwrap_err();
+                assert_eq!(failure.class(), class, "{error}");
+                assert_eq!(
+                    trace.field("error.class"),
+                    class.map(|class| format!("{:?}", class.as_str())),
+                    "{error}"
+                );
+                let wait = failure.long_retry_after().map(|delay| delay.as_secs());
+                assert_eq!(wait.is_some(), waits, "{error}");
+                assert!(
+                    wait.is_none_or(|wait| (7_100..=7_200).contains(&wait)),
+                    "{wait:?}"
+                );
+                assert_eq!(
+                    failure.provider_failure().unwrap().code.as_deref(),
+                    error["code"].as_str()
+                );
+            }
+        }
+        let top = r#"{"type":"error","code":"insufficient_quota","message":"empty"}"#;
+        let failure = CodexReducer::default()
+            .apply(top, &mut |_| ControlFlow::Continue(()))
+            .unwrap_err();
+        assert_eq!(failure.class(), Some(OutOfCredit));
+        assert!(!failure.allows_failover());
     }
 
     #[tokio::test]

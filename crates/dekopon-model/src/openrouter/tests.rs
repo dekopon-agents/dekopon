@@ -793,6 +793,7 @@ async fn an_odd_cost_is_skipped_and_never_fails_the_turn() {
             .unwrap();
         assert_eq!(turn.content.as_deref(), Some("ok"));
         assert_eq!(turn.usage.and_then(|usage| usage.total_tokens), Some(4));
+        assert_eq!(turn.usage.and_then(|usage| usage.cost), None);
         assert!(capture.field("usage.cost").is_none());
         assert!(
             capture
@@ -802,6 +803,40 @@ async fn an_odd_cost_is_skipped_and_never_fails_the_turn() {
         assert_eq!(
             capture.field("usage.upstream_inference_cost").as_deref(),
             recorded
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_calls_price_reaches_its_usage_even_from_the_chunk_that_fails_it() {
+    let usage = json!({"prompt_tokens":3,"completion_tokens":1,"total_tokens":4,"cost":0.077_595});
+    for (last, succeeds) in [
+        (json!({"choices":[],"usage":usage}), true),
+        (
+            json!({"error":{"code":500,"message":"broke"},"usage":usage}),
+            false,
+        ),
+    ] {
+        let body = format!(
+            "data: {}\n\ndata: {last}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}),
+        );
+        let server = MockServer::start(vec![MockResponse::sse(&body)]);
+        let attempt = client(&server, Settings::default())
+            .attempt(
+                GenerateRequest {
+                    messages: &[],
+                    tools: &[],
+                    options: &CompletionOptions::default(),
+                },
+                &mut |_| ControlFlow::Continue(()),
+                &control(),
+            )
+            .await;
+        assert_eq!(attempt.result.is_ok(), succeeds);
+        assert_eq!(
+            attempt.usage.unwrap().cost,
+            dekopon_model_token_governor::Cost::from_dollars(0.077_595)
         );
     }
 }
@@ -1012,6 +1047,62 @@ async fn a_stream_error_takes_the_provider_from_its_own_chunk() {
         assert_eq!(error.upstream().provider, Some("Example AI"));
         assert_eq!(error.upstream().error_type, Some("rate_limit_exceeded"));
     }
+}
+
+#[tokio::test]
+async fn an_empty_account_or_a_full_context_is_classed_by_the_routers_own_type_or_status() {
+    use crate::error::FailureClass::{ContextTooLong, OutOfCredit};
+    for (status, metadata, class) in [
+        (
+            402,
+            json!({"error_type":"payment_required"}),
+            Some(OutOfCredit),
+        ),
+        (402, Value::Null, Some(OutOfCredit)),
+        (
+            400,
+            json!({"error_type":"context_length_exceeded"}),
+            Some(ContextTooLong),
+        ),
+        (413, Value::Null, Some(ContextTooLong)),
+        // An upstream's empty account is not this one.
+        (
+            429,
+            json!({"provider_name":"Example AI","provider_code":"insufficient_quota"}),
+            None,
+        ),
+        (400, json!({"error_type":"invalid_request"}), None),
+    ] {
+        let body = json!({"error":{"code":status,"message":"refused","metadata":metadata}});
+        for response in [
+            MockResponse::failure(status, body.clone()),
+            MockResponse::sse(&format!("data: {body}\n\n")),
+        ] {
+            let server = MockServer::start(vec![response]);
+            let trace = crate::trace_capture::TraceCapture::default();
+            let error = generate(&client(&server, Settings::default()), &[])
+                .with_subscriber(trace.subscriber())
+                .await
+                .unwrap_err();
+            assert_eq!(error.class(), class, "{body}");
+            assert_eq!(
+                trace.field("error.class"),
+                class.map(|class| format!("{:?}", class.as_str())),
+                "{body}"
+            );
+        }
+    }
+    let held = json!({"error":{"code":402,"message":"busy","metadata":{
+        "error_type":"payment_required","reason":"in_flight_budget_exhausted"
+    }}});
+    let server = MockServer::start(vec![
+        MockResponse::failure(402, held).header("retry-after", "5"),
+    ]);
+    let error = generate(&client(&server, Settings::default()), &[])
+        .await
+        .unwrap_err();
+    assert_eq!(error.class(), None);
+    assert!(error.allows_failover());
 }
 
 #[tokio::test(start_paused = true)]

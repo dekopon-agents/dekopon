@@ -24,9 +24,9 @@ use dekopon_broker_host::{BrokerHostLimits, BrokerHostOptions, BrokerProviderReg
 use dekopon_broker_protocol::{
     Attestation, BrokerClient, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
     ChildUsage, ClientError, Conversation, ConversationKind, DescriptorStream,
-    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_UNAUTHENTICATED, FrameLimits,
-    ProtocolVersion, RequestEnvelope, ResponseEnvelope, Trigger, UpcallStdin, UpcallStreams,
-    read_frame, write_frame,
+    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_TOOL_LIST_TOO_LONG,
+    ERROR_UNAUTHENTICATED, FrameLimits, ProtocolVersion, RequestEnvelope, ResponseEnvelope,
+    Trigger, UpcallStdin, UpcallStreams, read_frame, write_frame,
 };
 use dekopon_brokerd::{
     BrokerServer, BrokerdError, CONFIG_API_VERSION, MappedPeer, ServerError, ServerLimits,
@@ -659,7 +659,9 @@ when { context.capability == "http-probe.fetch"
     let detail = denied.result.detail.expect("secret scope denial");
     assert_eq!(
         detail.message.lines().next(),
-        Some("GET /api/v1/other: request is outside this secret's authorized HTTP scope")
+        Some(
+            "GET /api/v1/other is outside drn:secret:api/token. No login you hold for this command covers it."
+        )
     );
 
     stop.send(()).expect("stop service");
@@ -686,55 +688,6 @@ pub(super) async fn wait_for_socket(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("broker fixture socket did not become owner-only within thirty seconds");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_attested_invoke_over_the_socket_succeeds_for_an_attestor_peer() {
-    let uid = current_uid();
-    let directory = private_directory();
-    let socket_path = directory.path().join("broker.sock");
-    let listener = bind_fixture(&socket_path);
-    let broker = broker("broker-attested-invoke").await;
-    let mut identities = BTreeMap::new();
-    identities.insert(
-        uid,
-        MappedPeer {
-            context: context("caller"),
-            attestor: Some(attestor_grant()),
-        },
-    );
-    let limits = server_limits();
-    let server = BrokerServer::new(broker, identities, limits).expect("server limits valid");
-    let (shutdown_send, shutdown_receive) = oneshot::channel::<()>();
-    let task = tokio::spawn(server.serve(listener, shutdown_on(shutdown_receive)));
-
-    let client = BrokerClient::new(&socket_path, uid, limits.frame).expect("client starts");
-    let (streams, stdout) = stdio(None);
-    let result = client
-        .invoke(
-            Some(session()),
-            request("invoke-attested-socket"),
-            streams,
-            async |_upcall| unreachable!(),
-        )
-        .await
-        .expect("attested invocation completes");
-    assert_eq!(
-        stdout.join().unwrap(),
-        b"{\"text\":\"HELLO THROUGH BROKER\"}\n"
-    );
-    assert_eq!(result.result.outcome, InvocationOutcome::Succeeded);
-
-    let records = audit_records(("invocation.id", "invoke-attested-socket"));
-    assert_eq!(records.len(), 2);
-    assert_eq!(records[0].field("principal"), Some("cpetersen"));
-    assert_eq!(records[0].field("via"), Some("caller"));
-    assert_eq!(records[0].field("subject"), Some(SLACK_SUBJECT));
-
-    shutdown_send.send(()).expect("signal clean shutdown");
-    task.await
-        .expect("server task exits")
-        .expect("server shuts down");
 }
 
 #[derive(Debug)]
@@ -980,6 +933,10 @@ async fn an_attested_invoke_from_a_peer_without_a_grant_is_denied_not_erred() {
         Some("caller"),
         "an unauthorized claim is recorded against the peer that made it"
     );
+    assert_eq!(records[0].field("actor.kind"), Some("agent"));
+    assert_eq!(records[0].field("actor.id"), Some("brokerd-test"));
+    assert_eq!(records[0].field("subject"), Some(SLACK_SUBJECT));
+    assert_eq!(records[0].field("via"), None);
     assert_eq!(
         records[0].field("decision.reason"),
         Some("attestation-denied")
@@ -1101,55 +1058,13 @@ async fn unsolicited_upcall_result_is_an_invalid_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn attested_capabilities_over_the_socket() {
+async fn an_attested_inspection_from_a_peer_without_a_grant_is_refused() {
     let uid = current_uid();
     let directory = private_directory();
     let limits = server_limits();
-
-    let granted_path = directory.path().join("granted.sock");
-    let granted_listener = bind_fixture(&granted_path);
-    let granted_broker = broker("broker-granted-capabilities").await;
-    let mut identities = BTreeMap::new();
-    identities.insert(
-        uid,
-        MappedPeer {
-            context: context("caller"),
-            attestor: Some(attestor_grant()),
-        },
-    );
-    let granted =
-        BrokerServer::new(granted_broker, identities, limits).expect("server limits valid");
-    let (granted_stop, granted_stopped) = oneshot::channel::<()>();
-    let granted_task = tokio::spawn(granted.serve(granted_listener, shutdown_on(granted_stopped)));
-
-    let client = BrokerClient::new(&granted_path, uid, limits.frame).expect("client starts");
-    let surface = client
-        .session_surface(Some(session()))
-        .await
-        .expect("an attestor peer may inspect the attested context");
-    assert_eq!(surface.capabilities.len(), 1);
-    assert_eq!(
-        surface.capabilities[0].capability.id.as_str(),
-        "cli-probe.upper"
-    );
-    assert_eq!(
-        surface
-            .participant
-            .as_ref()
-            .map(|speaker| speaker.principal.as_str()),
-        Some("cpetersen"),
-        "the attested subject's one principal is named for display"
-    );
-
-    granted_stop.send(()).expect("signal clean shutdown");
-    granted_task
-        .await
-        .expect("server task exits")
-        .expect("server shuts down");
-
-    let ungranted_path = directory.path().join("ungranted.sock");
-    let ungranted_listener = bind_fixture(&ungranted_path);
-    let ungranted_broker = broker("broker-ungranted-capabilities").await;
+    let socket_path = directory.path().join("broker.sock");
+    let listener = bind_fixture(&socket_path);
+    let broker = broker("broker-ungranted-capabilities").await;
     let mut identities = BTreeMap::new();
     identities.insert(
         uid,
@@ -1158,13 +1073,11 @@ async fn attested_capabilities_over_the_socket() {
             attestor: None,
         },
     );
-    let ungranted =
-        BrokerServer::new(ungranted_broker, identities, limits).expect("server limits valid");
-    let (ungranted_stop, ungranted_stopped) = oneshot::channel::<()>();
-    let ungranted_task =
-        tokio::spawn(ungranted.serve(ungranted_listener, shutdown_on(ungranted_stopped)));
+    let server = BrokerServer::new(broker, identities, limits).expect("server limits valid");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.serve(listener, shutdown_on(stopped)));
 
-    let client = BrokerClient::new(&ungranted_path, uid, limits.frame).expect("client starts");
+    let client = BrokerClient::new(&socket_path, uid, limits.frame).expect("client starts");
     let refused = client
         .session_surface(Some(session()))
         .await
@@ -1174,9 +1087,8 @@ async fn attested_capabilities_over_the_socket() {
     };
     assert_eq!(code, ERROR_UNAUTHENTICATED);
 
-    ungranted_stop.send(()).expect("signal clean shutdown");
-    ungranted_task
-        .await
+    stop.send(()).expect("signal clean shutdown");
+    task.await
         .expect("server task exits")
         .expect("server shuts down");
 }
@@ -1621,10 +1533,11 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
     assert!(!sent_stdout.join().unwrap().is_empty());
     assert_eq!(sent_ids, vec![1]);
     assert!(sent.descriptors.is_empty());
-    assert_eq!(
-        audit_records(("authorized.by", "broker-asset-descriptors")).len(),
-        4
-    );
+    let records = audit_records(("authorized.by", "broker-asset-descriptors"));
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[0].field("principal"), Some("cpetersen"));
+    assert_eq!(records[0].field("via"), Some("caller"));
+    assert_eq!(records[0].field("subject"), Some(SLACK_SUBJECT));
 
     let mut invocation = request("caught-over-budget");
     invocation.capability = capability.clone();
@@ -1883,7 +1796,8 @@ impl JobControl for ProbeJobs {
             .expect("probe job uses the same live broker leg");
         let tree = seed.tree().clone();
         let outcome = Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
-            .run_seed(seed, leg.as_ref(), &tree);
+            .start_seed(seed, &tree)?
+            .run(leg.as_ref(), &tree);
         *self.result.lock() = Some(Arc::new(dekopon_shell::JobResult {
             outcome: dekopon_process::JobOutcome::Failed,
             exit: outcome.exit_code,
@@ -2564,7 +2478,13 @@ impl RunHarness {
     async fn start_with(principal: &str, broker_principal: &str, policies: &str) -> Self {
         let directory = private_directory();
         let broker = broker_with(broker_principal, policies).await;
-        Self::serve(principal, broker_principal, broker, directory)
+        Self::serve(
+            principal,
+            broker_principal,
+            broker,
+            directory,
+            server_limits(),
+        )
     }
 
     fn serve(
@@ -2572,6 +2492,7 @@ impl RunHarness {
         broker_principal: &str,
         broker: Arc<Broker>,
         directory: tempfile::TempDir,
+        limits: ServerLimits,
     ) -> Self {
         let uid = current_uid();
         let socket = directory.path().join("run.sock");
@@ -2583,7 +2504,6 @@ impl RunHarness {
                 attestor: Some(attestor_grant()),
             },
         )]);
-        let limits = server_limits();
         let server = BrokerServer::new(broker, peers, limits).unwrap();
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(server.serve(listener, shutdown_on(stopped)));
@@ -2878,12 +2798,16 @@ fn chat_session() -> Attestation {
 async fn fs_harness(
     directory: tempfile::TempDir,
     storage: Option<dekopon_storage_host::StorageHost>,
+    limits: ServerLimits,
 ) -> RunHarness {
     install_capture();
     dekopon_broker_host::enable_test_component_memoization();
     let component = aliased_fs_component();
     let registry = BrokerProviderRegistry::load_with_storage(
-        [component.path()],
+        [
+            component.path(),
+            &provider_fixture("cli-probe-provider.wasm"),
+        ],
         BrokerHostLimits::default(),
         storage,
     )
@@ -2893,7 +2817,12 @@ async fn fs_harness(
     let provider = "fs".parse::<ProviderId>().unwrap();
     let world = PolicyWorld::new(
         ["caller", "cpetersen"].map(|name| name.parse::<PrincipalId>().unwrap()),
-        ["fs.list", "fs.read"].map(|id| (capability(id), provider.clone())),
+        [
+            ("fs.list", "fs"),
+            ("fs.read", "fs"),
+            ("cli-probe.upper", "cli-probe"),
+        ]
+        .map(|(id, provider)| (capability(id), provider.parse().unwrap())),
     )
     .unwrap();
     let policy = r#"
@@ -2907,7 +2836,19 @@ when { context.via == "caller" };
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"fs.read",
        resource == Dekopon::Provider::"fs")
-when { context.via == "caller" && context.agent == "chat-agent" };
+when { context.via == "caller" };
+
+@id("probe-agent-session")
+permit(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"agent.prompt",
+       resource == Dekopon::Agent::"probe-agent")
+when { context.via == "caller" };
+
+@id("probe-agent-upper")
+permit(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"cli-probe.upper",
+       resource == Dekopon::Provider::"cli-probe")
+when { context.via == "caller" && context.agent == "probe-agent" };
 "#;
     let mut set = ConstraintSet {
         provider: provider.clone(),
@@ -2930,13 +2871,66 @@ when { context.via == "caller" && context.agent == "chat-agent" };
         registry,
         "broker-aliased".parse().unwrap(),
         PolicyEngine::new(policy, &world).unwrap(),
-        ConstraintCatalog::new(["fs.list", "fs.read"].map(|id| (capability(id), set.clone())))
-            .unwrap(),
+        ConstraintCatalog::new([
+            (capability("fs.list"), set.clone()),
+            (capability("fs.read"), set),
+            (capability("cli-probe.upper"), probe_constraint_set()),
+        ])
+        .unwrap(),
         identities(),
         BrokerLimits::default(),
     )
     .unwrap();
-    RunHarness::serve("caller", "broker-aliased", Arc::new(broker), directory)
+    RunHarness::serve(
+        "caller",
+        "broker-aliased",
+        Arc::new(broker),
+        directory,
+        limits,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_list_too_long_to_send_is_named_and_the_next_session_opens() {
+    let directory = private_directory();
+    let storage = dekopon_storage_host::StorageHost::open(
+        directory.path().canonicalize().unwrap().join("storage"),
+        dekopon_storage_host::StorageLimits::default(),
+    )
+    .unwrap();
+    let mut limits = server_limits();
+    limits.frame.max_frame_bytes = 1024;
+    let harness = fs_harness(directory, Some(storage), limits).await;
+    let short = chat_session();
+    let long = Attestation {
+        agent: agent("probe-agent"),
+        ..short.clone()
+    };
+
+    let refused = harness.client.open_session(Some(long), None).await;
+    let Err(ClientError::Remote { code, message }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(code, ERROR_TOOL_LIST_TOO_LONG);
+    assert!(message.contains("tool list is too long"), "{message}");
+    assert!(message.contains("serverLimits.maxFrameBytes"), "{message}");
+
+    let (surface, lease) = harness
+        .client
+        .open_session(Some(short), None)
+        .await
+        .unwrap();
+    assert_eq!(surface.command_words, ["fs", "ll"]);
+    assert!(lease.is_some());
+    harness.stop().await;
+    let logged = CAPTURE.get().unwrap().events_where(
+        "dekopon_brokerd",
+        &[
+            ("event", "broker_connection_failed"),
+            ("error.type", ERROR_TOOL_LIST_TOO_LONG),
+        ],
+    );
+    assert_eq!(logged.len(), 1, "{logged:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2947,7 +2941,7 @@ async fn spool_spans_distinguish_writes_from_refusals_and_absent_storage() {
     let directory = private_directory();
     let root = directory.path().canonicalize().unwrap().join("storage");
     let storage = dekopon_storage_host::StorageHost::open(&root, Default::default()).unwrap();
-    let harness = fs_harness(directory, Some(storage)).await;
+    let harness = fs_harness(directory, Some(storage), server_limits()).await;
     let mut source = tempfile::tempfile().unwrap();
     source.write_all(&vec![b'x'; 100 * 1024]).unwrap();
     let spool = async |client: &BrokerClient, claim| {
@@ -3000,7 +2994,7 @@ async fn spool_spans_distinguish_writes_from_refusals_and_absent_storage() {
 async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
     use dekopon_broker_protocol::{Arg, RunOutcome};
 
-    let harness = fs_harness(private_directory(), None).await;
+    let harness = fs_harness(private_directory(), None, server_limits()).await;
     let mut outcomes = Vec::new();
     for (id, word, argv) in [
         ("alias-denied", "ll", &["x"][..]),
@@ -3144,6 +3138,7 @@ async fn a_command_word_without_memory_says_so_and_works_once_memory_is_free() {
         "broker-out-of-memory",
         Arc::new(broker),
         private_directory(),
+        server_limits(),
     );
     let run = async |id: &str, argv: &[&str], stdin: Option<std::os::fd::OwnedFd>| {
         let (stdout, mut reader) = UnixStream::pair().unwrap();

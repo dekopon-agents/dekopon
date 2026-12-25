@@ -76,6 +76,13 @@ impl Cards {
         self.schedule();
     }
 
+    pub(super) fn owes_a_post(&self) -> bool {
+        match self.posting {
+            Posting::Open { .. } => self.posted.len() < self.steps.borrow().cards(),
+            Posting::Over => false,
+        }
+    }
+
     pub(super) fn hold(&mut self) {
         self.next = None;
     }
