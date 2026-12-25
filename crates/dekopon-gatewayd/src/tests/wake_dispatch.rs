@@ -7,6 +7,9 @@ use tokio::{sync::oneshot, task::JoinHandle};
 #[path = "wake_agent_change.rs"]
 mod agent_change;
 
+#[path = "wake_closed_thread.rs"]
+mod closed_thread;
+
 const GRACE: Duration = Duration::from_secs(5);
 
 struct Serving {

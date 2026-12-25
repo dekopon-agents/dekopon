@@ -1670,19 +1670,23 @@ impl Gateway {
             });
             return;
         };
-        let headline = match row.phase {
+        let (headline, how) = match row.phase {
             crate::store::JobPhase::Running => {
                 let deadline = humantime::format_rfc3339_seconds(
                     std::time::UNIX_EPOCH + Duration::from_millis(row.deadline_ms),
                 );
-                format!(
+                let headline = format!(
                     "job {} was running when the gateway restarted. Some or all of it may have happened; check before running it again. Its deadline was {deadline}.",
                     row.id
-                )
+                );
+                (headline, jobs::JobEnding::CutByRestart)
             }
-            crate::store::JobPhase::Ended => format!(
-                "job {} ended, but the gateway restarted before it could tell you; its output is gone",
-                row.id
+            crate::store::JobPhase::Ended => (
+                format!(
+                    "job {} ended, but the gateway restarted before it could tell you; its output is gone",
+                    row.id
+                ),
+                jobs::JobEnding::Lost,
             ),
         };
         let mut message = anchor.job_inbound(
@@ -1690,6 +1694,9 @@ impl Gateway {
             format!("[gateway: {headline}]\n{}", row.script_head),
             None,
         );
+        if let MessageId::Job { ending, .. } = &mut message.message_id {
+            *ending = how;
+        }
         job.withdrawal.covers(&mut message);
         self.start_notice(sessions, message, Some(ticket));
     }

@@ -306,7 +306,7 @@ impl Anchor {
         let message = self.inbound_message(
             MessageId::Job {
                 origin: self.origin.clone(),
-                receipt: None,
+                ending: crate::jobs::JobEnding::Lost,
                 id,
                 agent: self.agent.clone(),
                 ended: std::time::SystemTime::now(),
@@ -1030,6 +1030,9 @@ fn digest_text(text: &str, maximum: usize, marker: &str) -> String {
     let end = escaped.floor_char_boundary(maximum.saturating_sub(marker.len()));
     format!("{}{marker}", &escaped[..end])
 }
+
+pub(crate) const CLOSED_THREAD: &str =
+    "This thread is closed, so I can't work on it here. Ask me in a new one.";
 
 pub(crate) fn reminder_text(note: &str, reason: &str) -> String {
     crate::transport::bound_outbound(&format!("Reminder: {note}\n\n{reason}"))

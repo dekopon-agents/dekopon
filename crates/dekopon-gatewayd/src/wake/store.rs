@@ -407,12 +407,20 @@ impl Wake {
 
     fn fired(&self) -> Option<Fired> {
         let pending = self.pending.as_ref()?;
+        let origin = self.origin(pending);
         Some(Fired {
             anchor: self.anchor.clone(),
             id: self.id,
             text: pending.delivery.text.clone(),
-            notice: pending.delivery.notice.clone(),
-            origin: self.origin(pending),
+            // What a repeating check found is written for the agent, so only its note may be posted.
+            notice: match &origin {
+                WakeOrigin::Repeat(Some(CheckState::Ready)) => self.note.clone(),
+                WakeOrigin::Scheduled
+                | WakeOrigin::Repeat(None | Some(CheckState::Failed))
+                | WakeOrigin::Subscription
+                | WakeOrigin::Digest(_) => pending.delivery.notice.clone(),
+            },
+            origin,
             owed: pending.delivery.owed.clone(),
             under_another_agent: self.removed_once_delivered().then(|| {
                 match &pending.delivery.owed {

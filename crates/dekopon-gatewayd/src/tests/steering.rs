@@ -448,7 +448,7 @@ fn a_job_from_a_channel_opener_steers_its_thread() {
     job.message_id = MessageId::Job {
         withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&route, &job),
-        receipt: None,
+        ending: crate::jobs::JobEnding::Lost,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
         ended: SystemTime::now(),
@@ -484,7 +484,7 @@ fn a_job_notice_joins_only_a_turn_in_its_own_kind_of_conversation() {
         job.message_id = MessageId::Job {
             withdrawn: dekopon_process::CancelSignal::never(),
             origin: crate::session::JobOrigin::live(&route, &job),
-            receipt: None,
+            ending: crate::jobs::JobEnding::Lost,
             id: dekopon_process::JobId::new(1),
             agent: route.agent.clone(),
             ended: SystemTime::now(),
@@ -700,7 +700,7 @@ fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alo
     job.message_id = MessageId::Job {
         withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&route, &job),
-        receipt: None,
+        ending: crate::jobs::JobEnding::Lost,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
         ended: SystemTime::now(),

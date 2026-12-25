@@ -259,7 +259,7 @@ pub(crate) enum MessageId {
     },
     Job {
         origin: crate::session::JobOrigin,
-        receipt: Option<crate::jobs::JobNotice>,
+        ending: crate::jobs::JobEnding,
         id: dekopon_process::JobId,
         agent: dekopon_core::AgentId,
         ended: std::time::SystemTime,
@@ -390,6 +390,30 @@ impl MessageId {
             | Self::Follow(..)
             | Self::Subagent { .. }
             | Self::Job { .. } => None,
+        }
+    }
+
+    pub(crate) fn promised(&self) -> Option<String> {
+        use crate::wake::{CLOSED_THREAD, reminder_text};
+        match self {
+            Self::Wake { notice, origin, .. } => match origin {
+                WakeOrigin::Scheduled
+                | WakeOrigin::Subscription
+                | WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed)) => {
+                    Some(reminder_text(notice, CLOSED_THREAD))
+                }
+                WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)) => Some(reminder_text(
+                    notice,
+                    &format!("Its check found something. {CLOSED_THREAD}"),
+                )),
+                WakeOrigin::Digest(_) => None,
+            },
+            Self::Job { id, ending, .. } => Some(ending.in_closed_thread(*id)),
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. } => None,
         }
     }
 

@@ -2228,7 +2228,7 @@ async fn opening_notes_extend_the_wire_history_across_failures_restart_and_failo
         job.message_id = MessageId::Job {
             withdrawn: dekopon_process::CancelSignal::never(),
             origin: crate::session::JobOrigin::live(&route, &job),
-            receipt: None,
+            ending: crate::jobs::JobEnding::Lost,
             id: dekopon_process::JobId::new(1),
             agent: route.agent.clone(),
             ended: SystemTime::now(),
@@ -2514,7 +2514,7 @@ async fn a_granted_thread_reader_keeps_the_openrouter_request_prefix() {
                 MessageId::Job {
                     withdrawn: dekopon_process::CancelSignal::never(),
                     origin: crate::session::JobOrigin::live(&route, &inbound),
-                    receipt: None,
+                    ending: crate::jobs::JobEnding::Lost,
                     id: dekopon_process::JobId::new(1),
                     agent: route.agent.clone(),
                     ended: SystemTime::now(),

@@ -164,7 +164,7 @@ fn job_result(place: &Conversation) -> InboundMessage {
     message.message_id = MessageId::Job {
         withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&journal_route(), &message),
-        receipt: None,
+        ending: crate::jobs::JobEnding::Lost,
         id: dekopon_process::JobId::new(1),
         agent: "reviewer".parse().unwrap(),
         ended: std::time::SystemTime::now(),

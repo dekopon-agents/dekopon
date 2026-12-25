@@ -617,7 +617,7 @@ mod tests {
             receipt.message_id = MessageId::Job {
                 withdrawn: dekopon_process::CancelSignal::never(),
                 origin: crate::session::JobOrigin::live(&route, &receipt),
-                receipt: None,
+                ending: crate::jobs::JobEnding::Lost,
                 id: dekopon_process::JobId::new(id),
                 agent: route.agent.clone(),
                 ended: SystemTime::now(),

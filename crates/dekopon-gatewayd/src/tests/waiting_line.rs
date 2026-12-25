@@ -588,7 +588,7 @@ fn a_wake_a_job_and_a_followed_line_take_no_waiting_place() {
     job.message_id = MessageId::Job {
         withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&route(model_config()), &job),
-        receipt: None,
+        ending: crate::jobs::JobEnding::Lost,
         id: dekopon_process::JobId::new(1),
         agent: route(model_config()).agent,
         ended: SystemTime::now(),

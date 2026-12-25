@@ -118,7 +118,7 @@ fn as_job(message: &mut InboundMessage) {
     message.message_id = MessageId::Job {
         withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&journal_route(), message),
-        receipt: None,
+        ending: crate::jobs::JobEnding::Lost,
         id: dekopon_process::JobId::new(1),
         agent: "reviewer".parse().unwrap(),
         ended: SystemTime::now(),

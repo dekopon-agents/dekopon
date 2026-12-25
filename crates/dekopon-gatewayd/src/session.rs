@@ -52,7 +52,7 @@ use crate::{
         SealedConversation, Seed, Window,
     },
     gateway::quiet::Activity,
-    jobs::{JobContext, TurnQuestions},
+    jobs::{JobContext, JobEnding, TurnQuestions},
     journal::{self, Journal},
     left_work::{TurnWork, WorkScope},
     memory::{
@@ -3376,9 +3376,12 @@ impl SessionSteers {
                     }
                     self.tracking.absorb(notice.tracking);
                     self.raw_texts.lock().push(TakenSteer::Notice);
-                    shown.push(if let MessageId::Job { receipt, .. } = &notice.message_id {
-                        if let Some(receipt) = receipt {
-                            self.spools.notice(&receipt.result.output.receipt);
+                    shown.push(if let MessageId::Job { ending, .. } = &notice.message_id {
+                        match ending {
+                            JobEnding::Finished(job) => {
+                                self.spools.notice(&job.result.output.receipt);
+                            }
+                            JobEnding::Lost | JobEnding::CutByRestart => {}
                         }
                         Shown::expecting_reply(notice.text)
                     } else {
@@ -3711,7 +3714,22 @@ async fn session_turn(
             .job_invitation()
             .map(|(key, id)| (key.to_owned(), id)),
     };
-    let invitation = if let Some((key, id)) = invited {
+    let mut sealed = sealed_conversation(
+        runner,
+        &seal_key,
+        route
+            .memory
+            .window()
+            .map_or(crate::config::DEFAULT_FORGET_AFTER, |window| {
+                window.forget_after
+            }),
+    )
+    .await;
+    let mut promised = promised_in_closed_thread(message, sealed);
+    // The seal ended the follow, and a job started under it is still owed its line.
+    let invitation = if promised.is_none()
+        && let Some((key, id)) = invited
+    {
         let Some(invitation) = follow.and_then(|table| table.running_invitation(key, id)) else {
             tracing::info!(
                 audit.event = "gateway.follow",
@@ -3726,18 +3744,7 @@ async fn session_turn(
     } else {
         None
     };
-    let mut sealed = sealed_conversation(
-        runner,
-        &seal_key,
-        route
-            .memory
-            .window()
-            .map_or(crate::config::DEFAULT_FORGET_AFTER, |window| {
-                window.forget_after
-            }),
-    )
-    .await;
-    if reject_sealed_thread(runner, message, driver, sealed).await {
+    if promised.is_none() && reject_sealed_thread(runner, message, driver, sealed).await {
         return MessageOutcome::Sealed.into();
     }
     let leg = match connect(runner, route, message).await {
@@ -3985,7 +3992,8 @@ async fn session_turn(
                 }),
         )
         .await;
-        if reject_sealed_thread(runner, message, driver, sealed).await {
+        promised = promised.or_else(|| promised_in_closed_thread(message, sealed));
+        if promised.is_none() && reject_sealed_thread(runner, message, driver, sealed).await {
             return MessageOutcome::Sealed.into();
         }
     }
@@ -4032,8 +4040,15 @@ async fn session_turn(
     }
     if let Some(text) = message.message_id.owed_post() {
         return Ended {
-            delivery: post_failure(driver, message, text).await,
+            delivery: post_owed(driver, message, text, MessageOutcome::Failed).await,
             ..MessageOutcome::Failed.into()
+        };
+    }
+    if let Some(text) = promised {
+        record_sealed();
+        return Ended {
+            delivery: post_owed(driver, message, &text, MessageOutcome::Sealed).await,
+            ..MessageOutcome::Sealed.into()
         };
     }
     let mapped_participants = !shared_room
@@ -4373,7 +4388,8 @@ async fn session_turn(
         asset::InventoryUsage::default(),
     ));
     let job = if let MessageId::Job {
-        receipt: Some(job), ..
+        ending: JobEnding::Finished(job),
+        ..
     } = &message.message_id
     {
         deferred.spools.notice(&job.result.output.receipt);
@@ -6209,6 +6225,27 @@ async fn session_turn(
     }
 }
 
+fn record_sealed() {
+    tracing::info!(
+        event = "gateway_session_rejected",
+        reason = "sealed",
+        "gateway.session.rejected"
+    );
+}
+
+fn promised_in_closed_thread(
+    message: &InboundMessage,
+    sealed: Option<SealedConversation>,
+) -> Option<String> {
+    sealed?;
+    match message.conversation.kind {
+        ConversationKind::Thread => message.message_id.promised(),
+        ConversationKind::DirectMessage
+        | ConversationKind::GroupDirectMessage
+        | ConversationKind::Channel => None,
+    }
+}
+
 async fn reject_sealed_thread(
     runner: &SessionRunner,
     message: &InboundMessage,
@@ -6222,11 +6259,7 @@ async fn reject_sealed_thread(
     match message.conversation.kind {
         ConversationKind::Thread if sealed.is_some() => {
             revoke_thread_ownership(runner, message).await;
-            tracing::info!(
-                event = "gateway_session_rejected",
-                reason = "sealed",
-                "gateway.session.rejected"
-            );
+            record_sealed();
             if !matches!(message.message_id, MessageId::Follow(..))
                 && !crate::wake::space_wake(message)
                 && !message
@@ -6884,14 +6917,15 @@ async fn post(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str
     Delivery::of(result)
 }
 
-async fn post_failure(
+async fn post_owed(
     driver: &Arc<dyn ChatDriver>,
     message: &InboundMessage,
     text: &str,
+    outcome: MessageOutcome,
 ) -> DeliveryDisposition {
     let posted = post(driver, message, text).await;
     if posted == Delivery::Delivered {
-        reply_delivered(MessageOutcome::Failed);
+        reply_delivered(outcome);
     }
     if posted.may_have_landed() {
         DeliveryDisposition::Handled

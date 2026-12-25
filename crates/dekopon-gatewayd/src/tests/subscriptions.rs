@@ -602,11 +602,12 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
 }
 
 #[tokio::test]
-async fn busy_and_sealed_subscription_wakes_remain_audited_without_slack_http_calls() {
+async fn a_busy_subscription_wake_posts_nothing_a_sealed_one_posts_its_news_and_both_are_audited() {
     for sealed in [false, true] {
         let (capture, _guard) = capture_spans();
         let directory = temporary();
-        let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+        let (broker, _observed) =
+            host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
         let models = ModelScript::new([]);
         let running = runner(broker, Arc::clone(&models), 1);
         let http = spawn_http_mock(slack_handler(Vec::new()));
@@ -638,7 +639,14 @@ async fn busy_and_sealed_subscription_wakes_remain_audited_without_slack_http_ca
         run_session(running, bound, message, transport.driver()).await;
         drop(held);
         assert_eq!(models.requests(), 0);
-        assert!(http.calls().is_empty());
+        let posted: Vec<_> = http
+            .calls()
+            .iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .map(|(_, body)| serde_json::from_str::<Value>(body).unwrap()["text"].clone())
+            .collect();
+        let told = format!("Reminder: review\n\n{}", crate::wake::CLOSED_THREAD);
+        assert_eq!(posted, if sealed { vec![told] } else { Vec::new() });
         assert_eq!(
             capture
                 .events_where(

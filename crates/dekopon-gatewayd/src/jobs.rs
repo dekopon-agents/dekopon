@@ -1568,6 +1568,26 @@ pub(crate) struct JobNotice {
     pub metadata: usize,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum JobEnding {
+    Finished(JobNotice),
+    Lost,
+    CutByRestart,
+}
+
+impl JobEnding {
+    pub(crate) fn in_closed_thread(&self, id: JobId) -> String {
+        let how = match self {
+            Self::Finished(job) => format!("has ended (exit {})", job.result.exit),
+            Self::Lost => "has ended, but a restart lost how".to_owned(),
+            Self::CutByRestart => "was cut by a restart. Some of it may have happened".to_owned(),
+        };
+        format!(
+            "Job {id}, started in this thread, {how}. This thread is closed and its output can't be read from another one, so ask for the work again in a new thread."
+        )
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Withdrawal {
     handle: CancelHandle,
@@ -1649,8 +1669,8 @@ impl FinishedJob {
         let mut message = self
             .anchor
             .job_inbound(self.id, self.body.clone(), self.trace);
-        if let MessageId::Job { receipt, ended, .. } = &mut message.message_id {
-            *receipt = Some(self.receipt.clone());
+        if let MessageId::Job { ending, ended, .. } = &mut message.message_id {
+            *ending = JobEnding::Finished(self.receipt.clone());
             // A room knows a notice offered again by this time.
             *ended = self.ended;
         }
