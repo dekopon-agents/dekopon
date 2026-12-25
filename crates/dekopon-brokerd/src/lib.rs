@@ -16,6 +16,7 @@ const EGRESS_USER_AGENT: &str = concat!("dekopon-brokerd/", env!("CARGO_PKG_VERS
 const BROKER_PRINCIPAL: &str = "dekopon-broker";
 const RECONCILIATION_OWNER: &str = "dekopon-gatewayd";
 mod config;
+mod decode_refusal;
 mod github_app;
 mod lock_watch;
 #[cfg(test)]
