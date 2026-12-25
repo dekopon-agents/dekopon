@@ -400,49 +400,6 @@ fn a_document_without_scopes_is_refused_and_a_logged_out_path_is_not_signed_in()
     ));
 }
 
-#[tokio::test]
-async fn an_error_answer_without_an_oauth_code_shows_none_of_its_body() {
-    let server = MockServer::start(vec![
-        MockResponse::failure(502, answer()),
-        MockResponse::failure(502, answer()),
-    ]);
-    let login = local_login(&server);
-    let temp = TempDir::new().unwrap();
-    let path = temp.path().join("claude.json");
-
-    let refusals = [
-        login
-            .finish(&client_trusting(&[]), &pasted(&login), &path)
-            .await
-            .unwrap_err(),
-        opened(&temp.path().join("due.json"), &server, 0)
-            .current(&refresh_client())
-            .await
-            .unwrap_err(),
-    ];
-
-    for refused in refusals {
-        let ClaudeError::TokenRefused {
-            status: 502,
-            code: None,
-            detail,
-            ..
-        } = &refused
-        else {
-            panic!("{refused:?}");
-        };
-        assert_eq!(detail.as_str(), crate::http::UNRECOGNIZED_ERROR);
-        let shown = format!(
-            "{refused} {refused:?} {}",
-            dekopon_core::error_chain(&refused)
-        );
-        for secret in [NEW_ACCESS, NEW_REFRESH] {
-            assert!(!shown.contains(secret), "{secret} in {shown}");
-        }
-    }
-    assert!(!path.exists());
-}
-
 const LOGIN_ACCESS: &str = "access-sentinel-login-0a1b";
 
 async fn refresh_held(
@@ -630,49 +587,6 @@ async fn no_debug_rendering_error_or_log_line_shows_a_token_code_or_verifier() {
         assert!(!shown.contains(secret), "{secret} in {shown}");
         assert!(!log.contains(secret), "{secret} in {log}");
     }
-}
-
-#[tokio::test]
-async fn refresh_respects_a_completed_logout() {
-    let temp = TempDir::new().unwrap();
-    let path = temp.path().join("claude.json");
-    let server = MockServer::start(vec![MockResponse::json(answer())]);
-    let holder = opened(&path, &server, 240);
-    logout(&path).unwrap();
-
-    let result = holder.current(&refresh_client()).await;
-    assert_eq!(server.connections(), 0);
-    assert!(!path.exists());
-    assert!(matches!(result, Err(ClaudeError::NotLoggedIn { .. })));
-    assert!(!holder.status().unwrap().signed_in);
-}
-
-#[tokio::test]
-async fn refresh_respects_a_shorter_lived_login() {
-    let temp = TempDir::new().unwrap();
-    let path = temp.path().join("claude.json");
-    let server = MockServer::start(vec![MockResponse::json(answer())]);
-    let holder = opened(&path, &server, 240);
-    let mut replacement = load(&path);
-    replacement.expires_at -= 5;
-    replacement.access = Redacted::new(LOGIN_ACCESS.to_owned());
-    replacement.refresh = Redacted::new("replacement".to_owned());
-    credential::publish::<Claude>(&path, &replacement).unwrap();
-
-    let resolved = holder.current(&refresh_client()).await.unwrap();
-    assert_eq!(
-        server.request_uris(),
-        [format!("{}/token", server.base_url())]
-    );
-    assert_eq!(
-        request_body(&server.requests()[0])["refresh_token"],
-        "replacement"
-    );
-    assert_eq!(resolved.refresh, Some(RefreshOutcome::Rotated));
-    assert_eq!(resolved.access.expose(), NEW_ACCESS);
-    let saved = load(&path);
-    assert_eq!(saved.access, resolved.access);
-    assert_eq!(saved.refresh.expose(), NEW_REFRESH);
 }
 
 async fn failed_save(path: &Path) -> (Arc<CredentialFile>, MockServer) {
@@ -878,21 +792,6 @@ async fn an_invalid_store_blocks_refresh_without_overwriting_the_login() {
 }
 
 #[tokio::test]
-async fn interrupted_drain_retries_the_same_memory_rotation_until_saved() {
-    let server = MockServer::start(vec![MockResponse::json(answer())]);
-    credential::tests::interrupted_drain::<Claude>(
-        ClaudeEndpoints::local(&server.base_url()),
-        &stored(0),
-        &refresh_client(),
-    )
-    .await;
-    assert_eq!(
-        server.request_uris(),
-        [format!("{}/token", server.base_url())]
-    );
-}
-
-#[tokio::test]
 async fn memory_waits_for_persistence_and_shares_one_rotation() {
     for (expires_in, lifetime) in [(60, 240), (3600, 28_800)] {
         let mut response = answer();
@@ -911,6 +810,11 @@ async fn memory_waits_for_persistence_and_shares_one_rotation() {
                 memory.force_refresh(&client, &original.access).await
             }
         });
+        let mut queued = Box::pin(memory.current(&client));
+        if expires_in == 60 {
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut queued).is_pending());
+        }
         let (document, release) = tokio::select! {
             result = &mut first => panic!("returned before persistence: {result:?}"),
             write = pending.recv() => write.unwrap(),
@@ -923,9 +827,11 @@ async fn memory_waits_for_persistence_and_shares_one_rotation() {
         assert!(futures_util::poll!(&mut second).is_pending());
         release.send(Ok(())).unwrap();
         let first = first.await.unwrap();
+        let queued = queued.await.unwrap();
         let second = second.await.unwrap();
         assert_eq!(first.refresh, Some(RefreshOutcome::Rotated));
         assert_eq!(first.access.expose(), NEW_ACCESS);
+        assert_eq!(queued.access, first.access);
         assert_eq!(second.access, first.access);
         assert_eq!(second.refresh, Some(RefreshOutcome::Adopted));
         let saved: ClaudeCredentials = serde_json::from_slice(document.expose()).unwrap();

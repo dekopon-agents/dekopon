@@ -27,8 +27,7 @@ pub enum TokenParam {
     MaxCompletionTokens,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug)]
 enum OutputLimit {
     MaxTokens(NonZeroU32),
     MaxCompletionTokens(NonZeroU32),
@@ -370,21 +369,16 @@ pub(crate) fn tool_choice(tools: &[OpenAiTool<'_>]) -> Option<&'static str> {
     (!tools.is_empty()).then_some("auto")
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 struct ChatRequest<'a> {
     model: &'a str,
     messages: &'a [WireMessage<'a>],
     tools: &'a [OpenAiTool<'a>],
     tool_choice: Option<&'static str>,
-    #[serde(flatten)]
     output_limit: Option<OutputLimit>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<dekopon_core::Effort>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
 }
 

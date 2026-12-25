@@ -178,18 +178,6 @@ impl History {
     }
 
     #[must_use]
-    pub fn from_turns(
-        limits: HistoryLimits,
-        turns: impl IntoIterator<Item = ConversationTurn>,
-    ) -> Self {
-        let mut history = Self::new(limits);
-        for turn in turns {
-            history.record(turn);
-        }
-        history
-    }
-
-    #[must_use]
     pub fn limits(&self) -> HistoryLimits {
         self.limits
     }

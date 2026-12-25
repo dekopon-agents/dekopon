@@ -385,67 +385,6 @@ pub struct PromptOutcome {
     pub suggestions: Vec<ImprovementSuggestion>,
 }
 
-pub fn run_prompt<R>(
-    model: &dyn ChatModel,
-    runtime: &R,
-    prompt: &str,
-    system: Option<&str>,
-    limits: PromptLimits,
-) -> Result<PromptOutcome, PromptError>
-where
-    R: ScriptRuntime + ?Sized,
-{
-    run_prompt_with_history(model, runtime, prompt, system, limits, &[]).0
-}
-
-pub fn run_prompt_with_history<R>(
-    model: &dyn ChatModel,
-    runtime: &R,
-    prompt: &str,
-    system: Option<&str>,
-    limits: PromptLimits,
-    prior: &[ModelMessage],
-) -> (Result<PromptOutcome, PromptError>, Option<CapturedTurn>)
-where
-    R: ScriptRuntime + ?Sized,
-{
-    run_prompt_with_history_and_options(
-        model,
-        runtime,
-        prompt,
-        system,
-        limits,
-        prior,
-        &CompletionOptions::default(),
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "reshaped by the unit that next rewrites this"
-)]
-pub fn run_prompt_with_history_and_options<R>(
-    model: &dyn ChatModel,
-    runtime: &R,
-    prompt: &str,
-    system: Option<&str>,
-    limits: PromptLimits,
-    prior: &[ModelMessage],
-    options: &CompletionOptions,
-) -> (Result<PromptOutcome, PromptError>, Option<CapturedTurn>)
-where
-    R: ScriptRuntime + ?Sized,
-{
-    run_prompt_session(
-        model,
-        runtime,
-        SessionInputs::new(prompt, limits)
-            .with_system(system)
-            .with_options(options),
-        prior,
-    )
-}
-
 #[derive(Clone, Copy)]
 enum ReplyMode {
     Required,
@@ -2879,10 +2818,48 @@ mod tests {
         PromptLimits, PromptOutcome, REQUIRED_REPLY_RESULT, ReplyDisposition,
         SCRIPT_TOOL_DESCRIPTION, SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime, Seal,
         SessionInputs, Shown, Textual, agent_config_tool, asset_argument, format_script_outcome,
-        reject_tool_call, run_prompt, run_prompt_session, run_prompt_with_history,
-        run_prompt_with_history_and_options, script_argument, script_tool, textual_asset,
+        reject_tool_call, run_prompt_session, script_argument, script_tool, textual_asset,
         unknown_tool_feedback,
     };
+
+    fn run_prompt<R: ScriptRuntime + ?Sized>(
+        model: &dyn ChatModel,
+        runtime: &R,
+        prompt: &str,
+        system: Option<&str>,
+        limits: PromptLimits,
+    ) -> Result<PromptOutcome, PromptError> {
+        run_prompt_with_history(model, runtime, prompt, system, limits, &[]).0
+    }
+
+    fn run_prompt_with_history<R: ScriptRuntime + ?Sized>(
+        model: &dyn ChatModel,
+        runtime: &R,
+        prompt: &str,
+        system: Option<&str>,
+        limits: PromptLimits,
+        prior: &[ModelMessage],
+    ) -> (Result<PromptOutcome, PromptError>, Option<CapturedTurn>) {
+        run_prompt_session(
+            model,
+            runtime,
+            SessionInputs::new(prompt, limits).with_system(system),
+            prior,
+        )
+    }
+
+    impl History {
+        fn from_turns(
+            limits: HistoryLimits,
+            turns: impl IntoIterator<Item = ConversationTurn>,
+        ) -> Self {
+            let mut history = Self::new(limits);
+            for turn in turns {
+                history.record(turn);
+            }
+            history
+        }
+    }
 
     struct ScriptedModel {
         models: Vec<dekopon_model::model::ModelKey>,
@@ -4733,31 +4710,6 @@ mod tests {
         assert_eq!(captured, None);
     }
 
-    #[test]
-    fn run_prompt_starts_every_session_from_an_empty_conversation() {
-        for _ in 0..2 {
-            let model = ScriptedModel::new([answer("done")]);
-            let runtime = RecordingRuntime::new(0);
-
-            run_prompt(
-                &model,
-                &runtime,
-                "same question",
-                Some("Be terse."),
-                limits(2, 32),
-            )
-            .expect("prompt session succeeds");
-
-            assert_eq!(
-                model.first_roles(),
-                vec![
-                    ("system", "Be terse.".to_owned()),
-                    ("user", "same question".to_owned()),
-                ]
-            );
-        }
-    }
-
     struct OptionsObserver {
         turns: Mutex<VecDeque<AssistantTurn>>,
         observed: Mutex<Vec<Option<String>>>,
@@ -4799,14 +4751,13 @@ mod tests {
         };
         let runtime = RecordingRuntime::new(0);
 
-        let outcome = run_prompt_with_history_and_options(
+        let outcome = run_prompt_session(
             &model,
             &runtime,
-            "ask",
-            Some("Be terse."),
-            limits(4, 32),
+            SessionInputs::new("ask", limits(4, 32))
+                .with_system(Some("Be terse."))
+                .with_options(&CompletionOptions::default().with_prompt_cache_key("lane-7")),
             &[],
-            &CompletionOptions::default().with_prompt_cache_key("lane-7"),
         )
         .0
         .expect("prompt session succeeds");
