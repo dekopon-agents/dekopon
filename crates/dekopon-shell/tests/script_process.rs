@@ -161,6 +161,13 @@ impl CapabilityInvoker for Provider {
                 let _reader_may_be_gone = stdout.write_all(&child.output);
                 CapabilityCallResult::Succeeded
             }
+            "fs" => {
+                let path = call.argv.last().unwrap().to_string();
+                assert_eq!(path, "notes.md");
+                let mut stdout = UnixStream::from(streams.stdout);
+                stdout.write_all(b"old\n").unwrap();
+                CapabilityCallResult::Succeeded
+            }
             "huge" => CapabilityCallResult::SucceededWithStderr("e".repeat(3 << 20)),
             _ => return dekopon_shell::render_run(call, None, streams),
         };
@@ -742,6 +749,14 @@ fn a_job_and_its_providers_script_are_one_process_killed_if_it_ignores_a_stop() 
         );
         assert!(took >= Duration::from_secs(1), "{took:?}");
     });
+}
+
+#[test]
+fn an_append_in_a_jobs_own_process_starts_from_the_workspace_files_text() {
+    let (provider, job, tree) = job_of("{ echo new >> notes.md; cat notes.md; }");
+    let outcome = job.run(&provider, &tree);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(outcome.output.render(), "old\nnew");
 }
 
 #[test]

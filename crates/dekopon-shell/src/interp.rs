@@ -2557,7 +2557,9 @@ impl<'a> Evaluator<'a> {
                 return self.failed(failure);
             }
         };
-        self.open_buffers(&[&stdout, &stderr]);
+        if let Err(failure) = self.open_buffers(&[&stdout, &stderr]) {
+            return self.failed(failure);
+        }
         let capturing = stderr != Sink::Diagnostics;
         if capturing {
             self.stderr_capture.push(self.capture_stderr(&stderr));
@@ -2723,7 +2725,10 @@ impl<'a> Evaluator<'a> {
             }
         };
 
-        self.open_buffers(&[&stdout, &stderr]);
+        if let Err(failure) = self.open_buffers(&[&stdout, &stderr]) {
+            self.restore_all(restore);
+            return self.failed(failure);
+        }
         if argv.is_empty() {
             return Ok(Executed::Result(CommandResult::status(substitution_status)));
         }
@@ -2784,18 +2789,19 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn open_buffers(&mut self, sinks: &[&Sink]) {
+    fn open_buffers(&mut self, sinks: &[&Sink]) -> Result<(), CommandFailure> {
         for sink in sinks {
             if let Sink::Buffer { name, append } = sink {
-                let change = match (*append, self.buffers.contains_key(name)) {
+                let (change, bytes) = match (*append, self.buffers.contains_key(name)) {
                     (true, true) => continue,
-                    (true, false) => Change::Created,
-                    (false, _) => Change::Replaced,
+                    (true, false) => (Change::Created, self.file_to_append(name)?),
+                    (false, _) => (Change::Replaced, CapturedBytes::default()),
                 };
-                Arc::make_mut(&mut self.buffers).insert(name.clone(), CapturedBytes::default());
+                Arc::make_mut(&mut self.buffers).insert(name.clone(), bytes);
                 self.jobs.written.mark_command(name, change);
             }
         }
+        Ok(())
     }
 
     fn resolve_redirects(
