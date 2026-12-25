@@ -471,6 +471,17 @@ async fn an_unusable_secret_is_named_by_the_check_the_boot_log_and_the_failed_ca
         );
     }
     let log = fixture.log();
+    let absent = UNUSABLE[0].drn;
+    let absent_file = fixture.path(Fixture::name(absent));
+    assert!(
+        log.lines().any(|line| {
+            line.contains("secret_source_resolution_failed")
+                && line.contains(absent)
+                && line.contains(&format!("could not read {}", absent_file.display()))
+                && line.contains("No such file or directory")
+        }),
+        "{log}"
+    );
     for seen in [&checked, &log, &results.concat()] {
         assert!(!seen.contains(FIXTURE), "{seen}");
     }
