@@ -522,7 +522,7 @@ impl StageOut {
                 capture.values.push(result);
             }
         } else if !captured {
-            push_lossy_bytes(evaluator.output, &self.pending[..complete]);
+            evaluator.output.capture(&self.pending[..complete]);
         }
         self.pending.drain(..complete);
         Ok(true)
@@ -592,7 +592,7 @@ impl StageOut {
                         capture.push_bytes(&self.pending);
                         capture.truncated |= self.truncated;
                     } else {
-                        push_lossy_bytes(&mut evaluator.output, &self.pending);
+                        evaluator.output.capture(&self.pending);
                         if self.truncated {
                             evaluator
                                 .output
@@ -613,7 +613,7 @@ impl StageOut {
         {
             match self.destination {
                 Destination::Capture => return Err(invalid_utf8()),
-                Destination::Terminal => push_lossy_bytes(&mut evaluator.output, &self.pending),
+                Destination::Terminal => evaluator.output.capture(&self.pending),
                 Destination::Discard
                 | Destination::Diagnostics
                 | Destination::Buffer(..)

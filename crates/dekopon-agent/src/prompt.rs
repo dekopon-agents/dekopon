@@ -5532,25 +5532,6 @@ mod tests {
             serde_json::from_str::<Value>(&listed.output).expect("cap --list prints a JSON array"),
             json!(["broken.thing", "locked.door", "posts.get"])
         );
-
-        let truncated = dekopon_shell::Interpreter::new(
-            dekopon_process::Limits {
-                max_output_lines: 4,
-                ..dekopon_process::Limits::default()
-            },
-            dekopon_test_support::shell_threads(),
-        )
-        .run(
-            "for i in 1 2 3 4 5 6 7 8 9 10; do echo $i; done",
-            &OutcomeCapabilities,
-        );
-        assert!(truncated.truncated, "{truncated:?}");
-        assert!(
-            truncated.output.contains("6 of 10 lines omitted"),
-            "{truncated:?}"
-        );
-        assert!(truncated.output.starts_with("1\n"), "{truncated:?}");
-        assert!(truncated.output.ends_with("10"), "{truncated:?}");
     }
 
     #[test]

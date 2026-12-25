@@ -64,7 +64,7 @@ impl CapabilityInvoker for Provider {
 
 fn shell() -> Interpreter {
     let _already_set =
-        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-script-process").into());
     Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
 }
 

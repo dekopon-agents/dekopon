@@ -807,9 +807,26 @@ async fn an_empty_surface_says_what_the_broker_accepted() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refused_shell_command_is_written_in_full_into_the_transcript() {
-    let (_directory, client) = fake_broker(vec![empty_surface_frame(), refusal_frame()]);
+fn surface_frame() -> Value {
+    let capability = json!({
+        "provider": "probe",
+        "capability": {
+            "id": "probe.read",
+            "description": "read bytes",
+            "effect": "read-only",
+            "risk": "Low",
+            "inputSchema": {"type": "object"},
+        },
+    });
+    serde_json::to_value(dekopon_broker_protocol::ResponseEnvelope::capabilities(
+        vec![serde_json::from_value(capability).unwrap()],
+        Vec::new(),
+        std::collections::BTreeMap::new(),
+    ))
+    .unwrap()
+}
+
+async fn entered(client: &BrokerClient) -> App {
     let mut app = console();
     let leg = crate::session::open_agent(
         client.clone(),
@@ -826,6 +843,63 @@ async fn a_refused_shell_command_is_written_in_full_into_the_transcript() {
     app.assets = Some(std::sync::Arc::new(
         crate::session::assets::ConsoleAssets::default(),
     ));
+    app
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn five_thousand_lines_are_shown_as_a_chat_with_the_default_style_shows_them() {
+    let shown = async |script: &str| {
+        let (_directory, client) = fake_broker(vec![empty_surface_frame(), surface_frame()]);
+        let mut app = entered(&client).await;
+        let mut options = ConsoleOptions::new(
+            app.subject.parse().unwrap(),
+            dekopon_test_support::shell_threads(),
+        );
+        let mut running = None;
+        dispatch(
+            &mut app,
+            Action::Shell(script.into()),
+            &client,
+            &mut options,
+            &mut running,
+            &StopFlag::default(),
+        )
+        .await;
+        let mut turn = running.expect("the script started");
+        turn.handle.await.unwrap().unwrap();
+        let entry = turn.events.recv().await.unwrap();
+        assert_eq!(entry.exit_code, Some(0), "{}", entry.output);
+        entry.output
+    };
+    let lines = |width: usize| {
+        (1..=5_000)
+            .map(|line| format!("{line:0width$}\n"))
+            .collect::<String>()
+    };
+
+    assert_eq!(
+        shown("awk 'BEGIN { for (i = 1; i <= 5000; i++) print i }'").await,
+        lines(0).trim_end()
+    );
+
+    let long = lines(9);
+    assert_eq!(
+        shown(r#"awk 'BEGIN { for (i = 1; i <= 5000; i++) printf "%09d\n", i }'"#).await,
+        format!(
+            "Warning: truncated output (original token count: 12500)\nTotal output lines: 5000\n\
+             {}…2500 tokens truncated…\n{}\n\
+             [incomplete: 50,000 bytes, 5,000 lines; not kept: this conversation has no workspace; \
+             for a read, the missing part comes back by running it again through grep, head or tail]",
+            &long[..20_000],
+            long[30_000..].trim_end(),
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_shell_command_is_written_in_full_into_the_transcript() {
+    let (_directory, client) = fake_broker(vec![empty_surface_frame(), refusal_frame()]);
+    let mut app = entered(&client).await;
     let mut options = ConsoleOptions::new(
         app.subject.parse().unwrap(),
         dekopon_test_support::shell_threads(),

@@ -609,7 +609,7 @@ impl CapturedBytes {
             capture.push_bytes(&self.prefix);
             capture.omitted.append(self.omitted);
         } else {
-            push_lossy_bytes(output, &self.prefix);
+            output.capture(&self.prefix);
             output.omitted(self.omitted);
         }
     }
@@ -913,7 +913,7 @@ fn evaluate_job(
         Execution::Foreground(depth, local) => (
             depth.fork(),
             Arc::clone(local),
-            OutputBuffer::for_job(&limits, progress),
+            OutputBuffer::for_job(progress),
         ),
     };
     let Variables {
@@ -1166,7 +1166,7 @@ pub(crate) fn fatal_message(fatal: &FatalError) -> String {
         }
         FatalError::OutOfMemory => format!(
             "dekopon-shell: the script needed more than {} MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.",
-            crate::jq_worker::MEMORY_HEADROOM >> 20
+            crate::script_process::MEMORY_HEADROOM >> 20
         ),
         FatalError::Process(error) => format!("dekopon-shell: {error}"),
         FatalError::Unsupported(reason) | FatalError::Assertion(reason) => {
@@ -1907,7 +1907,6 @@ impl<'a> Evaluator<'a> {
             });
             record_compound_outcome(compound_span.as_ref(), &executed);
             drop(_entered_compound);
-            last_trace.pause();
             let diagnostics = (!producers.is_empty())
                 .then(|| self.stderr_capture.pop())
                 .flatten()
@@ -1983,7 +1982,6 @@ impl<'a> Evaluator<'a> {
         if pipeline.negated {
             status = invert(status);
         }
-        last_trace.resume();
         self.emit(last)?;
         drop(last_trace);
         Ok((status, None))
@@ -5047,25 +5045,7 @@ fn push_diagnostic_bytes(bytes: &[u8], captures: &mut [StderrCapture], output: &
     if let Some(capture) = captures.last_mut() {
         capture.push_bytes(bytes);
     } else {
-        push_lossy_bytes(output, bytes);
-    }
-}
-
-pub(crate) fn push_lossy_bytes(output: &mut OutputBuffer, bytes: &[u8]) {
-    if output.capture(bytes) {
-        return;
-    }
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let end = bytes.len().min(offset + 4096);
-        let complete = lossy_complete_prefix(&bytes[offset..end]);
-        let length = if complete == 0 {
-            bytes.len().min(offset + 4) - offset
-        } else {
-            complete
-        };
-        output.show_fragment(&String::from_utf8_lossy(&bytes[offset..offset + length]));
-        offset += length;
+        output.capture(bytes);
     }
 }
 
