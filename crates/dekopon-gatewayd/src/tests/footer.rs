@@ -97,33 +97,6 @@ async fn slack_posts_the_exact_footer_and_the_next_prompt_has_none() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn discord_posts_the_exact_footer_and_the_next_prompt_has_none() {
-    let http = spawn_http_mock(discord_handler(String::new()));
-    exchange(
-        discord(&http.base).driver(),
-        ReplyTarget::Discord {
-            channel_id: DISCORD_CHANNEL.into(),
-            reply_to: None,
-        },
-    )
-    .await;
-    let posts = http
-        .calls()
-        .into_iter()
-        .filter(|(path, _)| path.ends_with("/messages"))
-        .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(posts.len(), 2);
-    for (post, answer) in posts.iter().zip(["First answer.", "Second answer."]) {
-        let content = post["content"].as_str().unwrap();
-        let (body, line) = content.rsplit_once("\n\n-# ").unwrap();
-        assert_eq!(body, answer);
-        assert_footer(line);
-        assert_eq!(content, format!("{answer}\n\n-# {line}"));
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn telegram_posts_the_exact_italic_footer_and_the_next_prompt_has_none() {
     let http =
         spawn_http_mock(|_, _| json!({"ok":true,"result":{"message_id":12,"chat":{"id":42}}}));

@@ -1,3 +1,4 @@
+use super::in_place::Interpreter;
 use super::*;
 use dekopon_process::{JobId, JobSummary};
 use parking_lot::Mutex;
@@ -13,7 +14,7 @@ impl CapabilityInvoker for Commands {
         vec!["asset".to_owned()]
     }
     fn command_word_help(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([("asset".to_owned(), "cached help\n".to_owned())])
+        BTreeMap::from([("asset".to_owned(), "shared page\n".to_owned())])
     }
     fn run(&self, call: RunCall, streams: Streams, _: &TreeContext) -> RunResult {
         self.0.lock().push(call.argv);
@@ -71,19 +72,13 @@ fn a_builtin_names_asset_cat_for_a_reference_operand() {
 }
 
 #[test]
-fn a_literal_help_sends_no_frame() {
+fn a_typed_help_asks_the_provider_and_never_prints_the_shared_page() {
     let commands = Commands::default();
-    let outcome = Interpreter::new(
-        Limits {
-            max_capability_calls: 0,
-            ..Limits::default()
-        },
-        crate::test_threads(),
-    )
-    .run("asset --help", &commands);
-    assert_eq!(outcome.exit_code.get(), 0);
-    assert_eq!(outcome.output, "cached help");
-    assert!(commands.0.lock().is_empty());
+    let outcome =
+        Interpreter::new(Limits::default(), crate::test_threads()).run("asset --help", &commands);
+    assert_eq!(outcome.output, "");
+    assert_eq!(outcome.capability_calls, 0);
+    assert_eq!(*commands.0.lock(), [vec![Arg::Text("--help".to_owned())]]);
 }
 
 #[test]

@@ -1,11 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
-use dekopon_agent::prompt::PromptLimits;
-use dekopon_broker_protocol::{Conversation, ConversationKind, ConversationMatch};
+use dekopon_agent::{meta::ReactionsView, prompt::PromptLimits};
+use dekopon_broker_protocol::{
+    ChatTransportKind, Conversation, ConversationKind, ConversationMatch,
+};
 use dekopon_config::{LocalCatalog, Skill};
 use dekopon_core::{
     AgentId, Subject,
@@ -18,6 +20,7 @@ use crate::{
         GithubEvent, GithubRunsWithoutPullRequest, MemoryKnobs, MemoryPolicy, ModelConfig,
         ResolvedConfig, ResolvedLiveness, ResolvedRoute, Steering, render_problems,
     },
+    follow::FollowTable,
     progress::ProgressDetail,
     transport::{InboundMessage, github::repository_conversation},
     wake::Anchor,
@@ -110,6 +113,31 @@ impl BoundRoute {
 
     pub(crate) fn supports_follow(&self, conversation: &Conversation) -> bool {
         self.follow && conversation.kind != dekopon_broker_protocol::ConversationKind::DirectMessage
+    }
+
+    pub(crate) fn reactions(
+        &self,
+        transport: ChatTransportKind,
+        conversation: &Conversation,
+        follows: Option<&Arc<FollowTable>>,
+    ) -> Option<ReactionsView> {
+        if transport != ChatTransportKind::Slack {
+            return None;
+        }
+        let following = self.supports_follow(conversation)
+            && follows.is_some_and(|table| {
+                table
+                    .ticket(&self.follow_key(conversation), SystemTime::now())
+                    .invitation()
+                    .is_some()
+            });
+        Some(ReactionsView {
+            thumbs_up: self
+                .wake_on_thumbs_up
+                .then_some("wakes me to look at that answer again"),
+            heart_or_fire: "saved as a rating",
+            thumbs_down: following.then_some("I leave this chat"),
+        })
     }
 
     pub(crate) fn session_thread<'a>(&self, conversation: &'a Conversation) -> Option<&'a str> {

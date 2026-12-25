@@ -52,20 +52,19 @@ pub(crate) fn active_routes(config: &crate::ResolvedConfig) -> RoutingTable {
     RoutingTable::bind(config, &LocalCatalog::load(&config.catalog_path).unwrap()).unwrap()
 }
 
+pub(crate) fn settings_sources(path: &Path) -> Result<config::SourceSnapshot, ConfigError> {
+    config::InProcess::default()
+        .reader(crate::current_uid())
+        .settings(path)
+}
+
 pub(crate) async fn gateway_sources(config: &crate::ResolvedConfig) -> config::GatewaySources {
-    let catalog = LocalCatalog::load(&config.catalog_path).unwrap();
+    let mut reader = config::InProcess::default().reader(crate::current_uid());
+    LocalCatalog::load_with(&config.catalog_path, &mut reader).unwrap();
     config::GatewaySources {
         ca_bundles: config.ca_sources.clone(),
-        config: config::source_snapshot(&config.source, None, crate::current_uid())
-            .await
-            .unwrap(),
-        catalog: config::source_snapshot(
-            &config.catalog_path,
-            Some(&catalog),
-            crate::current_uid(),
-        )
-        .await
-        .unwrap(),
+        catalog: reader.take(),
+        config: settings_sources(&config.source).unwrap(),
     }
 }
 

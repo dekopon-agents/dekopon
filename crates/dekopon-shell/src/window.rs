@@ -2,6 +2,7 @@ use dekopon_core::{
     MAX_SPOOLED_OUTPUT_BYTES,
     tool_output::{Amounts, Form, Strategy, Unit},
 };
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub(crate) fn ceiling(limits: &Amounts) -> usize {
@@ -12,7 +13,7 @@ pub(crate) fn ceiling(limits: &Amounts) -> usize {
     usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Counts {
     pub bytes: u64,
     pub chars: u64,
@@ -187,7 +188,7 @@ impl Side {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Window {
     strategy: Arc<Strategy>,
     total: Counts,

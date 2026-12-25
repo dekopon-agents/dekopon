@@ -1749,15 +1749,7 @@ impl JobContext {
         broker: ResolvedBroker,
         limits: ShellLimits,
     ) -> Self {
-        let participant_delivery = match &message.message_id {
-            MessageId::Native(id) | MessageId::QuestionAnswer(id) | MessageId::Follow(id, _) => {
-                crate::session::delivery_identity(message, id, &anchor.claim(Trigger::Job))
-            }
-            MessageId::Job { .. }
-            | MessageId::Subagent { .. }
-            | MessageId::Wake { .. }
-            | MessageId::Github(_) => None,
-        };
+        let participant_delivery = message.message_id.native_id().map(DeliveryIdentity::new);
         Self {
             jobs,
             owner: JobOwner::of(message),
@@ -2182,6 +2174,7 @@ impl JobControl for JobContext {
             free,
             maximum: self.jobs.maximum,
             runtime,
+            calls_left: tree.calls().left(),
         }
     }
 
@@ -2417,6 +2410,7 @@ pub(crate) mod tests {
                     route,
                 ))),
             );
+            dekopon_test_support::supply_worker();
             let threads = dekopon_process::ShellThreads::new(8, tokio::runtime::Handle::current());
             let turn = tokio::task::spawn_blocking(move || {
                 tracing::dispatcher::with_default(&dispatch, || {
@@ -2491,10 +2485,7 @@ pub(crate) mod tests {
         assert_eq!(chat.participant.as_deref(), Some("p2"));
         assert_eq!(
             chat.delivery,
-            Some(DeliveryIdentity::Slack {
-                channel: "second".to_owned(),
-                timestamp: "1700000000.000200".to_owned(),
-            })
+            Some(DeliveryIdentity::new("1700000000.000200"))
         );
         let answer = job
             .fixture

@@ -359,6 +359,43 @@ async fn in_bound_prefix_that_over_promises_fails_instead_of_decoding_a_short_fr
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_descriptor_waits_for_room_when_its_reader_is_behind() {
+    use std::os::fd::AsFd as _;
+    use tokio::io::AsyncReadExt as _;
+
+    let (full, _reader) = tokio::net::UnixStream::pair().expect("socketpair");
+    let mut capacity = 0;
+    while full.try_write(&[0]).is_ok() {
+        capacity += 1;
+    }
+    for room in [1, 8, 15, 16, 32] {
+        let (writer, reader) = tokio::net::UnixStream::pair().expect("socketpair");
+        let backlog = capacity - room;
+        for _ in 0..backlog {
+            writer.try_write(&[0]).expect("a backlog that leaves room");
+        }
+        let mut reader = super::DescriptorStream::new(reader);
+        let sent = writer.as_fd().try_clone_to_owned().expect("a descriptor");
+        let mut writer = super::DescriptorStream::new(writer);
+        let descriptors = [sent.as_fd()];
+        let write = writer.write_frame(&"frame", &descriptors, FrameLimits::default());
+        let read = async {
+            tokio::task::yield_now().await;
+            reader
+                .read_exact(&mut vec![0; backlog])
+                .await
+                .expect("read the backlog");
+            reader.read_frame::<String>(FrameLimits::default()).await
+        };
+        let (written, read) = tokio::join!(write, read);
+        written.unwrap_or_else(|error| panic!("{room} bytes free: {error:?}"));
+        let (frame, received) = read.expect("read the frame");
+        assert_eq!((frame.as_str(), received.len()), ("frame", 1));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_completed_request_can_wait_for_peer_disconnection() {
     let (peer, server) = tokio::net::UnixStream::pair().expect("socketpair");
     let watcher = super::DescriptorStream::new(server);
@@ -1545,321 +1582,37 @@ fn a_selector_matches_kind_container_and_id_and_a_channel_carries_its_threads() 
 }
 
 #[test]
-#[expect(clippy::too_many_lines, reason = "one long test scenario")]
-fn delivery_identities_are_typed_canonical_and_bound_to_scope() {
-    assert_eq!(ChatTransportKind::Fauxlack.to_string(), "fauxlack");
-    assert_eq!(
-        serde_json::to_value(ChatTransportKind::Fauxlack).unwrap(),
-        json!("fauxlack")
-    );
-    assert_eq!(
-        serde_json::from_value::<ChatTransportKind>(json!("fauxlack")).unwrap(),
-        ChatTransportKind::Fauxlack
-    );
-    let fauxlack = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "chat".parse().unwrap(),
-        kind: ChatTransportKind::Fauxlack,
-        conversation: conversation(ConversationKind::Channel, Some("acme"), "cteam", Some("m1")),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    let delivery = DeliveryIdentity::Fauxlack {
-        channel: "cteam".into(),
-        message: "m2".into(),
-    };
-    assert!(delivery.is_canonical_for(&fauxlack));
-    let wire = json!({"kind": "fauxlack", "channel": "cteam", "message": "m2"});
-    assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
-    assert_eq!(
-        serde_json::from_value::<DeliveryIdentity>(wire).unwrap(),
-        delivery
-    );
-    for (channel, message) in [
-        ("cother", "m2"),
-        ("cteam", "m0"),
-        ("cteam", "m02"),
-        ("cteam", "2"),
-        ("cteam", "m18446744073709551616"),
-    ] {
-        assert!(
-            !DeliveryIdentity::Fauxlack {
-                channel: channel.into(),
-                message: message.into()
-            }
-            .is_canonical_for(&fauxlack)
-        );
-    }
-    assert!(
-        !DeliveryIdentity::Slack {
-            channel: "cteam".into(),
-            timestamp: "1712345678.000100".into()
-        }
-        .is_canonical_for(&fauxlack)
-    );
-    assert!(!delivery.is_canonical_for(&ChatScopeClaim {
-        level: None,
-        kind: ChatTransportKind::Slack,
-        ..fauxlack
-    }));
-    let slack = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "scientist-slack".parse().expect("transport"),
-        kind: ChatTransportKind::Slack,
-        conversation: conversation(
-            ConversationKind::Channel,
-            Some("t0123abc"),
-            "c0123abc",
-            Some("1712345678.000100"),
-        ),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    assert!(
-        DeliveryIdentity::Slack {
-            channel: "c0123abc".to_owned(),
-            timestamp: "1712345678.000101".to_owned(),
-        }
-        .is_canonical_for(&slack)
-    );
-    for timestamp in ["01712345678.000101", "1712345678.1", "171234567.000101"] {
-        assert!(
-            !DeliveryIdentity::Slack {
-                channel: "c0123abc".to_owned(),
-                timestamp: timestamp.to_owned(),
-            }
-            .is_canonical_for(&slack)
-        );
-    }
-    assert!(
-        !DeliveryIdentity::Discord {
-            channel: "123".to_owned(),
-            message: "456".to_owned(),
-        }
-        .is_canonical_for(&slack)
-    );
-
-    let discord = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "discord".parse().expect("transport"),
-        kind: ChatTransportKind::Discord,
-        conversation: conversation(ConversationKind::Channel, Some("999"), "123", None),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    let discord_thread = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "discord".parse().expect("transport"),
-        kind: ChatTransportKind::Discord,
-        conversation: conversation(ConversationKind::Thread, Some("999"), "123", Some("456")),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    assert!(
-        DeliveryIdentity::Discord {
-            channel: "456".to_owned(),
-            message: "789".to_owned(),
-        }
-        .is_canonical_for(&discord_thread)
-    );
-    assert!(
-        !DeliveryIdentity::Discord {
-            channel: "123".to_owned(),
-            message: "789".to_owned(),
-        }
-        .is_canonical_for(&discord_thread)
-    );
-    for (channel, message) in [("0123", "456"), ("123", "0"), ("123", "0456")] {
-        assert!(
-            !DeliveryIdentity::Discord {
-                channel: channel.to_owned(),
-                message: message.to_owned(),
-            }
-            .is_canonical_for(&discord)
-        );
-    }
-
-    let telegram = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "tg".parse().expect("transport"),
-        kind: ChatTransportKind::Telegram,
-        conversation: conversation(ConversationKind::Thread, None, "-1001", Some("42")),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    assert!(
-        DeliveryIdentity::Telegram {
-            chat: "-1001".to_owned(),
-            topic: Some("42".to_owned()),
-            message: "7".to_owned(),
-        }
-        .is_canonical_for(&telegram)
-    );
-    assert!(
-        !DeliveryIdentity::Telegram {
-            chat: "-1001".to_owned(),
-            topic: None,
-            message: "7".to_owned(),
-        }
-        .is_canonical_for(&telegram)
-    );
-    for (chat, topic, message) in [
-        ("-01001", Some("42"), "7"),
-        ("-1001", Some("042"), "7"),
-        ("-1001", Some("42"), "07"),
-        ("-1001", Some("9223372036854775808"), "7"),
-        ("-1001", Some("42"), "9223372036854775808"),
-    ] {
-        assert!(
-            !DeliveryIdentity::Telegram {
-                chat: chat.to_owned(),
-                topic: topic.map(str::to_owned),
-                message: message.to_owned(),
-            }
-            .is_canonical_for(&telegram)
-        );
-    }
-
-    let telegram_max = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "tg".parse().expect("transport"),
-        kind: ChatTransportKind::Telegram,
-        conversation: conversation(
-            ConversationKind::Thread,
-            None,
-            &i64::MIN.to_string(),
-            Some(&i64::MAX.to_string()),
-        ),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    assert!(
-        DeliveryIdentity::Telegram {
-            chat: i64::MIN.to_string(),
-            topic: Some(i64::MAX.to_string()),
-            message: i64::MAX.to_string(),
-        }
-        .is_canonical_for(&telegram_max),
-        "every Telegram identifier representable by the gateway remains canonical"
-    );
-
-    let whatsapp = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "support-whatsapp".parse().expect("transport"),
-        kind: ChatTransportKind::Whatsapp,
-        conversation: conversation(
-            ConversationKind::DirectMessage,
-            Some("123:456"),
-            "16034700182",
-            None,
-        ),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    let whatsapp_delivery = DeliveryIdentity::Whatsapp {
-        waba: "123".to_owned(),
-        phone_number: "456".to_owned(),
-        message: "wamid.delivery/a+b=".to_owned(),
-    };
-    assert!(whatsapp_delivery.is_canonical_for(&whatsapp));
-    let wire = serde_json::to_value(&whatsapp_delivery).expect("serialize WhatsApp delivery");
-    assert_eq!(
-        serde_json::from_value::<DeliveryIdentity>(wire).expect("deserialize WhatsApp delivery"),
-        whatsapp_delivery
-    );
-    for (waba, phone_number, message) in [
-        ("0123", "456", "wamid.delivery"),
-        ("123", "0456", "wamid.delivery"),
-        ("999", "456", "wamid.delivery"),
-        ("123", "999", "wamid.delivery"),
-        ("123", "456", ""),
-    ] {
-        assert!(
-            !DeliveryIdentity::Whatsapp {
-                waba: waba.to_owned(),
-                phone_number: phone_number.to_owned(),
-                message: message.to_owned(),
-            }
-            .is_canonical_for(&whatsapp)
-        );
-    }
-
-    let local = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "dev".parse().expect("transport"),
-        kind: ChatTransportKind::Local,
-        conversation: conversation(ConversationKind::DirectMessage, None, "conversation", None),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    let local_identity = |boot_nonce: &str, connection, sequence| DeliveryIdentity::Local {
-        transport: "dev".parse().expect("transport"),
-        conversation: "conversation".to_owned(),
-        boot_nonce: boot_nonce.to_owned(),
-        connection,
-        sequence,
-    };
-    assert!(local_identity("0123456789abcdef0123456789abcdef", 1, 1).is_canonical_for(&local));
-    for identity in [
-        local_identity("0123456789abcdef0123456789abcdeg", 1, 1),
-        local_identity("0123456789abcdef0123456789abcdef", 0, 1),
-        local_identity("0123456789abcdef0123456789abcdef", 1, 0),
-    ] {
-        assert!(!identity.is_canonical_for(&local));
-    }
-}
-
-#[test]
 fn claim_strings_are_rejected_during_deserialization_at_their_field_bound() {
     let scope = serde_json::json!({
         "transport": "chat", "kind": "fauxlack", "trigger": "message",
         "conversation": {"kind": "channel", "container": "acme", "id": "cteam", "thread": "m1"}
     });
     assert!(serde_json::from_value::<ChatScopeClaim>(scope.clone()).is_ok());
-    let mut oversized = scope;
+    let mut oversized = scope.clone();
     oversized["conversation"]["id"] = json!("x".repeat(257));
     assert!(serde_json::from_value::<ChatScopeClaim>(oversized).is_err());
-    for field in ["channel", "message"] {
-        let mut delivery = json!({"kind": "fauxlack", "channel": "cteam", "message": "m1"});
-        delivery[field] = json!("x".repeat(257));
-        assert!(serde_json::from_value::<DeliveryIdentity>(delivery).is_err());
-    }
-
-    let delivery = serde_json::json!({
-        "kind": "telegram",
-        "chat": "-1001",
-        "topic": "7".repeat(257),
-        "message": "9"
-    });
-    assert!(serde_json::from_value::<DeliveryIdentity>(delivery).is_err());
-    for (topic, message) in [("9223372036854775808", "9"), ("7", "9223372036854775808")] {
-        assert!(
-            serde_json::from_value::<DeliveryIdentity>(serde_json::json!({
-                "kind": "telegram",
-                "chat": "-1001",
-                "topic": topic,
-                "message": message
-            }))
-            .is_err(),
-            "Telegram max+1 must fail during wire decoding"
+    for (delivery, decodes) in [
+        ("x".repeat(256), true),
+        ("x".repeat(257), false),
+        (String::new(), false),
+    ] {
+        let mut claim = scope.clone();
+        claim["delivery"] = json!(delivery);
+        assert_eq!(
+            serde_json::from_value::<ChatScopeClaim>(claim).is_ok(),
+            decodes,
+            "{} bytes",
+            delivery.len()
         );
     }
+}
+
+#[test]
+fn a_delivery_identity_keeps_the_text_the_service_wrote() {
+    let wire = json!("wamid.delivery/a+b=");
+    let delivery: DeliveryIdentity = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(delivery.as_str(), "wamid.delivery/a+b=");
+    assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
 }
 
 #[cfg(unix)]
@@ -2170,7 +1923,7 @@ fn recording_is_reachable_only_through_its_own_operation() {
     let turn = json!({
         "id": "invoke-chat",
         "trace": "trace-chat",
-        "delivery": {"kind": "slack", "channel": "c0123abc", "timestamp": "1712345678.000100"},
+        "delivery": "1712345678.000100",
         "user": "hello",
         "assistant": "hi",
     });
@@ -2942,23 +2695,6 @@ async fn a_failure_after_the_connect_is_never_retried() {
 }
 
 #[test]
-fn github_delivery_is_bound_to_its_transport_and_legacy_claims_decode() {
-    let mut scope: ChatScopeClaim = serde_json::from_value(json!({
-        "transport": "github", "kind": "github",
-        "conversation": {"kind": "thread", "container": "owner", "id": "repo", "thread": "pr-1"},
-        "trigger": "message"
-    }))
-    .expect("legacy claim");
-    assert_eq!(scope.delivery, None);
-    let delivery = DeliveryIdentity::Github {
-        delivery: "delivery-1".to_owned(),
-    };
-    assert!(delivery.is_canonical_for(&scope));
-    scope.kind = ChatTransportKind::Slack;
-    assert!(!delivery.is_canonical_for(&scope));
-}
-
-#[test]
 fn the_v051_error_shape_tolerates_an_unknown_refusal_cause() {
     #[derive(serde::Deserialize)]
     #[serde(tag = "type", deny_unknown_fields, rename_all = "camelCase")]
@@ -3149,26 +2885,8 @@ fn an_unmapped_subject_error_decodes_to_unmapped_subject() {
 
 #[test]
 fn a_delivery_identity_never_prints_its_contents() {
-    let delivery = DeliveryIdentity::Github {
-        delivery: "delivery-secret-1".to_owned(),
-    };
+    let delivery = DeliveryIdentity::new("delivery-secret-1");
     assert_eq!(format!("{delivery:?}"), "DeliveryIdentity([REDACTED])");
-}
-
-#[test]
-fn a_signed_service_decimal_field_keeps_its_canonical_text() {
-    let telegram = |chat: &str| {
-        serde_json::from_value::<DeliveryIdentity>(
-            json!({"kind": "telegram", "chat": chat, "message": "7"}),
-        )
-    };
-    let Ok(DeliveryIdentity::Telegram { chat, .. }) = telegram("-1001234") else {
-        panic!("a canonical negative chat id decodes");
-    };
-    assert_eq!(chat, "-1001234");
-    for refused in ["0", "+1", "01", "abc", ""] {
-        assert!(telegram(refused).is_err(), "{refused:?}");
-    }
 }
 
 #[test]

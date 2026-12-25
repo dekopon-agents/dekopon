@@ -426,6 +426,13 @@ impl SelfSignedIssuer {
         })
     }
 
+    pub(crate) fn sites(&self) -> String {
+        match &self.audience {
+            Audience::Exact(aud) => aud.clone(),
+            Audience::Family { domain } => format!("one site of https://*.{domain}"),
+        }
+    }
+
     pub(crate) fn site<'a>(
         &'a self,
         secret: &SecretDrn,

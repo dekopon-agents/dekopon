@@ -1344,9 +1344,7 @@ mod typed_fact_tests {
                     id: "owner.repo".into(),
                     thread: Some(event.thread().to_string()),
                 },
-                delivery: Some(DeliveryIdentity::Github {
-                    delivery: "ref-delivery".into(),
-                }),
+                delivery: Some(DeliveryIdentity::new("ref-delivery")),
                 trigger: Trigger::Message,
                 github: Some(GithubBatch::new(event)),
             },

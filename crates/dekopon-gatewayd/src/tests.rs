@@ -39,11 +39,6 @@ use dekopon_model::{
     },
 };
 use dekopon_process::CancelSignal;
-use dekopon_test_support::{
-    FailureKind, ProgressCall, RecordingCancelButton, RecordingDriver, RecordingProgress,
-    RecordingReaction, RecordingStatus, RecordingSteerAck, RecordingStream, RecordingTyping,
-    StreamCall,
-};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::{net::UnixListener, sync::mpsc};
@@ -74,6 +69,8 @@ use crate::{
         TypingLease, bound_inbound, bound_outbound, credential_value, discord::MessageContent,
     },
 };
+
+dekopon_test_support::script_worker!();
 
 mod support;
 pub(crate) use support::*;

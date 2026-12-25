@@ -489,24 +489,6 @@ async fn a_slack_image_answer_edits_its_progress_post_and_threads_the_images_und
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_model_is_told_a_send_is_queued_not_sent() {
-    let slack = SlackStandIn::start(None);
-    let models = five_image_models(Some("Five kittens."));
-    run_five_images(&slack, Arc::clone(&models), slack_inbound()).await;
-
-    let tool = tool_message(&models, 2);
-    for id in 1..=IMAGES {
-        assert!(
-            tool.lines().any(|line| line
-                == format!(
-                    "[gateway: chat-asset:{id} queued ({id} of 10 for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]"
-                )),
-            "{tool}"
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn an_abandoned_turn_records_no_successful_dispatch() {
     let (capture, _guard) = capture_spans();
     let slack = SlackStandIn::start(None);

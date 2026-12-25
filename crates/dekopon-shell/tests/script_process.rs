@@ -17,7 +17,6 @@ use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, Interpreter,
     ProbeRun, RunCall, RunResult, ScriptOutcome, Streams,
 };
-use dekopon_test_support::shell_threads;
 use parking_lot::Mutex;
 use tracing::{field::Visit, span};
 use tracing_subscriber::{
@@ -26,11 +25,18 @@ use tracing_subscriber::{
     registry::LookupSpan,
 };
 
+fn shell_threads() -> dekopon_process::ShellThreads {
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
+}
+
 #[derive(Default)]
 struct Provider {
     cancelled: Vec<CancelSignal>,
     notes: Mutex<Vec<(String, Option<Duration>)>>,
     sizes: Mutex<Vec<usize>>,
+    dropped: Mutex<Vec<u64>>,
 }
 
 impl CapabilityInvoker for Provider {
@@ -43,13 +49,18 @@ impl CapabilityInvoker for Provider {
     }
 
     fn command_words(&self) -> Vec<String> {
-        ["upper", "hold", "huge", "fs", "nested-call", "nested-steps"]
-            .map(str::to_owned)
-            .into()
-    }
-
-    fn command_word_help(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([("upper".to_owned(), "upper: print in capitals\n".to_owned())])
+        [
+            "upper",
+            "hold",
+            "late",
+            "huge",
+            "fs",
+            "nested-call",
+            "nested-steps",
+            "own-script",
+        ]
+        .map(str::to_owned)
+        .into()
     }
 
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
@@ -91,6 +102,14 @@ impl CapabilityInvoker for Provider {
                     reason: "stopped while running; it may have completed".to_owned(),
                 }
             }
+            "late" => {
+                while tree.check_active().is_ok() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let more = call.argv[0].to_string().parse().unwrap();
+                std::thread::sleep(Duration::from_millis(more));
+                CapabilityCallResult::Succeeded
+            }
             "nested-call" => {
                 tree.calls().charge().unwrap();
                 CapabilityCallResult::Succeeded
@@ -101,6 +120,15 @@ impl CapabilityInvoker for Provider {
                     .count();
                 let mut stdout = UnixStream::from(streams.stdout);
                 writeln!(stdout, "{taken} taken").unwrap();
+                CapabilityCallResult::Succeeded
+            }
+            "own-script" => {
+                let script = call.argv[0].to_string();
+                let child = Interpreter::new(*tree.limits(), tree.shell_threads().clone())
+                    .run_child(&script, None, self, tree);
+                self.dropped.lock().push(child.dropped_bytes);
+                let mut stdout = UnixStream::from(streams.stdout);
+                let _reader_may_be_gone = stdout.write_all(&child.output);
                 CapabilityCallResult::Succeeded
             }
             "huge" => CapabilityCallResult::SucceededWithStderr("e".repeat(3 << 20)),
@@ -120,8 +148,6 @@ impl CapabilityInvoker for Provider {
 }
 
 fn interpreter(limits: Limits) -> Interpreter {
-    let _already_set =
-        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
     Interpreter::new(limits, shell_threads())
 }
 
@@ -210,42 +236,47 @@ fn traced(run: impl FnOnce() -> ScriptOutcome) -> (ScriptOutcome, Vec<Closed>) {
 }
 
 #[test]
-fn a_check_in_its_own_process_leaves_the_trace_it_left_in_the_gateway() {
+fn a_script_its_commands_and_a_providers_own_script_are_one_trace() {
     let script = "f() { upper called; }; echo hello | upper | head -1; f; nosuch; \
-                  { echo a; false; } | cat; printf 'x%s' 1";
+                  { echo a; false; } | cat; own-script 'upper nested | cat'";
     let limits = Limits::default();
     let provider = Provider::default();
-    let shell = interpreter(limits);
-    let tree = || TreeContext::new(limits, CallBudget::new(32), shell_threads());
-    let (here, expected) = traced(|| shell.run_with_tree(script, &provider, &tree()));
-    let (there, actual) = traced(|| shell.run_probe(script, ProbeRun::Initial(&tree()), &provider));
-
-    assert_eq!(
-        (
-            there.output,
-            there.exit_code,
-            there.capability_calls,
-            there.steps
-        ),
-        (
-            here.output,
-            here.exit_code,
-            here.capability_calls,
-            here.steps
-        )
-    );
-    assert_eq!(actual, expected);
-    let effects: Vec<_> = actual
+    let tree = TreeContext::new(limits, CallBudget::new(32), shell_threads());
+    let (outcome, spans) = traced(|| interpreter(limits).run_with_tree(script, &provider, &tree));
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    let spans: Vec<_> = spans
         .iter()
-        .map(|(path, _)| path.join(" > "))
-        .filter(|path| path.ends_with("provider.effect:"))
+        .map(|(path, fields)| {
+            let exit = fields
+                .get("shell.command.exit_code")
+                .map_or("", String::as_str);
+            format!("{} {exit}", path.join(" > "))
+        })
         .collect();
     assert_eq!(
-        effects,
+        spans,
         [
-            "check: > shell.script: > shell.command:f > shell.command:upper > provider.effect:",
-            "check: > shell.script: > shell.command:nosuch > provider.effect:",
-            "check: > shell.script: > shell.command:upper > provider.effect:",
+            "check: ",
+            "check: > shell.script: ",
+            "check: > shell.script: > shell.command:cat 0",
+            "check: > shell.script: > shell.command:echo 0",
+            "check: > shell.script: > shell.command:f 0",
+            "check: > shell.script: > shell.command:f > shell.command:upper 0",
+            "check: > shell.script: > shell.command:f > shell.command:upper > provider.effect: ",
+            "check: > shell.script: > shell.command:head 0",
+            "check: > shell.script: > shell.command:nosuch 127",
+            "check: > shell.script: > shell.command:nosuch > provider.effect: ",
+            "check: > shell.script: > shell.command:own-script 0",
+            "check: > shell.script: > shell.command:own-script > provider.effect: ",
+            "check: > shell.script: > shell.command:own-script > provider.effect: > shell.script: ",
+            "check: > shell.script: > shell.command:own-script > provider.effect: > shell.script: > shell.command:cat 0",
+            "check: > shell.script: > shell.command:own-script > provider.effect: > shell.script: > shell.command:upper 0",
+            "check: > shell.script: > shell.command:own-script > provider.effect: > shell.script: > shell.command:upper > provider.effect: ",
+            "check: > shell.script: > shell.command:upper 0",
+            "check: > shell.script: > shell.command:upper > provider.effect: ",
+            "check: > shell.script: > shell.command:{ ...; } 1",
+            "check: > shell.script: > shell.command:{ ...; } > shell.command:echo 0",
+            "check: > shell.script: > shell.command:{ ...; } > shell.command:false 1",
         ]
     );
 }
@@ -370,14 +401,14 @@ fn the_gateway_counts_the_calls_a_check_makes_across_its_turn() {
 }
 
 #[test]
-fn a_check_still_reads_prev_help_capabilities_and_sends_notes() {
+fn a_check_still_reads_prev_capabilities_and_sends_notes() {
     let provider = Provider::default();
     let outcome = check_with(
-        "echo $PREV; upper --help; cap --describe probe.upper | grep -c capitals; progress working --eta 5",
+        "echo $PREV; cap --describe probe.upper | grep -c capitals; progress working --eta 5",
         Limits::default(),
         &provider,
     );
-    assert_eq!(outcome.output, "before\nupper: print in capitals\n1");
+    assert_eq!(outcome.output, "before\n1");
     assert_eq!(
         *provider.notes.lock(),
         [("working".to_owned(), Some(Duration::from_secs(5)))]
@@ -543,37 +574,161 @@ fn a_check_ends_with_everything_it_started_when_its_gateway_dies() {
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let listed = |column: usize, wanted: u32| {
-        let listed = std::process::Command::new("ps")
-            .args(["-axo", "ppid=,pgid=,pid=,stat="])
-            .output()
-            .unwrap();
-        String::from_utf8(listed.stdout)
-            .unwrap()
-            .lines()
-            // An ended process stays listed until its new parent collects it.
-            .filter(|line| !line.contains('Z'))
-            .map(|line| {
-                line.split_whitespace()
-                    .take(3)
-                    .map(|number| number.parse::<u32>().unwrap())
-                    .collect::<Vec<_>>()
-            })
-            .filter(|row| row[column] == wanted)
-            .map(|row| row[2])
-            .collect::<Vec<_>>()
-    };
-    let within = |wanted: &dyn Fn() -> bool| {
-        let started = Instant::now();
-        while !wanted() {
-            assert!(started.elapsed() < Duration::from_secs(20));
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    within(&|| !listed(0, gateway.id()).is_empty());
-    let process = listed(0, gateway.id())[0];
-    within(&|| listed(1, process).len() == 2);
+    within(|| !processes(0, gateway.id()).is_empty());
+    let process = processes(0, gateway.id())[0];
+    within(|| processes(1, process).len() == 2);
     gateway.kill().unwrap();
     gateway.wait().unwrap();
-    within(&|| listed(1, process).is_empty());
+    within(|| processes(1, process).is_empty());
+}
+
+fn processes(column: usize, wanted: u32) -> Vec<u32> {
+    let listed = std::process::Command::new("ps")
+        .args(["-axo", "ppid=,pgid=,pid=,stat=,comm="])
+        .output()
+        .unwrap();
+    String::from_utf8(listed.stdout)
+        .unwrap()
+        .lines()
+        // An ended process stays listed until its new parent collects it.
+        .filter(|line| !line.contains('Z') && !line.ends_with("ps"))
+        .map(|line| {
+            line.split_whitespace()
+                .take(3)
+                .map(|number| number.parse::<u32>().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .filter(|row| row[column] == wanted)
+        .map(|row| row[2])
+        .collect()
+}
+
+fn within(wanted: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !wanted() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// Alone in its own program, so every process it finds belongs to its script.
+fn alone(name: &str, test: impl FnOnce()) {
+    const ALONE: &str = "TEST_RUNS_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return test();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    dekopon_test_support::assert_child_test_passed(&output);
+}
+
+fn stopped(script: &str, meanwhile: impl FnOnce(u32)) -> (ScriptOutcome, Duration) {
+    let (stop, signal) = CancelSignal::pair();
+    let provider = Provider {
+        cancelled: vec![signal],
+        ..Provider::default()
+    };
+    let limits = Limits {
+        max_steps: u64::MAX,
+        ..Limits::default()
+    };
+    let shell = interpreter(limits);
+    let ended = std::thread::scope(|scope| {
+        let running = scope.spawn(|| shell.run(script, &provider));
+        within(|| !processes(0, std::process::id()).is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        meanwhile(processes(0, std::process::id())[0]);
+        let asked = Instant::now();
+        stop.cancel();
+        (running.join().unwrap(), asked.elapsed())
+    });
+    assert_eq!(processes(0, std::process::id()), [] as [u32; 0], "{script}");
+    ended
+}
+
+#[test]
+fn a_stop_leaves_no_process_behind() {
+    alone("a_stop_leaves_no_process_behind", || {
+        for script in [
+            "echo said; while true; do :; done",
+            "echo said; own-script 'while true; do :; done'",
+            "echo said; own-script \"own-script 'jq -n \\\"def f: f; f\\\"'\"",
+        ] {
+            let (outcome, _) = stopped(script, |_| {});
+            assert_eq!(outcome.exit_code, ExitCode::CANCELLED, "{script}");
+            assert!(outcome.output.starts_with("said\n"), "{outcome:?}");
+            assert!(
+                outcome
+                    .output
+                    .ends_with("\ndekopon-shell: script cancelled"),
+                "{outcome:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_process_that_ignores_a_stop_is_killed_and_the_gateway_says_the_script_ended() {
+    let name = "a_process_that_ignores_a_stop_is_killed_and_the_gateway_says_the_script_ended";
+    alone(name, || {
+        let (outcome, took) = stopped("echo said; hold", |process| {
+            let process = rustix::process::Pid::from_raw(process.try_into().unwrap()).unwrap();
+            rustix::process::kill_process(process, rustix::process::Signal::STOP).unwrap();
+        });
+        assert_eq!(
+            outcome.output,
+            "said\nprobe.upper: denied: stopped while running; it may have completed\ndekopon-shell: script cancelled"
+        );
+        assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
+        assert!(took >= Duration::from_secs(1), "{took:?}");
+    });
+}
+
+#[test]
+fn a_providers_own_script_gives_back_what_it_printed_and_counts_what_it_dropped() {
+    let provider = Provider::default();
+    let limits = Limits {
+        max_steps: u64::MAX,
+        ..Limits::default()
+    };
+    let script = r#"own-script 'awk "BEGIN { for (i = 0; i < 9216; i++) printf \"%01023d\n\", i }"' | wc -c"#;
+    let outcome = interpreter(limits).run(script, &provider);
+    assert_eq!(outcome.output, (8 << 20).to_string(), "{outcome:?}");
+    assert_eq!(*provider.dropped.lock(), [1 << 20]);
+}
+
+#[test]
+fn a_providers_own_script_that_ends_never_takes_its_callers_process_with_it() {
+    let script = "i=0; while [ $i -lt 500 ]; do own-script 'echo a'; i=$((i+1)); done | wc -l";
+    let limits = Limits {
+        max_capability_calls: 500,
+        ..Limits::default()
+    };
+    let outcome = interpreter(limits).run(script, &Provider::default());
+    assert_eq!(outcome.output, "500", "{outcome:?}");
+}
+
+#[test]
+fn a_script_that_ends_as_it_is_killed_says_so_once() {
+    let limits = Limits {
+        timeout: Duration::from_millis(700),
+        ..Limits::default()
+    };
+    // The process is killed a second after the time limit.
+    let outcomes = std::thread::scope(|scope| {
+        let runs = [980, 990, 993, 996, 998, 1000, 1001, 1002, 1003, 1005].map(|more| {
+            scope.spawn(move || check_with(&format!("late {more}"), limits, &Provider::default()))
+        });
+        runs.map(|run| run.join().unwrap())
+    });
+    for outcome in outcomes {
+        assert_eq!(
+            outcome.output,
+            "probe.upper: completed\ndekopon-shell: script exceeded its 700ms deadline"
+        );
+        assert_eq!(outcome.exit_code, ExitCode::TIMEOUT);
+    }
 }

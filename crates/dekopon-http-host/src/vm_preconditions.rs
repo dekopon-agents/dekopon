@@ -10,7 +10,7 @@ use reqwest::header::HeaderValue;
 
 use super::{
     BoundCredential, ConfigurationError, ErrorCode, HttpError, PreparedRequest, http_error,
-    is_vm_exec, secret_allows_request,
+    is_vm_exec, login::AskedScope,
 };
 
 pub(super) const VM_PRECONDITION_HEADER: &str = "x-dekopon-vm-precondition";
@@ -163,7 +163,7 @@ impl BoundCredential {
                     if let Err(reason) = login.check_expiry(now.as_secs()) {
                         problems.entry(reason).or_default().push(index);
                     }
-                    if exec && !secret_allows_request(&login.grant, request) {
+                    if exec && !AskedScope::new(request).covered_by(&login.grant) {
                         problems
                             .entry(VmLoginRefusal::Outside)
                             .or_default()

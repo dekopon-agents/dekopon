@@ -1609,7 +1609,7 @@ mod tests {
             panic!("expected an HTTP denial");
         };
         assert_eq!(
-            denial.detail().message,
+            denial.detail("").message,
             "a rule here refuses GET /repos/owner/repo/actions/jobs/1/logs"
         );
         assert!(parent.evidence.is_empty());

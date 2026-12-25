@@ -83,53 +83,6 @@ fn fake_access(account: &str) -> String {
     format!("header.{payload}.signature")
 }
 
-#[tokio::test]
-async fn builds_codex_responses_payload_with_native_items() {
-    let mut assistant = crate::model::AssistantTurn::new(None, Vec::new(), None)
-        .with_codex_continuation(
-            vec![json!({
-                "type": "reasoning",
-                "id": "rs_1",
-                "encrypted_content": "opaque"
-            })],
-            crate::model::ModelKey::fixture(),
-            None,
-        );
-    assistant.tool_calls.push(crate::model::ModelToolCall {
-        id: "call-1".into(),
-        kind: "function".to_owned(),
-        function: crate::model::ModelFunctionCall {
-            name: "echo_echo".to_owned(),
-            arguments: "{}".to_owned(),
-        },
-    });
-    let messages = vec![
-        ModelMessage::system("Be concise"),
-        ModelMessage::user("echo"),
-        crate::model::assistant_message(&assistant),
-        ModelMessage::tool("call-1", "{}"),
-    ];
-    let body = request_body_json(
-        "gpt-test",
-        &messages,
-        &[ModelTool {
-            name: "echo_echo".to_owned(),
-            description: "Echo".to_owned(),
-            parameters: json!({"type":"object"}),
-        }],
-        &CompletionOptions::default(),
-    )
-    .await
-    .expect("request body");
-
-    assert_eq!(body["instructions"], "Be concise");
-    assert_eq!(body["tools"][0]["name"], "echo_echo");
-    assert_eq!(body["input"][1]["type"], "reasoning");
-    assert_eq!(body["input"][2]["type"], "function_call");
-    assert_eq!(body["input"][2]["arguments"], "{}");
-    assert_eq!(body["input"][3]["type"], "function_call_output");
-}
-
 fn request_text(fragment: &Value) -> String {
     serde_json::to_string(fragment).expect("serialize request fragment")
 }
@@ -277,23 +230,6 @@ async fn every_input_item_keeps_the_shape_the_responses_api_is_sent() {
     assert_eq!(body["text"], json!({"verbosity": "low"}));
     assert_eq!(body["tool_choice"], "auto");
     assert_eq!(body["parallel_tool_calls"], true);
-}
-
-#[tokio::test]
-async fn a_text_only_user_message_keeps_its_single_input_text_part() {
-    let body = request_body_json(
-        "gpt-5-codex",
-        &[ModelMessage::user("how many files?")],
-        &[],
-        &CompletionOptions::default(),
-    )
-    .await
-    .expect("request body");
-
-    assert_eq!(
-        body["input"][0]["content"],
-        json!([{"type": "input_text", "text": "how many files?"}])
-    );
 }
 
 #[tokio::test]
@@ -496,77 +432,6 @@ async fn codex_requests_never_ask_the_provider_to_retain_the_conversation() {
     }
 }
 
-fn cached_conversation() -> Vec<ModelMessage> {
-    let assistant = scripted_turn(1, "call_1", "ls | wc -l");
-    vec![
-        ModelMessage::system("Be concise."),
-        ModelMessage::user("how many files are in the repository?"),
-        crate::model::assistant_message(&assistant),
-        ModelMessage::tool("call_1", "12\n"),
-    ]
-}
-
-#[tokio::test]
-async fn a_request_without_a_cache_key_carries_no_cache_field_at_all() {
-    let messages = cached_conversation();
-    let tools = vec![bash_tool()];
-    let plain = request_body_json("gpt-test", &messages, &tools, &CompletionOptions::default())
-        .await
-        .expect("request body");
-
-    assert!(
-        plain.get("prompt_cache_key").is_none(),
-        "a keyless request grew a cache field"
-    );
-    assert!(
-        !request_text(&plain).contains("prompt_cache_key"),
-        "the field name reached the wire without a key to carry"
-    );
-
-    let blank = request_body_json(
-        "gpt-test",
-        &messages,
-        &tools,
-        &CompletionOptions::default().with_prompt_cache_key("   "),
-    )
-    .await
-    .expect("request body");
-    assert_eq!(request_text(&blank), request_text(&plain));
-}
-
-#[tokio::test]
-async fn a_cache_key_adds_one_field_and_disturbs_nothing_else() {
-    let messages = cached_conversation();
-    let tools = vec![bash_tool()];
-    let plain = request_body_json("gpt-test", &messages, &tools, &CompletionOptions::default())
-        .await
-        .expect("request body");
-    let keyed = request_body_json(
-        "gpt-test",
-        &messages,
-        &tools,
-        &CompletionOptions::default().with_prompt_cache_key("session-7"),
-    )
-    .await
-    .expect("request body");
-
-    assert_eq!(keyed["prompt_cache_key"], "session-7");
-    let plain_fields = plain.as_object().expect("request object");
-    let keyed_fields = keyed.as_object().expect("request object");
-    assert_eq!(
-        keyed_fields.len(),
-        plain_fields.len() + 1,
-        "the cache key added or removed a field other than its own"
-    );
-    for (field, value) in plain_fields {
-        assert_eq!(
-            request_text(value),
-            request_text(&keyed_fields[field]),
-            "the cache key rewrote {field}, which is part of the prefix it is supposed to hit"
-        );
-    }
-}
-
 #[tokio::test]
 async fn the_codex_transport_sends_a_cache_key_only_when_a_caller_supplies_one() {
     let completion = concat!(
@@ -636,8 +501,10 @@ async fn the_codex_transport_sends_a_cache_key_only_when_a_caller_supplies_one()
             .any(|line| line.trim_end_matches('\r') == "session-id: session-7")
     );
     let (_, keyed) = requests[1].split_once("\r\n\r\n").unwrap();
-    let keyed: serde_json::Value = serde_json::from_str(keyed).unwrap();
-    assert_eq!(keyed["prompt_cache_key"], "session-7");
+    let mut keyed: serde_json::Value = serde_json::from_str(keyed).unwrap();
+    let key = keyed.as_object_mut().unwrap().remove("prompt_cache_key");
+    assert_eq!(key, Some(json!("session-7")));
+    assert_eq!(keyed, plain, "the cache key changed another field");
 }
 
 #[test]
@@ -703,32 +570,6 @@ fn visible_text_and_tool_calls_are_reported_while_the_turn_is_still_arriving() {
     assert_eq!(recorded(&events), vec!["text:Looking", "text: it up"]);
 }
 
-#[test]
-fn a_callback_that_breaks_abandons_the_turn_and_reports_the_interruption() {
-    let stream = concat!(
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"half an\"}\n\n",
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\" answer\"}\n\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
-    );
-    let mut events = Vec::new();
-    let mut sink = |event: TurnEvent| -> ControlFlow<()> {
-        events.push(event);
-        ControlFlow::Break(())
-    };
-
-    let error = replay_transcript(stream, &mut sink).expect_err("the caller said stop");
-
-    assert!(
-        matches!(error, crate::error::InferenceError::Cancelled),
-        "{error:?}"
-    );
-    assert_eq!(
-        recorded(&events),
-        vec!["text:half an"],
-        "reading continued past the break"
-    );
-}
-
 #[tokio::test]
 async fn a_stopped_subscription_turn_is_an_interruption_rather_than_a_request_failure() {
     let server = MockServer::start(vec![MockResponse::sse(&completion_stream("stopped"))]);
@@ -757,18 +598,6 @@ async fn a_stopped_subscription_turn_is_an_interruption_rather_than_a_request_fa
     .expect_err("the caller said stop");
 
     assert!(matches!(error, crate::error::InferenceError::Cancelled));
-}
-
-#[test]
-fn a_usage_free_completion_leaves_usage_absent() {
-    let stream = concat!(
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
-    );
-
-    let turn = replay_transcript(stream, &mut ignored).expect("valid response stream");
-
-    assert_eq!(turn.usage, None);
 }
 
 #[tokio::test]

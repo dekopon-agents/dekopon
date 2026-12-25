@@ -19,14 +19,9 @@ use dekopon_shell::{
 };
 
 fn shell_threads() -> dekopon_process::ShellThreads {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    dekopon_process::ShellThreads::new(16, RUNTIME.handle().clone())
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
 }
 
 const BROKEN_PIPE: NonZeroU8 = NonZeroU8::new(141).expect("nonzero");
@@ -68,38 +63,7 @@ impl CapabilityInvoker for Processes {
         streams: dekopon_shell::Streams,
         tree: &dekopon_process::TreeContext,
     ) -> dekopon_shell::RunResult {
-        let argv = call
-            .argv
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        match self.parse_command(&call.word, &argv, streams.stdin.is_some()) {
-            Some(Ok(proposal)) => {
-                let capability = proposal.capability.clone();
-                let input = proposal.input.clone();
-                let secret_use = proposal.secret_use.clone();
-                if !self.is_granted(&capability) {
-                    return dekopon_shell::render_command(
-                        streams,
-                        "",
-                        format!(
-                            "dekopon-shell: {}: requires capability {}, which is not granted in this session\n",
-                            call.word, capability
-                        ),
-                        127,
-                    );
-                }
-                let result = self.invoke(proposal, streams, tree);
-                dekopon_shell::RunResult::Invoked {
-                    capability,
-                    input,
-                    secret_use,
-                    result,
-                }
-            }
-            Some(Err(rendered)) => dekopon_shell::render_run(call, Some(rendered), streams),
-            None => dekopon_shell::render_run(call, None, streams),
-        }
+        dekopon_test_support::run_parsed(self, call, streams, tree, Self::parse_command)
     }
 
     fn invoke(

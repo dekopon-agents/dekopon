@@ -49,7 +49,7 @@ pub fn event(name: &str, delivery: &str) -> Value {
 }
 
 pub fn claim(events: Vec<Value>) -> Attestation {
-    let scope:ChatScopeClaim=serde_json::from_value(json!({"transport":"github","kind":"github","conversation":{"kind":"thread","container":"owner","id":"owner.repo","thread":"7"},"trigger":"message","delivery":{"kind":"github","delivery":"delivery-1"},"github":events})).unwrap();
+    let scope:ChatScopeClaim=serde_json::from_value(json!({"transport":"github","kind":"github","conversation":{"kind":"thread","container":"owner","id":"owner.repo","thread":"7"},"trigger":"message","delivery":"delivery-1","github":events})).unwrap();
     Attestation::for_chat(
         dekopon_core::AttestedSubject::github_repository("owner", "repo", 1).unwrap(),
         "some-agent".parse().unwrap(),

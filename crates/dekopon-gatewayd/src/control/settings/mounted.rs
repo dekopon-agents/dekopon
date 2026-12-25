@@ -302,6 +302,10 @@ fn assert_private_view(bytes: &[u8], progress_detail: &str, source: &str, hidden
             .is_none()
     );
     assert!(view["schema"]["description"].is_string());
+    assert_eq!(
+        view["reactionsOnMyAnswersHere"].is_object(),
+        view["footerTemplate"].is_object()
+    );
     let response = String::from_utf8_lossy(bytes);
     for text in hidden {
         assert!(!response.contains(text));

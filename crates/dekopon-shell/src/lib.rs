@@ -1,5 +1,5 @@
-//! ```
-//! use std::io::Write;
+//! ```standalone_crate
+//! use std::{io::Write, process::ExitCode};
 //!
 //! use dekopon_shell::{
 //!     CapabilityCallResult, CapabilityInvoker, Interpreter, Streams,
@@ -55,12 +55,24 @@
 //!     }
 //! }
 //!
-//! let runtime = tokio::runtime::Runtime::new().unwrap();
-//! let threads = ShellThreads::new(16, runtime.handle().clone());
-//! let outcome = Interpreter::new(Limits::default(), threads)
-//!     .run("probe upper --text hi | cat", &Fixture);
-//! assert_eq!(outcome.exit_code.get(), 0);
-//! assert_eq!(outcome.output, "HI");
+//! dekopon_shell::script_allocator!();
+//!
+//! // A script runs in a process of its own, which is this program started again.
+//! fn main() -> ExitCode {
+//!     let served = dekopon_shell::run_jq_worker_if_requested()
+//!         .or_else(|| dekopon_shell::run_script_process_if_requested(limit_allocator));
+//!     if let Some(code) = served {
+//!         return code;
+//!     }
+//!     dekopon_shell::set_worker_executable(std::env::current_exe().unwrap()).unwrap();
+//!     let runtime = tokio::runtime::Runtime::new().unwrap();
+//!     let threads = ShellThreads::new(16, runtime.handle().clone());
+//!     let outcome = Interpreter::new(Limits::default(), threads)
+//!         .run("probe upper --text hi | cat", &Fixture);
+//!     assert_eq!(outcome.exit_code.get(), 0);
+//!     assert_eq!(outcome.output, "HI");
+//!     ExitCode::SUCCESS
+//! }
 //! ```
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
@@ -80,6 +92,8 @@ use std::{collections::BTreeMap, os::unix::net::UnixStream, sync::Arc, time::Dur
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[doc(hidden)]
+pub mod allocator;
 mod ast;
 mod builtins;
 pub use builtins::{BuiltinPage, builtin_pages};
@@ -526,7 +540,7 @@ pub struct ChildOutcome {
 pub struct ChildStdin(pipe::PipeReader<StageObservation>);
 
 impl ChildStdin {
-    pub fn adopt(socket: std::os::unix::net::UnixStream) -> std::io::Result<Self> {
+    pub fn adopt(socket: UnixStream) -> std::io::Result<Self> {
         pipe::PipeReader::from_socket(socket, None, crate::interp::telemetry::stage_read).map(Self)
     }
 }
@@ -596,12 +610,14 @@ impl Interpreter {
     ) -> ScriptOutcome {
         let mut tree = tree.clone();
         tree.tool_output = self.tool_output.clone();
-        interp::run_with_tree(
-            script,
-            None,
+        script_process::Script {
+            text: script,
+            prev: None,
             invoker,
-            limits::Budget::start_tree(self.limits, tree),
-        )
+            budget: limits::Budget::start_tree(self.limits, tree),
+            background: true,
+        }
+        .run()
     }
 
     pub fn run_child(
@@ -612,12 +628,24 @@ impl Interpreter {
         tree: &TreeContext,
     ) -> ChildOutcome {
         let stdin = stdin.map(|ChildStdin(reader)| reader);
-        interp::run_child(
-            script,
-            stdin,
-            invoker,
-            limits::Budget::start_tree(self.limits, tree.clone()),
-        )
+        let budget =
+            limits::Budget::start_tree(self.limits, tree.clone()).read_by(limits::Audience::Child);
+        match &tree.process {
+            Some(process) => {
+                let child = script_process::Script {
+                    text: script,
+                    prev: None,
+                    invoker,
+                    budget,
+                    background: true,
+                };
+                let (output, exit_code) =
+                    child.joining(process, stdin.and_then(pipe::PipeReader::into_socket));
+                output.into_child(exit_code)
+            }
+            // A background job's own scripts still run beside it, in the gateway.
+            None => interp::run_child(script, stdin, invoker, budget),
+        }
     }
 
     pub fn run_seed(
@@ -654,7 +682,83 @@ impl Interpreter {
             tree = tree.with_parent_cancel(signal);
         }
         tree.tool_output = self.tool_output.clone();
-        script_process::run(script, prev, invoker, limits, tree)
+        script_process::Script {
+            text: script,
+            prev,
+            invoker,
+            budget: limits::Budget::start_tree(limits, tree).read_by(limits::Audience::Internal),
+            background: false,
+        }
+        .run()
+    }
+}
+
+// These tests read the evaluator directly; what crosses to a script's process is tested in `tests/`.
+#[cfg(test)]
+pub(crate) mod in_place {
+    use super::{
+        CapabilityInvoker, ChildOutcome, ChildStdin, JobSeed, ScriptOutcome, SeedOutcome, interp,
+        limits::{Audience, Budget},
+    };
+    use dekopon_process::{CallBudget, Limits, ShellThreads, TreeContext};
+
+    pub(crate) struct Interpreter(super::Interpreter);
+
+    impl Interpreter {
+        pub(crate) fn new(limits: Limits, threads: ShellThreads) -> Self {
+            Self(super::Interpreter::new(limits, threads))
+        }
+
+        pub(crate) fn with_tool_output(
+            self,
+            strategy: std::sync::Arc<dekopon_core::tool_output::Strategy>,
+        ) -> Self {
+            Self(self.0.with_tool_output(strategy))
+        }
+
+        pub(crate) fn run(&self, script: &str, invoker: &dyn CapabilityInvoker) -> ScriptOutcome {
+            let calls = CallBudget::new(self.0.limits.max_capability_calls);
+            let tree = TreeContext::new(self.0.limits, calls, self.0.threads.clone())
+                .with_cancel(invoker.cancel_signals());
+            self.run_with_tree(script, invoker, &tree)
+        }
+
+        pub(crate) fn run_with_tree(
+            &self,
+            script: &str,
+            invoker: &dyn CapabilityInvoker,
+            tree: &TreeContext,
+        ) -> ScriptOutcome {
+            let mut tree = tree.clone();
+            tree.tool_output = self.0.tool_output.clone();
+            let budget = Budget::start_tree(self.0.limits, tree);
+            interp::run_with_tree(script, None, invoker, budget)
+        }
+
+        pub(crate) fn run_child(
+            &self,
+            script: &str,
+            stdin: Option<ChildStdin>,
+            invoker: &dyn CapabilityInvoker,
+            tree: &TreeContext,
+        ) -> ChildOutcome {
+            let budget = Budget::start_tree(self.0.limits, tree.clone()).read_by(Audience::Child);
+            interp::run_child(
+                script,
+                stdin.map(|ChildStdin(reader)| reader),
+                invoker,
+                budget,
+            )
+        }
+
+        pub(crate) fn run_seed(
+            &self,
+            seed: JobSeed,
+            invoker: &dyn CapabilityInvoker,
+            tree: &TreeContext,
+        ) -> SeedOutcome {
+            self.0.run_seed(seed, invoker, tree)
+        }
     }
 }
 
@@ -692,7 +796,7 @@ mod tests {
 
     use super::{
         CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandRun, ExitCode,
-        Interpreter,
+        in_place::Interpreter,
     };
     use dekopon_process::{CallBudget, Limits, TreeContext};
 
@@ -784,38 +888,7 @@ mod tests {
                     });
                 }
             }
-            let argv = call
-                .argv
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            match self.parse_command(&call.word, &argv, streams.stdin.is_some()) {
-                Some(Ok(proposal)) => {
-                    let capability = proposal.capability.clone();
-                    let input = proposal.input.clone();
-                    let secret_use = proposal.secret_use.clone();
-                    if !self.is_granted(&capability) {
-                        return crate::render_command(
-                            streams,
-                            "",
-                            format!(
-                                "dekopon-shell: {}: requires capability {}, which is not granted in this session\n",
-                                call.word, capability
-                            ),
-                            127,
-                        );
-                    }
-                    let result = self.invoke(proposal, streams, tree);
-                    crate::RunResult::Invoked {
-                        capability,
-                        input,
-                        secret_use,
-                        result,
-                    }
-                }
-                Some(Err(rendered)) => crate::render_run(call, Some(rendered), streams),
-                None => crate::render_run(call, None, streams),
-            }
+            crate::test_invoker::run_parsed(self, call, streams, tree, Self::parse_command)
         }
 
         fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
@@ -950,7 +1023,7 @@ mod tests {
     fn run_probe_refuses_an_already_cancelled_invoker() {
         let (handle, signal) = dekopon_process::CancelSignal::pair();
         handle.cancel();
-        let outcome = Interpreter::new(Limits::default(), crate::test_threads()).run_probe(
+        let outcome = crate::Interpreter::new(Limits::default(), crate::test_threads()).run_probe(
             "echo ok",
             crate::ProbeRun::Tick(""),
             &Cancellation(signal),
@@ -1318,38 +1391,7 @@ mod tests {
             streams: crate::Streams,
             tree: &dekopon_process::TreeContext,
         ) -> crate::RunResult {
-            let argv = call
-                .argv
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            match self.parse_command(&call.word, &argv, streams.stdin.is_some()) {
-                Some(Ok(proposal)) => {
-                    let capability = proposal.capability.clone();
-                    let input = proposal.input.clone();
-                    let secret_use = proposal.secret_use.clone();
-                    if !self.is_granted(&capability) {
-                        return crate::render_command(
-                            streams,
-                            "",
-                            format!(
-                                "dekopon-shell: {}: requires capability {}, which is not granted in this session\n",
-                                call.word, capability
-                            ),
-                            127,
-                        );
-                    }
-                    let result = self.invoke(proposal, streams, tree);
-                    crate::RunResult::Invoked {
-                        capability,
-                        input,
-                        secret_use,
-                        result,
-                    }
-                }
-                Some(Err(rendered)) => crate::render_run(call, Some(rendered), streams),
-                None => crate::render_run(call, None, streams),
-            }
+            crate::test_invoker::run_parsed(self, call, streams, tree, Self::parse_command)
         }
 
         fn invoke(
@@ -1427,38 +1469,7 @@ mod tests {
             streams: crate::Streams,
             tree: &dekopon_process::TreeContext,
         ) -> crate::RunResult {
-            let argv = call
-                .argv
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            match self.parse_command(&call.word, &argv, streams.stdin.is_some()) {
-                Some(Ok(proposal)) => {
-                    let capability = proposal.capability.clone();
-                    let input = proposal.input.clone();
-                    let secret_use = proposal.secret_use.clone();
-                    if !self.is_granted(&capability) {
-                        return crate::render_command(
-                            streams,
-                            "",
-                            format!(
-                                "dekopon-shell: {}: requires capability {}, which is not granted in this session\n",
-                                call.word, capability
-                            ),
-                            127,
-                        );
-                    }
-                    let result = self.invoke(proposal, streams, tree);
-                    crate::RunResult::Invoked {
-                        capability,
-                        input,
-                        secret_use,
-                        result,
-                    }
-                }
-                Some(Err(rendered)) => crate::render_run(call, Some(rendered), streams),
-                None => crate::render_run(call, None, streams),
-            }
+            crate::test_invoker::run_parsed(self, call, streams, tree, Self::parse_command)
         }
 
         fn invoke(
@@ -1827,38 +1838,7 @@ printf tail"#,
             streams: crate::Streams,
             tree: &dekopon_process::TreeContext,
         ) -> crate::RunResult {
-            let argv = call
-                .argv
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            match self.parse_command(&call.word, &argv, streams.stdin.is_some()) {
-                Some(Ok(proposal)) => {
-                    let capability = proposal.capability.clone();
-                    let input = proposal.input.clone();
-                    let secret_use = proposal.secret_use.clone();
-                    if !self.is_granted(&capability) {
-                        return crate::render_command(
-                            streams,
-                            "",
-                            format!(
-                                "dekopon-shell: {}: requires capability {}, which is not granted in this session\n",
-                                call.word, capability
-                            ),
-                            127,
-                        );
-                    }
-                    let result = self.invoke(proposal, streams, tree);
-                    crate::RunResult::Invoked {
-                        capability,
-                        input,
-                        secret_use,
-                        result,
-                    }
-                }
-                Some(Err(rendered)) => crate::render_run(call, Some(rendered), streams),
-                None => crate::render_run(call, None, streams),
-            }
+            crate::test_invoker::run_parsed(self, call, streams, tree, Self::parse_command)
         }
 
         fn invoke(
@@ -1952,3 +1932,5 @@ printf tail"#,
 
 #[cfg(test)]
 mod asset_tests;
+#[cfg(test)]
+mod test_invoker;

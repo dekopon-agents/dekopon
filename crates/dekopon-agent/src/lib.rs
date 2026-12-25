@@ -1799,6 +1799,8 @@ mod tests {
 
     use super::current_trace_parent;
 
+    dekopon_test_support::script_worker!();
+
     fn streams() -> (dekopon_shell::Streams, UnixStream) {
         let (writer, reader) = UnixStream::pair().expect("stdout socketpair");
         reader
@@ -2513,6 +2515,8 @@ mod tests {
                     End::Tree => tree_stop.cancel(),
                     End::Deadline => tokio::time::advance(Limits::default().timeout).await,
                     End::Closed => {
+                        // A process another test is forking can hold the reader open past this drop.
+                        tokio::time::resume();
                         drop(reader);
                         assert_eq!(listing.await, CapabilityCallResult::Succeeded);
                         continue;

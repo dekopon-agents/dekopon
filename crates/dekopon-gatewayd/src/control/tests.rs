@@ -106,6 +106,7 @@ pub(super) async fn routes_with_authored_prompt(
     document["routes"][0]["conversation"] = json!({
         "kind": ["directMessage", "groupDirectMessage", "channel"], "ids": ["first"]
     });
+    document["routes"][0]["wakeOnThumbsUp"] = json!(true);
     document["routes"].as_array_mut().unwrap().push(json!({
         "transport": "dev",
         "conversation": {"kind": ["directMessage"], "ids": ["second"]},

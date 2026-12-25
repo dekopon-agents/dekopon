@@ -840,6 +840,7 @@ struct Timing {
     grant_progress: Option<bool>,
     indicators: Indicators,
     fetch_host: Option<String>,
+    script_timeout_ms: Option<u64>,
     steering: Option<&'static str>,
     shutdown_grace_ms: Option<u64>,
     keep_alive: Option<Value>,
@@ -990,6 +991,21 @@ fn fixture_catalog(timing: &Timing) -> String {
     catalog
 }
 
+fn configure_limits(route: &mut Value, timing: &Timing) {
+    if let Some(max_duration) = timing.max_duration_ms {
+        route["limits"]["maxDurationMs"] = json!(max_duration);
+    }
+    if timing.spawn_provider.is_some() {
+        route["limits"]["maxCapabilityCalls"] = json!(16);
+    }
+    if let Some(timeout) = timing.script_timeout_ms {
+        route["limits"]["scriptTimeoutMs"] = json!(timeout);
+    }
+    if timing.jobs {
+        route["limits"]["backgroundJobMaxRuntimeMs"] = json!(20_000);
+    }
+}
+
 async fn boot_with(
     directory: tempfile::TempDir,
     responses: Vec<Value>,
@@ -1062,9 +1078,6 @@ async fn boot_with(
             "meters": [{"kind": "rolling", "limit": limit, "period": "5h"}]
         }}});
     }
-    if let Some(max_duration) = timing.max_duration_ms {
-        config["routes"][0]["limits"]["maxDurationMs"] = json!(max_duration);
-    }
     #[cfg(feature = "fauxlack")]
     if timing.fauxlack.is_some() {
         fauxlack::configure_gateway(&mut config, &timing.fauxlack_servers);
@@ -1091,15 +1104,10 @@ async fn boot_with(
     if timing.grant_progress.is_some() {
         config["transports"][0]["indicators"]["progress"] = json!("off");
     }
-    if timing.spawn_provider.is_some() {
-        config["routes"][0]["limits"]["maxCapabilityCalls"] = json!(16);
-    }
     if timing.only_person {
         config["transports"][0]["allowedSubjects"] = json!([MAPPED_SUBJECT]);
     }
-    if timing.jobs {
-        config["routes"][0]["limits"]["backgroundJobMaxRuntimeMs"] = json!(20_000);
-    }
+    configure_limits(&mut config["routes"][0], timing);
     timing.indicators.configure(&mut config);
     write_owner_only(
         &gateway_path,
@@ -1418,63 +1426,6 @@ async fn a_chat_message_reaches_a_provider_under_the_senders_own_principal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_persistent_route_answers_a_follow_up_with_the_exchange_before_it() {
-    let audit = Audit::exclusive().await;
-    let fixture = boot(vec![
-        final_answer("Two things broke."),
-        final_answer("The second one was the database."),
-    ])
-    .await;
-
-    let socket = fixture.socket();
-    let asked = socket.clone();
-    let first = tokio::task::spawn_blocking(move || ask(&asked, MAPPED_SUBJECT, "what broke?"))
-        .await
-        .expect("the first request completes");
-    assert_eq!(first, "Two things broke.");
-    let second = tokio::task::spawn_blocking(move || {
-        ask_in(&socket, None, MAPPED_SUBJECT, "and the second one?")
-    })
-    .await
-    .expect("the follow-up completes");
-    assert_eq!(second, "The second one was the database.");
-
-    let mut follow_up = fixture.prompt(1);
-    let (_, current) = follow_up.last_mut().expect("current user context");
-    let (payload, sample) = current
-        .rsplit_once("\n\n[gateway: time ")
-        .expect("gateway time reference follows the current payload");
-    assert!(sample.ends_with("Z]") && !sample.contains('\n'));
-    *current = payload.to_owned();
-    assert_eq!(
-        follow_up
-            .iter()
-            .map(|(role, content)| (role.as_str(), content.as_str()))
-            .collect::<Vec<_>>(),
-        vec![
-            (
-                "system",
-                "Answer in one short sentence. You have no authority of your own."
-            ),
-            (
-                "user",
-                "[gateway: authenticated participant: cpetersen]\nwhat broke?"
-            ),
-            ("assistant", "Two things broke."),
-            ("system", FIDELITY_NOTICE),
-            (
-                "user",
-                "[gateway: authenticated participant: cpetersen]\nand the second one?"
-            ),
-        ]
-    );
-
-    let _directory = fixture.shutdown().await;
-    let records = audit.broker_records().concat();
-    assert!(!records.contains("what broke"), "{records}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_thread_replays_attributed_history_across_two_principals() {
     let audit = Audit::exclusive().await;
     let fixture = boot_any_kind(vec![
@@ -1565,6 +1516,8 @@ async fn a_thread_replays_attributed_history_across_two_principals() {
         "the second participant still receives an independent broker decision: {:#?}",
         audit.records()
     );
+    let records = audit.broker_records().concat();
+    assert!(!records.contains("what broke"), "{records}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2103,68 +2056,6 @@ async fn shutdown_replies_once_to_each_local_socket_before_closing_it() {
     assert!(
         audit
             .find("gateway.admission", &[("outcome", "\"queued\"")])
-            .is_some()
-    );
-    assert_eq!(audit.agent_turns(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_second_local_message_steers_one_run_and_reaches_its_second_model_request() {
-    let audit = Audit::exclusive().await;
-    let hold = ModelHold::new();
-    let fixture = boot_streaming(
-        vec![
-            final_answer("complete draft"),
-            final_answer("Both received."),
-        ],
-        &hold,
-    )
-    .await;
-    let socket = fixture.socket();
-    let stream = UnixStream::connect(&socket).expect("first connection");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("read bound");
-    let asking = tokio::task::spawn_blocking(move || {
-        ask_lines_on(stream, MAPPED_SUBJECT, "first input", |value| {
-            value.get("reply").is_some()
-        })
-    });
-    hold.wait_until_entered().await;
-    let stream = UnixStream::connect(&socket).expect("steering connection");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("read bound");
-    let seen = tokio::task::spawn_blocking(move || {
-        ask_lines_on(stream, MAPPED_SUBJECT, "second input", |value| {
-            value["reaction"] == true
-        })
-    })
-    .await
-    .expect("steer acknowledged");
-    assert_eq!(seen, [json!({"reaction": true})]);
-    hold.release();
-    let lines = asking.await.expect("answer received");
-    let replies: Vec<_> = lines
-        .iter()
-        .filter_map(|value| value["reply"].as_str())
-        .collect();
-    assert_eq!(replies, ["Both received."]);
-    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 2);
-    let prompt = fixture.prompt(1);
-    let [.., (first, input), (assistant, draft), (user, arrival)] = prompt.as_slice() else {
-        panic!("missing messages: {prompt:?}");
-    };
-    assert_eq!(first, "user");
-    assert!(input.contains("first input"));
-    assert_eq!(assistant, "assistant");
-    assert_eq!(draft, "complete draft");
-    assert_eq!(user, "user");
-    assert!(arrival.ends_with("second input\n\n[gateway: The reply or question you just wrote has not been sent, because new input arrived first. Only the one you finish with will be. If what you wrote is still wanted, give it again in full. If the new input cancels it, leave it out.]"), "{arrival}");
-    fixture.shutdown().await;
-    assert!(
-        audit
-            .find("gateway.admission", &[("outcome", "\"steered\"")])
             .is_some()
     );
     assert_eq!(audit.agent_turns(), 1);

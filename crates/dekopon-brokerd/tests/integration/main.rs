@@ -15,3 +15,5 @@ mod provider_skills;
 mod registry_ca_bundle;
 mod secrets;
 mod server;
+
+dekopon_test_support::script_worker!();

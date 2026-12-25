@@ -42,7 +42,7 @@ fn subject(canonical: &str) -> Subject {
         .expect("canonical subject fixture")
 }
 
-fn caller_subject(name: &str) -> Subject {
+pub(super) fn caller_subject(name: &str) -> Subject {
     subject(&format!(
         "drn:slack:user:t0123abc:u{}",
         name.replace('-', "")
@@ -58,7 +58,7 @@ pub(super) fn callers<'a>(names: impl IntoIterator<Item = &'a str>) -> IdentityD
     .expect("distinct caller fixtures build a directory")
 }
 
-fn session(name: &str, agent_name: &str) -> AuthenticatedContext {
+pub(super) fn session(name: &str, agent_name: &str) -> AuthenticatedContext {
     AuthenticatedContext::attested(
         principal(name),
         Actor::Agent {

@@ -1,8 +1,6 @@
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt as _, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
 
-use dekopon_broker::ConstraintSet;
-use dekopon_capability::{EffectKind, ExecutionConstraints};
-use dekopon_core::{ProviderId, RiskLevel};
+use dekopon_core::ProviderId;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
@@ -678,6 +676,100 @@ async fn ca_bundles_refuse_malformed_der_at_boot_and_reload() {
 }
 
 #[tokio::test]
+async fn a_refused_non_public_https_entry_is_named() {
+    let uid = current_uid();
+    let directory = tempfile::tempdir().expect("create configuration fixture");
+    let path = directory.path().join("broker.yaml");
+    let mut listed = provider_config(uid, json!(["cli-probe.wasm"]));
+    listed["policiesPath"] = json!("policies.cedar");
+    listed["capabilities"] = probe_capabilities();
+    fs::write(
+        directory.path().join("cli-probe.wasm"),
+        b"component fixture",
+    )
+    .expect("write provider path fixture");
+    write_owner_only(
+        &directory.path().join("policies.cedar"),
+        POLICIES.as_bytes(),
+    );
+
+    listed["http"] =
+        json!({"nonPublicHttps": ["mail.internal.example:443", "mail.internal.example:8443"]});
+    write_config(&path, &listed);
+    let resolved = config::load(&path, uid)
+        .await
+        .expect("one host may be listed on two ports, 443 among them");
+    assert_eq!(resolved.host_options.non_public_https.len(), 2);
+
+    for (entry, label) in [
+        ("files.internal.example", "`files.internal.example`"),
+        (
+            "files.internal.example:https",
+            "`files.internal.example:https`",
+        ),
+        ("10.43.0.1:443", "`10.43.0.1:443`"),
+        (
+            "https://files.internal.example:443",
+            "number 2, for host `files.internal.example`,",
+        ),
+        (
+            "alice:hunter2@files.internal.example:443",
+            "number 2, for host `files.internal.example`,",
+        ),
+        (
+            "https://alice:hunter2@files.internal.example:443/",
+            "number 2, for host `files.internal.example`,",
+        ),
+        (
+            "files.internal.example:443/hunter2?token=hunter2#hunter2",
+            "number 2, for host `files.internal.example`,",
+        ),
+        ("hunter2/x@files.internal.example:443", "number 2"),
+        ("alice:hunter2/x@files.internal.example:443", "number 2"),
+        ("alice:hunter2%40files.internal.example:443", "number 2"),
+    ] {
+        listed["http"]["nonPublicHttps"][1] = json!(entry);
+        write_config(&path, &listed);
+        let error = config::load(&path, uid)
+            .await
+            .expect_err("a malformed entry must refuse startup");
+        let reason = dekopon_broker_host::NonPublicHttpsAuthority::new(entry)
+            .expect_err("the entry is malformed");
+        assert_eq!(
+            error.to_string(),
+            format!("http.nonPublicHttps entry {label} is invalid: {reason}")
+        );
+        assert!(!format!("{error:?}").contains("hunter2"), "{error:?}");
+    }
+
+    listed["http"]["nonPublicHttps"][1] = json!("MAIL.internal.example:443");
+    write_config(&path, &listed);
+    let error = config::load(&path, uid)
+        .await
+        .expect_err("a repeated entry must refuse startup");
+    assert!(
+        matches!(&error, config::ConfigError::DuplicateNonPublicHttps { entry }
+            if entry == "MAIL.internal.example:443"),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .ends_with("`MAIL.internal.example:443` is a duplicate"),
+        "{error}"
+    );
+
+    listed["http"]["nonPublicHttps"] = (1..=9)
+        .map(|port| json!(format!("mail.internal.example:{port}")))
+        .collect();
+    write_config(&path, &listed);
+    assert!(matches!(
+        config::load(&path, uid).await,
+        Err(config::ConfigError::TooManyNonPublicHttps { maximum: 8 })
+    ));
+}
+
+#[tokio::test]
 async fn plaintext_hosts_are_validated_at_startup() {
     let uid = current_uid();
     let directory = tempfile::tempdir().expect("create configuration fixture");
@@ -756,15 +848,6 @@ async fn plaintext_hosts_are_validated_at_startup() {
         Err(config::ConfigError::InvalidProviderSettings)
     ));
     private["providerSettings"]["openobserve"] = json!({"url": "https://openobserve-tls.openobserve.svc.cluster.local:5443/openobserve", "org": "default", "stream": "dekopon"});
-    private["http"]["nonPublicHttps"][0] =
-        json!("openobserve-tls.openobserve.svc.cluster.local:5443/path");
-    write_config(&path, &private);
-    assert!(matches!(
-        config::load(&path, uid).await,
-        Err(config::ConfigError::InvalidHttpsConfiguration)
-    ));
-    private["http"]["nonPublicHttps"][0] =
-        json!("openobserve-tls.openobserve.svc.cluster.local:5443");
     fs::write(&ca_file, b"not pem").expect("replace public test root");
     write_config(&path, &private);
     assert!(matches!(
@@ -1626,194 +1709,6 @@ fn mapped_slack_channel_claim() -> dekopon_broker_protocol::Attestation {
             delivery: None,
         },
     )
-}
-
-async fn probe_registry(root: &Path) -> dekopon_broker_host::BrokerProviderRegistry {
-    let probe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/providers/cli-probe-provider.wasm");
-    let storage = dekopon_storage_host::StorageHost::open(
-        root.canonicalize().unwrap().join("storage"),
-        Default::default(),
-    )
-    .unwrap();
-    dekopon_broker_host::BrokerProviderRegistry::load_with_storage(
-        [probe],
-        dekopon_broker_host::BrokerHostLimits::default(),
-        Some(storage),
-    )
-    .await
-    .expect("load cli-probe fixture")
-}
-
-fn probe_workspace() -> ExecutionConstraints {
-    ExecutionConstraints {
-        storage: Some(dekopon_capability::StorageConstraints {
-            interface: dekopon_capability::StorageInterface::Workspace,
-            access: dekopon_capability::StorageAccess::ReadOnly,
-            scope: dekopon_capability::StorageScope::SharedConversation,
-            retention: Default::default(),
-            namespace: None,
-            isolation: dekopon_capability::StorageIsolation::Provider,
-        }),
-        ..Default::default()
-    }
-}
-
-fn probe_retired() -> Vec<dekopon_broker_protocol::RetiredWorkspace> {
-    vec![dekopon_broker_protocol::RetiredWorkspace {
-        generation: "0a".repeat(16),
-        at_ms: 1_792_159_380_000,
-        provider: Some("cli-probe".parse().unwrap()),
-        empty: false,
-    }]
-}
-
-#[tokio::test]
-async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
-    dekopon_broker_host::enable_test_component_memoization();
-    use dekopon_broker::{
-        AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog, IdentityDirectory,
-        PolicyEngine, PolicyWorld,
-    };
-    use dekopon_broker_protocol::ResponseEnvelope;
-    use dekopon_core::{Actor, CapabilityId, PrincipalId};
-
-    use super::{BrokerdError, MappedPeer, validate_capability_responses};
-
-    let root = tempfile::tempdir().unwrap();
-    let registry = probe_registry(root.path()).await;
-    let capability = "cli-probe.upper"
-        .parse::<CapabilityId>()
-        .expect("valid capability fixture");
-    let world = PolicyWorld::new(
-        ["gateway", "cpetersen", "space"]
-            .map(|name| name.parse::<PrincipalId>().expect("valid principal")),
-        [(
-            capability.clone(),
-            "cli-probe".parse().expect("valid provider fixture"),
-        )],
-    )
-    .expect("declared world builds");
-    let catalog = ConstraintCatalog::new([(
-        capability,
-        ConstraintSet {
-            egress_profile: None,
-            provider: "cli-probe".parse().expect("valid provider fixture"),
-            effect: EffectKind::ReadOnly,
-            risk: RiskLevel::Low,
-            constraints: probe_workspace(),
-        },
-    )])
-    .expect("one capability builds a catalog");
-    let broker = Broker::new(
-        registry,
-        "broker-test".parse().expect("valid broker principal"),
-        PolicyEngine::new(
-            &format!(
-                "{POLICIES}\n@id(\"space\") permit(principal == Dekopon::Principal::\"space\", action, resource);"
-            ),
-            &world,
-        )
-        .expect("fixture policy validates"),
-        catalog,
-        IdentityDirectory::new([
-            (
-                "drn:slack:user:t0123abc:u9xyz".parse().expect("canonical subject"),
-                "cpetersen".parse::<PrincipalId>().expect("valid principal"),
-            ),
-            (
-                "drn:slack:channel:t0123abc:cspace".parse().expect("space subject"),
-                "space".parse().expect("space principal"),
-            ),
-        ])
-        .expect("mappings build a directory"),
-        BrokerLimits::default(),
-    )
-    .expect("broker starts");
-
-    let gateway = AuthenticatedContext::new(
-        "gateway".parse().expect("valid principal"),
-        Actor::Service {
-            principal: "gateway".parse().expect("valid principal"),
-        },
-    )
-    .expect("trusted context binds");
-    let mut identities = BTreeMap::new();
-    identities.insert(
-        current_uid(),
-        MappedPeer {
-            context: gateway.clone(),
-            attestor: None,
-        },
-    );
-    let peer_bytes = serde_json::to_vec(&ResponseEnvelope::capabilities(
-        broker.capabilities(&gateway),
-        broker.command_words(&gateway),
-        broker.command_word_help(&gateway),
-    ))
-    .expect("peer response encodes")
-    .len();
-
-    let (capabilities, words, command_word_help) = broker.capability_ceiling();
-    assert!(
-        !capabilities.is_empty(),
-        "the ceiling must see what policy grants an attested principal"
-    );
-    let claim = mapped_slack_channel_claim();
-    let attestor = dekopon_broker::AttestorGrant {
-        namespaces: Some(vec!["drn:slack:*:t0123abc:*".parse().unwrap()]),
-    };
-    let (actual, actual_words, actual_help) = broker
-        .session_surface(&gateway, Some(&attestor), Some(&claim))
-        .unwrap_or_else(|_| panic!("mapped channel surface"));
-    assert_eq!(actual.len(), capabilities.len());
-    let ids: Vec<_> = capabilities
-        .iter()
-        .map(|available| available.capability.id.clone())
-        .collect();
-    let actual_space = broker
-        .space_grants(&gateway, Some(&attestor), Some(&claim))
-        .expect("mapped channel grants");
-    assert_eq!(actual_space, ids);
-    let login = dekopon_core::github::GithubLogin::new("alice-dev").unwrap();
-    let principal = broker.display_principal(&claim.subjects).unwrap();
-    let logins = BTreeMap::from([(principal.clone(), login.clone())]);
-    let actual_response =
-        ResponseEnvelope::chat_capabilities(actual, actual_words, actual_help, Some(principal))
-            .with_github_login(Some(login.clone()))
-            .with_space(Some(actual_space))
-            .with_retired_workspaces(probe_retired());
-    let actual_bytes = super::encoded_capability_response(&actual_response).unwrap();
-
-    let ceiling_bytes = serde_json::to_vec(
-        &ResponseEnvelope::chat_capabilities(
-            capabilities,
-            words,
-            command_word_help,
-            broker.principal_ceiling(),
-        )
-        .with_github_login(Some(login))
-        .with_space(Some(ids))
-        .with_retired_workspaces(probe_retired()),
-    )
-    .expect("ceiling response encodes")
-    .len();
-    assert!(ceiling_bytes > peer_bytes);
-    assert!(ceiling_bytes >= actual_bytes);
-    assert!(matches!(
-        validate_capability_responses(&broker, &identities, &logins, actual_bytes - 1),
-        Err(BrokerdError::CapabilityCeilingTooLarge { .. })
-    ));
-
-    let error = validate_capability_responses(&broker, &identities, &logins, peer_bytes)
-        .expect_err("a frame that cannot carry a session's answer must refuse to start");
-    assert!(
-        matches!(error, BrokerdError::CapabilityCeilingTooLarge { length, maximum }
-            if length == ceiling_bytes && maximum == peer_bytes),
-        "{error}"
-    );
-    validate_capability_responses(&broker, &identities, &logins, ceiling_bytes)
-        .expect("a frame that carries the widest answer starts");
 }
 
 #[tokio::test]
@@ -5515,6 +5410,7 @@ forbid(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"secret.use",
        resource == Dekopon::Secret::"drn:secret:example/login");
 "#;
+const LOGIN_UNUSABLE: &str = ": drn:secret:example/login can't be used here";
 const LOGIN_CLOSED_HERE: &str = ": this login isn't open to the person asking";
 const FETCH_WITH_LOGIN: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\", --bearer, \"drn:secret:example/login\"], capability: http-probe.fetch}\n";
 const FETCH: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch}\n";
@@ -5525,7 +5421,7 @@ async fn a_step_naming_a_login_the_secret_map_does_not_bind_to_its_call_is_refus
     fixture.write(MAPPED_SUBJECT, FETCH_WITH_LOGIN);
     fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.conditional-write", "");
     fixture
-        .assert_login_refused("", "fetch-for-chat-agent")
+        .assert_login_refused(LOGIN_UNUSABLE, "fetch-for-chat-agent")
         .await;
 
     fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.fetch", "");
@@ -5539,7 +5435,7 @@ async fn a_step_naming_a_login_the_policy_forbids_its_person_is_refused() {
     let pick = json!([WORKFLOW_LOGIN]);
     fixture.log_in(&pick, "http-probe.fetch", LOGIN_FORBIDDEN);
     fixture
-        .assert_login_refused(LOGIN_CLOSED_HERE, "fetch-for-chat-agent, no-login")
+        .assert_login_refused(LOGIN_UNUSABLE, "fetch-for-chat-agent, no-login")
         .await;
 
     fixture.log_in(&pick, "http-probe.fetch", "");
@@ -5603,6 +5499,21 @@ async fn a_step_is_refused_when_its_command_has_no_login_or_only_one_to_name() {
             "{refusal}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_step_naming_no_login_passes_with_the_one_pick_open_to_its_person() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH);
+    let permit = LOGIN_FORBIDDEN
+        .replace("no-login", "own-login")
+        .replace("forbid", "permit");
+    fixture.log_in(
+        &json!({"pick": [WORKFLOW_LOGIN]}),
+        "http-probe.fetch",
+        &permit,
+    );
+    assert!(fixture.refusals().await.is_empty());
 }
 
 #[tokio::test]

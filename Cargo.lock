@@ -1288,12 +1288,10 @@ version = "0.131.0"
 dependencies = [
  "base64 0.23.1",
  "dekopon-broker-protocol",
- "dekopon-capability",
  "dekopon-concurrency",
  "dekopon-config",
  "dekopon-core",
  "dekopon-model",
- "dekopon-model-auth",
  "dekopon-model-token-governor",
  "dekopon-process",
  "dekopon-shell",
@@ -1507,6 +1505,7 @@ dependencies = [
  "dekopon-core",
  "dekopon-gatewayd",
  "dekopon-process",
+ "dekopon-shell",
  "dekopon-telemetry",
  "dekopon-test-support",
  "dekopon-tui",
@@ -1551,7 +1550,6 @@ dependencies = [
  "aws-smithy-types",
  "axum",
  "base64 0.23.1",
- "cap",
  "clap",
  "dekopon-agent",
  "dekopon-broker",
@@ -1928,7 +1926,6 @@ dependencies = [
 name = "dekopon-test-support"
 version = "0.131.0"
 dependencies = [
- "dekopon-agent",
  "dekopon-broker-protocol",
  "dekopon-concurrency",
  "dekopon-model",

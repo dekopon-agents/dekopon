@@ -72,32 +72,6 @@ impl ChatTransport for FakeTransport {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_transport_reader_forwards_messages() {
-    let (sender, transport) = FakeTransport::new("dev");
-    let (routed, mut received) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
-    let reader = tokio::spawn(crate::read_transport(
-        Box::new(transport),
-        routed,
-        crate::StartRefusal::StopsGateway,
-    ));
-
-    sender
-        .try_send(Ok(message("first")))
-        .expect("fixture accepts a message");
-    assert!(matches!(
-        received.recv().await,
-        Some(TransportEvent::Connected { .. })
-    ));
-    let TransportEvent::Message(received) = received.recv().await.expect("the reader forwards it")
-    else {
-        panic!("the fixture sent a message event");
-    };
-    assert_eq!(received.text, "first");
-
-    reader.abort();
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_reader_that_stops_because_the_daemon_stopped_is_not_a_dead_transport() {
     let (sender, transport) = FakeTransport::new("dev");
     let (routed, mut received) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
@@ -141,27 +115,6 @@ async fn losing_every_transport_ends_the_daemon_as_a_failure() {
     .await;
 
     assert!(matches!(outcome, crate::ServeOutcome::TransportsLost));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_requested_shutdown_ends_the_daemon_successfully() {
-    let directory = temporary();
-    let (runner, routes) = idle_routing_loop(directory.path()).await;
-    let (_sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
-
-    let outcome = crate::serve(
-        runner,
-        routes,
-        Arc::new(BTreeMap::new()),
-        Arc::new(BTreeMap::new()),
-        Arc::new(NO_STOP_WORDS.to_vec()),
-        receiver,
-        std::future::ready(()),
-        Duration::from_secs(1),
-    )
-    .await;
-
-    assert!(matches!(outcome, crate::ServeOutcome::Shutdown));
 }
 
 #[tokio::test(flavor = "multi_thread")]

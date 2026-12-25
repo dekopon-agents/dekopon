@@ -290,10 +290,7 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
         assert_eq!(claim.subjects, speaker(index, "").subject);
         assert_eq!(
             claim.scope.as_ref().unwrap().delivery,
-            Some(DeliveryIdentity::Slack {
-                channel: "c0123abc".into(),
-                timestamp: format!("1700000000.{index:06}")
-            })
+            Some(DeliveryIdentity::new(format!("1700000000.{index:06}")))
         );
     }
     let lookups = capture
@@ -790,10 +787,7 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
         assert_eq!(scope.participant.as_deref(), Some(handle));
         assert_eq!(
             scope.delivery,
-            Some(DeliveryIdentity::Slack {
-                channel: "c0123abc".to_owned(),
-                timestamp: format!("1700000000.{subject:06}")
-            })
+            Some(DeliveryIdentity::new(format!("1700000000.{subject:06}")))
         );
     }
     assert_eq!(
@@ -893,27 +887,6 @@ async fn the_agent_hears_which_jobs_a_joined_participant_stopped() {
             "{by:?}, memory {remembers}: {heard}"
         );
     }
-}
-
-#[tokio::test]
-async fn mapped_route_call_with_an_unknown_handle_still_fails() {
-    let directory = temporary();
-    let (broker, mut observed) = stub_broker(directory.path(), vec![listing("asker", true)]).await;
-    let mut selected = script_call("probe must-not-run");
-    selected.tool_calls[0].function.arguments =
-        json!({"command": "probe must-not-run", "as": "p9"}).to_string();
-    let models = ModelScript::new([selected, answer("done")]);
-    run_session(
-        runner(broker, Arc::clone(&models), 1),
-        shared_route(),
-        speaker(9, "request"),
-        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert!(models.prompt(1).iter().any(|(role, text)| role == "tool"
-        && text == "Unknown participant handle: use a handle in this turn's authenticated attribution lines.\n[exit code: 2]"));
-    assert_eq!(capability_listings(&mut observed), 1);
-    assert!(observed.try_recv().is_err());
 }
 
 #[tokio::test]

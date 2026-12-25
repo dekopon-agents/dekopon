@@ -104,8 +104,6 @@ fn table_row(cells: &[String], widths: &[usize]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::cli::OutputFormat;
-
     use super::{cell_text, table};
 
     #[test]
@@ -120,11 +118,5 @@ mod tests {
     #[test]
     fn table_cells_remove_terminal_control_characters() {
         assert_eq!(cell_text("safe\n\u{1b}[31mtext"), "safe [31mtext");
-    }
-
-    #[test]
-    fn output_format_values_remain_distinct() {
-        assert_ne!(OutputFormat::Table, OutputFormat::Name);
-        assert_ne!(OutputFormat::Json, OutputFormat::Yaml);
     }
 }

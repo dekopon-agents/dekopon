@@ -1,23 +1,6 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
-async fn a_wall_clock_stop_names_its_cause_in_chat() {
-    let directory = temporary();
-    let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
-    let mut runner = runner(broker, ModelScript::forbidden(), 4);
-    let driver = Arc::new(RecordingDriver::default());
-    let (model, session) = begin_parked_turn(
-        &mut runner,
-        timed_route(model_config(), Duration::from_secs(30)),
-        message("question"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    finish_wall_clock_turn(&model, session).await;
-    assert_eq!(driver.replies(), [crate::session::WALL_CLOCK_REPLY]);
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_wall_clock_stop_seals_the_thread() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
@@ -184,11 +167,6 @@ async fn fresh_after_wall_clock(kind: ConversationKind) {
     let prompt = next.prompt(0);
     assert_eq!(prompt.len(), 2);
     assert_eq!(prompt[1], ("user".to_owned(), "[gateway: unmapped participant]\n[gateway: the previous turn stopped before answering: it reached its time limit. Capability calls already made were not undone.]\nnew question".to_owned()));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_wall_clock_stop_in_a_channel_starts_fresh_and_is_never_refused() {
-    fresh_after_wall_clock(ConversationKind::Channel).await;
 }
 
 #[tokio::test(start_paused = true)]

@@ -87,6 +87,7 @@ pub(crate) fn metered_runner(
 }
 
 pub(crate) fn serving_threads() -> dekopon_process::ShellThreads {
+    dekopon_test_support::supply_worker();
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => dekopon_process::ShellThreads::new(16, runtime),
         Err(_outside_runtime) => dekopon_test_support::shell_threads(),

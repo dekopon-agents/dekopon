@@ -133,52 +133,6 @@ fn body_spans_preserve_the_capture_encoding_and_item_numbers() {
 }
 
 #[test]
-fn an_r28_slot_line_parses_as_a_record_subject() {
-    let line = SlotLine {
-        at_ms: 2,
-        record: fixture().id,
-        part: NonZeroU8::new(1).unwrap(),
-        slot: Slot::Running,
-        subject: Subject::Record,
-    };
-    let raw = serde_json::to_string(&line).unwrap();
-    assert!(!raw.contains("subject"));
-    assert!(
-        serde_json::from_str::<SlotLine>(&raw)
-            .unwrap()
-            .subject
-            .is_record()
-    );
-}
-
-#[test]
-fn an_asset_slot_does_not_change_record_slots_in_the_walk() {
-    let (_dir, journal) = journal();
-    let record = fixture();
-    journal
-        .append_record("reviewer/record", &record, Vec::new())
-        .unwrap();
-    journal
-        .write_slot(
-            "reviewer/record",
-            SlotLine {
-                at_ms: 2,
-                record: record.id,
-                part: NonZeroU8::new(1).unwrap(),
-                slot: Slot::Generated("asset only".to_owned()),
-                subject: Subject::Asset(1.try_into().unwrap()),
-            },
-        )
-        .unwrap();
-    let snapshot = journal
-        .record_snapshot("reviewer/record", true)
-        .unwrap()
-        .unwrap();
-    assert_eq!(snapshot.records[0].header.summaries, vec![Slot::Queued; 3]);
-    assert_eq!(snapshot.records[0].asset_lines.len(), 1);
-}
-
-#[test]
 fn a_torn_tail_is_skipped_by_an_unlocked_reader() {
     let (_dir, journal) = journal();
     journal
@@ -243,30 +197,6 @@ struct R28Pin {
     at_ms: u64,
     record: RecordId,
     pin: Option<dekopon_agent::memory_tools::Rung>,
-}
-
-#[test]
-fn a_reader_without_subject_refuses_an_asset_line() {
-    let line = SlotLine {
-        at_ms: 2,
-        record: fixture().id,
-        part: NonZeroU8::new(1).unwrap(),
-        slot: Slot::Running,
-        subject: Subject::Asset(1.try_into().unwrap()),
-    };
-    assert!(serde_json::from_slice::<R28Slot>(&serde_json::to_vec(&line).unwrap()).is_err());
-    let old = R28Slot {
-        at_ms: 2,
-        record: fixture().id,
-        part: NonZeroU8::new(1).unwrap(),
-        slot: Slot::Running,
-    };
-    assert!(
-        serde_json::from_slice::<SlotLine>(&serde_json::to_vec(&old).unwrap())
-            .unwrap()
-            .subject
-            .is_record()
-    );
 }
 
 #[test]
@@ -434,68 +364,6 @@ fn a_walk_returns_asset_lines_unapplied_in_file_order() {
     assert_eq!(folded.records[0].asset_lines.len(), 3);
 }
 
-#[test]
-fn rewrites_preserve_arrival_entries_and_asset_lines_byte_for_byte() {
-    let (_dir, journal) = journal();
-    journal
-        .append_record(STEM, &fixture(), vec![arrival(1, 1)])
-        .unwrap();
-    journal
-        .write_slot(
-            STEM,
-            SlotLine {
-                at_ms: 3,
-                record: fixture().id,
-                part: NonZeroU8::new(1).unwrap(),
-                slot: Slot::Running,
-                subject: Subject::Asset(1.try_into().unwrap()),
-            },
-        )
-        .unwrap();
-    journal
-        .write_pin(
-            STEM,
-            PinLine {
-                at_ms: 4,
-                record: fixture().id,
-                pin: None,
-                subject: Subject::Asset(1.try_into().unwrap()),
-            },
-        )
-        .unwrap();
-    let path = journal.path(STEM);
-    let raw = std::fs::read_to_string(&path)
-        .unwrap()
-        .replace("\"arrived\":[{", "\"arrived\":[  {")
-        .replace("\"kind\":\"image\"", "\"kind\" : \"image\"")
-        .replace("\"atMs\":3", "\"atMs\" : 3");
-    std::fs::write(&path, raw.as_bytes()).unwrap();
-    let before = journal.record_snapshot(STEM, true).unwrap().unwrap();
-    let expected_arrived = before.records[0]
-        .arrived_raw
-        .as_ref()
-        .unwrap()
-        .get()
-        .to_owned();
-    let expected_lines = before.records[0].raw_asset_lines.clone();
-    let expected_body = read_body(&before, 0);
-    for _ in 0..2 {
-        journal.rewrite_records(STEM, |_| true).unwrap();
-        let after = journal.record_snapshot(STEM, true).unwrap().unwrap();
-        assert_eq!(
-            after.records[0].arrived_raw.as_ref().unwrap().get(),
-            expected_arrived
-        );
-        assert_eq!(after.records[0].raw_asset_lines, expected_lines);
-        assert_eq!(read_body(&after, 0), expected_body);
-        assert!(after.records[0].header.arrived[0].summaries.is_empty());
-    }
-    journal.rewrite_records(STEM, |_| false).unwrap();
-    let after = journal.record_snapshot(STEM, true).unwrap().unwrap();
-    assert!(after.records.is_empty());
-    assert_eq!(after.file.metadata().unwrap().len(), 0);
-}
-
 fn read_body(snapshot: &Snapshot, position: usize) -> Vec<u8> {
     let head = &snapshot.records[position];
     let mut body = vec![0; head.header.body_len as usize];
@@ -504,181 +372,6 @@ fn read_body(snapshot: &Snapshot, position: usize) -> Vec<u8> {
         .read_exact_at(&mut body, head.body_at)
         .unwrap();
     body
-}
-
-#[test]
-fn an_arrival_with_empty_summaries_round_trips() {
-    let asset = arrival(1, 7);
-    let decoded: ArrivedAsset =
-        serde_json::from_slice(&serde_json::to_vec(&asset).unwrap()).unwrap();
-    assert_eq!(decoded.item, 1);
-    assert_eq!(u64::from(decoded.number), 7);
-    assert!(decoded.summaries.is_empty());
-    let (_dir, journal) = journal();
-    journal
-        .append_record(STEM, &fixture(), vec![decoded])
-        .unwrap();
-    assert!(
-        journal
-            .record_snapshot(STEM, true)
-            .unwrap()
-            .unwrap()
-            .records[0]
-            .header
-            .arrived[0]
-            .summaries
-            .is_empty()
-    );
-}
-
-#[test]
-fn a_pin_survives_restart_without_rewriting_the_file() {
-    use dekopon_agent::memory_tools::Rung;
-    use std::os::unix::fs::MetadataExt as _;
-    let (dir, journal) = journal();
-    let mut record = fixture();
-    record.plan = None;
-    record.summaries.clear();
-    journal.append_record(STEM, &record, Vec::new()).unwrap();
-    let path = journal.path(STEM);
-    let inode = std::fs::metadata(&path).unwrap().ino();
-    let original = std::fs::read(&path).unwrap();
-    journal
-        .write_pin(
-            STEM,
-            PinLine {
-                at_ms: 2,
-                record: record.id,
-                pin: Some(Rung::Native),
-                subject: Subject::Record,
-            },
-        )
-        .unwrap();
-    drop(journal);
-    let (journal, _boot) = reopen(dir.path());
-    assert_eq!(
-        journal
-            .record_snapshot(STEM, true)
-            .unwrap()
-            .unwrap()
-            .records[0]
-            .header
-            .pin,
-        Some(Rung::Native)
-    );
-    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
-    assert!(std::fs::read(&path).unwrap().starts_with(&original));
-    journal
-        .write_pin(
-            STEM,
-            PinLine {
-                at_ms: 3,
-                record: record.id,
-                pin: None,
-                subject: Subject::Record,
-            },
-        )
-        .unwrap();
-    drop(journal);
-    let (journal, _boot) = reopen(dir.path());
-    assert_eq!(
-        journal
-            .record_snapshot(STEM, true)
-            .unwrap()
-            .unwrap()
-            .records[0]
-            .header
-            .pin,
-        None
-    );
-    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
-    journal.rewrite_records(STEM, |_| true).unwrap();
-    assert_eq!(
-        journal
-            .record_snapshot(STEM, true)
-            .unwrap()
-            .unwrap()
-            .records[0]
-            .header
-            .pin,
-        None
-    );
-}
-
-#[test]
-fn an_unlocked_header_reader_keeps_its_snapshot_across_a_rewrite() {
-    let (_dir, journal) = journal();
-    let mut first = fixture();
-    first.original = vec![Item::User(Kept::new("removed", 1024))];
-    journal.append_record(STEM, &first, Vec::new()).unwrap();
-    let mut second = fixture();
-    second.id = RecordId(2.try_into().unwrap());
-    second.turn = TurnId(2);
-    second.original = vec![Item::User(Kept::new("kept", 1024))];
-    journal.append_record(STEM, &second, Vec::new()).unwrap();
-    let old = std::thread::scope(|scope| {
-        let guard = journal.hold_io_for_test();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let reader = Arc::clone(&journal);
-        let worker = scope.spawn(move || tx.send(reader.record_snapshot(STEM, true)).unwrap());
-        let result = rx.recv_timeout(Duration::from_secs(3));
-        drop(guard);
-        worker.join().unwrap();
-        result
-            .expect("header reader does not wait for the writer lock")
-            .unwrap()
-            .unwrap()
-    });
-    journal
-        .rewrite_records(STEM, |header| header.id == second.id)
-        .unwrap();
-    let span = &old.records[1].header.spans[0];
-    assert_eq!(
-        escaped_text(
-            &old.file,
-            old.records[1].body_at + span.rel_offset,
-            span.len,
-            1024
-        )
-        .unwrap(),
-        "kept"
-    );
-    let new = journal.record_snapshot(STEM, true).unwrap().unwrap();
-    assert_eq!(new.records.len(), 1);
-    assert_eq!(new.records[0].body_at, 0);
-    assert_ne!(old.records[1].body_at, 0);
-}
-
-#[test]
-fn arrived_item_numbers_count_asset_markers_without_span_entries() {
-    let (_dir, journal) = journal();
-    let mut record = fixture();
-    record.original = vec![
-        Item::User(Kept::new("user", 1024)),
-        Item::Asset(1.try_into().unwrap()),
-        Item::Steer(Kept::new("steer", 1024)),
-        Item::Asset(2.try_into().unwrap()),
-    ];
-    journal
-        .append_record(STEM, &record, vec![arrival(1, 1), arrival(3, 2)])
-        .unwrap();
-    let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
-    let head = &snapshot.records[0];
-    assert_eq!(
-        head.header
-            .spans
-            .iter()
-            .map(|span| span.item)
-            .collect::<Vec<_>>(),
-        [0, 2]
-    );
-    let body: serde_json::Value = serde_json::from_slice(&read_body(&snapshot, 0)).unwrap();
-    for asset in &head.header.arrived {
-        assert_eq!(
-            body["b"][asset.item as usize]["asset"],
-            u64::from(asset.number)
-        );
-    }
 }
 
 #[test]
@@ -769,50 +462,6 @@ fn a_record_lookup_retains_only_its_header_and_ignores_unknown_side_fields() {
     .unwrap();
     let snapshot = journal.record_lookup(STEM, record).unwrap().unwrap();
     assert_eq!(snapshot.records[0].header.summaries[0], Slot::Queued);
-}
-
-#[test]
-fn span_kinds_use_the_v3_lowercase_tokens() {
-    assert_eq!(
-        serde_json::to_string(&Kind::Escaped).unwrap(),
-        "\"escaped\""
-    );
-    assert_eq!(serde_json::to_string(&Kind::Raw).unwrap(), "\"raw\"");
-}
-
-#[test]
-fn boot_pending_work_is_bounded_and_overflow_finalizes_later_parts() {
-    let (dir, journal) = journal();
-    for number in 1..=3 {
-        let mut record = fixture();
-        record.id = RecordId(number.try_into().unwrap());
-        record.turn = TurnId(number);
-        record.summaries[0] = Slot::Running;
-        journal.append_record(STEM, &record, Vec::new()).unwrap();
-    }
-    drop(journal);
-    let (journal, boot) = Journal::open_records(
-        dir.path(),
-        Duration::from_secs(3600),
-        Duration::from_secs(3600),
-        Duration::from_secs(3600),
-        1.try_into().unwrap(),
-    )
-    .unwrap();
-    assert_eq!(boot.tasks.len(), 1);
-    assert_eq!(boot.tasks[0].record.0.get(), 1);
-    assert_eq!(boot.requeued, 3);
-    assert_eq!(boot.overflowed, 6);
-    let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
-    assert_eq!(snapshot.records[0].header.summaries, vec![Slot::Queued; 3]);
-    assert!(
-        snapshot.records[1..]
-            .iter()
-            .flat_map(|head| &head.header.summaries)
-            .all(
-                |slot| matches!(slot, Slot::Error(error) if error.kind == SummaryFailure::Overflow)
-            )
-    );
 }
 
 #[test]
@@ -951,29 +600,6 @@ fn the_backward_window_skips_bodies_and_joins_side_lines_in_file_order() {
         assert_eq!(line.subject, Subject::Asset(expected.try_into().unwrap()));
     }
     assert!(DECODED_BYTES.get() < 64 * 1024);
-}
-
-#[test]
-fn a_backward_window_skips_a_torn_last_header_or_body_without_decoding_it() {
-    let (_dir, journal) = journal();
-    let record = fixture();
-    journal
-        .append_record("agent/hash", &record, Vec::new())
-        .unwrap();
-    for tail in [b"{\"b\":[\"torn".as_slice(), b"{\"h\":{\"torn"] {
-        let original = std::fs::metadata(journal.path("agent/hash")).unwrap().len();
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(journal.path("agent/hash"))
-            .unwrap();
-        file.write_all(tail).unwrap();
-        let snapshot = journal
-            .record_window("agent/hash", 2.try_into().unwrap())
-            .unwrap()
-            .unwrap();
-        assert_eq!(snapshot.records.len(), 1);
-        file.set_len(original).unwrap();
-    }
 }
 
 #[test]
@@ -1120,7 +746,9 @@ fn fields_a_newer_release_added_anywhere_in_a_journal_are_ignored() {
 #[test]
 fn boot_overflow_preserves_a_finalized_middle_slot_and_counts_only_pending_slots() {
     let (_dir, journal) = journal();
-    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
+    let mut first = fixture();
+    first.summaries[0] = Slot::Running;
+    journal.append_record(STEM, &first, Vec::new()).unwrap();
     let mut second = fixture();
     second.id = RecordId(2.try_into().unwrap());
     second.turn = TurnId(2);
@@ -1132,8 +760,11 @@ fn boot_overflow_preserves_a_finalized_middle_slot_and_counts_only_pending_slots
     journal.append_record(STEM, &second, Vec::new()).unwrap();
     let boot = journal.load_summary_tasks(1.try_into().unwrap()).unwrap();
     assert_eq!(boot.tasks.len(), 1);
+    assert_eq!(boot.tasks[0].record, first.id);
+    assert_eq!(boot.requeued, 2);
     assert_eq!(boot.overflowed, 2);
     let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
+    assert_eq!(snapshot.records[0].header.summaries, vec![Slot::Queued; 3]);
     let slots = &snapshot.records[1].header.summaries;
     assert_eq!(slots[1], Slot::Generated("kept".to_owned()));
     for index in [0, 2] {
@@ -1227,6 +858,7 @@ fn indexed_side_lines_join_the_first_kept_record_after_later_appends_and_a_rewri
 #[test]
 fn arrival_entries_and_lines_survive_the_horizon_sweep_and_the_cap() {
     use std::time::SystemTime;
+    let (capture, _guard) = crate::tests::capture_spans();
     let (_dir, mut journal) = journal();
     let now = SystemTime::now();
     let now_ms = super::super::millis(now);
@@ -1299,6 +931,25 @@ fn arrival_entries_and_lines_survive_the_horizon_sweep_and_the_cap() {
         .insert("reviewer".to_owned(), len - 1);
     journal.maintain(STEM, now, 1, &mut |_| {});
     assert_eq!(raw_of(&journal), (1, arrived, lines, body));
+    let expired: Vec<_> = capture
+        .events_where("dekopon_gatewayd", &[("event", "gateway_journal_expired")])
+        .iter()
+        .map(|record| {
+            (
+                record.field("memory.expiry.reason").unwrap().to_owned(),
+                record.field("memory.records.evicted").unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        expired,
+        [
+            ("record-age".to_owned(), "1".to_owned()),
+            ("agent-cap".to_owned(), "1".to_owned())
+        ]
+    );
+    journal.rewrite_records(STEM, |_| false).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
 }
 
 #[test]
@@ -1379,37 +1030,6 @@ fn an_asset_number_zero_is_refused_at_decode() {
 }
 
 #[test]
-fn an_unmatched_body_below_a_completed_record_is_corrupt_but_a_trailing_one_is_not() {
-    let (_dir, journal) = journal();
-    let mut record = fixture();
-    let orphan = |journal: &Journal| {
-        OpenOptions::new()
-            .append(true)
-            .open(journal.path("agent/hash"))
-            .unwrap()
-            .write_all(b"{\"b\":[]}\n")
-            .unwrap();
-    };
-    journal
-        .append_record("agent/hash", &record, Vec::new())
-        .unwrap();
-    orphan(&journal);
-    let trailing = journal
-        .record_window("agent/hash", 4.try_into().unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(trailing.records.len(), 1);
-    record.id = RecordId(NonZeroU64::new(2).unwrap());
-    journal
-        .append_record("agent/hash", &record, Vec::new())
-        .unwrap();
-    assert!(matches!(
-        journal.record_window("agent/hash", 4.try_into().unwrap()),
-        Err(JournalError::Corrupt)
-    ));
-}
-
-#[test]
 fn a_side_line_backlog_for_records_outside_the_window_is_streamed_not_retained() {
     let (_dir, journal) = journal();
     let mut record = fixture();
@@ -1476,7 +1096,9 @@ fn only_one_trailing_body_is_an_append_in_flight() {
     let path = journal.path("agent/hash");
     let original = std::fs::metadata(&path).unwrap().len();
     for tail in [
-        b"{\"b\":[]}\n".as_slice(),
+        b"{\"b\":[\"torn".as_slice(),
+        b"{\"h\":{\"torn",
+        b"{\"b\":[]}\n",
         b"{\"b\":[]}\n{\"h\":{\"torn",
         b"{\"b\":[]}\n{\"b\":[]}\n",
         b"{\"b\":[]}\n{\"b\":[]}\n{\"h\":{\"torn",
@@ -1491,6 +1113,17 @@ fn only_one_trailing_body_is_an_append_in_flight() {
         }
         file.set_len(original).unwrap();
     }
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(b"{\"b\":[]}\n").unwrap();
+    let mut second = fixture();
+    second.id = RecordId(2.try_into().unwrap());
+    journal
+        .append_record("agent/hash", &second, Vec::new())
+        .unwrap();
+    assert!(matches!(
+        journal.record_window("agent/hash", 4.try_into().unwrap()),
+        Err(JournalError::Corrupt)
+    ));
 }
 
 #[test]

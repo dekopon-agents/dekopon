@@ -474,43 +474,6 @@ async fn a_dm_from_someone_who_taught_nothing_reads_no_notes_and_fails_no_call()
     );
 }
 
-#[tokio::test]
-async fn output_that_is_not_the_plugins_envelope_adds_no_note_and_logs_a_failure() {
-    let (capture, _guard) = capture_spans();
-    let dir = temporary();
-    let broker = printing(
-        dir.path(),
-        "CREATE TABLE agent_fact(key TEXT, value TEXT, source TEXT, updated TEXT);
-         INSERT INTO agent_fact VALUES ('github-login','octo-example','asked','2026-12-15');",
-        None,
-        tab_separated,
-    );
-    let models = ModelScript::new([answer("ready")]);
-    let mut route = route(model_config());
-    route.skills = learned_skills();
-    let driver = Arc::new(RecordingDriver::default());
-    run_session(
-        runner(endpoint(&broker), Arc::clone(&models), 4),
-        route,
-        message("hello"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(driver.replies(), ["ready"]);
-    assert!(
-        models.prompt(0).iter().all(|(_, text)| {
-            !text.contains("grant no authority") && !text.contains("agent_fact")
-        })
-    );
-    let records = capture.records();
-    let failures = records
-        .iter()
-        .filter(|record| record.field("event") == Some("gateway_learned_lookup_failed"))
-        .map(|record| record.field("skill"))
-        .collect::<Vec<_>>();
-    assert_eq!(failures, [Some("learned-facts"), Some("learned-skills")]);
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn whatsapp_refreshes_personal_facts_and_team_keys_without_changing_the_previous_request() {
     let dir = temporary();

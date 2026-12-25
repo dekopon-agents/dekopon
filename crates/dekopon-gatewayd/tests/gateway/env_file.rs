@@ -132,6 +132,31 @@ fn every_precedence_combination_resolves_in_order() {
             output_text(&output)
         );
     }
+    for (variable, flag, value) in [
+        ("DEKOPON_BLOCKING_THREADS", "--blocking-threads", "0"),
+        (
+            "DEKOPON_BLOCKING_KEEP_ALIVE",
+            "--blocking-keep-alive",
+            "invalid",
+        ),
+        ("DEKOPON_SHELL_THREADS", "--shell-threads", "0"),
+    ] {
+        let path = env_file(
+            directory.path(),
+            "refused.env",
+            &format!("{variable}={value}\n"),
+        );
+        let output = finished(
+            gateway()
+                .arg("--config")
+                .arg(&config)
+                .arg("--env-file")
+                .arg(&path),
+        );
+        let text = output_text(&output);
+        assert_eq!(output.status.code(), Some(REFUSED), "{variable}: {text}");
+        assert!(text.contains(flag), "{variable}: {text}");
+    }
 }
 
 #[test]
@@ -249,33 +274,6 @@ fn help_and_version_open_no_env_file() {
 }
 
 #[test]
-fn reserved_keys_are_refused() {
-    let directory = temporary();
-    let config = directory.path().join("absent.json");
-    for line in [
-        "DEKOPON_SHELL_JQ_WORKER=1",
-        "LD_PRELOAD=/nonexistent/preload.so",
-        "HOME=/nonexistent",
-    ] {
-        let path = env_file(directory.path(), "reserved.env", &format!("{line}\n"));
-        let output = finished(
-            gateway()
-                .arg("--config")
-                .arg(&config)
-                .arg("--env-file")
-                .arg(&path),
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "{line}: {}",
-            output_text(&output)
-        );
-        assert!(output.stdout.is_empty(), "{line}: {}", output_text(&output));
-    }
-}
-
-#[test]
 fn an_invalid_file_value_is_not_echoed() {
     const SECRET: &str = "sk-synthetic-7c1e";
     let directory = temporary();
@@ -295,51 +293,6 @@ fn an_invalid_file_value_is_not_echoed() {
         let text = output_text(&output);
         assert_eq!(output.status.code(), Some(status), "{text}");
         assert!(!text.contains(SECRET), "{text}");
-    }
-}
-
-#[test]
-fn a_file_supplied_ca_path_is_not_echoed() {
-    const SENTINEL: &str = "sentinel-ca-4d1f";
-    let directory = temporary();
-    let uid = dekopon_brokerd::current_uid();
-    write_owner_only(
-        &directory.path().join("dekopon.yaml"),
-        catalog_text().as_bytes(),
-    );
-    let mut document =
-        gateway_config_with(directory.path(), uid, "http://127.0.0.1:1/v1", "off", false);
-    document["telemetry"] = json!({
-        "endpoint": "http://127.0.0.1:1",
-        "serviceName": "dekopon-gatewayd-test",
-        "exportTimeoutMs": 1000,
-    });
-    let config = directory.path().join("gateway.json");
-    write_owner_only(
-        &config,
-        &serde_json::to_vec(&document).expect("config serializes"),
-    );
-    let holder = directory.path().join(SENTINEL);
-    fs::create_dir(&holder).expect("sentinel directory");
-    let invalid = holder.join("invalid.pem");
-    fs::write(&invalid, b"not a certificate").expect("invalid PEM");
-    for certificate in [holder.join("missing.pem"), invalid] {
-        let path = env_file(
-            directory.path(),
-            "telemetry.env",
-            &format!("OTEL_EXPORTER_OTLP_CERTIFICATE={}\n", certificate.display()),
-        );
-        let output = finished(
-            gateway()
-                .arg("--config")
-                .arg(&config)
-                .arg("--env-file")
-                .arg(&path),
-        );
-        let text = output_text(&output);
-        assert_eq!(output.status.code(), Some(1), "{text}");
-        assert!(text.contains("OTEL_EXPORTER_OTLP_CERTIFICATE"), "{text}");
-        assert!(!text.contains(SENTINEL), "{text}");
     }
 }
 

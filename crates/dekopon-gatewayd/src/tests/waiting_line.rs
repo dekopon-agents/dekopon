@@ -1,7 +1,6 @@
 use super::*;
 use crate::session::{Admit, MAILBOX_CAPACITY, RESTARTING_REPLY, STOPPED_REPLY, WALL_CLOCK_REPLY};
 use dekopon_agent::{BudgetLimit, CancelSource};
-use dekopon_test_support::DriverCall;
 use tracing::instrument::WithSubscriber as _;
 
 const FIVE_MINUTES: Duration = Duration::from_secs(5 * 60);

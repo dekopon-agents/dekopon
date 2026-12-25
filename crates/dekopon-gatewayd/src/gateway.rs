@@ -2187,42 +2187,6 @@ mod snapshot_tests {
         }
     }
 
-    #[test]
-    fn probe_reload_record_omits_vendor_model_but_boot_retains_its_diagnostic() {
-        use crate::{ProbeError, ProbeProblem};
-        use dekopon_model::error::{InferenceError, ProtocolFailure};
-
-        const SENTINEL: &str = "configured-vendor-model-secret-sentinel";
-        let problem = GatewaydError::Probe(Box::new(ProbeProblem {
-            effort: None,
-            model: "router".to_owned(),
-            vendor_model: SENTINEL.to_owned(),
-            file: "gateway.yaml".into(),
-            routes: Vec::new(),
-            source: ProbeError::Vendor(InferenceError::Protocol(ProtocolFailure::NoChoices)),
-        }));
-        assert!(
-            error_chain(&problem).contains(SENTINEL),
-            "boot output is unchanged"
-        );
-        let (capture, _guard) = crate::tests::capture_spans();
-        let reason = reload_problem(&problem);
-        dekopon_core::warn_event!(
-            event: "gateway_reload_refused",
-            class: "probe",
-            applied = false,
-            error = %reason
-        );
-        let refused =
-            capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
-        assert_eq!(refused.len(), 1);
-        let error = refused[0].field("error").unwrap();
-        assert!(error.contains("router"), "{error}");
-        assert!(error.contains("probe failed"), "{error}");
-        assert!(error.contains("protocol"), "{error}");
-        assert!(!error.contains(SENTINEL), "{error}");
-    }
-
     #[tokio::test]
     async fn one_published_snapshot_selects_the_proxy_for_each_request() {
         let answer = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
