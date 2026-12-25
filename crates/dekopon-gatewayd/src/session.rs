@@ -4179,13 +4179,7 @@ async fn session_turn(
             }
             mailbox
         }
-        MailNotices::Command => {
-            // `mail who` finds the agents that read mail by their mailboxes, whichever store keeps the mail.
-            if let Some(mailbox) = mailbox {
-                mailbox.open_mailbox().await;
-            }
-            None
-        }
+        MailNotices::Command => None,
     };
     let as_sent = (!shared_room || registered.inventory.is_empty())
         && journaled

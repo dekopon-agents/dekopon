@@ -37,7 +37,7 @@ const SIGNED: &str = "drn:secret:mail/signed";
 const ANYONE: &str = "true";
 
 const OWN: [&str; 2] = ["helper", "reviewer"];
-const THEIRS: [&str; 2] = ["reviewer@bob", "writer@bob"];
+const THEIRS: [&str; 3] = ["helper@bob", "reviewer@bob", "writer@bob"];
 
 #[derive(Clone, Copy)]
 enum Store {
@@ -152,7 +152,10 @@ fn config(root: &Path, gateway: &str, server: &str, defaults: &[&str]) -> Value 
             "attestor": {"namespaces": ["drn:slack:*:*:*"]}}],
         "providers": [provider_fixture("http-probe-provider.wasm"), provider_fixture("gateway-actions-provider.wasm")],
         "secretMapPath": write(root, "secrets.json", &serde_json::to_vec(&secrets).unwrap()),
-        "principals": {"alice": {"subjects": [SUBJECT]}},
+        "principals": {
+            "alice": {"subjects": [SUBJECT]},
+            "bob": {"subjects": ["drn:slack:user:t0123abc:u0bob"]},
+        },
         "agents": {"writer": {"credentials": {"http-probe": {
             "default": defaults, "pick": [WHO],
         }}}},
@@ -208,11 +211,18 @@ impl Rig {
         let calls = Arc::new(LiveCalls::default());
         let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
         let room = MailRoom::idle();
-        for name in ["writer"].iter().chain(&OWN).chain(&THEIRS) {
-            assert!(room.store.opened(&address(name)).unwrap().is_none());
-        }
         let routes = routes().await;
         let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+        let observed = children.client().unwrap().observe_generation().await;
+        let people = observed.unwrap().people;
+        assert_eq!(
+            people
+                .iter()
+                .map(dekopon_core::PrincipalId::as_str)
+                .collect::<Vec<_>>(),
+            ["alice", "bob"]
+        );
+        generation.name_people_for_test(&["alice", "bob"]);
         let answers = Arc::new(Mutex::new(Vec::new()));
         let answered = Arc::clone(&answers);
         let tokens = Arc::new(Mutex::new(BTreeSet::new()));
@@ -514,12 +524,6 @@ async fn the_list_is_the_pair_the_fence_names_and_follows_a_reload() {
 
     rig.reload(&policy(&only_path("/v1/mail/send/helper"), ""))
         .await;
-    assert!(
-        rig.routes
-            .routes()
-            .iter()
-            .all(|route| route.agent.as_str() != "helper")
-    );
     assert_eq!(
         rig.who(Store::Gateway).await,
         [json!({"to": "helper", "about": "Helps out"})]
@@ -581,7 +585,7 @@ async fn an_agent_that_lists_no_sending_token_gets_an_empty_list() {
     ] {
         rig.agrees(store, &[]).await;
         let (_, output) = rig.reached_by_sending(store).await;
-        assert_eq!(output.matches(&told).count(), 4, "{output}");
+        assert_eq!(output.matches(&told).count(), 5, "{output}");
     }
     rig.finish().await;
 }
@@ -589,7 +593,13 @@ async fn an_agent_that_lists_no_sending_token_gets_an_empty_list() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_checks_each_request_against_the_default_login_for_its_host() {
     let rig = Rig::new(&[SAME, SERVER], &policy(ANYONE, "")).await;
-    let everyone = ["helper", "reviewer", "reviewer@bob", "writer@bob"];
+    let everyone = [
+        "helper",
+        "reviewer",
+        "helper@bob",
+        "reviewer@bob",
+        "writer@bob",
+    ];
     rig.agrees(Store::Gateway, &OWN).await;
     rig.agrees(Store::Server, &everyone).await;
     rig.reload(&policy(
@@ -610,7 +620,13 @@ async fn a_mail_servers_recipients_in_the_body_are_listed_as_a_send_reaches_them
     let rig = Rig::new(&[SERVER], &policy(ANYONE, "")).await;
     rig.agrees(
         Store::Server,
-        &["helper", "reviewer", "reviewer@bob", "writer@bob"],
+        &[
+            "helper",
+            "reviewer",
+            "helper@bob",
+            "reviewer@bob",
+            "writer@bob",
+        ],
     )
     .await;
     rig.reload(&policy(
@@ -621,21 +637,30 @@ async fn a_mail_servers_recipients_in_the_body_are_listed_as_a_send_reaches_them
     rig.agrees(Store::Server, &["helper", "reviewer@bob"]).await;
 
     const EXTRA: usize = 2 * dekopon_broker_protocol::SendQuestion::MAX_REQUESTS + 2;
-    for extra in 0..EXTRA {
-        let name = format!("extra-{extra}@bob");
-        assert!(rig.room.store.opened(&address(&name)).unwrap().is_none());
-    }
+    let extra = (0..EXTRA).map(|extra| format!("extra-{extra}"));
+    let people = ["alice".to_owned(), "bob".to_owned()]
+        .into_iter()
+        .chain(extra)
+        .collect::<Vec<_>>();
+    rig.generation
+        .name_people_for_test(&people.iter().map(String::as_str).collect::<Vec<_>>());
     rig.reload(&policy(ANYONE, "")).await;
     let listed = rig.who(Store::Server).await;
-    assert_eq!(listed.len(), EXTRA + 4);
-    assert!(listed.contains(&json!({"to": "extra-0@bob"})));
+    assert_eq!(listed.len(), 3 * EXTRA + 5);
+    assert!(listed.contains(&json!({"to": "helper@extra-0", "about": "Helps out"})));
     rig.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signed_mail_server_lists_whom_a_send_reaches_and_never_hears_another_sender() {
     let rig = Rig::new(&[SIGNED], &policy(ANYONE, "")).await;
-    let everyone = ["helper", "reviewer", "reviewer@bob", "writer@bob"];
+    let everyone = [
+        "helper",
+        "reviewer",
+        "helper@bob",
+        "reviewer@bob",
+        "writer@bob",
+    ];
     rig.agrees(Store::Signed, &everyone).await;
 
     let own = "writer@alice.agents.example";

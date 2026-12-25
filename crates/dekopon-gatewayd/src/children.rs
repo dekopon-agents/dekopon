@@ -749,6 +749,12 @@ pub(crate) mod tests {
             "agent": "writer",
             "model": "second-model"
         }));
+        document["routes"].as_array_mut().unwrap().push(json!({
+            "transport": "dev",
+            "conversation": {"kind": ["directMessage"], "ids": ["third"]},
+            "agent": "helper",
+            "model": "second-model"
+        }));
         let config = crate::tests::load(directory.path(), &document)
             .await
             .unwrap();

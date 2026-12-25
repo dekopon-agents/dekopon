@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::store::MailAddress;
 
-use super::{REQUEST_BYTES, UNSIGNED, stored};
+use super::{REQUEST_BYTES, UNSIGNED};
 use crate::control::{
     Control, inline_schema,
     subagents::{decode, plain, signed_body, usage},
@@ -187,14 +187,8 @@ pub(in crate::control) async fn who(
         }
     };
     let from = MailAddress::from(scope);
-    let candidates = {
-        let state = Arc::clone(&state);
-        let from = from.clone();
-        match stored(move || state.mail.store.others(&from)).await {
-            Ok(candidates) => candidates,
-            Err(response) => return response,
-        }
-    };
+    let generation = state.generation.load();
+    let candidates = generation.other_mailboxes(&from);
     let (own, others) = candidates
         .split_at(candidates.partition_point(|candidate| candidate.principal == from.principal));
     let answer = async {
@@ -237,7 +231,6 @@ pub(in crate::control) async fn who(
         passed = passing.len(),
         "gateway.mail.who"
     );
-    let generation = state.generation.load();
     let reachable = passing
         .iter()
         .map(|to| Reachable {

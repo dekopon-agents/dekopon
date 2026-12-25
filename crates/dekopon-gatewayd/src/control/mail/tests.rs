@@ -29,7 +29,6 @@ const NO_SUCH_MAIL: &str =
 struct Post {
     router: Router,
     signer: ConfirmedKey,
-    room: MailRoom,
     generation: CurrentGeneration,
     _keys: tempfile::TempDir,
 }
@@ -44,17 +43,11 @@ impl Post {
         let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
         let room = MailRoom::over(store);
         let generation = routes().await;
-        let router = router(
-            generation.clone(),
-            verifier,
-            stores(None),
-            room.clone(),
-            calls,
-        );
+        generation.name_people_for_test(&["alice", "bob"]);
+        let router = router(generation.clone(), verifier, stores(None), room, calls);
         Self {
             router,
             signer,
-            room,
             generation,
             _keys: directory,
         }
@@ -128,14 +121,6 @@ impl Post {
         self.call(who, operation, (Method::POST, &path), &body)
             .await
     }
-
-    fn open(&self, (agent, principal): (&str, &str)) {
-        let address = MailAddress {
-            agent: agent.parse().unwrap(),
-            principal: principal.parse().unwrap(),
-        };
-        assert!(self.room.store.opened(&address).unwrap().is_none());
-    }
 }
 
 const WRITER: (&str, &str) = ("writer", "alice");
@@ -148,7 +133,6 @@ fn stored_for(name: &str) -> (u16, String) {
 
 async fn conforms(post: &Post) {
     for reader in [WRITER, REVIEWER, BOBS] {
-        post.open(reader);
         assert!(post.list(reader).await.is_empty());
     }
     let bodies = [
@@ -195,7 +179,7 @@ async fn conforms(post: &Post) {
         post.send(WRITER, "nobody", "hello").await,
         (
             404,
-            "nobody reads mail at nobody, so nothing was stored; check the name, or have that agent run once where it may read mail".to_owned()
+            "there is no agent at nobody, so nothing was stored; check the name".to_owned()
         )
     );
     assert_eq!(
@@ -248,8 +232,6 @@ async fn mail_routes_keep_one_contract_on_disk_and_in_memory() {
 #[tokio::test]
 async fn a_send_names_its_recipient_only_in_the_path_its_operation_covers() {
     let post = Post::over(MailStore::at_boot(None).unwrap()).await;
-    post.open(REVIEWER);
-    post.open(BOBS);
     let body = r#"{"text":"hello"}"#;
     let send = |operation, path: String, body| {
         let post = &post;
@@ -329,12 +311,20 @@ async fn a_send_names_its_recipient_only_in_the_path_its_operation_covers() {
 }
 
 #[tokio::test]
+async fn an_agent_that_has_never_run_gets_mail() {
+    let post = Post::over(MailStore::at_boot(None).unwrap()).await;
+    assert_eq!(
+        post.send(WRITER, "reviewer", "before its first turn").await,
+        stored_for("reviewer")
+    );
+}
+
+#[tokio::test]
 async fn an_agent_taken_out_of_the_configuration_gets_no_mail_until_it_is_back() {
     let post = Post::over(MailStore::at_boot(None).unwrap()).await;
     let configured = Arc::clone(&post.generation.load().routes);
     let sends = [("reviewer", REVIEWER), ("reviewer@bob", BOBS)];
-    for (to, reader) in sends {
-        post.open(reader);
+    for (to, _) in sends {
         assert_eq!(post.send(WRITER, to, "before").await, stored_for(to));
     }
 
@@ -345,9 +335,7 @@ async fn an_agent_taken_out_of_the_configuration_gets_no_mail_until_it_is_back()
             post.send(WRITER, to, "while it is gone").await,
             (
                 404,
-                format!(
-                    "nobody reads mail at {to}, so nothing was stored; check the name, or have that agent run once where it may read mail"
-                )
+                format!("there is no agent at {to}, so nothing was stored; check the name")
             )
         );
     }
@@ -450,12 +438,6 @@ async fn who_answers_only_a_live_call_and_never_guesses() {
     };
     let good = sends("hello").to_string();
 
-    post.open(WRITER);
-    assert_eq!(
-        ask(live.clone(), good.clone()).await,
-        (200, "[]".to_owned())
-    );
-    post.open(REVIEWER);
     let unchecked = "who you can write to could not be checked; try again later";
     assert_eq!(
         ask(live.clone(), good.clone()).await,
