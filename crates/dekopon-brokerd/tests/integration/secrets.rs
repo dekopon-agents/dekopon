@@ -7,7 +7,7 @@
 
 use std::{
     fs,
-    io::{Read as _, Write as _},
+    io::{BufRead as _, Read as _, Write as _},
     os::unix::fs::{FileTypeExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -1233,4 +1233,357 @@ fn a_login_the_command_cannot_fill_is_refused_before_it_reads_a_key() {
         assert!(text.contains(&reason), "{text}");
         assert!(text.contains(drn), "{text}");
     }
+}
+
+struct Link {
+    child: Process,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    url: String,
+    http: reqwest::Client,
+}
+
+fn link_command(config: &Path, drn: &str, options: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"));
+    command
+        .arg("--config")
+        .arg(config)
+        .args(["secret", "link", drn])
+        .args(options)
+        .env_remove("DEKOPON_SECRET_PAGE_LISTEN")
+        .env_remove("DEKOPON_SECRET_PAGE_URL")
+        .env("RUST_LOG", "trace")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+impl Link {
+    fn open(config: &Path, drn: &str, options: &[&str]) -> Self {
+        let mut child = Process(link_command(config, drn, options).spawn().unwrap());
+        let mut stdout = std::io::BufReader::new(child.0.stdout.take().unwrap());
+        let mut url = String::new();
+        stdout.read_line(&mut url).unwrap();
+        Self {
+            child,
+            stdout,
+            url: url.trim_end().to_owned(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        }
+    }
+
+    fn authority(&self) -> &str {
+        self.url.split('/').nth(2).unwrap()
+    }
+
+    fn connect(&self) -> std::io::Result<std::net::TcpStream> {
+        std::net::TcpStream::connect(self.authority())
+    }
+
+    fn start_request(&self, length: usize) -> std::net::TcpStream {
+        let mut connection = self.connect().unwrap();
+        let path = self.url.split_once(self.authority()).unwrap().1;
+        write!(
+            connection,
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Length: {length}\r\n\r\n",
+            self.authority()
+        )
+        .unwrap();
+        connection
+    }
+
+    async fn paste(&self, key: &str) -> reqwest::Result<(u16, String)> {
+        let answer = self.http.post(&self.url).body(encoded(key)).send().await?;
+        Ok((answer.status().as_u16(), answer.text().await?))
+    }
+
+    async fn end(mut self) -> (Option<i32>, String, String) {
+        let until = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = self.child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < until, "the command is still running");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(self.connect().is_err(), "something still listens");
+        let [mut printed, mut told] = [String::new(), String::new()];
+        self.stdout.read_to_string(&mut printed).unwrap();
+        let mut stderr = self.child.0.stderr.take().unwrap();
+        stderr.read_to_string(&mut told).unwrap();
+        for text in [&printed, &told] {
+            assert!(!text.contains(FIXTURE), "{text}");
+        }
+        (status.code(), printed, told)
+    }
+}
+
+fn encoded(key: &str) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("key", key)
+        .finish()
+}
+
+#[tokio::test]
+async fn one_of_ten_keys_pasted_at_once_is_saved_and_the_next_call_uses_it() {
+    let api = LoopbackServer::once(&answer("200 OK", "{}"));
+    let authority = api.authority().to_owned();
+    let mut fixture = Fixture::new();
+    fixture.file(TYPED, &authority, None);
+    let config = fixture.finish(&authority);
+    let _broker = fixture.serve(&config).await;
+    let link = Link::open(&config, TYPED, &[]);
+    let digits = link.url.rsplit('/').next().unwrap();
+    assert!(digits.len() == 48 && digits.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(
+        link.url,
+        format!("http://{}/secret/{digits}", link.authority())
+    );
+
+    for _ in 0..5 {
+        let head = link.http.head(&link.url).send().await.unwrap();
+        assert_eq!(head.status(), 200);
+        let opened = link.http.get(&link.url).send().await.unwrap();
+        assert_eq!(opened.status(), 200);
+        for (name, value) in [
+            ("cache-control", "no-store"),
+            ("referrer-policy", "no-referrer"),
+            ("x-robots-tag", "noindex"),
+            (
+                "content-security-policy",
+                "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+            ),
+        ] {
+            assert_eq!(opened.headers()[name], value);
+        }
+        let page = opened.text().await.unwrap();
+        assert!(page.contains(TYPED) && page.contains(&authority), "{page}");
+        for loading in ["<script", "src=", "href=", "url("] {
+            assert!(!page.contains(loading), "{page}");
+        }
+    }
+    let guessed = link.url.replace(digits, &"0".repeat(48));
+    let guess = link
+        .http
+        .post(&guessed)
+        .body(encoded("made-up-fixture-guessed-key"));
+    assert_eq!(guess.send().await.unwrap().status(), 404);
+
+    let (status, page) = link.paste("made-up-fixture").await.unwrap();
+    assert_eq!(status, 422, "{page}");
+    assert!(page.contains("shorter than the 16-byte minimum"), "{page}");
+    assert!(page.contains("<form") && !page.contains(FIXTURE), "{page}");
+    let path = fixture.path("typed");
+    assert!(!path.exists());
+
+    let _held_open = (link.connect().unwrap(), link.start_request(1));
+    let keys: Vec<_> = (0..10)
+        .map(|number| format!("made-up-fixture-raced-key-{number}"))
+        .collect();
+    let answers = futures_util::future::join_all(keys.iter().map(|key| link.paste(key))).await;
+    let mut won = Vec::new();
+    for (key, answer) in keys.iter().zip(answers) {
+        // A connection the closed page never took ends in an error, which is no win either.
+        match answer {
+            Ok((200, page)) => {
+                assert!(page.contains("Saved."), "{page}");
+                won.push(key);
+            }
+            Ok((status, page)) => assert_eq!(status, 410, "{page}"),
+            Err(_) => {}
+        }
+    }
+    assert_eq!(won.len(), 1, "{won:?}");
+    assert_eq!(&fs::read_to_string(&path).unwrap(), won[0]);
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let (code, printed, told) = link.end().await;
+    assert_eq!(code, Some(0), "{told}");
+    assert_eq!(printed, format!("saved {TYPED}, sent to {authority}\n"));
+    assert_eq!(told, "");
+
+    let (after, _) = fixture.call(TYPED, &format!("http://{authority}/")).await;
+    assert_eq!(after.outcome, InvocationOutcome::Succeeded, "{after:?}");
+    let sent = format!("authorization: Bearer {}\r\n", won[0]);
+    assert!(api.request_text().contains(&sent));
+    assert!(!fixture.log().contains(FIXTURE));
+}
+
+#[tokio::test]
+async fn an_unused_link_ends_with_one_sentence_and_a_key_finished_late_is_not_saved() {
+    let mut fixture = Fixture::new();
+    fixture.file(TYPED, "api.example.test", None);
+    let config = fixture.finish("api.example.test");
+    let link = Link::open(&config, TYPED, &["--expires", "1s"]);
+    let _held_open = (link.connect().unwrap(), link.start_request(1));
+    let body = encoded("made-up-fixture-late-key");
+    let mut late = link.start_request(body.len());
+    while link.connect().is_ok() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    late.write_all(body.as_bytes()).unwrap();
+    let mut answer = String::new();
+    late.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 410 "), "{answer}");
+    assert!(answer.contains("this link has expired"), "{answer}");
+
+    let (code, printed, told) = link.end().await;
+    assert_eq!((code, printed.as_str()), (Some(1), ""), "{told}");
+    assert_eq!(
+        told,
+        "dekopon-brokerd: nobody used the link within 1s; run the command again for a new one\n"
+    );
+    assert!(!fixture.path("typed").exists());
+}
+
+#[tokio::test]
+async fn a_document_that_logins_share_keeps_its_lines_and_a_failed_save_leaves_the_link_open() {
+    const DOCUMENT: &str = "a: made-up-fixture-new-a\nb: made-up-fixture-new-b";
+    let mut fixture = Fixture::new();
+    let folder = fixture.path("keys");
+    fs::create_dir(&folder).unwrap();
+    let source = json!({"kind": "secureFile", "path": folder.join("both")});
+    for name in ["a", "b"] {
+        let host = format!("{name}.example.test");
+        fixture.bind(&format!("drn:secret:api/{name}"), &host, source.clone());
+        fixture.entries.last_mut().unwrap()["projection"] =
+            json!({"format": "yaml", "pointer": format!("/{name}")});
+    }
+    let config = fixture.finish("a.example.test");
+    let link = Link::open(&config, "drn:secret:api/a", &[]);
+    let page = link.http.get(&link.url).send().await.unwrap();
+    let page = page.text().await.unwrap();
+    for named in [
+        "Whole YAML document",
+        "drn:secret:api/a and drn:secret:api/b",
+        "a.example.test, b.example.test",
+    ] {
+        assert!(page.contains(named), "{page}");
+    }
+    let (status, page) = link.paste(&"\r\n".repeat(1024 * 1024 + 1)).await.unwrap();
+    assert_eq!(status, 422);
+    assert!(page.contains("source response is too large"), "{page}");
+
+    let pasted = DOCUMENT.replace('\n', "\r\n");
+    let away = fixture.path("away");
+    fs::rename(&folder, &away).unwrap();
+    let (status, page) = link.paste(&pasted).await.unwrap();
+    assert_eq!(status, 500, "{page}");
+    assert!(
+        page.contains("could not be written") && page.contains("<form"),
+        "{page}"
+    );
+    assert!(!page.contains(folder.to_str().unwrap()), "{page}");
+    fs::rename(&away, &folder).unwrap();
+    let (status, page) = link.paste(&pasted).await.unwrap();
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(fs::read_to_string(folder.join("both")).unwrap(), DOCUMENT);
+    let (code, _, told) = link.end().await;
+    assert_eq!(code, Some(0), "{told}");
+    assert!(told.contains("could not save the key") && told.contains(folder.to_str().unwrap()));
+}
+
+#[tokio::test]
+async fn a_key_whose_folder_cannot_be_synced_is_saved_once_with_a_warning() {
+    // Root opens a folder of any mode.
+    if dekopon_brokerd::current_uid() == 0 {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let folder = fixture.path("keys");
+    fs::create_dir(&folder).unwrap();
+    let source = json!({"kind": "secureFile", "path": folder.join("typed")});
+    fixture.bind(TYPED, "api.example.test", source);
+    let config = fixture.finish("api.example.test");
+    // Files can be made and replaced here, but the folder can't be opened to sync it.
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o300)).unwrap();
+    let warning = "the new key is in place, but a power failure could bring the old one back: ";
+
+    let link = Link::open(&config, TYPED, &[]);
+    let _held_open = link.start_request(1);
+    let first = "made-up-fixture-first-key";
+    let (status, page) = link.paste(first).await.unwrap();
+    assert_eq!(status, 200, "{page}");
+    // The page may already have stopped taking connections, which refuses the key as well.
+    if let Ok((status, page)) = link.paste("made-up-fixture-second-key").await {
+        assert_eq!(status, 410, "{page}");
+    }
+    let (code, printed, told) = link.end().await;
+    assert_eq!(code, Some(0), "{told}");
+    assert!(printed.starts_with("saved "), "{printed}");
+    assert!(
+        told.contains(warning) && told.lines().count() == 1,
+        "{told}"
+    );
+    assert!(told.contains(folder.to_str().unwrap()), "{told}");
+    assert_eq!(fs::read_to_string(folder.join("typed")).unwrap(), first);
+
+    let (saved, text) = set_from_pipe(&config, TYPED, "made-up-fixture-set-key");
+    assert!(
+        saved && text.contains("saved ") && text.contains(warning),
+        "{text}"
+    );
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_taken_port_is_refused_without_a_link_and_the_public_address_is_printed() {
+    let mut fixture = Fixture::new();
+    fixture.file(TYPED, "api.example.test", None);
+    let config = fixture.finish("api.example.test");
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = held.local_addr().unwrap().to_string();
+    let refused = |options: &[&str], variables: &[(&str, &str)], reason: &str| {
+        let output = link_command(&config, TYPED, options)
+            .args(["--expires", "0s"])
+            .envs(variables.iter().copied())
+            .output()
+            .unwrap();
+        let told = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{told}");
+        assert!(output.stdout.is_empty() && told.contains(reason), "{told}");
+        assert!(!told.contains(FIXTURE), "{told}");
+    };
+    let reason = format!("cannot open the page on {taken}; another link may still be open there");
+    refused(&["--listen", &taken], &[], &reason);
+    refused(&[], &[("DEKOPON_SECRET_PAGE_LISTEN", &taken)], &reason);
+    for base in ["dekopon.example.com:9082", "ftp://dekopon.example.com"] {
+        refused(&["--url", base], &[], "must start with http:// or https://");
+    }
+    refused(
+        &["--url", "dekopon.example.com"],
+        &[],
+        "must be an address such as",
+    );
+    for base in [
+        "https://made-up-fixture-user@dekopon.example.com",
+        "https://:made-up-fixture-password@dekopon.example.com",
+        "https://dekopon.example.com/?made-up-fixture-query",
+        "https://dekopon.example.com/#made-up-fixture-fragment",
+    ] {
+        let reason = "must have no user name, password, ? or #";
+        refused(&["--url", base], &[], reason);
+        refused(&[], &[("DEKOPON_SECRET_PAGE_URL", base)], reason);
+        let help = link_command(&config, TYPED, &["--help"])
+            .env("DEKOPON_SECRET_PAGE_URL", base)
+            .output()
+            .unwrap();
+        let help = String::from_utf8(help.stdout).unwrap();
+        assert!(help.contains("DEKOPON_SECRET_PAGE_URL"), "{help}");
+        assert!(!help.contains(FIXTURE), "{help}");
+    }
+
+    drop(held);
+    let output = link_command(&config, TYPED, &["--expires", "0s"])
+        .env("DEKOPON_SECRET_PAGE_LISTEN", &taken)
+        .env("DEKOPON_SECRET_PAGE_URL", "https://dekopon.example.com/")
+        .output()
+        .unwrap();
+    let printed = String::from_utf8(output.stdout).unwrap();
+    let digits = printed.strip_prefix("https://dekopon.example.com/secret/");
+    assert_eq!(
+        digits.map(|digits| digits.trim_end().len()),
+        Some(48),
+        "{printed}"
+    );
 }

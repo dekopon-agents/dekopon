@@ -10,6 +10,8 @@
 #[cfg(unix)]
 mod observed;
 #[cfg(unix)]
+mod secret_page;
+#[cfg(unix)]
 mod secret_prompt;
 #[cfg(unix)]
 use observed::observed;
@@ -20,7 +22,7 @@ use std::{io, num::NonZeroUsize, path::PathBuf, process::ExitCode};
 #[cfg(unix)]
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum, error::ErrorKind};
 #[cfg(unix)]
-use dekopon_core::error_chain;
+use dekopon_core::{error_chain, private_file::Placed};
 #[cfg(unix)]
 use dekopon_telemetry::{Console, ConsoleFilter, ConsoleFormat, ConsoleWriter, Install};
 #[cfg(unix)]
@@ -106,6 +108,45 @@ enum SecretCommand {
     Set {
         /// Name of an entry in the secret map whose source is a secureFile.
         drn: dekopon_core::SecretDrn,
+    },
+    /// Print a link to a page that takes a key once, and wait until someone saves the key there.
+    ///
+    /// Run as the broker's UID and pass --config before secret:
+    ///
+    ///   dekopon-brokerd --config broker.yaml secret link drn:secret:example/api-key
+    ///
+    /// The link is printed at once, and the command then waits up to --expires. An agent runs it in
+    /// the background, sends the link to the person who has the key, and waits for the line that
+    /// starts with "saved" and exit code 0. The key itself is never printed.
+    ///
+    /// Opening the page uses nothing up, and a key the broker could not use is refused there and
+    /// leaves the link open. Whoever holds the link can set this one key, once. With exit code 1
+    /// nothing was saved: run the command again for a new link.
+    #[command(verbatim_doc_comment)]
+    Link {
+        /// Name of an entry in the secret map whose source is a secureFile.
+        drn: dekopon_core::SecretDrn,
+        /// Address and port the page listens on; port 0 takes a free one.
+        #[arg(
+            long,
+            env = "DEKOPON_SECRET_PAGE_LISTEN",
+            value_name = "IP:PORT",
+            default_value = "127.0.0.1:0"
+        )]
+        listen: std::net::SocketAddr,
+        /// Public base address that reaches the page, such as https://dekopon.example.com. The
+        /// command adds /secret/ and 48 hexadecimal digits. Without it the link is http:// and the
+        /// listening address, which by default opens only on this machine.
+        #[arg(
+            long,
+            env = "DEKOPON_SECRET_PAGE_URL",
+            hide_env_values = true,
+            value_name = "URL"
+        )]
+        url: Option<String>,
+        /// How long the link stays open.
+        #[arg(long, value_name = "DURATION", default_value = "15m")]
+        expires: humantime::Duration,
     },
 }
 
@@ -498,9 +539,7 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
             });
             observed(install, execute_check(check), None).await
         }
-        Some(Command::Secret {
-            command: SecretCommand::Set { drn },
-        }) => {
+        Some(Command::Secret { command }) => {
             let Some(config) = cli.config else {
                 let missing = Cli::command().error(
                     ErrorKind::MissingRequiredArgument,
@@ -508,7 +547,16 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
                 );
                 return dekopon_core::render_cli_error(missing, Cli::command());
             };
-            match set_secret(&config, &drn).await {
+            let saved = match command {
+                SecretCommand::Set { drn } => set_secret(&config, &drn).await,
+                SecretCommand::Link {
+                    drn,
+                    listen,
+                    url,
+                    expires,
+                } => link_secret(&config, &drn, listen, url.as_deref(), expires).await,
+            };
+            match saved {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("dekopon-brokerd: {}", error_chain(&error));
@@ -581,10 +629,38 @@ async fn set_secret(
     let prompt = format!("{} for {login} (hidden): ", slot.wanted());
     dekopon_concurrency::offload(move || {
         let key = secret_prompt::read_key(&prompt).map_err(AppError::KeyRead)?;
-        Ok::<_, AppError>(slot.store(&key)?)
+        warn_unless_synced(&slot.store(&key)?);
+        Ok::<_, AppError>(())
     })
     .await
     .map_err(AppError::SecretWorker)??;
+    println!("saved {login}");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn warn_unless_synced(placed: &Placed) {
+    match placed {
+        Placed::Synced => {}
+        Placed::Unsynced(error) => eprintln!(
+            "dekopon-brokerd: the new key is in place, but a power failure could bring the old \
+             one back: {}",
+            error_chain(error)
+        ),
+    }
+}
+
+#[cfg(unix)]
+async fn link_secret(
+    config: &std::path::Path,
+    drn: &dekopon_core::SecretDrn,
+    listen: std::net::SocketAddr,
+    url: Option<&str>,
+    expires: humantime::Duration,
+) -> Result<(), AppError> {
+    let slot = dekopon_brokerd::SecretSlot::open(config, drn).await?;
+    let login = format!("{}, sent to {}", slot.logins(), slot.recipients());
+    secret_page::serve(slot, listen, url, expires).await?;
     println!("saved {login}");
     Ok(())
 }
@@ -1086,6 +1162,8 @@ enum AppError {
     MissingStorage,
     #[error(transparent)]
     Secret(#[from] dekopon_brokerd::SecretSlotError),
+    #[error(transparent)]
+    SecretPage(#[from] secret_page::SecretPageError),
     #[error("could not read the key")]
     KeyRead(#[source] io::Error),
     #[error("setting the key failed")]

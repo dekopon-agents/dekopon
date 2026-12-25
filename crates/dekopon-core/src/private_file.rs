@@ -17,6 +17,23 @@ pub struct PrivateFileError {
 }
 
 #[derive(Debug)]
+#[must_use]
+pub enum Placed {
+    Synced,
+    // Readers already see the new file, so a caller must not treat this as a failed write.
+    Unsynced(PrivateFileError),
+}
+
+impl Placed {
+    fn synced(self) -> Result<(), PrivateFileError> {
+        match self {
+            Self::Synced => Ok(()),
+            Self::Unsynced(error) => Err(error),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum TemporarySweep {
     Removed { path: PathBuf },
     Failed { path: PathBuf, source: io::Error },
@@ -53,10 +70,21 @@ pub fn replace_private_file(path: &Path, bytes: &[u8]) -> Result<(), PrivateFile
     replace_private_file_with(path, |file| file.write_all(bytes))
 }
 
+pub fn place_private_file(path: &Path, bytes: &[u8]) -> Result<Placed, PrivateFileError> {
+    place_private_file_with(path, |file| file.write_all(bytes))
+}
+
 pub fn replace_private_file_with(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<(), PrivateFileError> {
+    place_private_file_with(path, write)?.synced()
+}
+
+fn place_private_file_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<Placed, PrivateFileError> {
     let parent = parent_directory(path)?;
     let prefix = temporary_prefix(path).ok_or_else(|| PrivateFileError {
         path: path.to_path_buf(),
@@ -86,23 +114,26 @@ pub fn replace_private_file_noclobber(
     path: &Path,
     staged: TempPath,
 ) -> Result<(), PrivateFileError> {
-    publish_private_file(path, staged, |staged, path| staged.persist_noclobber(path))
+    publish_private_file(path, staged, |staged, path| staged.persist_noclobber(path))?.synced()
 }
 
 fn publish_private_file(
     path: &Path,
     staged: TempPath,
     persist: impl FnOnce(TempPath, &Path) -> Result<(), tempfile::PathPersistError>,
-) -> Result<(), PrivateFileError> {
+) -> Result<Placed, PrivateFileError> {
     let parent = parent_directory(path)?;
     persist(staged, path).map_err(|error| PrivateFileError {
         path: path.to_path_buf(),
         source: error.error,
     })?;
     // Without the directory sync, a power failure can lose the rename despite the file sync.
-    sync_directory(parent).map_err(|source| PrivateFileError {
-        path: parent.to_path_buf(),
-        source,
+    Ok(match sync_directory(parent) {
+        Ok(()) => Placed::Synced,
+        Err(source) => Placed::Unsynced(PrivateFileError {
+            path: parent.to_path_buf(),
+            source,
+        }),
     })
 }
 

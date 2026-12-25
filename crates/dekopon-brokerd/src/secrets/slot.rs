@@ -1,6 +1,6 @@
 use dekopon_core::{
     SecretBytes, error_chain,
-    private_file::{PrivateFileError, replace_private_file},
+    private_file::{Placed, PrivateFileError, place_private_file},
 };
 
 use super::{
@@ -136,7 +136,7 @@ impl SecretSlot {
         recipients.join(", ")
     }
 
-    pub fn store(&self, key: &SecretBytes) -> Result<(), SecretSlotError> {
+    pub fn store(&self, key: &SecretBytes) -> Result<Placed, SecretSlotError> {
         let key = key.expose();
         let mut reasons = Vec::new();
         for entry in self.entries() {
@@ -160,7 +160,7 @@ impl SecretSlot {
                 reason: reasons.join("; "),
             });
         }
-        Ok(replace_private_file(&self.path, key.trim_ascii())?)
+        Ok(place_private_file(&self.path, key.trim_ascii())?)
     }
 }
 
