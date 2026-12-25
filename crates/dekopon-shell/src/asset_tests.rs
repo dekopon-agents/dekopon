@@ -227,6 +227,7 @@ fn a_render_failure_records_its_io_cause_once() {
         }
         RunResult::Invoked { .. }
         | RunResult::Uncertain(_)
+        | RunResult::NotRun(_)
         | RunResult::Returned(
             CapabilityCallResult::Succeeded
             | CapabilityCallResult::SucceededWithStderr(_)

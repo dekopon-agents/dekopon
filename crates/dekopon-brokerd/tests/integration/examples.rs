@@ -541,13 +541,13 @@ fn copied_broker_examples_pass_check() {
     }
 }
 
-fn printed_login_blocks() -> [String; 3] {
+fn printed_login_blocks() -> [String; 4] {
     let page = read_file(&repository_root().join("docs/authorization.md"));
     let (_, section) = page
         .split_once("\n## Give one agent a login\n")
         .expect("the page has the section");
     let mut rest = section.split("\n## ").next().expect("section text");
-    ["yaml", "yaml", "cedar"].map(|language| {
+    ["yaml", "yaml", "sh", "cedar"].map(|language| {
         let (_, after) = rest
             .split_once(&format!("\n   ```{language}\n"))
             .expect("the section prints this block");
@@ -562,11 +562,10 @@ fn printed_login_blocks() -> [String; 3] {
 
 #[test]
 fn the_login_section_works_as_printed() {
-    let [map, config, policy] = printed_login_blocks();
+    let [map, config, set, policy] = printed_login_blocks();
     let temporary = tempfile::tempdir().expect("fixture root");
     let root = temporary.path().canonicalize().expect("canonical root");
     let key = root.join("api-key");
-    write_broker_fixture(&key, "made-up-fixture-key\n");
     assert!(map.contains("/path/to/api-key"), "{map}");
     write_broker_fixture(
         &root.join("secret-map.yaml"),
@@ -598,6 +597,24 @@ principals:
     );
     let broker = root.join("broker.yaml");
     write_broker_fixture(&broker, &own);
+    let mut words = set.split_whitespace();
+    assert_eq!(words.next(), Some("dekopon-brokerd"), "{set}");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+        .args(words)
+        .current_dir(&root)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("run the printed command");
+    std::io::Write::write_all(
+        &mut child.stdin.take().expect("piped input"),
+        b"made-up-fixture-key\n",
+    )
+    .expect("pipe the key");
+    assert!(child.wait().expect("the command ends").success(), "{set}");
+    assert_eq!(
+        std::fs::read(&key).expect("the saved key"),
+        b"made-up-fixture-key"
+    );
     assert_broker_check_passes("docs/authorization.md", &broker, &["--materialized"]);
 }
 

@@ -941,33 +941,41 @@ async fn a_busy_publish_preserves_the_old_login_and_reports_the_refusal() {
     let path = temp.path().join("auth.json");
     save_credentials(&path, &credential_fixture("acct-old", "refresh-old", 0)).unwrap();
     let holder = hold_credential(&path);
-    let publish = dekopon_concurrency::offload({
+    let patient = tokio::spawn(dekopon_concurrency::offload({
         let path = path.clone();
         move || {
             credential::publish::<ChatGpt>(&path, &credential_fixture("acct-new", "refresh-new", 0))
         }
+    }));
+    let wait = Duration::from_millis(100);
+    let publish = dekopon_concurrency::offload({
+        let path = path.clone();
+        move || {
+            credential::publish_within::<ChatGpt>(
+                &path,
+                &credential_fixture("acct-refused", "refresh-refused", 0),
+                wait,
+            )
+        }
     });
-    let result = tokio::time::timeout(
-        super::LOGIN_REQUEST_TIMEOUT + Duration::from_secs(10),
-        publish,
-    )
-    .await
-    .expect("publish must give up while the sibling is held")
-    .unwrap();
+    let result = tokio::time::timeout(super::LOGIN_REQUEST_TIMEOUT, publish)
+        .await
+        .expect("publish must give up while the sibling is held")
+        .unwrap();
     assert!(
         matches!(result, Err(ChatGptError::LockAuth { path: sibling, source })
         if sibling == credential_lock_path(&path).unwrap()
             && source.kind() == io::ErrorKind::TimedOut
             && source.get_ref().and_then(|error| error.downcast_ref::<dekopon_concurrency::Refused>())
-                .is_some_and(|refused| refused.name == "credential.publish" && refused.waited >= super::LOGIN_REQUEST_TIMEOUT))
+                .is_some_and(|refused| refused.name == "credential.publish" && refused.waited >= wait))
     );
     assert_eq!(
         load_credentials(&path).unwrap().refresh.expose(),
         "refresh-old"
     );
+    assert!(!patient.is_finished());
     drop(holder);
-    credential::publish::<ChatGpt>(&path, &credential_fixture("acct-new", "refresh-new", 0))
-        .unwrap();
+    patient.await.unwrap().unwrap().unwrap();
     assert_eq!(
         load_credentials(&path).unwrap().refresh.expose(),
         "refresh-new"

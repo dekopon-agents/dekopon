@@ -614,9 +614,14 @@ async fn check_and_service_boot_report_transport_conflicts_together() {
             .iter()
             .any(|p| matches!(p, ConfigProblem::DuplicateTransport { .. }))
     );
-    let error = dekopon_gatewayd::run(&path, async {}, 32)
-        .await
-        .unwrap_err();
+    let error = dekopon_gatewayd::run(
+        &path,
+        futures_util::stream::once(async {}),
+        Duration::ZERO,
+        32,
+    )
+    .await
+    .unwrap_err();
     assert!(
         config_problems(&[error])
             .iter()

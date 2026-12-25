@@ -725,7 +725,7 @@ async fn boot_never_echoes_auth_file_content() {
         let (capture, guard) = capture_spans();
         let error = tokio::time::timeout(
             Duration::from_secs(5),
-            crate::run(&path, std::future::pending(), 32),
+            crate::run(&path, futures_util::stream::pending(), Duration::ZERO, 32),
         )
         .await
         .expect("boot is bounded")

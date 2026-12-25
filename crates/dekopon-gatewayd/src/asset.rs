@@ -3555,7 +3555,9 @@ pub(crate) mod retention_tests {
             let result = match self.cat(&resolved.row.content_type, resolved.blob.read().unwrap()) {
                 Ok(stdout) => match render_command(streams, &stdout, String::new(), 0) {
                     RunResult::Returned(result) => result,
-                    RunResult::Invoked { .. } | RunResult::Uncertain(_) => unreachable!(),
+                    RunResult::Invoked { .. } | RunResult::NotRun(_) | RunResult::Uncertain(_) => {
+                        unreachable!()
+                    }
                 },
                 Err(error) => CapabilityCallResult::Failed {
                     error,

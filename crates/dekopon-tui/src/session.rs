@@ -37,6 +37,15 @@ pub enum SessionError {
     },
     #[error("could not open a broker session for this subject and agent")]
     Leg(#[from] BrokerLegError),
+    #[error(
+        "the broker refused agent {agent} for {subject}; its log says why under event=broker_capabilities_refused"
+    )]
+    Refused {
+        subject: Subject,
+        agent: AgentId,
+        #[source]
+        source: Box<ClientError>,
+    },
     #[error("the session task did not complete")]
     Task(#[source] tokio::task::JoinError),
 }
@@ -48,8 +57,6 @@ pub struct ConsoleOptions {
     pub server_uid: Option<u32>,
     pub frame_limits: FrameLimits,
     pub subject: Subject,
-    pub scope: Option<ChatScopeClaim>,
-    pub smoke_conversation: bool,
     pub profiles: Vec<OperatorProfile>,
     pub fixed_profile: Option<String>,
     pub initial_agent: Option<AgentId>,
@@ -67,8 +74,6 @@ impl ConsoleOptions {
             server_uid: None,
             frame_limits: FrameLimits::default(),
             subject,
-            scope: None,
-            smoke_conversation: false,
             profiles: Vec::new(),
             fixed_profile: None,
             initial_agent: None,
@@ -101,18 +106,22 @@ pub async fn connect(
     Ok((client, socket))
 }
 
+pub const CONSOLE_CONVERSATION: &str = "console-smoke";
+
 #[must_use]
 pub fn smoke_claim() -> ChatScopeClaim {
     ChatScopeClaim {
         level: None,
         participant: None,
         github: None,
-        transport: "console-smoke".parse().unwrap_or_else(|_| unreachable!()),
+        transport: CONSOLE_CONVERSATION
+            .parse()
+            .unwrap_or_else(|_| unreachable!()),
         kind: ChatTransportKind::Local,
         conversation: Conversation {
             kind: ConversationKind::DirectMessage,
             container: None,
-            id: "console-smoke".into(),
+            id: CONSOLE_CONVERSATION.into(),
             thread: None,
         },
         trigger: Trigger::Message,

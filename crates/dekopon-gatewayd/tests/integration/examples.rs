@@ -410,7 +410,13 @@ async fn the_chart_sample_gateway_passes_check_and_opens_its_state_on_the_claim(
     document["models"][0]["apiKeyEnv"] = serde_json::json!("PATH");
     write_gateway_fixture(&config, &document.to_string());
     for start in ["first start", "restart"] {
-        let stopped = dekopon_gatewayd::run(&config, std::future::pending(), 1).await;
+        let stopped = dekopon_gatewayd::run(
+            &config,
+            futures_util::stream::pending(),
+            std::time::Duration::ZERO,
+            1,
+        )
+        .await;
         assert!(
             matches!(
                 stopped,

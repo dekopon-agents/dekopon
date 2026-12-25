@@ -12,6 +12,8 @@ metadata:
   {{- end }}
 spec:
   type: ClusterIP
+  # A stopping pod is not ready but still takes webhooks, and GitHub sends each one only once.
+  publishNotReadyAddresses: true
   selector:
     {{- include "dekopon.selectorLabels" . | nindent 4 }}
   ports:

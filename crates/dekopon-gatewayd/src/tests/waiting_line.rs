@@ -17,11 +17,24 @@ fn signing_driver() -> Arc<RecordingDriver> {
     Arc::new(RecordingDriver::default().with_status().with_typing(TYPING))
 }
 
-fn fill(runner: &SessionRunner) -> crate::session::ProbeAdmission {
+fn try_fill(runner: &SessionRunner) -> Option<crate::session::ProbeAdmission> {
     runner
         .gate
         .admit_probe(("other".to_owned(), "other".to_owned()))
-        .expect("the only place is free")
+}
+
+fn fill(runner: &SessionRunner) -> crate::session::ProbeAdmission {
+    try_fill(runner).expect("the only place is free")
+}
+
+async fn fill_once_freed(runner: &SessionRunner) -> crate::session::ProbeAdmission {
+    let mut held = None;
+    until("the turn gives up the only place", || {
+        held = try_fill(runner);
+        held.is_some()
+    })
+    .await;
+    held.unwrap()
 }
 
 fn start(
@@ -48,7 +61,7 @@ async fn finished(task: tokio::task::JoinHandle<()>) {
         .expect("the session joins");
 }
 
-async fn until(what: &str, reached: impl Fn() -> bool) {
+async fn until(what: &str, mut reached: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !reached() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -330,9 +343,10 @@ async fn a_message_sent_during_a_memory_save_keeps_its_arrival_time_in_the_line(
     let driver = signing_driver();
     let first = start(&runner, &remembering, sent("a", "first in a"), &driver);
     until("the first reply is posted", || driver.replies().len() == 1).await;
+    let freed = fill_once_freed(&runner).await;
     runner.gate.resize(2);
     let held = [
-        fill(&runner),
+        freed,
         runner
             .gate
             .admit_probe(("more".to_owned(), "more".to_owned()))
@@ -727,7 +741,7 @@ async fn a_message_in_a_saving_thread_holds_the_only_waiting_place_from_its_arri
     let driver = signing_driver();
     let first = start(&runner, &remembering, sent("a", "first"), &driver);
     until("the first reply is posted", || driver.replies().len() == 1).await;
-    let held = fill(&runner);
+    let held = fill_once_freed(&runner).await;
 
     let (asking, refused) = (signing_driver(), signing_driver());
     let second = start(&runner, &remembering, sent("a", "second"), &asking);
@@ -781,7 +795,7 @@ async fn wait_with_a_question(
     let driver = signing_driver();
     let first = start(&runner, &remembering, sent("a", "first"), &driver);
     until("the first reply is posted", || driver.replies().len() == 1).await;
-    let held = fill(&runner);
+    let held = fill_once_freed(&runner).await;
 
     let (landed, place) = tokio::sync::oneshot::channel();
     tokio::spawn(

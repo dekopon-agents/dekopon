@@ -10,10 +10,16 @@ const SEARCH_WORD: &str = "rg";
 const UNEXPANDED: &str = "file names aren't expanded here";
 const DIRECTORY_SEARCH: &str =
     "file names aren't expanded here; `rg PATTERN DIR` searches a directory";
+const NEW_NAME: &str = "a name that isn't in the workspace starts empty";
 const FILE_EDIT: &str = "use fs edit FILE --old TEXT --new TEXT";
 
 pub(crate) fn reads_workspace(invoker: &dyn CapabilityInvoker) -> bool {
     invoker.has_command_word(WORD) && invoker.is_granted(READ)
+}
+
+enum FileRead {
+    Read(ExitCode),
+    Absent(CommandFailure),
 }
 
 impl Evaluator<'_> {
@@ -53,14 +59,50 @@ impl Evaluator<'_> {
         operation: ParsedStream<'_>,
         output: &mut StageOut,
     ) -> Result<ExitCode, CommandFailure> {
+        match self.read_file(command, path, operation, output)? {
+            FileRead::Read(status) => Ok(status),
+            FileRead::Absent(failure) => Err(failure),
+        }
+    }
+
+    pub(super) fn file_to_append(&mut self, name: &str) -> Result<CapturedBytes, CommandFailure> {
+        // `fs` would take a leading dash for an option.
+        let path = if name.starts_with('-') {
+            Cow::Owned(format!("./{name}"))
+        } else {
+            Cow::Borrowed(name)
+        };
+        let command = format!("`>> {name}` did not run");
+        let mut whole = StageOut::collecting();
+        match self.read_file(&command, &path, ParsedStream::Cat(&[]), &mut whole) {
+            Ok(FileRead::Read(_)) => Ok(CapturedBytes {
+                prefix: whole.into_collected(),
+                omitted: Omitted::default(),
+            }),
+            Ok(FileRead::Absent(_)) => Ok(CapturedBytes::default()),
+            Err(CommandFailure::Status { message, status }) => Err(CommandFailure::Status {
+                message: pointed(message, Some(NEW_NAME)),
+                status,
+            }),
+            Err(CommandFailure::Fatal(fatal)) => Err(CommandFailure::Fatal(fatal)),
+        }
+    }
+
+    fn read_file(
+        &mut self,
+        command: &str,
+        path: &str,
+        operation: ParsedStream<'_>,
+        output: &mut StageOut,
+    ) -> Result<FileRead, CommandFailure> {
         let pointer = self.unexpanded(path);
         if !reads_workspace(self.invoker) {
-            return Err(CommandFailure::failed(pointed(
+            return Ok(FileRead::Absent(CommandFailure::failed(pointed(
                 format!(
                     "{command}: {path}: no such buffer, nor a readable workspace file: this agent has no `{READ}`"
                 ),
                 pointer,
-            )));
+            ))));
         }
         self.budget.check_deadline()?;
         let mut arguments = vec!["cat".to_owned(), path.to_owned()];
@@ -124,20 +166,20 @@ impl Evaluator<'_> {
                 &mut |bytes| {
                     // Output computed at the end of input, such as a count, is wrong if the read failed.
                     if ended.load(atomic::Ordering::Relaxed)
-                        && let Some(failure) = read_failure(command, (path, pointer), &result)
+                        && let Some(failure) =
+                            read_failure(command, (path, pointer), &result, &ended)
                     {
                         return Err(failure);
                     }
                     output.write(&mut target, bytes)
                 },
             );
-            let outcome =
-                outcome.and_then(
-                    |status| match read_failure(command, (path, pointer), &result) {
-                        Some(failure) => Err(failure),
-                        None => Ok(status),
-                    },
-                );
+            let outcome = outcome.and_then(|status| {
+                match read_failure(command, (path, pointer), &result, &ended) {
+                    Some(failure) => Err(failure),
+                    None => Ok(status),
+                }
+            });
 
             let (_, returned) = called(&result);
             let status = ExitCode::from(returned);
@@ -150,10 +192,18 @@ impl Evaluator<'_> {
                 }
             }
             match &*result {
-                crate::RunResult::Returned(_) => self.budget.refund_capability_call(),
+                crate::RunResult::Returned(_) | crate::RunResult::NotRun(_) => {
+                    self.budget.refund_capability_call();
+                }
                 crate::RunResult::Invoked { .. } | crate::RunResult::Uncertain(_) => {}
             }
-            outcome
+            match outcome {
+                Ok(status) => Ok(FileRead::Read(status)),
+                Err(failure @ CommandFailure::Status { .. }) if no_file(&result) => {
+                    Ok(FileRead::Absent(failure))
+                }
+                Err(failure) => Err(failure),
+            }
         });
         self.budget.check_deadline()?;
         outcome
@@ -165,7 +215,39 @@ fn called(result: &crate::RunResult) -> (&str, &CapabilityCallResult) {
         crate::RunResult::Invoked {
             capability, result, ..
         } => (capability, result),
-        crate::RunResult::Uncertain(result) | crate::RunResult::Returned(result) => (WORD, result),
+        crate::RunResult::Uncertain(result)
+        | crate::RunResult::Returned(result)
+        | crate::RunResult::NotRun(result) => (WORD, result),
+    }
+}
+
+// Any other failure may hide a file whose text the script would lose.
+fn no_file(result: &crate::RunResult) -> bool {
+    match result {
+        crate::RunResult::Invoked { result, .. } => match result {
+            CapabilityCallResult::Denied { .. } => true,
+            // A path in a message cut at the limit could pass for the code.
+            CapabilityCallResult::Exited { stderr, .. } => {
+                stderr.len() <= dekopon_core::MAX_FAILURE_MESSAGE_BYTES
+                    && stderr.rsplit_once("': ").is_some_and(|(_, cause)| {
+                        cause.trim_end().split(':').next() == Some("not-found")
+                    })
+            }
+            CapabilityCallResult::Succeeded
+            | CapabilityCallResult::SucceededWithStderr(_)
+            | CapabilityCallResult::Unanswered { .. }
+            | CapabilityCallResult::Failed { .. }
+            | CapabilityCallResult::NotFound => false,
+        },
+        crate::RunResult::Returned(result) => match result {
+            CapabilityCallResult::Denied { .. } | CapabilityCallResult::Exited { .. } => true,
+            CapabilityCallResult::Succeeded
+            | CapabilityCallResult::SucceededWithStderr(_)
+            | CapabilityCallResult::Unanswered { .. }
+            | CapabilityCallResult::Failed { .. }
+            | CapabilityCallResult::NotFound => false,
+        },
+        crate::RunResult::NotRun(_) | crate::RunResult::Uncertain(_) => false,
     }
 }
 
@@ -180,6 +262,7 @@ fn read_failure(
     command: &str,
     (path, pointer): (&str, Option<&str>),
     result: &crate::RunResult,
+    ended: &AtomicBool,
 ) -> Option<CommandFailure> {
     let (capability, result) = called(result);
     let message = match result {
@@ -187,7 +270,11 @@ fn read_failure(
             return None;
         }
         // The command took what it needed and closed the pipe, as `head` does.
-        CapabilityCallResult::Exited { status, .. } if status.get() == READER_GONE => return None,
+        CapabilityCallResult::Exited { status, .. }
+            if status.get() == READER_GONE && !ended.load(atomic::Ordering::Relaxed) =>
+        {
+            return None;
+        }
         CapabilityCallResult::Exited { status, stderr } => match stderr.trim_end() {
             "" => format!("{path}: `{WORD} cat` exited with status {status}"),
             stderr => stderr.to_owned(),

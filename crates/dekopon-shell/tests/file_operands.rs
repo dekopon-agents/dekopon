@@ -83,6 +83,7 @@ struct Workspace {
     word: bool,
     grants: &'static [&'static str],
     rg: bool,
+    busy: Mutex<Option<CapabilityCallResult>>,
     proposals: Mutex<Vec<Value>>,
 }
 
@@ -92,6 +93,7 @@ impl Default for Workspace {
             word: true,
             grants: &["fs.read"],
             rg: false,
+            busy: Mutex::default(),
             proposals: Mutex::default(),
         }
     }
@@ -104,6 +106,10 @@ fn big_text() -> String {
             format!("{line:05} {mark} {}\n", "x".repeat(48))
         })
         .collect()
+}
+
+fn long_name() -> String {
+    format!("a': not-found: {}", "b".repeat(1_100))
 }
 
 fn failed(stderr: &str) -> CapabilityCallResult {
@@ -142,12 +148,39 @@ fn cat(input: &Value, stdout: UnixStream) -> Result<(), CapabilityCallResult> {
             });
         }
         "src" => return Err(failed("fs: src: is a directory\n")),
+        "a': not-found: b" => {
+            return Err(failed("fs cat: 'a': not-found: b': is-a-directory\n"));
+        }
+        "./-n" => "dashed\n".to_owned(),
+        "stopped-early.txt" => {
+            serve(b"one\n", stdout)?;
+            return Err(CapabilityCallResult::Exited {
+                status: NonZeroU8::new(141).unwrap(),
+                stderr: String::new(),
+            });
+        }
+        path if path == long_name() => {
+            let whole = format!("fs cat: '{path}': name-too-long\n");
+            return Err(failed(
+                &dekopon_core::ProviderFailureDetail::new("provider-exit", &whole).message,
+            ));
+        }
+        "bytes.bin" => return serve(b"\xff\n", stdout),
+        "unanswered.txt" => {
+            return Err(CapabilityCallResult::Unanswered {
+                reason: "nobody answered".to_owned(),
+            });
+        }
         _ => match path
             .strip_prefix("sip-")
             .and_then(|index| index.parse::<usize>().ok())
         {
             Some(index) => return serve(SIPS[index].1, stdout),
-            None => return Err(failed(&format!("fs: {path}: not found\n"))),
+            None => {
+                return Err(failed(&format!(
+                    "fs cat: '{path}': not-found: no such file or directory\n"
+                )));
+            }
         },
     };
     let mut stdout = BufWriter::new(stdout);
@@ -196,6 +229,9 @@ impl CapabilityInvoker for Workspace {
 
     fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
         assert_eq!(call.word, "fs");
+        if let Some(result) = self.busy.lock().take() {
+            return RunResult::NotRun(result);
+        }
         let argv = call
             .argv
             .iter()
@@ -203,6 +239,11 @@ impl CapabilityInvoker for Workspace {
             .collect::<Vec<_>>();
         let words = argv.iter().map(String::as_str).collect::<Vec<_>>();
         let mut input = match words.as_slice() {
+            ["cat", "lost.txt"] => {
+                return RunResult::Uncertain(CapabilityCallResult::Denied {
+                    reason: "the broker went away".to_owned(),
+                });
+            }
             ["cat", path, ..] if path.contains("..") => {
                 return render_command(streams, "", format!("fs: {path}: leaves the workspace"), 2);
             }
@@ -393,7 +434,11 @@ fn a_file_fs_cannot_read_fails_with_its_message_and_status_and_no_result() {
     for command in COMMANDS {
         let name = command.split(' ').next().unwrap();
         for (path, message, status) in [
-            ("gone.txt", "fs: gone.txt: not found", unread_status(name)),
+            (
+                "gone.txt",
+                "fs cat: 'gone.txt': not-found: no such file or directory",
+                unread_status(name),
+            ),
             ("src", "fs: src: is a directory", unread_status(name)),
             ("../up", "fs: ../up: leaves the workspace", 2),
             (
@@ -568,26 +613,26 @@ fn cat_n_numbers_on_across_buffers_and_files_as_one_stream() {
 const GREPS: &[(&str, &str, u8)] = &[
     ("grep hit one.rs two.rs", "one.rs:hit 1\none.rs:hit 2\ntwo.rs:hit b", 0),
     ("grep hit -n one.rs two.rs", "one.rs:2:hit 1\none.rs:5:hit 2\ntwo.rs:1:hit b", 0),
-    ("grep -n hit one.rs gone.rs two.rs", "one.rs:2:hit 1\none.rs:5:hit 2\ngrep: fs: gone.rs: not found\ntwo.rs:1:hit b", 2),
-    ("grep -c hit one.rs gone.rs none.rs", "one.rs:2\ngrep: fs: gone.rs: not found\nnone.rs:0", 2),
+    ("grep -n hit one.rs gone.rs two.rs", "one.rs:2:hit 1\none.rs:5:hit 2\ngrep: gone.rs: fs cat: 'gone.rs': not-found: no such file or directory\ntwo.rs:1:hit b", 2),
+    ("grep -c hit one.rs gone.rs none.rs", "one.rs:2\ngrep: gone.rs: fs cat: 'gone.rs': not-found: no such file or directory\nnone.rs:0", 2),
     ("grep -c hit one.rs none.rs", "one.rs:2\nnone.rs:0", 0),
     ("grep -l hit one.rs none.rs two.rs", "one.rs\ntwo.rs", 0),
     ("grep -l hit one.rs", "one.rs", 0),
     ("grep -l hit none.rs", "", 1),
-    ("grep hit gone.rs", "grep: fs: gone.rs: not found", 2),
-    ("grep -e hit gone.rs", "grep: fs: gone.rs: not found", 2),
+    ("grep hit gone.rs", "grep: fs cat: 'gone.rs': not-found: no such file or directory", 2),
+    ("grep -e hit gone.rs", "grep: fs cat: 'gone.rs': not-found: no such file or directory", 2),
     ("grep -e 'hit 2' -e 'hit b' one.rs two.rs", "one.rs:hit 2\ntwo.rs:hit b", 0),
     ("grep 'hit 2\\|b$' one.rs two.rs", "one.rs:hit 2\ntwo.rs:hit b", 0),
-    ("grep -l hit gone.rs", "grep: fs: gone.rs: not found", 2),
+    ("grep -l hit gone.rs", "grep: fs cat: 'gone.rs': not-found: no such file or directory", 2),
     ("echo hit | grep -l hit", "(standard input)", 0),
     ("grep -lc hit one.rs two.rs", "one.rs\ntwo.rs", 0),
     ("grep -lv hit one.rs two.rs", "one.rs\ntwo.rs", 0),
     ("grep -lq hit one.rs", "", 0),
     ("grep -m 0 -l hit one.rs two.rs", "", 1),
     ("grep zzz one.rs two.rs", "", 1),
-    ("grep zzz one.rs gone.rs", "grep: fs: gone.rs: not found", 2),
-    ("grep -q hit gone.rs one.rs", "grep: fs: gone.rs: not found", 0),
-    ("grep -q zzz gone.rs one.rs", "grep: fs: gone.rs: not found", 2),
+    ("grep zzz one.rs gone.rs", "grep: gone.rs: fs cat: 'gone.rs': not-found: no such file or directory", 2),
+    ("grep -q hit gone.rs one.rs", "grep: gone.rs: fs cat: 'gone.rs': not-found: no such file or directory", 0),
+    ("grep -q zzz gone.rs one.rs", "grep: gone.rs: fs cat: 'gone.rs': not-found: no such file or directory", 2),
     ("grep -m 1 hit one.rs two.rs", "one.rs:hit 1\ntwo.rs:hit b", 0),
     ("grep -on hit one.rs two.rs", "one.rs:2:hit\none.rs:5:hit\ntwo.rs:1:hit", 0),
     ("grep -n -C 1 hit one.rs two.rs", "one.rs-1-x\none.rs:2:hit 1\none.rs-3-y\none.rs-4-z\none.rs:5:hit 2\n--\ntwo.rs:1:hit b\ntwo.rs-2-q", 0),
@@ -612,25 +657,25 @@ fn grep_over_several_files_prints_what_gnu_grep_prints() {
 
 #[rustfmt::skip]
 const SEVERAL: &[(&str, &str, u8)] = &[
-    ("head -n 1 one.rs gone.rs two.rs", "==> one.rs <==\nx\nhead: fs: gone.rs: not found\n\n==> two.rs <==\nhit b", 1),
-    ("head -1 gone.rs one.rs", "head: fs: gone.rs: not found\n==> one.rs <==\nx", 1),
+    ("head -n 1 one.rs gone.rs two.rs", "==> one.rs <==\nx\nhead: gone.rs: fs cat: 'gone.rs': not-found: no such file or directory\n\n==> two.rs <==\nhit b", 1),
+    ("head -1 gone.rs one.rs", "head: gone.rs: fs cat: 'gone.rs': not-found: no such file or directory\n==> one.rs <==\nx", 1),
     ("head -c 3 two.rs none.rs", "==> two.rs <==\nhit\n==> none.rs <==\nnon", 0),
-    ("head -n 0 one.rs gone.rs two.rs", "==> one.rs <==\nhead: fs: gone.rs: not found\n\n==> two.rs <==", 1),
+    ("head -n 0 one.rs gone.rs two.rs", "==> one.rs <==\nhead: gone.rs: fs cat: 'gone.rs': not-found: no such file or directory\n\n==> two.rs <==", 1),
     ("tail -n 1 empty.txt unended.txt one.rs", "==> empty.txt <==\n\n==> unended.txt <==\nb\n==> one.rs <==\nhit 2", 0),
     ("echo in | tail -n 1 - two.rs", "==> standard input <==\nin\n\n==> two.rs <==\nq", 0),
     ("wc -l one.rs two.rs", "5 one.rs\n2 two.rs\n7 total", 0),
-    ("wc -l one.rs gone.rs two.rs", "5 one.rs\nwc: fs: gone.rs: not found\n2 two.rs\n7 total", 1),
+    ("wc -l one.rs gone.rs two.rs", "5 one.rs\nwc: gone.rs: fs cat: 'gone.rs': not-found: no such file or directory\n2 two.rs\n7 total", 1),
     ("wc one.rs two.rs", "5 7 18 one.rs\n2 3 8 two.rs\n7 10 26 total", 0),
     ("wc -c -w one.rs two.rs", "7 18 one.rs\n3 8 two.rs\n10 26 total", 0),
     ("wc -l cut-off.txt two.rs", "wc: fs: cut-off.txt: read failed at byte 8\n2 two.rs\n2 total", 1),
-    ("wc -l gone.rs lost.rs", "wc: fs: gone.rs: not found\nwc: fs: lost.rs: not found\n0 total", 1),
-    ("cat two.rs gone.rs none.rs", "hit b\nq\ncat: fs: gone.rs: not found\nnone", 1),
-    ("cat -n two.rs gone.rs none.rs", "     1\thit b\n     2\tq\ncat: fs: gone.rs: not found\n     3\tnone", 1),
-    ("jq -c . a.json gone.json big.json", "jq: fs: gone.json: not found\n{\"a\":1}\n{\"a\":2}", 1),
+    ("wc -l gone.rs lost.rs", "wc: gone.rs: fs cat: 'gone.rs': not-found: no such file or directory\nwc: lost.rs: fs cat: 'lost.rs': not-found: no such file or directory\n0 total", 1),
+    ("cat two.rs gone.rs none.rs", "hit b\nq\ncat: gone.rs: fs cat: 'gone.rs': not-found: no such file or directory\nnone", 1),
+    ("cat -n two.rs gone.rs none.rs", "     1\thit b\n     2\tq\ncat: gone.rs: fs cat: 'gone.rs': not-found: no such file or directory\n     3\tnone", 1),
+    ("jq -c . a.json gone.json big.json", "jq: gone.json: fs cat: 'gone.json': not-found: no such file or directory\n{\"a\":1}\n{\"a\":2}", 1),
     ("jq -s -c 'map(.a)' a.json big.json", "[1,2]", 0),
-    ("jq -s length a.json gone.json big.json", "jq: fs: gone.json: not found\n2", 1),
+    ("jq -s length a.json gone.json big.json", "jq: gone.json: fs cat: 'gone.json': not-found: no such file or directory\n2", 1),
     ("jq -s length cut-off.txt seven", "jq: fs: cut-off.txt: read failed at byte 8\n1", 1),
-    ("jq -s length gone.json lost.json", "jq: fs: gone.json: not found\njq: fs: lost.json: not found", 1),
+    ("jq -s length gone.json lost.json", "jq: gone.json: fs cat: 'gone.json': not-found: no such file or directory\njq: lost.json: fs cat: 'lost.json': not-found: no such file or directory", 1),
     ("jq . seven eight", "7\n8", 0),
     ("jq .a a.json --arg x y big.json", "1\n2", 0),
     ("echo '{\"a\":3}' > buf; jq .a buf a.json", "3\n1", 0),
@@ -777,7 +822,10 @@ fn a_star_that_is_no_file_points_to_rg_only_where_rg_is_offered() {
         let name = command.split(' ').next().unwrap();
         for (rg, pointer) in [(true, POINTER), (false, "file names aren't expanded here")] {
             for (grants, cause) in [
-                (&["fs.read"][..], "fs: src/*.rs: not found"),
+                (
+                    &["fs.read"][..],
+                    "fs cat: 'src/*.rs': not-found: no such file or directory",
+                ),
                 (
                     &[],
                     "src/*.rs: no such buffer, nor a readable workspace file: this agent has no `fs.read`",
@@ -915,4 +963,221 @@ fn cat_n_numbers_a_file_with_empty_lines_as_native_nl_ba_does() {
         outcome.output,
         format!("{}end", String::from_utf8(native.stdout).unwrap())
     );
+}
+
+#[test]
+fn an_append_starts_from_the_workspace_files_text_wherever_it_runs() {
+    let grown = "hit b\nq\nnew";
+    for (script, expected) in [
+        ("echo new >> two.rs; cat two.rs", grown),
+        (
+            "echo a >> two.rs; echo b >> two.rs; cat two.rs",
+            "hit b\nq\na\nb",
+        ),
+        ("f() { echo new >> two.rs; }; f; cat two.rs", grown),
+        ("f() { echo new; }; f >> two.rs; cat two.rs", grown),
+        (
+            "for n in 1 2; do echo $n >> two.rs; done; cat two.rs",
+            "hit b\nq\n1\n2",
+        ),
+        (
+            "for n in 1 2; do echo $n; done >> two.rs; cat two.rs",
+            "hit b\nq\n1\n2",
+        ),
+        (
+            "{ echo a; echo b; } >> two.rs; cat two.rs",
+            "hit b\nq\na\nb",
+        ),
+        ("{ echo new >&2; } 2>> two.rs; cat two.rs", grown),
+        (
+            "{ echo a; echo b >&2; } >> two.rs 2>&1; cat two.rs",
+            "hit b\nq\na\nb",
+        ),
+        ("cat <<E >> two.rs\nnew\nE\ncat two.rs", grown),
+        ("x=$(echo new >> two.rs; cat two.rs); echo \"$x\"", grown),
+        ("{ echo new >> two.rs; } | cat; cat two.rs", grown),
+        ("echo new | cat >> two.rs; cat two.rs", grown),
+        ("true >> two.rs; cat two.rs", "hit b\nq"),
+        ("echo c >> unended.txt; cat unended.txt", "a\nbc"),
+        ("echo new >> bytes.bin; cat bytes.bin | base64", "/wpuZXcK"),
+        ("echo new >> -n; grep -n . -- -n", "1:dashed\n2:new"),
+    ] {
+        let (outcome, proposals) = run(script);
+        assert_eq!(outcome.output, expected, "{script}: {outcome:?}");
+        assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+        assert_eq!(proposals.len(), 1, "{script}: {proposals:?}");
+    }
+}
+
+#[test]
+fn an_append_in_a_background_job_starts_from_the_workspace_files_text() {
+    let (outcome, proposals) = run("echo new >> two.rs & wait; cat two.rs");
+    assert!(
+        outcome.output.ends_with("[1]\nhit b\nq\nnew"),
+        "{outcome:?}"
+    );
+    assert_eq!(proposals, [json!({"path": "two.rs"})]);
+}
+
+#[test]
+fn an_append_that_wrote_nothing_never_replaces_a_write_beside_it() {
+    for script in [
+        "{ true >> two.rs; } | { cat; echo kept > two.rs; }; cat two.rs",
+        "{ echo kept > two.rs; } | { cat; true >> two.rs; }; cat two.rs",
+    ] {
+        assert_eq!(run(script).0.output, "kept", "{script}");
+    }
+}
+
+#[test]
+fn an_append_with_no_file_to_start_from_starts_empty_and_says_nothing() {
+    for (path, calls) in [
+        ("gone.txt", 1),
+        ("/tmp/err.log", 1),
+        ("denied.txt", 1),
+        ("../up", 0),
+    ] {
+        for script in [
+            format!("echo new >> {path}; cat {path}"),
+            format!("{{ echo new >&2; }} 2>> {path}; cat {path}"),
+        ] {
+            let (outcome, _) = run(&script);
+            assert_eq!(outcome.output, "new", "{script}: {outcome:?}");
+            assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+            assert_eq!(outcome.capability_calls, calls, "{script}: {outcome:?}");
+        }
+    }
+    for (word, grants) in [(false, &["fs.read"][..]), (true, &["fs.write"])] {
+        let workspace = Workspace {
+            word,
+            grants,
+            ..Workspace::default()
+        };
+        let outcome = run_in(&workspace, "echo new >> two.rs; cat two.rs");
+        assert_eq!(outcome.output, "new", "{word} {grants:?}: {outcome:?}");
+        assert_eq!(outcome.capability_calls, 0, "{word} {grants:?}");
+    }
+}
+
+#[test]
+fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
+    let long = long_name();
+    let long_refusal = format!(
+        "{}\u{2026}[truncated]",
+        &format!("fs cat: '{long}")[..dekopon_core::MAX_FAILURE_MESSAGE_BYTES]
+    );
+    for (path, cause, status) in [
+        (
+            "huge.txt",
+            "fs: huge.txt: 16777232 bytes is over the read limit; read it in --offset/--limit slices",
+            1,
+        ),
+        ("src", "fs: src: is a directory", 1),
+        ("cut-off.txt", "fs: cut-off.txt: read failed at byte 8", 1),
+        (
+            "a': not-found: b",
+            "fs cat: 'a': not-found: b': is-a-directory",
+            1,
+        ),
+        ("unanswered.txt", "fs.read: denied: nobody answered", 126),
+        ("lost.txt", "fs: denied: the broker went away", 126),
+        (
+            "stopped-early.txt",
+            "stopped-early.txt: `fs cat` exited with status 141",
+            141,
+        ),
+        (&long, long_refusal.trim_end(), 1),
+    ] {
+        let refusal = format!(
+            "`>> {path}` did not run: {cause}; a name that isn't in the workspace starts empty"
+        );
+        for script in [
+            format!("KEPT=no f >> \"{path}\"; echo \"$?$KEPT\""),
+            format!("{{ f; }} >> \"{path}\"; echo $?"),
+            format!("f 2>> \"{path}\"; echo $?"),
+        ] {
+            let (outcome, _) = run(&format!("f() {{ echo ran > ran; }}; {script}; cat ran"));
+            assert_eq!(
+                outcome.output,
+                format!(
+                    "{refusal}\n{status}\ncat: fs cat: 'ran': not-found: no such file or directory"
+                ),
+                "{script}"
+            );
+        }
+        let (outcome, _) = run(&format!("true >> \"{path}\"; cat \"{path}\""));
+        assert_ne!(outcome.exit_code.get(), 0, "{path}: {outcome:?}");
+    }
+}
+
+#[test]
+fn an_append_whose_read_never_ran_stops_the_command_and_a_retry_finds_the_file() {
+    let exited = |stderr: &str| CapabilityCallResult::Exited {
+        status: NonZeroU8::new(2).unwrap(),
+        stderr: stderr.to_owned(),
+    };
+    let denied = CapabilityCallResult::Denied {
+        reason: "its call thread could not start".to_owned(),
+    };
+    for (result, cause, status) in [
+        (exited("out of memory"), "out of memory", 2),
+        (denied, "fs: denied: its call thread could not start", 126),
+    ] {
+        for append in [
+            "echo new >> two.rs",
+            "{ echo new; } >> two.rs",
+            "{ echo new >&2; } 2>> two.rs",
+        ] {
+            let workspace = Workspace {
+                busy: Mutex::new(Some(result.clone())),
+                ..Workspace::default()
+            };
+            let outcome = run_in(
+                &workspace,
+                &format!("{append}; echo $?; {append}; cat two.rs"),
+            );
+            assert_eq!(
+                outcome.output,
+                format!(
+                    "`>> two.rs` did not run: {cause}; a name that isn't in the workspace starts empty\n{status}\nhit b\nq\nnew"
+                ),
+                "{append}"
+            );
+            assert_eq!(outcome.capability_calls, 1, "{append}: {outcome:?}");
+        }
+    }
+}
+
+#[test]
+fn a_command_whose_second_redirect_is_refused_leaves_the_first_as_it_was() {
+    let refusal = "`>> src` did not run: fs: src: is a directory; a name that isn't in the workspace starts empty";
+    for (script, left) in [
+        ("echo a > out; echo b > out 2>> src; cat out", "a"),
+        (
+            "echo b >> fresh 2>> src; cat fresh",
+            "cat: fs cat: 'fresh': not-found: no such file or directory",
+        ),
+    ] {
+        let (outcome, _) = run(script);
+        assert_eq!(outcome.output, format!("{refusal}\n{left}"), "{script}");
+    }
+}
+
+#[test]
+fn one_file_opened_for_both_streams_is_read_once() {
+    let (outcome, proposals) = run("{ echo a; echo b >&2; } >> two.rs 2>> two.rs; cat two.rs");
+    assert_eq!(outcome.output, "hit b\nq\na\nb", "{outcome:?}");
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+}
+
+#[test]
+fn two_jobs_that_append_to_one_name_never_see_each_others_line() {
+    let (outcome, proposals) = run(
+        "{ echo a >> two.rs; sleep 0.1; cat two.rs > first; } & { echo b >> two.rs; sleep 0.1; cat two.rs > second; } & wait; cat first; echo --; cat second",
+    );
+    assert!(
+        outcome.output.ends_with("hit b\nq\na\n--\nhit b\nq\nb"),
+        "{outcome:?}"
+    );
+    assert_eq!(proposals.len(), 2, "{proposals:?}");
 }

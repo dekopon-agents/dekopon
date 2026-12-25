@@ -23,10 +23,10 @@ pub(crate) mod tests;
 
 pub use memory::{CredentialMemory, MemoryStatus};
 
-#[cfg(test)]
-pub(crate) use store::save;
 use store::{FileStore, LockedFile};
 pub(crate) use store::{Temporaries, document, export, load, publish, remove};
+#[cfg(test)]
+pub(crate) use store::{publish_within, save};
 
 pub const LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 

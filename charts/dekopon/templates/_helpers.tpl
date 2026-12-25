@@ -739,24 +739,26 @@ the claim root, and the whole point of the default is a path underneath it. */}}
 {{- end -}}
 {{- end -}}
 
-{{/* The containers stop in SEQUENCE, so the pod's grace is the sum of both drains, not the larger
-of the two. Whichever daemon is still draining when the grace expires is SIGKILLed, and for the
-broker that lands mid-invocation. */}}
+{{/* The containers stop in SEQUENCE, so the pod's grace is the sum of the gateway's wait for a pause
+and both drains, not the largest of them. Whichever daemon is still draining when the grace expires
+is SIGKILLed, and for the broker that lands mid-invocation. */}}
 {{- $brokerGraceMs := include "dekopon.brokerShutdownGraceMs" . | int64 -}}
 {{- $gatewayGraceMs := int64 0 -}}
+{{- $waitSeconds := int64 0 -}}
 {{- if .Values.gateway.enabled -}}
+{{- $waitSeconds = .Values.gateway.shutdownWaitSeconds | int64 -}}
 {{- $gatewayGraceMs = include "dekopon.gatewayShutdownGraceMs" . | int64 -}}
 {{- end -}}
 {{- $bufferSeconds := .Values.drainBudget.bufferSeconds | int64 -}}
-{{- $requiredMs := add $brokerGraceMs $gatewayGraceMs (mul $bufferSeconds 1000) -}}
+{{- $requiredMs := add $brokerGraceMs $gatewayGraceMs (mul (add $waitSeconds $bufferSeconds) 1000) -}}
 {{- $requiredSeconds := div (add $requiredMs 999) 1000 -}}
 {{- $budgetSeconds := .Values.terminationGracePeriodSeconds | int64 -}}
 {{- if lt (mul $budgetSeconds 1000) $requiredMs -}}
 {{- $drains := printf "dekopon-brokerd drains for %d ms" $brokerGraceMs -}}
 {{- if .Values.gateway.enabled -}}
-{{- $drains = printf "dekopon-gatewayd drains for %d ms and then %s" $gatewayGraceMs $drains -}}
+{{- $drains = printf "dekopon-gatewayd waits up to %d s for a pause (gateway.shutdownWaitSeconds), drains for %d ms and then %s" $waitSeconds $gatewayGraceMs $drains -}}
 {{- end -}}
-{{- fail (printf "terminationGracePeriodSeconds is %d, but the containers stop in sequence: %s, and drainBudget.bufferSeconds adds %d s for SIGTERM delivery, telemetry flush, and the sidecar stop that only begins once the gateway's container is gone. That needs %d seconds. At %d the kubelet SIGKILLs whichever daemon is still draining, which for the broker is mid-invocation. Raise terminationGracePeriodSeconds to %d, or lower a shutdownGraceMs." $budgetSeconds $drains $bufferSeconds $requiredSeconds $budgetSeconds $requiredSeconds) -}}
+{{- fail (printf "terminationGracePeriodSeconds is %d, but the containers stop in sequence: %s, and drainBudget.bufferSeconds adds %d s for SIGTERM delivery, telemetry flush, and the sidecar stop that only begins once the gateway's container is gone. That needs %d seconds. At %d the kubelet SIGKILLs whichever daemon is still draining, which for the broker is mid-invocation. Raise terminationGracePeriodSeconds to %d, or lower gateway.shutdownWaitSeconds or a shutdownGraceMs." $budgetSeconds $drains $bufferSeconds $requiredSeconds $budgetSeconds $requiredSeconds) -}}
 {{- end -}}
 
 {{- include "dekopon.validateSkills" . -}}

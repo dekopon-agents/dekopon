@@ -78,21 +78,19 @@ impl FileStore {
         Ok(LockedFile { path, _lock: lock })
     }
 
-    fn lock(path: &Path) -> Result<LockedFile, private_file::PrivateFileError> {
+    fn lock(path: &Path, wait: Duration) -> Result<LockedFile, private_file::PrivateFileError> {
         let (file, sibling) = private_file::open_lock_file(path)?;
-        let lock = FileLock::new(
-            "credential.publish",
-            LOGIN_REQUEST_TIMEOUT,
-            FileLock::HOLD_THRESHOLD,
-        )
-        .acquire_blocking(file, None)
-        .map_err(|error| private_file::PrivateFileError {
-            path: sibling,
-            source: match error {
-                FileLockError::Refused(refused) => io::Error::new(io::ErrorKind::TimedOut, refused),
-                FileLockError::Io(source) => source,
-            },
-        })?;
+        let lock = FileLock::new("credential.publish", wait, FileLock::HOLD_THRESHOLD)
+            .acquire_blocking(file, None)
+            .map_err(|error| private_file::PrivateFileError {
+                path: sibling,
+                source: match error {
+                    FileLockError::Refused(refused) => {
+                        io::Error::new(io::ErrorKind::TimedOut, refused)
+                    }
+                    FileLockError::Io(source) => source,
+                },
+            })?;
         Ok(LockedFile {
             path: path.to_path_buf(),
             _lock: lock,
@@ -131,14 +129,22 @@ pub(crate) fn publish<S: Subscription>(
     path: &Path,
     credentials: &S::Credentials,
 ) -> Result<(), S::Error> {
+    publish_within::<S>(path, credentials, LOGIN_REQUEST_TIMEOUT)
+}
+
+pub(crate) fn publish_within<S: Subscription>(
+    path: &Path,
+    credentials: &S::Credentials,
+    wait: Duration,
+) -> Result<(), S::Error> {
     create_parent(path)?;
-    FileStore::lock(path)
+    FileStore::lock(path, wait)
         .map_err(lock_failure)?
         .write::<S>(credentials)
 }
 
 pub(crate) fn remove<S: Subscription>(path: &Path) -> Result<(), S::Error> {
-    match FileStore::lock(path) {
+    match FileStore::lock(path, LOGIN_REQUEST_TIMEOUT) {
         Ok(store) => store.remove::<S>(),
         Err(error) if error.source.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(lock_failure(error).into()),

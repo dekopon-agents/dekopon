@@ -772,6 +772,61 @@ async fn a_dispatcher_ignored_delivery_keeps_its_receipt_trace() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_ignored_event_every_ten_seconds_does_not_put_a_stop_off() {
+    let Fixture {
+        _directory: directory,
+        mut transport,
+        gateway,
+        ..
+    } = fixture(Arc::new(ModelScript::forbidden()), 1).await;
+    let config = resolved(directory.path(), &document(directory.path())).await;
+    let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+    let gateway = Gateway::serving(
+        Arc::clone(gateway.runner_for_test()),
+        CurrentGeneration::boot(Arc::new(routes), Arc::default()),
+        Arc::default(),
+        Arc::new(BTreeMap::from([("github".into(), transport.driver())])),
+    );
+    let bytes = serde_json::to_vec(&body("pull_request", 7, 1)).unwrap();
+    let (signals, mut sent) = mpsc::unbounded_channel();
+    let (shutdown, quiet) = crate::gateway::quiet::when_to_stop(
+        futures_util::stream::poll_fn(move |context| sent.poll_recv(context)),
+        Duration::from_secs(600),
+        Arc::clone(gateway.runner_for_test()),
+    );
+    let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
+    let serving = tokio::spawn(gateway.with_quiet_watch(quiet).serve(
+        receiver,
+        shutdown,
+        Duration::from_secs(1),
+    ));
+    signals.send(()).unwrap();
+    let asked = tokio::time::Instant::now();
+    for delivery in ["first", "second"] {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let request =
+            transport.request_for_test(signed(&bytes, b"secret", delivery, "pull_request"));
+        let deliver = async {
+            sender
+                .send(transport.delivery_for_test().await)
+                .await
+                .unwrap();
+        };
+        let (response, ()) = tokio::join!(request, deliver);
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+    assert!(matches!(
+        serving.await.unwrap(),
+        crate::ServeOutcome::Shutdown
+    ));
+    let waited = asked.elapsed();
+    assert!(
+        waited >= Duration::from_secs(30) && waited < Duration::from_secs(31),
+        "{waited:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_opening_events_match_the_broker_claim_in_delivery_order() {
     let models = InterruptibleModel::new([answer("lead"), answer("reported")]);
     let mut fixture = fixture(Arc::new(Arc::clone(&models)), 1).await;

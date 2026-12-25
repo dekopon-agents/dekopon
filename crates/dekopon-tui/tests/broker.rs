@@ -307,7 +307,6 @@ async fn published_client_against_real_broker_allows_only_attested_agent_surface
         fixture.socket.display().to_string(),
     );
     app.profile = Some("operator".into());
-    app.scope_label = "subject-only".into();
     app.enter(AgentSession::new("reviewer".parse().unwrap(), second));
     assert_eq!(app.pane, dekopon_tui::Pane::Shell);
     assert_eq!(app.mode, dekopon_tui::Mode::Composing);
@@ -330,7 +329,7 @@ async fn published_client_against_real_broker_allows_only_attested_agent_surface
         "profile: operator",
         "subject: drn:slack:user:t0123abc:u9xyz",
         "console: dekopon-console",
-        "session: subject-only",
+        "session: console-smoke",
     ] {
         assert!(
             rendered.contains(field),
