@@ -205,7 +205,8 @@ impl Fauxlack {
                 .chain(server.channels.iter().map(|c| &c.id))
                 .chain(server.direct_messages.iter().map(|d| &d.id))
             {
-                if !ids.insert(id) {
+                // A person's permissions and every lookup ignore case, so two ids may not differ by it.
+                if !ids.insert(id.to_ascii_lowercase()) {
                     problems.push(ManifestProblem::DuplicateId {
                         server: server.id.clone(),
                         id: id.clone(),

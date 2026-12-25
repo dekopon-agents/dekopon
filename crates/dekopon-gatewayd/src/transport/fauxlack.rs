@@ -15,7 +15,7 @@ use crate::{
     asset::{AssetSourceRef, PendingAsset},
     fauxlack::{
         File, Message, Server,
-        world::{Arrival, Delivery, Draft, Progress, Publication},
+        world::{Arrival, Delivery, Draft, KEPT_BYTES, Progress, Publication},
     },
     progress::ProgressText,
 };
@@ -237,7 +237,10 @@ impl Driver {
 #[async_trait]
 impl ChatDriver for Driver {
     fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
-        dekopon_agent::attachment::AttachmentLimit::new(10, super::HELD_REPLY)
+        dekopon_agent::attachment::AttachmentLimit::new(
+            10,
+            dekopon_agent::attachment::Holding::AllAtOnce { bytes: KEPT_BYTES },
+        )
     }
 
     async fn reply(

@@ -202,7 +202,10 @@ fn named<'a, T>(
     name: impl Fn(&T) -> Option<&str>,
 ) -> Option<(&'a String, &'a T)> {
     let asked = asked.trim_start_matches(['@', '#']);
-    if let Some(found) = entries.get_key_value(&asked.to_ascii_lowercase()) {
+    if let Some(found) = entries
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(asked))
+    {
         return Some(found);
     }
     let mut same = entries

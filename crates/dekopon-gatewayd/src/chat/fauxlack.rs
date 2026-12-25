@@ -122,7 +122,10 @@ async fn post(args: &FauxlackPostArgs) -> Result<u8, ChatError> {
     }
     let text = match args.message.as_deref() {
         Some(message) if message != "-" => message.to_owned(),
-        None if !args.files.is_empty() => String::new(),
+        // Without a person or a place the gateway only lists them, so no text is waited for.
+        None if !args.files.is_empty() || args.from.is_none() || args.place.place.is_none() => {
+            String::new()
+        }
         Some(_) | None => typed().await?,
     };
     let out = args.place.out.as_deref();
@@ -326,6 +329,26 @@ impl<'a> Lines<'a> {
             .map_err(io::Error::other)
             .flatten()
             .map(|(path, file)| (path, tokio::fs::File::from_std(file)));
+        let begun = saved.as_ref().ok().map(|(path, _)| path.clone());
+        let copied = self.copy(&mut saved, bytes).await;
+        if let Some(path) = begun
+            && (copied.is_err() || saved.is_err())
+            && let Err(error) = tokio::fs::remove_file(&path).await
+        {
+            eprintln!(
+                "dekopon-gatewayd: {} is incomplete and could not be removed: {error}",
+                path.display()
+            );
+        }
+        copied?;
+        Ok(saved.map(|(path, _)| path))
+    }
+
+    async fn copy(
+        &mut self,
+        saved: &mut io::Result<(PathBuf, tokio::fs::File)>,
+        bytes: u64,
+    ) -> Result<(), ChatError> {
         let mut left = bytes;
         while left > 0 {
             let line = self.line().await?;
@@ -334,15 +357,43 @@ impl<'a> Lines<'a> {
                 .decode(chunk.data.as_ref())
                 .map_err(|error| ChatError::Connection(io::Error::other(error)))?;
             left = left.saturating_sub(chunk.len() as u64);
-            if let Ok((_, file)) = &mut saved
+            if let Ok((_, file)) = saved
                 && let Err(error) = file.write_all(&chunk).await
             {
-                saved = Err(error);
+                *saved = Err(error);
             }
         }
-        Ok(match saved {
-            Ok((path, mut file)) => file.flush().await.map(|()| path),
-            Err(error) => Err(error),
-        })
+        if let Ok((_, file)) = saved
+            && let Err(error) = file.flush().await
+        {
+            *saved = Err(error);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Lines;
+    use crate::{chat::ChatError, fauxlack::wire::File};
+    use tokio::{io::AsyncWriteExt as _, net::UnixStream};
+
+    #[tokio::test]
+    async fn a_file_the_gateway_stops_sending_halfway_leaves_nothing() {
+        let out = crate::tests::temporary();
+        let (ours, mut gateway) = UnixStream::pair().unwrap();
+        gateway.write_all(b"{\"data\":\"YQ==\"}\n").await.unwrap();
+        drop(gateway);
+        let mut lines = Lines::new(ours.into_split().0, Some(out.path()));
+        let file = File {
+            name: "plot.png".to_owned(),
+            mime: "image/png".to_owned(),
+            bytes: 2,
+        };
+        assert!(matches!(
+            lines.files(vec![file], "dekopon").await,
+            Err(ChatError::Unfinished)
+        ));
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
     }
 }

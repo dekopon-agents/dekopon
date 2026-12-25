@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use crate::{
     config::ConfigProblem,
     message_status::Tracking,
-    transport::{CallLine, TransportIdentity},
+    transport::{CallLine, TransportIdentity, local::Place},
 };
 
 pub(crate) const KEPT_MESSAGES: usize = 512;
@@ -53,28 +53,66 @@ struct State {
     next_file: u64,
     completion: u64,
     messages: BTreeMap<u64, Row>,
-    attachments: BTreeMap<String, Sender<Delivery, Backpressure>>,
+    attachments: BTreeMap<String, Attachment>,
+}
+enum Attachment {
+    Here(Sender<Delivery, Backpressure>),
+    Left,
+}
+impl Attachment {
+    fn sender(&self) -> Option<&Sender<Delivery, Backpressure>> {
+        match self {
+            Self::Here(sender) => Some(sender),
+            Self::Left => None,
+        }
+    }
 }
 impl State {
-    fn trim(&mut self) {
-        while self.messages.len() > 1
-            && (self.messages.len() > KEPT_MESSAGES
-                || self.messages.values().map(Row::bytes).sum::<usize>() > KEPT_BYTES)
-        {
-            self.messages.pop_first();
-        }
+    // The oldest go first, but never the one just written nor what a running turn or its command
+    // still needs.
+    fn trim(&mut self, written: u64) {
+        let mut count = self.messages.len();
+        let mut bytes: usize = self.messages.values().map(Row::bytes).sum();
+        self.messages.retain(|number, row| {
+            let kept = (count <= KEPT_MESSAGES && bytes <= KEPT_BYTES)
+                || *number == written
+                || row.needed();
+            if !kept {
+                count -= 1;
+                bytes -= row.bytes();
+            }
+            kept
+        });
+    }
+    fn needed_bytes(&self) -> usize {
+        self.messages
+            .values()
+            .filter(|row| row.needed())
+            .map(|row| file_bytes(&row.message.files))
+            .sum()
     }
 }
 struct Row {
     message: Message,
     state: MessageState,
     steps: Option<Sender<Step, Refuse>>,
+    // Owes something while a turn or a command still works on the post this is or answers.
+    asked: Place,
 }
 impl Row {
     fn bytes(&self) -> usize {
-        let files: usize = self.message.files.iter().map(|file| file.bytes.len()).sum();
-        self.message.text.len() + files
+        self.message.text.len() + file_bytes(&self.message.files)
     }
+    fn needed(&self) -> bool {
+        self.asked.owed() > 0
+            || match self.state {
+                MessageState::Progress => true,
+                MessageState::Posted | MessageState::Final(_) => false,
+            }
+    }
+}
+fn file_bytes(files: &[Arc<File>]) -> usize {
+    files.iter().map(|file| file.bytes.len()).sum()
 }
 pub(crate) enum Delivery {
     Posted {
@@ -95,6 +133,7 @@ pub(crate) struct Step {
 pub(crate) struct Watch {
     pub arrivals: BTreeMap<String, Arrival>,
     pub steps: Option<Sender<Step, Refuse>>,
+    pub asked: Place,
 }
 enum MessageState {
     Posted,
@@ -155,6 +194,13 @@ pub enum PostError {
     UnknownContainer,
     #[error("unknown file")]
     UnknownFile,
+    #[error("the gateway is stopping, so nothing would answer; post again once it is back")]
+    Stopping,
+    #[error(
+        "running turns hold the {} MiB of files it keeps; try again when one has ended",
+        KEPT_BYTES / (1024 * 1024)
+    )]
+    Full,
     #[error(transparent)]
     Closed(#[from] dekopon_concurrency::Closed),
 }
@@ -259,7 +305,14 @@ impl Server {
     pub(crate) async fn until_attached(&self, bot: &str) {
         let _ = self
             .changes()
-            .wait_for(|_| self.0.state.lock().attachments.contains_key(bot))
+            .wait_for(|_| {
+                let state = self.0.state.lock();
+                state
+                    .attachments
+                    .get(bot)
+                    .and_then(Attachment::sender)
+                    .is_some()
+            })
             .await;
     }
     pub(crate) fn changes(&self) -> watch::Receiver<u64> {
@@ -298,10 +351,17 @@ impl Server {
         let (sender, receiver) =
             dekopon_concurrency::Queue::backpressure("fauxlack.attachments", 64);
         let mut state = self.0.state.lock();
-        if state.attachments.contains_key(bot) {
+        if state
+            .attachments
+            .get(bot)
+            .and_then(Attachment::sender)
+            .is_some()
+        {
             return None;
         }
-        state.attachments.insert(bot.into(), sender);
+        state
+            .attachments
+            .insert(bot.into(), Attachment::Here(sender));
         drop(state);
         self.bump();
         Some((identity, receiver))
@@ -325,16 +385,20 @@ impl Server {
         });
         agents
     }
-    pub(crate) async fn stop(&self, message: &Message, agent: &str) {
-        let attached = self.0.state.lock().attachments.get(agent).cloned();
-        let Some(attached) = attached else { return };
-        if attached
+    pub(crate) async fn stop(&self, message: &Message, agent: &str) -> Result<(), PostError> {
+        let attached = {
+            let state = self.0.state.lock();
+            state
+                .attachments
+                .get(agent)
+                .and_then(Attachment::sender)
+                .cloned()
+        };
+        attached
+            .ok_or(PostError::Stopping)?
             .send(Delivery::Stopped(message.clone()))
             .await
-            .is_err()
-        {
-            tracing::debug!(agent, "gateway.fauxlack.stop.detached");
-        }
+            .map_err(|_undelivered| PostError::Stopping)
     }
     pub(crate) fn step(&self, asked: &str, agent: &str, call: &CallLine<'_>) {
         let steps = number(asked).and_then(|number| {
@@ -374,7 +438,11 @@ impl Server {
         answers
     }
     pub(crate) fn detach(&self, bot: &str) {
-        self.0.state.lock().attachments.remove(bot);
+        self.0
+            .state
+            .lock()
+            .attachments
+            .insert(bot.into(), Attachment::Left);
         self.bump();
     }
     fn bump(&self) {
@@ -407,6 +475,7 @@ impl Server {
         Watch {
             mut arrivals,
             steps,
+            asked,
         }: Watch,
     ) -> Result<Posted, PostError> {
         let Draft {
@@ -428,6 +497,27 @@ impl Server {
         let _admission = self.0.posting.acquire().await?;
         let (posted, deliveries) = {
             let mut state = self.0.state.lock();
+            match publication {
+                Publication::Posted => {
+                    if state
+                        .attachments
+                        .values()
+                        .any(|agent| agent.sender().is_none())
+                    {
+                        return Err(PostError::Stopping);
+                    }
+                    let bytes = file_bytes(&files);
+                    if bytes > 0 && state.needed_bytes() + bytes > KEPT_BYTES {
+                        return Err(PostError::Full);
+                    }
+                }
+                // What a turn already answers is taken to the end.
+                Publication::Progress | Publication::Final => {}
+            }
+            let asked = answers
+                .and_then(number)
+                .and_then(|number| state.messages.get(&number))
+                .map_or(asked, |row| row.asked.clone());
             state.next_message += 1;
             let number = state.next_message;
             let id = format!("m{number}");
@@ -467,14 +557,15 @@ impl Server {
                     message: message.clone(),
                     state: kind,
                     steps,
+                    asked,
                 },
             );
-            state.trim();
+            state.trim(number);
             let deliveries = state
                 .attachments
                 .iter()
                 .filter(|(bot, _)| facts.members.contains(bot))
-                .map(|(bot, sender)| (arrivals.remove(bot), sender.clone()))
+                .filter_map(|(bot, agent)| Some((arrivals.remove(bot), agent.sender()?.clone())))
                 .collect::<Vec<_>>();
             (
                 Posted {
@@ -573,7 +664,7 @@ impl Server {
                     row.message.context = context;
                     row.state = MessageState::Final(completion);
                 }
-                state.trim();
+                state.trim(number);
             }
         }
         drop(state);

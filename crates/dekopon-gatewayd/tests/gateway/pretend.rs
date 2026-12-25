@@ -1,5 +1,7 @@
 use std::process::{Child, Command, Output, Stdio};
 
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
 use super::{
     chat::{err, finish, interrupt, out, wait},
     *,
@@ -651,6 +653,13 @@ async fn a_refused_post_says_why_and_asks_no_model() {
         }
     }
     assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 0);
+    let mut bare = command(&fixture, &["post"]);
+    let mut waiting = bare.stdin(Stdio::piped()).spawn().expect("it starts");
+    let open = waiting.stdin.take();
+    let listed = wait(waiting).await;
+    drop(open);
+    assert_eq!(listed.status.code(), Some(2), "{}", err(&listed));
+    assert!(err(&listed).contains(people), "{}", err(&listed));
     let missing = run(&fixture, &["read", "--in", "nowhere"]).await;
     assert_eq!(missing.status.code(), Some(2));
     assert!(
@@ -836,6 +845,23 @@ async fn the_example_in_the_help_runs_as_printed_on_the_sample_settings() {
         "{}",
         err(&output)
     );
+    let mut unnamed = Command::new(binary);
+    unnamed
+        .args(["fauxlack", "post", "--socket"])
+        .arg(setup.join(SOCKET))
+        .args(["--from", "carol", "--in", "team", "@dekopon hello"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let unnamed = finish(unnamed).await;
+    assert_eq!(unnamed.status.code(), Some(2), "{}", err(&unnamed));
+    assert!(
+        err(&unnamed)
+            .contains("policy does not let drn:fauxlack:user:acme:ucarol use this agent here"),
+        "{}",
+        err(&unnamed)
+    );
+    assert_eq!(model.requests.load(Ordering::SeqCst), 2);
     stop_gateway.send(()).expect("the gateway runs");
     gateway
         .await
@@ -846,4 +872,165 @@ async fn the_example_in_the_help_runs_as_printed_on_the_sample_settings() {
         .await
         .expect("the broker joins")
         .expect("the broker stops cleanly");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_gateway_refuses_posts_and_stops_and_still_delivers_the_running_answer() {
+    let _audit = Audit::unread().await;
+    let hold = ModelHold::new();
+    let mut fixture = boot_pretend(
+        vec![final_answer("Just in time."), final_answer("Me too.")],
+        &Timing {
+            model_hold: Some(hold.clone()),
+            shutdown_grace_ms: Some(30_000),
+            ..timing()
+        },
+    )
+    .await;
+    let running = command(
+        &fixture,
+        &["post", "--from", "alice", "--in", "team", "@dekopon hello"],
+    )
+    .spawn()
+    .expect("the command starts");
+    hold.wait_until_entered().await;
+    let mut interrupted = command(
+        &fixture,
+        &["post", "--from", "bob", "--in", "gteam", "@dekopon hello"],
+    )
+    .spawn()
+    .expect("the command starts");
+    read_steps_until(&mut interrupted, "posted m").await;
+    let mut uploading = tokio::net::UnixStream::connect(fixture.directory.path().join(SOCKET))
+        .await
+        .expect("the socket takes an upload");
+    let begun = json!({"post": {
+        "from": "alice",
+        "place": {"server": null, "id": "dalice", "thread": null},
+        "text": "read it",
+        "files": [{"name": "a.txt", "bytes": 1}],
+        "contents": false
+    }});
+    uploading
+        .write_all(format!("{begun}\n").as_bytes())
+        .await
+        .expect("the upload begins");
+
+    std::mem::replace(&mut fixture.stop_gateway, oneshot::channel().0)
+        .send(())
+        .expect("the gateway runs");
+    let mut stopping = false;
+    for _ in 0..100 {
+        let quiet = ["post", "--from", "alice", "--in", "random", "just us"];
+        stopping = run(&fixture, &quiet).await.status.code() == Some(2);
+        if stopping {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(stopping, "posts are still taken");
+    for (person, place) in [("bob", "team"), ("alice", "dalice")] {
+        let refused = run(
+            &fixture,
+            &["post", "--from", person, "--in", place, "@dekopon lost?"],
+        )
+        .await;
+        assert_eq!(refused.status.code(), Some(2), "{}", err(&refused));
+        assert!(
+            err(&refused).contains("the gateway is stopping"),
+            "{}",
+            err(&refused)
+        );
+        let shown = read(&fixture, &["--in", place]).await;
+        assert!(!shown.contains("lost?"), "{shown}");
+    }
+    uploading
+        .write_all(b"{\"data\":\"YQ==\"}\n")
+        .await
+        .expect("the upload ends");
+    let mut told = String::new();
+    tokio::time::timeout(Duration::from_secs(30), uploading.read_to_string(&mut told))
+        .await
+        .expect("the upload is answered")
+        .expect("a line");
+    let told: Value = serde_json::from_str(&told).expect("one line");
+    assert!(
+        told["refused"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("the gateway is stopping")),
+        "{told}"
+    );
+    interrupt(&interrupted);
+    let interrupted = wait(interrupted).await;
+    assert_eq!(interrupted.status.code(), Some(2), "{}", err(&interrupted));
+    assert!(
+        err(&interrupted).contains("already stopping and takes no stop"),
+        "{}",
+        err(&interrupted)
+    );
+
+    hold.release();
+    let running = wait(running).await;
+    assert_eq!(running.status.code(), Some(0), "{}", err(&running));
+    assert_eq!(out(&running), "Just in time.\n");
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_a_running_turn_needs_are_kept_and_more_than_fit_are_refused_until_it_ends() {
+    let _audit = Audit::unread().await;
+    let hold = ModelHold::new();
+    let fixture = boot_pretend(
+        vec![
+            bash_tool_call("send", "httpprobe asset-send chat-asset:1"),
+            final_answer("Here it is."),
+            final_answer("Yours too."),
+        ],
+        &Timing {
+            model_hold: Some(hold.clone()),
+            ..timing()
+        },
+    )
+    .await;
+    let image = b"\x89PNG\r\n\x1a\n".to_vec();
+    let chart = fixture.directory.path().join("chart.png");
+    fs::write(&chart, &image).expect("the file is written");
+    let chart = chart.to_str().expect("UTF-8");
+    let big = fixture.directory.path().join("big.txt");
+    fs::write(&big, vec![b'x'; 17 * 1024 * 1024]).expect("the file is written");
+    let big = big.to_str().expect("UTF-8");
+    let post = |person: &'static str, place: &'static str| {
+        [
+            "post",
+            "--from",
+            person,
+            "--in",
+            place,
+            "--file",
+            chart,
+            "--file",
+            big,
+            "@dekopon read it",
+        ]
+    };
+    let mut asked = command(&fixture, &post("alice", "dalice"))
+        .spawn()
+        .expect("the command starts");
+    hold.wait_until_entered().await;
+    // The turn alone keeps the file once its command is gone.
+    asked.kill().expect("the command is killed");
+    asked.wait().expect("the command is reaped");
+    let refused = run(&fixture, &post("bob", "gteam")).await;
+    assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+    assert!(
+        err(&refused).contains("running turns hold the 32 MiB of files"),
+        "{}",
+        err(&refused)
+    );
+    hold.release();
+    let shown = shown_in_time(&fixture, &["--in", "dalice"], "(udekopon): Here it is.\n").await;
+    let sent = format!("image/png, {} bytes]\n", image.len());
+    assert_eq!(shown.matches(&sent).count(), 2, "{shown}");
+    answered(&fixture, &post("bob", "gteam"), "Yours too.").await;
+    fixture.shutdown().await;
 }

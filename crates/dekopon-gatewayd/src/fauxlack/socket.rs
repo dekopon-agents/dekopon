@@ -27,7 +27,7 @@ use crate::{
     transport::{
         TransportError,
         local::{
-            self, SocketGuard, WRITE_TIMEOUT,
+            self, Place, SocketGuard, WRITE_TIMEOUT,
             connection::{Line, next_line},
             upload::{Upload, UploadError},
             wire::{FILE_CHUNK_BYTES, FileChunk, MAX_LINE_BYTES, Outcome},
@@ -58,7 +58,11 @@ enum Refusal {
     #[error("the gateway could not take the files: {0}")]
     Blob(#[from] dekopon_model::asset::BlobError),
     #[error("the pretend chat did not take the message: {0}")]
-    Post(#[from] super::PostError),
+    Post(#[source] super::PostError),
+    #[error(
+        "the gateway is already stopping and takes no stop; it ends the turn itself if the answer takes too long"
+    )]
+    StopTooLate(#[source] super::PostError),
     #[error("the gateway is full; try again when a running turn has ended")]
     Busy(#[source] dekopon_concurrency::TryAcquireError),
 }
@@ -66,7 +70,7 @@ enum Refusal {
 impl Refusal {
     const fn outcome(&self) -> Outcome {
         match self {
-            Self::Busy(_) => Outcome::Busy,
+            Self::Busy(_) | Self::Post(super::PostError::Full) => Outcome::Busy,
             Self::Invalid(_)
             | Self::LineTooLong
             | Self::Malformed(_)
@@ -74,7 +78,8 @@ impl Refusal {
             | Self::Upload(_)
             | Self::Files(_)
             | Self::Blob(_)
-            | Self::Post(_) => Outcome::Refused,
+            | Self::Post(_)
+            | Self::StopTooLate(_) => Outcome::Refused,
         }
     }
 }
@@ -264,6 +269,9 @@ impl Connection {
             .container(&container)
             .map(|container| server.addressed(container, &text))
             .unwrap_or_default();
+        // The pretend chat keeps the post and what answers it until this and every turn it asks for end.
+        let asked = Place::default();
+        let _following = asked.owe();
         let mut arrivals = BTreeMap::new();
         let mut turns = Vec::new();
         let mut named = Vec::new();
@@ -272,7 +280,7 @@ impl Connection {
             let received = receive_span(ChatTransportKind::Fauxlack);
             let trace = received.in_scope(|| dekopon_agent::session_trace_parent().trace());
             let (answer, ended) = oneshot::channel();
-            let tracking = Tracking::watched(TurnWatch { answer, held }, None);
+            let tracking = Tracking::watched(TurnWatch { answer, held }, Some(asked.owe()));
             arrivals.insert(agent.clone(), Arrival { received, tracking });
             named.push(wire::Turn {
                 agent: agent.clone(),
@@ -296,10 +304,11 @@ impl Connection {
                 Watch {
                     arrivals,
                     steps: Some(sender),
+                    asked,
                 },
             )
             .await
-            .map_err(Refusal::from)?;
+            .map_err(Refusal::Post)?;
         let message = posted.message();
         self.lines
             .send(&wire::Line::Posted {
@@ -384,7 +393,7 @@ impl Connection {
                             .map_err(Refusal::from)?
                         {
                             wire::Request::Stop => for agent in &agents {
-                                server.stop(asked, agent).await;
+                                server.stop(asked, agent).await.map_err(Refusal::StopTooLate)?;
                             },
                             wire::Request::Post(_) | wire::Request::Read(_) => {
                                 tracing::debug!("gateway.fauxlack.request.second");

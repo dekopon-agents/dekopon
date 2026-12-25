@@ -191,15 +191,15 @@ shows that answer.
 Exit codes:
   0  answered, joined a running turn, or posted where no agent was asked
   1  the turn failed, the gateway went away, or a returned file was not saved
-  2  refused, malformed, or no gateway
-  3  the gateway is full
+  2  refused, malformed, or the gateway is stopping or not there
+  3  the gateway is full, or running turns hold all the files it keeps
   4  stopped
   5  timed out"#;
 
 const FAUXLACK_READ_HELP: &str = r#"Each message is printed with its id and author, and a thread's answers stand indented under the message
 that began it. A channel is printed with all its threads. The gateway keeps the newest 512 messages of
-a server, with at most 32 MiB of files, and loses them when it stops. The agent may still remember a
-direct message or a group."#;
+a server, with at most 32 MiB of files, and whatever a running turn still needs. It loses them all when
+it stops, though the agent may still remember a direct message or a group."#;
 
 /// Operations on the pretend chat.
 #[derive(Debug, Subcommand)]
