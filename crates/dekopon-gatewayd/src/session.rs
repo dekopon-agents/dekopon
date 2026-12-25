@@ -5253,12 +5253,12 @@ async fn session_turn(
         progress.seal();
         None
     };
-    if !cancelled
-        && outcome.is_ok()
-        && step != 0
-        && let Some(chain) = &route.failover
-    {
-        chain.remember(journal_key.journal_stem(), step);
+    if !cancelled && let Some(chain) = &route.failover {
+        match &outcome {
+            Ok(_) if step != 0 => chain.remember(journal_key.journal_stem(), step),
+            Ok(_) => {}
+            Err(_) => chain.forget(&journal_key.journal_stem()),
+        }
     }
     let kept_stop = window.is_some() && !shared_room && stopped_by.is_some();
     let stop_reply = progress.accepted_text().filter(|_| kept_stop);
