@@ -7,7 +7,8 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt as _,
+    io::{Read as _, Write as _},
+    os::unix::fs::{FileTypeExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -20,6 +21,11 @@ use dekopon_broker_protocol::{
 use dekopon_capability::{InvocationOutcome, InvocationResult};
 use dekopon_core::{AttestedSubject, SecretUseProposal};
 use dekopon_test_support::{LoopbackServer, provider_fixture};
+use rustix::{
+    fs::{Mode, OFlags},
+    pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
+    termios::{LocalModes, tcgetattr},
+};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt as _;
 
@@ -661,5 +667,570 @@ async fn a_chatgpt_login_file_boot_refuses_is_named_by_the_check_with_boots_own_
         let booted = boot_refusal(&config);
         assert!(booted.contains(&named), "{booted}");
         assert!(!booted.contains(FIXTURE), "{booted}");
+    }
+}
+
+const TYPED: &str = "drn:secret:api/typed";
+
+fn set_command(config: &Path, drn: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"));
+    command
+        .arg("--config")
+        .arg(config)
+        .args(["secret", "set", drn]);
+    command
+}
+
+fn set_from_pipe(config: &Path, drn: &str, key: &str) -> (bool, String) {
+    let mut child = set_command(config, drn)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A name or source refused before the key is read closes the pipe first.
+    if let Err(error) = child.stdin.take().unwrap().write_all(key.as_bytes()) {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+    let output = child.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!text.contains(FIXTURE), "{text}");
+    (output.status.success(), text)
+}
+
+#[tokio::test]
+async fn a_running_broker_uses_a_key_set_after_it_booted_without_one() {
+    let api = LoopbackServer::once(&answer("200 OK", "{}"));
+    let authority = api.authority().to_owned();
+    let mut fixture = Fixture::new();
+    fixture.file(TYPED, &authority, None);
+    let config = fixture.finish(&authority);
+    let _broker = fixture.serve(&config).await;
+    let uri = format!("http://{authority}/");
+    let (before, _) = fixture.call(TYPED, &uri).await;
+    assert_eq!(before.outcome, InvocationOutcome::Failed, "{before:?}");
+
+    let (saved, text) = set_from_pipe(&config, TYPED, " \tmade-up-fixture-first-key \r\n\n");
+    assert!(saved && text.contains(&authority), "{text}");
+    let path = fixture.path("typed");
+    assert_eq!(fs::read(&path).unwrap(), b"made-up-fixture-first-key");
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let (after, _) = fixture.call(TYPED, &uri).await;
+    assert_eq!(after.outcome, InvocationOutcome::Succeeded, "{after:?}");
+    assert!(
+        api.request_text()
+            .contains("authorization: Bearer made-up-fixture-first-key\r\n")
+    );
+    let log = fixture.log();
+    assert!(!log.contains("broker_reload"), "{log}");
+    assert!(!log.contains(FIXTURE), "{log}");
+}
+
+struct Terminal {
+    master: fs::File,
+    side: fs::File,
+    screen: String,
+}
+
+impl Terminal {
+    fn open() -> Self {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let side = rustix::fs::open(&*name, OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).unwrap();
+        rustix::fs::fcntl_setfl(&master, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
+        Self {
+            master: master.into(),
+            side: side.into(),
+            screen: String::new(),
+        }
+    }
+
+    fn set(&self, config: &Path, drn: &str) -> Process {
+        Process(
+            set_command(config, drn)
+                .stdin(self.side.try_clone().unwrap())
+                .stdout(self.side.try_clone().unwrap())
+                .stderr(self.side.try_clone().unwrap())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn look(&mut self) {
+        let mut bytes = [0; 4096];
+        match self.master.read(&mut bytes) {
+            Ok(count) => self
+                .screen
+                .push_str(&String::from_utf8_lossy(&bytes[..count])),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("{error}: {}", self.screen),
+        }
+    }
+
+    fn look_until(&mut self, wanted: &str) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !self.screen.contains(wanted) {
+            assert!(Instant::now() < until, "no {wanted:?} on: {}", self.screen);
+            self.look();
+        }
+    }
+
+    fn look_until_exit(&mut self, child: &mut Process) -> bool {
+        let until = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < until, "still running: {}", self.screen);
+            self.look();
+        };
+        let mut left = [0; 4096];
+        while let Ok(count @ 1..) = self.master.read(&mut left) {
+            self.screen
+                .push_str(&String::from_utf8_lossy(&left[..count]));
+        }
+        status.success()
+    }
+
+    // As a terminal emulator does, sends the rest of a long paste as the queue drains.
+    fn send(&mut self, mut keys: &[u8]) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !keys.is_empty() {
+            assert!(Instant::now() < until, "unread keys: {}", self.screen);
+            match self.master.write(keys) {
+                Ok(count) => keys = &keys[count..],
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => self.look(),
+                Err(error) => panic!("{error}: {}", self.screen),
+            }
+        }
+    }
+}
+
+struct AtTerminal {
+    drn: &'static str,
+    parts: Vec<String>,
+    pause: Duration,
+    outcome: &'static str,
+    kept: String,
+}
+
+#[test]
+fn a_key_typed_at_a_terminal_is_saved_and_never_on_the_screen() {
+    const OLD: &str = "made-up-fixture-old-key";
+    const PROJECTED: &str = "drn:secret:api/projected";
+    let mut fixture = Fixture::new();
+    fixture.file(TYPED, "api.example.test", Some(OLD));
+    fixture.file(PROJECTED, "api.example.test", Some(OLD));
+    fixture.entries.last_mut().unwrap()["projection"] =
+        json!({"format": "json", "pointer": "/key"});
+    let config = fixture.finish("api.example.test");
+
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----\n",
+        "made-up-fixture-body\n".repeat(240)
+    );
+    let (first, rest) = pem.split_at(60);
+    let document = format!(
+        "{{\n  \"note\": \"{}\",\n  \"key\": \"made-up-fixture-projected-key\"\n}}",
+        "made-up-fixture-".repeat(300)
+    );
+    let (start, end) = document.split_at(2500);
+    let short = Duration::from_millis(30);
+    // Longer than the command waits for quiet, so only the paste marks hold the parts together.
+    let long = Duration::from_millis(1500);
+    let row = |drn, parts: &[&str], pause, outcome, kept: &str| AtTerminal {
+        drn,
+        parts: parts.iter().map(ToString::to_string).collect(),
+        pause,
+        outcome,
+        kept: kept.to_owned(),
+    };
+    let marked = [
+        &format!("\x1b[200~{start}"),
+        &format!("{end}\x1b[20"),
+        "1~\n",
+    ];
+    let rows = [
+        row(
+            TYPED,
+            &["made-up-fixture short\n"],
+            short,
+            "whitespace",
+            OLD,
+        ),
+        row(
+            TYPED,
+            &[
+                "made-up-fixture-first-line\n",
+                "made-up-fixture-second-line\n",
+            ],
+            short,
+            "whitespace",
+            OLD,
+        ),
+        row(TYPED, &[first, rest], short, "too large", OLD),
+        row(
+            TYPED,
+            &["made-up-fixture-half", "\x03"],
+            short,
+            "interrupted",
+            OLD,
+        ),
+        row(
+            TYPED,
+            &["wrong\x15made-up-fixture-typed-kex\x7fy\n"],
+            short,
+            "saved",
+            "made-up-fixture-typed-key",
+        ),
+        row(PROJECTED, &marked, long, "saved", &document),
+        row(PROJECTED, &[start, end, "\n"], short, "saved", &document),
+    ];
+    let mut last_screen = String::new();
+    for AtTerminal {
+        drn,
+        parts,
+        pause,
+        outcome,
+        kept,
+    } in rows
+    {
+        let mut terminal = Terminal::open();
+        assert!(echoes(&terminal.side));
+        let mut child = terminal.set(&config, drn);
+        terminal.look_until("(hidden): ");
+        for shown in [drn, "api.example.test"] {
+            assert!(terminal.screen.contains(shown), "{}", terminal.screen);
+        }
+        assert!(!echoes(&terminal.side), "{}", terminal.screen);
+        for part in &parts {
+            terminal.send(part.as_bytes());
+            std::thread::sleep(pause);
+        }
+        let saved = terminal.look_until_exit(&mut child);
+        let screen = &terminal.screen;
+        assert!(!screen.contains(FIXTURE), "{screen}");
+        assert!(echoes(&terminal.side), "the terminal shows typing again");
+        rustix::fs::fcntl_setfl(&terminal.side, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
+        let left = (&terminal.side).read(&mut [0; 64]).unwrap_err();
+        assert_eq!(
+            left.kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a later line would reach the shell"
+        );
+        assert_eq!(saved, outcome == "saved", "{screen}");
+        assert!(screen.contains(outcome), "no {outcome:?} on: {screen}");
+        let file = fixture.path(Fixture::name(drn));
+        assert_eq!(fs::read_to_string(file).unwrap(), kept);
+        last_screen.clone_from(screen);
+    }
+    let marks = ["\x1b[?2004h", "\x1b[?2004l"].map(|mark| last_screen.find(mark));
+    assert!(marks[0].is_some() && marks[0] < marks[1], "{last_screen}");
+}
+
+fn echoes(terminal: &fs::File) -> bool {
+    let modes = tcgetattr(terminal).unwrap().local_modes;
+    modes.contains(LocalModes::ECHO)
+}
+
+#[test]
+fn a_key_file_that_logins_share_must_suit_and_name_them_all() {
+    const OLD: &str = r#"{"a": "made-up-fixture-old-a", "b": "made-up-fixture-old-b"}"#;
+    let mut fixture = Fixture::new();
+    let [a, b] = ["drn:secret:api/a", "drn:secret:api/b"];
+    fixture.file(a, "a.example.test", Some(OLD));
+    // The same file through a link to its folder.
+    let alias = fixture.path("alias");
+    std::os::unix::fs::symlink(fixture.root.path(), &alias).unwrap();
+    let source = json!({"kind": "secureFile", "path": alias.join("a")});
+    fixture.bind(b, "b.example.test", source);
+    for (entry, pointer) in fixture.entries.iter_mut().zip(["/a", "/b"]) {
+        entry["projection"] = json!({"format": "json", "pointer": pointer});
+    }
+    let config = fixture.finish("a.example.test");
+
+    let (saved, text) = set_from_pipe(&config, a, r#"{"a": "made-up-fixture-new-a"}"#);
+    assert!(!saved && text.contains(&format!("{b}: ")), "{text}");
+    assert_eq!(fs::read_to_string(fixture.path("a")).unwrap(), OLD);
+
+    let both = r#"{"a": "made-up-fixture-new-a", "b": "made-up-fixture-new-b"}"#;
+    let (saved, text) = set_from_pipe(&config, a, both);
+    let named =
+        format!("Whole JSON document for {a} and {b}, sent to a.example.test, b.example.test");
+    let told = format!("saved {a} and {b}, sent to a.example.test, b.example.test");
+    assert!(saved && text.contains(&told), "{text}");
+    assert_eq!(fs::read_to_string(fixture.path("a")).unwrap(), both);
+
+    let mut terminal = Terminal::open();
+    let _child = terminal.set(&config, a);
+    terminal.look_until(&named);
+}
+
+#[test]
+fn the_prompt_names_the_vm_runner_that_gets_the_key() {
+    let mut fixture = Fixture::new();
+    fixture.file(TYPED, "api.example.test", None);
+    let binding = &mut fixture.entries[0]["bindings"][0];
+    binding["sink"] = json!("vmEgressProfile");
+    let config = fixture.finish("api.example.test");
+    let mut terminal = Terminal::open();
+    let _child = terminal.set(&config, TYPED);
+    terminal.look_until("sent to api.example.test, the VM runner (hidden): ");
+}
+
+#[test]
+fn a_link_at_the_key_file_is_replaced_and_its_target_gets_nothing() {
+    let mut fixture = Fixture::new();
+    fixture.file(TYPED, "api.example.test", None);
+    let config = fixture.finish("api.example.test");
+    let path = fixture.path("typed");
+    let [folder, pipe] = ["folder", "pipe"].map(|name| fixture.path(name));
+    fs::create_dir(&folder).unwrap();
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    // Held open for reading, so a write to the pipe would be seen instead of blocking.
+    let mut reader = fs::File::from(
+        rustix::fs::open(&pipe, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()).unwrap(),
+    );
+    for target in [&folder, &pipe] {
+        std::os::unix::fs::symlink(target, &path).unwrap();
+        let (saved, text) = set_from_pipe(&config, TYPED, "made-up-fixture-linked-key\n");
+        assert!(saved, "{text}");
+        assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(fs::read(&path).unwrap(), b"made-up-fixture-linked-key");
+        fs::remove_file(&path).unwrap();
+    }
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    assert!(fs::metadata(&pipe).unwrap().file_type().is_fifo());
+    assert_eq!(reader.read(&mut [0; 64]).unwrap(), 0);
+}
+
+#[test]
+fn a_key_the_broker_would_refuse_is_refused_with_its_words_and_the_old_key_stays() {
+    const OLD: &str = "made-up-fixture-old-key";
+    let mut fixture = Fixture::new();
+    fixture.file(TYPED, "api.example.test", Some(OLD));
+    let projected = "drn:secret:api/projected";
+    fixture.file(projected, "api.example.test", Some(OLD));
+    fixture.entries.last_mut().unwrap()["projection"] =
+        json!({"format": "json", "pointer": "/key"});
+    let config = fixture.finish("api.example.test");
+
+    let refused = UNUSABLE
+        .iter()
+        .filter_map(|unusable| Some((TYPED, unusable.contents?.to_owned(), unusable.reason)))
+        .chain([
+            (TYPED, String::new(), "source value is empty"),
+            (
+                TYPED,
+                "made-up-fixture two words".to_owned(),
+                "free of whitespace or controls",
+            ),
+            (
+                TYPED,
+                format!("{}made-up-fixture-key", " ".repeat(1024 * 1024)),
+                "source response is too large",
+            ),
+            (projected, OLD.to_owned(), "source response is malformed"),
+        ]);
+    for (drn, key, reason) in refused {
+        let (saved, text) = set_from_pipe(&config, drn, &key);
+        assert!(!saved && text.contains(reason), "{reason}: {text}");
+        let kept = fs::read_to_string(fixture.path(Fixture::name(drn))).unwrap();
+        assert_eq!(kept, OLD, "{reason}");
+    }
+    let (saved, text) = set_from_pipe(
+        &config,
+        projected,
+        r#"{"key": "made-up-fixture-projected-key"}"#,
+    );
+    assert!(saved, "{text}");
+}
+
+fn refused_unread(config: &Path, drn: &str) -> String {
+    // The pipe stays open and empty, so a command that read the key first would never end.
+    let mut child = Process(
+        set_command(config, drn)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < until, "{drn} waits for a key");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut text = String::new();
+    let mut stderr = child.0.stderr.take().unwrap();
+    stderr.read_to_string(&mut text).unwrap();
+    assert!(!status.success(), "{text}");
+    text
+}
+
+#[test]
+fn a_path_that_holds_something_else_is_refused_and_left_as_it_was() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.oauth(
+        "drn:secret:api/rotated",
+        host,
+        "https://login.example.test/",
+        Some("made-up"),
+    );
+    let alias = fixture.path("alias");
+    std::os::unix::fs::symlink(fixture.root.path(), &alias).unwrap();
+    let held = [
+        ("secret-map.yaml", "the secret map"),
+        ("broker.json", "the broker configuration"),
+        ("policies.cedar", "the policy file"),
+        ("http-probe-provider.wasm", "a provider"),
+        ("rotated.seed", "a file of drn:secret:api/rotated"),
+        ("rotated.json", "a file of drn:secret:api/rotated"),
+    ];
+    let mut cases = Vec::new();
+    for (index, (name, holder)) in held.into_iter().enumerate() {
+        for (way, folder) in [
+            ("direct", fixture.root.path().to_owned()),
+            ("alias", alias.clone()),
+        ] {
+            let drn = format!("drn:secret:held/{way}-{index}");
+            cases.push((drn, folder.join(name), holder));
+        }
+    }
+    let real = fixture.path("real.cedar");
+    for (drn, path, _) in &cases {
+        fixture.bind(drn, host, json!({"kind": "secureFile", "path": path}));
+    }
+    let config = fixture.finish(host);
+    let contents = |path: &Path| fs::read(path).ok();
+    for linked in [false, true] {
+        if linked {
+            fs::rename(fixture.path("policies.cedar"), &real).unwrap();
+            std::os::unix::fs::symlink(&real, fixture.path("policies.cedar")).unwrap();
+        }
+        for (drn, path, holder) in &cases {
+            let before = contents(path);
+            let text = refused_unread(&config, drn);
+            assert!(text.contains(&format!("is also {holder};")), "{text}");
+            assert_eq!(contents(path), before, "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_key_file_inside_the_configuration_folder_is_refused() {
+    let mut fixture = Fixture::new();
+    let folder = fixture.path("conf");
+    fs::create_dir(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    let host = "api.example.test";
+    let source = json!({"kind": "secureFile", "path": folder.join("api-key")});
+    fixture.bind(TYPED, host, source);
+    fixture.file("drn:secret:api/outside", host, None);
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(fixture.finish(host)).unwrap()).unwrap();
+    config.as_object_mut().unwrap().remove("policiesPath");
+    config["secretMapPath"] = json!(fixture.path("secret-map.yaml"));
+    write_owner_only(&folder.join("broker.yaml"), config.to_string().as_bytes());
+    fs::rename(
+        fixture.path("policies.cedar"),
+        folder.join("policies.cedar"),
+    )
+    .unwrap();
+
+    let text = refused_unread(&folder, TYPED);
+    assert!(text.contains("in its configuration folder"), "{text}");
+    let (saved, text) = set_from_pipe(&folder, "drn:secret:api/outside", "made-up-fixture-key");
+    assert!(saved, "{text}");
+}
+
+#[test]
+fn a_map_the_broker_would_refuse_is_refused_with_every_conflict() {
+    let mut fixture = Fixture::new();
+    fixture.file(TYPED, "api.example.test", None);
+    fixture.file("drn:secret:API/Typed", "other.example.test", None);
+    fixture.entries[0]["destinations"] = json!([]);
+    let text = refused_unread(&fixture.finish("api.example.test"), TYPED);
+    for problem in ["duplicate DRN", "destinations must be a nonempty list"] {
+        assert!(text.contains(problem), "{text}");
+    }
+}
+
+#[test]
+fn setting_a_key_without_a_configuration_is_refused() {
+    let output = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+        .args(["secret", "set", TYPED])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--config <PATH> is required"));
+}
+
+#[test]
+fn a_login_the_command_cannot_fill_is_refused_before_it_reads_a_key() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.oauth(
+        "drn:secret:api/rotated",
+        host,
+        "https://login.example.test/",
+        None,
+    );
+    fixture.bind(
+        "drn:secret:api/relative",
+        host,
+        json!({"kind": "secureFile", "path": "key"}),
+    );
+    let absent = fixture.path("absent");
+    let source = json!({"kind": "secureFile", "path": absent.join("key")});
+    fixture.bind("drn:secret:api/nowhere", host, source);
+    let locked = fixture.path("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    let source = json!({"kind": "secureFile", "path": locked.join("key")});
+    fixture.bind("drn:secret:api/locked", host, source);
+    let config = fixture.finish(host);
+
+    let mut refused = vec![
+        ("drn:secret:api/unlisted", "is not in".to_owned()),
+        (
+            "drn:secret:api/rotated",
+            "comes from oauth2-refresh; change it there".to_owned(),
+        ),
+        (
+            "drn:secret:api/relative",
+            "must be canonical absolute".to_owned(),
+        ),
+        (
+            "drn:secret:api/nowhere",
+            format!("cannot write in {}", absent.display()),
+        ),
+    ];
+    // Root writes in a folder of any mode.
+    if dekopon_brokerd::current_uid() != 0 {
+        refused.push((
+            "drn:secret:api/locked",
+            format!("cannot write in {}", locked.display()),
+        ));
+    }
+    for (drn, reason) in refused {
+        let text = refused_unread(&config, drn);
+        assert!(text.contains(&reason), "{text}");
+        assert!(text.contains(drn), "{text}");
     }
 }

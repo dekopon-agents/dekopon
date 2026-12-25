@@ -37,7 +37,7 @@ libc.workspace = true
 rayon.workspace = true
 reqwest.workspace = true
 ring.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["termios"] }
 rustls.workspace = true
 semver.workspace = true
 serde.workspace = true
@@ -61,6 +61,7 @@ dekopon-http-host = { workspace = true, features = ["native-test"] }
 dekopon-process.workspace = true
 dekopon-agent.workspace = true
 dekopon-shell.workspace = true
+rustix = { workspace = true, features = ["pty"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
 tokio = { workspace = true, features = ["test-util"] }
 dekopon-test-support = { path = "../dekopon-test-support" }
