@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -8,16 +7,17 @@ use std::{
 };
 
 use dekopon_concurrency::Mutex;
+use dekopon_process::CancelSignal;
 use dekopon_telemetry::TraceContextParts;
-use reqwest::{RequestBuilder, StatusCode};
-use serde_json::Value;
-use tokio::{runtime::Handle, sync::oneshot, task::JoinSet, time::Instant};
+use reqwest::RequestBuilder;
+use tokio::{runtime::Handle, sync::oneshot, task::JoinSet};
 use tracing::{Instrument as _, Span, instrument::WithSubscriber as _};
 
 use super::{
-    LIVENESS_REQUEST_TIMEOUT, PROGRESS_MIN_EDIT_INTERVAL, Tracked, check_ok, request, retry_after,
+    PROGRESS_MIN_EDIT_INTERVAL, Tracked,
+    call::{Call, Failed, Pauses, Retry},
 };
-use crate::transport::{TransportError, request_failed};
+use crate::transport::TransportError;
 
 const MAX_SECOND_TRIES: usize = 64;
 // Slack allows one app about 50 edits a minute in a workspace; this shares out 40.
@@ -47,57 +47,6 @@ impl Drop for WorkingCard {
     }
 }
 
-pub(super) struct Pauses(Mutex<HashMap<String, Instant>>);
-
-impl Pauses {
-    pub(super) fn new() -> Self {
-        Self(Mutex::new("slack.pauses", HashMap::new()))
-    }
-
-    pub(super) fn until(&self, method: &str) -> Option<Instant> {
-        let until = *self.0.lock().get(method)?;
-        (until > Instant::now()).then_some(until)
-    }
-
-    pub(super) fn begin(&self, method: &str, refused: &request::Answer) {
-        let wait = retry_after(refused.headers());
-        let asked = Instant::now() + wait;
-        self.0
-            .lock()
-            .entry(method.to_owned())
-            .and_modify(|until| *until = asked.max(*until))
-            .or_insert(asked);
-        refused.span().in_scope(|| {
-            dekopon_core::warn_event!(
-                event: "gateway_slack_cooldown_started",
-                class: "rate-limited",
-                slack.method = method,
-                cooldown_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
-            );
-        });
-    }
-
-    pub(super) async fn call(
-        &self,
-        method: &str,
-        request: RequestBuilder,
-    ) -> Result<Value, TransportError> {
-        if self.until(method).is_some() {
-            return Err(TransportError::ProgressCooldown);
-        }
-        let response = request::send(method, LIVENESS_REQUEST_TIMEOUT, request)
-            .await
-            .map_err(request_failed)?;
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            self.begin(method, &response);
-            return Err(TransportError::Service {
-                code: "ratelimited".into(),
-            });
-        }
-        check_ok(response).await
-    }
-}
-
 // A mark a later turn may want on the screen again, which a second try must then leave there.
 pub(super) struct Mark {
     pub(super) shown: Arc<Mutex<Tracked<()>>>,
@@ -114,35 +63,41 @@ struct SecondTry {
 
 impl SecondTry {
     async fn run(self) {
-        while let Some(until) = self.pauses.until(self.method) {
-            tokio::time::sleep_until(until).await;
-        }
-        if let Some(mark) = &self.mark
-            && mark.shown.lock().get(&mark.key).is_some()
-        {
-            return;
-        }
+        let Self {
+            pauses,
+            method,
+            request,
+            mark,
+            trace,
+        } = self;
         // A local parent would hold the finished turn's span open until this ends.
-        let span = tracing::info_span!(
-            parent: None,
-            "slack.second_try",
-            slack.method = self.method,
-        );
-        join_trace(&span, self.trace);
+        let span = tracing::info_span!(parent: None, "slack.second_try", slack.method = method);
+        join_trace(&span, trace);
+        let wanted = || match &mark {
+            Some(mark) if mark.shown.lock().get(&mark.key).is_some() => None,
+            Some(_) | None => request.try_clone(),
+        };
         async {
-            if let Err(error) = self.pauses.call(self.method, self.request).await
-                && !already_gone(&error)
-            {
-                dekopon_core::warn_event!(
-                    event: "gateway_slack_mark_left",
-                    class: error.category(),
-                    error: &error,
-                    slack.method = self.method
-                );
+            let never = CancelSignal::never();
+            let call = Call::waiting(method, &never, Retry::Never);
+            match pauses.send(call, wanted).await {
+                Ok(_) | Err(Failed::Stopped) => {}
+                Err(failed) => warn_left(method, &failed.into()),
             }
         }
         .instrument(span)
         .await;
+    }
+}
+
+fn warn_left(method: &str, error: &TransportError) {
+    if !already_gone(error) {
+        dekopon_core::warn_event!(
+            event: "gateway_slack_mark_left",
+            class: error.category(),
+            error: error,
+            slack.method = method
+        );
     }
 }
 
@@ -175,42 +130,23 @@ impl StreamRemoval {
                 &self.stop
             }
         };
-        if let Err(error) = twice(&pauses, "chat.stopStream", stop).await {
+        let never = CancelSignal::never();
+        let removing = |method| Call::waiting(method, &never, Retry::ThrottledOrUnclear);
+        let stopped = pauses.send(removing("chat.stopStream"), || stop().try_clone());
+        if let Err(failed) = stopped.await {
             tracing::debug!(
                 event = "gateway_slack_stream_stop_failed",
-                category = error.category(),
+                category = TransportError::from(failed).category(),
                 "gateway.slack.stream.stop.failed"
             );
         }
-        match twice(&pauses, "chat.delete", || &self.delete).await {
+        let deleted = pauses.send(removing("chat.delete"), || self.delete.try_clone());
+        match deleted.await.map_err(TransportError::from) {
             Err(error) if !already_gone(&error) => {
-                dekopon_core::warn_event!(
-                    event: "gateway_slack_mark_left",
-                    class: error.category(),
-                    error: &error,
-                    slack.method = "chat.delete"
-                );
+                warn_left("chat.delete", &error);
                 Err(error)
             }
-            Ok(()) | Err(_) => Ok(()),
-        }
-    }
-}
-
-async fn twice<'a>(
-    pauses: &Pauses,
-    method: &'static str,
-    request: impl Fn() -> &'a RequestBuilder,
-) -> Result<(), TransportError> {
-    let mut again = true;
-    loop {
-        while let Some(until) = pauses.until(method) {
-            tokio::time::sleep_until(until).await;
-        }
-        let request = request().try_clone().ok_or(TransportError::Response)?;
-        match pauses.call(method, request).await {
-            Err(error) if again && worth_a_second_try(&error) => again = false,
-            called => return called.map(|_| ()),
+            Ok(_) | Err(_) => Ok(()),
         }
     }
 }
@@ -258,7 +194,10 @@ impl Removals {
                 trace: dekopon_telemetry::current_trace_context(),
             }),
         };
-        let called = pauses.call(method, request).await;
+        let called = pauses
+            .send(Call::now(method), || request.try_clone())
+            .await
+            .map_err(TransportError::from);
         if !called.as_ref().is_err_and(|error| again.after(error)) {
             first.second = None;
         }
@@ -328,7 +267,7 @@ impl Again {
     }
 }
 
-pub(super) fn worth_a_second_try(error: &TransportError) -> bool {
+fn worth_a_second_try(error: &TransportError) -> bool {
     if let TransportError::Service { code } = error {
         code == "ratelimited"
     } else {
@@ -336,14 +275,16 @@ pub(super) fn worth_a_second_try(error: &TransportError) -> bool {
     }
 }
 
+pub(super) fn request_error(error: &TransportError) -> Option<&reqwest::Error> {
+    if let TransportError::Request(source) = error {
+        source.downcast_ref()
+    } else {
+        None
+    }
+}
+
 pub(super) fn timed_out(error: &TransportError) -> bool {
-    matches!(
-        error,
-        TransportError::Request(source)
-            if source
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(reqwest::Error::is_timeout)
-    )
+    request_error(error).is_some_and(reqwest::Error::is_timeout)
 }
 
 pub(super) fn already_gone(error: &TransportError) -> bool {

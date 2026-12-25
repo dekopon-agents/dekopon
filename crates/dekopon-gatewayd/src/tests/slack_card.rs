@@ -576,14 +576,17 @@ async fn a_card_slack_keeps_throttling_holds_the_answer_for_ninety_seconds_at_mo
     let answering = tokio::spawn(job.answer());
     while !answering.is_finished() {
         assert!(
-            began.elapsed() < Duration::from_secs(120),
-            "the answer is held"
+            began.elapsed() < Duration::from_secs(90 + 10) + PAUSE,
+            "the answer is held longer than the card and the pause"
         );
         settle().await;
         pass(Duration::from_secs(5)).await;
     }
     answering.await.expect("the job is answered");
     assert_eq!(last(&slack, "chat.postMessage")["text"], ANSWER);
+    let thread = slack.thread();
+    let answers = thread.iter().filter(|post| post["text"] == ANSWER);
+    assert_eq!(answers.count(), 1, "{thread:?}");
 }
 
 #[tokio::test]
