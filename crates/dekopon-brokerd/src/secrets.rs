@@ -61,6 +61,9 @@ use crate::token_issuer::{Issuer, JwtSource, SelfSignedIssuer, SignedJwtConfigEr
 
 pub(crate) mod chatgpt;
 pub(crate) mod oauth2;
+mod slot;
+
+pub use slot::{SecretSlot, SecretSlotError};
 
 pub const SECRET_MAP_API_VERSION: &str = "dekopon.dev/secret-map/v1alpha1";
 pub const HARD_MAX_SECRET_MAP_BYTES: usize = 1024 * 1024;
@@ -2025,29 +2028,14 @@ async fn local_findings(entries: &[SecretEntry], uid: u32) -> LocalFindings {
                 reason,
             });
         };
-        let material = bytes.and_then(|bytes| match entry.projection.pointer_problems().next() {
-            Some(problem) => Err(MaterialError::Config(problem)),
-            None => Ok(project(bytes, &entry.projection)?),
-        });
-        let material = match material {
-            Ok(material) => material,
+        let found = match bytes.and_then(|bytes| material_findings(entry, bytes)) {
+            Ok(found) => found,
             Err(error) => {
                 unusable(dekopon_core::error_chain(&error));
                 continue;
             }
         };
-        let capabilities = entry
-            .bindings
-            .iter()
-            .flat_map(|binding| &binding.capabilities)
-            .collect::<Vec<_>>();
-        let view = crate::secret_lints::SecretView {
-            drn: &entry.drn,
-            capabilities: &capabilities,
-            sinks: entry.bindings.iter().map(|binding| binding.sink).collect(),
-            bytes: &material,
-        };
-        for finding in crate::secret_lints::run(&view) {
+        for finding in found {
             match finding {
                 Finding::Unusable(reason) => unusable(reason),
                 Finding::Warning(warning) => findings.warnings.push(warning),
@@ -2055,6 +2043,25 @@ async fn local_findings(entries: &[SecretEntry], uid: u32) -> LocalFindings {
         }
     }
     findings
+}
+
+fn material_findings(entry: &SecretEntry, bytes: Vec<u8>) -> Result<Vec<Finding>, MaterialError> {
+    if let Some(problem) = entry.projection.pointer_problems().next() {
+        return Err(MaterialError::Config(problem));
+    }
+    let material = project(bytes, &entry.projection)?;
+    let capabilities = entry
+        .bindings
+        .iter()
+        .flat_map(|binding| &binding.capabilities)
+        .collect::<Vec<_>>();
+    let view = crate::secret_lints::SecretView {
+        drn: &entry.drn,
+        capabilities: &capabilities,
+        sinks: entry.bindings.iter().map(|binding| binding.sink).collect(),
+        bytes: &material,
+    };
+    Ok(crate::secret_lints::run(&view).collect())
 }
 
 pub(crate) async fn load_shapes(

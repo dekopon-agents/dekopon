@@ -104,15 +104,8 @@ give `starter`, from [Try it](../README.md#try-it), a key for `api.example.com`.
 person, path and host, with its port unless 443. A DRN, or Dekopon resource name, is the `drn:` name
 of a secret or chat sender.
 
-1. As the broker's account, in `broker.yaml`'s folder, make an empty private file with a new name,
-   open it in your editor, paste the key and save:
-
-   ```sh
-   install -m 600 /dev/null api-key
-   ```
-
-   Add this entry to your secret map, or make `secret-map.yaml` the same way, with this in it.
-   `path` is the key file's absolute path.
+1. Add this entry to your secret map, or make `secret-map.yaml`, mode `0600`, beside `broker.yaml`.
+   `path` is where step 3 saves the key: an absolute path in a folder the broker's account can write.
 
    ```yaml
    apiVersion: dekopon.dev/secret-map/v1alpha1
@@ -156,7 +149,13 @@ of a secret or chat sender.
          http-probe: ["drn:secret:example/api-key"]
    ```
 
-3. Add this to `policies.cedar`:
+3. As the broker's account, in `broker.yaml`'s folder, run this and paste the key:
+
+   ```sh
+   dekopon-brokerd --config broker.yaml secret set drn:secret:example/api-key
+   ```
+
+4. Add this to `policies.cedar`:
 
    ```cedar
    @id("starter-fetches")
@@ -166,17 +165,17 @@ of a secret or chat sender.
    when { context.via == "dekopon-gatewayd" && context.agent == "starter" };
    ```
 
-4. In `catalog.yaml`, let the agent's `instructions` use `httpprobe fetch --uri <url>`. The
+5. In `catalog.yaml`, let the agent's `instructions` use `httpprobe fetch --uri <url>`. The
    starter's allow only `probe upper`.
 
-5. Run `dekopon-brokerd check --materialized broker.yaml`. Restart the broker for the new provider,
+6. Run `dekopon-brokerd check --materialized broker.yaml`. Restart the broker for the new provider,
    then paste into the starter's `nc`:
 
    ```json
    {"subject": "drn:tel:number::15550000001", "text": "run `httpprobe fetch --uri https://api.example.com/v1/me` and quote it"}
    ```
 
-To change the key, edit its file; the next call uses it.
+To change the key, repeat step 3; the next call uses it.
 
 To take the login back, delete the permit first, or requests go out without a key; keep it if the
 agent has another `http-probe` login. Then remove the DRN from the agent. A list's first login is
