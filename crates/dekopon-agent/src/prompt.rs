@@ -2299,9 +2299,9 @@ fn decline_reply_tool() -> ModelTool {
 fn drop_reply_tool() -> ModelTool {
     ModelTool {
         name: DROP_REPLY_TOOL_NAME.to_owned(),
-        description: "Throw away a reply you finished in this turn that is still waiting to be \
-                      sent because new input arrived. Call it only when the new input cancels \
-                      that reply."
+        description: "Throw away every reply you finished in this turn that is still waiting to \
+                      be sent because new input arrived. Call it only when the new input cancels \
+                      them. Declining to reply doesn't: what is waiting is still sent."
             .to_owned(),
         parameters: json!({
             "type": "object",

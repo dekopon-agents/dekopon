@@ -2491,7 +2491,18 @@ impl TextPosts<'_> {
         if let Some(thread_ts) = thread_ts {
             body["thread_ts"] = Value::String(thread_ts.to_owned());
         }
-        let timestamp = self.driver.post_message(channel, &body, stop).await?;
+        let replaced = match (&self.reply.replaces, formatting) {
+            (Some(kept), Formatting::Blocks(..)) if sent.messages.is_empty() => {
+                self.driver
+                    .replace_kept(kept, text, &body["blocks"], stop)
+                    .await?
+            }
+            (Some(_) | None, Formatting::Blocks(..) | Formatting::Plain) => None,
+        };
+        let timestamp = match replaced {
+            Some(timestamp) => timestamp,
+            None => self.driver.post_message(channel, &body, stop).await?,
+        };
         self.driver
             .remember_answer(channel, &timestamp, text, self.reply.slack_turn.as_ref());
         self.driver
@@ -2710,7 +2721,8 @@ impl SlackReplier {
             driver: self,
             reply: &reply,
         };
-        if posts.fits_a_share() {
+        // A share is a new message, so only text sent on its own can replace the kept one.
+        if posts.fits_a_share() && reply.replaces.is_none() {
             if !stop.may_share() {
                 return Err(TransportError::AnswerStopped { confirmed: 0 });
             }

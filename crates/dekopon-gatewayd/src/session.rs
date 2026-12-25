@@ -5786,18 +5786,7 @@ async fn session_turn(
                     Some(line) => line_under(&outcome.answer, line),
                     None => outcome.answer.clone(),
                 };
-                if !images.is_empty() {
-                    match message.reply {
-                        ReplyTarget::Slack { .. } => text,
-                        ReplyTarget::Fauxlack { .. }
-                        | ReplyTarget::Discord { .. }
-                        | ReplyTarget::Telegram { .. }
-                        | ReplyTarget::WhatsApp { .. }
-                        | ReplyTarget::GithubTrace
-                        | ReplyTarget::Check
-                        | ReplyTarget::Local { .. } => bound_outbound(&text),
-                    }
-                } else if text.is_empty() {
+                if images.is_empty() && text.is_empty() {
                     EMPTY_REPLY.to_owned()
                 } else {
                     text
