@@ -489,6 +489,7 @@ pub(super) fn subscription_wake() -> InboundMessage {
         origin: crate::wake::WakeOrigin::Subscription,
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
+        set_by: None,
     };
     message.thread_continuation = None;
     message
@@ -639,14 +640,18 @@ async fn a_busy_subscription_wake_posts_nothing_a_sealed_one_posts_its_news_and_
         run_session(running, bound, message, transport.driver()).await;
         drop(held);
         assert_eq!(models.requests(), 0);
-        let posted: Vec<_> = http
-            .calls()
-            .iter()
-            .filter(|(path, _)| path == "/api/chat.postMessage")
-            .map(|(_, body)| serde_json::from_str::<Value>(body).unwrap()["text"].clone())
-            .collect();
-        let told = format!("Reminder: review\n\n{}", crate::wake::CLOSED_THREAD);
-        assert_eq!(posted, if sealed { vec![told] } else { Vec::new() });
+        let calls = http.calls();
+        if sealed {
+            let posted: Vec<_> = calls
+                .iter()
+                .filter(|(path, _)| path == "/api/chat.postMessage")
+                .map(|(_, body)| serde_json::from_str::<Value>(body).unwrap()["text"].clone())
+                .collect();
+            let told = format!("Reminder: review\n\n{}", crate::wake::CLOSED_THREAD);
+            assert_eq!(posted, [told]);
+        } else {
+            assert!(calls.is_empty());
+        }
         assert_eq!(
             capture
                 .events_where(

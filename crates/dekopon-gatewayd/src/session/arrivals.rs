@@ -234,6 +234,7 @@ pub(crate) enum JobOrigin {
         asked_at: tokio::time::Instant,
         cause: Cause,
         participation: TurnParticipation,
+        set_by: Subject,
     },
     Restored,
 }
@@ -244,6 +245,18 @@ impl JobOrigin {
             asked_at: message.asked_at(),
             cause: cause(route, message),
             participation: TurnParticipation::of(message),
+            set_by: message
+                .message_id
+                .set_by()
+                .unwrap_or_else(|| message.subject.name())
+                .clone(),
+        }
+    }
+
+    pub(crate) const fn set_by(&self) -> Option<&Subject> {
+        match self {
+            Self::Live { set_by, .. } => Some(set_by),
+            Self::Restored => None,
         }
     }
 }

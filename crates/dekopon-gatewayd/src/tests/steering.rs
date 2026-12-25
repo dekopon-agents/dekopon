@@ -810,6 +810,7 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
         origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
+        set_by: None,
     };
     let Admit::Admitted(active, ..) = admit(&gate, &route, check) else {
         panic!("check admitted")
@@ -837,6 +838,7 @@ fn a_withdrawn_question_starts_no_turn_and_the_message_behind_it_does() {
         origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
+        set_by: None,
     };
     let Admit::Admitted(active, ..) = admit(&gate, &route, check) else {
         panic!("check admitted")
@@ -936,6 +938,7 @@ fn a_check_shares_its_turn_with_nothing() {
             origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
             owed: crate::wake::Owed::Turn,
             turn: crate::wake::WakeTurn::default(),
+            set_by: None,
         };
         assert!(matches!(admit(&gate, &route, check), Admit::Queued));
     }

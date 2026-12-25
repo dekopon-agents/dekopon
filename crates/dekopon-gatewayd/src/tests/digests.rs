@@ -331,6 +331,7 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
+        set_by: None,
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
@@ -372,6 +373,7 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
+        set_by: None,
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
@@ -426,6 +428,7 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
+        set_by: None,
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();

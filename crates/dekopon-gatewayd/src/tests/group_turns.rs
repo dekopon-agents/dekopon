@@ -94,6 +94,7 @@ fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
             origin: crate::wake::WakeOrigin::Scheduled,
             owed: crate::wake::Owed::Turn,
             turn: crate::wake::WakeTurn::default(),
+            set_by: None,
         };
         assert!(matches!(admit(wake), crate::session::Admit::Queued));
         assert!(

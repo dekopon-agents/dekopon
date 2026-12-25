@@ -256,6 +256,7 @@ pub(crate) enum MessageId {
         origin: WakeOrigin,
         owed: Owed,
         turn: crate::wake::WakeTurn,
+        set_by: Option<Subject>,
     },
     Job {
         origin: crate::session::JobOrigin,
@@ -323,6 +324,14 @@ impl MessageId {
             | Self::Github(_)
             | Self::Follow(..)
             | Self::Wake { .. } => false,
+        }
+    }
+
+    pub(crate) const fn set_by(&self) -> Option<&Subject> {
+        match self {
+            Self::Wake { set_by, .. } => set_by.as_ref(),
+            Self::Job { origin, .. } | Self::Subagent { origin, .. } => origin.set_by(),
+            Self::Native(_) | Self::QuestionAnswer(_) | Self::Github(_) | Self::Follow(..) => None,
         }
     }
 
@@ -1447,6 +1456,37 @@ pub use dekopon_agent::attachment::PostFate;
 
 fn request_failed(source: reqwest::Error) -> TransportError {
     TransportError::Request(Box::new(source.without_url()))
+}
+
+fn post_failed(source: reqwest::Error) -> TransportError {
+    // Only a connection that never opened proves the service never saw the message.
+    let unseen = source.is_connect();
+    let error = request_failed(source);
+    if unseen {
+        error
+    } else {
+        may_have_posted(error)
+    }
+}
+
+fn may_have_posted(source: TransportError) -> TransportError {
+    TransportError::Undelivered {
+        confirmed: 0,
+        fate: PostFate::Unconfirmed,
+        files: PostFate::Refused,
+        source: Box::new(source),
+    }
+}
+
+fn partly_posted(error: TransportError, failed_attachments: Vec<usize>) -> TransportError {
+    TransportError::PartialDelivery {
+        failed_attachments,
+        source: if let TransportError::Undelivered { source, .. } = error {
+            source
+        } else {
+            Box::new(error)
+        },
+    }
 }
 
 impl TransportError {

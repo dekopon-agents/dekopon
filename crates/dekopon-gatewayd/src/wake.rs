@@ -371,6 +371,7 @@ impl Anchor {
                 origin,
                 owed,
                 turn,
+                set_by: self.origin.set_by().cloned(),
             },
             text,
             self.scheduled_in,

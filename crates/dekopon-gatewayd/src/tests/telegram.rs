@@ -224,7 +224,11 @@ async fn telegram_rejects_a_reply_in_an_unexpected_topic() {
                 .reply(&target, reply)
                 .await
                 .expect_err("wrong topic");
-            assert!(matches!(error, TransportError::Response));
+            assert!(matches!(
+                error,
+                TransportError::Undelivered { confirmed: 0, fate: crate::transport::PostFate::Unconfirmed, source, .. }
+                    if matches!(*source, TransportError::Response)
+            ));
         }
         assert_eq!(http.calls().len(), 2);
     }
@@ -438,7 +442,12 @@ async fn telegram_call_failures_never_render_bot_tokens() {
     peer.await.expect("peer completed");
 
     for (call, error) in &failures {
-        let TransportError::Request(cause) = error else {
+        let failed = if let TransportError::Undelivered { source, .. } = error {
+            source
+        } else {
+            error
+        };
+        let TransportError::Request(cause) = failed else {
             panic!("{call}: expected a typed request failure, got {error:?}");
         };
         let request = cause
@@ -466,6 +475,6 @@ async fn telegram_call_failures_never_render_bot_tokens() {
                 "{call}: bot token must never be rendered: {rendered}"
             );
         }
-        assert_eq!(error.category(), "request");
+        assert_eq!(failed.category(), "request");
     }
 }

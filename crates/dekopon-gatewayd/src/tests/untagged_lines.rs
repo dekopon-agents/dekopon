@@ -703,6 +703,7 @@ async fn a_reminders_turn_leaves_a_waiting_line_for_the_next() {
         notice: String::new(),
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
+        set_by: None,
         origin: crate::wake::WakeOrigin::Scheduled,
     };
     let route = chat.routes.route(&reminder).unwrap().clone();
@@ -1232,6 +1233,7 @@ fn a_subagents_question_from_a_followed_turn_leaves_its_persons_next_line() {
                 invitation: 0,
             },
             participation: crate::session::TurnParticipation::Ordinary,
+            set_by: opening.subject.name().clone(),
         },
         asker: dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1),
         agent: route.agent.clone(),

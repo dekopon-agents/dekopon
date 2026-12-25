@@ -1258,10 +1258,7 @@ impl ChatDriver for DiscordDriver {
             match result {
                 Ok(()) => accepted = true,
                 Err(error) if accepted => {
-                    return Err(TransportError::PartialDelivery {
-                        source: Box::new(error),
-                        failed_attachments: Vec::new(),
-                    });
+                    return Err(super::partly_posted(error, Vec::new()));
                 }
                 Err(error) => return Err(error),
             }
@@ -1763,12 +1760,13 @@ impl DiscordDriver {
             let Some(response) = self.post_result(&route, response, &mut retry).await? else {
                 continue;
             };
-            let response_id = response["id"].as_str().ok_or(TransportError::Response)?;
-            let response_channel = response["channel_id"]
-                .as_str()
-                .ok_or(TransportError::Response)?;
+            let (Some(response_id), Some(response_channel)) =
+                (response["id"].as_str(), response["channel_id"].as_str())
+            else {
+                return Err(super::may_have_posted(TransportError::Response));
+            };
             if !is_snowflake(response_id) || response_channel != channel_id {
-                return Err(TransportError::Response);
+                return Err(super::may_have_posted(TransportError::Response));
             }
             return Ok(());
         }
@@ -1834,10 +1832,11 @@ impl DiscordDriver {
             let Some(response) = self.post_result(&route, response, &mut retry).await? else {
                 continue;
             };
-            let response_id = response["id"].as_str().ok_or(TransportError::Response)?;
-            let response_channel = response["channel_id"]
-                .as_str()
-                .ok_or(TransportError::Response)?;
+            let (Some(response_id), Some(response_channel)) =
+                (response["id"].as_str(), response["channel_id"].as_str())
+            else {
+                return Err(super::may_have_posted(TransportError::Response));
+            };
             let accepted_images = response["attachments"].as_array().is_some_and(|accepted| {
                 accepted.len() == attachments.len()
                     && accepted.iter().zip(&attachments).all(|(value, filename)| {
@@ -1846,7 +1845,7 @@ impl DiscordDriver {
                     })
             });
             if !is_snowflake(response_id) || response_channel != channel_id || !accepted_images {
-                return Err(TransportError::Response);
+                return Err(super::may_have_posted(TransportError::Response));
             }
             return Ok(());
         }
@@ -1860,7 +1859,10 @@ impl DiscordDriver {
     ) -> Result<Option<Value>, TransportError> {
         let status = response.status();
         if status.is_success() {
-            return decode(response).await.map(Some);
+            return decode(response)
+                .await
+                .map(Some)
+                .map_err(super::may_have_posted);
         }
         let bytes = response.bytes().await.map_err(super::request_failed)?;
         let body = super::reply_body(status, &bytes)?;
@@ -1911,7 +1913,7 @@ impl DiscordDriver {
         if self.rest_cooldown(route).is_some() {
             return Err(TransportError::RestCooldown);
         }
-        request.send().await.map_err(super::request_failed)
+        request.send().await.map_err(super::post_failed)
     }
 
     async fn rate_limit(

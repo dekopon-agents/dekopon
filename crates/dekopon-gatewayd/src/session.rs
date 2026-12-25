@@ -3714,17 +3714,23 @@ async fn session_turn(
             .job_invitation()
             .map(|(key, id)| (key.to_owned(), id)),
     };
-    let mut sealed = sealed_conversation(
-        runner,
-        &seal_key,
-        route
-            .memory
-            .window()
-            .map_or(crate::config::DEFAULT_FORGET_AFTER, |window| {
-                window.forget_after
-            }),
-    )
-    .await;
+    let forget_after = route
+        .memory
+        .window()
+        .map_or(crate::config::DEFAULT_FORGET_AFTER, |window| {
+            window.forget_after
+        });
+    let mut sealed = sealed_conversation(runner, &seal_key, forget_after).await;
+    // Without shared memory a thread closes for one person, and what they set there may run as its channel.
+    if sealed.is_none()
+        && message.conversation.kind == ConversationKind::Thread
+        && let Some(person) = message.message_id.set_by()
+    {
+        let asked_in = seal_key.of_speaker(person);
+        if asked_in != seal_key {
+            sealed = sealed_conversation(runner, &asked_in, forget_after).await;
+        }
+    }
     let mut promised = promised_in_closed_thread(message, sealed);
     // The seal ended the follow, and a job started under it is still owed its line.
     let invitation = if promised.is_none()
@@ -3981,17 +3987,7 @@ async fn session_turn(
             message.conversation.thread.clone(),
         );
         seal_key = key.clone();
-        sealed = sealed_conversation(
-            runner,
-            &seal_key,
-            route
-                .memory
-                .window()
-                .map_or(crate::config::DEFAULT_FORGET_AFTER, |window| {
-                    window.forget_after
-                }),
-        )
-        .await;
+        sealed = sealed_conversation(runner, &seal_key, forget_after).await;
         promised = promised.or_else(|| promised_in_closed_thread(message, sealed));
         if promised.is_none() && reject_sealed_thread(runner, message, driver, sealed).await {
             return MessageOutcome::Sealed.into();
@@ -4045,6 +4041,13 @@ async fn session_turn(
         };
     }
     if let Some(text) = promised {
+        // A stop can arrive while the broker answers.
+        if message.message_id.withdrawn() {
+            return MessageOutcome::Cancelled.into();
+        }
+        if let MessageId::Job { id, .. } = &message.message_id {
+            runner.jobs.report_taken(*id);
+        }
         record_sealed();
         return Ended {
             delivery: post_owed(driver, message, &text, MessageOutcome::Sealed).await,

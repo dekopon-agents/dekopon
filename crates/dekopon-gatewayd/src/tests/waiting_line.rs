@@ -582,6 +582,7 @@ fn a_wake_a_job_and_a_followed_line_take_no_waiting_place() {
         notice: String::new(),
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
+        set_by: None,
         origin: crate::wake::WakeOrigin::Scheduled,
     };
     let mut job = message_in("job", "");

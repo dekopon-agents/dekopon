@@ -993,10 +993,7 @@ impl ChatDriver for TelegramDriver {
         let (chat_id, reply_to, message_thread_id) = (*chat_id, *reply_to, *message_thread_id);
         if !images.is_empty() {
             let total = images.len();
-            let unsent = |sent: usize, error| TransportError::PartialDelivery {
-                source: Box::new(error),
-                failed_attachments: (sent..total).collect(),
-            };
+            let unsent = |sent: usize, error| super::partly_posted(error, (sent..total).collect());
             let caption_fits = text.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS;
             let caption = footer.and_then(|footer| {
                 crate::progress::Footer::caption(
@@ -1102,10 +1099,7 @@ impl TelegramDriver {
                     delivered = true;
                 }
                 Err(error) if accepted => {
-                    return Err(TransportError::PartialDelivery {
-                        source: Box::new(error),
-                        failed_attachments: Vec::new(),
-                    });
+                    return Err(super::partly_posted(error, Vec::new()));
                 }
                 Err(error) => return Err(first_part_failure(error)),
             }
@@ -1179,7 +1173,7 @@ impl TelegramDriver {
             .await?;
         kind.accepted(result.get(kind.field()))
             .then_some(())
-            .ok_or(TransportError::Response)
+            .ok_or_else(|| super::may_have_posted(TransportError::Response))
     }
 
     async fn send_part(
@@ -1194,11 +1188,18 @@ impl TelegramDriver {
                 .map_err(super::request_failed)?
                 .send()
                 .await
-                .map_err(super::request_failed)?;
+                .map_err(super::post_failed)?;
             let status = response.status();
             let header = super::retry_after_header(&response);
-            let bytes = response.bytes().await.map_err(super::request_failed)?;
-            let mut body = super::reply_body(status, &bytes)?;
+            let bytes = response.bytes().await.map_err(|error| {
+                let error = super::request_failed(error);
+                if status.is_success() {
+                    super::may_have_posted(error)
+                } else {
+                    error
+                }
+            })?;
+            let mut body = super::reply_body(status, &bytes).map_err(super::may_have_posted)?;
             if status.is_success() && body["ok"] == true {
                 let result = body["result"].take();
                 if result["message_id"].as_i64().is_none_or(|id| id <= 0)
@@ -1206,7 +1207,7 @@ impl TelegramDriver {
                     || topic_id(&result) != message_thread_id
                     || (result["is_topic_message"] == true && message_thread_id.is_none())
                 {
-                    return Err(TransportError::Response);
+                    return Err(super::may_have_posted(TransportError::Response));
                 }
                 return Ok(result);
             }
