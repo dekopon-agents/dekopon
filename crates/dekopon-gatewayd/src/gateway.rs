@@ -1204,8 +1204,8 @@ impl Gateway {
             dropped,
         } = self.runner.gate.cancel_owner_work(request, scope);
         let dropped = dropped.into_iter().map(|queued| queued.message).collect();
-        let jobs = self.runner.jobs.cancel_owner_work(request, scope);
-        self.runner.jobs.tell_agent(&jobs);
+        let (jobs, untold) = self.runner.jobs.cancel_owner_work(request, scope);
+        self.runner.jobs.keep_untold_stops(untold);
         let (questions, edits) = self
             .drivers
             .get(&request.transport)
@@ -1349,13 +1349,13 @@ impl Gateway {
             subject: subject.name().canonical(),
             via: dekopon_agent::CancelVia::StopReply,
         };
-        let Some(jobs) = self
+        let Some(untold) = self
             .runner
             .end_invitation(table, &key, invitation, &request)
         else {
             return;
         };
-        self.runner.jobs.tell_agent(&jobs);
+        self.runner.jobs.keep_untold_stops(untold);
         stops.spawn(
             persist_follow_leave(
                 Arc::clone(table),

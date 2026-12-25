@@ -7,7 +7,7 @@ use std::{
 };
 
 use dekopon_agent::arrival::{
-    AnswerBy, Arrival as _, Cause, Opening, RunsAs, Shown, StoppedJob as ToldJob,
+    AnswerBy, Arrival as _, Cause, Opening, ResultFor, RunsAs, Shown, StoppedJob as ToldJob,
 };
 use dekopon_agent::attachment::{AttachmentLimit, ChatAssetInputs, ReplyAttachments};
 use dekopon_agent::receipt::Sent;
@@ -135,12 +135,33 @@ pub(crate) struct Starter<'a> {
     pub history: Option<History>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Report {
+    NotOwed,
+    Owed,
+    // That turn can still be refused, and then the report is owed again.
+    WithTurn,
+}
+
+impl Report {
+    const fn is_owed(self) -> bool {
+        match self {
+            Self::Owed => true,
+            Self::NotOwed | Self::WithTurn => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Caught {
+    Running,
+    Unreported,
+}
+
 pub(crate) struct StoppedJob {
     id: JobId,
     pub(crate) was_ending: bool,
-    text: Arc<str>,
     anchor: Anchor,
-    told: Option<(TellTo, AssetAccess)>,
 }
 
 impl StoppedJob {
@@ -158,6 +179,8 @@ enum TellTo {
 
 struct Untold {
     to: TellTo,
+    caught: Caught,
+    owner: JobOwner,
     text: Arc<str>,
     started_in: AssetAccess,
 }
@@ -168,15 +191,34 @@ pub(crate) struct UntoldStops(BTreeMap<JobId, Untold>);
 impl UntoldStops {
     // The conversation's key outlives a change of speaker or grants, so a job's script goes only to
     // a turn that shares the history it was started in.
-    pub(crate) fn told_to(&self, access: &AssetAccess) -> Opening {
-        let stopped = self.0.iter().map(|(&id, job)| ToldJob {
-            id,
-            script: job
-                .started_in
-                .shares_history_with(access)
-                .then(|| job.text.to_string()),
-        });
-        Opening::JobsStopped(stopped.collect())
+    pub(crate) fn told_to(
+        &self,
+        access: &AssetAccess,
+        speaker: &JobOwner,
+    ) -> impl Iterator<Item = Opening> {
+        let (mut stopped, mut readable, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+        for (&id, job) in &self.0 {
+            let named = match job.caught {
+                Caught::Running => &mut stopped,
+                Caught::Unreported if job.owner == *speaker => &mut readable,
+                Caught::Unreported => &mut kept,
+            };
+            named.push(ToldJob {
+                id,
+                script: job
+                    .started_in
+                    .shares_history_with(access)
+                    .then(|| job.text.to_string()),
+            });
+        }
+        let dropped = |jobs, result| Opening::ReportsDropped { jobs, result };
+        [
+            (!stopped.is_empty()).then_some(Opening::JobsStopped(stopped)),
+            (!readable.is_empty()).then(|| dropped(readable, ResultFor::Speaker)),
+            (!kept.is_empty()).then(|| dropped(kept, ResultFor::Starter)),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -198,7 +240,7 @@ struct Row {
     stop: Option<Stop>,
     stopped_by_owner: bool,
     waiters: usize,
-    waited: bool,
+    report: Report,
 }
 
 impl Row {
@@ -208,19 +250,29 @@ impl Row {
             && request.place.is(self.anchor.conversation())
     }
 
-    fn stopped(&self, was_ending: bool, chat: Option<&str>) -> StoppedJob {
-        StoppedJob {
-            id: self.id,
-            was_ending,
-            text: Arc::clone(&self.text),
-            anchor: self.anchor.clone(),
-            told: self.history.clone().map(|History { key, access }| {
-                let to = chat.map_or(TellTo::Conversation(key), |chat| {
-                    TellTo::Chat(chat.to_owned())
-                });
-                (to, access)
+    fn untold(&self, caught: Caught, chat: Option<&str>) -> Option<(JobId, Untold)> {
+        let History { key, access } = self.history.clone()?;
+        let untold = Untold {
+            to: chat.map_or(TellTo::Conversation(key), |chat| {
+                TellTo::Chat(chat.to_owned())
             }),
+            caught,
+            owner: self.owner.clone(),
+            text: Arc::clone(&self.text),
+            started_in: access,
+        };
+        Some((self.id, untold))
+    }
+
+    fn caught_by_stop(&mut self, by_owner: bool) -> Option<Caught> {
+        if self.stop_running(Stop::Cancelled, by_owner) {
+            return Some(Caught::Running);
         }
+        // The store may not hold this job's notice yet, so `announce` reads the stop here.
+        self.report.is_owed().then(|| {
+            self.report = Report::NotOwed;
+            Caught::Unreported
+        })
     }
 
     fn stop_running(&mut self, stop: Stop, by_owner: bool) -> bool {
@@ -236,11 +288,7 @@ impl Row {
                 }
                 true
             }
-            RowState::Finished { .. } => {
-                // The store may not hold this job's notice yet, so `announce` reads the stop here.
-                self.waited |= by_owner;
-                false
-            }
+            RowState::Finished { .. } => false,
         }
     }
 
@@ -344,7 +392,7 @@ impl Table {
             stop: None,
             stopped_by_owner: false,
             waiters: 0,
-            waited: false,
+            report: Report::NotOwed,
         })
     }
 
@@ -376,8 +424,10 @@ impl Table {
         }
     }
 
-    fn collected(&self, id: JobId) -> bool {
-        self.rows.iter().any(|row| row.id == id && row.waited)
+    fn no_longer_owes(&self, id: JobId) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.id == id && !row.report.is_owed())
     }
 
     fn owned(&mut self, owner: &JobOwner, id: JobId) -> Result<&mut Row, JobRefusal> {
@@ -682,11 +732,26 @@ impl Jobs {
                 ended: now,
             };
             row.cancel = None;
-            row.waited |= row.waiters > 0;
+            let waited = row.waiters > 0;
+            row.report = match (run.keeper, outcome) {
+                (
+                    Keeper::Conversation,
+                    JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Deadline,
+                ) if !waited => Report::Owed,
+                (
+                    Keeper::Conversation,
+                    JobOutcome::Succeeded
+                    | JobOutcome::Failed
+                    | JobOutcome::Deadline
+                    | JobOutcome::Cancelled
+                    | JobOutcome::Killed,
+                )
+                | (Keeper::Run(_), _) => Report::NotOwed,
+            };
             (
                 (row.stop == Some(Stop::Shutdown), row.stopped_by_owner),
                 result,
-                row.waited,
+                (waited, row.report.is_owed()),
                 Arc::clone(&row.text),
                 now.saturating_duration_since(row.started),
                 (row.turn_received_at, row.invitation.clone()),
@@ -699,21 +764,16 @@ impl Jobs {
         if by_owner && let Some(scope) = &run.left_work {
             scope.stop();
         }
-        let noticed = finished.as_ref().is_some_and(|(_, result, waited, ..)| {
-            match (run.keeper, result.outcome) {
-                (
-                    Keeper::Conversation,
-                    JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Deadline,
-                ) => !waited,
-                (Keeper::Conversation, JobOutcome::Cancelled | JobOutcome::Killed)
-                | (Keeper::Run(_), _) => false,
-            }
-        });
+        let noticed = finished
+            .as_ref()
+            .is_some_and(|(_, _, (_, noticed), ..)| *noticed);
         if !shutdown && !(noticed && self.ended_jobs.is_some()) {
             self.record(&run.anchor, || crate::store::Change::JobEnded(id));
         }
         self.ended.notify_all();
-        if let Some((_, result, waited, text, after, (turn_received_at, invitation))) = finished {
+        if let Some((_, result, (waited, _), text, after, (turn_received_at, invitation))) =
+            finished
+        {
             let outcome = result.outcome;
             let record = || record_finish(&run.anchor, id, &result, after, Execution::Background);
             if let Some(span) = &run.completed_span {
@@ -758,7 +818,7 @@ impl Jobs {
             store.hold_job(job)
         });
         // A wait or a stop can come after the row finished and before the store held its notice.
-        if self.table.lock().collected(id) {
+        if self.table.lock().no_longer_owes(id) {
             self.collected(&[id]);
         }
         let notice = Notice::of(&message);
@@ -877,7 +937,7 @@ impl Jobs {
                 match waiters.table.owned(owner, id) {
                     Ok(row) => match &row.state {
                         RowState::Finished { result, .. } => {
-                            row.waited = true;
+                            row.report = Report::NotOwed;
                             *answer = Some(Ok(JobWait::Exited(Arc::clone(result))));
                         }
                         RowState::Running { .. } => pending = true,
@@ -916,9 +976,10 @@ impl Jobs {
         key: &str,
         invitation: u64,
         stop: &CancelRequest,
-    ) -> Vec<StoppedJob> {
+    ) -> UntoldStops {
         let mut table = self.table.lock();
-        let mut stopped = Vec::new();
+        let mut untold = UntoldStops::default();
+        let mut invited = BTreeSet::new();
         for row in &mut table.rows {
             if !row
                 .invitation
@@ -927,21 +988,35 @@ impl Jobs {
             {
                 continue;
             }
+            invited.insert(row.id);
             let by_owner = row.is_stopped_by(stop);
-            let was_ending = row.stop.is_some();
             if let Some(scope) = row.unstopped_work.take()
                 && by_owner
             {
                 scope.stop();
             }
-            if row.stop_running(Stop::Cancelled, by_owner)
-                || std::mem::take(&mut row.ended_by_invitation)
-            {
-                tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
-                stopped.push(row.stopped(was_ending, Some(key)));
+            let ended_by_invitation = std::mem::take(&mut row.ended_by_invitation);
+            let Some(caught) = row
+                .caught_by_stop(by_owner)
+                .or(ended_by_invitation.then_some(Caught::Running))
+            else {
+                continue;
+            };
+            match caught {
+                Caught::Running => {
+                    tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
+                }
+                Caught::Unreported => {}
             }
+            untold.0.extend(row.untold(caught, Some(key)));
         }
         drop(table);
+        // The person's own stop runs first and names a finished job to their next turn only.
+        for (id, job) in self.untold_stops.lock().iter_mut() {
+            if invited.contains(id) {
+                job.to = TellTo::Chat(key.to_owned());
+            }
+        }
         if let Some(store) = &self.ended_jobs {
             store.withdraw_jobs(|report| match report {
                 JobReport::Finished(job) => job
@@ -951,24 +1026,37 @@ impl Jobs {
                 JobReport::Restored(_) => false,
             });
         }
-        stopped
+        untold
     }
 
     pub(crate) fn cancel_owner_work(
         &self,
         request: &CancelRequest,
         scope: OwnerStop,
-    ) -> Vec<StoppedJob> {
+    ) -> (Vec<StoppedJob>, UntoldStops) {
         let mut table = self.table.lock();
         let mut stopped = Vec::new();
+        let mut untold = UntoldStops::default();
         for row in &mut table.rows {
-            let was_ending = row.stop.is_some();
-            if scope.includes(row.turn_received_at, row.invitation.is_some())
-                && row.is_stopped_by(request)
-                && row.stop_running(Stop::Cancelled, true)
+            if !scope.includes(row.turn_received_at, row.invitation.is_some())
+                || !row.is_stopped_by(request)
             {
-                stopped.push(row.stopped(was_ending, None));
+                continue;
             }
+            let was_ending = row.stop.is_some();
+            let Some(caught) = row.caught_by_stop(true) else {
+                continue;
+            };
+            match caught {
+                Caught::Running => stopped.push(StoppedJob {
+                    id: row.id,
+                    was_ending,
+                    anchor: row.anchor.clone(),
+                }),
+                // The person's line counts it only if the store holds its notice.
+                Caught::Unreported => {}
+            }
+            untold.0.extend(row.untold(caught, None));
         }
         drop(table);
         if let Some(store) = &self.ended_jobs {
@@ -986,28 +1074,27 @@ impl Jobs {
                 Some(StoppedJob {
                     id: report.id(),
                     was_ending: false,
-                    text: Arc::from(""),
                     anchor: report.anchor()?.clone(),
-                    told: None,
                 })
             }));
         }
-        stopped
+        (stopped, untold)
     }
 
-    pub(crate) fn tell_agent(&self, stopped: &[StoppedJob]) {
-        let mut untold = self.untold_stops.lock();
-        for job in stopped {
-            if let Some((to, access)) = &job.told {
-                untold.insert(
-                    job.id,
-                    Untold {
-                        to: to.clone(),
-                        text: Arc::clone(&job.text),
-                        started_in: access.clone(),
-                    },
-                );
-            }
+    pub(crate) fn report_taken(&self, id: JobId) {
+        self.move_report(id, Report::Owed, Report::WithTurn);
+    }
+
+    pub(crate) fn report_refused(&self, id: JobId) {
+        self.move_report(id, Report::WithTurn, Report::Owed);
+    }
+
+    fn move_report(&self, id: JobId, from: Report, to: Report) {
+        let mut table = self.table.lock();
+        if let Some(row) = table.rows.iter_mut().find(|row| row.id == id)
+            && row.report == from
+        {
+            row.report = to;
         }
     }
 

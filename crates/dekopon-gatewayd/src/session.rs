@@ -2137,7 +2137,7 @@ impl SessionRunner {
         key: &str,
         invitation: u64,
         stop: &CancelRequest,
-    ) -> Option<Vec<crate::jobs::StoppedJob>> {
+    ) -> Option<crate::jobs::UntoldStops> {
         // The invitation goes first: once it's gone its turns start no more jobs, so the jobs found next are all of them.
         if !table.suspend_invitation(key, invitation) {
             return None;
@@ -2850,6 +2850,16 @@ async fn run_admitted(
     if !outcome.is_answer() {
         questions.tell_unanswered();
     }
+    if let MessageId::Job { id, .. } = &message.message_id {
+        match delivery {
+            DeliveryDisposition::Rejected | DeliveryDisposition::Unposted(_) => {
+                runner.jobs.report_refused(*id);
+            }
+            DeliveryDisposition::Handled
+            | DeliveryDisposition::Orphaned
+            | DeliveryDisposition::Refused => {}
+        }
+    }
     for removal in receipts.settle(delivery).await {
         if answer(driver, &message, &removal).await {
             reply_delivered(outcome);
@@ -2995,6 +3005,7 @@ struct SessionSteers {
     raw_texts: Mutex<Vec<TakenSteer>>,
     previews: Mutex<slack_history::Previews>,
     questions: Arc<TurnQuestions>,
+    jobs: Arc<crate::jobs::Jobs>,
 }
 
 impl ArrivalSource for SessionSteers {
@@ -3085,6 +3096,9 @@ impl SessionSteers {
                     shown.push(Shown::new(message.text).with_receipt(receipt));
                 }
                 participants::Authorized::Notice(notice, deliveries) => {
+                    if let MessageId::Job { id, .. } = &notice.message_id {
+                        self.jobs.report_taken(*id);
+                    }
                     for ticket in deliveries {
                         if let Err(crate::store::StoreFailed) =
                             ticket.settle(DeliveryDisposition::Handled)
@@ -4063,12 +4077,18 @@ async fn session_turn(
             runner.jobs.take_untold_stops(&key, &chat)
         })
         .flatten();
+    if let MessageId::Job { id, .. } = &message.message_id
+        && !cancellation.signal().is_cancelled()
+    {
+        runner.jobs.report_taken(*id);
+    }
+    let speaker = crate::jobs::JobOwner::of(message);
     let stop_notice = stop_notice
         .into_iter()
         .chain(
             stopped_jobs
-                .as_ref()
-                .map(|jobs| jobs.told_to(&asset_access)),
+                .iter()
+                .flat_map(|jobs| jobs.told_to(&asset_access, &speaker)),
         )
         .filter_map(companion)
         .collect::<Vec<_>>();
@@ -4222,6 +4242,7 @@ async fn session_turn(
     let assets = Arc::new(assets);
     let steers = Arc::new(SessionSteers {
         questions,
+        jobs: Arc::clone(&runner.jobs),
         spools: Arc::clone(&deferred.spools),
         tracking: message.tracking.clone(),
         inventory,

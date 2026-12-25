@@ -182,10 +182,10 @@ async fn a_refused_message_does_not_use_up_the_notices_of_a_failed_last_call_and
         "{replies:?}"
     );
     let stop = cancel(SUBJECT, CancelVia::Button);
-    let stopped = runner
+    let (_, untold) = runner
         .jobs
         .cancel_owner_work(&stop, crate::transport::OwnerStop::All);
-    runner.jobs.tell_agent(&stopped);
+    runner.jobs.keep_untold_stops(untold);
     asks(&runner, &route, &driver, "too soon").await;
     assert_eq!(models.requests(), 3);
 
