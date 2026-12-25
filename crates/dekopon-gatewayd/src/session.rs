@@ -28,7 +28,7 @@ use dekopon_model::{
     blocking::BlockingModel,
     codex::CodexClient,
     inference::ModelClient,
-    model::{ChatModel, CompletionOptions, LiveText, SessionConversation},
+    model::{ChatModel, CompletionOptions, SessionConversation},
     openai::OpenAiClient,
 };
 use dekopon_process::{
@@ -4660,17 +4660,12 @@ async fn session_turn(
         detail,
         visibility,
     );
-    let live_text = if crate::progress::shows_live_text(
+    let options = options.with_live_text(crate::progress::live_text(
         driver.as_ref(),
         settings,
         message.liveness.as_ref(),
         &message.reply,
-    ) {
-        LiveText::Shown
-    } else {
-        LiveText::Hidden
-    };
-    let options = options.with_live_text(live_text);
+    ));
     let slack_turn = !is_digest
         && driver.slack().is_some()
         && matches!(message.reply, ReplyTarget::Slack { .. });

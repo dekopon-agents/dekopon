@@ -321,11 +321,11 @@ impl ModelClient {
                 .as_ref()
                 .map(|budget| budget.admit(options))
                 .transpose()?;
-            let mut received_text = false;
+            let mut sent_chars = 0;
             let mut forward = |event: TurnEvent| {
                 match &event {
                     TurnEvent::TextDelta(text) => {
-                        received_text = true;
+                        sent_chars += text.as_str().chars().count();
                         if let Some(admission) = &admission {
                             admission.observe_text(text.len());
                         }
@@ -378,7 +378,7 @@ impl ModelClient {
                     control.check()?;
                     return Err(retry.map_or(InferenceError::DeadlineExceeded, |retry| retry.cause));
                 }
-                Err(error) if received_text && options.shows_live_text() => return Err(error),
+                Err(error) if options.text_can_have_been_seen(sent_chars) => return Err(error),
                 Err(error) => error,
             };
             let Some(delay) = retry_delay(&error, attempt.stream) else {
