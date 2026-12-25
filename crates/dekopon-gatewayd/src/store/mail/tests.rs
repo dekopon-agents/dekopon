@@ -1,6 +1,11 @@
-use crate::store::{
-    DurableSettings, SyncMode,
-    testing::{MigrationStep, STEPS, acquire_with},
+use std::time::Duration;
+
+use crate::{
+    store::{
+        DurableSettings, SyncMode,
+        testing::{MigrationStep, STEPS, acquire_with},
+    },
+    tests::capture_spans,
 };
 
 use super::*;
@@ -143,4 +148,117 @@ fn a_send_that_fails_halfway_keeps_the_mail_it_would_have_pushed_out_and_stops_t
     let store = MailStore::at_boot(Some(&acquired.store)).unwrap();
     assert!(store.read(&reviewer, oldest).unwrap().is_some());
     id(store.put(&planner, &reviewer, &text("hello")));
+}
+
+fn day(day: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs((20_000 + day) * 24 * 60 * 60)
+}
+
+#[test]
+fn only_a_mailbox_absent_for_thirty_days_in_a_row_loses_its_mail_and_the_log_names_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let acquired = durable(directory.path(), STEPS);
+    let store = MailStore::at_boot(Some(&acquired.store)).unwrap();
+    let marks = || acquired.store.meta_for_test(ABSENT_SINCE).len();
+    let (kept, gone) = (address("planner", "alice"), address("reviewer", "alice"));
+    let person = address("planner", "bob");
+    for to in [&kept, &gone, &person] {
+        let read = id(store.put(&kept, to, &text("read text")));
+        store.read(to, read).unwrap().unwrap();
+        id(store.put(&kept, to, &text("unread text")));
+    }
+    let holds = |mailbox: &MailAddress| store.list(mailbox).unwrap().len();
+    let (capture, _guard) = capture_spans();
+    let expired = || capture.events_where("dekopon_gatewayd", &[("event", "gateway_mail_expired")]);
+    let away = |at| {
+        acquired
+            .store
+            .expire_absent_mail(day(at), |mailbox| *mailbox == kept)
+            .unwrap();
+    };
+    let back = |at| {
+        acquired
+            .store
+            .expire_absent_mail(day(at), |_| true)
+            .unwrap()
+    };
+
+    away(0);
+    assert_eq!(marks(), 2);
+    away(29);
+    assert_eq!((holds(&gone), holds(&person), marks()), (1, 1, 2));
+    back(29);
+    assert_eq!(marks(), 0);
+
+    away(40);
+    away(60);
+    back(60);
+    away(61);
+    away(81);
+    assert_eq!((holds(&gone), holds(&person)), (1, 1));
+
+    back(200);
+    away(300);
+    away(100);
+    away(329);
+    assert_eq!((holds(&gone), holds(&person)), (1, 1));
+    assert!(expired().is_empty());
+
+    away(330);
+    assert_eq!((holds(&gone), holds(&person), marks()), (0, 0, 0));
+    assert_eq!(holds(&kept), 1);
+    let logged: Vec<_> = expired()
+        .iter()
+        .map(|event| {
+            let field = |name| event.field(name).unwrap().to_owned();
+            (field("mail.to"), field("mail.count"))
+        })
+        .collect();
+    assert_eq!(
+        logged,
+        [("planner@bob", "2"), ("reviewer@alice", "2")]
+            .map(|(to, count)| (to.to_owned(), count.to_owned()))
+    );
+    assert!(!capture.text().contains("read text"));
+}
+
+#[test]
+fn a_mailbox_back_before_any_check_keeps_its_mail_however_old_its_mark() {
+    let directory = tempfile::tempdir().unwrap();
+    let acquired = durable(directory.path(), STEPS);
+    let store = MailStore::at_boot(Some(&acquired.store)).unwrap();
+    let reviewer = address("reviewer", "alice");
+    id(store.put(&reviewer, &reviewer, &text("hello")));
+    acquired
+        .store
+        .expire_absent_mail(day(0), |_| false)
+        .unwrap();
+    acquired
+        .store
+        .expire_absent_mail(day(90), |_| true)
+        .unwrap();
+    assert_eq!(store.list(&reviewer).unwrap().len(), 1);
+    assert!(acquired.store.meta_for_test(ABSENT_SINCE).is_empty());
+}
+
+#[test]
+fn a_store_that_marks_absent_mailboxes_still_opens_at_schema_seven() {
+    let directory = tempfile::tempdir().unwrap();
+    let seven = &STEPS[..7];
+    let reviewer = address("reviewer", "alice");
+    {
+        let acquired = durable(directory.path(), seven);
+        let store = MailStore::at_boot(Some(&acquired.store)).unwrap();
+        id(store.put(&reviewer, &reviewer, &text("hello")));
+        acquired
+            .store
+            .expire_absent_mail(day(0), |_| false)
+            .unwrap();
+    }
+    let acquired = durable(directory.path(), seven);
+    assert_eq!(acquired.report.schema, SchemaVersion::new(7));
+    assert!(acquired.report.migration.is_none());
+    assert_eq!(acquired.store.meta_for_test(ABSENT_SINCE).len(), 1);
+    let store = MailStore::at_boot(Some(&acquired.store)).unwrap();
+    assert_eq!(store.list(&reviewer).unwrap().len(), 1);
 }

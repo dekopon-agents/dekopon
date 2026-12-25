@@ -33,7 +33,7 @@ use crate::{
     routes::RoutingTable,
     session::{self, CancelOutcome, MessageOutcome, SessionRunner},
     spawn_tick,
-    store::MailAddress,
+    store::{MailAddress, MailStore, StoreFailed},
     transport::{
         self, CancelRequest, ChatDriver, InboundMessage, MessageId, StopPlace, TransportEvent,
         TransportIdentity,
@@ -331,6 +331,7 @@ struct ReloadState {
     gateway_digest: String,
     credentials: Arc<session::ConfiguredModels>,
     metering: Arc<Metering>,
+    mail: Arc<MailStore>,
     gate: session::SessionGate,
     unsettled: Option<config::RawCandidate>,
     rejected: Option<config::RawCandidate>,
@@ -600,6 +601,7 @@ impl Gateway {
             gateway_digest,
             credentials: owners.credentials,
             metering: Arc::clone(&self.runner.metering),
+            mail: Arc::clone(&self.runner.mail),
             gate: self.runner.gate.clone(),
             unsettled: None,
             rejected: None,
@@ -681,6 +683,7 @@ impl Gateway {
         let mut choices = JoinSet::new();
         let mut reloading = std::mem::take(&mut self.reloading);
         if let Some(reload) = self.reload.take() {
+            reload.expire_absent_mail().await;
             reloading.spawn(async move { match reload.run().await {} });
         }
         let mut follow_pending = follow::Debounce::default();
@@ -2097,8 +2100,31 @@ impl ReloadState {
         let Ok(digest) = serving_digest(&candidate, &observed.digest) else {
             return Ok(());
         };
+        let changed = digest != self.gateway_digest;
         self.settle(candidate, observed, digest, refreshed_proxy);
+        if changed {
+            self.expire_absent_mail().await;
+        }
         Ok(())
+    }
+
+    async fn expire_absent_mail(&self) {
+        let store = match &*self.mail {
+            MailStore::Durable(store) => Arc::clone(store),
+            MailStore::Memory(_) => return,
+        };
+        let serving = self.active.load_full();
+        let expiring = offload(move || {
+            store.expire_absent_mail(SystemTime::now(), |address| serving.has_mailbox(address))
+        });
+        match expiring.await {
+            // The store reports its own failure.
+            Ok(Ok(()) | Err(StoreFailed)) => {}
+            Err(error) => dekopon_core::warn_event!(
+                event: "gateway_mail_expiry_task_failed",
+                class: dekopon_core::TaskOutcome::from(error).category()
+            ),
+        }
     }
 
     fn settle(
