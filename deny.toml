@@ -65,6 +65,7 @@ skip = [
   { crate = "wit-component@0.261.0", reason = "Wasmtime 50 pins the 0.261 WIT toolchain while wit-bindgen 0.63 uses 0.262" },
   { crate = "wit-bindgen@0.46.0", reason = "getrandom 0.3 retains wasip2 1.0.1 and its target-only wit-bindgen 0.46 bindings; project-owned guests use 0.63 without WASI" },
   { crate = "wit-parser@0.261.0", reason = "Wasmtime 50 pins the 0.261 WIT toolchain while wit-bindgen 0.63 uses 0.262" },
+  { crate = "windows-link@0.2.1", reason = "tokio 1.55 binds Windows through windows-link 0.101 while chrono, jiff, parking_lot_core and windows-sys 0.61 still use 0.2" },
   { crate = "windows-sys@0.52.0", reason = "ring's Windows support trails the current workspace Windows bindings" },
 ]
 skip-tree = [
