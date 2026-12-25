@@ -294,6 +294,7 @@ fn cause(route: &BoundRoute, message: &InboundMessage) -> Cause {
         } => cause.clone(),
         MessageId::Native(_)
         | MessageId::QuestionAnswer(_)
+        | MessageId::Untagged(_)
         | MessageId::Wake { .. }
         | MessageId::Job {
             origin: JobOrigin::Restored,
@@ -353,7 +354,7 @@ impl Plan {
             MessageId::Native(_) if message.reaction_agent().is_some() => {
                 Self::of(Separate { who, text }, &mut message.text)
             }
-            MessageId::Native(_) | MessageId::Follow(..) => {
+            MessageId::Native(_) | MessageId::Follow(..) | MessageId::Untagged(_) => {
                 let mut steering = route.steering;
                 if who.cause.invitation().is_some() && steering == Steering::Abort {
                     steering = Steering::Boundary;
@@ -467,6 +468,7 @@ pub(super) fn merge(tail: &mut FollowUp, message: &InboundMessage) -> bool {
             MessageId::Github(incoming) => batch.append(incoming),
             MessageId::Native(_)
             | MessageId::Follow(..)
+            | MessageId::Untagged(_)
             | MessageId::QuestionAnswer(_)
             | MessageId::Wake { .. }
             | MessageId::Subagent { .. }
@@ -474,6 +476,7 @@ pub(super) fn merge(tail: &mut FollowUp, message: &InboundMessage) -> bool {
         },
         MessageId::Native(_)
         | MessageId::Follow(..)
+        | MessageId::Untagged(_)
         | MessageId::QuestionAnswer(_)
         | MessageId::Wake { .. }
         | MessageId::Subagent { .. }
@@ -485,7 +488,10 @@ pub(super) fn resolves(queued: &FollowUp, route: &BoundRoute) -> bool {
     match &queued.message.message_id {
         MessageId::QuestionAnswer(_) | MessageId::Wake { .. } => route.agent == queued.route.agent,
         MessageId::Job { agent, .. } | MessageId::Subagent { agent, .. } => route.agent == *agent,
-        MessageId::Native(_) | MessageId::Github(_) | MessageId::Follow(..) => true,
+        MessageId::Native(_)
+        | MessageId::Github(_)
+        | MessageId::Follow(..)
+        | MessageId::Untagged(_) => true,
     }
 }
 

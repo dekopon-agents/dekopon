@@ -262,12 +262,7 @@ impl SlackTransport {
                 conversation: conversation.clone(),
                 message_id: MessageId::Native(event_ts.to_owned()),
                 slack_room_text: turn.room.then_some(SlackRoomText::Authored(gesture)),
-                slack_private_follow: turn.room
-                    && conversation.kind == ConversationKind::Thread
-                    && self
-                        .follow_ticket(route, conversation)
-                        .invitation()
-                        .is_some(),
+                slack_private_follow: false,
                 text,
                 control_text: Some(String::new()),
                 trigger_instructions: Some(SlackTrigger::ThumbsUp(turn.agent.clone())),

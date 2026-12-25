@@ -2,16 +2,68 @@ use dekopon_agent::arrival::companion;
 use participants::DrainMode;
 
 use super::*;
-use crate::follow::{FollowTable, Overheard, beside_its_files};
+use crate::follow::{FollowTable, Overheard, PendingFollow, beside_its_files};
+use crate::transport::InputRefusal;
 
 const QUIET: Duration = Duration::from_secs(30);
 const MAX_QUIET: Duration = Duration::from_secs(120);
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(crate) enum Due {
-    #[default]
     AtOnce,
     WhenQuiet,
+}
+
+impl Due {
+    fn of(message: &InboundMessage) -> Self {
+        if message.is_slack_group_dm() || message.slack_room_text.is_some() {
+            Self::AtOnce
+        } else {
+            Self::WhenQuiet
+        }
+    }
+}
+
+pub(crate) enum Hearing<T> {
+    Ignored,
+    Undecided,
+    Refused(Box<InboundMessage>, InputRefusal),
+    Line(T),
+}
+
+// A question can be asked, and a request can wait, from before its private thread was followed.
+pub(crate) fn join_followed_room(
+    table: Option<&FollowTable>,
+    route: &BoundRoute,
+    message: &mut InboundMessage,
+) {
+    let asked = match message.message_id {
+        MessageId::Native(_) | MessageId::QuestionAnswer(_) => true,
+        MessageId::Follow(..)
+        | MessageId::Untagged(_)
+        | MessageId::Github(_)
+        | MessageId::Wake { .. }
+        | MessageId::Job { .. }
+        | MessageId::Subagent { .. } => false,
+    };
+    if asked
+        && !message.is_slack_room()
+        && message.slack_room_text.is_some()
+        && message.conversation.thread.is_some()
+        && route.supports_follow(&message.conversation)
+        && let Some(table) = table
+    {
+        message.slack_private_follow = table
+            .ticket(&route.follow_key(&message.conversation), SystemTime::now())
+            .invitation()
+            .is_some();
+    }
+}
+
+fn listen(message: &mut InboundMessage, id: String, invitation: u64) {
+    message.slack_private_follow |=
+        message.slack_room_text.is_some() && !message.is_slack_group_dm();
+    message.message_id = MessageId::Follow(id, invitation);
 }
 
 // A turn takes every line that waited when it began, and later ones only along with a request.
@@ -41,11 +93,40 @@ enum Lines {
 
 impl FollowUp {
     pub(super) fn untagged(&self) -> bool {
+        self.followed() || self.undecided()
+    }
+
+    pub(super) fn followed(&self) -> bool {
         self.plan.starts().is_some()
             && match Attendance::of(&self.message) {
                 Attendance::Followed => true,
-                Attendance::Person | Attendance::Unattended => false,
+                Attendance::Person | Attendance::Undecided | Attendance::Unattended => false,
             }
+    }
+
+    pub(super) fn undecided(&self) -> bool {
+        self.plan.starts().is_some()
+            && match Attendance::of(&self.message) {
+                Attendance::Undecided => true,
+                Attendance::Person | Attendance::Followed | Attendance::Unattended => false,
+            }
+    }
+
+    // It is received now, since a line that nobody listens to leaves no record.
+    fn listen(&mut self, invitation: u64, depth: usize) {
+        let Some(id) = self.message.message_id.native_id().map(str::to_owned) else {
+            return;
+        };
+        listen(&mut self.message, id, invitation);
+        self.receipts = Dispositions::new(vec![self.message.receive_span.clone()]);
+        let queued = MessageOutcome::Queued.label();
+        let span = message_span(&self.route, &self.message, &self.receipts);
+        span.record("outcome", queued);
+        span.in_scope(|| {
+            crate::collection::record_received(&self.message);
+            record_admission(&self.message, queued, depth, None);
+        });
+        self.plan = Plan::request(&self.route, &mut self.message);
     }
 
     // In a Slack thread a running turn takes its speaker's next lines at once.
@@ -63,6 +144,17 @@ impl FollowUp {
     }
 
     fn dropped(self, reason: &'static str) {
+        if self.undecided() {
+            self.message.receive_span.in_scope(|| {
+                tracing::debug!(
+                    event = "gateway_message_ignored",
+                    transport = %self.message.transport,
+                    reason,
+                    "gateway.message.ignored"
+                );
+            });
+            return;
+        }
         self.message.receive_span.in_scope(|| {
             tracing::info!(
                 event = "gateway_untagged_line_dropped",
@@ -82,14 +174,16 @@ impl Running {
                 TurnParticipation::Ordinary | TurnParticipation::SlackRoom,
             ) => true,
             (Attendance::Person | Attendance::Followed, TurnParticipation::PosterOnly)
-            | (Attendance::Unattended, _) => false,
+            | (Attendance::Undecided | Attendance::Unattended, _) => false,
         }
     }
 
-    // After a reload the turn can belong to another agent than the follow a line waited on.
+    // After a reload the turn can belong to another agent than the follow a line waited on. A turn
+    // that began before its private thread was followed keeps no history of what others say.
     pub(super) fn overhears(&self, line: &FollowUp) -> bool {
         self.hears_untagged()
-            && line.untagged()
+            && line.followed()
+            && self.participation == TurnParticipation::of(&line.message)
             && self.matches(&line.message)
             && line
                 .plan
@@ -136,6 +230,30 @@ impl Mailbox {
         self.active.is_empty() && !self.line.iter().any(FollowUp::untagged)
     }
 
+    fn awaited(&self) -> bool {
+        self.active.iter().any(|turn| turn.bid != Bid::Nothing)
+            || self.line.iter().any(|queued| queued.bid != Bid::Nothing)
+    }
+
+    pub(super) fn drop_undecided(&mut self) {
+        if !self.awaited() {
+            for line in self.withdraw(|_, entry| entry.undecided()) {
+                line.dropped("not-addressed");
+            }
+        }
+    }
+
+    fn decide(&mut self, table: &FollowTable) {
+        let now = SystemTime::now();
+        let depth = self.requests().count() + 1;
+        for line in self.line.iter_mut().filter(|queued| queued.undecided()) {
+            let follow = line.route.follow_key(&line.message.conversation);
+            if let Some(invitation) = table.ticket(&follow, now).invitation() {
+                line.listen(invitation, depth);
+            }
+        }
+    }
+
     pub(super) fn quiet_until(
         &mut self,
         conversation: &Conversation,
@@ -159,6 +277,25 @@ impl Mailbox {
         due
     }
 
+    fn keep_undecided(&mut self, route: &BoundRoute, mut message: InboundMessage, due: Due) {
+        let admitted_at = tokio::time::Instant::now();
+        let due = match due {
+            Due::AtOnce => admitted_at,
+            Due::WhenQuiet => self.quiet_until(&message.conversation, admitted_at),
+        };
+        self.make_room_for_untagged();
+        self.line.push_back(FollowUp {
+            scope: JoinScope::CurrentTurn,
+            bid: Bid::Nothing,
+            plan: Plan::request(route, &mut message),
+            route: route.clone(),
+            message,
+            receipts: Dispositions::new(Vec::new()),
+            admitted_at,
+            due,
+        });
+    }
+
     pub(super) fn make_room_for_untagged(&mut self) {
         let waiting = self.line.iter().filter(|queued| queued.untagged()).count();
         let mut excess = (waiting + 1).saturating_sub(MAILBOX_CAPACITY);
@@ -178,13 +315,13 @@ impl Mailbox {
         excluded: impl Fn(&FollowUp) -> bool,
     ) -> Option<usize> {
         let first = self.line.iter().find(|queued| {
-            queued.untagged()
+            queued.followed()
                 && queued.due <= now
                 && !self.blocks(&queued.route, &queued.message)
                 && !excluded(queued)
         })?;
         self.line.iter().rposition(|queued| {
-            queued.untagged()
+            queued.followed()
                 && queued.due <= now
                 && same_conversation(&queued.message.conversation, &first.message.conversation)
         })
@@ -273,6 +410,13 @@ enum Step {
 }
 
 impl Floor {
+    fn decide(&mut self, key: &AdmissionKey, table: &FollowTable) {
+        if let Some(Holder::Session(mailbox)) = self.holders.get_mut(key) {
+            mailbox.decide(table);
+            self.line.changed.notify_one();
+        }
+    }
+
     pub(super) fn end_follow(&mut self, key: &str, invitation: u64) {
         for holder in self.holders.values_mut() {
             let Holder::Session(mailbox) = holder else {
@@ -287,7 +431,10 @@ impl Floor {
     pub(super) fn sweep(&mut self) {
         let Self { holders, line } = self;
         holders.retain(|key, holder| match holder {
-            Holder::Session(mailbox) => !mailbox.spent() || line.waits_on(key),
+            Holder::Session(mailbox) => {
+                mailbox.drop_undecided();
+                !mailbox.spent() || line.waits_on(key)
+            }
             Holder::Probe => true,
         });
         line.changed.notify_one();
@@ -310,7 +457,7 @@ impl Floor {
         }
     }
 
-    pub(super) fn untagged(&self) -> impl Iterator<Item = (&AdmissionKey, &Mailbox, &FollowUp)> {
+    pub(super) fn followed(&self) -> impl Iterator<Item = (&AdmissionKey, &Mailbox, &FollowUp)> {
         self.holders
             .iter()
             .filter_map(|(key, holder)| match holder {
@@ -321,15 +468,142 @@ impl Floor {
                 mailbox
                     .line
                     .iter()
-                    .filter(|queued| queued.untagged())
+                    .filter(|queued| queued.followed())
                     .map(move |queued| (key, mailbox, queued))
             })
     }
 }
 
+pub(crate) fn run_overheard(
+    runner: Arc<SessionRunner>,
+    route: BoundRoute,
+    message: InboundMessage,
+    driver: Arc<dyn ChatDriver>,
+    serving: Serving,
+    resolve: impl Fn(&mut InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
+) -> Hearing<impl std::future::Future<Output = ()> + Send> {
+    let heard = runner
+        .gate
+        .overhear(&route, message, runner.follow.as_deref());
+    match heard {
+        Hearing::Ignored => Hearing::Ignored,
+        Hearing::Undecided => Hearing::Undecided,
+        Hearing::Refused(message, why) => Hearing::Refused(message, why),
+        Hearing::Line((admitting, span)) => {
+            let work = Work::Admitted(Box::new((route, *admitting, serving)));
+            Hearing::Line(run_turns(runner, driver, vec![(work, span)], resolve))
+        }
+    }
+}
+
 impl SessionGate {
+    // The one place that decides whether anybody listens to an untagged line, under the lock that a
+    // turn needs to end, so a line never falls between the turn's end and its follow.
+    fn overhear(
+        &self,
+        route: &BoundRoute,
+        mut message: InboundMessage,
+        table: Option<&FollowTable>,
+    ) -> Hearing<(Box<Admitting>, tracing::Span)> {
+        let Some(table) = table.filter(|_| route.supports_follow(&message.conversation)) else {
+            return Hearing::Ignored;
+        };
+        let id = match &mut message.message_id {
+            MessageId::Native(id) => std::mem::take(id),
+            MessageId::QuestionAnswer(_)
+            | MessageId::Follow(..)
+            | MessageId::Untagged(_)
+            | MessageId::Github(_)
+            | MessageId::Wake { .. }
+            | MessageId::Job { .. }
+            | MessageId::Subagent { .. } => return Hearing::Ignored,
+        };
+        let key = admission_key(&message);
+        let due = Due::of(&message);
+        let mut floor = self.in_flight.lock();
+        let follow = route.follow_key(&message.conversation);
+        // Slack can take a while to say what kind of room a line is from, so the room's follow may
+        // have begun after somebody wrote it.
+        let written_before = match due {
+            Due::AtOnce => table
+                .invited(&follow)
+                .is_some_and(|(_, since)| message.received_at < since),
+            Due::WhenQuiet => false,
+        };
+        if let Some(invitation) = table
+            .ticket(&follow, SystemTime::now())
+            .invitation()
+            .filter(|_| !written_before)
+        {
+            floor.decide(&key, table);
+            if let (Due::AtOnce, Some(why)) = (due, message.refusal()) {
+                message.message_id = MessageId::Native(id);
+                return Hearing::Refused(Box::new(message), why);
+            }
+            listen(&mut message, id, invitation);
+            let receipts = Dispositions::new(vec![message.receive_span.clone()]);
+            let span = message_span(route, &message, &receipts);
+            let admitting = span.in_scope(|| {
+                Admitting::of(message, |message| {
+                    self.admit_in(&mut floor, route, (message, Bid::Nothing), receipts, due)
+                })
+            });
+            return Hearing::Line((Box::new(admitting), span));
+        }
+        if message.transport_kind == ChatTransportKind::Slack
+            && let Some(Holder::Session(mailbox)) = floor.holders.get_mut(&key)
+            && mailbox.awaited()
+        {
+            message.message_id = MessageId::Untagged(id);
+            mailbox.keep_undecided(route, message, due);
+            return Hearing::Undecided;
+        }
+        Hearing::Ignored
+    }
+
+    pub(super) fn decide(&self, key: &AdmissionKey, table: &FollowTable) {
+        self.in_flight.lock().decide(key, table);
+    }
+
+    // The stop takes this from the turns and the requests before it ends the follow, and the follow
+    // starts under the same lock, so a stop finds either the one or the other.
+    pub(crate) fn stop_bids(
+        &self,
+        (transport, kind): (&str, ChatTransportKind),
+        conversation: &Conversation,
+        at: tokio::time::Instant,
+    ) {
+        let key = chat_key(transport, kind, conversation);
+        if let Some(Holder::Session(mailbox)) = self.in_flight.lock().holders.get_mut(&key) {
+            for bid in mailbox
+                .active
+                .iter_mut()
+                .map(|turn| &mut turn.bid)
+                .chain(mailbox.line.iter_mut().map(|queued| &mut queued.bid))
+            {
+                bid.stopped(at);
+            }
+        }
+    }
+
+    pub(super) fn follow_answer(
+        &self,
+        key: &AdmissionKey,
+        cancellation: &SessionCancellation,
+        follow: impl FnOnce(tokio::time::Instant) -> Option<PendingFollow>,
+    ) -> Option<PendingFollow> {
+        let mut floor = self.in_flight.lock();
+        let Some(Holder::Session(mailbox)) = floor.holders.get_mut(key) else {
+            return None;
+        };
+        match mailbox.turn(cancellation)?.bid {
+            Bid::Tag(tagged_at) => follow(tagged_at),
+            Bid::Request | Bid::Nothing => None,
+        }
+    }
+
     pub(crate) fn holds_untagged(&self) -> bool {
-        self.in_flight.lock().untagged().next().is_some()
+        self.in_flight.lock().followed().next().is_some()
     }
 
     fn next_untagged(&self) -> Option<tokio::time::Instant> {
@@ -337,7 +611,7 @@ impl SessionGate {
         let now = tokio::time::Instant::now();
         let free = self.permits.available_permits() > 0;
         floor
-            .untagged()
+            .followed()
             .filter_map(|(key, mailbox, line)| {
                 match floor.step((key, mailbox), line, (now, free)) {
                     Step::Behind => None,
@@ -367,7 +641,7 @@ impl SessionGate {
         let free = self.permits.available_permits() > 0;
         let mut ready = BTreeMap::new();
         let mut late = BTreeSet::new();
-        for (key, mailbox, line) in floor.untagged() {
+        for (key, mailbox, line) in floor.followed() {
             match floor.step((key, mailbox), line, (now, free)) {
                 Step::Start => {
                     if let Some((follow, _)) =
@@ -395,7 +669,7 @@ impl SessionGate {
                 .line
                 .iter()
                 .map(|line| {
-                    line.untagged()
+                    line.followed()
                         && line.due <= now
                         && !mailbox.blocks(&line.route, &line.message)
                         && mailbox.gives_up_at(line) <= now

@@ -3309,7 +3309,7 @@ async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_foll
         )
         .unwrap();
     let generation = crate::gateway::CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
-    generation.set_follow(Some(table));
+    generation.set_follow(Some(Arc::clone(&table)));
     let event = |ts: &str, root: &str| {
         let mut event = channel_message("u9xyz", ts, Some(root), "<@u0botbot> hello");
         event["channel"] = json!("g0123abc");
@@ -3325,9 +3325,7 @@ async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_foll
     transport.connect().await.unwrap();
     let uninvited = next_message(&mut transport).await;
     let invited = next_message(&mut transport).await;
-    assert!(!uninvited.slack_private_follow);
     assert!(uninvited.slack_room_text.is_some());
-    assert!(invited.slack_private_follow);
     assert!(invited.slack_room_text.is_some());
 
     let broker_directory = temporary();
@@ -3338,9 +3336,17 @@ async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_foll
     )
     .await;
     let models = ModelScript::new((0..2).map(|_| answer("ok")));
-    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let mut runner = Arc::into_inner(journaled_runner(
+        broker,
+        Arc::new(Arc::clone(&models)),
+        journal.path(),
+    ))
+    .unwrap();
+    runner.follow = Some(table);
+    let runner = Arc::new(runner);
     let mut route = persistent_route(model_config(), window());
     route.transport = "scientist-slack".to_owned();
+    route.follow = true;
     let shared = ConversationKey::of(
         &route.agent,
         &route.transport,
@@ -3469,7 +3475,6 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
         "<@u0botbot> which fruit did I name?",
     )
     .await;
-    assert!(reply.slack_private_follow);
     run_session(
         Arc::clone(&runner),
         route,

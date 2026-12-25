@@ -1173,12 +1173,17 @@ async fn a_plain_stop_in_a_fresh_slack_thread_reaches_the_request_that_waits() {
         gateway.dispatch(&mut sessions, asked.clone());
         assert!(runner.gate.has_waiting(&asked));
 
-        let other = next_message(&mut transport).await;
+        let chatter = next_message(&mut transport).await;
+        assert_eq!(chatter.control_text(), "hold on");
+        gateway.dispatch(&mut sessions, chatter);
         assert_eq!(
-            other.control_text(),
-            "stop",
+            runner.gate.untagged_for_test(),
+            0,
             "ordinary talk is still dropped"
         );
+
+        let other = next_message(&mut transport).await;
+        assert_eq!(other.control_text(), "stop");
         assert_eq!(other.addressed, Some(false));
         gateway.dispatch(&mut sessions, other);
         assert!(

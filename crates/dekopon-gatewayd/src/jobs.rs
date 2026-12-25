@@ -1726,6 +1726,7 @@ impl Notice {
             | MessageId::Native(_)
             | MessageId::QuestionAnswer(_)
             | MessageId::Follow(..)
+            | MessageId::Untagged(_)
             | MessageId::Subagent { .. }
             | MessageId::Wake { .. } => None,
         }

@@ -32,7 +32,7 @@
 #   mention's conversation kind. If the lookup fails, the gateway ignores the mention and logs a warning.
 # - `message.channels`/`channels:history` and `message.groups`/`groups:history`: receive channel
 #   traffic for exact freshly authorized sender/thread continuations and active thread invitations.
-#   Other ambient messages are dropped before routing, authorization, telemetry, or inference.
+#   Other ambient messages are dropped before authorization, telemetry, or inference.
 # - `files:read`: lazy access to attachments the sender included, and finding the message that
 #   holds files the gateway shared.
 # - `files:write`: shares the one bounded PNG an explicitly image-enabled route generated.

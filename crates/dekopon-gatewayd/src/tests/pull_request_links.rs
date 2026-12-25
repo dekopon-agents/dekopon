@@ -177,6 +177,13 @@ async fn only_configured_unaddressed_human_channel_matches_are_admitted() {
             let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
                 .with_generation(fixture.generation.clone());
             transport.connect().await.unwrap();
+            let reply = next_message(&mut transport).await;
+            assert_eq!(
+                reply.message_id,
+                MessageId::Native("1700000000.000004".into())
+            );
+            assert_eq!(reply.addressed, Some(false));
+            assert!(reply.trigger_instructions.is_none());
             let direct = next_message(&mut transport).await;
             assert_eq!(
                 direct.message_id,

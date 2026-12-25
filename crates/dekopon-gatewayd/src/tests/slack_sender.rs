@@ -313,9 +313,10 @@ async fn a_followed_slack_unfurl_keeps_its_sender_and_an_old_envelope_cannot_joi
     )
     .unwrap()
     .with_generation(generation.clone());
-    transport.connect().await.unwrap();
+    let identity = transport.connect().await.unwrap();
     let original = next_message(&mut transport).await;
-    assert!(matches!(&original.message_id, MessageId::Follow(id, _) if id == ROOT));
+    assert_eq!(original.message_id, MessageId::Native(ROOT.to_owned()));
+    assert_eq!(original.addressed, Some(false));
     let TransportEvent::LateForward(late) = transport.next().await.unwrap() else {
         panic!("expected late group attachment");
     };
@@ -327,24 +328,30 @@ async fn a_followed_slack_unfurl_keeps_its_sender_and_an_old_envelope_cannot_joi
 
     let stop = next_message(&mut transport).await;
     assert_eq!(stop.addressed, Some(true));
-    assert!(matches!((&stop.message_id, &original.message_id),
-        (MessageId::Follow(id, observed), MessageId::Follow(_, original)) if id == REPLY && observed == original));
+    assert_eq!(stop.message_id, MessageId::Native(REPLY.to_owned()));
     follow.leave(&key).unwrap();
     follow
         .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
         .unwrap();
     let (broker, _) = stub_broker(directory.path(), Vec::new()).await;
     let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
-    running.follow = Some(follow);
+    running.follow = Some(Arc::clone(&follow));
     let gateway = Gateway::serving(
         Arc::new(running),
         generation,
-        Arc::default(),
+        Arc::new(BTreeMap::from([(TRANSPORT.into(), identity)])),
         Arc::new(BTreeMap::from([(TRANSPORT.into(), transport.driver())])),
     );
     let mut sessions = tokio::task::JoinSet::new();
     gateway.dispatch(&mut sessions, original);
+    gateway.dispatch(&mut sessions, stop);
     assert!(sessions.is_empty());
+    assert!(
+        follow
+            .ticket(&key, SystemTime::now())
+            .invitation()
+            .is_some()
+    );
 }
 
 fn assert_broker_decisions(capture: &CaptureLayer, order: [Sender; 2]) {
@@ -673,6 +680,7 @@ async fn a_slow_slack_lookup_cannot_bind_a_message_or_reaction_to_a_new_invitati
         let standard = slack_handler(vec![socket.url]);
         let renewed = Arc::new(std::sync::OnceLock::new());
         let changed = Arc::clone(&renewed);
+        let (follow, room) = (Arc::clone(&table), key.clone());
         let http = spawn_http_mock(move |path, body| {
             if path.starts_with(lookup) && changed.get().is_none() {
                 table.leave(&key).unwrap();
@@ -702,18 +710,55 @@ async fn a_slow_slack_lookup_cannot_bind_a_message_or_reaction_to_a_new_invitati
             SlackExperience::Agent,
         )
         .unwrap()
-        .with_generation(generation);
+        .with_generation(generation.clone());
         transport.connect().await.unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(5), transport.next())
-            .await
-            .unwrap()
-            .unwrap();
-        let TransportEvent::Message(first) = first else {
-            panic!("stale reaction reached the gateway");
-        };
-        assert!(
-            matches!(&first.message_id, MessageId::Follow(id, invitation)
-            if id == REPLY && Some(invitation) == renewed.get())
+        let (broker, _) = stub_broker(directory.path(), Vec::new()).await;
+        let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+        running.follow = Some(Arc::clone(&follow));
+        let gate = running.gate.clone();
+        let _held = gate
+            .admit_probe(("other".to_owned(), "other".to_owned()))
+            .expect("the only place is free");
+        let gateway = Gateway::serving(
+            Arc::new(running),
+            generation,
+            Arc::default(),
+            Arc::new(BTreeMap::from([(TRANSPORT.into(), transport.driver())])),
         );
+        let mut sessions = tokio::task::JoinSet::new();
+        // Slack's second copy of a reaction is read again, and the gate knows the first one's time.
+        let read: &[usize] = if reaction { &[0, 0, 1] } else { &[0, 1] };
+        for &waiting in read {
+            let event = tokio::time::timeout(Duration::from_secs(5), transport.next())
+                .await
+                .unwrap()
+                .unwrap();
+            match event {
+                TransportEvent::Message(line) => gateway.dispatch(&mut sessions, *line),
+                TransportEvent::FollowLeave {
+                    transport,
+                    conversation,
+                    subject,
+                    invitation,
+                    received_at,
+                    ..
+                } => gateway.thumbs_down(
+                    &mut sessions,
+                    (&transport, &conversation, &subject),
+                    invitation,
+                    received_at,
+                ),
+                TransportEvent::Connected { .. }
+                | TransportEvent::LateForward(_)
+                | TransportEvent::Delivery(..)
+                | TransportEvent::CancelRequested(_)
+                | TransportEvent::Question(_) => panic!("neither a line nor a reaction"),
+            }
+            assert_eq!(gate.untagged_for_test(), waiting, "reaction: {reaction}");
+            assert_eq!(
+                follow.ticket(&room, SystemTime::now()).invitation(),
+                renewed.get().copied()
+            );
+        }
     }
 }
