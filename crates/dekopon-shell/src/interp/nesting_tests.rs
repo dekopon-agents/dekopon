@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-struct NoCalls;
+pub(super) struct NoCalls;
 
 impl CapabilityInvoker for NoCalls {
     fn granted(&self) -> Vec<String> {
@@ -39,6 +39,7 @@ pub(super) fn evaluator_in(
     tree: TreeContext,
 ) -> Evaluator<'_> {
     Evaluator {
+        script: Arc::default(),
         nesting: super::nesting::Nesting::root(),
         invoker,
         budget: Budget::start_tree(limits, tree),

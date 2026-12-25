@@ -1796,7 +1796,8 @@ impl JobControl for ProbeJobs {
             .expect("probe job uses the same live broker leg");
         let tree = seed.tree().clone();
         let outcome = Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
-            .run_seed(seed, leg.as_ref(), &tree);
+            .start_seed(seed, &tree)?
+            .run(leg.as_ref(), &tree);
         *self.result.lock() = Some(Arc::new(dekopon_shell::JobResult {
             outcome: dekopon_process::JobOutcome::Failed,
             exit: outcome.exit_code,

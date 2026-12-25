@@ -10,7 +10,7 @@ use crate::ast::ArithNode;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) enum Binding {
-    Scalar(String),
+    Scalar(#[serde(with = "crate::script_process::bytes::text")] String),
     Indexed(Array),
 }
 

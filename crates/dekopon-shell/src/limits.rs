@@ -90,6 +90,16 @@ impl Budget {
         output
     }
 
+    // The gateway shows what a job prints while it runs, so a job's process keeps none of it back.
+    pub(crate) fn job_output(&self, progress: JobProgress) -> OutputBuffer {
+        let mut output = OutputBuffer::for_job(&self.limits, progress);
+        if let Some(gateway) = &self.gateway {
+            output.copy = Spill::Disabled;
+            output.gateway = Some(Arc::clone(gateway));
+        }
+        output
+    }
+
     pub(crate) fn strategy(&self) -> Option<&Arc<Strategy>> {
         match self.audience {
             Audience::Model => self.tree.tool_output.as_ref(),
@@ -836,17 +846,9 @@ impl OutputBuffer {
         }
     }
 
-    fn relay_bytes(&self, mut bytes: &[u8]) {
-        const PART: usize = 64 * 1024;
-        while !bytes.is_empty() {
-            let mut end = bytes.len().min(PART);
-            // A character is at most four bytes, so text is never split inside one.
-            while end < bytes.len() && end > PART - 4 && bytes[end] & 0xC0 == 0x80 {
-                end -= 1;
-            }
-            let (part, rest) = bytes.split_at(end);
+    fn relay_bytes(&self, bytes: &[u8]) {
+        for part in crate::script_process::bytes::parts(bytes) {
             self.relay(|| Printed::Bytes(part.to_vec()));
-            bytes = rest;
         }
     }
 

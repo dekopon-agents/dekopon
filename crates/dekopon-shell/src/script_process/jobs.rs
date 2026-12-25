@@ -1,8 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{BufReader, BufWriter, Read as _, Seek as _, Write as _},
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -15,19 +14,18 @@ use super::{Host, worker::Control};
 use crate::{
     CapabilityInvoker, FINISHED_JOBS, JobCompletion, JobControl, JobProgress, JobRead, JobRefusal,
     JobResult, JobRoom, JobSeed, JobWait, Kept, WholeOutput,
-    interp::{CapturedBytes, JobScope, Variables},
-    job::{Files, LocalJobs, ReturnedFile, ReturnedFiles, Written},
-    parser::{Definitions, parse_defining},
+    job::{JobPart, LocalJobs, ReturnedFiles, Stored},
 };
 
 #[derive(Deserialize, Serialize)]
 enum Ask {
+    // Its variables are a file of their own, which only the job's process reads.
     Start {
-        statement: usize,
         text: Arc<str>,
-        functions: BTreeMap<String, usize>,
-        variables: Variables,
+        part: JobPart,
+        variables: u64,
     },
+    Files(JobId),
     File {
         text: Arc<str>,
         after: Duration,
@@ -52,43 +50,20 @@ pub(super) enum Served {
 }
 
 #[derive(Deserialize, Serialize)]
-struct FinishedFile {
-    written: Written,
-    bytes: CapturedBytes,
-}
-
-type FinishedFiles = Result<BTreeMap<String, FinishedFile>, LimitExceeded>;
-
-#[derive(Deserialize, Serialize)]
 struct Settled {
     id: JobId,
     answer: Result<JobWait, JobRefusal>,
-    files: Option<FinishedFiles>,
+    files: bool,
 }
 
 pub(super) struct Request {
-    pub(super) bytes: u64,
-    pub(super) file: File,
-    pub(super) spool: Option<File>,
+    pub(super) asked: Stored,
+    pub(super) attached: Option<File>,
 }
 
 // JSON at most doubles text, but for control characters.
 fn most_bytes(max_value_bytes: u64) -> u64 {
     max_value_bytes.saturating_mul(2).saturating_add(1 << 20)
-}
-
-fn written<T: Serialize>(value: &T) -> std::io::Result<(File, u64)> {
-    let mut writer = BufWriter::new(tempfile::tempfile()?);
-    serde_json::to_writer(&mut writer, value)?;
-    writer.flush()?;
-    let mut file = writer.into_inner().map_err(std::io::Error::from)?;
-    let bytes = file.stream_position()?;
-    Ok((file, bytes))
-}
-
-fn read<T: DeserializeOwned>(mut file: File, bytes: u64) -> std::io::Result<T> {
-    file.rewind()?;
-    Ok(serde_json::from_reader(BufReader::new(file.take(bytes)))?)
 }
 
 struct Started {
@@ -98,8 +73,6 @@ struct Started {
 
 pub(super) struct Desk<'a> {
     script: &'a str,
-    background: bool,
-    definitions: OnceLock<Definitions>,
     local: Arc<LocalJobs>,
     started: Mutex<BTreeMap<JobId, Started>>,
     results: Mutex<BTreeMap<JobId, Arc<JobResult>>>,
@@ -114,11 +87,9 @@ fn remember(results: &Mutex<BTreeMap<JobId, Arc<JobResult>>>, id: JobId, result:
 }
 
 impl<'a> Desk<'a> {
-    pub(super) fn new(script: &'a str, background: bool) -> Self {
+    pub(super) fn new(script: &'a str) -> Self {
         Self {
             script,
-            background,
-            definitions: OnceLock::new(),
             local: Arc::default(),
             started: Mutex::new("shell.script_process.started", BTreeMap::new()),
             results: Mutex::new("shell.script_process.results", BTreeMap::new()),
@@ -131,35 +102,36 @@ impl<'a> Desk<'a> {
 
     pub(super) fn serve(&self, host: Host<'_>, request: Request) -> (Served, Option<File>) {
         let maximum = host.tree.limits().max_value_bytes;
-        if request.bytes > most_bytes(maximum) {
+        if request.asked.bytes > most_bytes(maximum) {
             return (Served::Limit(LimitExceeded::ValueBytes { maximum }), None);
         }
-        let served =
-            read(request.file, request.bytes).and_then(|ask| self.answer(host, ask, request.spool));
+        let served = request
+            .asked
+            .read()
+            .and_then(|ask| self.answer(host, ask, request.attached));
         match served {
-            Ok((file, bytes)) => (Served::File { bytes }, Some(file)),
+            Ok(Stored { file, bytes }) => (Served::File { bytes }, Some(file)),
             Err(error) => (Served::Failed(error_chain(&error)), None),
         }
     }
 
-    fn answer(
-        &self,
-        host: Host<'_>,
-        ask: Ask,
-        spool: Option<File>,
-    ) -> std::io::Result<(File, u64)> {
-        let control = host
-            .invoker
-            .job_control()
-            .filter(|_| self.background)
-            .unwrap_or(self.local.as_ref());
+    fn answer(&self, host: Host<'_>, ask: Ask, attached: Option<File>) -> std::io::Result<Stored> {
+        let control = host.invoker.job_control().unwrap_or(self.local.as_ref());
         match ask {
             Ask::Start {
-                statement,
                 text,
-                functions,
-                variables,
-            } => written(&self.start(host, control, (statement, text), &functions, variables)),
+                part,
+                variables: bytes,
+            } => {
+                let file = attached.ok_or_else(|| lacking("a job", "variables"))?;
+                let variables = Stored { file, bytes };
+                Stored::of(&self.start(host, control, text, part, variables))
+            }
+            Ask::Files(id) => {
+                let job = self.started.lock().remove(&id);
+                job.and_then(|job| Arc::into_inner(job.files)?.into_inner())
+                    .ok_or_else(|| lacking("the job", "files"))
+            }
             Ask::File {
                 text,
                 after,
@@ -171,17 +143,17 @@ impl<'a> Desk<'a> {
                 if let Ok(id) = filed {
                     remember(&self.results, id, &result);
                 }
-                written(&filed)
+                Stored::of(&filed)
             }
-            Ask::Keep { bytes } => written(&spool.map_or(Kept::Nowhere, |file| {
+            Ask::Keep { bytes } => Stored::of(&attached.map_or(Kept::Nowhere, |file| {
                 control.keep_output(host.invoker, &WholeOutput::of_copy(file, bytes))
             })),
-            Ask::Room => written(&control.room(host.tree)),
-            Ask::List => written(&control.list()),
+            Ask::Room => Stored::of(&control.room(host.tree)),
+            Ask::List => Stored::of(&control.list()),
             Ask::Wait(ids) => {
                 let answers = control.wait(&ids, &|| host.tree.check_active().is_ok());
                 let settled = ids.into_iter().zip(answers);
-                written(
+                Stored::of(
                     &settled
                         .map(|(id, answer)| self.settled(id, answer))
                         .collect::<Vec<_>>(),
@@ -192,10 +164,10 @@ impl<'a> Desk<'a> {
                     let result = self.started.lock().get(&id)?.completion.finished()?;
                     Some(self.settled(id, Ok(JobWait::Exited(result))))
                 });
-                written(&finished.collect::<Vec<_>>())
+                Stored::of(&finished.collect::<Vec<_>>())
             }
-            Ask::Result(id) => written(&control.result(id)),
-            Ask::Kill(id) => written(&control.kill(id)),
+            Ask::Result(id) => Stored::of(&control.result(id)),
+            Ask::Kill(id) => Stored::of(&control.kill(id)),
         }
     }
 
@@ -203,36 +175,20 @@ impl<'a> Desk<'a> {
         &self,
         host: Host<'_>,
         control: &dyn JobControl,
-        (statement, text): (usize, Arc<str>),
-        functions: &BTreeMap<String, usize>,
-        mut variables: Variables,
+        text: Arc<str>,
+        part: JobPart,
+        variables: Stored,
     ) -> Result<JobId, JobRefusal> {
-        let definitions = self.definitions.get_or_init(|| {
-            parse_defining(self.script)
-                .map(|(_, definitions)| definitions)
-                .unwrap_or_default()
-        });
-        let functions = functions
-            .iter()
-            .map(|(name, number)| Some((name.clone(), definitions.function(*number)?)))
-            .collect::<Option<BTreeMap<_, _>>>();
-        let (Some(statement), Some(functions)) = (definitions.job(statement), functions) else {
-            return Err(JobRefusal::Unserved);
-        };
-        variables.charge_frames(host.tree)?;
         let files = Arc::default();
         let completion = JobCompletion::default();
         let id = control.start(JobSeed {
             completion: completion.clone(),
             progress: JobProgress::for_job(host.tree, &host.limits),
-            statement,
             text,
-            scope: JobScope {
-                local: Arc::clone(&self.local),
-                files: Arc::downgrade(&files),
-                functions,
-                variables,
-            },
+            script: self.script.into(),
+            part,
+            variables,
+            files: Arc::downgrade(&files),
             tree: host.tree.clone(),
         })?;
         self.started
@@ -242,73 +198,74 @@ impl<'a> Desk<'a> {
     }
 
     fn settled(&self, id: JobId, answer: Result<JobWait, JobRefusal>) -> Settled {
+        let mut files = false;
         if let Ok(JobWait::Exited(result)) = &answer {
             remember(&self.results, id, result);
+            let mut started = self.started.lock();
+            files = started
+                .get(&id)
+                .is_some_and(|job| job.files.get().is_some());
+            if !files {
+                started.remove(&id);
+            }
         }
-        let mut started = self.started.lock();
-        let written = started
-            .get(&id)
-            .is_some_and(|job| job.files.get().is_some());
-        let finished = started.remove(&id).filter(|_| written);
-        drop(started);
-        let files = finished
-            .and_then(|job| Arc::into_inner(job.files))
-            .and_then(OnceLock::into_inner)
-            .map(|files| {
-                let files = files?.into_iter().map(|(name, file)| {
-                    let ReturnedFile { written, bytes, .. } = file;
-                    (name, FinishedFile { written, bytes })
-                });
-                Ok(files.collect())
-            });
         Settled { id, answer, files }
     }
 }
 
+fn lacking(what: &str, part: &str) -> std::io::Error {
+    std::io::Error::other(format!("{what} came without its {part}"))
+}
+
+fn unserved(cause: String) -> JobRefusal {
+    dekopon_core::warn_event!(
+        event: "shell_job_request_unserved",
+        class: "unserved",
+        error = cause
+    );
+    JobRefusal::Unserved
+}
+
+struct Remote {
+    completion: JobCompletion,
+    files: Option<Weak<ReturnedFiles>>,
+}
+
 pub(super) struct RemoteJobs {
     control: Arc<Control>,
-    background: bool,
     tree: TreeContext,
-    definitions: Definitions,
-    started: Mutex<BTreeMap<JobId, (JobCompletion, Weak<ReturnedFiles>)>>,
+    started: Mutex<BTreeMap<JobId, Remote>>,
     results: Mutex<BTreeMap<JobId, Arc<JobResult>>>,
 }
 
 impl RemoteJobs {
-    pub(super) fn new(
-        control: Arc<Control>,
-        background: bool,
-        tree: TreeContext,
-        definitions: Definitions,
-    ) -> Self {
+    pub(super) fn new(control: Arc<Control>, tree: TreeContext) -> Self {
         Self {
             control,
-            background,
             tree,
-            definitions,
             started: Mutex::new("shell.script_process.started", BTreeMap::new()),
             results: Mutex::new("shell.script_process.results", BTreeMap::new()),
         }
     }
 
-    fn ask<T: DeserializeOwned>(&self, ask: &Ask, spool: Option<&File>) -> Result<T, JobRefusal> {
-        let unserved = |cause: String| {
-            dekopon_core::warn_event!(
-                event: "shell_job_request_unserved",
-                class: "unserved",
-                error = cause
-            );
-            JobRefusal::Unserved
-        };
-        let (file, bytes) = written(ask).map_err(|error| unserved(error_chain(&error)))?;
+    fn ask<T: DeserializeOwned>(
+        &self,
+        ask: &Ask,
+        attached: Option<&File>,
+    ) -> Result<T, JobRefusal> {
+        self.stored(ask, attached)?
+            .read()
+            .map_err(|error| unserved(error_chain(&error)))
+    }
+
+    fn stored(&self, ask: &Ask, attached: Option<&File>) -> Result<Stored, JobRefusal> {
+        let asked = Stored::of(ask).map_err(|error| unserved(error_chain(&error)))?;
         let maximum = self.tree.limits().max_value_bytes;
-        if bytes > most_bytes(maximum) {
+        if asked.bytes > most_bytes(maximum) {
             return Err(LimitExceeded::ValueBytes { maximum }.into());
         }
-        match self.control.jobs(bytes, &file, spool) {
-            Ok((Served::File { bytes }, Some(answer))) => {
-                read(File::from(answer), bytes).map_err(|error| unserved(error_chain(&error)))
-            }
+        match self.control.jobs(&asked, attached) {
+            Ok((Served::File { bytes }, Some(answer))) => Ok(Stored::received((bytes, answer))),
             Ok((Served::File { .. }, None)) => Err(unserved("the answer had no file".to_owned())),
             Ok((Served::Limit(limit), _)) => Err(limit.into()),
             Ok((Served::Failed(cause), _)) => Err(unserved(cause)),
@@ -318,10 +275,15 @@ impl RemoteJobs {
 
     fn settle(&self, settled: Settled) -> Result<JobWait, JobRefusal> {
         let Settled { id, answer, files } = settled;
-        let started = self.started.lock().get(&id).cloned();
+        let started = self.started.lock().get_mut(&id).map(|job| {
+            // Two stages can wait for one job, and the gateway hands its files over once.
+            let held = if files { job.files.take() } else { None };
+            (job.completion.clone(), held)
+        });
         if let Some((completion, held)) = started {
-            if let (Some(files), Some(held)) = (files, held.upgrade()) {
-                held.get_or_init(|| self.charged(files?));
+            if let Some(held) = held.and_then(|held| held.upgrade()) {
+                let stored = self.stored(&Ask::Files(id), None)?;
+                held.get_or_init(|| stored);
             }
             if let Ok(JobWait::Exited(result)) = &answer {
                 completion.publish(result);
@@ -332,47 +294,21 @@ impl RemoteJobs {
         }
         answer
     }
-
-    fn charged(&self, files: BTreeMap<String, FinishedFile>) -> Result<Files, LimitExceeded> {
-        let charged = files.into_iter().map(|(name, file)| {
-            let charge = self.tree.retain(file.bytes.held())?;
-            let FinishedFile { written, bytes } = file;
-            let file = ReturnedFile {
-                written,
-                bytes,
-                charge,
-            };
-            Ok((name, file))
-        });
-        charged.collect()
-    }
 }
 
 impl JobControl for RemoteJobs {
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal> {
-        if !self.background {
-            return Err(JobRefusal::Full { maximum: 0 });
-        }
-        let functions = seed
-            .scope
-            .functions
-            .iter()
-            .map(|(name, body)| Some((name.clone(), self.definitions.function_number(body)?)))
-            .collect::<Option<_>>();
-        let statement = self.definitions.job_number(&seed.statement);
-        let (Some(functions), Some(statement)) = (functions, statement) else {
-            return Err(JobRefusal::Unserved);
-        };
         let ask = Ask::Start {
-            statement,
             text: seed.text,
-            functions,
-            variables: seed.scope.variables,
+            part: seed.part,
+            variables: seed.variables.bytes,
         };
-        let id = self.ask::<Result<JobId, JobRefusal>>(&ask, None)??;
-        self.started
-            .lock()
-            .insert(id, (seed.completion, seed.scope.files));
+        let id = self.ask::<Result<JobId, JobRefusal>>(&ask, Some(&seed.variables.file))??;
+        let job = Remote {
+            completion: seed.completion,
+            files: Some(seed.files),
+        };
+        self.started.lock().insert(id, job);
         Ok(id)
     }
 

@@ -1,17 +1,16 @@
-#![allow(
-    clippy::disallowed_methods,
-    reason = "tests spawn, sleep and join freely; production sites carry their own expectation"
-)]
 use std::{
-    process::{Command, Stdio},
+    process::Command,
     time::{Duration, Instant},
 };
 
 use dekopon_process::{CancelSignal, ExitCode, Limits, TreeContext};
-use dekopon_shell::{
+use dekopon_test_support::assert_child_test_passed;
+
+use super::expansion_budget_tests::spawn_piped;
+use crate::{
     CapabilityCallResult, CapabilityInvoker, CommandProposal, ScriptOutcome, Streams,
+    in_place::Interpreter,
 };
-use dekopon_test_support::{assert_child_test_passed, run_here};
 
 const ROW: &str = "DEKOPON_TEST_LONG_MATCH";
 const LINE: usize = 131_000;
@@ -68,12 +67,6 @@ fn absent() -> String {
         .join("\n")
 }
 
-fn shell_threads() -> dekopon_process::ShellThreads {
-    let _already_set =
-        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
-    dekopon_test_support::shell_threads()
-}
-
 struct Stoppable(CancelSignal);
 
 impl CapabilityInvoker for Stoppable {
@@ -104,7 +97,7 @@ fn run(timeout: Duration, script: &str, stop_after: Option<Duration>) -> ScriptO
             });
         }
         // The gateway would kill a script's own process; here only the match's own checks end it.
-        run_here(script, limits, shell_threads(), &Stoppable(stopped))
+        Interpreter::new(limits, crate::test_threads()).run(script, &Stoppable(stopped))
     })
 }
 
@@ -119,13 +112,13 @@ fn each_row_in_a_killable_process(test: &str, rows: &[Row], check: fn(&str)) {
     }
     for (name, _) in rows {
         let started = Instant::now();
-        let mut child = Command::new(std::env::current_exe().expect("locate the test executable"))
-            .args(["--exact", test])
-            .env(ROW, name)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start the child test");
+        let program = std::env::current_exe().expect("locate the test executable");
+        let test = format!("interp::long_match_tests::{test}");
+        let mut child = spawn_piped(
+            Command::new(program)
+                .args(["--exact", &test])
+                .env(ROW, name),
+        );
         while child.try_wait().expect("inspect the child test").is_none() {
             if started.elapsed() >= ENDS_WITHIN {
                 child.kill().expect("kill the child test");

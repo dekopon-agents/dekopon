@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 use crate::{
-    CapabilityCallResult, CapabilityInvoker, RunCall, RunResult, ScriptOutcome, Streams,
+    CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed, RunCall, RunResult,
+    ScriptOutcome, SeedOutcome, Streams,
     builtins::{BuiltinContext, CommandFailure, CommandResult, FatalError},
     interp::{
         fatal_message, stopped_call,
@@ -35,7 +36,7 @@ use crate::{
             relay::{Replay, TraceEvent},
         },
     },
-    job::ScriptJobs,
+    job::{JobPart, ScriptJobs, Stored},
     jq_worker,
     limits::{Audience, Budget, OutputBuffer, Printed},
     question,
@@ -70,7 +71,7 @@ pub(crate) enum ProcessError {
 #[derive(Deserialize, Serialize)]
 struct Start {
     script: String,
-    prev: Option<String>,
+    work: Work,
     audience: Audience,
     limits: Limits,
     tree_limits: Limits,
@@ -80,11 +81,38 @@ struct Start {
     shell_threads: u32,
     tool_output: Option<Strategy>,
     executable: PathBuf,
+}
+
+#[derive(Deserialize, Serialize)]
+enum Work {
+    Script {
+        prev: Option<String>,
+        surface: Surface,
+    },
+    // Its file of variables comes with it, and its surface once it has read them.
+    Job {
+        part: JobPart,
+        variables: u64,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+struct Surface {
     participant: Option<String>,
     granted: Vec<String>,
     command_words: Vec<String>,
     local_progress: bool,
-    background: bool,
+}
+
+impl Surface {
+    fn of(invoker: &dyn CapabilityInvoker) -> Self {
+        Self {
+            participant: invoker.participant_handle().map(str::to_owned),
+            granted: invoker.granted(),
+            command_words: invoker.command_words(),
+            local_progress: invoker.has_local_progress(),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -95,6 +123,11 @@ enum ToProcess {
 
 #[derive(Deserialize, Serialize)]
 enum Message {
+    Copied,
+    HandBack {
+        assets: Vec<u64>,
+        files: Option<u64>,
+    },
     Trace(TraceEvent),
     Print(Printed),
     Run {
@@ -374,6 +407,12 @@ enum Commanded {
     Served(jobs::Served, Option<File>),
 }
 
+#[derive(Default)]
+struct Returned {
+    assets: Vec<u64>,
+    files: Option<Stored>,
+}
+
 struct Connection {
     control: DescriptorStream,
     link: ProcessLink,
@@ -393,32 +432,32 @@ struct Host<'env> {
     desk: &'env jobs::Desk<'env>,
 }
 
-impl<'env> Host<'env> {
-    async fn stopped(self) -> LimitExceeded {
-        tokio::select! {
-            () = self.tree.cancelled() => {}
-            () = tokio::time::sleep(self.tree.remaining()) => {}
-        }
-        self.tree
-            .check_active()
-            .err()
-            .unwrap_or(LimitExceeded::Deadline {
-                timeout_ms: self.tree.limits().timeout.as_millis(),
-            })
+async fn stopped(tree: &TreeContext) -> LimitExceeded {
+    tokio::select! {
+        () = tree.cancelled() => {}
+        () = tokio::time::sleep(tree.remaining()) => {}
     }
+    tree.check_active()
+        .err()
+        .unwrap_or(LimitExceeded::Deadline {
+            timeout_ms: tree.limits().timeout.as_millis(),
+        })
+}
 
+impl<'env> Host<'env> {
     async fn serve<'scope>(
         self,
         scope: &'scope Scope<'scope, 'env>,
         connection: &mut Connection,
         output: &mut OutputBuffer,
         replay: &mut Replay,
+        returned: &mut Returned,
     ) -> End {
         let mut loans = match Loans::new(self.tree) {
             Ok(loans) => loans,
             Err(limit) => return End::Stopped(limit),
         };
-        let stopped = self.stopped();
+        let stopped = stopped(self.tree);
         let grace = tokio::time::sleep(Duration::MAX);
         tokio::pin!(stopped, grace);
         let mut limit = None;
@@ -467,6 +506,15 @@ impl<'env> Host<'env> {
             };
             let mut descriptors = descriptors.drain(..);
             let (span, asked, answer) = match message {
+                Message::Copied => return End::Unreadable("it asked to start twice".to_owned()),
+                Message::HandBack { assets, files } => {
+                    if let Some(socket) = descriptors.next() {
+                        returned.assets = assets;
+                        returned.files = files.zip(descriptors.next()).map(Stored::received);
+                        self.answer(socket, &(), None).await;
+                    }
+                    continue;
+                }
                 Message::Trace(event) => {
                     replay.apply(event);
                     continue;
@@ -538,11 +586,9 @@ impl<'env> Host<'env> {
                     else {
                         return End::Unreadable("a job request came without its file".to_owned());
                     };
-                    let request = jobs::Request {
-                        bytes,
-                        file: File::from(file),
-                        spool: descriptors.next().map(File::from),
-                    };
+                    let asked = Stored::received((bytes, file));
+                    let attached = descriptors.next().map(File::from);
+                    let request = jobs::Request { asked, attached };
                     (span, Asked::Jobs { request }, answer)
                 }
             };
@@ -797,40 +843,79 @@ fn sent(answered: Result<(), ProtocolError>) {
 
 pub(crate) struct Script<'a> {
     pub(crate) text: &'a str,
-    pub(crate) prev: Option<&'a str>,
     pub(crate) invoker: &'a dyn CapabilityInvoker,
     pub(crate) budget: Budget,
-    pub(crate) background: bool,
+}
+
+fn start(
+    script: &str,
+    work: Work,
+    limits: Limits,
+    audience: Audience,
+    tree: &TreeContext,
+) -> Result<Start, ProcessError> {
+    Ok(Start {
+        script: script.to_owned(),
+        work,
+        audience,
+        limits,
+        tree_limits: *tree.limits(),
+        remaining: tree.remaining(),
+        calls_used: tree.calls().used(),
+        calls_maximum: tree.calls().maximum(),
+        shell_threads: tree.shell_threads().maximum(),
+        tool_output: tree.tool_output.as_deref().cloned(),
+        executable: jq_worker::executable()
+            .cloned()
+            .ok_or(ProcessError::NoExecutable)?,
+    })
+}
+
+fn connect(
+    start: &Start,
+    attached: Option<OwnedFd>,
+    tree: &TreeContext,
+) -> Result<Connection, ProcessError> {
+    let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
+    let link = linked(&ours)?;
+    let process = ScriptProcess::spawn(theirs)?;
+    let sent: Vec<_> = attached.into_iter().collect();
+    let control = tree.shell_threads().runtime().block_on(async {
+        let descriptors: Vec<_> = sent.iter().map(|fd| fd.as_fd()).collect();
+        let mut control = framed(ours).map_err(|error| unstarted(&error))?;
+        control
+            .write_frame(start, &descriptors, to_process())
+            .await
+            .map_err(|error| unstarted(&error))?;
+        Ok(control)
+    })?;
+    Ok(Connection {
+        control,
+        link,
+        process: Some(process),
+        sent,
+    })
 }
 
 impl Script<'_> {
-    fn start(&self, tree: &TreeContext) -> Result<Start, ProcessError> {
-        Ok(Start {
-            script: self.text.to_owned(),
-            prev: self.prev.map(str::to_owned),
-            audience: self.budget.audience,
-            limits: self.budget.limits,
-            tree_limits: *tree.limits(),
-            remaining: tree.remaining(),
-            calls_used: tree.calls().used(),
-            calls_maximum: tree.calls().maximum(),
-            shell_threads: tree.shell_threads().maximum(),
-            tool_output: tree.tool_output.as_deref().cloned(),
-            executable: jq_worker::executable()
-                .cloned()
-                .ok_or(ProcessError::NoExecutable)?,
-            participant: self.invoker.participant_handle().map(str::to_owned),
-            granted: self.invoker.granted(),
-            command_words: self.invoker.command_words(),
-            local_progress: self.invoker.has_local_progress(),
-            background: self.background,
-        })
+    fn start(&self, prev: Option<&str>, tree: &TreeContext) -> Result<Start, ProcessError> {
+        let work = Work::Script {
+            prev: prev.map(str::to_owned),
+            surface: Surface::of(self.invoker),
+        };
+        start(
+            self.text,
+            work,
+            self.budget.limits,
+            self.budget.audience,
+            tree,
+        )
     }
 
-    pub(crate) fn run(self) -> ScriptOutcome {
+    pub(crate) fn run(self, prev: Option<&str>) -> ScriptOutcome {
         let tree = self.budget.tree().clone();
         let calls_before = tree.calls().used();
-        let (mut output, exit_code) = self.in_a_process();
+        let (mut output, exit_code) = self.in_a_process(prev, None);
         ScriptOutcome {
             output: output.render(),
             truncated: output.is_truncated(),
@@ -841,27 +926,19 @@ impl Script<'_> {
         }
     }
 
-    fn in_a_process(self) -> (OutputBuffer, ExitCode) {
-        self.supervised(|start, tree| {
-            let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
-            let link = linked(&ours)?;
-            let process = ScriptProcess::spawn(theirs)?;
-            let control = tree.shell_threads().runtime().block_on(async {
-                let mut control = framed(ours).map_err(|error| unstarted(&error))?;
-                control
-                    .write_frame(&start, &[], to_process())
-                    .await
-                    .map_err(|error| unstarted(&error))?;
-                Ok(control)
-            })?;
-            tree.process = Some(link.clone());
-            Ok(Connection {
-                control,
-                link,
-                process: Some(process),
-                sent: Vec::new(),
-            })
-        })
+    pub(crate) fn in_a_process(
+        self,
+        prev: Option<&str>,
+        stdin: Option<UnixStream>,
+    ) -> (OutputBuffer, ExitCode) {
+        let mut output = self.budget.output();
+        let (exit_code, _) = self.supervised(&mut output, |script, tree| {
+            let start = script.start(prev, tree)?;
+            let connection = connect(&start, stdin.map(OwnedFd::from), tree)?;
+            tree.process = Some(connection.link.clone());
+            Ok(connection)
+        });
+        (output, exit_code)
     }
 
     pub(crate) fn joining(
@@ -869,7 +946,9 @@ impl Script<'_> {
         process: &ProcessLink,
         stdin: Option<UnixStream>,
     ) -> (OutputBuffer, ExitCode) {
-        self.supervised(|start, tree| {
+        let mut output = self.budget.output();
+        let (exit_code, _) = self.supervised(&mut output, |script, tree| {
+            let start = script.start(None, tree)?;
             let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
             let link = linked(&ours)?;
             let sent: Vec<_> = std::iter::once(theirs)
@@ -890,27 +969,25 @@ impl Script<'_> {
                 process: None,
                 sent,
             })
-        })
+        });
+        (output, exit_code)
     }
 
     fn supervised(
         self,
-        connect: impl FnOnce(Start, &mut TreeContext) -> Result<Connection, ProcessError>,
-    ) -> (OutputBuffer, ExitCode) {
+        output: &mut OutputBuffer,
+        connect: impl FnOnce(&Self, &mut TreeContext) -> Result<Connection, ProcessError>,
+    ) -> (ExitCode, Returned) {
         let (over, signal) = CancelSignal::pair();
         let mut tree = self.budget.tree().clone().with_parent_cancel(signal);
         let connected = tree
             .check_active()
             .map_err(FatalError::Limit)
-            .and_then(|()| {
-                self.start(&tree)
-                    .and_then(|start| connect(start, &mut tree))
-                    .map_err(FatalError::Process)
-            });
+            .and_then(|()| connect(&self, &mut tree).map_err(FatalError::Process));
         let stopped_calls = dekopon_concurrency::Mutex::new("shell.stopped_calls", Vec::new());
-        let desk = jobs::Desk::new(self.text, self.background);
-        let mut output = self.budget.output();
+        let desk = jobs::Desk::new(self.text);
         let mut replay = Replay::default();
+        let mut returned = Returned::default();
         let host = Host {
             invoker: self.invoker,
             limits: self.budget.limits,
@@ -928,8 +1005,9 @@ impl Script<'_> {
                 let end = tree.shell_threads().runtime().block_on(host.serve(
                     scope,
                     &mut connection,
-                    &mut output,
+                    output,
                     &mut replay,
+                    &mut returned,
                 ));
                 let status = match &mut connection.process {
                     Some(process) => process.end(),
@@ -952,7 +1030,134 @@ impl Script<'_> {
             }
         };
         output.finish();
-        (output, exit_code)
+        (exit_code, returned)
+    }
+}
+
+// A process that has its copy of the variables and waits to be told to run. Dropping it ends it.
+pub struct StartedSeed {
+    connection: Connection,
+    copied: OwnedFd,
+    seed: JobSeed,
+    limits: Limits,
+}
+
+impl StartedSeed {
+    pub(crate) fn new(
+        seed: JobSeed,
+        limits: Limits,
+        tree: &TreeContext,
+    ) -> Result<Self, JobRefusal> {
+        let JobSeed {
+            part, variables, ..
+        } = &seed;
+        let work = Work::Job {
+            part: part.clone(),
+            variables: variables.bytes,
+        };
+        let connected =
+            start(&seed.script, work, limits, Audience::Model, tree).and_then(|start| {
+                let file = variables
+                    .file
+                    .try_clone()
+                    .map_err(|error| unstarted(&error))?;
+                connect(&start, Some(file.into()), tree)
+            });
+        let refused = |fatal: &FatalError| {
+            dekopon_core::warn_event!(
+                event: "shell_job_uncopied",
+                class: fatal_outcome(fatal),
+                error = fatal_message(fatal)
+            );
+            JobRefusal::Uncopied
+        };
+        let mut connection = connected.map_err(|error| refused(&FatalError::Process(error)))?;
+        let starter = seed.tree();
+        let received = starter.shell_threads().runtime().block_on(async {
+            tokio::select! {
+                received = connection
+                    .control
+                    .read_frame_when_ready::<Message>(FrameLimits::default()) => Ok(received),
+                limit = stopped(starter) => Err(limit),
+            }
+        })?;
+        let end = match received {
+            Ok((Message::Copied, sockets)) => match sockets.into_iter().next() {
+                Some(copied) => {
+                    connection.sent.clear();
+                    return Ok(Self {
+                        connection,
+                        copied,
+                        seed,
+                        limits,
+                    });
+                }
+                None => End::Unreadable("it came without its socket".to_owned()),
+            },
+            Ok(_) => End::Unreadable("it spoke before it had its copy".to_owned()),
+            Err(ProtocolError::Io { .. }) => End::Gone,
+            Err(error) => End::Unreadable(error_chain(&error)),
+        };
+        let status = match &mut connection.process {
+            Some(process) => process.end(),
+            None => Ok(None),
+        };
+        Err(match concluded(end, status) {
+            Ok(_exit) => JobRefusal::Uncopied,
+            Err(fatal) => refused(&fatal),
+        })
+    }
+
+    #[must_use]
+    pub const fn seed(&self) -> &JobSeed {
+        &self.seed
+    }
+
+    #[must_use]
+    pub fn run(self, invoker: &dyn CapabilityInvoker, tree: &TreeContext) -> SeedOutcome {
+        let Self {
+            connection,
+            copied,
+            seed,
+            limits,
+        } = self;
+        let JobSeed {
+            progress,
+            script: text,
+            files: wanted,
+            variables,
+            ..
+        } = seed;
+        // The process has read them, and an open file keeps its space on the disk.
+        drop(variables);
+        let mut output = OutputBuffer::for_job(&limits, progress);
+        let script = Script {
+            text: &text,
+            invoker,
+            budget: Budget::start_tree(limits, tree.clone()),
+        };
+        let (exit_code, Returned { assets, files }) =
+            script.supervised(&mut output, |script, tree| {
+                // Never its starter's process, which it outlives.
+                tree.process = Some(connection.link.clone());
+                let surface = Reply {
+                    stop: tree.check_active().err(),
+                    value: Surface::of(script.invoker),
+                };
+                tree.shell_threads()
+                    .runtime()
+                    .block_on(reply(copied, &surface, None))
+                    .map_err(|error| unstarted(&error))?;
+                Ok(connection)
+            });
+        if let (Some(stored), Some(held)) = (files, wanted.upgrade()) {
+            held.get_or_init(|| stored);
+        }
+        SeedOutcome {
+            assets,
+            exit_code,
+            output,
+        }
     }
 }
 

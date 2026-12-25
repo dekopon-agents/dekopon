@@ -39,6 +39,7 @@ fn local_assignment_and_restore_keep_snapshot_globals_shared() {
     let limits = Limits::default();
     let invoker = NoCalls;
     let mut parent = Evaluator {
+        script: Arc::default(),
         nesting: super::nesting::Nesting::root(),
         invoker: &invoker,
         budget: Budget::start_tree(
