@@ -1,11 +1,7 @@
 use crate::interp::telemetry::StageObservation;
+use dekopon_process::LimitExceeded;
 use dekopon_process::pipe::{PipeReader, ReadOutcome};
-use dekopon_process::{ExitCode, LimitExceeded, ThreadName};
-use std::{
-    io::{self, Read as _, Write as _},
-    sync::mpsc::{RecvTimeoutError, sync_channel},
-    time::Duration,
-};
+use std::io::{self, Read};
 
 use clap::{Arg, ArgAction, Command as ClapCommand};
 use jaq_core::{
@@ -21,10 +17,7 @@ use jaq_json::{Num, Rc, Val};
 use serde_json::Value;
 
 use super::{CommandFailure, files, named_files, parse_flags};
-use crate::{
-    jq_worker::{WorkerChild, executable},
-    limits::Budget,
-};
+use crate::limits::Budget;
 
 const HOST_REACHING_FILTERS: &[&str] = &["env", "now"];
 
@@ -65,15 +58,6 @@ impl Options {
     pub(crate) fn reads_input(&self) -> bool {
         !self.null_input
     }
-}
-
-fn request_header(opts: &mut Options) -> Result<Vec<u8>, CommandFailure> {
-    let header =
-        serde_json::to_vec(&(&opts.filter, opts.slurp && !opts.null_input, &opts.bindings))
-            .map_err(|error| CommandFailure::failed(format!("jq: worker request: {error}")))?;
-    drop(std::mem::take(&mut opts.bindings));
-    drop(std::mem::take(&mut opts.filter));
-    Ok(header)
 }
 
 pub(crate) fn options(arguments: &[String]) -> Result<(Options, Vec<String>), CommandFailure> {
@@ -133,262 +117,72 @@ pub(crate) fn options(arguments: &[String]) -> Result<(Options, Vec<String>), Co
     ))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0:?}")]
+struct Stopped(LimitExceeded);
+
+fn stopped(limit: LimitExceeded) -> io::Error {
+    io::Error::other(Stopped(limit))
+}
+
+struct Input<'a> {
+    reader: &'a mut PipeReader<StageObservation>,
+    budget: Budget,
+    chunk: io::Cursor<Vec<u8>>,
+}
+
+impl Read for Input<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let read = self.chunk.read(buffer)?;
+            if read > 0 || buffer.is_empty() {
+                return Ok(read);
+            }
+            match self.reader.read(self.budget.tree()).map_err(stopped)? {
+                ReadOutcome::Bytes(chunk) => {
+                    self.budget.charge_step().map_err(stopped)?;
+                    self.chunk = io::Cursor::new(chunk);
+                }
+                ReadOutcome::End => return Ok(0),
+            }
+        }
+    }
+}
+
+fn unread(error: serde_json::Error) -> CommandFailure {
+    match io::Error::from(error).downcast() {
+        Ok(Stopped(limit)) => limit.into(),
+        Err(error) => CommandFailure::usage(format!("jq: invalid JSON input: {error}")),
+    }
+}
+
 pub(crate) fn stream(
     opts: Options,
     reader: &mut PipeReader<StageObservation>,
     budget: &mut Budget,
-
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<(), CommandFailure> {
-    evaluate(opts, reader, budget, emit)
-}
-
-enum ReadOutput {
-    Bytes(Vec<u8>),
-    Done,
-    Failed(io::Error),
-}
-
-const CHUNK_BYTES: usize = 8 * 1024;
-
-fn read_outputs(mut stdout: impl io::Read, sender: &std::sync::mpsc::SyncSender<ReadOutput>) {
-    let mut chunk = [0; CHUNK_BYTES];
-    let end = loop {
-        match stdout.read(&mut chunk) {
-            Ok(0) => break ReadOutput::Done,
-            Ok(count) => {
-                if sender
-                    .send(ReadOutput::Bytes(chunk[..count].to_vec()))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => break ReadOutput::Failed(error),
-        }
-    };
-    let _sent = sender.send(end);
-}
-
-fn collect(
-    receiver: &std::sync::mpsc::Receiver<ReadOutput>,
-    budget: &mut Budget,
-
-    raw: bool,
-    emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
-) -> Result<bool, CommandFailure> {
-    let mut line = Vec::new();
-    loop {
-        let wait = budget
-            .remaining()
-            .min(Duration::from_secs(1))
-            .max(Duration::from_millis(1));
-        match receiver.recv_timeout(wait) {
-            Ok(ReadOutput::Bytes(bytes)) => {
-                for part in bytes.split_inclusive(|byte| *byte == b'\n') {
-                    let text = part.strip_suffix(b"\n").unwrap_or(part);
-                    line.extend_from_slice(text);
-                    if text.len() == part.len() {
-                        continue;
-                    }
-                    budget.charge_step()?;
-                    let mut result = std::mem::take(&mut line);
-                    if raw && result.starts_with(b"\"") {
-                        result = serde_json::from_slice::<String>(&result)
-                            .map_err(|error| {
-                                CommandFailure::failed(format!(
-                                    "jq: invalid worker output: {error}"
-                                ))
-                            })?
-                            .into_bytes();
-                    }
-                    if !emit(&result)? || !emit(b"\n")? {
-                        return Ok(false);
-                    }
-                }
-            }
-            Ok(ReadOutput::Failed(error)) => {
-                return Err(CommandFailure::failed(format!(
-                    "jq: could not read worker output: {error}"
-                )));
-            }
-            Ok(ReadOutput::Done) if !line.is_empty() => {
-                return Err(CommandFailure::failed(
-                    "jq: invalid worker output: it stopped in the middle of a result",
-                ));
-            }
-            Ok(ReadOutput::Done) => {
-                if budget.tree().is_cancelled() {
-                    return Err(LimitExceeded::Cancelled.into());
-                }
-                budget.check_deadline()?;
-                return Ok(true);
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(CommandFailure::failed("jq: worker output reader stopped"));
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if budget.tree().is_cancelled() {
-                    return Err(LimitExceeded::Cancelled.into());
-                }
-                budget.check_deadline()?;
-            }
-        }
-    }
-}
-
-fn worker_status(status: std::process::ExitStatus, stderr: &str) -> CommandFailure {
-    CommandFailure::Status {
-        message: format!("jq: worker exited {status}: {stderr}"),
-        status: if status.code() == Some(2) {
-            ExitCode::SYNTAX
-        } else {
-            ExitCode::FAILURE
-        },
-    }
-}
-
-const STDERR_BYTES: u64 = 4096;
-
-const WRITER_THREAD: ThreadName = ThreadName::new("jq-write");
-const ERRORS_THREAD: ThreadName = ThreadName::new("jq-err");
-const READER_THREAD: ThreadName = ThreadName::new("jq-read");
-
-fn evaluate(
-    mut opts: Options,
-    input: &mut PipeReader<StageObservation>,
-    budget: &mut Budget,
-
-    emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
-) -> Result<(), CommandFailure> {
-    let [writer_permit, errors_permit, reader_permit] = budget.tree().shell_threads().reserve()?;
-    let header = request_header(&mut opts)?;
-    let path =
-        executable().ok_or_else(|| CommandFailure::failed("jq: no worker executable supplied"))?;
-    let mut child = WorkerChild::spawn(path)
-        .map_err(|error| CommandFailure::failed(format!("jq: could not start worker: {error}")))?;
-    let stdin = child
-        .0
-        .stdin
-        .take()
-        .ok_or_else(|| CommandFailure::failed("jq: worker stdin missing"))?;
-    let stdout = child
-        .0
-        .stdout
-        .take()
-        .ok_or_else(|| CommandFailure::failed("jq: worker stdout missing"))?;
-    let stderr = child
-        .0
-        .stderr
-        .take()
-        .ok_or_else(|| CommandFailure::failed("jq: worker stderr missing"))?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "owner: evaluate, which joins the worker's writer, stderr and reader threads; bound: their three ShellThreads permits"
-    )]
-    std::thread::scope(|scope| {
-        let mut input_budget = budget.fork();
-        let writer = writer_permit
-            .spawn(
-                scope,
-                WRITER_THREAD,
-                move || -> Result<(), CommandFailure> {
-                    let mut stdin = io::BufWriter::new(stdin);
-                    stdin.write_all(&header).map_err(input_error)?;
-                    stdin.write_all(b"\n").map_err(input_error)?;
-                    if opts.null_input {
-                        stdin.write_all(b"null\n").map_err(input_error)?;
-                        stdin.flush().map_err(input_error)?;
-                        return Ok(());
-                    }
-                    while let ReadOutcome::Bytes(chunk) = input.read(input_budget.tree())? {
-                        stdin.write_all(&chunk).map_err(input_error)?;
-                        stdin.flush().map_err(input_error)?;
-                        input_budget.charge_step()?;
-                    }
-                    stdin.flush().map_err(input_error)
-                },
-            )
-            .map_err(unstarted)?;
-        let errors = errors_permit
-            .spawn(scope, ERRORS_THREAD, move || {
-                let mut stderr = stderr;
-                let mut excerpt = String::new();
-                let _excerpt_result = stderr
-                    .by_ref()
-                    .take(STDERR_BYTES)
-                    .read_to_string(&mut excerpt);
-                let _drain_result = io::copy(&mut stderr, &mut io::sink());
-                excerpt
-            })
-            .map_err(unstarted)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "owner: jq output reader; bound: zero-slot rendezvous with the turn-budgeted collector, unsupported by Tokio"
-        )]
-        let (sender, receiver) = sync_channel(0);
-        let reader = reader_permit
-            .spawn(scope, READER_THREAD, move || read_outputs(stdout, &sender))
-            .map_err(unstarted)?;
-        let result = collect(&receiver, budget, opts.raw, emit);
-        drop(receiver);
-        if !matches!(result, Ok(true)) {
-            drop(child);
-            let _reader_result = reader.join();
-            let _writer_result = writer.join();
-            let _stderr_result = errors.join();
-            return result.map(|_| ());
-        }
-        let status = child.0.wait();
-        drop(child);
-        let read = reader.join();
-        let written = writer.join();
-        let stderr = errors.join().unwrap_or_default();
-        let status = status.map_err(|error| {
-            CommandFailure::failed(format!("jq: could not wait for worker: {error}"))
-        })?;
-        if !status.success() {
-            return Err(worker_status(status, &stderr));
-        }
-        if read.is_err() {
-            return Err(CommandFailure::failed("jq: worker output reader panicked"));
-        }
-        match written {
-            Ok(written) => written?,
-            Err(_) => return Err(CommandFailure::failed("jq: worker input writer panicked")),
-        }
-        result.map(|_| ())
+    let Options {
+        filter,
+        bindings,
+        raw,
+        null_input,
+        slurp,
+    } = opts;
+    let documents = serde_json::Deserializer::from_reader(Input {
+        reader,
+        budget: budget.fork(),
+        chunk: io::Cursor::default(),
     })
-}
+    .into_iter::<Val>();
+    let inputs: Box<dyn Iterator<Item = Result<Val, serde_json::Error>>> = if null_input {
+        Box::new(std::iter::once(Ok(Val::Null)))
+    } else if slurp {
+        Box::new(std::iter::once_with(|| documents.collect()))
+    } else {
+        Box::new(documents)
+    };
 
-fn unstarted(error: io::Error) -> CommandFailure {
-    CommandFailure::failed(format!("jq: could not start a worker thread: {error}"))
-}
-
-fn input_error(error: io::Error) -> CommandFailure {
-    CommandFailure::failed(format!("jq: could not send worker input: {error}"))
-}
-
-pub(crate) enum WorkerFailure {
-    InvalidInput(String),
-    Failed(String),
-}
-
-impl std::fmt::Display for WorkerFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidInput(message) | Self::Failed(message) => f.write_str(message),
-        }
-    }
-}
-
-pub(crate) fn run_filter(
-    filter: &str,
-    bindings: &[(String, String)],
-    inputs: impl Iterator<Item = Result<Val, serde_json::Error>>,
-    output: &mut impl io::Write,
-) -> Result<(), WorkerFailure> {
     let functions = jaq_core::funs()
         .chain(jaq_std::funs().filter(|(name, ..)| !HOST_REACHING_FILTERS.contains(name)))
         .chain(jaq_json::funs().map(|(name, arguments, run)| match name {
@@ -402,12 +196,12 @@ pub(crate) fn run_filter(
 
     let arena = Arena::default();
     let load = |code| Loader::new(definitions()).load(&arena, File { code, path: () });
-    let formatted = with_text_format(filter);
+    let formatted = with_text_format(&filter);
     let modules = load(&formatted)
         // The filter as it was written fails the same way, and its error quotes what was written.
-        .or_else(|_rewritten| load(filter))
+        .or_else(|_rewritten| load(&filter))
         .map_err(|errors| {
-            WorkerFailure::Failed(format!(
+            CommandFailure::failed(format!(
                 "jq: invalid filter: {}",
                 describe_load_errors(&errors)
             ))
@@ -421,16 +215,14 @@ pub(crate) fn run_filter(
         .with_global_vars(names.iter().map(String::as_str))
         .compile(modules)
         .map_err(|errors| {
-            WorkerFailure::Failed(format!(
+            CommandFailure::failed(format!(
                 "jq: invalid filter: {}",
                 describe_compile_errors(&errors)
             ))
         })?;
 
     for input in inputs {
-        let mut input = input.map_err(|error| {
-            WorkerFailure::InvalidInput(format!("jq: invalid JSON input: {error}"))
-        })?;
+        let mut input = input.map_err(unread)?;
         each_number(&mut input, keep_as_written);
         let context = Ctx::<data::JustLut<Val>>::new(
             &compiled.lut,
@@ -439,19 +231,22 @@ pub(crate) fn run_filter(
         for result in compiled.id.run((context, input)) {
             let produced = result
                 .map_err(describe_exception)
-                .map_err(WorkerFailure::Failed)?;
-            let value = convert(&produced, 0).map_err(WorkerFailure::Failed)?;
-            serde_json::to_writer(&mut *output, &value).map_err(|error| {
-                WorkerFailure::Failed(format!("jq: could not write output: {error}"))
-            })?;
-            output.write_all(b"\n").map_err(|error| {
-                WorkerFailure::Failed(format!("jq: could not write output: {error}"))
-            })?;
-            output.flush().map_err(|error| {
-                WorkerFailure::Failed(format!("jq: could not flush output: {error}"))
-            })?;
+                .map_err(CommandFailure::failed)?;
+            let value = convert(&produced, 0).map_err(CommandFailure::failed)?;
+            drop(produced);
+            let printed = match (raw, value) {
+                (true, Value::String(text)) => text.into_bytes(),
+                (_, value) => serde_json::to_vec(&value).map_err(|error| {
+                    CommandFailure::failed(format!("jq: could not write output: {error}"))
+                })?,
+            };
+            budget.charge_step()?;
+            if !emit(&printed)? || !emit(b"\n")? {
+                return Ok(());
+            }
         }
     }
+    budget.check_deadline()?;
     Ok(())
 }
 
@@ -670,57 +465,4 @@ fn describe_compile_errors<P>(errors: &[CompileErrors<'_, P>]) -> String {
         .map(|(symbol, undefined)| format!("undefined {} {symbol:?}", undefined.as_str()))
         .collect::<Vec<_>>()
         .join("; ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_request_header_keeps_the_last_of_repeated_bindings() {
-        let (mut opts, _) = options(
-            &[
-                "--arg", "s", "first", "--arg", "t", "two", "--arg", "s", "last", "$s",
-            ]
-            .map(str::to_owned),
-        )
-        .expect("valid bindings");
-        let expected = serde_json::to_vec(&("$s", false, [("t", "two"), ("s", "last")]))
-            .expect("expected header");
-        assert_eq!(request_header(&mut opts).expect("header"), expected);
-    }
-
-    fn collect_chunks(chunks: &[&[u8]]) -> Result<Vec<u8>, CommandFailure> {
-        let (sender, receiver) = sync_channel(chunks.len() + 1);
-        for chunk in chunks {
-            sender.send(ReadOutput::Bytes(chunk.to_vec())).unwrap();
-        }
-        sender.send(ReadOutput::Done).unwrap();
-        let mut budget = Budget::start(dekopon_process::Limits::default());
-        let mut output = Vec::new();
-        collect(&receiver, &mut budget, false, &mut |bytes| {
-            output.extend_from_slice(bytes);
-            Ok(true)
-        })
-        .map(|_| output)
-    }
-
-    #[test]
-    fn results_are_the_same_however_their_bytes_arrive() {
-        let whole: &[&[u8]] = &[b"[1,2]\n[3,4]\n"];
-        let split: &[&[u8]] = &[b"[1,", b"2]\n[3", b",4]", b"\n"];
-        for chunks in [whole, split] {
-            assert_eq!(collect_chunks(chunks).unwrap(), b"[1,2]\n[3,4]\n");
-        }
-    }
-
-    #[test]
-    fn a_result_cut_off_before_its_newline_is_an_error() {
-        assert_eq!(
-            collect_chunks(&[b"[1,2]\n", b"[3"]),
-            Err(CommandFailure::failed(
-                "jq: invalid worker output: it stopped in the middle of a result"
-            ))
-        );
-    }
 }

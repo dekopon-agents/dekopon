@@ -83,7 +83,6 @@ fn shell_entries_accumulate_in_order() {
         input: "cap --list".to_owned(),
         output: "gh.issue.list".to_owned(),
         exit_code: Some(0),
-        truncated: false,
     });
     app.start_shell("nope".to_owned());
     app.fail_shell(crate::ErrorReport::from_message(

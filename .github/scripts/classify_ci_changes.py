@@ -11,7 +11,7 @@ EVERYTHING = {".github/workflows/ci.yml", ".github/scripts/classify_ci_changes.p
 
 # Rust tests read these although they look like docs or the chart.
 READ_BY_RUST = re.compile(
-    r"examples/catalog/.+|charts/dekopon/values[^/]*\.yaml|(crates|examples/providers)/[^/]+/(src|tests|examples)/.+"
+    r"docs/authorization\.md|examples/catalog/.+|charts/dekopon/values[^/]*\.yaml|(crates|examples/providers)/[^/]+/(src|tests|examples)/.+"
 )
 NOT_RUST = re.compile(r"docs/.+|.+\.md|charts/dekopon/.+|LICENSE[^/]*")
 BUILD = re.compile(

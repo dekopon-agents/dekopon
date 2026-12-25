@@ -4,7 +4,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -18,11 +17,8 @@ thread_local! {
 struct StageRecord {
     pipeline: u64,
     index: usize,
-    started: Instant,
-    elapsed: Duration,
-    paused: bool,
     meter: Arc<StageMeter>,
-    last_span: Option<(tracing::Span, Duration)>,
+    last_span: Option<tracing::Span>,
     compound_span: Option<tracing::Span>,
 }
 
@@ -41,9 +37,6 @@ impl StageTrace {
             stages.push(StageRecord {
                 pipeline,
                 index,
-                started: Instant::now(),
-                elapsed: Duration::ZERO,
-                paused: false,
                 meter,
                 last_span: None,
                 compound_span: None,
@@ -51,45 +44,14 @@ impl StageTrace {
         });
         Self
     }
-
-    pub(crate) fn pause(&self) {
-        STAGES.with_borrow_mut(|stages| {
-            if let Some(stage) = stages.last_mut() {
-                stage.elapsed += stage.started.elapsed();
-                stage.paused = true;
-            }
-        });
-    }
-
-    pub(crate) fn resume(&self) {
-        STAGES.with_borrow_mut(|stages| {
-            if let Some(stage) = stages.last_mut() {
-                stage.started = Instant::now();
-                stage.paused = false;
-            }
-        });
-    }
 }
 
 impl Drop for StageTrace {
     fn drop(&mut self) {
         STAGES.with_borrow_mut(|stages| {
             let Some(record) = stages.pop() else { return };
-            if let Some(span) = record
-                .compound_span
-                .as_ref()
-                .or(record.last_span.as_ref().map(|(span, _)| span))
-            {
-                record_on(
-                    span,
-                    &record,
-                    record.elapsed
-                        + if record.paused {
-                            Duration::ZERO
-                        } else {
-                            record.started.elapsed()
-                        },
-                );
+            if let Some(span) = record.compound_span.as_ref().or(record.last_span.as_ref()) {
+                record_on(span, &record);
             }
         });
     }
@@ -99,7 +61,7 @@ pub(crate) fn next_pipeline() -> u64 {
     NEXT_PIPELINE.fetch_add(1, Ordering::Relaxed)
 }
 
-fn record_on(span: &tracing::Span, stage: &StageRecord, duration: Duration) {
+fn record_on(span: &tracing::Span, stage: &StageRecord) {
     span.record("shell.command.pipeline_id", stage.pipeline);
     span.record("shell.command.stage_index", stage.index);
     span.record(
@@ -109,10 +71,6 @@ fn record_on(span: &tracing::Span, stage: &StageRecord, duration: Duration) {
     span.record(
         "shell.command.stdout.bytes",
         stage.meter.output.load(Ordering::Relaxed),
-    );
-    span.record(
-        "shell.command.duration_ns",
-        duration.as_nanos().min(u64::MAX as u128) as u64,
     );
     span.record(
         "shell.command.close_reason",
@@ -135,13 +93,10 @@ pub(crate) fn record_compound_stage(span: &tracing::Span) {
 pub(crate) fn record_stage_command(span: &tracing::Span) {
     STAGES.with_borrow_mut(|stages| {
         if let Some(record) = stages.last_mut() {
-            let elapsed = record.elapsed + record.started.elapsed();
             if record.compound_span.is_some() {
-                record_on(span, record, elapsed);
-            } else if let Some((previous, finished)) =
-                record.last_span.replace((span.clone(), elapsed))
-            {
-                record_on(&previous, record, finished);
+                record_on(span, record);
+            } else if let Some(previous) = record.last_span.replace(span.clone()) {
+                record_on(&previous, record);
             }
         }
     });
@@ -258,7 +213,6 @@ fn labelled_command_span(
         shell.command.stage_index = tracing::field::Empty,
         shell.command.input.bytes = tracing::field::Empty,
         shell.command.stdout.bytes = tracing::field::Empty,
-        shell.command.duration_ns = tracing::field::Empty,
         shell.command.close_reason = tracing::field::Empty,
         outcome = tracing::field::Empty,
     )

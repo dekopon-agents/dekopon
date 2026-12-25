@@ -311,7 +311,6 @@ fn pipeline_stage_spans_share_an_id_count_bytes_and_inherit_the_script_span() {
     assert_eq!(consumer.field("shell.command.stdout.bytes"), Some("6"));
     for span in [producer, consumer] {
         assert_eq!(span.field("shell.command.close_reason"), Some("end"));
-        assert!(span.field("shell.command.duration_ns").is_some());
         assert!(span.parents.iter().any(|parent| parent == SCRIPT_SPAN));
     }
 }
@@ -379,25 +378,6 @@ fn compound_stage_records_its_outer_pipeline_boundary_not_its_inner_pipeline() {
             compound.field("shell.command.pipeline_id")
         );
     }
-}
-
-#[test]
-fn last_stage_duration_excludes_the_wait_to_join_a_slow_producer() {
-    let telemetry = capture("sleep 0.25 | echo done");
-    let producer = telemetry.command_spans("sleep")[0];
-    let consumer = telemetry.command_spans("echo")[0];
-    let duration = |span: &Captured| {
-        span.field("shell.command.duration_ns")
-            .expect("stage duration")
-            .parse::<u64>()
-            .expect("nanoseconds")
-    };
-    assert_eq!(telemetry.outcome.exit_code.get(), 0);
-    assert_eq!(consumer.field("shell.command.stdout.bytes"), Some("5"));
-    assert!(
-        duration(consumer) < duration(producer),
-        "{consumer:?}, {producer:?}"
-    );
 }
 
 #[test]

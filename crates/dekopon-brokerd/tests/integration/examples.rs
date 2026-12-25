@@ -471,11 +471,12 @@ fn copy_broker_example(root: &std::path::Path, name: &str) -> PathBuf {
     config
 }
 
-fn assert_broker_check_passes(name: &str, config: &std::path::Path) {
+fn assert_broker_check_passes(name: &str, config: &std::path::Path, options: &[&str]) {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
         .arg("check")
         .arg(config)
         .args(["--output", "json"])
+        .args(options)
         .env_clear()
         .output()
         .expect("run broker check");
@@ -493,7 +494,7 @@ fn copied_broker_examples_pass_check() {
 
     let temporary = tempfile::tempdir().expect("fixture root");
     let base = copy_broker_example(temporary.path(), "thread-reader");
-    assert_broker_check_passes("examples/thread-reader", &base);
+    assert_broker_check_passes("examples/thread-reader", &base, &[]);
 
     let base = read_file(&base)
         .replace("policiesPath: policies.cedar\n", "")
@@ -536,8 +537,68 @@ fn copied_broker_examples_pass_check() {
         ] {
             write_broker_fixture(&directory.join(file), &contents);
         }
-        assert_broker_check_passes(fragment, &directory);
+        assert_broker_check_passes(fragment, &directory, &[]);
     }
+}
+
+fn printed_login_blocks() -> [String; 3] {
+    let page = read_file(&repository_root().join("docs/authorization.md"));
+    let (_, section) = page
+        .split_once("\n## Give one agent a login\n")
+        .expect("the page has the section");
+    let mut rest = section.split("\n## ").next().expect("section text");
+    ["yaml", "yaml", "cedar"].map(|language| {
+        let (_, after) = rest
+            .split_once(&format!("\n   ```{language}\n"))
+            .expect("the section prints this block");
+        let (block, after) = after.split_once("\n   ```\n").expect("the block ends");
+        rest = after;
+        block
+            .lines()
+            .map(|line| format!("{}\n", line.strip_prefix("   ").unwrap_or(line)))
+            .collect()
+    })
+}
+
+#[test]
+fn the_login_section_works_as_printed() {
+    let [map, config, policy] = printed_login_blocks();
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let root = temporary.path().canonicalize().expect("canonical root");
+    let key = root.join("api-key");
+    write_broker_fixture(&key, "made-up-fixture-key\n");
+    assert!(map.contains("/path/to/api-key"), "{map}");
+    write_broker_fixture(
+        &root.join("secret-map.yaml"),
+        &map.replace("/path/to/api-key", key.to_str().expect("UTF-8 path")),
+    );
+    write_broker_fixture(&root.join("policies.cedar"), &policy);
+    std::fs::create_dir(root.join("providers")).expect("provider directory");
+    std::fs::copy(
+        provider_fixture("http-probe-provider.wasm"),
+        root.join("providers/http-probe-provider.wasm"),
+    )
+    .expect("copy the provider");
+    let own = format!(
+        r#"apiVersion: {}
+socketPath: broker.sock
+policiesPath: policies.cedar
+strict: true
+identities:
+  - uid: {}
+    principal: {GATEWAY}
+    actor: {{type: service, principal: {GATEWAY}}}
+    attestor: {{namespaces: ["drn:tel:number:*:*"]}}
+principals:
+  you:
+    subjects: ["drn:tel:number::15550000001"]
+{config}"#,
+        dekopon_brokerd::CONFIG_API_VERSION,
+        dekopon_brokerd::current_uid(),
+    );
+    let broker = root.join("broker.yaml");
+    write_broker_fixture(&broker, &own);
+    assert_broker_check_passes("docs/authorization.md", &broker, &["--materialized"]);
 }
 
 fn chart_values(name: &str) -> serde_json::Value {
@@ -607,7 +668,11 @@ fn the_chart_sample_broker_passes_check_and_reads_the_set_its_hook_writes() {
 
     let temporary = tempfile::tempdir().expect("fixture root");
     let path = write_chart_sample_broker(temporary.path(), &sample, |_| {});
-    assert_broker_check_passes("charts/dekopon/values-pr-summarizer-linter.yaml", &path);
+    assert_broker_check_passes(
+        "charts/dekopon/values-pr-summarizer-linter.yaml",
+        &path,
+        &[],
+    );
 }
 
 fn github_stand_in(head: &'static str) -> LoopbackServer {

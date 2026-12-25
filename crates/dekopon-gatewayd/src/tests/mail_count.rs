@@ -54,9 +54,8 @@ fn broker(
         };
         let result = match mail.pop_front().expect("one count for each turn") {
             Mail::Prints(text) => {
-                fs::File::from(descriptors.pop().unwrap())
-                    .write_all(text.as_bytes())
-                    .unwrap();
+                let mut stdout = fs::File::from(descriptors.pop().unwrap());
+                std::thread::spawn(move || stdout.write_all(text.as_bytes()).unwrap());
                 record_success()
             }
             Mail::Fails(error) => record_result(InvocationOutcome::Failed, Some(error)),
@@ -198,6 +197,40 @@ async fn a_count_that_fails_or_is_not_a_number_shows_nothing_and_logs_why_withou
             .collect::<Vec<_>>();
         assert_eq!(failures.len(), logged);
         assert!(!format!("{failures:?}").contains("SENDER-WORDS"));
+    }
+}
+
+#[tokio::test]
+async fn a_count_that_came_back_too_long_is_not_used() {
+    let limit = crate::transport::MAX_INBOUND_TEXT_BYTES;
+    for (blanks, used) in [(limit / 2, true), (limit, false)] {
+        let (capture, _guard) = capture_spans();
+        let directory = temporary();
+        let count = format!("{}2\n", " ".repeat(blanks));
+        let (_fixture, broker) = broker(
+            directory.path(),
+            &["mail.list"],
+            [Mail::Prints(count.leak())],
+        );
+        let models = ModelScript::new([answer("ready")]);
+        let driver = Arc::new(RecordingDriver::default());
+        run_session(
+            runner_with(broker, Arc::new(Arc::clone(&models)), 1),
+            counting(route(model_config())),
+            message("hello"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(driver.replies(), ["ready"]);
+        assert_eq!(mentions_mail(&models.prompt(0)), used);
+        let records = capture.records();
+        let failure = records
+            .iter()
+            .find(|record| record.field("event") == Some(FAILED));
+        assert_eq!(
+            failure.map(|record| (record.field("exit_code"), record.field("truncated"))),
+            (!used).then_some((Some("0"), Some("true")))
+        );
     }
 }
 

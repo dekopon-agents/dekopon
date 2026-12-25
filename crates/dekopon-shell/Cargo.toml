@@ -14,8 +14,8 @@ categories = ["command-line-interface", "parser-implementations"]
 include = ["src/**", "README.md", "Cargo.toml"]
 
 [[bin]]
-name = "dekopon-shell-jq-worker"
-path = "src/bin/dekopon-shell-jq-worker.rs"
+name = "dekopon-script-process"
+path = "src/bin/dekopon-script-process.rs"
 
 [dependencies]
 dekopon-broker-protocol.workspace = true

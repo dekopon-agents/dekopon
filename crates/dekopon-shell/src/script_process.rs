@@ -8,9 +8,9 @@ use std::{
             process::{CommandExt as _, ExitStatusExt as _},
         },
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread::{self, Scope},
     time::Duration,
 };
@@ -37,7 +37,6 @@ use crate::{
         },
     },
     job::{JobPart, ScriptJobs, Stored},
-    jq_worker,
     limits::{Audience, Budget, OutputBuffer, Printed},
     question,
     value::display,
@@ -52,6 +51,13 @@ const COMMAND_THREAD: ThreadName = ThreadName::new("sh-command");
 const STDERR_BYTES: u64 = 4096;
 const LENT_STEPS: u64 = 1024;
 const GRACE: Duration = Duration::from_secs(1);
+pub(crate) const MEMORY_HEADROOM: u64 = 256 * 1024 * 1024;
+
+static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_worker_executable(path: PathBuf) -> Result<(), PathBuf> {
+    EXECUTABLE.set(path)
+}
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub(crate) enum ProcessError {
@@ -79,7 +85,6 @@ struct Start {
     calls_maximum: u32,
     shell_threads: u32,
     tool_output: Option<Strategy>,
-    executable: PathBuf,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -271,8 +276,7 @@ async fn tell(
 struct ScriptProcess(Option<Child>);
 
 impl ScriptProcess {
-    fn spawn(control: UnixStream) -> Result<Self, ProcessError> {
-        let path = jq_worker::executable().ok_or(ProcessError::NoExecutable)?;
+    fn spawn(path: &Path, control: UnixStream) -> Result<Self, ProcessError> {
         let mut command = Command::new(path);
         command
             .env_clear()
@@ -290,7 +294,6 @@ impl ScriptProcess {
         }
     }
 
-    // The group outlives its leader until the leader is waited for, so a `jq` it left goes too.
     fn kill(child: &Child) {
         let group = rustix::process::Pid::from_child(child);
         if let Err(error) =
@@ -572,7 +575,7 @@ impl<'env> Host<'env> {
 
     fn print(self, printed: Printed, output: &mut OutputBuffer) {
         match printed {
-            Printed::Bytes(bytes) => crate::interp::push_lossy_bytes(output, &bytes),
+            Printed::Bytes(bytes) => output.capture(&bytes),
             Printed::Omitted(counts) => output.omitted(counts),
             Printed::Preview(id) => {
                 if let Some(result) = self.desk.result(id) {
@@ -824,8 +827,8 @@ fn start(
     limits: Limits,
     audience: Audience,
     tree: &TreeContext,
-) -> Result<Start, ProcessError> {
-    Ok(Start {
+) -> Start {
+    Start {
         script: script.to_owned(),
         work,
         audience,
@@ -836,10 +839,7 @@ fn start(
         calls_maximum: tree.calls().maximum(),
         shell_threads: tree.shell_threads().maximum(),
         tool_output: tree.tool_output.as_deref().cloned(),
-        executable: jq_worker::executable()
-            .cloned()
-            .ok_or(ProcessError::NoExecutable)?,
-    })
+    }
 }
 
 fn connect(
@@ -847,9 +847,10 @@ fn connect(
     attached: Option<OwnedFd>,
     tree: &TreeContext,
 ) -> Result<Connection, ProcessError> {
+    let program = EXECUTABLE.get().ok_or(ProcessError::NoExecutable)?;
     let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
     let link = linked(&ours)?;
-    let process = ScriptProcess::spawn(theirs)?;
+    let process = ScriptProcess::spawn(program, theirs)?;
     let sent: Vec<_> = attached.into_iter().collect();
     let control = tree.shell_threads().runtime().block_on(async {
         let descriptors: Vec<_> = sent.iter().map(|fd| fd.as_fd()).collect();
@@ -869,7 +870,7 @@ fn connect(
 }
 
 impl Script<'_> {
-    fn start(&self, prev: Option<&str>, tree: &TreeContext) -> Result<Start, ProcessError> {
+    fn start(&self, prev: Option<&str>, tree: &TreeContext) -> Start {
         let work = Work::Script {
             prev: prev.map(str::to_owned),
             surface: Surface::of(self.invoker),
@@ -904,7 +905,7 @@ impl Script<'_> {
     ) -> (OutputBuffer, ExitCode) {
         let mut output = self.budget.output();
         let (exit_code, _) = self.supervised(&mut output, |script, tree| {
-            let start = script.start(prev, tree)?;
+            let start = script.start(prev, tree);
             let connection = connect(&start, stdin.map(OwnedFd::from), tree)?;
             tree.process = Some(connection.link.clone());
             Ok(connection)
@@ -919,7 +920,7 @@ impl Script<'_> {
     ) -> (OutputBuffer, ExitCode) {
         let mut output = self.budget.output();
         let (exit_code, _) = self.supervised(&mut output, |script, tree| {
-            let start = script.start(None, tree)?;
+            let start = script.start(None, tree);
             let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
             let link = linked(&ours)?;
             let sent: Vec<_> = std::iter::once(theirs)
@@ -1026,14 +1027,12 @@ impl StartedSeed {
             part: part.clone(),
             variables: variables.bytes,
         };
-        let connected =
-            start(&seed.script, work, limits, Audience::Model, tree).and_then(|start| {
-                let file = variables
-                    .file
-                    .try_clone()
-                    .map_err(|error| unstarted(&error))?;
-                connect(&start, Some(file.into()), tree)
-            });
+        let start = start(&seed.script, work, limits, Audience::Model, tree);
+        let connected = variables
+            .file
+            .try_clone()
+            .map_err(|error| unstarted(&error))
+            .and_then(|file| connect(&start, Some(file.into()), tree));
         let refused = |fatal: &FatalError| {
             dekopon_core::warn_event!(
                 event: "shell_job_uncopied",
@@ -1101,7 +1100,7 @@ impl StartedSeed {
         } = seed;
         // The process has read them, and an open file keeps its space on the disk.
         drop(variables);
-        let mut output = OutputBuffer::for_job(&limits, progress);
+        let mut output = OutputBuffer::for_job(progress);
         let script = Script {
             text: &text,
             invoker,
@@ -1199,5 +1198,96 @@ mod tests {
             assert_eq!(failed, expected, "{stderr}");
             assert_eq!(fatal_exit_code(&failed), ExitCode::SYNTAX);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod stream_tests {
+    use std::{
+        collections::VecDeque,
+        io::{ErrorKind, Read as _},
+        os::{fd::AsFd as _, unix::net::UnixStream},
+        path::Path,
+    };
+
+    use dekopon_broker_protocol::{DescriptorStream, FrameLimits};
+
+    use super::ScriptProcess;
+    use crate::Streams;
+
+    const LIVING_WORKERS: usize = 16;
+
+    fn held_open_beside(starts: usize, mut open: impl FnMut() -> Vec<UnixStream>) -> usize {
+        std::thread::scope(|scope| {
+            let workers = scope.spawn(|| {
+                let mut living = VecDeque::new();
+                for _ in 0..starts {
+                    let (_ours, control) = Streams::socket_pair().unwrap();
+                    living.push_back(ScriptProcess::spawn(Path::new("/bin/cat"), control).unwrap());
+                    if living.len() > LIVING_WORKERS {
+                        living.pop_front();
+                    }
+                }
+            });
+            let mut held = 0;
+            while !workers.is_finished() {
+                let readers = open();
+                // A worker halfway through its start holds every descriptor until it execs.
+                let _no_start_is_halfway = dekopon_core::SPAWN_LOCK.lock();
+                for mut reader in readers {
+                    reader.set_nonblocking(true).unwrap();
+                    match reader.read(&mut [0]) {
+                        Ok(0) => {}
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => held += 1,
+                        other => panic!("expected the end of the stream: {other:?}"),
+                    }
+                }
+            }
+            workers.join().unwrap();
+            held
+        })
+    }
+
+    #[test]
+    fn a_stream_ends_once_its_writer_closes_while_workers_start() {
+        let made = held_open_beside(1200, || {
+            (0..64)
+                .map(|_| {
+                    let (reader, _closed) = Streams::socket_pair().unwrap();
+                    reader
+                })
+                .collect()
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut sender, mut receiver) = runtime.block_on(async {
+            let (sender, receiver) = tokio::net::UnixStream::pair().unwrap();
+            (
+                DescriptorStream::new(sender),
+                DescriptorStream::new(receiver),
+            )
+        });
+        let received = held_open_beside(3000, || {
+            let (reader, writer) = Streams::socket_pair().unwrap();
+            runtime.block_on(async {
+                sender
+                    .write_frame(&(), &[writer.as_fd()], FrameLimits::default())
+                    .await
+                    .unwrap();
+                let ((), descriptors) = receiver.read_frame(FrameLimits::default()).await.unwrap();
+                assert_eq!(descriptors.len(), 1);
+            });
+            drop(writer);
+            vec![reader]
+        });
+
+        assert_eq!(
+            (made, received),
+            (0, 0),
+            "streams held open (made, received)"
+        );
     }
 }

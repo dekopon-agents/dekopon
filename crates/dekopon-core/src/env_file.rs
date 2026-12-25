@@ -15,15 +15,13 @@ use crate::{
     read_trusted_file,
 };
 
-pub const JQ_WORKER_MARKER: &str = "DEKOPON_SHELL_JQ_WORKER";
 pub const SCRIPT_PROCESS_MARKER: &str = "DEKOPON_SHELL_SCRIPT_PROCESS";
 
 const OPTION: &str = "--env-file";
 const MAX_ENV_FILE_BYTES: usize = 65_536;
 const RESERVED_PREFIXES: [&str; 3] = ["LD_", "DYLD_", "XDG_"];
 // Location variables are refused because their readers echo paths derived from them.
-const RESERVED_KEYS: [&str; 9] = [
-    JQ_WORKER_MARKER,
+const RESERVED_KEYS: [&str; 8] = [
     SCRIPT_PROCESS_MARKER,
     "HOME",
     "TMPDIR",
@@ -329,8 +327,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        EnvFile, EnvFileError, EnvFileProblem, JQ_WORKER_MARKER, SCRIPT_PROCESS_MARKER, parse,
-        strip_option,
+        EnvFile, EnvFileError, EnvFileProblem, SCRIPT_PROCESS_MARKER, parse, strip_option,
     };
     use crate::FileHygieneError;
 
@@ -447,7 +444,6 @@ mod tests {
     #[test]
     fn reserved_keys_are_refused() {
         for key in [
-            JQ_WORKER_MARKER,
             SCRIPT_PROCESS_MARKER,
             "LD_PRELOAD",
             "DYLD_INSERT_LIBRARIES",
@@ -550,7 +546,7 @@ mod tests {
         assert!(matches!(
             EnvFile::load(&link, uid).unwrap_err(),
             EnvFileError::File {
-                source: FileHygieneError::Io { .. }
+                source: FileHygieneError::NotRegular { .. }
             }
         ));
         let directory = path.with_file_name("directory.env");
