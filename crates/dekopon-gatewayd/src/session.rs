@@ -2335,7 +2335,7 @@ impl SessionRunner {
         key: &str,
         invitation: u64,
         stop: &CancelRequest,
-    ) -> Option<Vec<crate::jobs::StoppedJob>> {
+    ) -> Option<crate::jobs::UntoldStops> {
         // The invitation goes first: once it's gone its turns start no more jobs, so the jobs found next are all of them.
         if !table.suspend_invitation(key, invitation) {
             return None;
@@ -3099,6 +3099,16 @@ async fn run_admitted(
     if !outcome.is_answer() {
         questions.tell_unanswered();
     }
+    if let MessageId::Job { id, .. } = &message.message_id {
+        match delivery {
+            DeliveryDisposition::Rejected | DeliveryDisposition::Unposted(_) => {
+                runner.jobs.report_refused(*id);
+            }
+            DeliveryDisposition::Handled
+            | DeliveryDisposition::Orphaned
+            | DeliveryDisposition::Refused => {}
+        }
+    }
     for removal in receipts.settle(delivery).await {
         if answer(driver, &message, &removal).await {
             reply_delivered(outcome);
@@ -3235,6 +3245,7 @@ struct SessionSteers {
     previews: Mutex<slack_history::Previews>,
     room_posts: Mutex<Vec<String>>,
     questions: Arc<TurnQuestions>,
+    jobs: Arc<crate::jobs::Jobs>,
     listening: overheard::Listening,
     runtime: tokio::runtime::Handle,
 }
@@ -3353,6 +3364,9 @@ impl SessionSteers {
                     shown.push(Shown::new(message.text).with_receipt(receipt));
                 }
                 participants::Authorized::Notice(notice, deliveries) => {
+                    if let MessageId::Job { id, .. } = &notice.message_id {
+                        self.jobs.report_taken(*id);
+                    }
                     for ticket in deliveries {
                         if let Err(crate::store::StoreFailed) =
                             ticket.settle(DeliveryDisposition::Handled)
@@ -4334,24 +4348,26 @@ async fn session_turn(
     let stop_notice = previous_stop
         .as_ref()
         .map(|notice| notice.told_to(&asset_access))
-        .map(Opening::Previous);
+        .map(Opening::Previous)
+        .and_then(companion);
     // A turn stopped before its first request leaves the stopped jobs for the next one to tell.
-    let stopped_jobs = (!cancellation.signal().is_cancelled())
+    let mut stopped_jobs = (!cancellation.signal().is_cancelled())
         .then(|| {
             let chat = route.follow_key(&message.conversation);
             runner.jobs.take_untold_stops(&key, &chat)
         })
         .flatten();
-    let stop_notice = stop_notice
-        .into_iter()
-        .chain(
-            stopped_jobs
-                .as_ref()
-                .map(|jobs| jobs.told_to(&asset_access)),
-        )
+    if let MessageId::Job { id, .. } = &message.message_id
+        && !cancellation.signal().is_cancelled()
+    {
+        runner.jobs.report_taken(*id);
+    }
+    let speaker = crate::jobs::JobOwner::of(message);
+    let job_notices: Vec<_> = stopped_jobs
+        .iter()
+        .flat_map(|jobs| jobs.told_to(&asset_access, &speaker))
         .filter_map(companion)
-        .collect::<Vec<_>>();
-    let stop_notice = (!stop_notice.is_empty()).then(|| stop_notice.join("\n"));
+        .collect();
     let inventory = Arc::new(Mutex::new(
         "asset.inventory",
         asset::InventoryUsage::default(),
@@ -4401,6 +4417,11 @@ async fn session_turn(
         shown
     });
     text.push_str(facts);
+    // Ahead of the person's words they would push the end of a long message past the inbound cut.
+    if !job_notices.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&job_notices.join("\n"));
+    }
     if let Some(time) = companion(Opening::Time(time_reference)) {
         text.push_str("\n\n");
         text.push_str(&time);
@@ -4535,6 +4556,7 @@ async fn session_turn(
         listening,
         runtime: tokio::runtime::Handle::current(),
         questions,
+        jobs: Arc::clone(&runner.jobs),
         spools: Arc::clone(&deferred.spools),
         tracking: message.tracking.clone(),
         inventory,
@@ -5451,6 +5473,13 @@ async fn session_turn(
     participant_worker.finish().await;
     left_work.settle();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
+    let never_reached_a_model = match &result {
+        Ok(turn) => turn.request.is_some(),
+        Err(failure) => failure.never_ran(),
+    };
+    if never_reached_a_model && let Some(stopped_jobs) = stopped_jobs.take() {
+        runner.jobs.keep_untold_stops(stopped_jobs);
+    }
     let Turn {
         question,
         step,

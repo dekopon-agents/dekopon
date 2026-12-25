@@ -311,6 +311,22 @@ impl StoppedJob {
         let shown: String = script.chars().take(SHOWN).collect();
         format!("job {id} ({shown:?}{cut})")
     }
+
+    fn list(jobs: &[Self]) -> String {
+        const SHOWN: usize = 10;
+        let more = match jobs.len().saturating_sub(SHOWN) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let shown: Vec<_> = jobs.iter().take(SHOWN).map(Self::render).collect();
+        format!("{}{more}", shown.join(", "))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResultFor {
+    Speaker,
+    Starter,
 }
 
 pub enum Opening {
@@ -326,6 +342,10 @@ pub enum Opening {
     Switched(String),
     Previous(PreviousTurn),
     JobsStopped(Vec<StoppedJob>),
+    ReportsDropped {
+        jobs: Vec<StoppedJob>,
+        result: ResultFor,
+    },
     Memory(crate::prompt::MemoryNotice),
     Reply(&'static str),
     MailWaiting {
@@ -371,20 +391,34 @@ impl Opening {
             }
             Self::Switched(change) => format!("[gateway: {change}]"),
             Self::Previous(outcome) => outcome.render(),
-            Self::JobsStopped(jobs) => {
-                const SHOWN: usize = 10;
-                let more = match jobs.len().saturating_sub(SHOWN) {
-                    0 => String::new(),
-                    more => format!(" and {more} more"),
+            Self::JobsStopped(jobs) => format!(
+                "[gateway: the person stopped {}. A stopped job doesn't report back, and what it already did was not undone.]",
+                StoppedJob::list(&jobs)
+            ),
+            Self::ReportsDropped { jobs, result } => {
+                let (reports, result) = match (jobs.as_slice(), result) {
+                    ([StoppedJob { id, .. }], ResultFor::Speaker) => (
+                        "its report",
+                        format!("`jobs --result {id}` shows the result."),
+                    ),
+                    (_, ResultFor::Speaker) => (
+                        "their reports",
+                        "`jobs --result N` shows each result.".to_owned(),
+                    ),
+                    ([_], ResultFor::Starter) => (
+                        "its report",
+                        "Its result is kept for the person who started it, where they started it."
+                            .to_owned(),
+                    ),
+                    (_, ResultFor::Starter) => (
+                        "their reports",
+                        "Each result is kept for the person who started the job, where they started it."
+                            .to_owned(),
+                    ),
                 };
-                let shown = jobs
-                    .iter()
-                    .take(SHOWN)
-                    .map(StoppedJob::render)
-                    .collect::<Vec<_>>()
-                    .join(", ");
                 format!(
-                    "[gateway: the person stopped {shown}{more}. A stopped job doesn't report back, and what it already did was not undone.]"
+                    "[gateway: {} had already ended when the person said stop, and the stop dropped {reports}. {result}]",
+                    StoppedJob::list(&jobs)
                 )
             }
             Self::Memory(notice) => notice.into_text(),
