@@ -29,7 +29,7 @@ The model proposes; a separate broker authorizes and executes provider effects.
   Chart: `charts/dekopon/templates/deployment.yaml` and `values.yaml`.
 - gatewayd tests: one file per topic in `crates/dekopon-gatewayd/src/tests/`; shared helpers (dispatcher,
   scripted model, recording drivers, stub broker, HTTP and Slack socket mocks) in `src/tests/support/`.
-- Never read these whole; `git grep -n`, then `sed -n` the range: `CHANGELOG.md`,
+- Never read these whole; `git grep -n`, then `sed -n` the range:
   `crates/dekopon-agent/src/prompt.rs`, `crates/dekopon-broker/src/lib.rs`,
   `crates/dekopon-gatewayd/src/{config,session,asset,transport/slack}.rs`, `crates/dekopon-shell/src/interp.rs`,
   `Cargo.lock`. Each is over 140 KB.
