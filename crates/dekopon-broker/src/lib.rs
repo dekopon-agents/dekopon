@@ -76,9 +76,7 @@ use dekopon_broker_host::{
     HttpCallEvidence, LoginsByHost, ProviderCapability, ProviderManifest, StorageRejection,
     UnusableLogin, WorkByHost,
 };
-use dekopon_broker_protocol::gateway_control::{
-    ConfirmedKey, MAIL_WHO_OPERATION, Scope, mail::NoMailAddress,
-};
+use dekopon_broker_protocol::gateway_control::{ConfirmedKey, MAIL_WHO_OPERATION, Scope};
 pub use dekopon_broker_protocol::{
     Attestation, AvailableCapability, ChatScopeClaim, ChatTransportKind, Conversation,
     ConversationKind, ConversationKindMatch, ConversationMatch, ConversationMatchProblem,
@@ -3166,10 +3164,8 @@ impl Broker {
             .map_err(|source| CredentialFailure::resolution(secret, source))?;
         let unusable = |source| CredentialFailure::material(secret, source);
         if let Some((key, login)) = signing {
-            return self
-                .attested_caller(context, invocation, capability, grant, &login)?
-                .credential(key, grant)
-                .map(Some);
+            let caller = self.attested_caller(context, invocation, capability, grant, &login)?;
+            return Ok(Some(caller.credential(key, grant)));
         }
         let credential = match secret_use.sink() {
             SecretSinkKind::HttpBearer => BoundCredential::secret_bearer(bytes, grant),
@@ -3307,29 +3303,9 @@ impl Broker {
             let authority = authority.clone();
             let sequence = std::sync::atomic::AtomicUsize::new(0);
             Arc::new(move |facts: dekopon_broker_host::HttpRequestFacts| {
-                let facts = policy_facts(facts);
                 let ordinal = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let decision_id = format!("http-{invocation}-{ordinal}");
-                if let Some(mail) = facts.mail() {
-                    let span = tracing::Span::current();
-                    span.record("agent.message.route", "mail");
-                    span.record("agent.message.to", mail.to());
-                    span.record("agent.message.bytes", mail.bytes());
-                    if let Some(opaque) = mail.opaque() {
-                        dekopon_core::warn_event!(
-                            target: "dekopon_broker::audit",
-                            {
-                                audit.event = "policy.request.mail_opaque",
-                                invocation.id = %invocation,
-                                capability.id = %capability,
-                                decision.id = decision_id.as_str(),
-                                request.mail.reason = opaque.label(),
-                            },
-                            "policy.request.mail_opaque"
-                        );
-                    }
-                }
-                let result = policy.decide(facts);
+                let result = policy.decide(policy_facts(facts));
                 let mut authority = authority.clone();
                 authority.space = result.space.clone();
                 authority.github_denial = result.github_denial.clone();
@@ -3496,9 +3472,7 @@ impl Broker {
             Err(error) => {
                 let refused = matches!(
                     error,
-                    CredentialFailure::Binding
-                        | CredentialFailure::NoMailAddress(_)
-                        | CredentialFailure::Stopping
+                    CredentialFailure::Binding | CredentialFailure::Stopping
                 );
                 let UnusableLogin { code, detail } = credential_failure(error, &invocation_id);
                 if !refused {
@@ -3997,8 +3971,6 @@ enum CredentialFailure {
     },
     #[error("secret material is missing its authorization binding")]
     Binding,
-    #[error(transparent)]
-    NoMailAddress(#[from] NoMailAddress),
     #[error("secret material could not be bound")]
     Material {
         secret: SecretDrn,

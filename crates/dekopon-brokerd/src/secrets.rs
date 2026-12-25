@@ -2362,11 +2362,6 @@ enum BoundSource<'a> {
     Resolved(&'a mut SecretSource),
 }
 
-enum SignedBinding<'a> {
-    Control(&'a mut BTreeMap<String, Arc<str>>),
-    Mail,
-}
-
 fn entry_bindings(
     drn: &SecretDrn,
     destinations: &[String],
@@ -2388,10 +2383,9 @@ fn entry_bindings(
         BoundSource::Templated => (false, None),
         BoundSource::Resolved(source) => (true, Some(source)),
     };
-    let mut signed = source.and_then(|source| match source {
+    let mut control = source.and_then(|source| match source {
         SecretSource::SignedJwt(config) => match config.as_mut() {
-            JwtSource::Control(config) => Some(SignedBinding::Control(&mut config.operations)),
-            JwtSource::Mail(_) => Some(SignedBinding::Mail),
+            JwtSource::Control(config) => Some(&mut config.operations),
             JwtSource::Persona(_) => None,
         },
         SecretSource::SecureFile { .. }
@@ -2434,7 +2428,7 @@ fn entry_bindings(
             allow_query: binding.allow_query,
             max_injections: binding.max_injections,
         };
-        if let Some(SignedBinding::Control(operations)) = &mut signed {
+        if let Some(operations) = &mut control {
             let operation = binding.operation.filter(|operation| {
                 !operation.is_empty()
                     && operation
@@ -2452,15 +2446,6 @@ fn entry_bindings(
         } else if checks_operation && binding.operation.is_some() {
             problems.push(format!(
                 "{} binding #{} operation requires a control signedJwt",
-                drn,
-                position + 1
-            ));
-        }
-        if let Some(SignedBinding::Mail) = signed
-            && let Err(error) = dekopon_http_host::check_mail_grant(&resolved.grant())
-        {
-            problems.push(format!(
-                "{} binding #{} is invalid: {error}",
                 drn,
                 position + 1
             ));
@@ -3864,8 +3849,6 @@ fn secret_map_conflict_text(problems: &[String], jwt_problems: &[SignedJwtProble
         .join("; ")
 }
 
-#[cfg(test)]
-mod mail_login_tests;
 #[cfg(test)]
 mod oauth2_tests;
 #[cfg(test)]

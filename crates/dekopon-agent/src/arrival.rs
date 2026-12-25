@@ -4,7 +4,6 @@ use dekopon_process::{JobId, SubagentId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    num::NonZeroU32,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -348,9 +347,6 @@ pub enum Opening {
     },
     Memory(crate::prompt::MemoryNotice),
     Reply(&'static str),
-    MailWaiting {
-        unread: NonZeroU32,
-    },
 }
 
 impl Arrival for Opening {
@@ -423,9 +419,6 @@ impl Opening {
             }
             Self::Memory(notice) => notice.into_text(),
             Self::Reply(instruction) => instruction.to_owned(),
-            Self::MailWaiting { unread } => {
-                format!("[gateway: {unread} unread mail; see `mail list`]")
-            }
         }
     }
 }

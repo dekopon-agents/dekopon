@@ -72,7 +72,7 @@ pub use preview::ChatPartition;
 mod github;
 mod request;
 mod secret_use;
-pub use request::{HttpRequestFacts, MailFact, OpaqueBody, OpaqueMail, RequestBody};
+pub use request::{HttpRequestFacts, OpaqueBody, RequestBody};
 pub use secret_use::{SecretUseEffect, SecretUseFlag, SecretUsePolicy};
 
 pub const NAMESPACE: &str = "Dekopon";

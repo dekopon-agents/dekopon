@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_core::{
@@ -19,7 +19,6 @@ use crate::{ChatTransportKind, Conversation};
 
 #[cfg(feature = "jwks")]
 pub mod jwks;
-pub mod mail;
 
 pub const INSPECT_PATH: &str = "/v1/agent";
 pub const SETTINGS_PATH: &str = "/v1/settings";
@@ -313,10 +312,20 @@ impl ConfirmedKey {
         audience: &str,
         operation: &str,
         scope: &Scope,
-        window: Range<u64>,
+        window: std::ops::Range<u64>,
         body_sha256: Option<[u8; 32]>,
     ) -> Result<Redacted<String>, AssertionError> {
-        let lifetime = lifetime(window)?;
+        let now = window.start;
+        let expires = window
+            .end
+            .min(now.saturating_add(ASSERTION_LIFETIME_SECONDS));
+        if expires <= now {
+            return Err(AssertionError::Lifetime);
+        }
+        let mut id = [0; 16];
+        SystemRandom::new()
+            .fill(&mut id)
+            .map_err(|_random| AssertionError::Random)?;
         let claims = Assertion {
             iss: self.key.issuer.clone(),
             aud: audience.to_owned(),
@@ -324,9 +333,9 @@ impl ConfirmedKey {
             act: Actor {
                 sub: format!("drn:agent:{}", scope.agent),
             },
-            iat: lifetime.start,
-            exp: lifetime.end,
-            jti: token_id()?,
+            iat: now,
+            exp: expires,
+            jti: URL_SAFE_NO_PAD.encode(id),
             operation: operation.to_owned(),
             scope: Call {
                 subject: scope.subject.clone(),
@@ -338,16 +347,12 @@ impl ConfirmedKey {
             },
             body_sha256,
         };
-        self.sign(CONTROL_TYPE, &claims)
-    }
-
-    fn sign(&self, typ: &str, claims: &impl Serialize) -> Result<Redacted<String>, AssertionError> {
         let header = Header {
             alg: "RS256".into(),
-            typ: typ.into(),
+            typ: CONTROL_TYPE.into(),
             kid: self.key.kid.clone(),
         };
-        let mut message = format!("{}.{}", encode(&header)?, encode(claims)?);
+        let mut message = format!("{}.{}", encode(&header)?, encode(&claims)?);
         let mut signature = vec![0; self.key.pair.public().modulus_len()];
         let publication = self.publication.borrow();
         if publication
@@ -374,24 +379,6 @@ impl ConfirmedKey {
         }
         Ok(Redacted::new(message))
     }
-}
-
-fn lifetime(window: Range<u64>) -> Result<Range<u64>, AssertionError> {
-    let expires = window
-        .end
-        .min(window.start.saturating_add(ASSERTION_LIFETIME_SECONDS));
-    if expires <= window.start {
-        return Err(AssertionError::Lifetime);
-    }
-    Ok(window.start..expires)
-}
-
-fn token_id() -> Result<String, AssertionError> {
-    let mut id = [0; 16];
-    SystemRandom::new()
-        .fill(&mut id)
-        .map_err(|_random| AssertionError::Random)?;
-    Ok(URL_SAFE_NO_PAD.encode(id))
 }
 
 fn encode(value: &impl Serialize) -> Result<String, AssertionError> {

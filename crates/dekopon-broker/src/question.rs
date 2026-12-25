@@ -170,8 +170,8 @@ impl Broker {
             .resolver
             .signed_login(&secret_use.secret)
             .map(|login| {
-                self.attested_caller(context, invocation, capability, &secret, login)?
-                    .requests(&secret)
+                self.attested_caller(context, invocation, capability, &secret, login)
+                    .map(|caller| caller.requests)
             })
             .transpose()
             .map_err(|failure| credential_failure(failure, invocation).code)?;

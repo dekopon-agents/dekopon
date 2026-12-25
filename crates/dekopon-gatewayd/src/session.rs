@@ -44,8 +44,8 @@ use crate::{
     calls::TurnCalls,
     collection::Dispositions,
     config::{
-        MailNotices, MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, ResolvedBroker,
-        SeenReaction, Steering, StrangerReply, memory::JournalProjection,
+        MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, ResolvedBroker, SeenReaction,
+        Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past,
@@ -4217,19 +4217,13 @@ async fn session_turn(
     }
     // Replay can reach a speaker whose grant doesn't cover the workspace, so its note is never stored.
     let live_note = (!live_notes.is_empty()).then(|| live_notes.join("\n"));
-    let mail = match route.mail_notices {
-        MailNotices::Gateway => {
-            let mailbox = mail::TurnMail::of(runner, route, &leg);
-            if let Some(mail) = &mailbox
-                && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
-            {
-                text.push_str("\n\n");
-                text.push_str(&notice);
-            }
-            mailbox
-        }
-        MailNotices::Command => None,
-    };
+    let mail = mail::TurnMail::of(runner, route, &leg);
+    if let Some(mail) = &mail
+        && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
+    {
+        text.push_str("\n\n");
+        text.push_str(&notice);
+    }
     let as_sent = (!shared_room || registered.inventory.is_empty())
         && journaled
         && room_message
@@ -4620,31 +4614,6 @@ async fn session_turn(
         ),
         max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
         ..shell
-    };
-    let counts_mail = match route.mail_notices {
-        MailNotices::Gateway => false,
-        MailNotices::Command => mail::may_count(&leg),
-    };
-    // Progress joins the leg after the count, or a followed thread would show work for a message the agent declines.
-    let leg = if counts_mail {
-        let leg = Arc::new(leg);
-        let runtime = ShellRuntime {
-            invoker: Arc::clone(&leg),
-            limits: opening_limits,
-            calls: calls.clone(),
-            threads: runner.shell_threads.clone(),
-        };
-        if let Some(notice) = mail::count(runner, runtime).await {
-            text.push_str("\n\n");
-            text.push_str(&notice);
-        }
-        // Only a gateway that is shutting down leaves the count holding the leg.
-        let Some(leg) = Arc::into_inner(leg) else {
-            return Ended::failed("mail-count-task");
-        };
-        leg
-    } else {
-        leg
     };
     let leg = Arc::new(
         leg.with_progress(Arc::clone(&progress_sink), calls.clone())
