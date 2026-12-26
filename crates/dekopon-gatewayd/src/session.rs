@@ -5494,7 +5494,7 @@ async fn session_turn(
                 .with_cancellation(&prompt_cancellation)
                 .with_steering(session_steers.as_ref())
                 .with_progress(Arc::clone(&progress_sink));
-            if shows_card {
+            if shows_card && detail == crate::progress::ProgressDetail::Plain {
                 inputs = inputs.with_step_words();
             }
             let memory_tools = memory_journal.as_ref().map(|journal| {

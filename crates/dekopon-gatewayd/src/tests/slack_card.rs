@@ -1034,15 +1034,17 @@ fn liveness_with(progress: ProgressSurface) -> Arc<ResolvedLiveness> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for_them() {
-    for (mode, untagged) in [
-        (ProgressSurface::Card, false),
-        (ProgressSurface::Card, true),
-        (ProgressSurface::Auto, false),
-        (ProgressSurface::Message, false),
-        (ProgressSurface::Off, false),
+async fn a_whole_turn_draws_words_or_commands_and_only_a_plain_card_asks_for_words() {
+    for (mode, detail, untagged) in [
+        (ProgressSurface::Card, ProgressDetail::Plain, false),
+        (ProgressSurface::Card, ProgressDetail::Plain, true),
+        (ProgressSurface::Card, ProgressDetail::Detailed, false),
+        (ProgressSurface::Auto, ProgressDetail::Plain, false),
+        (ProgressSurface::Message, ProgressDetail::Plain, false),
+        (ProgressSurface::Off, ProgressDetail::Plain, false),
     ] {
         let card = mode == ProgressSurface::Card;
+        let asks = card && detail == ProgressDetail::Plain;
         let directory = temporary();
         let listing = ResponseEnvelope::capabilities(
             vec![capability("gateway-actions.progress")],
@@ -1050,12 +1052,20 @@ async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for
             BTreeMap::new(),
         );
         let (broker, _requests) = stub_broker(directory.path(), vec![listing]).await;
-        let mut call = script_call("printf found");
-        call.tool_calls[0].function.arguments =
-            json!({"doing": "Searching the code", "command": "printf found"}).to_string();
-        let model = ModelScript::new([call, answer(ANSWER)]);
+        let steps = [
+            ("Searching the code", "printf found"),
+            ("Thinking it over", "# no command"),
+        ];
+        let calls = steps.map(|(doing, command)| {
+            let mut call = script_call(command);
+            call.tool_calls[0].function.arguments =
+                json!({"doing": doing, "command": command}).to_string();
+            call
+        });
+        let model = ModelScript::new(calls.into_iter().chain([answer(ANSWER)]));
         let slack = taken();
         let mut route = route(model_config());
+        route.progress_detail = detail;
         for liveness in route.indicators.values_mut() {
             *liveness = liveness_with(mode);
         }
@@ -1069,9 +1079,12 @@ async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for
         )
         .await;
         let tools = model.tools.lock();
-        let shell = tools[0].iter().find(|tool| tool.name == "bash").unwrap();
-        assert_eq!(shell.parameters["properties"]["doing"].is_object(), card);
-        assert_eq!(shell.description.contains("`doing`"), card);
+        assert_eq!(tools.len(), 3);
+        for offered in tools.iter() {
+            let shell = offered.iter().find(|tool| tool.name == "bash").unwrap();
+            assert_eq!(shell.parameters["properties"]["doing"].is_object(), asks);
+            assert_eq!(shell.description.contains("`doing`"), asks);
+        }
         let told = model.prompt(0);
         assert_eq!(
             told[0],
@@ -1091,7 +1104,17 @@ async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for
         );
         if card {
             let shown = slack.of("chat.update").pop().unwrap_or(posts[0].clone());
-            assert_eq!(rows(&shown), [row("Searching the code", "complete")]);
+            let shown = rows(&shown);
+            let shown: Vec<_> = shown
+                .iter()
+                .map(|(title, state)| (title.split(" · ").next().unwrap(), state.as_str()))
+                .collect();
+            let titles = if asks {
+                ["Searching the code", "Thinking it over"]
+            } else {
+                ["printf found", "Running a script"]
+            };
+            assert_eq!(shown, titles.map(|title| (title, "complete")));
         }
     }
 }
