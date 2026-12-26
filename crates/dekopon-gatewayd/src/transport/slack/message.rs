@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::{
     SlackReplier, Tables, answer_blocks, canonical_timestamp, fits_update, footer_uuid, may_pass,
-    refusal, warn_table_refused,
+    notification_text, refusal, warn_table_refused,
 };
 use crate::transport::{PostFate, ReplyTarget, TransportError};
 
@@ -138,7 +138,7 @@ impl SlackReplier {
                 }
                 let edit = |tables| {
                     answer_blocks(text, None, tables, footer_uuid).map(
-                        |blocks| json!({"channel": channel, "ts": ts, "text": text, "blocks": blocks}),
+                        |blocks| json!({"channel": channel, "ts": ts, "text": notification_text(text), "blocks": blocks}),
                     )
                 };
                 let tables = Tables::of(text);
