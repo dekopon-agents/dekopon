@@ -612,6 +612,7 @@ async fn a_provider_exit_status_is_recorded_on_the_execution_record() {
                     .parse()
                     .unwrap(),
                 input: serde_json::json!({}),
+                memory: None,
                 secret_use: None,
             },
             AssetInputs {
@@ -2025,6 +2026,7 @@ fn invocation_with_input(input: serde_json::Value) -> dekopon_broker_protocol::I
             .parse()
             .expect("traceparent"),
         input,
+        memory: None,
         secret_use: None,
     }
 }
@@ -2932,7 +2934,7 @@ async fn a_refusal_from_authorization_carries_its_policy_evaluation() {
     let secret_broker = secret_broker.build().await;
     let capability = "http-probe.fetch".parse().expect("capability");
     let mut decision = secret_broker
-        .authorize_invocation(&context, &capability)
+        .authorize_invocation(&context, &capability, None)
         .ok()
         .expect("the capability is permitted");
     assert!(!decision.errors_present);

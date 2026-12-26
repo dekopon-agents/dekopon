@@ -111,7 +111,13 @@ impl Broker {
             .iter()
             .filter(|(_, set)| set.available_in(&context))
         {
-            let access = evaluate(set.policy_target(id), unknown)?;
+            let targets = self.targets(&context, id, set);
+            let reach = |fields: &[Unknown]| {
+                targets.iter().try_fold(Access::Denied, |access, target| {
+                    Ok::<_, RequestError>(access.union(evaluate(target.clone(), fields)?))
+                })
+            };
+            let access = reach(unknown)?;
             if access == Access::Denied {
                 continue;
             }
@@ -119,7 +125,7 @@ impl Broker {
                 .constraints
                 .http
                 .as_ref()
-                .map(|_| evaluate(set.policy_target(id), &http_fields))
+                .map(|_| reach(&http_fields))
                 .transpose()?;
             let login = match &http {
                 None | Some(Access::Denied) => None,

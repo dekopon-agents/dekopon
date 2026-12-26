@@ -590,6 +590,7 @@ pub enum StorageScope {
     Agent,
     Space,
     Instance,
+    Memory,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

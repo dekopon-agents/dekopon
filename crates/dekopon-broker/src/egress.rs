@@ -285,6 +285,7 @@ impl crate::Broker {
             via: context.via().cloned(),
             attested_subject: context.attested_subject().cloned(),
             capability: capability.clone(),
+            memory: None,
             secrets: vec![egress.profile.clone()],
             secret_sink: Some(SecretSinkKind::VmEgressProfile),
             provider: Some(egress.provider.clone()),

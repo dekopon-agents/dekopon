@@ -44,7 +44,7 @@ use std::{
 use dekopon_capability::{
     ConversationLevel, StorageAccess, StorageInterface, StorageIsolation, StorageScope,
 };
-use dekopon_core::{AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId};
+use dekopon_core::{AgentId, CapabilityId, InvocationId, MemoryName, PrincipalId, ProviderId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -83,6 +83,7 @@ use quota::QuotaLedger;
 
 const AGENT_SCOPE_VERSION: &str = "agent-v1";
 const INSTANCE_SCOPE_VERSION: &str = "instance-v1";
+const MEMORY_SCOPE_VERSION: &str = "memory-v1";
 const WORKSPACE_SCOPE_VERSION: &str = "workspace-v1";
 
 fn agent_values(provider: String, agent: String) -> Vec<String> {
@@ -145,6 +146,7 @@ pub struct StorageGrantRequest {
     shared_namespace: Option<ProviderId>,
     space_key: Option<dekopon_core::SpaceKey>,
     principal: Option<PrincipalId>,
+    memory: Option<MemoryName>,
     level: ConversationLevel,
     isolation: StorageIsolation,
     thread: Option<String>,
@@ -189,6 +191,7 @@ impl StorageGrantRequest {
             shared_namespace: None,
             space_key: None,
             principal: None,
+            memory: None,
             level: ConversationLevel::Thread,
             isolation: StorageIsolation::Shared,
             thread: None,
@@ -243,6 +246,12 @@ impl StorageGrantRequest {
         self
     }
 
+    #[must_use]
+    pub fn with_memory(mut self, memory: Option<MemoryName>) -> Self {
+        self.memory = memory;
+        self
+    }
+
     pub(crate) fn scope_values(&self) -> Vec<String> {
         if self.interface == StorageInterface::Workspace {
             return self.pool_identity().scope_values();
@@ -280,6 +289,12 @@ impl StorageGrantRequest {
                         .map(|byte| format!("{byte:02x}"))
                         .collect()
                 }),
+            ],
+            StorageScope::Memory => vec![
+                MEMORY_SCOPE_VERSION.to_owned(),
+                self.memory
+                    .as_ref()
+                    .map_or_else(String::new, ToString::to_string),
             ],
         }
     }
@@ -475,6 +490,9 @@ impl StorageHost {
             return Err(StorageHostError::InvalidArgument);
         }
         if request.scope == StorageScope::Instance && request.principal.is_none() {
+            return Err(StorageHostError::InvalidArgument);
+        }
+        if request.scope == StorageScope::Memory && request.memory.is_none() {
             return Err(StorageHostError::InvalidArgument);
         }
         let workspace = request.interface == StorageInterface::Workspace;

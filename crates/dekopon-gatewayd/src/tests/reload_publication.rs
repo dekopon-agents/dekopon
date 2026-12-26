@@ -494,6 +494,7 @@ async fn each_daemon_applies_its_own_half_while_the_other_refuses_a_bad_edit() {
                     trace_parent: "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
                         .parse()
                         .unwrap(),
+                    memory: None,
                     secret_use: None,
                     input: json!({"text": "hello", "piped": false}),
                 },

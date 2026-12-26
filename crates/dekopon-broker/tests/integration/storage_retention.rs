@@ -207,6 +207,7 @@ async fn storage_scope_is_filtered_and_refused_on_every_frame_outside_its_audien
                     .parse()
                     .unwrap(),
                 input: json!({"mode":"success"}),
+                memory: None,
                 secret_use: None,
             };
             let subject = if trigger == Trigger::Wake {
@@ -237,7 +238,7 @@ async fn storage_scope_is_filtered_and_refused_on_every_frame_outside_its_audien
             let allowed = match scope {
                 StorageScope::Agent | StorageScope::Instance => !mapped,
                 StorageScope::Space => mapped,
-                StorageScope::SharedConversation => unreachable!(),
+                StorageScope::SharedConversation | StorageScope::Memory => unreachable!(),
             };
             let surface = broker
                 .session_surface(&gateway, Some(&grant), Some(&claim))
@@ -334,6 +335,7 @@ async fn one_principal_reaches_the_same_instance_database_across_transports() {
                 .parse()
                 .unwrap(),
             input: json!({"mode":mode}),
+            memory: None,
             secret_use: None,
         };
         let claim = Attestation::for_chat(
@@ -424,6 +426,7 @@ async fn revoked_agent_storage_caller_does_not_refresh_the_shared_resource() {
                 .parse()
                 .unwrap(),
             input: json!({"mode":"quota-denial"}),
+            memory: None,
             secret_use: None,
         };
         let claim = Attestation::for_chat(
@@ -581,6 +584,7 @@ async fn an_allowed_job_write_joins_its_job_authorization_by_invocation_id() {
                 .parse()
                 .unwrap(),
             input: json!({"mode":"quota-denial"}),
+            memory: None,
             secret_use: None,
         };
         let claim = Attestation::for_chat(

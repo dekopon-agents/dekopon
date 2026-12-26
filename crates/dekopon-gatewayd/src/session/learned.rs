@@ -11,10 +11,10 @@ use serde::Deserialize;
 /// has none. Listing the tables first keeps that from reading as a failed `turso.exec`.
 const TABLES: &str = "turso \"SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('agent_fact', 'agent_skill')\"";
 
-struct Saved<'a> {
-    source: &'a Attestation,
-    cause: &'a Cause,
-    text: String,
+pub(super) struct Saved<'a> {
+    pub(super) source: &'a Attestation,
+    pub(super) cause: &'a Cause,
+    pub(super) text: String,
 }
 
 impl Arrival for Saved<'_> {
@@ -32,7 +32,7 @@ impl Arrival for Saved<'_> {
 }
 
 impl Saved<'_> {
-    fn append(self, prompt: &mut String, who: &RunsAs) {
+    pub(super) fn append(self, prompt: &mut String, who: &RunsAs) {
         if self.lands() == Lands::RidesWith(who.clone())
             && let Some(text) = self.words().at_arrival()
         {
@@ -183,13 +183,13 @@ fn push_row(prompt: &mut String, row: &[Cell]) {
 }
 
 #[derive(Deserialize)]
-struct Envelope<Rows> {
-    results: [Statement<Rows>; 1],
+pub(super) struct Envelope<Rows> {
+    pub(super) results: [Statement<Rows>; 1],
 }
 
 #[derive(Deserialize)]
-struct Statement<Rows> {
-    rows: Rows,
+pub(super) struct Statement<Rows> {
+    pub(super) rows: Rows,
 }
 
 #[derive(Deserialize)]
@@ -222,7 +222,7 @@ impl fmt::Display for Cell {
     }
 }
 
-fn is_line_break(c: char) -> bool {
+pub(super) fn is_line_break(c: char) -> bool {
     matches!(
         c,
         '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{85}' | '\u{2028}' | '\u{2029}'

@@ -683,6 +683,11 @@ async fn handle(
                                 peer.attestor.as_ref(),
                                 attestation.as_ref(),
                             ))
+                            .with_memories(broker.session_memories(
+                                context,
+                                peer.attestor.as_ref(),
+                                attestation.as_ref(),
+                            ))
                             .with_retired_workspaces(
                                 emptied.into_iter().flatten().map(retired).collect(),
                             );
@@ -779,12 +784,13 @@ async fn handle(
                     command_span.record("otel.status_code", "error");
                 }
             }
-            let (capability, input, secret_use) = match parsed {
+            let (capability, input, secret_use, memory) = match parsed {
                 Ok(CommandRunOutcome::Proposed {
                     capability,
                     input,
                     secret_use,
-                }) => (capability, input, secret_use),
+                    memory,
+                }) => (capability, input, secret_use, memory),
                 Ok(CommandRunOutcome::Rendered {
                     stdout,
                     stderr,
@@ -878,6 +884,7 @@ async fn handle(
                 capability,
                 input,
                 secret_use,
+                memory,
             };
             if !claim_is_valid(attestation.as_ref(), Some(&invocation.id)) {
                 return refuse_invalid_claim(&mut stream, limits).await;

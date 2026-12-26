@@ -385,6 +385,7 @@ async fn cancel(
             id: id.clone(),
             capability: work.capability,
             trace_parent: identifiers.trace_parent(),
+            memory: None,
             secret_use,
             input: work.input,
         };

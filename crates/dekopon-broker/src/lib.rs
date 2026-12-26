@@ -34,7 +34,9 @@ mod credentials;
 mod egress;
 mod login_help;
 mod logins;
+mod memories;
 use logins::LoginNaming;
+pub use memories::{MemoryConfig, MemoryOwner, MemoryProblem};
 mod question;
 mod signed_login;
 pub use signed_login::SignedLogin;
@@ -92,9 +94,10 @@ use dekopon_capability::{
 };
 use dekopon_concurrency::{Mutex, offload};
 use dekopon_core::{
-    Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, PrincipalKind,
-    ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn, SecretSinkKind,
-    SecretUse, SecretUseForm, SecretUseProposal, Subject, SubjectKind, SubjectScope,
+    Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, MemoryName, PrincipalId,
+    PrincipalKind, ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn,
+    SecretSinkKind, SecretUse, SecretUseForm, SecretUseProposal, Subject, SubjectKind,
+    SubjectScope,
 };
 pub use dekopon_policy::{AGENT_PROMPT_ACTION, PolicyBuildError, PolicyEngine, PolicyWorld};
 use dekopon_policy::{
@@ -325,6 +328,7 @@ impl fmt::Display for StartupWarning {
 pub struct ConstraintCatalog {
     sets: BTreeMap<CapabilityId, ConstraintSet>,
     agents: BTreeMap<AgentId, AgentCredentials>,
+    memories: BTreeMap<MemoryName, memories::Memory>,
 }
 
 impl ConstraintCatalog {
@@ -344,7 +348,7 @@ impl ConstraintCatalog {
         }
         Ok(Self {
             sets,
-            agents: BTreeMap::new(),
+            ..Self::default()
         })
     }
 
@@ -432,6 +436,9 @@ impl ConstraintCatalog {
                 }
                 continue;
             }
+            if set.takes_memory() {
+                continue;
+            }
             let namespace = storage.namespace.as_ref().unwrap_or(&set.provider).clone();
             let key = (namespace, storage.scope);
             if let Some(previous) = policies.namespaces.insert(key.clone(), storage.retention)
@@ -443,6 +450,7 @@ impl ConstraintCatalog {
                 });
             }
         }
+        self.keep_memories(&mut policies);
         Ok(policies)
     }
 
@@ -1014,12 +1022,24 @@ impl ConstraintSet {
         })
     }
 
-    fn policy_target(&self, capability: &CapabilityId) -> PolicyTarget {
-        PolicyTarget::Capability {
-            capability: capability.clone(),
-            provider: self.provider.clone(),
-            effect: self.effect,
-            risk: self.risk,
+    fn policy_target(
+        &self,
+        capability: &CapabilityId,
+        memory: Option<&MemoryName>,
+    ) -> PolicyTarget {
+        match memory {
+            None => PolicyTarget::Capability {
+                capability: capability.clone(),
+                provider: self.provider.clone(),
+                effect: self.effect,
+                risk: self.risk,
+            },
+            Some(memory) => PolicyTarget::Memory {
+                memory: memory.clone(),
+                capability: capability.clone(),
+                effect: self.effect,
+                risk: self.risk,
+            },
         }
     }
 
@@ -1367,6 +1387,9 @@ pub enum BrokerBuildError {
     #[error("constraint sets declare {} conflicting storage namespace(s): {}", conflicts.len(),
         conflicts.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
     ConflictingStorageNamespaces { conflicts: Vec<NamespaceConflict> },
+    #[error("memories are invalid: {}",
+        problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    InvalidMemories { problems: Vec<MemoryProblem> },
     #[error("identity mapping duplicates subject {subject:?}")]
     DuplicateSubjectMapping { subject: String },
 }
@@ -1380,6 +1403,7 @@ pub(crate) enum AuditEvent {
         via: Option<PrincipalId>,
         attested_subject: Option<Subject>,
         capability: CapabilityId,
+        memory: Option<MemoryName>,
         secrets: Vec<SecretDrn>,
         secret_sink: Option<SecretSinkKind>,
         provider: Option<ProviderId>,
@@ -1612,11 +1636,12 @@ impl Broker {
         &self,
         context: &AuthenticatedContext,
         capability: &CapabilityId,
+        memory: Option<&MemoryName>,
     ) -> Result<CapabilityDecision, Refusal> {
         // This check is the actual enforcement under Leniency::Tolerant, not just defense in
         // depth; never weaken it into an assertion or fold it into the policy decision, or an
         // unrouted but policy-anticipated capability would stop being denied.
-        let Some(set) = self.constraints.get(capability).cloned() else {
+        let Some(mut set) = self.constraints.get(capability).cloned() else {
             return Err(unevaluated_refusal("unconstrained-capability"));
         };
         if !probe_permits(context, set.effect) {
@@ -1630,10 +1655,11 @@ impl Broker {
         }
         let slots = render_chat_slots(set.constraints.http.as_ref(), context.chat_scope())
             .map_err(unevaluated_refusal)?;
-        let decision = self.authorize_capability(context, capability, &set, None);
+        let opened = self.named_memory(context, capability, &set, memory)?;
+        let decision = self.authorize_capability(context, set.policy_target(capability, memory));
         if !decision.allowed {
             let reason = denial_reason(&decision, "policy-denied");
-            return Err(Refusal {
+            let refusal = Refusal {
                 evaluation: Some(Box::new(PolicyEvaluation {
                     errors_present: decision.policy.errors_present,
                     cause: decision.policy.refusal,
@@ -1641,7 +1667,14 @@ impl Broker {
                     github_denial: decision.github_denial,
                 })),
                 ..determined_refusal(reason, decision.policy.determining_policy_ids)
+            };
+            return Err(match opened {
+                Some(_) => self.memory_closed(context, capability, memory, refusal),
+                None => refusal,
             });
+        }
+        if let (Some(opened), Some(storage)) = (opened, set.constraints.storage.as_mut()) {
+            opened.open_in(storage);
         }
         Ok(CapabilityDecision {
             set,
@@ -1763,21 +1796,19 @@ impl Broker {
     fn authorize_capability(
         &self,
         context: &AuthenticatedContext,
-        capability: &CapabilityId,
-        set: &ConstraintSet,
-        facts: Option<dekopon_policy::HttpRequestFacts>,
+        target: PolicyTarget,
     ) -> EvaluatedDecision {
         #[cfg(test)]
         tests::CAPABILITY_CHECKS.with(|checks| checks.set(checks.get() + 1));
         let request = PolicyRequest {
             principal: context.principal().clone(),
-            target: set.policy_target(capability),
+            target,
             context: policy_context(context),
         };
         Self::evaluate(
             &self.policy,
             request,
-            facts,
+            None,
             context.space.as_ref(),
             context.chat_scope().and_then(|scope| scope.github.as_ref()),
         )
@@ -1786,14 +1817,13 @@ impl Broker {
     fn request_policy(
         &self,
         context: &AuthenticatedContext,
-        capability: &CapabilityId,
-        set: &ConstraintSet,
+        target: PolicyTarget,
     ) -> RequestPolicy {
         RequestPolicy {
             engine: Arc::clone(&self.policy),
             request: PolicyRequest {
                 principal: context.principal().clone(),
-                target: set.policy_target(capability),
+                target,
                 context: policy_context(context),
             },
             space: context.space.clone(),
@@ -1934,8 +1964,9 @@ impl Broker {
     ) -> bool {
         set.available_in(context)
             && self
-                .authorize_capability(context, capability, set, None)
-                .allowed
+                .targets(context, capability, set)
+                .into_iter()
+                .any(|target| self.authorize_capability(context, target).allowed)
     }
 
     fn authorized_sets(
@@ -2294,6 +2325,14 @@ impl Broker {
             .collect::<Vec<_>>();
         if alternatives.is_empty() {
             return Some(ungranted_word(word));
+        }
+        // The invocation refuses a memory itself, with the names open here and an audit record.
+        if self
+            .constraints
+            .get(capability)
+            .is_some_and(ConstraintSet::takes_memory)
+        {
+            return None;
         }
         alternatives.sort_unstable();
         let reason = format!(
@@ -2846,11 +2885,17 @@ impl Broker {
             .chat_scope()
             .ok_or(BrokerError::StorageUnavailable)?;
         let agent = match context.actor() {
-            Actor::Agent { agent } => agent.clone(),
+            Actor::Agent { agent } => agent,
             Actor::Human { .. } | Actor::Service { .. } => {
                 return Err(BrokerError::StorageUnavailable);
             }
         };
+        let agent = request
+            .memory
+            .as_ref()
+            .and_then(|name| self.constraints.memories.get(name)?.agent())
+            .unwrap_or(agent)
+            .clone();
         let host = self
             .registry
             .storage_host()
@@ -2875,6 +2920,7 @@ impl Broker {
             scope.conversation.thread.clone(),
         )
         .with_principal(context.principal().clone())
+        .with_memory(request.memory.clone())
         .with_space_key(context.space_binding().map(|binding| binding.key));
         host.prepare_grant(grant_request)
             .map(Some)
@@ -2889,6 +2935,7 @@ impl Broker {
         assets: dekopon_broker_host::asset::AssetInputs,
         outputs: &mut dekopon_broker_host::asset::AssetOutputs,
     ) -> Result<InvocationResult, BrokerError> {
+        let name = request.memory.as_ref();
         let authorize = tracing::info_span!(
             "broker.authorize",
             invocation = %request.id,
@@ -2899,6 +2946,7 @@ impl Broker {
             trigger = tracing::field::Empty,
             outcome = tracing::field::Empty,
             policy.errors_present = tracing::field::Empty,
+            memory = name.map(MemoryName::as_str),
             secret = tracing::field::Empty,
             secret.selection = tracing::field::Empty,
             input = tracing::field::Empty,
@@ -2932,7 +2980,7 @@ impl Broker {
             }
             // Before the decision: a denial still records the defaulted secret it refused.
             let (login, secret_use) = self.command_login(context, &request.capability, proposal);
-            let mut decision = match self.authorize_invocation(context, &request.capability) {
+            let mut decision = match self.authorize_invocation(context, &request.capability, name) {
                 Ok(authorized) => authorized,
                 Err(refusal) => {
                     // A policy error denies exactly like a non-match; this is recorded as a flag
@@ -3080,6 +3128,7 @@ impl Broker {
             via: context.via().cloned(),
             attested_subject: context.attested_subject().cloned(),
             capability: request.capability.clone(),
+            memory: request.memory.clone(),
             secrets,
             secret_sink: secret_use.map(SecretUse::sink),
             provider: None,
@@ -3285,6 +3334,7 @@ impl Broker {
         let invocation_id = request.id.clone();
         let trace = request.trace_parent.trace();
         let capability = request.capability.clone();
+        let memory = request.memory;
         let proposal = ProposedInvocation::new(
             request.id,
             request.capability,
@@ -3294,7 +3344,8 @@ impl Broker {
         )
         .with_secret_use(secret_use);
         let request_authorizer = set.constraints.http.as_ref().map(|_| {
-            let policy = self.request_policy(context, &capability, &set);
+            let policy =
+                self.request_policy(context, set.policy_target(&capability, memory.as_ref()));
             let principal = context.principal().clone();
             let actor = context.actor().clone();
             let via = context.via().cloned();
@@ -3304,6 +3355,7 @@ impl Broker {
             let policy_digest = self.policy_digest.clone();
             let invocation = invocation_id.clone();
             let capability = capability.clone();
+            let memory = memory.clone();
             let authority = authority.clone();
             let sequence = std::sync::atomic::AtomicUsize::new(0);
             Arc::new(move |facts: dekopon_broker_host::HttpRequestFacts| {
@@ -3359,6 +3411,7 @@ impl Broker {
                     via: via.clone(),
                     attested_subject: subject.clone(),
                     capability: capability.clone(),
+                    memory: memory.clone(),
                     secrets: Vec::new(),
                     secret_sink: None,
                     provider: Some(provider.clone()),
@@ -3390,6 +3443,7 @@ impl Broker {
             via: context.via().cloned(),
             attested_subject: context.attested_subject().cloned(),
             capability: capability.clone(),
+            memory,
             secrets: authorized
                 .proposal()
                 .secret_use
@@ -4175,6 +4229,7 @@ fn emit_audit_event_record(event: &AuditEvent) {
             via,
             attested_subject,
             capability,
+            memory,
             secrets,
             secret_sink,
             provider,
@@ -4228,11 +4283,10 @@ fn emit_audit_event_record(event: &AuditEvent) {
                 policy.errors_present = policy_errors_present,
                 decision.point = decision_point.as_str(),
                 policy.digest = policy_digest.as_deref(),
+                memory = memory.as_ref().map(MemoryName::as_str),
                 secret = drns(secrets),
                 secret.sink = secret_sink.as_ref().map(ToString::to_string),
-                storage.scope_commitment = storage_scope_commitment
-                    .as_ref()
-                    .map(StorageScopeCommitment::as_str),
+                storage.scope_commitment = storage_scope_commitment.as_ref().map(StorageScopeCommitment::as_str),
                 storage.evidence = storage.as_ref().and_then(rendered),
             },
             "broker.decision"
@@ -4961,6 +5015,6 @@ fn storage_scope_permits(context: &AuthenticatedContext, set: &ConstraintSet) ->
     {
         Some(StorageScope::Space) => context.space.is_some(),
         Some(StorageScope::Agent | StorageScope::Instance) => context.space.is_none(),
-        Some(StorageScope::SharedConversation) | None => true,
+        Some(StorageScope::SharedConversation | StorageScope::Memory) | None => true,
     }
 }
