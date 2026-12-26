@@ -39,12 +39,12 @@ fn language_refusals() -> Vec<(Refusal, &'static str)> {
             "awk: `fflush()` is not supported: awk opens no files or pipes here",
         ),
         (
-            Refusal::Randomness("rand".into()),
-            "awk: `rand()` is not supported: the shell has no clock or entropy source",
+            Refusal::Random,
+            "awk: `rand()` is not supported: pass in a number from the shell, `awk -v r=$RANDOM '…'` (0 to 32767)",
         ),
         (
-            Refusal::Randomness("srand".into()),
-            "awk: `srand()` is not supported: the shell has no clock or entropy source",
+            Refusal::Seed,
+            "awk: `srand()` is not supported: there is no `rand()` to seed; `$RANDOM` in the shell is a new number each time",
         ),
         (
             Refusal::UserFunction,
@@ -190,9 +190,9 @@ fn refusal_arguments(refusal: &Refusal) -> Vec<String> {
         Refusal::Getline => "{getline}".into(),
         Refusal::Process => "{system(\"x\")}".into(),
         Refusal::Redirection => "{print > \"buf\"}".into(),
-        Refusal::StreamFunction(name)
-        | Refusal::Randomness(name)
-        | Refusal::UnknownFunction(name) => format!("{{{name}()}}"),
+        Refusal::StreamFunction(name) | Refusal::UnknownFunction(name) => format!("{{{name}()}}"),
+        Refusal::Random => "{rand()}".into(),
+        Refusal::Seed => "{srand()}".into(),
         Refusal::UserFunction => "function f(){}".into(),
         Refusal::RecordSeparator => "{RS}".into(),
         Refusal::NumberFormat(name) | Refusal::Environment(name) => format!("{{{name}}}"),
@@ -288,7 +288,7 @@ fn program_constructs_select_their_refusal_variants() {
         ("{printf x >> y}", Refusal::Redirection),
         ("{print x | y}", Refusal::Redirection),
         ("{close(1)}", Refusal::StreamFunction("close".into())),
-        ("{rand()}", Refusal::Randomness("rand".into())),
+        ("{rand()}", Refusal::Random),
         ("function f() {}", Refusal::UserFunction),
         ("func f(){}", Refusal::UserFunction),
         ("{gensub(1)}", Refusal::UnknownFunction("gensub".into())),

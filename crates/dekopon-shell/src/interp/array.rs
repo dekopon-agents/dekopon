@@ -1,9 +1,11 @@
+use std::borrow::Cow;
+
 use dekopon_process::LimitExceeded;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ArithExpr, Budget, CommandFailure, Evaluator, ExpansionOutput, FatalError, ListItem, Number,
-    Value, Word, is_variable_name, joined, parse_subscript,
+    ArithExpr, Budget, CommandFailure, Evaluator, ExpansionOutput, FatalError, ListItem, Live,
+    Number, Value, Word, is_variable_name, joined, parse_subscript,
 };
 use crate::ast::ArithNode;
 
@@ -11,6 +13,7 @@ use crate::ast::ArithNode;
 pub(super) enum Binding {
     Scalar(#[serde(with = "crate::script_process::bytes::text")] String),
     Indexed(Array),
+    Live(Live),
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -30,16 +33,26 @@ impl FromIterator<String> for Array {
 }
 
 impl Binding {
-    pub(super) fn element(&self, index: usize) -> Option<&str> {
+    pub(super) fn element(&self, index: usize) -> Result<Option<Cow<'_, str>>, CommandFailure> {
+        match self {
+            Self::Live(live) if index == 0 => live.read().map(|text| Some(text.into())),
+            Self::Scalar(_) | Self::Indexed(_) | Self::Live(_) => {
+                Ok(self.stored(index).map(Cow::Borrowed))
+            }
+        }
+    }
+
+    pub(super) fn stored(&self, index: usize) -> Option<&str> {
         match self {
             Self::Scalar(text) => (index == 0).then_some(text),
             Self::Indexed(array) => array.items.get(index)?.as_deref(),
+            Self::Live(_) => None,
         }
     }
 
     pub(super) fn count(&self) -> usize {
         match self {
-            Self::Scalar(_) => 1,
+            Self::Scalar(_) | Self::Live(_) => 1,
             Self::Indexed(array) => array.count,
         }
     }
@@ -148,13 +161,14 @@ impl Evaluator<'_> {
             )))
         })?;
         let text_index = match (self.binding(name), on_text) {
-            (Some(Binding::Scalar(_)), Some(access)) => Some(TextIndex {
+            (Some(Binding::Scalar(_) | Binding::Live(_)), Some(access)) => Some(TextIndex {
                 variable: name,
                 subscript: &text,
                 expression: &expression,
                 access,
             }),
-            (Some(Binding::Scalar(_)), None) | (Some(Binding::Indexed(_)) | None, _) => None,
+            (Some(Binding::Scalar(_) | Binding::Live(_)), None)
+            | (Some(Binding::Indexed(_)) | None, _) => None,
         };
         match self.evaluate_arithmetic_with(&expression, text_index)? {
             Number::Integer(index) => Ok(index),
@@ -232,6 +246,7 @@ impl Evaluator<'_> {
             let mut array = match slot.take() {
                 Some(Binding::Indexed(array)) => array,
                 Some(Binding::Scalar(text)) => Array::from_iter([text]),
+                Some(Binding::Live(live)) => Array::from_iter([live.read()?]),
                 None => Array::default(),
             };
             let written = array.write(name, writes, budget);

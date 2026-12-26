@@ -10,6 +10,8 @@ mod ifs;
 use case_pattern::PatternChar;
 mod file_operand;
 pub(crate) use file_operand::reads_workspace;
+mod live;
+use live::Live;
 mod nesting;
 mod several_files;
 pub(crate) mod stage_out;
@@ -796,6 +798,13 @@ pub(crate) fn execute(
                 .into_iter()
                 .chain([("IFS".to_owned(), DEFAULT_IFS.to_owned())])
                 .map(|(name, text)| (name, Binding::Scalar(text)))
+                .chain([
+                    ("RANDOM".to_owned(), Binding::Live(Live::Random)),
+                    (
+                        "SECONDS".to_owned(),
+                        Binding::Live(Live::Seconds(std::time::Instant::now())),
+                    ),
+                ])
                 .collect(),
         ),
         frames: Vec::new(),
@@ -1259,15 +1268,17 @@ impl<'a> Evaluator<'a> {
         self.globals.get(name)
     }
 
-    fn lookup(&self, name: &str) -> Option<&str> {
-        self.binding(name).and_then(|binding| binding.element(0))
+    fn separators(&self) -> Option<&str> {
+        self.binding("IFS").and_then(|binding| binding.stored(0))
     }
 
     fn assign(&mut self, name: &str, text: String) -> Result<(), LimitExceeded> {
         self.with_binding(name, |budget, slot| {
             match slot {
                 Some(Binding::Indexed(array)) => array.put(budget, 0, text, false)?,
-                Some(Binding::Scalar(_)) | None => *slot = Some(Binding::Scalar(text)),
+                Some(Binding::Scalar(_) | Binding::Live(_)) | None => {
+                    *slot = Some(Binding::Scalar(text));
+                }
             }
             Ok(())
         })
@@ -1284,7 +1295,7 @@ impl<'a> Evaluator<'a> {
         };
         let value = self.expanded_assignment(word)?;
         if assignment.append {
-            Ok(self.append(name, value)?)
+            self.append(name, value)
         } else {
             Ok(self.assign(name, value)?)
         }
@@ -1327,18 +1338,21 @@ impl<'a> Evaluator<'a> {
         };
         let appends = assignment.append && self.declared(&assignment.name);
         let value = self.expanded_assignment(word)?;
-        let value = match self.lookup(&assignment.name) {
-            Some(current) if appends => [current, &value].concat(),
+        let value = match self.selected(&assignment.name, None)? {
+            Some(current) if appends => [&*current, &value].concat(),
             Some(_) | None => value,
         };
         Ok(self.assign_prefix(&assignment.name, value, restore)?)
     }
 
-    fn append(&mut self, name: &str, text: String) -> Result<(), LimitExceeded> {
+    fn append(&mut self, name: &str, text: String) -> Result<(), CommandFailure> {
         self.with_binding(name, |budget, slot| {
             match slot {
                 Some(Binding::Indexed(array)) => array.put(budget, 0, text, true)?,
                 Some(Binding::Scalar(current)) => current.push_str(&text),
+                Some(Binding::Live(live)) => {
+                    *slot = Some(Binding::Scalar(live.read()? + &text));
+                }
                 None => *slot = Some(Binding::Scalar(text)),
             }
             Ok(())
@@ -4374,11 +4388,11 @@ impl<'a> Evaluator<'a> {
     }
 
     fn ifs(&self) -> Ifs {
-        Ifs::new(self.lookup("IFS").unwrap_or(DEFAULT_IFS))
+        Ifs::new(self.separators().unwrap_or(DEFAULT_IFS))
     }
 
     fn ifs_separator(&self) -> String {
-        self.lookup("IFS").map_or_else(
+        self.separators().map_or_else(
             || " ".to_owned(),
             |text| {
                 text.chars()
@@ -4739,9 +4753,10 @@ impl<'a> Evaluator<'a> {
             return Ok((Value::Array(values), true));
         }
         let selected = self.selected(name, index)?;
+        let bound = selected.is_some();
         Ok((
-            selected.map_or(Value::Null, |text| Value::String(text.to_owned())),
-            selected.is_some(),
+            selected.map_or(Value::Null, |text| Value::String(text.into_owned())),
+            bound,
         ))
     }
 
@@ -4764,21 +4779,20 @@ impl<'a> Evaluator<'a> {
         &mut self,
         name: &str,
         index: Option<&Index>,
-    ) -> Result<Option<&str>, CommandFailure> {
+    ) -> Result<Option<Cow<'_, str>>, CommandFailure> {
         let position = match index {
             Some(Index::At(word)) => {
                 let length = match self.binding(name) {
                     Some(Binding::Indexed(array)) => array.items.len(),
-                    Some(Binding::Scalar(_)) | None => 0,
+                    Some(Binding::Scalar(_) | Binding::Live(_)) | None => 0,
                 };
                 let position = self.subscript(name, word, Some(TextAccess::Read))?;
                 array::resolve(name, position, length)?
             }
             Some(Index::All | Index::AllJoined) | None => 0,
         };
-        Ok(self
-            .binding(name)
-            .and_then(|binding| binding.element(position)))
+        self.binding(name)
+            .map_or(Ok(None), |binding| binding.element(position))
     }
 
     fn literal_pattern(
@@ -4892,11 +4906,11 @@ impl<'a> Evaluator<'a> {
         &self,
         name: &str,
         text_index: Option<TextIndex<'_>>,
-    ) -> Result<&str, CommandFailure> {
+    ) -> Result<Cow<'_, str>, CommandFailure> {
         match self.binding(name) {
-            Some(binding) => Ok(binding.element(0).unwrap_or_default()),
+            Some(binding) => Ok(binding.element(0)?.unwrap_or_default()),
             None if self.options.nounset => Err(unbound(name)),
-            None => text_index.map_or(Ok(""), |index| Err(index.refusal(name))),
+            None => text_index.map_or(Ok("".into()), |index| Err(index.refusal(name))),
         }
     }
 
@@ -4923,7 +4937,7 @@ impl<'a> Evaluator<'a> {
                         let value = self.parameter_value(&Parameter::Positional(position))?;
                         to_number(name, &into_text(value))?
                     }
-                    Err(_) => to_number(name, self.arithmetic_name(name, text_index)?)?,
+                    Err(_) => to_number(name, &self.arithmetic_name(name, text_index)?)?,
                 };
                 let mut hops = 0;
                 loop {
@@ -4936,7 +4950,7 @@ impl<'a> Evaluator<'a> {
                                     "dekopon-shell: arithmetic: {name}: expression recursion level exceeded"
                                 )));
                             }
-                            operand = to_number(&next, self.arithmetic_name(&next, text_index)?)?;
+                            operand = to_number(&next, &self.arithmetic_name(&next, text_index)?)?;
                         }
                     }
                 }
