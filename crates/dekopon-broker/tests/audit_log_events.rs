@@ -214,6 +214,7 @@ fn request(id: &str, capability: &str, input: serde_json::Value) -> InvocationRe
             .parse()
             .expect("valid traceparent fixture"),
         input,
+        memory: None,
         secret_use: None,
     }
 }

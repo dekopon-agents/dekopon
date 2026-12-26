@@ -1015,6 +1015,7 @@ async fn a_fired_digest_cannot_write_and_can_decline_after_reads() {
                 capability: "http-probe.purge".parse().unwrap(),
                 trace_parent: TraceParent::new([1; 16], [2; 8], 1).unwrap(),
                 input: json!({}),
+                memory: None,
                 secret_use: None,
             },
             Default::default(),

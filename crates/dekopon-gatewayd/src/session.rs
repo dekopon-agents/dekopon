@@ -84,6 +84,7 @@ mod failover;
 pub(crate) use failover::Failover;
 mod learned;
 mod mail;
+mod memories;
 pub(crate) use mail::MailRoom;
 mod overheard;
 pub(crate) use overheard::Due;
@@ -4889,6 +4890,27 @@ async fn session_turn(
         max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
         ..shell
     };
+    let mut memories = None;
+    // Progress joins the leg after these commands, or a followed thread would show work for a message the agent declines.
+    let leg = if leg.memories().is_empty() {
+        leg
+    } else {
+        let leg = Arc::new(leg);
+        let runtime = ShellRuntime {
+            invoker: Arc::clone(&leg),
+            limits: opening_limits,
+            calls: calls.clone(),
+            threads: runner.shell_threads.clone(),
+        };
+        let who = arrivals::runs_as(route, message);
+        memories = memories::listing(runner, runtime, who).await;
+        deferred.memories = memories.as_deref().map(memories::recorded);
+        // Only a gateway that is shutting down leaves a command holding the leg.
+        let Some(leg) = Arc::into_inner(leg) else {
+            return Ended::failed("opening-task");
+        };
+        leg
+    };
     let leg = Arc::new(
         leg.with_progress(Arc::clone(&progress_sink), calls.clone())
             .with_chat_actions(
@@ -5283,6 +5305,9 @@ async fn session_turn(
                     learned::append_team(&mut text, &notes, &who);
                 }
             }
+            if let Some(memories) = memories {
+                text.push_str(&memories);
+            }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_receipt(receipt)
                 .with_earlier(&earlier)
@@ -5625,6 +5650,7 @@ async fn session_turn(
                         opening,
                         cap,
                         &mut steers.raw_texts.lock(),
+                        deferred.memories.as_deref(),
                     );
                     retain_completed_work(
                         &mut captured,

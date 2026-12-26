@@ -59,8 +59,8 @@ use cedar_policy::{
 };
 use dekopon_capability::EffectKind;
 use dekopon_core::{
-    AgentId, CapabilityId, GroupId, IdentifierError, Namespace, PrincipalId, PrincipalKind,
-    ProviderId, RiskLevel, SecretDrn, SecretSinkKind, Subject,
+    AgentId, CapabilityId, GroupId, IdentifierError, MemoryName, Namespace, PrincipalId,
+    PrincipalKind, ProviderId, RiskLevel, SecretDrn, SecretSinkKind, Subject,
 };
 use miette::Diagnostic as _;
 use serde_json::json;
@@ -91,6 +91,7 @@ const PRINCIPAL_TYPE: &str = "Dekopon::Principal";
 const PROVIDER_TYPE: &str = "Dekopon::Provider";
 const AGENT_TYPE: &str = "Dekopon::Agent";
 const SECRET_TYPE: &str = "Dekopon::Secret";
+const MEMORY_TYPE: &str = "Dekopon::Memory";
 const ACTION_TYPE: &str = "Dekopon::Action";
 const GROUP_TYPE: &str = "Dekopon::Group";
 const PROVIDER_GROUP_SUFFIX: &str = ":*";
@@ -106,6 +107,8 @@ pub struct PolicyWorld {
     capabilities: BTreeMap<CapabilityId, ProviderId>,
     read_only: BTreeSet<CapabilityId>,
     secrets: BTreeSet<SecretDrn>,
+    memories: BTreeSet<MemoryName>,
+    memory_capabilities: BTreeSet<CapabilityId>,
     phantom_capabilities: BTreeSet<CapabilityId>,
     phantom_providers: BTreeSet<ProviderId>,
     phantom_action_groups: BTreeSet<String>,
@@ -164,6 +167,17 @@ impl PolicyWorld {
 
     pub fn secrets(&self) -> impl Iterator<Item = &SecretDrn> {
         self.secrets.iter()
+    }
+
+    #[must_use]
+    pub fn with_memories(
+        mut self,
+        memories: impl IntoIterator<Item = MemoryName>,
+        capabilities: impl IntoIterator<Item = CapabilityId>,
+    ) -> Self {
+        self.memories.extend(memories);
+        self.memory_capabilities.extend(capabilities);
+        self
     }
 
     #[must_use]
@@ -329,14 +343,23 @@ impl PolicyWorld {
         let secret_context = context(&["capability", "provider", "sink", "selection"]);
 
         let mut actions = serde_json::Map::new();
-        for (capability, groups) in self
+        for (capability, groups, resources) in self
             .capabilities
             .iter()
-            .map(|(capability, provider)| (capability, self.action_groups_of(capability, provider)))
+            .map(|(capability, provider)| {
+                let resources: &[&str] = if self.memory_capabilities.contains(capability) {
+                    &["Memory"]
+                } else {
+                    &["Provider"]
+                };
+                let groups = self.action_groups_of(capability, provider);
+                (capability, groups, resources)
+            })
+            // An unloaded capability's configuration isn't known, so a rule may name either.
             .chain(
                 self.phantom_capabilities
                     .iter()
-                    .map(|capability| (capability, Vec::new())),
+                    .map(|capability| (capability, Vec::new(), &["Provider", "Memory"][..])),
             )
         {
             let member_of = groups
@@ -349,7 +372,7 @@ impl PolicyWorld {
                     "memberOf": member_of,
                     "appliesTo": {
                         "principalTypes": ["Principal"],
-                        "resourceTypes": ["Provider"],
+                        "resourceTypes": resources,
                         "context": capability_context,
                     }
                 }),
@@ -375,7 +398,8 @@ impl PolicyWorld {
             ),
             ("Group".to_owned(), entity_shape.clone()),
             ("Provider".to_owned(), entity_shape.clone()),
-            ("Agent".to_owned(), entity_shape),
+            ("Agent".to_owned(), entity_shape.clone()),
+            ("Memory".to_owned(), entity_shape),
         ]);
         actions.insert(
             SECRET_USE_ACTION.to_owned(),
@@ -406,6 +430,12 @@ pub enum PolicyTarget {
     Capability {
         capability: CapabilityId,
         provider: ProviderId,
+        effect: EffectKind,
+        risk: RiskLevel,
+    },
+    Memory {
+        memory: MemoryName,
+        capability: CapabilityId,
         effect: EffectKind,
         risk: RiskLevel,
     },
@@ -443,7 +473,9 @@ impl PolicyTarget {
     #[must_use]
     pub fn action(&self) -> &str {
         match self {
-            Self::Capability { capability, .. } => capability.as_str(),
+            Self::Capability { capability, .. } | Self::Memory { capability, .. } => {
+                capability.as_str()
+            }
             Self::AgentPrompt { .. } => AGENT_PROMPT_ACTION,
             Self::SecretUse { .. } => SECRET_USE_ACTION,
         }
@@ -557,6 +589,7 @@ struct EntityTypes {
     provider: EntityTypeName,
     agent: EntityTypeName,
     secret: EntityTypeName,
+    memory: EntityTypeName,
 }
 
 impl EntityTypes {
@@ -567,6 +600,7 @@ impl EntityTypes {
             provider: entity_type_name(PROVIDER_TYPE)?,
             agent: entity_type_name(AGENT_TYPE)?,
             secret: entity_type_name(SECRET_TYPE)?,
+            memory: entity_type_name(MEMORY_TYPE)?,
         })
     }
 }
@@ -888,6 +922,12 @@ impl PolicyEngine {
         };
         let action = entity_uid(&self.entity_types.action, target.action());
         let principal = entity_uid(&self.entity_types.principal, principal.as_str());
+        let judged = |effect: EffectKind, risk: RiskLevel| {
+            serde_json::Map::from_iter([
+                ("effect".to_owned(), json!(effect.to_string())),
+                ("risk".to_owned(), json!(risk.to_string())),
+            ])
+        };
         let (resource, mut attributes) = match target {
             PolicyTarget::Capability {
                 provider,
@@ -896,10 +936,16 @@ impl PolicyEngine {
                 ..
             } => (
                 entity_uid(&self.entity_types.provider, provider.as_str()),
-                serde_json::Map::from_iter([
-                    ("effect".to_owned(), json!(effect.to_string())),
-                    ("risk".to_owned(), json!(risk.to_string())),
-                ]),
+                judged(effect, risk),
+            ),
+            PolicyTarget::Memory {
+                memory,
+                effect,
+                risk,
+                ..
+            } => (
+                entity_uid(&self.entity_types.memory, memory.as_str()),
+                judged(effect, risk),
             ),
             PolicyTarget::AgentPrompt { agent } => (
                 entity_uid(&self.entity_types.agent, agent.as_str()),
@@ -996,6 +1042,18 @@ impl Access {
         match (self, other) {
             (Self::Denied, _) | (_, Self::Denied) => Self::Denied,
             (Self::Allowed, access) | (access, Self::Allowed) => access,
+            (Self::Conditional(mut fields), Self::Conditional(other)) => {
+                fields.extend(other);
+                Self::Conditional(fields)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Allowed, _) | (_, Self::Allowed) => Self::Allowed,
+            (Self::Denied, access) | (access, Self::Denied) => access,
             (Self::Conditional(mut fields), Self::Conditional(other)) => {
                 fields.extend(other);
                 Self::Conditional(fields)
@@ -1434,6 +1492,14 @@ fn classify_policies(
                         });
                     }
                 }
+                MEMORY_TYPE => {
+                    if !world.memories.iter().any(|memory| memory.as_str() == value) {
+                        return Err(PolicyBuildError::UnknownMemory {
+                            policy: id.clone(),
+                            memory: value,
+                        });
+                    }
+                }
                 ACTION_TYPE => {
                     if matches!(value.as_str(), AGENT_PROMPT_ACTION | SECRET_USE_ACTION) {
                         continue;
@@ -1582,6 +1648,14 @@ fn build_entities(world: &PolicyWorld, schema: &Schema) -> Result<Entities, Poli
                 .map(SecretDrn::as_str)
                 .collect::<Vec<_>>(),
         ),
+        (
+            MEMORY_TYPE,
+            world
+                .memories
+                .iter()
+                .map(MemoryName::as_str)
+                .collect::<Vec<_>>(),
+        ),
     ] {
         let type_name = entity_type_name(type_name)?;
         for id in ids {
@@ -1648,6 +1722,14 @@ fn policy_digest(
     }
     for secret in &world.secrets {
         hasher.update(format!("{SECRET_TYPE}::{:?}", secret.as_str()).as_bytes());
+        hasher.update([0]);
+    }
+    for memory in &world.memories {
+        hasher.update(format!("{MEMORY_TYPE}::{:?}", memory.as_str()).as_bytes());
+        hasher.update([0]);
+    }
+    for capability in &world.memory_capabilities {
+        hasher.update(format!("{capability} takes {MEMORY_TYPE}").as_bytes());
         hasher.update([0]);
     }
     hasher.update(b"actions\0");
@@ -1731,6 +1813,10 @@ pub enum PolicyBuildError {
     },
     #[error("policy {policy} names undeclared secret {secret:?}")]
     UnknownSecret { policy: String, secret: String },
+    #[error(
+        "policy {policy} names undeclared memory {memory:?}; `memories` declares none by that name"
+    )]
+    UnknownMemory { policy: String, memory: String },
     #[error("policy {policy} names malformed secret DRN {secret:?}")]
     MalformedSecret {
         policy: String,

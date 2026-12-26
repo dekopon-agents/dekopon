@@ -92,6 +92,44 @@ async fn quick_broker_help_followed_by_decline_keeps_native_slack_quiet() {
     assert!(http.calls().is_empty(), "{:?}", http.calls());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_memories_before_a_declined_follow_keeps_native_slack_quiet() {
+    let directory = temporary();
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![
+            ResponseEnvelope::chat_capabilities(
+                vec![capability("memory.read")],
+                vec!["memory".to_owned()],
+                BTreeMap::new(),
+                Some("alice".parse().unwrap()),
+            )
+            .with_memories(vec![dekopon_broker_protocol::OpenMemory {
+                name: "house".parse().unwrap(),
+                about: "how the house runs".to_owned(),
+                access: dekopon_broker_protocol::StorageAccess::ReadOnly,
+            }]),
+            invoked("memory.read", json!({})),
+        ],
+    )
+    .await;
+    let model = InterruptibleModel::new([decline_reply()]);
+    let http = spawn_http_mock(|_, _| json!({"ok":true}));
+    let session = start_native_follow(ConversationKind::Thread, broker, Arc::clone(&model), &http);
+    model.wait_until_entered().await;
+    model.release();
+    session.await.unwrap();
+    assert!(matches!(
+        observed.try_recv().unwrap().request,
+        BrokerRequest::Capabilities { .. }
+    ));
+    assert!(matches!(
+        observed.try_recv().unwrap().request,
+        BrokerRequest::Run { .. }
+    ));
+    assert!(http.calls().is_empty(), "{:?}", http.calls());
+}
+
 #[tokio::test]
 async fn slack_agent_follows_open_native_stop_on_capability_work_without_a_progress_grant() {
     for kind in [

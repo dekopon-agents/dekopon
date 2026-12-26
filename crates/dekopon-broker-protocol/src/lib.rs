@@ -22,7 +22,7 @@ use std::{
 };
 
 pub use dekopon_capability::{
-    ContinuityPolicy, ConversationLevel, InvocationOutcome, InvocationResult,
+    ContinuityPolicy, ConversationLevel, InvocationOutcome, InvocationResult, StorageAccess,
 };
 pub use dekopon_core::{CallUsage, ProviderFailureDetail};
 
@@ -42,7 +42,7 @@ pub use conversation::{
     ConversationMatchProblem, RouteKind,
 };
 use dekopon_core::{
-    AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, ProviderId,
+    AgentId, AttestedSubject, CapabilityId, InvocationId, MemoryName, PrincipalId, ProviderId,
     SecretUseProposal, TraceId, TraceIdError, TransportId, github::GithubLogin,
 };
 use dekopon_provider_sdk::ProviderCapability;
@@ -254,6 +254,8 @@ pub struct InvocationRequest {
     pub trace_parent: TraceParent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_use: Option<SecretUseProposal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryName>,
     pub input: Value,
 }
 
@@ -495,6 +497,15 @@ pub struct SessionSurface {
     pub participant: Option<SessionParticipant>,
     pub space: Option<Vec<CapabilityId>>,
     pub retired_workspaces: Vec<RetiredWorkspace>,
+    pub memories: Vec<OpenMemory>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OpenMemory {
+    pub name: MemoryName,
+    pub about: String,
+    pub access: StorageAccess,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1124,6 +1135,22 @@ impl ResponseEnvelope {
     }
 
     #[must_use]
+    pub fn with_memories(mut self, open: Vec<OpenMemory>) -> Self {
+        match &mut self.response {
+            BrokerResponse::Capabilities { memories, .. } => *memories = open,
+            BrokerResponse::Ran { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Error { .. }
+            | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
+            | BrokerResponse::Generation(_) => {}
+        }
+        self
+    }
+
+    #[must_use]
     pub const fn capabilities(
         capabilities: Vec<AvailableCapability>,
         command_words: Vec<String>,
@@ -1141,6 +1168,7 @@ impl ResponseEnvelope {
                 space: None,
                 continuity_policy: ContinuityPolicy::Paranoid,
                 retired_workspaces: Vec::new(),
+                memories: Vec::new(),
             },
         }
     }
@@ -1164,6 +1192,7 @@ impl ResponseEnvelope {
                 space: None,
                 continuity_policy: ContinuityPolicy::Paranoid,
                 retired_workspaces: Vec::new(),
+                memories: Vec::new(),
             },
         }
     }
@@ -1279,6 +1308,8 @@ pub enum BrokerResponse {
             rename = "retiredWorkspaces"
         )]
         retired_workspaces: Vec<RetiredWorkspace>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        memories: Vec<OpenMemory>,
     },
     Invocation {
         result: InvocationResult,
@@ -1793,6 +1824,7 @@ impl BrokerClient {
                 space,
                 continuity_policy,
                 retired_workspaces,
+                memories,
             } => Ok(SessionSurface {
                 capabilities,
                 command_words,
@@ -1804,6 +1836,7 @@ impl BrokerClient {
                 space,
                 continuity_policy,
                 retired_workspaces,
+                memories,
             }),
             BrokerResponse::Error { code, message } => {
                 match SessionRefusal::from_error(&code, &message) {

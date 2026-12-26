@@ -448,6 +448,7 @@ async fn every_audit_record_carries_the_client_s_w3c_trace_id() {
                     .parse::<CapabilityId>()
                     .expect("capability"),
                 trace_parent: trace_parent(),
+                memory: None,
                 secret_use: None,
                 input: serde_json::json!({"text": "hello through broker"}),
             },
@@ -480,6 +481,7 @@ async fn every_audit_record_carries_the_client_s_w3c_trace_id() {
                     .parse::<CapabilityId>()
                     .expect("capability"),
                 trace_parent: trace_parent(),
+                memory: None,
                 secret_use: None,
                 input: serde_json::json!({"text": "hello"}),
             },

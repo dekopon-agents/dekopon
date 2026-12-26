@@ -761,6 +761,7 @@ impl Broker {
             via: context.via().cloned(),
             attested_subject: context.attested_subject().cloned(),
             capability: (*capability).clone(),
+            memory: None,
             secrets,
             secret_sink,
             provider: Some(set.provider.clone()),

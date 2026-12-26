@@ -303,6 +303,7 @@ identifier!(
     "A validated authenticated principal identifier."
 );
 identifier!(GroupId, "group", "A validated principal group identifier.");
+identifier!(MemoryName, "memory", "A validated memory name.");
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]

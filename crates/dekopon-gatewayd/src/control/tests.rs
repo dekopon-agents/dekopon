@@ -421,8 +421,10 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
             CommandRunOutcome::Proposed {
                 capability: proposed,
                 input,
+                memory,
                 secret_use,
             } => {
+                assert_eq!(memory, None);
                 assert!(!matches!(expected, Expected::CapabilityDenied));
                 assert_eq!(proposed, capability);
                 (input, secret_use)
@@ -466,6 +468,7 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
                         .unwrap(),
                     capability: capability.clone(),
                     input,
+                    memory: None,
                     secret_use,
                 },
                 AssetInputs {
@@ -982,9 +985,11 @@ async fn the_spawn_command_accepts_the_same_effort_levels_as_the_listener() {
         let proposed = match provider.run_command("dekopon", &args, false).await.unwrap() {
             CommandRunOutcome::Proposed {
                 input,
+                memory,
                 secret_use,
                 capability,
             } => {
+                assert_eq!(memory, None);
                 assert_eq!(capability.as_str(), "gateway-control.agent.spawn");
                 assert_eq!(
                     input,

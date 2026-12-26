@@ -152,6 +152,7 @@ pub(super) fn request(id: &str, capability: &str, input: serde_json::Value) -> I
             .expect("valid capability fixture"),
         trace_parent: TRACE_PARENT.parse().expect("valid traceparent fixture"),
         input,
+        memory: None,
         secret_use: None,
     }
 }
@@ -2681,6 +2682,7 @@ async fn a_command_word_s_basic_proposal_needs_a_binding_for_its_exact_username(
         CommandRunOutcome::Proposed {
             capability: "http-probe.fetch".parse().expect("capability"),
             input: json!({"uri": uri}),
+            memory: None,
             secret_use: Some(SecretUseProposal::HttpBasic {
                 secret: secret_drn(),
                 username: "user-a".to_owned(),
@@ -2694,6 +2696,7 @@ async fn a_command_word_s_basic_proposal_needs_a_binding_for_its_exact_username(
     let CommandRunOutcome::Proposed {
         capability,
         input,
+        memory: None,
         secret_use,
     } = proposed
     else {
@@ -2707,6 +2710,7 @@ async fn a_command_word_s_basic_proposal_needs_a_binding_for_its_exact_username(
         capability: capability.clone(),
         trace_parent: TRACE_PARENT.parse().expect("valid traceparent fixture"),
         input: input.clone(),
+        memory: None,
         secret_use: secret_use.clone(),
     };
 
@@ -3632,6 +3636,7 @@ async fn a_command_word_renders_help_and_reads_the_piped_value_through_the_broke
     assert_eq!(
         proposed,
         CommandRunOutcome::Proposed {
+            memory: None,
             secret_use: None,
             capability: "cli-probe.upper".parse().expect("valid capability fixture"),
             input: json!({"text": "", "piped": true}),

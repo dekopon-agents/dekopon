@@ -126,6 +126,7 @@ fn proposal(id: &str) -> InvocationRequest {
             .expect("valid capability fixture"),
         trace_parent: TRACE_PARENT.parse().expect("valid traceparent fixture"),
         input: serde_json::json!({"text": "refused"}),
+        memory: None,
         secret_use: None,
     }
 }
