@@ -60,16 +60,25 @@ async fn a_thread_that_ran_out_of_time_keeps_its_claim_and_hears_an_untagged_con
         );
     let mut route = route(model_config());
     route.max_duration = Some(Duration::from_secs(30));
+    let question = owned_slack_message("<@u0botbot> question", false);
+    let claim = question
+        .thread_continuation
+        .as_ref()
+        .expect("Agent claim")
+        .claim
+        .clone();
     let driver = Arc::new(RecordingDriver::default());
     let (model, session) = begin_parked_turn(
         &mut runner,
         route.clone(),
-        owned_slack_message("<@u0botbot> question", false),
+        question,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
     finish_wall_clock_turn(&model, session).await;
+    assert_eq!(*ownership.claimed.lock(), [claim]);
     assert!(ownership.revoked.lock().is_empty());
+    assert!(ownership.released.lock().is_empty());
     Arc::get_mut(&mut runner).unwrap().models = Arc::new(ModelCache::new(Arc::new(
         ModelScript::new([answer("carried on")]),
     )));

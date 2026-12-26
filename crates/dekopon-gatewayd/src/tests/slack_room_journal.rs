@@ -3752,6 +3752,7 @@ const SOURCE: &str = "gsource";
 const SOURCE_B: &str = "gsourceb";
 
 const STAY: &str = "dekopon-provider-follow.stay";
+const FIRST_INVITATION: u64 = 0;
 
 fn space_follower(principal: &str) -> ResponseEnvelope {
     ResponseEnvelope::chat_capabilities(
@@ -3763,16 +3764,48 @@ fn space_follower(principal: &str) -> ResponseEnvelope {
     .with_space(Some(vec![STAY.parse().unwrap()]))
 }
 
+fn quoting_post(user: &str, id: &str, root: &str, typed: &str) -> InboundMessage {
+    let mut inbound = room_message(user, id, root, typed);
+    inbound.conversation.kind = ConversationKind::Thread;
+    inbound.text = format!("{typed}\n[quoted Slack forward]\nQUOTED-TEXT\n[/quoted Slack forward]");
+    inbound.slack_room_text = Some(crate::transport::SlackRoomText::WithPreview(typed.into()));
+    inbound
+}
+
+fn follow_nobody_yet(runner: &mut Arc<SessionRunner>) -> Arc<crate::follow::FollowTable> {
+    let table = crate::follow::FollowTable::restored(None, Vec::new(), SystemTime::now());
+    let table = Arc::new(table);
+    Arc::get_mut(runner).unwrap().follow = Some(Arc::clone(&table));
+    table
+}
+
+fn said_in_order<'a>(
+    prompt: &[(String, String)],
+    expected: impl IntoIterator<Item = (&'a str, &'a str)>,
+    case: &str,
+) {
+    let mut rest = prompt.iter();
+    for (role, words) in expected {
+        assert!(
+            rest.any(|(seen, said)| seen == role && said.contains(words)),
+            "{case}, {words}: {prompt:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_third_speaker_in_a_newly_followed_private_thread_reads_each_post_once_as_typed() {
     let root = "1700000000.000001";
-    for (bob_posts, job_ends, cut) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (true, false, true),
+    for (bob_posts, dan_untagged, job_ends, cut) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (true, false, false, true),
     ] {
-        let case = format!("bob posts {bob_posts}, job ends {job_ends}, cut {cut}");
+        let case = format!(
+            "bob posts {bob_posts}, dan untagged {dan_untagged}, job ends {job_ends}, cut {cut}"
+        );
         let directory = temporary();
         let journal = temporary();
         let hold = Arc::new(HeldRun::default());
@@ -3791,6 +3824,7 @@ async fn a_third_speaker_in_a_newly_followed_private_thread_reads_each_post_once
             ]
             .into_iter()
             .chain(bob_posts.then(|| space_follower("bob")))
+            .chain(dan_untagged.then(|| space_follower("dan")))
             .chain([space_follower("carol")])
             .map(plain_response)
             .collect(),
@@ -3806,28 +3840,18 @@ async fn a_third_speaker_in_a_newly_followed_private_thread_reads_each_post_once
             ]
             .into_iter()
             .chain(ending)
+            .chain(dan_untagged.then(|| answer("hello dan")))
             .chain([answer("hello carol")]),
             if cut { 3 } else { 0 },
         );
         let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
-        Arc::get_mut(&mut runner).unwrap().follow = Some(Arc::new(
-            crate::follow::FollowTable::restored(None, Vec::new(), SystemTime::now()),
-        ));
+        let table = follow_nobody_yet(&mut runner);
         let mut route = persistent_route(model_config(), window());
         route.follow = true;
         if cut {
             route.max_duration = Some(Duration::from_secs(5));
         }
         let driver = Arc::new(RoomDriver::default());
-        let post = |user: &str, id: &str, typed: &str| {
-            let mut inbound = room_message(user, id, root, typed);
-            inbound.conversation.kind = ConversationKind::Thread;
-            inbound.text =
-                format!("{typed}\n[quoted Slack forward]\nQUOTED-TEXT\n[/quoted Slack forward]");
-            inbound.slack_room_text =
-                Some(crate::transport::SlackRoomText::WithPreview(typed.into()));
-            inbound
-        };
         let run = |inbound| {
             run_session(
                 Arc::clone(&runner),
@@ -3836,7 +3860,7 @@ async fn a_third_speaker_in_a_newly_followed_private_thread_reads_each_post_once
                 Arc::clone(&driver) as Arc<dyn ChatDriver>,
             )
         };
-        let first = post("u1", root, "ALICE-WORDS");
+        let first = quoting_post("u1", root, root, "ALICE-WORDS");
         let notice = jobs_e2e::notice_for(&first, 8);
         let notice_text = notice.text.clone();
         let turn = tokio::spawn(run(first));
@@ -3844,7 +3868,13 @@ async fn a_third_speaker_in_a_newly_followed_private_thread_reads_each_post_once
             .await
             .unwrap();
         if bob_posts {
-            run(post("u2", "1700000000.000002", "BOB-WORDS")).await;
+            run(quoting_post("u2", "1700000000.000002", root, "BOB-WORDS")).await;
+        }
+        if dan_untagged {
+            let mut line = quoting_post("u4", "1700000000.000004", root, "DAN-WORDS");
+            line.message_id = MessageId::Follow("1700000000.000004".into(), FIRST_INVITATION);
+            line.slack_private_follow = true;
+            run(line).await;
         }
         if job_ends {
             run(notice).await;
@@ -3858,11 +3888,14 @@ async fn a_third_speaker_in_a_newly_followed_private_thread_reads_each_post_once
         if cut {
             tokio::time::resume();
         }
-        let mut third = room_message("u3", "1700000000.000003", root, "CAROL-WORDS");
+        let mut third = room_message("u3", "1700000000.000005", root, "CAROL-WORDS");
         third.conversation.kind = ConversationKind::Thread;
         third.slack_private_follow = true;
+        let follow = table.ticket(&route.follow_key(&third.conversation), SystemTime::now());
+        assert_eq!(follow.invitation(), Some(FIRST_INVITATION), "{case}");
         run(third).await;
-        assert_eq!(model.requests(), 4, "{case}");
+        let last = 3 + usize::from(dan_untagged);
+        assert_eq!(model.requests(), last + 1, "{case}");
         assert_eq!(driver.0.lock().last().unwrap().1, "hello carol", "{case}");
 
         let asked = joined(&model.prompt(0));
@@ -3872,13 +3905,14 @@ async fn a_third_speaker_in_a_newly_followed_private_thread_reads_each_post_once
         assert_eq!(during.contains("BOB-WORDS"), bob_posts, "{during}");
         assert_eq!(during.contains(&notice_text), job_ends, "{during}");
 
-        let prompt = model.prompt(3);
+        let prompt = model.prompt(last);
         let text = joined(&prompt);
         assert!(!text.contains("QUOTED-TEXT"), "{case}: {prompt:?}");
         assert!(!text.contains("participant joined"), "{case}: {prompt:?}");
         for (words, times) in [
             ("ALICE-WORDS", 1),
             ("BOB-WORDS", usize::from(bob_posts)),
+            ("DAN-WORDS", usize::from(dan_untagged)),
             (notice_text.as_str(), usize::from(job_ends)),
             ("CAROL-WORDS", 1),
         ] {
@@ -3889,8 +3923,7 @@ async fn a_third_speaker_in_a_newly_followed_private_thread_reads_each_post_once
         } else {
             "SETTLED"
         };
-        let mut rest = prompt.iter();
-        for (role, words) in [
+        let expected = [
             (
                 "user",
                 "[gateway: authenticated participant: alice]\nALICE-WORDS",
@@ -3904,16 +3937,13 @@ async fn a_third_speaker_in_a_newly_followed_private_thread_reads_each_post_once
             "[gateway: authenticated participant: bob]\nBOB-WORDS",
         )))
         .chain(job_ends.then_some(("user", notice_text.as_str())))
-        .chain([
-            ("tool", "kumquat"),
-            ("assistant", reply),
-            ("user", "CAROL-WORDS"),
-        ]) {
-            assert!(
-                rest.any(|(seen, said)| seen == role && said.contains(words)),
-                "{case}, {words}: {prompt:?}"
-            );
-        }
+        .chain([("tool", "kumquat"), ("assistant", reply)])
+        .chain(dan_untagged.then_some((
+            "user",
+            "[gateway: authenticated participant: dan]\nDAN-WORDS",
+        )))
+        .chain([("user", "CAROL-WORDS")]);
+        said_in_order(&prompt, expected, &case);
     }
 }
 

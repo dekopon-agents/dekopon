@@ -113,11 +113,13 @@ impl Running {
         }
     }
 
-    // None until the broker has said who a line's speaker is, which a room's history needs.
+    // None until the broker has said who a line's speaker is, which a room's history needs and a
+    // turn that began before its chat was a room never asks.
     pub(super) fn introduction(&self, line: &FollowUp) -> Option<Introduction> {
         match &self.introductions {
             Some(known) => known.get(line.message.subject.name()).cloned(),
-            None => Some(Introduction::NotNeeded),
+            None => (!slack_history::enabled(&self.route, &line.message))
+                .then_some(Introduction::NotNeeded),
         }
     }
 }
