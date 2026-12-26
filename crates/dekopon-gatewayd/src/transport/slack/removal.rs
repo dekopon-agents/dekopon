@@ -141,10 +141,13 @@ impl StreamRemoval {
         let stopped = pauses.send(removing("chat.stopStream"), || stop().try_clone());
         match stopped.await {
             Ok(_) => {}
-            Err(Failed::Refused {
-                error: TransportError::Service { code },
-                ..
-            }) if code == super::stream::STOPPED_BY_USER => return Ok(Removal::StoppedByReader),
+            Err(
+                Failed::Refused {
+                    error: TransportError::Service { code },
+                    ..
+                }
+                | Failed::Unclear(TransportError::Service { code }),
+            ) if code == super::stream::STOPPED_BY_USER => return Ok(Removal::StoppedByReader),
             Err(failed) => tracing::debug!(
                 event = "gateway_slack_stream_stop_failed",
                 category = TransportError::from(failed).category(),

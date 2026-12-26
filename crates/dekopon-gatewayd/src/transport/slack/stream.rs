@@ -32,6 +32,7 @@ pub(super) const STOPPED_BY_USER: &str = "stopped_by_user";
 pub(super) struct ReaderStop {
     pub(super) user_id: String,
     pub(super) conversation_id: String,
+    pub(super) through: Instant,
 }
 
 #[derive(Debug, Error)]
@@ -236,7 +237,11 @@ impl SlackReplier {
     }
 
     // Slack takes the Stop inside a stream itself, and only its next answer to a call says so.
-    pub(crate) fn reader_stopped(&self, target: &LivenessTarget) -> Result<(), StopNotPassedOn> {
+    pub(crate) fn reader_stopped(
+        &self,
+        target: &LivenessTarget,
+        through: Instant,
+    ) -> Result<(), StopNotPassedOn> {
         let LivenessTarget::Slack {
             initiator_user_id,
             conversation_id,
@@ -249,6 +254,7 @@ impl SlackReplier {
             .try_send(ReaderStop {
                 user_id: initiator_user_id.clone(),
                 conversation_id: conversation_id.clone(),
+                through,
             })
             .map_err(|error| match error {
                 TrySendError::Full(_) => StopNotPassedOn::Full,

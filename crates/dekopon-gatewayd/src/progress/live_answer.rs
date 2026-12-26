@@ -43,29 +43,35 @@ enum Starting {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Drawn {
     Shown,
-    StoppedByReader,
+    StoppedByReader(Instant),
+}
+
+pub(super) struct StoppedStream {
+    pub message: MessageRef,
+    pub through: Instant,
 }
 
 pub(super) enum Finished {
     InPlace(MessageRef),
     MayHaveLanded(TransportError),
-    StoppedByReader(MessageRef),
+    StoppedByReader(StoppedStream),
     Whole { showed: Option<String> },
 }
 
 pub(super) enum Replacement {
     Post,
     Edit(MessageRef),
-    StoppedByReader(MessageRef),
+    StoppedByReader(StoppedStream),
 }
 
 enum Withdrawn {
     Leaving {
+        through: Instant,
         message: MessageRef,
         removed: oneshot::Receiver<Result<Removal, TransportError>>,
     },
     Kept(MessageRef),
-    StoppedByReader(MessageRef),
+    StoppedByReader(StoppedStream),
 }
 
 pub(super) struct LiveAnswer {
@@ -116,7 +122,7 @@ impl LiveAnswer {
             tokio::select! {
                 biased;
                 () = settled(&mut self.withdrawn), if self.is_leaving() => {
-                    if self.withdrawal_stopped_by_reader() {
+                    if self.withdrawal_stop().is_some() {
                         return;
                     }
                     self.schedule();
@@ -142,10 +148,10 @@ impl LiveAnswer {
         }
     }
 
-    fn withdrawal_stopped_by_reader(&self) -> bool {
-        match self.withdrawn {
-            Some(Withdrawn::StoppedByReader(_)) => true,
-            Some(Withdrawn::Leaving { .. } | Withdrawn::Kept(_)) | None => false,
+    fn withdrawal_stop(&self) -> Option<Instant> {
+        match &self.withdrawn {
+            Some(Withdrawn::StoppedByReader(stop)) => Some(stop.through),
+            Some(Withdrawn::Leaving { .. } | Withdrawn::Kept(_)) | None => None,
         }
     }
 
@@ -168,8 +174,8 @@ impl LiveAnswer {
 
     pub(super) async fn draw(&mut self, slack: &SlackReplier, target: &LivenessTarget) -> Drawn {
         self.next = None;
-        if self.withdrawal_stopped_by_reader() {
-            return Drawn::StoppedByReader;
+        if let Some(through) = self.withdrawal_stop() {
+            return Drawn::StoppedByReader(through);
         }
         if self.is_open() && !self.holds_current_text() {
             self.withdraw(slack);
@@ -190,7 +196,8 @@ impl LiveAnswer {
                 .map(str::to_owned);
             (text.generation, piece)
         };
-        self.not_before = Instant::now() + APPEND_EVERY;
+        let through = Instant::now();
+        self.not_before = through + APPEND_EVERY;
         // The next words that arrive ask again.
         let Some(piece) = piece else {
             return Drawn::Shown;
@@ -212,7 +219,7 @@ impl LiveAnswer {
                     ) => open.writing = Writing::Frozen,
                 }
                 match open.writing {
-                    Writing::StoppedByReader => Drawn::StoppedByReader,
+                    Writing::StoppedByReader => Drawn::StoppedByReader(through),
                     Writing::Appending | Writing::Frozen => Drawn::Shown,
                 }
             }
@@ -244,8 +251,10 @@ impl LiveAnswer {
 
     fn withdraw(&mut self, slack: &SlackReplier) {
         if let Some(open) = self.open.take() {
+            let through = Instant::now();
             self.withdrawn = Some(match slack.withdraw_stream(&open.message) {
                 Ok(removed) => Withdrawn::Leaving {
+                    through,
                     message: open.message,
                     removed,
                 },
@@ -289,21 +298,20 @@ impl LiveAnswer {
             Writing::Appending => self.unsent(open, &reply.text),
             Writing::Frozen | Writing::StoppedByReader => None,
         };
+        let through = Instant::now();
+        let stopped = || {
+            Finished::StoppedByReader(StoppedStream {
+                message: open.message.clone(),
+                through,
+            })
+        };
         let shows_all = match open.writing {
-            Writing::StoppedByReader if finalizing == Finalizing::Answer => {
-                return Finished::StoppedByReader(open.message.clone());
-            }
-            Writing::StoppedByReader => false,
+            Writing::StoppedByReader => return stopped(),
             Writing::Appending | Writing::Frozen => {
                 let rest_text = rest.unwrap_or_default();
                 match traced(slack.stop_stream(&open.message, rest_text)).await {
                     Ok(()) => rest.is_some(),
-                    Err(StreamFailure::StoppedByReader) => match finalizing {
-                        Finalizing::Answer => {
-                            return Finished::StoppedByReader(open.message.clone());
-                        }
-                        Finalizing::Line => false,
-                    },
+                    Err(StreamFailure::StoppedByReader) => return stopped(),
                     Err(StreamFailure::Closed) if finalizing == Finalizing::Line => false,
                     Err(
                         StreamFailure::Closed
@@ -367,7 +375,7 @@ fn next_piece(rest: &str, room: usize) -> Option<&str> {
     (!piece.trim().is_empty() && piece.chars().nth(room).is_none()).then_some(piece)
 }
 
-async fn traced<T>(
+pub(super) async fn traced<T>(
     call: impl Future<Output = Result<T, StreamFailure>>,
 ) -> Result<T, StreamFailure> {
     let result = call.await;
@@ -379,13 +387,21 @@ async fn traced<T>(
 }
 
 async fn settled(withdrawn: &mut Option<Withdrawn>) {
-    let Some(Withdrawn::Leaving { message, removed }) = withdrawn else {
+    let Some(Withdrawn::Leaving {
+        message,
+        removed,
+        through,
+    }) = withdrawn
+    else {
         return;
     };
     let category = match removed.await {
         Ok(Ok(Removal::StoppedByReader)) => {
             rendered("error", Some(StreamFailure::StoppedByReader.category()));
-            *withdrawn = Some(Withdrawn::StoppedByReader(message.clone()));
+            *withdrawn = Some(Withdrawn::StoppedByReader(StoppedStream {
+                message: message.clone(),
+                through: *through,
+            }));
             return;
         }
         Ok(Ok(Removal::Deleted)) => {

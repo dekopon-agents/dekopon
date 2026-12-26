@@ -612,6 +612,10 @@ pub(crate) enum StopPlace {
     Conversation(Conversation),
     // A chat service's own control names only the key, which that service never gives twice.
     Key(String),
+    Stream {
+        key: String,
+        through: std::time::Instant,
+    },
     DirectMessages {
         container: Option<String>,
         id: String,
@@ -622,7 +626,7 @@ impl StopPlace {
     pub(crate) fn is(&self, conversation: &Conversation) -> bool {
         match self {
             Self::Conversation(place) => same_conversation(place, conversation),
-            Self::Key(key) => *key == conversation.key(),
+            Self::Key(key) | Self::Stream { key, .. } => *key == conversation.key(),
             Self::DirectMessages { container, id } => {
                 conversation.kind == ConversationKind::DirectMessage
                     && *container == conversation.container

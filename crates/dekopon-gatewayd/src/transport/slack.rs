@@ -1128,7 +1128,10 @@ impl SlackTransport {
         let team = self.team_id.as_deref().ok_or(TransportError::Response)?;
         Ok(CancelRequest {
             transport: self.name.clone(),
-            place: StopPlace::Key(stop.conversation_id.clone()),
+            place: StopPlace::Stream {
+                key: stop.conversation_id.clone(),
+                through: stop.through.into_std(),
+            },
             subject: Subject::slack_user(team, &stop.user_id)
                 .map_err(TransportError::Subject)?
                 .to_string(),
