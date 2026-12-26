@@ -27,7 +27,7 @@ use sha2::{Digest as _, Sha256};
 use super::{
     MapResolver, Minted, SecretMapError, SecretMapFile, SecretSource, SourceError, crc32c, load,
     load_with_bytes,
-    tests::{mock_json, resolver, write},
+    test_support::{mock_json, resolver, write},
 };
 use crate::test_tls::{TestTls, TokenApi, response};
 
