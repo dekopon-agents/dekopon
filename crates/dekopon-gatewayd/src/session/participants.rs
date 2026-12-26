@@ -548,6 +548,10 @@ async fn authorize(
             turn.refused.insert(subject);
         }
     };
+    if let Err(crate::store::StoreFailed) = taken.checkpoint().await {
+        inputs.cancellation.cancel(CancelSource::Operator);
+        return Batch::Sealed(Seal::Stopped);
+    }
     let taken = match taken {
         Taken::Sealed(seal) => return Batch::Sealed(seal),
         Taken::Steers(messages) => messages,

@@ -8,6 +8,6 @@
 # wit-bindgen's generated code must agree with the wasm-tools CLI and with Wasmtime's component
 # model crates. History: #206; #191 is the lone wit-bindgen bump that could not build.
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
 profile = "minimal"

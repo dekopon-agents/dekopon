@@ -202,22 +202,24 @@ async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_gran
     }
 }
 
-fn checks_example() -> String {
+fn checks_examples() -> [String; 2] {
     let shell = dekopon_shell::Interpreter::new(
         dekopon_process::Limits::default(),
         dekopon_test_support::shell_threads(),
     );
     let help = tokio::task::block_in_place(|| shell.run("wake --help", &NoProviders));
-    help.output
+    let examples: Vec<_> = help
+        .output
         .lines()
-        .find(|line| line.starts_with("    wake when '"))
-        .unwrap()
-        .trim()
-        .to_owned()
+        .filter(|line| line.starts_with("    wake when '"))
+        .map(|line| line.trim().to_owned())
+        .collect();
+    examples.try_into().unwrap()
 }
 
 fn checks_script() -> String {
-    checks_example()
+    let [checks_example, _] = checks_examples();
+    checks_example
         .strip_prefix("wake when '")
         .unwrap()
         .split_once("' --every")
@@ -754,6 +756,7 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
                 script: "exit 1".to_owned(),
                 every: Duration::from_secs(u64::MAX),
                 until: Duration::from_secs(60),
+                post: false,
             },
             &probe_tree(),
         )
@@ -2546,9 +2549,49 @@ async fn only_a_waiting_first_probe_registers_a_watch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_help_example_reaches_its_first_check_where_the_shortest_interval_is_six_minutes() {
+async fn a_check_that_posts_says_so_when_it_is_set_and_listed_and_a_post_with_no_check_is_refused()
+{
+    const POSTS: &str =
+        "\nposts what it finds by itself, where it was set\nlast output:\nstill down";
+    let nowhere = "nothing can be posted from here; leave --post off";
+    let down = "'echo still down; exit 1'";
+    let watch = format!("wake when {down} --every 5m --for 1h --post 'It is up.'");
+    let repeat = format!("wake every 5m 'It changed.' --script {down} --post");
+    let no_check = "--post needs a check: wake every T NOTE --script SCRIPT --post.";
+    let bare = "wake every 5m stretch --post".to_owned();
+    let direct = || slack_message("watch");
+    for (message, command, told, stored) in [
+        (direct(), format!("{watch}; wake list"), POSTS, 1),
+        (direct(), format!("{repeat}; wake list"), POSTS, 1),
+        (direct(), bare, no_check, 0),
+        (github_message(), watch, nowhere, 0),
+        (github_message(), repeat, nowhere, 0),
+    ] {
+        let directory = temporary();
+        let responses = vec![probe_listing(), probe_listing()];
+        let (broker, _observed) = host_stub_broker(directory.path(), responses).await;
+        let store = wake_store(directory.path());
+        let models = ModelScript::new([script_call(&command), answer("done")]);
+        run_session(
+            runner_with_wakes(broker, Arc::clone(&models), &store),
+            journal_route(),
+            message,
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        let result = tool_message(&models, 1);
+        assert_eq!(result.matches(told).count(), 1 + stored, "{result}");
+        assert_eq!(stored_wakes(&store).len(), stored);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_help_examples_reach_their_first_check_where_the_shortest_interval_is_six_minutes() {
+    let [wakes, posts] = checks_examples();
+    assert!(posts.contains(" --post "), "{posts}");
     for (command, feedback) in [
-        (checks_example(), "on its first run"),
+        (wakes, "on its first run"),
+        (posts, "on its first run"),
         (
             "wake when 'exit 1' --every 5m --for 1h report".to_owned(),
             "at most once every 360 seconds",

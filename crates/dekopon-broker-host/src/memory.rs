@@ -23,7 +23,7 @@ impl MemoryBudget {
 
     fn charge(&self, requested: usize) -> Result<(), BudgetRefusal> {
         self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current
                     .checked_add(requested)
                     .filter(|next| *next <= self.maximum)

@@ -864,7 +864,7 @@ impl BrokerLeg {
         if text.checklist().is_none()
             && self
                 .notes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                     (count < MAX_NOTES_PER_SCRIPT).then_some(count + 1)
                 })
                 .is_err()

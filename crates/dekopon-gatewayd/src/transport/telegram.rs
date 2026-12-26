@@ -2147,6 +2147,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_text_bounded_to_one_message_is_one_post() {
+        let target = ReplyTarget::Telegram {
+            chat_id: 42,
+            reply_to: None,
+            message_thread_id: None,
+        };
+        let whole = "x".repeat(MAX_MESSAGE_CHARS);
+        assert_eq!(target.bound_to_one_message(&whole), whole);
+        for long in [format!("up:\n\n{whole}"), "😀".repeat(2_049)] {
+            let api = bot_api(posting);
+            let text = target.bound_to_one_message(&long);
+            assert!(text.contains("truncated by the gateway"), "{text}");
+            driver(&api.base)
+                .reply(&target, OutboundReply::text(text.clone()))
+                .await
+                .unwrap();
+            assert_eq!(api.body("sendMessage")["text"], text);
+        }
+    }
+
+    #[tokio::test]
     async fn a_surface_belonging_to_another_transport_is_refused() {
         let api = bot_api(posting);
         let driver = driver(&api.base);

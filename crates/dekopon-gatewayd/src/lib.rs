@@ -236,6 +236,7 @@ async fn run_with_service(
         dekopon_concurrency::Queue::backpressure("gateway.inbound", INBOUND_BUFFER);
     let mut readers = JoinSet::new();
     let refusal = StartRefusal::for_services(built_transports.len());
+    let mut transports = Vec::with_capacity(built_transports.len());
     for transport in built_transports {
         let transport = register_transport(
             transport,
@@ -243,7 +244,15 @@ async fn run_with_service(
             &mut asset_fetchers,
             &mut thread_ownership,
         );
-        readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
+        if let Some(store) = &durable
+            && let Some(slack) = transport.driver().slack()
+        {
+            slack
+                .restore_marks(Arc::clone(store))
+                .await
+                .map_err(|store::StoreFailed| GatewaydError::SlackMarks)?;
+        }
+        transports.push(transport);
     }
     for (key, claim) in restored.ownership {
         if let Some(ownership) = key
@@ -252,6 +261,10 @@ async fn run_with_service(
         {
             ownership.claim(claim);
         }
+    }
+
+    for transport in transports {
+        readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
     }
 
     let journal_dir = config.journal.as_ref().map(|journal| journal.dir.clone());
@@ -1852,6 +1865,8 @@ pub enum GatewaydError {
     },
     #[error("chat transport task failed")]
     TransportTask(#[source] dekopon_core::TaskOutcome),
+    #[error("could not restore Slack catch-up marks")]
+    SlackMarks,
     #[error("every chat transport ended; the gateway can no longer be reached")]
     TransportsLost,
     #[error("conversation journal directory is unusable: {kind}")]
