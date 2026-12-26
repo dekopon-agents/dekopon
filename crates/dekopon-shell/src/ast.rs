@@ -24,29 +24,6 @@ pub struct Background {
     pub text: Arc<str>,
 }
 
-impl Background {
-    // Bash's rule: `{ slow > f & } | next` lets go of the pipe, `{ { slow > f; } & } | next` holds it.
-    pub(crate) fn writes_to_stdout(&self) -> bool {
-        let Statement::List(AndOrList { first, rest }) = &*self.statement else {
-            return true;
-        };
-        let redirects = match first.commands.last() {
-            Some(Command::Simple(command)) if rest.is_empty() => &command.redirects,
-            Some(Command::Compound { redirects, .. }) if rest.is_empty() => redirects,
-            Some(Command::Simple(_) | Command::Compound { .. }) | None => return true,
-        };
-        redirects.iter().all(|redirect| match redirect.source {
-            Stream::Stderr => true,
-            Stream::Stdout | Stream::Both => match &redirect.target {
-                RedirectTarget::Stream(stream) => *stream == Stream::Stdout,
-                RedirectTarget::Buffer { target, .. } => {
-                    matches!(target.as_literal(), Some("/dev/stdout" | "/dev/fd/1"))
-                }
-            },
-        })
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AndOrList {
     pub first: Pipeline,

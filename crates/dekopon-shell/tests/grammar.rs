@@ -4205,6 +4205,40 @@ fn a_last_stage_wait_collects_the_producers_files_at_join() {
     }
 }
 
+#[test]
+fn a_jobs_error_lines_reach_the_pipe_its_stderr_points_to() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    let failing = "{ echo out; echo error >&2; }";
+    for (script, expected) in [
+        (
+            format!("{{ {failing} > f 2>&1 & echo ready; }} 2>&1 | sed 's/^/pipe: /'; wait; cat f"),
+            "pipe: ready\npipe: [1]\nout\nerror",
+        ),
+        (
+            format!(
+                "{{ {{ {failing} > f & }} | sed 's/^/in: /'; }} 2>&1 | sed 's/^/out: /'; cat f"
+            ),
+            "out: [1]\nout: error\nout",
+        ),
+        (
+            format!(
+                "{{ {{ {failing} > f & wait 2>/dev/null; }} | sed 's/^/in: /'; }} 2>&1 | sed 's/^/out: /'"
+            ),
+            "out: [1]\nout: error",
+        ),
+        (
+            "{ echo a > $none 2>&1 & echo ready; } 2>&1 | sed 's/^/pipe: /'; wait".to_owned(),
+            "pipe: ready\npipe: [1]\ndekopon-shell: a redirection target must expand to exactly one buffer name",
+        ),
+    ] {
+        for invoker in [WithJobs::default(), late_jobs()] {
+            let outcome = shell.run(&script, &invoker);
+            let output = outcome.output.trim_start_matches("[1]\n");
+            assert_eq!(output, expected, "{script}: {outcome:?}");
+        }
+    }
+}
+
 fn late_jobs() -> WithJobs {
     let mut invoker = WithJobs::default();
     invoker.jobs.run_at_wait = Some(Mutex::default());
@@ -4239,6 +4273,10 @@ fn a_stage_waits_for_the_jobs_that_write_into_its_pipe() {
         ("{ { echo b & echo a & } | sort & } | cat", "a\nb"),
         ("x=$({ echo b & echo a & } | sort); echo $x", "a b"),
         ("x=$({ echo a & } | cat | cat); echo $x", "a"),
+        (
+            "{ awk 'BEGIN { for (i = 0; i < 9000; i++) print \"a long line of output\" }' & } | wc -l",
+            "9000",
+        ),
     ] {
         for invoker in [WithJobs::default(), late_jobs()] {
             let outcome = shell.run(script, &invoker);
@@ -4278,7 +4316,6 @@ fn a_stage_waits_only_for_jobs_whose_output_is_the_pipe() {
         ("{ echo a > f & }", false),
         ("{ { echo a; } > f & }", false),
         ("{ echo a &> f & }", false),
-        ("{ echo a > f 2>&1 & }", false),
         ("{ echo a >&2 & }", false),
         ("{ echo a > /dev/stderr & }", false),
         ("{ echo a > /dev/null & }", false),
@@ -4291,6 +4328,26 @@ fn a_stage_waits_only_for_jobs_whose_output_is_the_pipe() {
         ("{ { echo a > f; } & }", true),
         ("{ true && echo a > f & }", true),
         ("{ echo a > f & } 2>&1", true),
+        ("{ echo a 2> /dev/stdout > f & }", true),
+        ("{ echo a > f 2>&1 & }", false),
+        ("{ echo a 2> /dev/stdout > f & } 2>&1", true),
+        ("{ echo a > f 2>&1 & } 2>&1", false),
+        ("{ echo a &> f & } 2>&1", false),
+        ("{ echo a > f 2> /dev/null & } 2>&1", false),
+        ("{ for n in a; do echo $n; done > f 2>&1 & } 2>&1", false),
+        ("{ { true && echo a; } > f 2>&1 & } 2>&1", false),
+        ("{ true && echo a > f 2>&1 & } 2>&1", true),
+        ("{ echo a 2> /dev/stdout > f 2>&1 & }", false),
+        ("{ echo a > /dev/stderr 2> f & }", false),
+        ("{ echo a > /dev/stderr 2> f & } 2>&1", true),
+        ("{ echo a > \"/dev/stdout\" & }", true),
+        ("{ echo a | cat > f 2>&1 & } 2>&1", true),
+        ("{ echo a 2>&1 | cat > f 2>&1 & } 2>&1", false),
+        ("{ echo a > g & } 2> /dev/stdout > f", true),
+        ("{ echo a > g 2>&1 & } 2> /dev/stdout > f", false),
+        ("{ { echo a > f 2>&1 & } | cat; } 2>&1", false),
+        ("{ { echo a > f 2>&1 & } >&2 | cat; } 2>&1", false),
+        ("{ { echo a & } >&2 | cat; } 2>&1", true),
     ] {
         let invoker = late_jobs();
         let outcome = shell.run(&format!("{stage} | cat"), &invoker);

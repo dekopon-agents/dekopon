@@ -88,6 +88,14 @@ impl Destination {
         }
     }
 
+    // A job's `Diagnostics` is the pipe of a stage around this one.
+    pub(super) fn reaches_a_pipe(&self) -> bool {
+        match self {
+            Self::Pipe | Self::Diagnostics => true,
+            Self::Discard | Self::Buffer(..) | Self::Capture | Self::Terminal => false,
+        }
+    }
+
     pub(super) fn close_pipe(&mut self) {
         if let Self::Pipe = self {
             *self = Self::Discard;
@@ -262,7 +270,15 @@ impl StageOut {
                 error.minimum
             }
         };
-        if let Destination::Buffer(_, Stream::Stderr) = self.destination
+        let diagnostics = match self.destination {
+            Destination::Buffer(_, Stream::Stderr) | Destination::Diagnostics => true,
+            Destination::Buffer(_, Stream::Stdout | Stream::Both)
+            | Destination::Discard
+            | Destination::Pipe
+            | Destination::Capture
+            | Destination::Terminal => false,
+        };
+        if diagnostics
             && let Some(capture) = evaluator
                 .stderr_capture
                 .iter_mut()
