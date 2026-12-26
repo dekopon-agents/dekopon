@@ -18,19 +18,19 @@ use dekopon_shell::{CapabilityInvoker, Interpreter};
 use super::{
     Anchor, Probe, Verdict, WakeOperation, WakeOrigin, WatchPurpose,
     delivery::{
-        Delivered, Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, JobReport, Replay,
-        TurnState, WakeTurn,
+        Announced, Delivered, Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, JobReport,
+        Promised, Replay, TurnState, WakeTurn,
     },
-    fired_text, record_digest,
+    fired_text, late_note, record_digest,
 };
 use crate::{
     config::WakeBounds,
     jobs::FinishedJob,
-    pr_subscription::{News, PullRequestReport, Subscription},
+    pr_subscription::{News, PullRequestReport, Subscription, Words},
     store::{
-        AnchorRow, Change, CheckOutput, CheckState, ConversationKey, Durability, DurableStore,
-        JobRow, Owed, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed, WakeRow, WakeRowKind,
-        WatchRow, millis,
+        AnchorRow, CameDue, Change, CheckOutput, CheckState, ConversationKey, Durability,
+        DurableStore, JobPhase, JobRow, Owed, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed,
+        WaitLine, WakeRow, WakeRowKind, WatchRow, millis,
     },
     transport::{InboundMessage, ReplyTarget, local},
 };
@@ -97,7 +97,7 @@ struct Pending {
 }
 
 impl Pending {
-    fn new(id: WakeId, note: &str, reason: &str, output: Option<&str>) -> Self {
+    fn new(due: SystemTime, id: WakeId, note: &str, reason: &str, output: Option<&str>) -> Self {
         Self {
             delivery: PendingDelivery {
                 text: fired_text(id, note, reason, output),
@@ -107,6 +107,7 @@ impl Pending {
                 },
                 digest_check: CheckState::Ready,
                 owed: Owed::Turn,
+                due: Some(CameDue::at(due)),
             },
             offer: Offer::InFlight,
             turn: WakeTurn::default(),
@@ -234,6 +235,7 @@ impl Wake {
                         notice: words.notice,
                         digest_check: CheckState::Ready,
                         owed: Owed::Turn,
+                        due: Some(CameDue::at(now)),
                     },
                     offer: Offer::At(now),
                     turn: WakeTurn::default(),
@@ -243,7 +245,10 @@ impl Wake {
                 let taken = match (&pending.delivery.owed, pending.offer) {
                     (Owed::Post(_), _) => false,
                     (Owed::Turn, Offer::At(_)) => true,
-                    (Owed::Turn, Offer::InFlight) => pending.turn.retell(&words),
+                    (Owed::Turn, Offer::InFlight) => pending.turn.retell(&Words {
+                        text: late_note(pending.delivery.due, now) + &words.text,
+                        notice: words.notice.clone(),
+                    }),
                 };
                 if !taken {
                     return;
@@ -400,8 +405,8 @@ impl Wake {
         }
     }
 
-    fn fire(&mut self, reason: &str, output: Option<&str>) -> WakeId {
-        self.pending = Some(Pending::new(self.id, &self.note, reason, output));
+    fn fire(&mut self, due: SystemTime, reason: &str, output: Option<&str>) -> WakeId {
+        self.pending = Some(Pending::new(due, self.id, &self.note, reason, output));
         self.id
     }
 
@@ -411,6 +416,7 @@ impl Wake {
             anchor: self.anchor.clone(),
             id: self.id,
             text: pending.delivery.text.clone(),
+            due: pending.delivery.due,
             notice: pending.delivery.notice.clone(),
             origin: self.origin(pending),
             owed: pending.delivery.owed.clone(),
@@ -570,6 +576,7 @@ impl WakeRow {
             notice,
             digest_check: CheckState::Ready,
             owed: Owed::Post(post),
+            due: None,
         });
         Some(self)
     }
@@ -631,6 +638,7 @@ pub(crate) struct Fired {
     anchor: Anchor,
     id: WakeId,
     text: String,
+    due: Option<CameDue>,
     notice: String,
     origin: WakeOrigin,
     owed: Owed,
@@ -671,7 +679,7 @@ impl Fired {
         };
         self.anchor.inbound(
             self.id,
-            text,
+            late_note(self.due, SystemTime::now()) + &text,
             (self.notice, self.owed),
             self.origin,
             self.turn,
@@ -746,6 +754,7 @@ impl Tick {
                             }
                             check.state = CheckState::Failed;
                             return Some(Some(wake.fire(
+                                now,
                                 &format!(
                                     "probe failed (exit {}). Report this failure to the chat",
                                     exit.get()
@@ -759,8 +768,13 @@ impl Tick {
                     check.prev = next;
                     return Some(match &check.prev {
                         CheckOutput::Finding(output) if changed => {
-                            wake.pending =
-                                Some(Pending::new(wake.id, &wake.note, "fired", Some(output)));
+                            wake.pending = Some(Pending::new(
+                                now,
+                                wake.id,
+                                &wake.note,
+                                "fired",
+                                Some(output),
+                            ));
                             Some(wake.id)
                         }
                         CheckOutput::Finding(_) | CheckOutput::Waiting(_) => None,
@@ -778,7 +792,7 @@ impl Tick {
                             let wake = &mut wakes[index];
                             let reason = format!("check failed (exit {})", exit.get());
                             let mut pending =
-                                Pending::new(wake.id, &wake.note, &reason, Some(&output));
+                                Pending::new(now, wake.id, &wake.note, &reason, Some(&output));
                             pending.delivery.digest_check = CheckState::Failed;
                             wake.pending = Some(pending);
                             return Some(Some(wake.id));
@@ -791,7 +805,7 @@ impl Tick {
                         WakeKind::Once | WakeKind::Repeat(_) | WakeKind::Subscription(_) => false,
                     };
                     let fired =
-                        (fire && changed).then(|| wakes[index].fire("fired", Some(&output)));
+                        (fire && changed).then(|| wakes[index].fire(now, "fired", Some(&output)));
                     if let WakeKind::Watch {
                         probe,
                         every,
@@ -811,9 +825,12 @@ impl Tick {
                         probe.prev = CheckOutput::Waiting(output);
                         return Some(None);
                     }
-                    Verdict::Wait { output } => wakes[index].fire("gave up waiting", Some(&output)),
-                    Verdict::Fire { output } => wakes[index].fire("fired", Some(&output)),
+                    Verdict::Wait { output } => {
+                        wakes[index].fire(now, "gave up waiting", Some(&output))
+                    }
+                    Verdict::Fire { output } => wakes[index].fire(now, "fired", Some(&output)),
                     Verdict::Failed { exit, output } => wakes[index].fire(
+                        now,
                         &format!("stopped because its probe exited {}", exit.get()),
                         Some(&output),
                     ),
@@ -859,6 +876,8 @@ pub(crate) struct Due {
 struct EndedJob {
     key: ConversationKey,
     report: JobReport,
+    due: CameDue,
+    owes: Owed,
     offer: Offer,
     _owed: Option<local::Owed>,
 }
@@ -866,6 +885,14 @@ struct EndedJob {
 impl EndedJob {
     fn id(&self) -> JobId {
         self.report.id()
+    }
+
+    fn row(&self) -> JobRow {
+        JobRow {
+            due: Some(self.due),
+            owed: self.owes.clone(),
+            ..self.report.row()
+        }
     }
 
     fn withdrawn(&self) -> bool {
@@ -942,6 +969,14 @@ impl WakeStore {
             .into_iter()
             .map(|(key, row)| EndedJob {
                 key,
+                due: row.due.unwrap_or(match row.phase {
+                    JobPhase::Running => CameDue::at(SystemTime::now()),
+                    JobPhase::Ended => CameDue {
+                        at_ms: row.deadline_ms,
+                        waited: None,
+                    },
+                }),
+                owes: row.owed.clone(),
                 report: JobReport::Restored(Box::new(row.into())),
                 offer: Offer::InFlight,
                 _owed: None,
@@ -1008,6 +1043,8 @@ impl WakeStore {
     fn job_notice(&self, job: &EndedJob) -> JobNotice {
         JobNotice {
             report: job.report.clone(),
+            due: job.due,
+            owed: job.owes.clone(),
             ticket: DeliveryTicket::issue(
                 job.key.clone(),
                 Delivered::Job(job.id()),
@@ -1020,6 +1057,8 @@ impl WakeStore {
         let held = EndedJob {
             key: job.key(),
             _owed: job.anchor().owe(),
+            due: CameDue::at(job.ended()),
+            owes: Owed::Turn,
             report: JobReport::Finished(Box::new(job)),
             offer: Offer::InFlight,
         };
@@ -1436,12 +1475,12 @@ impl WakeStore {
                                     due,
                                 });
                             } else {
-                                fired.push(wake.fire("fired", None));
+                                fired.push(wake.fire(due, "fired", None));
                             }
                             true
                         }
                         WakeKind::Once => {
-                            fired.push(wake.fire("fired", None));
+                            fired.push(wake.fire(due, "fired", None));
                             true
                         }
                         WakeKind::Watch {
@@ -1531,11 +1570,28 @@ impl WakeStore {
                 return Ok(None);
             }
             DeliveryDisposition::Unposted(text) => {
-                let saved = match delivered {
-                    Delivered::Wake(id) => self.owe_post(id, text),
-                    Delivered::Job(_) => Ok(()),
-                };
+                let owed = Owed::Post(text);
+                let saved = self.amend(
+                    delivered,
+                    |pending| pending.owed = owed.clone(),
+                    |job| job.owes = owed.clone(),
+                );
                 self.reoffer(delivered, now);
+                return saved.map(|()| None);
+            }
+            DeliveryDisposition::OverBudget { until, line } => {
+                let saved = self.amend(
+                    delivered,
+                    |pending| {
+                        let due = pending.due.get_or_insert(CameDue::at(now));
+                        due.waited = Some(line);
+                    },
+                    |job| job.due.waited = Some(line),
+                );
+                match line {
+                    WaitLine::Owed => self.reoffer(delivered, now),
+                    WaitLine::Said => self.offer_at(delivered, until),
+                }
                 return saved.map(|()| None);
             }
         };
@@ -1568,21 +1624,61 @@ impl WakeStore {
         }
     }
 
-    // A failed save still leaves the text owed here, so this process never runs the turn again.
-    fn owe_post(&self, id: WakeId, text: String) -> Result<(), StoreFailed> {
-        let mut state = self.state.lock();
-        let Some(wake) = state.wakes.iter_mut().find(|wake| wake.id == id) else {
-            return Ok(());
-        };
-        let before = wake.clone();
-        if let Some(pending) = &mut wake.pending {
-            pending.delivery.owed = Owed::Post(text);
+    pub(super) fn promised(&self, delivered: Delivered) -> Option<(Promised, Option<WaitLine>)> {
+        let state = self.state.lock();
+        match delivered {
+            Delivered::Wake(id) => {
+                let wake = state.wakes.iter().find(|wake| wake.id == id)?;
+                let promised = Promised::Reminder {
+                    note: wake.note.clone(),
+                    announced: if wake.is_digest() {
+                        Announced::Silent
+                    } else {
+                        Announced::InChat
+                    },
+                };
+                let due = wake.pending.as_ref()?.delivery.due;
+                Some((promised, due.and_then(|due| due.waited)))
+            }
+            Delivered::Job(id) => {
+                let job = state.jobs.iter().find(|job| job.id() == id)?;
+                Some((Promised::Job(id), job.due.waited))
+            }
         }
+    }
+
+    // A failed save still leaves the change known here, so this process never repeats a turn or a line.
+    fn amend(
+        &self,
+        delivered: Delivered,
+        pending: impl FnOnce(&mut PendingDelivery),
+        ended: impl FnOnce(&mut EndedJob),
+    ) -> Result<(), StoreFailed> {
+        let mut state = self.state.lock();
+        let changed = match delivered {
+            Delivered::Wake(id) => {
+                let Some(wake) = state.wakes.iter_mut().find(|wake| wake.id == id) else {
+                    return Ok(());
+                };
+                let before = wake.clone();
+                if let Some(held) = &mut wake.pending {
+                    pending(&mut held.delivery);
+                }
+                changes(std::slice::from_ref(&before), std::slice::from_ref(wake))
+            }
+            Delivered::Job(id) => {
+                let Some(job) = state.jobs.iter_mut().find(|job| job.id() == id) else {
+                    return Ok(());
+                };
+                ended(job);
+                if !job.report.durable() {
+                    return Ok(());
+                }
+                vec![(job.key.clone(), Change::JobStarted(job.row()))]
+            }
+        };
         match &self.durable {
-            Some(store) => store.commit(changes(
-                std::slice::from_ref(&before),
-                std::slice::from_ref(wake),
-            )),
+            Some(store) => store.commit(changed),
             None => Ok(()),
         }
     }
@@ -1596,11 +1692,15 @@ impl WakeStore {
     }
 
     pub(super) fn reoffer(&self, delivered: Delivered, now: SystemTime) {
+        self.offer_at(delivered, now + self.reoffer_after());
+    }
+
+    fn offer_at(&self, delivered: Delivered, at: SystemTime) {
         // The next start offers the row, and a check stuck on its commit would hold this lock past the deadline.
         if self.stopping.is_cancelled() {
             return;
         }
-        let at = Offer::At(now + self.reoffer_after());
+        let at = Offer::At(at);
         let mut state = self.state.lock();
         match delivered {
             Delivered::Wake(id) => {
@@ -1660,6 +1760,15 @@ impl WakeStore {
         state.wakes = wakes;
         state.next_id = next_id.0;
         Ok(result)
+    }
+}
+
+impl CameDue {
+    fn at(at: SystemTime) -> Self {
+        Self {
+            at_ms: millis(at),
+            waited: None,
+        }
     }
 }
 

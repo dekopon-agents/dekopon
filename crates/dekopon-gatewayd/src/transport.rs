@@ -267,6 +267,7 @@ pub(crate) enum MessageId {
         agent: dekopon_core::AgentId,
         ended: std::time::SystemTime,
         withdrawn: dekopon_process::CancelSignal,
+        owed: Owed,
     },
     Subagent {
         origin: crate::session::JobOrigin,
@@ -428,8 +429,15 @@ impl MessageId {
             Self::Wake {
                 owed: Owed::Post(text),
                 ..
+            }
+            | Self::Job {
+                owed: Owed::Post(text),
+                ..
             } => Some(text),
             Self::Wake {
+                owed: Owed::Turn, ..
+            }
+            | Self::Job {
                 owed: Owed::Turn, ..
             }
             | Self::Native(_)
@@ -437,8 +445,7 @@ impl MessageId {
             | Self::Github(_)
             | Self::Follow(..)
             | Self::Untagged(_)
-            | Self::Subagent { .. }
-            | Self::Job { .. } => None,
+            | Self::Subagent { .. } => None,
         }
     }
 

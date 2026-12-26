@@ -1,4 +1,5 @@
 use super::*;
+use crate::wake::Owed;
 use dekopon_agent::arrival::{AnswerBy, Fact, Speaker, Words};
 
 #[derive(Clone, Copy, Default, serde::Deserialize, schemars::JsonSchema)]
@@ -335,12 +336,20 @@ impl Plan {
         let text = std::mem::take(&mut message.text);
         match &message.message_id {
             MessageId::Github(_) => Self::of(Delivery { who }, &mut message.text),
-            MessageId::Job { agent, origin, .. } => {
+            MessageId::Job {
+                agent,
+                origin,
+                owed,
+                ..
+            } => {
                 who.agent = agent.clone();
-                if let JobOrigin::Live { .. } = origin {
-                    Self::of(JobFinished { who, text }, &mut message.text)
-                } else {
-                    Self::of(Separate { who, text }, &mut message.text)
+                match (origin, owed) {
+                    (JobOrigin::Live { .. }, Owed::Turn) => {
+                        Self::of(JobFinished { who, text }, &mut message.text)
+                    }
+                    (JobOrigin::Live { .. }, Owed::Post(_)) | (JobOrigin::Restored, _) => {
+                        Self::of(Separate { who, text }, &mut message.text)
+                    }
                 }
             }
             MessageId::Subagent { agent, asker, .. } => {
@@ -627,6 +636,7 @@ mod tests {
                 id: dekopon_process::JobId::new(id),
                 agent: route.agent.clone(),
                 ended: SystemTime::now(),
+                owed: crate::wake::Owed::Turn,
             };
             assert!(matches!(admit(receipt), Admit::Steered));
         }

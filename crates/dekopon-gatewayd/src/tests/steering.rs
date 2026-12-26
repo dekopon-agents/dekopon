@@ -452,6 +452,7 @@ fn a_job_from_a_channel_opener_steers_its_thread() {
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
         ended: SystemTime::now(),
+        owed: crate::wake::Owed::Turn,
     };
     assert!(matches!(admit(&gate, &route, job), Admit::Steered));
     assert_eq!(gate.take_steers(&key)[0].message().text, "finished");
@@ -488,6 +489,7 @@ fn a_job_notice_joins_only_a_turn_in_its_own_kind_of_conversation() {
             id: dekopon_process::JobId::new(1),
             agent: route.agent.clone(),
             ended: SystemTime::now(),
+            owed: crate::wake::Owed::Turn,
         };
         let admitted = admit(&gate, &route, job);
         let joined = gate.take_steers(&key);
@@ -704,6 +706,7 @@ fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alo
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
         ended: SystemTime::now(),
+        owed: crate::wake::Owed::Turn,
     };
     assert!(matches!(admit(&gate, &route, job), Admit::Steered));
     let stopped = gate.stop_for_shutdown();
