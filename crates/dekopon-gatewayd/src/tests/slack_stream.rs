@@ -694,6 +694,212 @@ async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showi
 }
 
 #[tokio::test]
+async fn a_reader_stop_at_the_last_write_keeps_only_the_preview_and_sends_no_files() {
+    for (stop_at, extra) in [
+        (1, " unseen".to_owned()),
+        (1, words(" more", 2_000)),
+        (2, " unseen".to_owned()),
+    ] {
+        let slack = slack_taking_files(move |method, nth| match method {
+            "chat.stopStream" if nth == stop_at => Reply::Refused("stopped_by_user"),
+            "chat.stopStream" => Reply::Refused(CLOSED),
+            _ => Reply::Taken,
+        });
+        let mut turn = Turn::start(&slack);
+        let pieces = pieces(2, 300);
+        turn.write_all(&slack, 1, &pieces).await;
+        let shown = slack.thread()[0]["text"]
+            .as_str()
+            .unwrap()
+            .trim_end()
+            .to_owned();
+        let mut reply = signed(&format!("{}{extra}", pieces.concat()));
+        reply.images = generated_images(1);
+        assert!(turn.cancellation.complete());
+        let delivery = turn.policy.terminal(Terminal::Answered(reply)).await;
+        let stops = slack.of("chat.stopStream");
+        assert_eq!(stops.len(), stop_at);
+        assert_eq!(stops[0]["markdown_text"].is_string(), extra == " unseen");
+        assert!(slack.of("files.getUploadURLExternal").is_empty());
+        assert_eq!(
+            turn.cancellation.source(),
+            Some(CancelSource::User {
+                via: CancelVia::NativeStop
+            })
+        );
+        assert!(turn.cancellation.cancelled_by_owner());
+        assert_eq!(
+            delivery,
+            crate::progress::Delivery::Stopped {
+                confirmed: shown.len()
+            }
+        );
+        assert_eq!(turn.policy.accepted_text().as_deref(), Some(shown.as_str()));
+        assert_stopped_once(
+            &slack,
+            &format!("{shown}\n\n{}", crate::session::STOPPED_REPLY),
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reader_stop_on_the_removal_retry_prevents_replacement_and_upload() {
+    let slack = slack_taking_files(|method, nth| match (method, nth) {
+        ("chat.stopStream", 1) => Reply::Refused("internal_error"),
+        ("chat.stopStream", 2) => Reply::Refused("stopped_by_user"),
+        _ => Reply::Taken,
+    });
+    let turn = Turn::start(&slack);
+    let preview = pieces(1, 300);
+    turn.write_all(&slack, 1, &preview).await;
+    let shown = slack.thread()[0]["text"]
+        .as_str()
+        .unwrap()
+        .trim_end()
+        .to_owned();
+    let mut reply = signed(&format!("{}{}", preview[0], words(" more", 2_000)));
+    reply.images = generated_images(1);
+    assert!(turn.cancellation.complete());
+    let delivery = turn.end(Terminal::Answered(reply)).await;
+    assert_eq!(slack.of("chat.stopStream").len(), 2);
+    assert!(slack.of("files.getUploadURLExternal").is_empty());
+    assert_eq!(
+        delivery,
+        crate::progress::Delivery::Stopped {
+            confirmed: shown.len()
+        }
+    );
+    assert_stopped_once(
+        &slack,
+        &format!("{shown}\n\n{}", crate::session::STOPPED_REPLY),
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_preview_is_never_reposted_when_the_edit_is_uncertain_or_refused() {
+    for (length, update) in [
+        (300, Reply::Never),
+        (300, Reply::Refused("internal_error")),
+        (300, Reply::Refused("cant_update_message")),
+        (5_000, Reply::Taken),
+    ] {
+        let times_out = matches!(update, Reply::Never);
+        let refused = matches!(update, Reply::Refused("cant_update_message"));
+        let slack = ScriptedSlack::start(move |method, _| match method {
+            "chat.stopStream" => Reply::Refused("stopped_by_user"),
+            "chat.update" => update.clone(),
+            "chat.delete" => Reply::Refused("cant_delete_message"),
+            _ => Reply::Taken,
+        });
+        let turn = Turn::start(&slack);
+        let preview = pieces(1, length);
+        turn.write_all(&slack, 1, &preview).await;
+        let shown = slack.thread()[0]["text"]
+            .as_str()
+            .unwrap()
+            .trim_end()
+            .to_owned();
+        assert!(turn.cancellation.complete());
+        let finish = tokio::spawn(turn.end(Terminal::Answered(signed(&format!(
+            "{} unseen",
+            preview[0]
+        )))));
+        if times_out {
+            slack.reached("chat.update", 1).await;
+            pass(Duration::from_secs(90)).await;
+        }
+        let delivery = finish.await.unwrap();
+        assert_eq!(
+            delivery,
+            crate::progress::Delivery::Stopped {
+                confirmed: shown.len()
+            }
+        );
+        let edits = slack.of("chat.update");
+        assert_eq!(edits.len(), 1);
+        assert_eq!(
+            edits[0]["blocks"][0]["text"],
+            format!("{shown}\n\n{}", crate::session::STOPPED_REPLY)
+        );
+        assert!(slack.of("chat.delete").is_empty());
+        let posts = slack.of("chat.postMessage");
+        assert_eq!(posts.len(), usize::from(refused));
+        for post in posts {
+            assert_eq!(post["text"], crate::session::STOPPED_REPLY);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stop_already_being_shown_never_restarts_the_stream_on_an_uncertain_edit() {
+    let slack = ScriptedSlack::start(|method, _| match method {
+        "chat.stopStream" => Reply::Refused("stopped_by_user"),
+        "chat.update" => Reply::Refused("internal_error"),
+        _ => Reply::Taken,
+    });
+    let turn = Turn::start(&slack);
+    let draft = words("w", 80);
+    turn.write_all(&slack, 1, std::slice::from_ref(&draft))
+        .await;
+    let cause = StopCause::Cancelled(CancelSource::User {
+        via: CancelVia::NativeStop,
+    });
+    let delivery = turn.end(Terminal::Stopped(cause)).await;
+    assert!(!delivery.accepted() && delivery.may_have_landed());
+    assert_eq!(
+        methods(&slack),
+        ["chat.startStream", "chat.stopStream", "chat.update"]
+    );
+    assert_eq!(
+        slack.of("chat.update")[0]["blocks"][0]["text"],
+        format!("{draft}\n\n{}", crate::session::STOPPED_REPLY)
+    );
+}
+
+fn assert_stopped_once(slack: &ScriptedSlack, expected: &str) {
+    let writes: Vec<_> = ["chat.postMessage", "chat.update"]
+        .into_iter()
+        .flat_map(|method| slack.of(method))
+        .collect();
+    assert!(slack.of("chat.delete").is_empty());
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["text"], expected);
+    assert_eq!(writes[0]["blocks"][0]["text"], expected);
+    let thread = slack.thread();
+    assert_eq!(thread.len(), 1, "{thread:?}");
+    assert_eq!(thread[0]["text"], expected);
+}
+
+#[tokio::test]
+async fn a_reader_stop_while_removing_a_preview_ends_the_turn_before_its_replacement() {
+    let slack = ScriptedSlack::start(|method, _| match method {
+        "chat.stopStream" => Reply::Refused("stopped_by_user"),
+        _ => Reply::Taken,
+    });
+    let turn = Turn::start(&slack);
+    turn.write_all(&slack, 1, &pieces(1, 300)).await;
+    turn.sink.emit(ProgressEvent::Steered { turn: 2 });
+    let replacement = words("next", 80);
+    turn.write(2, &replacement);
+    slack.reached("chat.stopStream", 1).await;
+    tokio::time::timeout(Duration::from_secs(5), turn.cancellation.cancelled())
+        .await
+        .expect("removing the preview stops the turn");
+    let source = turn
+        .cancellation
+        .source()
+        .expect("the reader stopped the turn");
+    turn.end(Terminal::Stopped(StopCause::Cancelled(source)))
+        .await;
+    assert_eq!(slack.of("chat.startStream").len(), 1);
+    assert_eq!(slack.of("chat.stopStream").len(), 1);
+    assert_stopped_once(
+        &slack,
+        &format!("{replacement}\n\n{}", crate::session::STOPPED_REPLY),
+    );
+}
+
+#[tokio::test]
 async fn a_stop_is_refused_once_the_whole_answer_is_on_its_way_into_the_chat() {
     for (held, closed) in [
         ("chat.stopStream", false),
@@ -749,7 +955,7 @@ async fn a_stop_is_refused_once_the_whole_answer_is_on_its_way_into_the_chat() {
 #[derive(Clone)]
 struct PostsThenStreams {
     script: Arc<ModelScript>,
-    written: BTreeMap<usize, String>,
+    written: BTreeMap<usize, Vec<String>>,
     showing: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
@@ -772,7 +978,12 @@ impl ChatModel for PostsThenStreams {
         options: &CompletionOptions,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
-        if let Some(written) = self.written.get(&self.script.requests()) {
+        for written in self
+            .written
+            .get(&self.script.requests())
+            .into_iter()
+            .flatten()
+        {
             assert!(on_event(delta(written)).is_continue());
             self.showing
                 .lock()
@@ -810,7 +1021,7 @@ async fn text_put_back_after_a_stop_shows_below_the_turns_own_post_and_the_next_
     let (show, showing) = std::sync::mpsc::channel();
     let model = PostsThenStreams {
         script: Arc::clone(&script),
-        written: BTreeMap::from([(1, written.clone())]),
+        written: BTreeMap::from([(1, vec![written.clone()])]),
         showing: Arc::new(Mutex::new(showing)),
     };
     let journal = temporary();
@@ -883,7 +1094,7 @@ async fn assert_one_copy_of_each(removal: Reply, streams: usize) {
     let (show, showing) = std::sync::mpsc::channel();
     let model = PostsThenStreams {
         script: ModelScript::new([answer(&report), answer(&aside)]),
-        written: BTreeMap::from([(0, report.clone()), (1, aside.clone())]),
+        written: BTreeMap::from([(0, vec![report.clone()]), (1, vec![aside.clone()])]),
         showing: Arc::new(Mutex::new(showing)),
     };
     let runner = runner_with(broker, Arc::new(model), 4);
@@ -1300,34 +1511,271 @@ async fn a_long_answer_keeps_growing_and_a_stop_keeps_all_that_the_model_wrote()
     );
 }
 
+async fn running_job(broker: ResolvedBroker) -> Arc<SessionRunner> {
+    let models = ModelScript::new([script_call("sleep 60 &"), answer("Started.")]);
+    let first = runner_with_jobs(broker, models, 1, 2);
+    let minute = Duration::from_secs(60);
+    run_session(
+        Arc::clone(&first),
+        job_route(minute, minute),
+        asked_in_a_thread(),
+        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    let owner = crate::jobs::JobOwner::of(&asked_in_a_thread());
+    let state = |jobs: &crate::jobs::Jobs| jobs.list(&owner)[0].state;
+    assert!(matches!(
+        state(&first.jobs),
+        dekopon_process::JobState::Running { .. }
+    ));
+
+    first
+}
+
+fn stop_event(user: &str) -> Value {
+    events_envelope(
+        user,
+        json!({
+            "type": "agent_session_stopped", "channel": CHANNEL,
+            "thread_ts": ROOT, "user": user,
+        }),
+    )
+}
+
+async fn next_stop(transport: &mut dyn ChatTransport) -> crate::transport::CancelRequest {
+    let event = tokio::time::timeout(Duration::from_secs(5), transport.next())
+        .await
+        .expect("the Stop arrives")
+        .expect("the Stop is read");
+    let TransportEvent::CancelRequested(request) = event else {
+        panic!("a Stop is a control event");
+    };
+    request
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Signal {
+    EventFirst,
+    RefusalFirst,
+    RefusalOnly,
+    Removal,
+    Timeout,
+    RefusedEdit,
+    PendingAppend,
+    PendingAppendWithoutEvent,
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stop_inside_the_stream_ends_the_persons_other_work_as_the_stop_button_does() {
-    for slack_says_so_too in [false, true] {
+async fn a_stop_during_the_last_write_spares_the_next_request_and_says_so_once() {
+    check_last_write([
+        Signal::EventFirst,
+        Signal::RefusalFirst,
+        Signal::RefusalOnly,
+        Signal::Removal,
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_on_removal_after_a_timeout_spares_the_next_request() {
+    check_last_write([Signal::Timeout]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_on_removal_after_a_refused_edit_spares_the_next_request() {
+    check_last_write([Signal::RefusedEdit]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_the_last_append_is_pending_spares_the_next_request_and_says_so_once() {
+    check_last_write([Signal::PendingAppendWithoutEvent, Signal::PendingAppend]).await;
+}
+
+async fn seal_during_append(
+    slack: &ScriptedSlack,
+    show: &std::sync::mpsc::Sender<()>,
+    gate: &SessionGate,
+) {
+    slack.reached("chat.appendStream", 1).await;
+    show.send(()).unwrap();
+    let message = asked_in_a_thread();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !gate.completing_for_test(&message) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the model finishes during the append");
+    assert!(slack.of("chat.stopStream").is_empty());
+}
+
+async fn check_last_write(signals: impl IntoIterator<Item = Signal>) {
+    for signal in signals {
+        let pending = matches!(
+            signal,
+            Signal::PendingAppend | Signal::PendingAppendWithoutEvent
+        );
         let directory = temporary();
         let (broker, _) = stub_broker(directory.path(), listings(8, &["cli-probe.upper"])).await;
-        let models = ModelScript::new([script_call("sleep 60 &"), answer("Started.")]);
-        let first = runner_with_jobs(broker.clone(), models, 1, 2);
-        let minute = Duration::from_secs(60);
-        run_session(
-            Arc::clone(&first),
-            job_route(minute, minute),
+        let first = running_job(broker.clone()).await;
+        let (socket, feed) = spawn_fed_socket_mock();
+        let url = socket.url.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let waiting = Arc::clone(&release);
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let editing = Arc::clone(&finish);
+        let slack = ScriptedSlack::start(move |method, nth| match (method, nth) {
+            ("chat.appendStream", 1) if pending => Reply::TakenOnRelease(Arc::clone(&waiting)),
+            ("chat.update", 1) if signal == Signal::RefusedEdit => {
+                Reply::Refused("cant_update_message")
+            }
+            ("chat.update", _) => Reply::TakenOnRelease(Arc::clone(&editing)),
+            ("auth.test", _) => {
+                Reply::Says(json!({ "ok": true, "user_id": BOT_USER, "team_id": TEAM }))
+            }
+            ("apps.connections.open", _) => Reply::Says(json!({ "ok": true, "url": url })),
+            ("chat.stopStream", 1) if signal == Signal::Timeout => Reply::Never,
+            ("chat.stopStream", 1) if signal == Signal::RefusedEdit => {
+                Reply::TakenOnRelease(Arc::clone(&waiting))
+            }
+            ("chat.stopStream", 1) if !pending => {
+                Reply::ThrottledOnRelease(Arc::clone(&waiting), Duration::from_secs(1))
+            }
+            ("chat.stopStream", _) => Reply::Refused("stopped_by_user"),
+            _ => Reply::Taken,
+        });
+        let mut transport = slack_with(
+            &slack.base,
+            SlackExperience::Agent,
+            LivenessConfig::default(),
+        );
+        transport.connect().await.unwrap();
+        let preview = pieces(if pending { 2 } else { 1 }, 300);
+        let tail = if signal == Signal::Removal {
+            words(" more", 2_000)
+        } else {
+            " unseen".to_owned()
+        };
+        let script = ModelScript::new([
+            answer(&format!("{}{tail}", preview.concat())),
+            answer("Next answer."),
+        ]);
+        let (show, showing) = std::sync::mpsc::channel();
+        let model = PostsThenStreams {
+            script: Arc::clone(&script),
+            written: BTreeMap::from([(0, preview)]),
+            showing: Arc::new(Mutex::new(showing)),
+        };
+        let mut runner = Arc::into_inner(runner_with(broker, Arc::new(model), 4)).unwrap();
+        runner.jobs = Arc::clone(&first.jobs);
+        let runner = Arc::new(runner);
+        let routes = job_routes(directory.path(), None).await;
+        let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(BTreeMap::from([(
+            asked_in_a_thread().transport,
+            transport.driver(),
+        )]));
+        let session = tokio::spawn(run_session(
+            Arc::clone(&runner),
+            streaming_route(),
             asked_in_a_thread(),
-            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+            transport.driver(),
+        ));
+        slack.reached("chat.startStream", 1).await;
+        show.send(()).unwrap();
+        if pending {
+            seal_during_append(&slack, &show, &runner.gate).await;
+        } else {
+            slack.reached("chat.stopStream", 1).await;
+        }
+        let event_first = matches!(signal, Signal::EventFirst | Signal::PendingAppend);
+        if event_first {
+            feed.send(stop_event("u9xyz")).unwrap();
+            dispatcher.press_stop(&next_stop(&mut transport).await);
+        }
+        if signal == Signal::RefusalFirst {
+            release.notify_one();
+            slack.reached("chat.update", 1).await;
+            dispatcher.press_stop(&next_stop(&mut transport).await);
+        }
+        let mut next = asked_in_a_thread();
+        next.message_id = MessageId::Native("1700000000.000003".into());
+        next.text = "Next request".into();
+        run_session(
+            Arc::clone(&runner),
+            streaming_route(),
+            next,
+            transport.driver(),
         )
         .await;
+        if signal == Signal::RefusalFirst {
+            feed.send(stop_event("u9xyz")).unwrap();
+        } else {
+            release.notify_one();
+            let edits = 1 + usize::from(signal == Signal::RefusedEdit);
+            slack.reached("chat.update", edits).await;
+        }
+        feed.send(stop_event("uother")).unwrap();
+        let mut remaining = 0;
+        loop {
+            let request = next_stop(&mut transport).await;
+            if request.subject.ends_with(":uother") {
+                break;
+            }
+            dispatcher.press_stop(&request);
+            remaining += 1;
+        }
+        finish.notify_one();
+        session.await.unwrap();
+        dispatcher.finish_sessions().await;
         let owner = crate::jobs::JobOwner::of(&asked_in_a_thread());
-        let state = |jobs: &crate::jobs::Jobs| jobs.list(&owner)[0].state;
-        assert!(matches!(
-            state(&first.jobs),
-            dekopon_process::JobState::Running { .. }
-        ));
+        let rows = settled(&runner.jobs, &owner, Duration::from_secs(5)).await;
+        assert_eq!(finished(&rows[0]).0, dekopon_process::JobOutcome::Cancelled);
+        assert_eq!(script.requests(), 2);
+        assert_eq!(remaining, usize::from(!event_first));
+        if matches!(signal, Signal::Timeout | Signal::RefusedEdit) {
+            let stops = slack.of("chat.stopStream");
+            assert_eq!(stops.len(), 2);
+            assert!(stops[1]["markdown_text"].is_null());
+        }
+        assert_eq!(
+            slack.of("chat.stopStream")[0]["markdown_text"].is_null(),
+            signal == Signal::Removal
+        );
+        let thread = slack.thread();
+        assert_eq!(thread.len(), 2, "{thread:?}");
+        if pending {
+            assert_eq!(slack.of("chat.stopStream").len(), 1);
+            let text = thread[0]["text"].as_str().unwrap();
+            assert!(text.contains("w118") && !text.contains("unseen"), "{text}");
+        }
+        assert!(
+            thread[0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(crate::session::STOPPED_REPLY)
+        );
+        assert_eq!(thread[1]["text"], "Next answer.");
+    }
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_inside_the_stream_ends_the_persons_other_work_as_the_stop_button_does() {
+    for (refused, slack_says_so_too) in [
+        ("chat.stopStream", false),
+        ("chat.stopStream", true),
+        ("chat.appendStream", false),
+        ("chat.appendStream", true),
+    ] {
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), listings(8, &["cli-probe.upper"])).await;
+        let first = running_job(broker.clone()).await;
+        let owner = crate::jobs::JobOwner::of(&asked_in_a_thread());
         let (socket, feed) = spawn_fed_socket_mock();
         let url = socket.url.clone();
         let slack = ScriptedSlack::start(move |method, _| match method {
             "auth.test" => Reply::Says(json!({ "ok": true, "user_id": BOT_USER, "team_id": TEAM })),
             "apps.connections.open" => Reply::Says(json!({ "ok": true, "url": url })),
-            "chat.appendStream" => Reply::Refused("stopped_by_user"),
+            _ if method == refused => Reply::Refused("stopped_by_user"),
             "chat.stopStream" => Reply::Refused(CLOSED),
             _ => Reply::Taken,
         });
@@ -1357,39 +1805,42 @@ async fn a_stop_inside_the_stream_ends_the_persons_other_work_as_the_stop_button
         model.release_next();
 
         let routes = job_routes(directory.path(), None).await;
-        let mut dispatcher = Dispatcher::new(&runner, &routes);
+        let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(BTreeMap::from([(
+            asked_in_a_thread().transport,
+            transport.driver(),
+        )]));
+        slack.reached("chat.appendStream", 1).await;
+        settle().await;
+        let finishing = refused == "chat.stopStream";
+        let expected = if finishing {
+            let shown = slack.thread()[0]["text"]
+                .as_str()
+                .unwrap()
+                .trim_end()
+                .to_owned();
+            assert_ne!(shown, pieces.concat());
+            model.release_next();
+            slack.reached("chat.stopStream", 1).await;
+            shown
+        } else {
+            pieces.concat()
+        };
         if slack_says_so_too {
-            slack.reached("chat.appendStream", 1).await;
-            settle().await;
-            let event = json!({
-                "type": "agent_session_stopped", "channel": CHANNEL,
-                "thread_ts": ROOT, "user": "u9xyz",
-            });
-            feed.send(events_envelope("stop", event)).unwrap();
+            feed.send(stop_event("u9xyz")).unwrap();
         }
+        let stopped = format!("{expected}\n\n{}", crate::session::STOPPED_REPLY);
+        if !finishing {
+            model.release_next();
+        }
+        session.await.unwrap();
         for _ in 0..=usize::from(slack_says_so_too) {
-            let event = tokio::time::timeout(Duration::from_secs(5), transport.next())
-                .await
-                .expect("the Stop arrives")
-                .expect("the Stop is read");
-            let TransportEvent::CancelRequested(request) = event else {
-                panic!("a Stop is a control event");
-            };
+            let request = next_stop(&mut transport).await;
             dispatcher.press_stop(&request);
         }
-        model.release_next();
-        session.await.unwrap();
-        settle().await;
-        while dispatcher.sessions.join_next().await.is_some() {}
+        dispatcher.finish_sessions().await;
         let rows = settled(&runner.jobs, &owner, Duration::from_secs(5)).await;
         assert_eq!(finished(&rows[0]).0, dekopon_process::JobOutcome::Cancelled);
-        let thread = slack.thread();
-        assert_eq!(thread.len(), 1, "one ending: {thread:?}");
-        let stopped = crate::session::STOPPED_REPLY;
-        assert_eq!(
-            thread[0]["text"],
-            format!("{}\n\n{stopped}", pieces.concat())
-        );
+        assert_stopped_once(&slack, &stopped);
     }
 }
 

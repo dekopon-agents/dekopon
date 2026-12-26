@@ -6,7 +6,8 @@ use std::{
 };
 
 use dekopon_agent::{
-    BrokerLeg, BrokerLegError, CancelSource, IdSequence, ProgressEvent, ProgressSink, ShellRuntime,
+    BrokerLeg, BrokerLegError, CancelSource, CancelVia, IdSequence, ProgressEvent, ProgressSink,
+    ShellRuntime,
     attachment::{AssetDeliveryDisposition, ChatAssetInputs, ReplyAttachments},
     meta::{AgentConfigView, MemoryConfigView, MemoryLevelView, SessionConfigView, SkillView},
     prompt::{
@@ -1580,6 +1581,17 @@ impl SessionGate {
     }
 
     #[cfg(test)]
+    pub(crate) fn completing_for_test(&self, message: &InboundMessage) -> bool {
+        match self.in_flight.lock().holders.get(&admission_key(message)) {
+            Some(Holder::Session(mailbox)) => mailbox
+                .active
+                .iter()
+                .any(|turn| matches!(*turn.cancellation.state.lock(), SessionState::Completing(_))),
+            Some(Holder::Probe) | None => false,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_waiting(&self, message: &InboundMessage) -> bool {
         matches!(self.in_flight.lock().holders.get(&admission_key(message)), Some(Holder::Session(mailbox)) if mailbox.waiting(message) > 0)
     }
@@ -1837,17 +1849,6 @@ impl Mailbox {
         scope: crate::transport::OwnerStop,
         outcome: &mut StopOutcome,
     ) {
-        for mut followup in self.withdraw(|_, entry| Stop::Person { request, scope }.takes(entry)) {
-            followup.message.tracking.finished(TurnEnd {
-                stopped_by: Some(CancelSource::User { via: request.via }),
-                ..MessageOutcome::Cancelled.into()
-            });
-            if followup.plan.starts().is_none() {
-                crate::collection::disposition(&followup.message.receive_span, "stopped");
-            }
-            followup.receipts.stopped();
-            outcome.dropped.push(followup);
-        }
         for running in &mut self.active {
             let own_root = scope.includes(
                 running.asked_at.into_std(),
@@ -1862,15 +1863,34 @@ impl Mailbox {
                 CancelOutcome::NoSession
             } else if running.lead.person.canonical() != request.subject {
                 CancelOutcome::OtherSubject
-            } else if running.cancellation.cancel_for_owner(request.via) {
-                outcome.cancelled.insert(running.native_conversation.key());
-                CancelOutcome::Cancelled
-            } else if running.cancellation.is_cancelled() {
-                CancelOutcome::AlreadyCancelled
             } else {
-                CancelOutcome::Completing
+                let result = running.cancellation.cancel_as(StopBy::Owner(request.via));
+                if result == CancelOutcome::Cancelled {
+                    outcome.cancelled.insert(running.native_conversation.key());
+                } else if result == CancelOutcome::AlreadyCancelled
+                    && request.via == CancelVia::NativeStop
+                    && let crate::transport::OwnerStop::All = scope
+                    && running.cancellation.source()
+                        == Some(CancelSource::User { via: request.via })
+                {
+                    // The stream already owns this Stop, and a later request can be waiting behind its edit.
+                    outcome.running = outcome.running.max(result);
+                    return;
+                }
+                result
             };
             outcome.running = outcome.running.max(stopped);
+        }
+        for mut followup in self.withdraw(|_, entry| Stop::Person { request, scope }.takes(entry)) {
+            followup.message.tracking.finished(TurnEnd {
+                stopped_by: Some(CancelSource::User { via: request.via }),
+                ..MessageOutcome::Cancelled.into()
+            });
+            if followup.plan.starts().is_none() {
+                crate::collection::disposition(&followup.message.receive_span, "stopped");
+            }
+            followup.receipts.stopped();
+            outcome.dropped.push(followup);
         }
     }
 }
@@ -2237,12 +2257,36 @@ impl Drop for ProbeAdmission {
 #[derive(Clone, Copy, PartialEq)]
 enum SessionState {
     Running,
-    Completing,
+    Streaming,
+    Completing(Completion),
     Delivering,
     Cancelled {
         source: CancelSource,
         by_owner: bool,
     },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Completion {
+    Sealed,
+    Stream,
+    StreamStopRequested,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StopBy {
+    Other(CancelSource),
+    Owner(CancelVia),
+    Stream,
+}
+
+impl StopBy {
+    fn is_owner(self) -> bool {
+        match self {
+            Self::Other(_) => false,
+            Self::Owner(_) | Self::Stream => true,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2277,84 +2321,163 @@ impl SessionCancellation {
         let state = self.state.lock();
         match *state {
             SessionState::Cancelled { .. } => {}
-            SessionState::Running | SessionState::Completing | SessionState::Delivering => {
+            SessionState::Running
+            | SessionState::Streaming
+            | SessionState::Completing(_)
+            | SessionState::Delivering => {
                 self.model.send_replace(false);
             }
         }
     }
 
-    fn running(&self) -> bool {
-        *self.state.lock() == SessionState::Running
+    pub(crate) fn running(&self) -> bool {
+        match *self.state.lock() {
+            SessionState::Running | SessionState::Streaming => true,
+            SessionState::Completing(_)
+            | SessionState::Delivering
+            | SessionState::Cancelled { .. } => false,
+        }
     }
 
     #[must_use]
     pub(crate) fn complete(&self) -> bool {
         let mut state = self.state.lock();
+        let completion = match *state {
+            SessionState::Cancelled { .. } => return false,
+            SessionState::Running | SessionState::Delivering => Completion::Sealed,
+            SessionState::Streaming => Completion::Stream,
+            SessionState::Completing(_) => return true,
+        };
+        *state = SessionState::Completing(completion);
+        true
+    }
+
+    pub(crate) fn stream_opened(&self) {
+        let mut state = self.state.lock();
         match *state {
-            SessionState::Cancelled { .. } => false,
-            SessionState::Running | SessionState::Completing | SessionState::Delivering => {
-                *state = SessionState::Completing;
-                true
+            SessionState::Running => *state = SessionState::Streaming,
+            SessionState::Completing(Completion::Sealed) => {
+                *state = SessionState::Completing(Completion::Stream)
             }
+            SessionState::Streaming
+            | SessionState::Completing(Completion::Stream | Completion::StreamStopRequested)
+            | SessionState::Delivering
+            | SessionState::Cancelled { .. } => {}
+        }
+    }
+
+    pub(crate) fn stream_closed(&self) {
+        let mut state = self.state.lock();
+        if *state == SessionState::Streaming {
+            *state = SessionState::Running;
         }
     }
 
     pub(crate) fn start_delivery(&self) {
         let mut state = self.state.lock();
-        if *state == SessionState::Completing {
-            *state = SessionState::Delivering;
+        if let SessionState::Completing(completion) = *state {
+            if completion == Completion::StreamStopRequested {
+                self.stop_locked(state, StopBy::Stream);
+            } else {
+                *state = SessionState::Delivering;
+            }
         }
     }
 
     pub(crate) fn finish_delivery(&self) {
         let mut state = self.state.lock();
-        if *state == SessionState::Delivering {
-            *state = SessionState::Completing;
+        match *state {
+            SessionState::Delivering | SessionState::Completing(_) => {
+                *state = SessionState::Completing(Completion::Sealed);
+            }
+            SessionState::Running | SessionState::Streaming | SessionState::Cancelled { .. } => {}
         }
     }
 
     pub(crate) fn cancel(&self, source: CancelSource) -> bool {
-        self.cancel_as(source, false)
+        self.cancel_as(StopBy::Other(source)) == CancelOutcome::Cancelled
     }
 
     // Only the person whose turn it is ends what it left running, even if it was already stopping.
-    pub(crate) fn cancel_for_owner(&self, via: dekopon_agent::CancelVia) -> bool {
-        self.cancel_as(CancelSource::User { via }, true)
+    pub(crate) fn cancel_for_owner(&self, via: CancelVia) -> bool {
+        self.cancel_as(StopBy::Owner(via)) == CancelOutcome::Cancelled
     }
 
-    fn cancel_as(&self, source: CancelSource, owner: bool) -> bool {
-        {
-            let mut state = self.state.lock();
-            match &mut *state {
-                SessionState::Completing => return false,
-                SessionState::Cancelled { by_owner, .. } => {
-                    *by_owner |= owner;
-                    return false;
-                }
-                SessionState::Running | SessionState::Delivering => {
-                    *state = SessionState::Cancelled {
-                        source,
-                        by_owner: owner,
-                    };
-                    self.handle.cancel();
-                }
+    #[must_use]
+    pub(crate) fn stop_from_stream(&self) -> bool {
+        self.cancel_as(StopBy::Stream) == CancelOutcome::Cancelled
+    }
+
+    fn cancel_as(&self, by: StopBy) -> CancelOutcome {
+        let mut state = self.state.lock();
+        match &mut *state {
+            SessionState::Cancelled { by_owner, .. } => {
+                *by_owner |= by.is_owner();
+                return CancelOutcome::AlreadyCancelled;
             }
+            // The socket event stops other work now, but only Slack's refusal can take back the last write.
+            SessionState::Completing(completion)
+                if *completion != Completion::Sealed
+                    && by == StopBy::Owner(CancelVia::NativeStop) =>
+            {
+                *completion = Completion::StreamStopRequested;
+                return CancelOutcome::FinishingStream;
+            }
+            SessionState::Completing(_) if by != StopBy::Stream => {
+                return CancelOutcome::Completing;
+            }
+            SessionState::Running
+            | SessionState::Streaming
+            | SessionState::Delivering
+            | SessionState::Completing(_) => {}
         }
+        let passed_on = *state == SessionState::Completing(Completion::StreamStopRequested);
+        self.stop_locked(state, by);
+        if passed_on {
+            CancelOutcome::AlreadyCancelled
+        } else {
+            CancelOutcome::Cancelled
+        }
+    }
+
+    fn stop_locked(
+        &self,
+        mut state: dekopon_concurrency::MutexGuard<'_, SessionState>,
+        by: StopBy,
+    ) {
+        let source = match by {
+            StopBy::Other(source) => source,
+            StopBy::Owner(via) => CancelSource::User { via },
+            StopBy::Stream => CancelSource::User {
+                via: CancelVia::NativeStop,
+            },
+        };
+        *state = SessionState::Cancelled {
+            source,
+            by_owner: by.is_owner(),
+        };
+        self.handle.cancel();
+        drop(state);
         self.model.send_replace(true);
-        true
     }
 
     pub(crate) fn cancelled_by_owner(&self) -> bool {
         match *self.state.lock() {
             SessionState::Cancelled { by_owner, .. } => by_owner,
-            SessionState::Running | SessionState::Completing | SessionState::Delivering => false,
+            SessionState::Running
+            | SessionState::Streaming
+            | SessionState::Completing(_)
+            | SessionState::Delivering => false,
         }
     }
 
     pub(crate) fn source(&self) -> Option<CancelSource> {
         match *self.state.lock() {
             SessionState::Cancelled { source, .. } => Some(source),
-            SessionState::Running | SessionState::Completing | SessionState::Delivering => None,
+            SessionState::Running
+            | SessionState::Streaming
+            | SessionState::Completing(_)
+            | SessionState::Delivering => None,
         }
     }
 
@@ -2395,6 +2518,7 @@ pub(crate) enum CancelOutcome {
     NoSession,
     OtherSubject,
     Completing,
+    FinishingStream,
     AlreadyCancelled,
     Cancelled,
 }
@@ -2405,13 +2529,15 @@ impl CancelOutcome {
             Self::Cancelled => None,
             Self::NoSession => Some("no-session"),
             Self::OtherSubject => Some("other-subject"),
-            Self::AlreadyCancelled | Self::Completing => Some("already-ended"),
+            Self::AlreadyCancelled | Self::FinishingStream | Self::Completing => {
+                Some("already-ended")
+            }
         }
     }
 
     pub(crate) const fn turn_answers(self) -> bool {
         match self {
-            Self::Cancelled | Self::AlreadyCancelled => true,
+            Self::Cancelled | Self::AlreadyCancelled | Self::FinishingStream => true,
             Self::NoSession | Self::OtherSubject | Self::Completing => false,
         }
     }

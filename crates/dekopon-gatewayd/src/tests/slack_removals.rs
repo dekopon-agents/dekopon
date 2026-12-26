@@ -13,6 +13,7 @@ pub(super) const PAUSE: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub(super) enum Reply {
     Taken,
+    TakenOnRelease(Arc<tokio::sync::Notify>),
     Throttled,
     ThrottledOnRelease(Arc<tokio::sync::Notify>, Duration),
     Refused(&'static str),
@@ -69,13 +70,16 @@ impl ScriptedSlack {
                         calls.iter().filter(|(called, _)| *called == method).count()
                     };
                     let mut reply = script(&method, nth);
-                    if let Reply::Taken = reply
+                    if let Reply::Taken | Reply::TakenOnRelease(_) = reply
                         && let Some(code) = slack_size_error(&method, &body)
                     {
                         reply = Reply::Refused(code);
                     }
                     let (head, answer) = match reply {
-                        Reply::Taken => {
+                        reply @ (Reply::Taken | Reply::TakenOnRelease(_)) => {
+                            if let Reply::TakenOnRelease(released) = reply {
+                                released.notified().await;
+                            }
                             let second = if method == "chat.startStream" { 1 } else { 0 };
                             let ts = format!("170000000{second}.{:06}", 99 + nth);
                             kept.lock().push((method, body.clone(), ts.clone()));

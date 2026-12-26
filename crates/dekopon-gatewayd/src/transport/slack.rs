@@ -15,8 +15,8 @@ use call::{Call, Failed, Pauses, Retry};
 pub(crate) use message::Sent;
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
-pub(crate) use removal::WorkingCard;
 use removal::{Again, Mark, Removals, WorkingCards, request_error, timed_out};
+pub(crate) use removal::{Removal, WorkingCard};
 use stream::ReaderStop;
 pub(crate) use stream::StreamFailure;
 
@@ -1128,7 +1128,10 @@ impl SlackTransport {
         let team = self.team_id.as_deref().ok_or(TransportError::Response)?;
         Ok(CancelRequest {
             transport: self.name.clone(),
-            place: StopPlace::Key(stop.conversation_id.clone()),
+            place: StopPlace::Stream {
+                key: stop.conversation_id.clone(),
+                through: stop.through.into_std(),
+            },
             subject: Subject::slack_user(team, &stop.user_id)
                 .map_err(TransportError::Subject)?
                 .to_string(),
@@ -4721,7 +4724,7 @@ const SLACK_ERRORS: &[&str] = &[
     "restricted_action_read_only_channel",
     "restricted_action_thread_only_channel",
     "service_unavailable",
-    "stopped_by_user",
+    stream::STOPPED_BY_USER,
     "streaming_mode_mismatch",
     "streaming_state_conflict",
     "team_access_not_granted",
