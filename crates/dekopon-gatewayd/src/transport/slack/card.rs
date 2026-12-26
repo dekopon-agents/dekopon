@@ -204,6 +204,10 @@ impl Steps {
         advanced
     }
 
+    pub(crate) fn unmoved(&self, note: &ProgressNote) -> Option<String> {
+        Plan::unmoved(self.checklist.as_ref().map(|shown| &shown.plan), note)
+    }
+
     fn running(&mut self) -> Option<&mut Step> {
         self.taken
             .last_mut()

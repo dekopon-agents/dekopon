@@ -9,7 +9,7 @@ use super::{
     AssetFetcher, CallLine, CancelRequest, ChatDriver, ChatTransport, InboundMessage,
     LivenessTarget, MessageId, MessageRef, OutboundReply, ProgressLimits, ProgressMessage,
     ReplyTarget, StopPlace, TransportError, TransportEvent, TransportIdentity, bound_inbound,
-    receive_span, record_conversation,
+    limits::fauxlack::ATTACHMENTS_PER_REPLY, receive_span, record_conversation,
 };
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
@@ -237,7 +237,7 @@ impl Driver {
 impl ChatDriver for Driver {
     fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
         dekopon_agent::attachment::AttachmentLimit::new(
-            10,
+            ATTACHMENTS_PER_REPLY,
             dekopon_agent::attachment::Holding::AllAtOnce { bytes: KEPT_BYTES },
         )
     }

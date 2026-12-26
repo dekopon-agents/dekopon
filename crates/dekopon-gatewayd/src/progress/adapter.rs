@@ -10,7 +10,10 @@ use super::{CustomFooter, Footer, line::Meter};
 use dekopon_model::ModelText;
 use tokio::sync::{mpsc, watch};
 
-use crate::transport::{CallLine, ChatDriver, ReplyTarget, StreamedText, slack::card::Steps};
+use crate::transport::{
+    CallLine, ChatDriver, ReplyTarget, StreamedText,
+    slack::{card::Steps, plan::Plan},
+};
 
 pub(crate) const EVENT_QUEUE: usize = 64;
 
@@ -29,6 +32,8 @@ pub(crate) struct ProgressCounters {
     pub cooldown_skips: AtomicU32,
     pub note_generation: AtomicU64,
     pub steps: Option<watch::Sender<Steps>>,
+    // Set where a checklist shows in a message of its own; a card keeps its own in `steps`.
+    pub plan: Option<watch::Sender<Option<Plan>>>,
     pub live_answer: bool,
 }
 
@@ -94,6 +99,9 @@ impl ProgressAdapter {
         if let Some(steps) = &self.counters.steps {
             steps.send_if_modified(|steps| steps.observe(event));
         }
+        if let Some(plan) = &self.counters.plan {
+            plan.send_if_modified(|plan| Plan::observe(plan, event));
+        }
         if let ProgressEvent::Started { .. } = event {
             self.text.send_if_modified(|stream| stream.card.is_some());
         }
@@ -151,6 +159,14 @@ impl ProgressAdapter {
 }
 
 impl ProgressSink for ProgressAdapter {
+    fn unmoved_checklist(&self, note: &ProgressNote) -> Option<String> {
+        if let Some(steps) = &self.counters.steps {
+            return steps.borrow().unmoved(note);
+        }
+        let shown = self.counters.plan.as_ref()?.borrow();
+        Plan::unmoved(shown.as_ref(), note)
+    }
+
     fn text_overflow(&self, turn: u32, delta: &ModelText, text: &ModelText) {
         self.text.send_if_modified(|stream| {
             let live_answer = self.counters.live_answer;

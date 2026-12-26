@@ -156,3 +156,18 @@ async fn a_job_reads_a_100_mib_variable_within_its_own_limit() {
     let ran = chat.run(&format!("{held}; echo ${{#x}} & wait"));
     assert_eq!(ran.output, "[1]\n104857600", "{ran:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stage_waits_for_the_jobs_writing_into_its_pipe_and_they_do_not_report_again() {
+    let mut chat = Chat::with_jobs_ending_after(Duration::from_secs(30)).await;
+    let ran = chat.run(
+        "for n in 3 1 2; do { sleep 2.$n; echo $n; exit $n; } & done | sort; wait; wait 1; echo $?",
+    );
+    assert_eq!(ran.output, "1\n2\n3\n[1]\n[2]\n[3]\n3");
+    assert_eq!(chat.jobs.free_permits(), 3);
+    let ran = chat.run("{ { sleep 2; echo late; } > f & echo now; } | cat");
+    assert_eq!(ran.output, "now\n[4]");
+    let notice = chat.notice().await;
+    assert!(notice.starts_with("[gateway: job 4 finished"), "{notice}");
+    assert!(chat.notices.try_recv().is_err());
+}

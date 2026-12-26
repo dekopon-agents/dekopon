@@ -39,6 +39,7 @@ struct Provider {
     sizes: Mutex<Vec<usize>>,
     dropped: Mutex<Vec<u64>>,
     waiting: Option<WaitingJob>,
+    endless: Option<EndlessJob>,
 }
 
 // Keeps a job's process until its test runs it.
@@ -65,9 +66,40 @@ impl JobControl for WaitingJob {
     }
 }
 
+// A job that outlasts whoever waits for it.
+struct EndlessJob;
+
+impl JobControl for EndlessJob {
+    fn start(&self, _: JobSeed) -> Result<JobId, JobRefusal> {
+        Ok(JobId::new(1))
+    }
+
+    fn list(&self) -> Vec<JobSummary> {
+        Vec::new()
+    }
+
+    fn wait(
+        &self,
+        ids: &[JobId],
+        keep_waiting: &dyn Fn() -> bool,
+    ) -> Vec<Result<JobWait, JobRefusal>> {
+        while keep_waiting() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ids.iter().map(|_| Ok(JobWait::Interrupted)).collect()
+    }
+
+    fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
+        Err(JobRefusal::NotYours(id))
+    }
+}
+
 impl CapabilityInvoker for Provider {
     fn job_control(&self) -> Option<&dyn JobControl> {
-        self.waiting.as_ref().map(|jobs| jobs as &dyn JobControl)
+        match &self.waiting {
+            Some(jobs) => Some(jobs),
+            None => self.endless.as_ref().map(|jobs| jobs as &dyn JobControl),
+        }
     }
 
     fn cancel_signals(&self) -> Vec<CancelSignal> {
@@ -167,6 +199,14 @@ impl CapabilityInvoker for Provider {
                     return RunResult::NotRun(CapabilityCallResult::Exited {
                         status: std::num::NonZeroU8::MIN,
                         stderr: "out of memory".to_owned(),
+                    });
+                }
+                if path == "held.md" || path == "lost.md" {
+                    while path == "held.md" && tree.check_active().is_ok() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return RunResult::Uncertain(CapabilityCallResult::Denied {
+                        reason: "it may have completed".to_owned(),
                     });
                 }
                 assert_eq!(path, "notes.md");
@@ -401,6 +441,51 @@ fn a_stop_ends_the_check_and_names_the_command_it_cut_off() {
         outcome.output,
         "said\nprobe.upper: denied: stopped while running; it may have completed\ndekopon-shell: script cancelled"
     );
+}
+
+#[test]
+fn a_file_read_cut_off_while_running_is_traced_as_stopped_and_not_as_denied() {
+    let traced_read = |path: &str, timeout: Duration, provider: &Provider| {
+        let limits = Limits {
+            timeout,
+            ..Limits::default()
+        };
+        let (_, spans) = traced(|| check_with(&format!("grep x {path}"), limits, provider));
+        let (_, fields) = spans
+            .iter()
+            .find(|(path, _)| path.last().is_some_and(|last| last == "shell.command:fs"))
+            .unwrap_or_else(|| panic!("no fs in {spans:?}"));
+        (
+            fields["outcome"].clone(),
+            fields["shell.command.exit_code"].clone(),
+        )
+    };
+    let whole = Limits::default().timeout;
+    let read = |outcome: &str| (outcome.to_owned(), "126".to_owned());
+
+    assert_eq!(
+        traced_read("held.md", Duration::from_millis(700), &Provider::default()),
+        read("timed-out")
+    );
+    assert_eq!(
+        traced_read("lost.md", whole, &Provider::default()),
+        read("denied")
+    );
+
+    let (stop, signal) = CancelSignal::pair();
+    let provider = Provider {
+        cancelled: vec![signal],
+        ..Provider::default()
+    };
+    let stopped = std::thread::scope(|scope| {
+        let check = scope.spawn(|| traced_read("held.md", whole, &provider));
+        while provider.sizes.lock().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.cancel();
+        check.join().unwrap()
+    });
+    assert_eq!(stopped, read("cancelled"));
 }
 
 #[test]
@@ -659,6 +744,7 @@ fn stopped(script: &str, meanwhile: impl FnOnce(u32)) -> (ScriptOutcome, Duratio
     let (stop, signal) = CancelSignal::pair();
     let provider = Provider {
         cancelled: vec![signal],
+        endless: Some(EndlessJob),
         ..Provider::default()
     };
     let limits = Limits {
@@ -714,6 +800,47 @@ fn a_process_that_ignores_a_stop_is_killed_and_the_gateway_says_the_script_ended
         );
         assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
         assert!(took >= Duration::from_secs(1), "{took:?}");
+    });
+}
+
+#[test]
+fn a_script_cut_off_while_a_stage_waits_names_the_job() {
+    let said = "job 1 (fetch \"$u\"): still running when this script ended; see `jobs --result 1`";
+    alone("a_script_cut_off_while_a_stage_waits_names_the_job", || {
+        for script in [
+            r#"{ fetch "$u" & } | cat; echo never"#,
+            r#"{ fetch "$u" & wait; } | cat; echo never"#,
+        ] {
+            let (outcome, _) = stopped(script, |_| {});
+            assert_eq!(
+                outcome.output,
+                format!("[1]\n{said}\ndekopon-shell: script cancelled"),
+                "{script}"
+            );
+            assert_eq!(outcome.exit_code, ExitCode::CANCELLED, "{script}");
+        }
+        let (killed, _) = stopped(r#"{ fetch "$u" & } | cat"#, |process| {
+            let process = rustix::process::Pid::from_raw(process.try_into().unwrap()).unwrap();
+            rustix::process::kill_process(process, rustix::process::Signal::STOP).unwrap();
+        });
+        assert_eq!(
+            killed.output,
+            format!("{said}\ndekopon-shell: script cancelled")
+        );
+        let limits = Limits {
+            timeout: Duration::from_secs(1),
+            ..Limits::default()
+        };
+        let provider = Provider {
+            endless: Some(EndlessJob),
+            ..Provider::default()
+        };
+        let late = check_with(r#"{ fetch "$u" & } | cat; echo never"#, limits, &provider);
+        assert_eq!(
+            late.output,
+            format!("[1]\n{said}\ndekopon-shell: script exceeded its 1000ms deadline")
+        );
+        assert_eq!(late.exit_code, ExitCode::TIMEOUT);
     });
 }
 

@@ -43,6 +43,7 @@ use crate::{
         LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageRef, NativeStatus, OutboundReply,
         ProgressLimits, ProgressMessage, ReplyTarget, Status, SteerAck, StreamLimits, StreamedText,
         TextStream, TransportError, TransportEvent, TransportIdentity, TypingLease,
+        limits::local::ATTACHMENTS_PER_REPLY,
     },
 };
 
@@ -731,7 +732,7 @@ impl LocalDriver {
 #[async_trait]
 impl ChatDriver for LocalDriver {
     fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
-        dekopon_agent::attachment::AttachmentLimit::new(10, super::HELD_REPLY)
+        dekopon_agent::attachment::AttachmentLimit::new(ATTACHMENTS_PER_REPLY, super::HELD_REPLY)
     }
 
     async fn reply(
@@ -1580,6 +1581,23 @@ mod unit_tests {
         assert!(
             !path.exists(),
             "final guard removes only its current socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_where_the_socket_belongs_is_refused_and_kept() {
+        let directory = private_directory();
+        let path = directory.path().join("taken.sock");
+        fs::write(&path, "not a socket").expect("a file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("a private file");
+        assert!(matches!(
+            transport(path.clone()).connect().await,
+            Err(super::TransportError::InsecureSocket { path: refused })
+                if refused == path.display().to_string()
+        ));
+        assert_eq!(
+            fs::read_to_string(&path).expect("the file survives"),
+            "not a socket"
         );
     }
 

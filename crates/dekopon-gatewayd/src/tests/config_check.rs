@@ -20,7 +20,7 @@ async fn a_configuration_directory_keeps_each_route_with_its_transport() {
         .expect("write fragment");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure fragment");
     };
-    write("host.yaml", &["catalogPath", "broker"]);
+    write("host.yaml", &["catalogPath", "broker", "fauxlack"]);
     write("models.yaml", &["models"]);
     write("dev.yaml", &["transports", "routes"]);
     let resolved = config::load(&fragments, crate::current_uid())
@@ -309,21 +309,12 @@ async fn check_takes_a_declared_fauxlack_world_and_reports_every_fault_in_one() 
         "users": [{"id": "ualice", "name": "alice"}, {"id": "udekopon", "name": "dekopon", "bot": true}],
         "directMessages": [{"id": "dalice", "members": ["ualice", "udekopon"]}]
     }]});
-    config["transports"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"name": "pretend", "kind": "fauxlack", "server": "acme", "bot": "udekopon"}));
-    let agent = config["routes"][0]["agent"].clone();
-    config["routes"].as_array_mut().unwrap().push(json!({
-        "transport": "pretend", "conversation": {"kind": ["directMessage"]},
-        "agent": agent
-    }));
     let path = write_config(directory.path(), &config);
     let report = crate::check(&path, None, None).await;
     assert!(report.problems.is_empty(), "{report:?}");
 
     config["fauxlack"]["servers"][0]["directMessages"][0]["members"] = json!(["ualice", "unobody"]);
-    config["transports"][1]["bot"] = json!("ualice");
+    config["transports"][0]["bot"] = json!("ualice");
     let path = write_config(directory.path(), &config);
     let error = crate::check(&path, None, None).await.problems.remove(0);
     let crate::GatewaydError::Config(ConfigError::Invalid { problems, .. }) = error else {
@@ -348,6 +339,7 @@ async fn fauxlack_config_parses_but_check_refuses_it_without_a_service_in_every_
         {"name": "chat", "kind": "fauxlack", "server": "acme", "bot": "udekopon"},
         {"name": "chat", "kind": "fauxlack", "server": "acme", "bot": "udekopon"}
     ]);
+    config.as_object_mut().expect("settings").remove("fauxlack");
     let path = write_config(directory.path(), &config);
     let report = crate::check(&path, None, None).await;
     let problems = report

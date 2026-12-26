@@ -527,7 +527,18 @@ pub(crate) struct FinishedFile<'a> {
 pub(crate) type FinishedFiles<'a> = BTreeMap<String, FinishedFile<'a>>;
 pub(crate) type ReturnedFiles = OnceLock<Stored>;
 
+pub(crate) fn head(text: &str) -> &str {
+    &text[..text.floor_char_boundary(200)]
+}
+
+// It says nothing of what becomes of the job: a stop ends it too, and a deadline may not.
+pub(crate) fn cut_off(id: JobId, text: Option<&str>) -> String {
+    let named = text.map_or_else(String::new, |text| format!(" ({})", head(text)));
+    format!("job {id}{named}: still running when this script ended; see `jobs --result {id}`")
+}
+
 pub(crate) struct Started {
+    pub(crate) text: Arc<str>,
     pub(crate) completion: JobCompletion,
     pub(crate) output: Option<crate::interp::stage_out::Destination>,
     pub(crate) files: Arc<ReturnedFiles>,
@@ -536,6 +547,7 @@ pub(crate) struct Started {
 impl Started {
     pub(crate) fn inherited(&self) -> Self {
         Self {
+            text: Arc::clone(&self.text),
             completion: self.completion.clone(),
             output: None,
             files: Arc::clone(&self.files),
@@ -561,6 +573,7 @@ pub(crate) struct ScriptJobs {
     pub(crate) targets: BTreeMap<JobId, Started>,
     pub(crate) printed: BTreeSet<JobId>,
     pub(crate) ready: Vec<Waited>,
+    pub(crate) cut_off: Vec<JobId>,
     pub(crate) at_join: Option<Vec<Waited>>,
     pub(crate) forwarded: Option<Vec<Waited>>,
     pub(crate) written: WrittenFiles,

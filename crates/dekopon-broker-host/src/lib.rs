@@ -29,9 +29,7 @@ use dekopon_provider_sdk::Reuse;
 pub use dekopon_provider_sdk::{
     CommandRunOutcome, ComponentFailure, ProviderApiVersion, ProviderCapability, ProviderManifest,
 };
-use dekopon_storage_host::{
-    StorageEvidence, StorageFailureClass, StorageGrant, StorageHost, StorageLimits,
-};
+use dekopon_storage_host::{StorageEvidence, StorageFailureClass, StorageGrant, StorageHost};
 pub use host::ProviderConflicts;
 use host::{
     CommandExport, CommandExportProblem, ConflictScan, EngineError, RUN_COMMAND_EXPORT,
@@ -1695,7 +1693,7 @@ impl CallEnd {
 #[derive(Clone, Debug)]
 enum Storage {
     Host(StorageHost),
-    Validation(Arc<StorageLimits>),
+    Validation,
 }
 
 #[derive(Clone, Debug)]
@@ -1820,20 +1818,13 @@ impl BrokerProviderRegistry {
     pub async fn load_for_validation<I, P>(
         sources: I,
         limits: BrokerHostLimits,
-        storage_limits: StorageLimits,
         options: &BrokerHostOptions,
     ) -> Result<Self, BrokerHostError>
     where
         I: IntoIterator<Item = P>,
         P: Into<PathBuf>,
     {
-        Self::load_paths(
-            sources,
-            limits,
-            Some(Storage::Validation(Arc::new(storage_limits))),
-            options,
-        )
-        .await
+        Self::load_paths(sources, limits, Some(Storage::Validation), options).await
     }
 
     async fn load_paths<I, P>(
@@ -1878,7 +1869,6 @@ impl BrokerProviderRegistry {
     pub async fn load_locked_for_validation<I>(
         sources: I,
         limits: BrokerHostLimits,
-        storage_limits: StorageLimits,
         options: &BrokerHostOptions,
     ) -> Result<Self, BrokerHostError>
     where
@@ -1887,7 +1877,7 @@ impl BrokerProviderRegistry {
         Self::load_sources(
             sources.into_iter().map(ProviderSource::from),
             limits,
-            Some(Storage::Validation(Arc::new(storage_limits))),
+            Some(Storage::Validation),
             options,
         )
         .await
@@ -2117,16 +2107,7 @@ impl BrokerProviderRegistry {
     pub fn storage_host(&self) -> Option<StorageHost> {
         match &self.storage {
             Some(Storage::Host(host)) => Some(host.clone()),
-            Some(Storage::Validation(_)) | None => None,
-        }
-    }
-
-    #[must_use]
-    pub fn storage_limits(&self) -> Option<&StorageLimits> {
-        match &self.storage {
-            Some(Storage::Host(host)) => Some(host.limits()),
-            Some(Storage::Validation(limits)) => Some(limits),
-            None => None,
+            Some(Storage::Validation) | None => None,
         }
     }
 

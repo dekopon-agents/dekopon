@@ -397,16 +397,24 @@ async fn the_chart_sample_gateway_passes_check_and_opens_its_state_on_the_claim(
     );
 
     // `check` never opens the store; a start does, then stops at the absent broker. Starting reads
-    // the credentials the sample names, so a local transport and a variable that is always set
-    // stand in.
+    // the credentials the sample names, so the pretend chat and a variable that is
+    // always set stand in.
     let mut document: serde_json::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&config).expect("read fixture"))
             .expect("the sample is a mapping");
     document["transports"] = serde_json::json!([{
         "name": document["transports"][0]["name"],
-        "kind": "local",
-        "socketPath": temporary.path().join("chat.sock"),
+        "kind": "fauxlack",
+        "server": "acme",
+        "bot": "udekopon",
     }]);
+    document["fauxlack"] = serde_json::json!({
+        "socketPath": temporary.path().join("fauxlack.sock"),
+        "servers": [{
+            "id": "acme",
+            "users": [{"id": "udekopon", "name": "dekopon", "bot": true}],
+        }],
+    });
     document["models"][0]["apiKeyEnv"] = serde_json::json!("PATH");
     write_gateway_fixture(&config, &document.to_string());
     for start in ["first start", "restart"] {

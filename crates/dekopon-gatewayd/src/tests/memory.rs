@@ -2544,73 +2544,256 @@ async fn check_review_follow_up(max_turns: usize, warm_up: Option<&str>) {
     }));
 }
 
-fn over_budget_reviews(
+fn project_reviews(
     journal: &crate::journal::Journal,
+    projection: crate::config::memory::JournalProjection,
+    prior: &[crate::memory::project::PriorRecord],
+    hot_turns: usize,
     budget: usize,
-) -> [crate::memory::project::Projected; 2] {
-    use crate::config::memory::JournalProjection::{Ladder, NativeOnly};
-    use crate::memory::project::{ProjectionInput, file_slices, project};
+    strategy: &str,
+) -> crate::memory::project::Projected {
+    use crate::memory::project::{ProjectionInput, file_slices, project_with_strategy};
 
     let snapshot = journal
         .record_snapshot(&dev_stem(), false)
         .unwrap()
         .unwrap();
-    [Ladder, NativeOnly].map(|projection| {
-        let projected = project(&ProjectionInput {
+    let projected = project_with_strategy(
+        &ProjectionInput {
             thread_reader: None,
             projection,
             file: &snapshot.file,
             records: &snapshot.records,
-            prior: &[],
-            hot_turns: 8,
+            prior,
+            hot_turns,
             max_turns: 8,
             max_bytes: budget,
             model: &snapshot.records.last().unwrap().header.model,
             assets: None,
-        })
-        .unwrap();
-        assert!(projected.repacked);
-        assert!(projected.bytes <= budget as u64);
-        let mut windows = 0;
-        for message in &projected.messages {
-            if let ModelMessage::Journal {
-                message:
-                    dekopon_model::replay::ReplayMessage::Tool {
-                        text: dekopon_model::text::Text::Owned(window),
-                        ..
-                    },
-            } = message
-            {
-                windows += window.len() as u64;
-            }
+        },
+        &dekopon_core::tool_output::builtins()[strategy],
+    )
+    .unwrap();
+    assert!(projected.bytes <= budget as u64);
+    let mut windows = 0;
+    for message in &projected.messages {
+        if let ModelMessage::Journal {
+            message:
+                dekopon_model::replay::ReplayMessage::Tool {
+                    text: dekopon_model::text::Text::Owned(window),
+                    ..
+                },
+        } = message
+        {
+            windows += window.len() as u64;
         }
+    }
+    if projected.rungs.summary + projected.rungs.metadata == 0 {
         assert_eq!(
             projected.bytes,
             file_slices(&projected.messages).bytes + windows
         );
-        projected
-    })
+    }
+    projected
+}
+
+const PROJECTIONS: [crate::config::memory::JournalProjection; 2] = [
+    crate::config::memory::JournalProjection::Ladder,
+    crate::config::memory::JournalProjection::NativeOnly,
+];
+
+fn append_review(
+    journal: &crate::journal::Journal,
+    question: &str,
+    result: &str,
+) -> crate::memory::record::RecordId {
+    let mut review = captured(question, Some("Done"));
+    review.original.insert(
+        1,
+        exchange(question, dekopon_agent::memory::Tool::Bash, "{}", result),
+    );
+    append_captured(journal, &dev_stem(), &[], &review)
+}
+
+fn shown(projected: &crate::memory::project::Projected) -> Vec<(String, String, Vec<String>)> {
+    projected
+        .messages
+        .iter()
+        .map(|message| {
+            let (role, text) = message_text(message);
+            let mut commands = Vec::new();
+            if let ModelMessage::Journal {
+                message: dekopon_model::replay::ReplayMessage::Assistant { calls, .. },
+            } = message
+            {
+                commands.extend(calls.iter().map(|call| text_of(&call.arguments)));
+            }
+            (role, text, commands)
+        })
+        .collect()
 }
 
 #[test]
-fn combined_tool_results_over_budget_repack_the_oldest_turn() {
-    let (_dir, journal) = crate::memory::journal::records::tests::journal();
+fn two_long_turns_over_budget_keep_both_dialogues_and_cut_only_the_older_results() {
     let diff = "x".repeat(2048);
-    let append_review = |id| {
-        let mut review = captured("Review", Some("Done"));
-        review.original.insert(
-            1,
-            exchange(id, dekopon_agent::memory::Tool::Bash, "{}", &diff),
-        );
-        append_captured(&journal, &dev_stem(), &[], &review)
-    };
-    let first = append_review("first");
-    append_captured(&journal, &dev_stem(), &[], &captured("Hello", Some("Hi")));
-    append_review("second");
-    for projected in over_budget_reviews(&journal, 2500) {
-        assert_eq!(projected.omitted, [first]);
-        assert_eq!(message_text(&projected.messages[0]).1, "Hello");
-        assert_eq!(message_text(&projected.messages[4]).1, diff);
+    for strategy in dekopon_core::tool_output::builtins().into_keys() {
+        for projection in PROJECTIONS {
+            for budget in [2500, 4000] {
+                let (_dir, journal) = crate::memory::journal::records::tests::journal();
+                append_review(&journal, "First", &diff);
+                append_review(&journal, "Second", &diff);
+                let projected = project_reviews(&journal, projection, &[], 8, budget, strategy);
+                assert!(projected.repacked && projected.omitted.is_empty());
+                let shown = shown(&projected);
+                let row = |role: &str, text: &str, commands: &[&str]| {
+                    let commands = commands.iter().map(|text| (*text).to_owned()).collect();
+                    (role.to_owned(), text.to_owned(), commands)
+                };
+                let cut = &shown[2].1;
+                assert!(cut.len() < diff.len());
+                assert!(
+                    cut.contains(if strategy == "codex" {
+                        " tokens truncated…"
+                    } else {
+                        "[gateway: result cut to save room; read it again if needed]"
+                    }),
+                    "{strategy} {budget}: {cut}"
+                );
+                assert_eq!(
+                    shown,
+                    [
+                        row("user", "First", &[]),
+                        row("assistant", "", &["{}"]),
+                        row("tool", cut, &[]),
+                        row("assistant", "Done", &[]),
+                        row("user", "Second", &[]),
+                        row("assistant", "", &["{}"]),
+                        row("tool", &diff, &[]),
+                        row("assistant", "Done", &[]),
+                    ]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cut_turn_keeps_its_bytes_until_the_next_repack_cuts_it_from_the_whole_again() {
+    let diff = "x".repeat(2048);
+    for strategy in dekopon_core::tool_output::builtins().into_keys() {
+        for projection in PROJECTIONS {
+            for hot_turns in [2, 8] {
+                let (_dir, journal) = crate::memory::journal::records::tests::journal();
+                let project = |prior: &[crate::memory::project::PriorRecord], budget| {
+                    project_reviews(&journal, projection, prior, hot_turns, budget, strategy)
+                };
+                append_review(&journal, "First", &diff);
+                append_review(&journal, "Second", &diff);
+                let mut before = project(&[], 4000);
+                assert!(before.repacked);
+                for question in ["Hello", "Thanks"] {
+                    append_captured(&journal, &dev_stem(), &[], &captured(question, Some("Hi")));
+                    let after = project(&before.prior, 4000);
+                    assert!(!after.repacked);
+                    let kept = shown(&before);
+                    assert_eq!(shown(&after)[..kept.len()], kept);
+                    before = after;
+                }
+                let tighter = project(&before.prior, 3000);
+                assert!(tighter.repacked);
+                assert_eq!(shown(&tighter), shown(&project(&[], 3000)));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_turn_whose_dialogue_alone_does_not_fit_is_dropped_and_the_rest_is_cut_only_if_still_over() {
+    let diff = "x".repeat(2048);
+    for projection in PROJECTIONS {
+        for questions in [&["Last"][..], &["Middle", "Last"]] {
+            let (_dir, journal) = crate::memory::journal::records::tests::journal();
+            let first = append_review(&journal, &"q".repeat(3000), &diff);
+            for question in questions {
+                append_review(&journal, question, &diff);
+            }
+            let projected = project_reviews(&journal, projection, &[], 8, 2500, "codex");
+            assert_eq!(projected.omitted, [first]);
+            let shown = shown(&projected);
+            let texts = |role: &str| {
+                let rows = shown.iter().filter(|row| row.0 == role);
+                rows.map(|row| row.1.as_str()).collect::<Vec<_>>()
+            };
+            assert_eq!(texts("user"), questions);
+            let results = texts("tool");
+            assert_eq!(results.len(), questions.len());
+            assert_eq!(results.last(), Some(&diff.as_str()));
+        }
+    }
+}
+
+#[test]
+fn the_newest_turn_that_fits_alone_stays_whole_while_older_turns_are_cut_then_dropped() {
+    let diff = "x".repeat(2048);
+    for strategy in dekopon_core::tool_output::builtins().into_keys() {
+        for projection in PROJECTIONS {
+            let (_dir, journal) = crate::memory::journal::records::tests::journal();
+            let mut prior = Vec::new();
+            let mut ids = Vec::new();
+            for turn in 1..=6_usize {
+                let question = format!("{turn}{}", "q".repeat(700));
+                ids.push(append_review(&journal, &question, &diff));
+                let projected = project_reviews(&journal, projection, &prior, 8, 4000, strategy);
+                assert_eq!(projected.omitted, ids[..turn.saturating_sub(2)]);
+                let shown = shown(&projected);
+                let results: Vec<_> = shown.iter().filter(|row| row.0 == "tool").collect();
+                let (newest, older) = results.split_last().unwrap();
+                assert_eq!(newest.1, diff, "{strategy} turn {turn}");
+                assert_eq!(older.len(), turn.min(2) - 1);
+                assert!(older.iter().all(|row| row.1.len() < diff.len()));
+                prior = projected.prior;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_newest_turn_too_big_by_itself_is_cut_before_any_older_turn_is_dropped() {
+    let diff = "x".repeat(2048);
+    let long = "y".repeat(5000);
+    for strategy in dekopon_core::tool_output::builtins().into_keys() {
+        for projection in PROJECTIONS {
+            for older in [&["First"][..], &["First", "Second", "Third"]] {
+                let (_dir, journal) = crate::memory::journal::records::tests::journal();
+                for question in older {
+                    append_review(&journal, question, &diff);
+                }
+                append_review(&journal, "Last", &long);
+                let project = |prior: &[crate::memory::project::PriorRecord]| {
+                    project_reviews(&journal, projection, prior, 8, 4000, strategy)
+                };
+                let projected = project(&[]);
+                assert!(projected.repacked && projected.omitted.is_empty());
+                let kept = shown(&projected);
+                let questions: Vec<_> = older.iter().copied().chain(["Last"]).collect();
+                assert_eq!(kept.len(), questions.len() * 4);
+                for (turn, question) in kept.chunks(4).zip(questions) {
+                    let whole = if question == "Last" { &long } else { &diff };
+                    let [asked, called, result, answered] = turn else {
+                        unreachable!()
+                    };
+                    assert_eq!((asked.0.as_str(), asked.1.as_str()), ("user", question));
+                    assert_eq!(called.2, ["{}"]);
+                    assert_eq!(result.0, "tool");
+                    assert!(!result.1.is_empty() && result.1.len() < whole.len());
+                    assert_eq!(answered.1, "Done");
+                }
+                append_captured(&journal, &dev_stem(), &[], &captured("Thanks", Some("Hi")));
+                let after = project(&projected.prior);
+                assert!(!after.repacked);
+                assert_eq!(shown(&after)[..kept.len()], kept);
+            }
+        }
     }
 }
 
@@ -2627,9 +2810,10 @@ fn an_oversized_latest_review_keeps_dialogue_and_ordered_call_pairs() {
         .original
         .splice(1..1, ids.map(|id| exchange(id, Tool::Bash, "{}", &diff)));
     append_captured(&journal, &dev_stem(), &[], &review);
-    for projected in over_budget_reviews(&journal, 3073) {
-        assert!(projected.omitted.is_empty());
-        assert_eq!(projected.bytes, 3072);
+    for projection in PROJECTIONS {
+        let projected = project_reviews(&journal, projection, &[], 8, 3073, "codex");
+        assert!(projected.repacked && projected.omitted.is_empty());
+        assert_eq!(projected.bytes, 2304);
         let [
             question,
             ModelMessage::Journal {
@@ -2656,12 +2840,12 @@ fn an_oversized_latest_review_keeps_dialogue_and_ordered_call_pairs() {
             };
             assert_eq!(id, &call.id);
         }
-        assert_eq!(message_text(&results[0]).1, "");
-        let side = "é".repeat(245);
-        assert_eq!(
-            message_text(&results[1]).1,
-            format!("{side}\n…267 tokens truncated…\n{side}")
-        );
+        let cut = |kept: usize, tokens: usize| {
+            let side = "é".repeat(kept);
+            format!("{side}\n…{tokens} tokens truncated…\n{side}")
+        };
+        assert_eq!(message_text(&results[0]).1, cut(7, 505));
+        assert_eq!(message_text(&results[1]).1, cut(39, 473));
         assert_eq!(message_text(&results[2]).1, diff);
     }
 }

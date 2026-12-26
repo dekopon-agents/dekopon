@@ -166,18 +166,14 @@ async fn a_script_cut_off_in_a_command_still_gives_its_finished_jobs_output_and_
         )
         .await;
         let socket = fixture.socket();
-        let asking = tokio::task::spawn_blocking(move || ask(&socket, MAPPED_SUBJECT, "fetch it"));
+        let asking = tokio::task::spawn_blocking(move || ask(&socket, "fetch it"));
         let (_hanging, _) = listener.accept().await.expect("the script fetches");
         match ends {
             Ends::Stop => {
                 let socket = fixture.socket();
-                let stop = json!({"subject": MAPPED_SUBJECT, "text": "stop"}).to_string();
-                tokio::task::spawn_blocking(move || {
-                    let mut stream = UnixStream::connect(socket).expect("a second caller");
-                    writeln!(stream, "{stop}").expect("the stop is sent");
-                })
-                .await
-                .expect("the stop is sent");
+                tokio::task::spawn_blocking(move || post(&socket, "alice", "dalice", None, "stop"))
+                    .await
+                    .expect("the stop is sent");
             }
             Ends::TimeLimit => {}
         }
@@ -236,7 +232,7 @@ awk '$0 != sprintf("line%01019d", NR - 1) {{ wrong++ }} END {{ print NR, wrong +
     )
     .await;
     let socket = fixture.socket();
-    let reply = tokio::task::spawn_blocking(move || ask(&socket, MAPPED_SUBJECT, "write it"))
+    let reply = tokio::task::spawn_blocking(move || ask(&socket, "write it"))
         .await
         .expect("the turn ends");
     assert_eq!(reply, "Done.");

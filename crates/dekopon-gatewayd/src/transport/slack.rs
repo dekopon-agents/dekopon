@@ -16,7 +16,7 @@ pub(crate) use reactions::{AnswerTurn, SlackTrigger};
 pub(crate) use removal::WorkingCard;
 use removal::{Again, Mark, Removals, WorkingCards, request_error, timed_out};
 use stream::ReaderStop;
-pub(crate) use stream::{STREAM_MAX_CHARS, StreamFailure};
+pub(crate) use stream::StreamFailure;
 
 use dekopon_concurrency::{Mutex, Queue, Refuse, Sender};
 use std::{
@@ -53,16 +53,19 @@ use crate::{
         ProgressMessage, ReplyTarget, SeenIds, SlackRoomText, Status, StatusText, SteerAck,
         StopPlace, ThreadClaim, ThreadContinuation, ThreadOwnership, TransportError,
         TransportEvent, TransportIdentity, asset_buffer, bound_inbound, credential_client,
-        floor_boundary, receive_span, record_conversation, reserve_for_chunk,
+        floor_boundary,
+        limits::slack::{
+            ATTACHMENTS_PER_REPLY, MARKDOWN_MAX_CHARS, MAX_ATTACHMENTS, MAX_IMAGE_BLOCKS,
+            NOTIFICATION_MAX_LENGTH, PLAIN_MAX_CHARS,
+        },
+        receive_span, record_conversation, reserve_for_chunk,
     },
 };
 
 const DEDUP_CAPACITY: usize = 1024;
 const OWNED_THREAD_CAPACITY: usize = 1024;
 const REQUEST_SUBTYPES: [&str; 3] = ["file_share", "me_message", "thread_broadcast"];
-const MAX_ATTACHMENTS: usize = 10;
 const MAX_ATTACHMENT_NAME_BYTES: usize = 128;
-const MAX_IMAGE_BLOCKS: usize = 4;
 const MAX_IMAGE_ALT_BYTES: usize = 1024;
 const MAX_IMAGE_URL_BYTES: usize = 2048;
 const SLACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -70,10 +73,7 @@ const LIVENESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const SESSION_STATUS_RENEWAL: Duration = Duration::from_mins(30);
 const LIVENESS_DEADLINE: Duration = Duration::from_secs(90);
 const LIVENESS_REACTION: &str = "tangerine";
-const MARKDOWN_MAX_CHARS: usize = 12_000;
 pub(crate) const PROGRESS_MAX_CHARS: usize = 4_000;
-// Below the 4,000 that `chat.update` takes, since Slack rewrites more than `slack_length` knows of.
-const NOTIFICATION_MAX_LENGTH: usize = 3_000;
 const PROGRESS_MIN_EDIT_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_READER_STOPS: usize = 64;
 const MAX_PROGRESS_COOLDOWN: Duration = Duration::from_secs(60);
@@ -1574,8 +1574,6 @@ const BLOCK_REFUSALS: [&str; 3] = [
     "invalid_blocks_format",
     "msg_blocks_too_long",
 ];
-// chat.postMessage recommends at most 4,000 characters of `text`.
-const PLAIN_MAX_CHARS: usize = 4_000;
 const FORMATTING_DROPPED: &str = "(Slack couldn't show this formatted, so it went as plain text.)";
 // The table block's limits; Slack documents none of its own for a markdown block's tables.
 const TABLE_MAX_CELL_CHARS: usize = 10_000;
@@ -1882,10 +1880,8 @@ impl ChatDriver for SlackReplier {
     }
 
     fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
-        // files.completeUploadExternal documents no maximum for its files array, so one share stays
-        // within the 10 files Slack's composer allows in one message.
         dekopon_agent::attachment::AttachmentLimit::new(
-            10,
+            ATTACHMENTS_PER_REPLY,
             dekopon_agent::attachment::Holding::OneAtATime,
         )
     }

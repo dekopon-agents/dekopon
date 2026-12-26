@@ -36,7 +36,9 @@ use crate::{
         AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, InputRefusal,
         LivenessTarget, MediaRefusal, MessageId, OutboundReply, RateLimitRetry, ReplyTarget,
         SeenIds, SteerAck, TextUnit, TransportError, TransportEvent, TransportIdentity,
-        TypingLease, bound_inbound, credential_client, receive_span, record_conversation,
+        TypingLease, bound_inbound, credential_client,
+        limits::whatsapp::{ATTACHMENTS_PER_REPLY, MAX_CAPTION_CHARS, MAX_WHATSAPP_TEXT_CHARS},
+        receive_span, record_conversation,
         webhook::{
             self, MAX_WEBHOOK_CONCURRENCY, VerifyFailure, WEBHOOK_REQUEST_TIMEOUT, content_free,
             text_response,
@@ -54,7 +56,6 @@ const GRAPH_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const LIVENESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const TYPING_RENEW_INTERVAL: Duration = Duration::from_secs(20);
 const MAX_GRAPH_RESPONSE_BYTES: usize = 16 * 1024;
-const MAX_WHATSAPP_TEXT_CHARS: usize = 4096;
 const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(60);
 
 pub(crate) struct WhatsappTransport {
@@ -960,9 +961,8 @@ impl SteerAck for WhatsappDriver {
 #[async_trait]
 impl ChatDriver for WhatsappDriver {
     fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
-        // Each attachment is its own message, so the count bounds how many messages one reply posts.
         dekopon_agent::attachment::AttachmentLimit::new(
-            4,
+            ATTACHMENTS_PER_REPLY,
             dekopon_agent::attachment::Holding::OneAtATime,
         )
     }
@@ -992,14 +992,9 @@ impl ChatDriver for WhatsappDriver {
             upload.check_size(length)?;
         }
         let caption_fits = media.first().is_some_and(media::Upload::accepts_caption)
-            && text.chars().count() <= media::MAX_CAPTION_CHARS;
+            && text.chars().count() <= MAX_CAPTION_CHARS;
         let caption = suffix.as_deref().and_then(|suffix| {
-            crate::progress::Footer::caption(
-                &text,
-                suffix,
-                media::MAX_CAPTION_CHARS,
-                TextUnit::Scalar,
-            )
+            crate::progress::Footer::caption(&text, suffix, MAX_CAPTION_CHARS, TextUnit::Scalar)
         });
         let caption_text = caption.as_deref().unwrap_or(&text);
         let total = images.len();

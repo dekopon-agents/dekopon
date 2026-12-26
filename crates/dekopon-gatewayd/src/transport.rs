@@ -31,6 +31,7 @@ pub(crate) mod discord;
 pub(crate) mod fauxlack;
 pub(crate) mod github;
 mod hydration;
+pub(crate) mod limits;
 pub(crate) mod local;
 pub(crate) mod recovery;
 pub(crate) mod slack;
@@ -38,8 +39,8 @@ pub(crate) mod telegram;
 pub(crate) mod webhook;
 pub(crate) mod whatsapp;
 
-pub(crate) const MAX_INBOUND_TEXT_BYTES: usize = dekopon_agent::arrival::Shown::MAX_BYTES;
-pub(crate) const MAX_OUTBOUND_TEXT_BYTES: usize = 8 * 1024;
+pub(crate) use limits::shared::{MAX_INBOUND_TEXT_BYTES, MAX_OUTBOUND_TEXT_BYTES};
+
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 const BASE_RECONNECT_DELAY: Duration = Duration::from_millis(500);
 const RECONNECT_JITTER_MS: u64 = 250;
@@ -201,7 +202,7 @@ impl InboundMessage {
 
     pub(crate) fn refusal(&self) -> Option<InputRefusal> {
         self.input_refusal.or_else(|| {
-            (self.asset_overflow || self.assets.len() > crate::asset::MAX_ASSETS_PER_MESSAGE)
+            (self.asset_overflow || self.assets.len() > limits::shared::MAX_ASSETS_PER_MESSAGE)
                 .then_some(InputRefusal::TooMuch)
         })
     }

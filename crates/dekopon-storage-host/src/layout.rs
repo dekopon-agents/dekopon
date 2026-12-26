@@ -65,7 +65,6 @@ struct LayoutDocument {
 pub(crate) struct Usage {
     pub(crate) bytes: u64,
     pub(crate) entries: u64,
-    pub(crate) files: u64,
 }
 
 pub(crate) fn usage_with_directory_entry(mut usage: Usage) -> Result<Usage, StorageHostError> {
@@ -745,10 +744,6 @@ fn scan_entry(
     match metadata.kind {
         EntryKind::File => {
             let _ = directory.open_private(name, false)?;
-            usage.files = usage
-                .files
-                .checked_add(1)
-                .ok_or(StorageHostError::Arithmetic)?;
             usage.bytes = usage
                 .bytes
                 .checked_add(metadata.len)

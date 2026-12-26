@@ -33,6 +33,8 @@ pub mod private_file;
 #[cfg(unix)]
 pub mod projection;
 mod redaction;
+#[cfg(all(feature = "cli", feature = "tokio-task"))]
+mod runtime_threads;
 mod skill;
 mod space;
 mod subject;
@@ -65,6 +67,8 @@ pub use event::{EventMessage, is_event_name};
 pub use failure::{MAX_FAILURE_CODE_BYTES, MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail};
 pub use http_error::HttpErrorCode;
 pub use redaction::{REDACTION_MARKER, Redacted, redaction_marker, serialize_exposed};
+#[cfg(all(feature = "cli", feature = "tokio-task"))]
+pub use runtime_threads::{MAX_RUNTIME_THREADS, RuntimeThreads, Workers};
 pub use skill::{
     MAX_SKILL_FILE_BYTES, MAX_SKILL_NAME_LENGTH, MAX_SKILL_RESOURCE_BYTES,
     MAX_SKILL_RESOURCE_DEPTH, MAX_SKILL_RESOURCES, MAX_SKILL_TOTAL_BYTES, SKILL_FILE_NAME, SkillId,

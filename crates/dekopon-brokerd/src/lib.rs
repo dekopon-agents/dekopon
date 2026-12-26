@@ -1028,20 +1028,15 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         Residents::Borrow(active) if reuse_registry => Some(active.ready.registry.clone()),
         Residents::Open | Residents::Borrow(_) | Residents::Check(_) => None,
     };
-    let validation_storage = match residents {
-        Residents::Check(CheckStorage::ReadOnly) => config
-            .storage
-            .as_ref()
-            .map(|storage| storage.limits.clone()),
-        Residents::Open | Residents::Borrow(_) | Residents::Check(CheckStorage::Scratch) => None,
-    };
+    let storage_unopened =
+        matches!(residents, Residents::Check(CheckStorage::ReadOnly)) && config.storage.is_some();
     let prepared = prepare(
         config,
         frame_limits.max_frame_bytes,
         runtime,
         &mut report,
         resident_registry,
-        validation_storage,
+        storage_unopened,
     )
     .await;
     drop(scratch);
@@ -1648,7 +1643,7 @@ async fn prepare(
     runtime: Runtime,
     report: &mut CheckReport,
     resident_registry: Option<BrokerProviderRegistry>,
-    validation_storage: Option<dekopon_storage_host::StorageLimits>,
+    storage_unopened: bool,
 ) -> Result<Ready, Vec<BrokerdError>> {
     #[cfg(test)]
     let _hook_ran = BEFORE_BROKER_PREPARE.try_with(|hook| hook()).is_ok();
@@ -1667,17 +1662,16 @@ async fn prepare(
     let registry = if let Some(registry) = resident_registry {
         Ok(registry)
     } else {
-        match (config.locked_providers, validation_storage) {
-            (Some(sources), Some(limits)) => {
+        match (config.locked_providers, storage_unopened) {
+            (Some(sources), true) => {
                 BrokerProviderRegistry::load_locked_for_validation(
                     sources,
                     config.host_limits,
-                    limits,
                     &config.host_options,
                 )
                 .await
             }
-            (Some(sources), None) => {
+            (Some(sources), false) => {
                 BrokerProviderRegistry::load_locked_with_options(
                     sources,
                     config.host_limits,
@@ -1686,16 +1680,15 @@ async fn prepare(
                 )
                 .await
             }
-            (None, Some(limits)) => {
+            (None, true) => {
                 BrokerProviderRegistry::load_for_validation(
                     config.providers,
                     config.host_limits,
-                    limits,
                     &config.host_options,
                 )
                 .await
             }
-            (None, None) => {
+            (None, false) => {
                 BrokerProviderRegistry::load_with_options(
                     config.providers,
                     config.host_limits,

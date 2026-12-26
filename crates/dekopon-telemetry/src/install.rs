@@ -12,7 +12,11 @@ use std::{
 
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
-use opentelemetry_sdk::{logs::SdkLoggerProvider, trace::SdkTracerProvider};
+use opentelemetry_sdk::{
+    error::{OTelSdkError, OTelSdkResult},
+    logs::SdkLoggerProvider,
+    trace::SdkTracerProvider,
+};
 use thiserror::Error;
 use tracing_subscriber::{
     EnvFilter, Layer, Registry,
@@ -582,12 +586,35 @@ pub struct TelemetryGuard {
     shutdown_timeout: Option<Duration>,
 }
 
+// The SDK's shutdown drops the last export's result, and its flush has a fixed bound of its own.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "owner: TelemetryGuard, as the process exits; bound: one result, and the SDK ends a flush after 5 s"
+)]
+fn flushed_within(
+    timeout: Duration,
+    flush: impl FnOnce() -> OTelSdkResult + Send + 'static,
+) -> OTelSdkResult {
+    let (done, flushed) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("telemetry-flush".to_owned())
+        .spawn(move || done.send(flush()))
+        .map_err(|error| OTelSdkError::InternalFailure(format!("flush thread: {error}")))?;
+    flushed
+        .recv_timeout(timeout)
+        .map_err(|error| OTelSdkError::InternalFailure(format!("flush: {error}")))?
+}
+
 impl TelemetryGuard {
     pub fn shutdown(self) -> Result<(), ShutdownError> {
         let mut failures = Vec::new();
         if let Some(provider) = self.logger_provider {
             let stopped = match self.shutdown_timeout {
-                Some(timeout) => provider.shutdown_with_timeout(timeout),
+                Some(timeout) => {
+                    let flushing = provider.clone();
+                    flushed_within(timeout, move || flushing.force_flush())
+                        .and(provider.shutdown_with_timeout(timeout))
+                }
                 None => provider.shutdown(),
             };
             if let Err(error) = stopped {
@@ -596,7 +623,11 @@ impl TelemetryGuard {
         }
         if let Some(provider) = self.tracer_provider {
             let stopped = match self.shutdown_timeout {
-                Some(timeout) => provider.shutdown_with_timeout(timeout),
+                Some(timeout) => {
+                    let flushing = provider.clone();
+                    flushed_within(timeout, move || flushing.force_flush())
+                        .and(provider.shutdown_with_timeout(timeout))
+                }
                 None => provider.shutdown(),
             };
             if let Err(error) = stopped {

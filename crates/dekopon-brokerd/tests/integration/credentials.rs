@@ -1,4 +1,9 @@
-use std::{fs, os::unix::fs::PermissionsExt as _, path::Path, process::Command};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt as _,
+    path::Path,
+    process::{Command, Output},
+};
 
 use dekopon_test_support::provider_fixture;
 
@@ -182,9 +187,6 @@ agent|archivist|http-probe
 agent|ghost|http-probe
   http-probe.fetch: no credential
   http-probe.purge: no credential
-UNBOUND: agents.archivist.credentials.http-probe lists drn:secret:example/not-yet as pick, which no http-probe capability can use: a pick needs an HTTP or VM persona binding in the secret map
-UNKNOWN AGENT: agents.ghost.credentials is set, but no policy names that agent in agent.prompt or context.agent
-UNLISTED: drn:secret:example/spare is bound in the secret map, but no agent lists it
 ";
 
 fn write_owner_only(path: &Path, contents: &[u8]) {
@@ -192,8 +194,7 @@ fn write_owner_only(path: &Path, contents: &[u8]) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure fixture");
 }
 
-#[test]
-fn check_prints_who_may_hold_each_credential_from_a_secret_map_with_templated_sources() {
+fn check(broker: &str) -> Output {
     let root = tempfile::tempdir().expect("configuration directory");
     let path = |name: &str| root.path().join(name);
     let component = fs::read(provider_fixture("http-probe-provider.wasm")).expect("fixture");
@@ -201,18 +202,22 @@ fn check_prints_who_may_hold_each_credential_from_a_secret_map_with_templated_so
     let uid = dekopon_brokerd::current_uid();
     write_owner_only(
         &path("broker.yaml"),
-        BROKER
+        broker
             .replace("uid: 501", &format!("uid: {uid}"))
             .as_bytes(),
     );
     write_owner_only(&path("policies.cedar"), POLICIES.as_bytes());
     write_owner_only(&path("secret-map.yaml"), SECRET_MAP.as_bytes());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+    Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
         .args(["check", path("broker.yaml").to_str().expect("UTF-8 path")])
         .output()
-        .expect("run check");
+        .expect("run check")
+}
 
+#[test]
+fn check_prints_who_may_hold_each_credential_from_a_secret_map_with_templated_sources() {
+    let output = check(BROKER);
     let stdout = String::from_utf8(output.stdout).expect("UTF-8 report");
     let heading = stdout
         .find("Who may hold each credential.")
@@ -226,5 +231,26 @@ fn check_prints_who_may_hold_each_credential_from_a_secret_map_with_templated_so
             .map(|problem| problem.split(':').next().expect("a problem"))
             .collect::<Vec<_>>(),
         ["UNBOUND", "UNKNOWN AGENT", "UNLISTED"]
+    );
+}
+
+#[test]
+fn check_prints_a_login_warning_once() {
+    let broker = BROKER
+        .replace("        pick: [\"drn:secret:example/not-yet\"]\n", "")
+        .replace("  ghost:\n    credentials:\n      http-probe: []\n", "");
+    let output = check(&broker);
+
+    let printed = String::from_utf8([output.stdout, output.stderr].concat()).expect("UTF-8 output");
+    let warning =
+        "UNLISTED: drn:secret:example/spare is bound in the secret map, but no agent lists it";
+    assert_eq!(printed.matches(warning).count(), 1, "{printed}");
+    assert_eq!(
+        printed
+            .lines()
+            .filter(|line| line.starts_with("problem\t"))
+            .count(),
+        1,
+        "the only problem: {printed}"
     );
 }

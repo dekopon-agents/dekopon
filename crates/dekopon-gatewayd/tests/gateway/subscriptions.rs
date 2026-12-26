@@ -520,3 +520,91 @@ async fn a_channels_follow_is_listed_and_cancelled_by_anyone_there_and_not_from_
     let directory = fixture.shutdown().await;
     assert!(stored(directory.path()).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_a_channels_follow_started_lists_and_cancels_only_that_channels_follows() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let root = anchored(&chat).await;
+    let mut elsewhere = subscription(root.id(), 781);
+    elsewhere["id"] = json!(2);
+    elsewhere["anchor"]["subject"] = json!("drn:fauxlack:channel:acme:crandom");
+    elsewhere["anchor"]["conversation"]["id"] = json!("crandom");
+    elsewhere["anchor"]["reply"]["container"] = json!("crandom");
+    let mut persons = subscription(root.id(), 782);
+    persons["id"] = json!(3);
+    persons["anchor"]["subject"] = json!("drn:fauxlack:user:acme:ualice");
+    let settings = Settings::new(vec![subscription(root.id(), 780), elsewhere, persons]);
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call("list", "wake subscriptions"),
+            bash_tool_call("cancel-elsewhere", "wake subscriptions cancel 2"),
+            bash_tool_call("cancel-persons", "wake subscriptions cancel 3"),
+            bash_tool_call(
+                "follow",
+                "wake pr dekopon-agents/dekopon#783 'And this one.'",
+            ),
+            bash_tool_call("cancel", "wake subscriptions cancel 1"),
+            bash_tool_call("list-after", "wake subscriptions"),
+            final_answer("Stopped following it."),
+            final_answer("Yours finished."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    deliver(address, "workflow_run", finished(1, 780, "failure"), "one").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Stopped following it."
+    );
+    let listed = fixture.tool_result("list");
+    assert!(
+        listed.starts_with("subscription 1: dekopon-agents/dekopon#780, expires in "),
+        "{listed}"
+    );
+    assert_eq!(listed.matches("subscription ").count(), 1, "{listed}");
+    for refused in ["cancel-elsewhere", "cancel-persons"] {
+        assert_eq!(
+            fixture.tool_result(refused),
+            "Not done: no pending wake has that id in this scope\nSee wake --help.\n[exit code: 1]"
+        );
+    }
+    assert_eq!(
+        fixture.tool_result("follow"),
+        "Not done: space wakes require an authorized participant in a mapped channel\nSee wake --help.\n[exit code: 1]"
+    );
+    assert_eq!(
+        fixture.tool_result("cancel"),
+        "Subscription 1 won't come again, but its turn has already started and this doesn't stop it.\n[exit code: 0]"
+    );
+    assert_eq!(
+        fixture.tool_result("list-after"),
+        "No pull requests followed.\n[exit code: 0]"
+    );
+    deliver(address, "workflow_run", finished(2, 780, "success"), "two").await;
+    deliver(
+        address,
+        "workflow_run",
+        finished(3, 782, "success"),
+        "three",
+    )
+    .await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Yours finished."
+    );
+    let (_, request) = fixture.prompt(7).pop().unwrap();
+    assert!(request.contains("ci.yml #3 finished: success"), "{request}");
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 8);
+    let directory = fixture.shutdown().await;
+    let mut left = stored(directory.path())
+        .iter()
+        .map(|row| row["id"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    left.sort_unstable();
+    assert_eq!(left, [2, 3]);
+}

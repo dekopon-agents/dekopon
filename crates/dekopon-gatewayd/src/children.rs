@@ -11,7 +11,7 @@ use dekopon_broker_protocol::{BrokerClient, ClientError, gateway_control::MESSAG
 use dekopon_core::{Effort, RemoteText};
 use dekopon_model::{
     error::{FailurePhase, InferenceError, ProviderFailure},
-    model::CompletionOptions,
+    model::{CompletionOptions, LiveText},
 };
 use dekopon_model_token_governor::{Metering, Refusal};
 use dekopon_process::{Limits as ShellLimits, ShellThreads};
@@ -236,6 +236,7 @@ impl Children {
         let agent = route.agent.clone();
         // The child's model call names the parent's conversation, so the thread's cost includes it.
         let mut options = CompletionOptions::default()
+            .with_live_text(LiveText::Hidden)
             .with_effort(task.effort)
             .with_prompt_cache_key(crate::cache_key::for_subagent().map_err(failed)?);
         if let Some(chat) = parent.claim.as_ref().and_then(|claim| claim.scope.as_ref()) {
@@ -1146,6 +1147,76 @@ pub(crate) mod tests {
         assert!(text(1).contains("You have reached your time limit of 265 seconds"));
     }
 
+    #[tokio::test]
+    async fn a_childs_call_that_drops_partway_is_asked_again_and_so_is_its_closing_one() {
+        use crate::tests::failover::{answer_events, dropped_after, streamed};
+        use dekopon_test_support::{CaptureLayer, LoopbackServer};
+        use tracing_subscriber::prelude::*;
+
+        let command = json!({"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": "command", "type": "function",
+            "function": {"name": "bash", "arguments": r#"{"command":"echo the first file"}"#}
+        }]}}]});
+        let vendor = LoopbackServer::sequence([
+            dropped_after(&answer_events("I will look at the files")),
+            streamed(&format!("data: {command}\n\n")),
+            dropped_after(&answer_events("half of the findings")),
+            streamed(&answer_events("one file read")),
+        ]);
+        let fixture = Fixture::with_vendor(&vendor.url()).await;
+        let capture = CaptureLayer::new();
+        let _subscriber = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        let tree = fixture.tree(Duration::from_secs(60));
+        let parent = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&parent);
+        let config = Arc::clone(&parent.origin.routes.models["local-qwen"]);
+        let ticket = fixture.owner.reserve(&fixture.threads).ok().unwrap();
+        // So little time is left that the call after the command is the closing one.
+        let running = Subagent::start(
+            "local-qwen",
+            std::time::Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(265),
+        );
+
+        let answer = fixture
+            .children
+            .child(&parent, config, task("read the files"), ticket, &running)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            answer,
+            "one file read\n\nStopped at its limit of 265 seconds before finishing."
+        );
+        let asked: Vec<_> = (0..4)
+            .map(|_| {
+                let request = vendor.request_text();
+                request.split_once("\r\n\r\n").unwrap().1.to_owned()
+            })
+            .collect();
+        assert_eq!((&asked[0], &asked[2]), (&asked[1], &asked[3]));
+        assert!(asked[2].contains("You have reached your time limit"));
+        assert!(!asked[2].contains("I will look"));
+        let charges = capture.events_where("meter", &[("message", "model call charged")]);
+        let outcomes: Vec<_> = charges
+            .iter()
+            .map(|charge| charge.field("outcome"))
+            .collect();
+        assert_eq!(
+            outcomes,
+            ["failed", "succeeded", "failed", "succeeded"].map(Some)
+        );
+        for dropped in [&charges[0], &charges[2]] {
+            assert_ne!(dropped.field("usage.output_tokens"), Some("0"));
+        }
+        vendor.join();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_whose_parent_has_20_seconds_left_still_runs_a_command_and_finishes() {
         let fixture = Fixture::new(false, Vec::new(), 1).await;
@@ -1240,6 +1311,7 @@ pub(crate) mod tests {
         let seen = fixture.script.options.lock().clone();
         for (options, thread) in seen.iter().zip(threads) {
             let expected = CompletionOptions::default()
+                .with_live_text(LiveText::Hidden)
                 .with_prompt_cache_key(options.prompt_cache_key().unwrap())
                 .with_session(
                     "writer".parse().unwrap(),
