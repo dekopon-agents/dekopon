@@ -119,6 +119,7 @@ async fn a_reminder_and_a_job_ending_run_their_turns_in_a_thread_that_ran_out_of
         turn: crate::wake::WakeTurn::default(),
     };
     let job = MessageId::Job {
+        owed: crate::wake::Owed::Turn,
         withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&route, &inbound),
         receipt: None,
