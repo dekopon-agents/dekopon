@@ -1,3 +1,4 @@
+use dekopon_broker_protocol::EffectKind;
 use serde::Serialize;
 
 pub const MAX_AGENT_CONFIG_TOOL_BYTES: usize = 128 * 1024;
@@ -8,7 +9,7 @@ pub struct EffectiveCapabilityView {
     pub id: String,
     pub provider: String,
     pub description: String,
-    pub effect: String,
+    pub effect: EffectKind,
     pub risk: String,
 }
 
@@ -199,7 +200,7 @@ mod tests {
                 id: "gh.pull-request.read".to_owned(),
                 provider: "gh".to_owned(),
                 description: "Reads one pull request".to_owned(),
-                effect: "read-only".to_owned(),
+                effect: dekopon_broker_protocol::EffectKind::ReadOnly,
                 risk: "Low".to_owned(),
             }],
         )

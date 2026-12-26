@@ -23,8 +23,9 @@ use std::{
 use dekopon_broker_protocol::TraceParent;
 #[cfg(unix)]
 use dekopon_broker_protocol::{
-    Attestation, BrokerClient, ChildUsage, ClientError, ERROR_UNAUTHENTICATED, InvocationOutcome,
-    InvocationRequest, SessionParticipant, SessionSurface, Upcall, UpcallExit, UpcallStreams,
+    Attestation, BrokerClient, ChildUsage, ClientError, ERROR_UNAUTHENTICATED, EffectKind,
+    InvocationOutcome, InvocationRequest, SessionParticipant, SessionSurface, Upcall, UpcallExit,
+    UpcallStreams,
 };
 #[cfg(unix)]
 use dekopon_core::{CallUsage, CapabilityId, InvocationId, PrincipalId, TraceId};
@@ -142,6 +143,10 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
 
     fn capability_calls_used(&self) -> u32 {
         self.calls.used()
+    }
+
+    fn calls_to_report(&self) -> u32 {
+        self.calls.used_beyond_reads()
     }
 
     fn command_words(&self) -> Vec<String> {
@@ -414,6 +419,16 @@ impl BrokerLeg {
         self
     }
 
+    fn only_reads(&self, capability: &str) -> bool {
+        self.effective_capabilities
+            .iter()
+            .find(|granted| granted.id == capability)
+            .is_some_and(|granted| match granted.effect {
+                EffectKind::ReadOnly => true,
+                EffectKind::LocalWrite | EffectKind::ExternalWrite => false,
+            })
+    }
+
     fn work_started(&self) {
         if let Some(sink) = &self.progress {
             sink.work_started();
@@ -563,7 +578,7 @@ fn snapshot(
             id: id.clone(),
             provider: available.provider.to_string(),
             description: available.capability.description.clone(),
-            effect: available.capability.effect.to_string(),
+            effect: available.capability.effect,
             risk: available.capability.risk.to_string(),
         });
         descriptions.insert(
@@ -660,9 +675,13 @@ impl CapabilityInvoker for BrokerLeg {
         let mut outcome = self.run_call(call, streams, tree);
         // A command can return help without invoking a capability, leaving decline available.
         match &outcome {
-            dekopon_shell::RunResult::Invoked { .. } | dekopon_shell::RunResult::Uncertain(_) => {
+            dekopon_shell::RunResult::Invoked { capability, .. } => {
                 self.work_started();
+                if self.only_reads(capability) {
+                    tree.calls().record_read_only();
+                }
             }
+            dekopon_shell::RunResult::Uncertain(_) => self.work_started(),
             dekopon_shell::RunResult::Returned(_) | dekopon_shell::RunResult::NotRun(_) => {}
         }
         if let dekopon_shell::RunResult::Invoked {
@@ -2485,7 +2504,7 @@ mod tests {
                     id: CAPABILITY.to_owned(),
                     provider: "http-probe".to_owned(),
                     description: "Fetches one broker-authorized URI".to_owned(),
-                    effect: "read-only".to_owned(),
+                    effect: dekopon_broker_protocol::EffectKind::ReadOnly,
                     risk: "Low".to_owned(),
                 }],
                 command_words: BTreeSet::new(),

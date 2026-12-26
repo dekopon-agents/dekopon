@@ -203,6 +203,9 @@ impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<I> {
     fn capability_calls_used(&self) -> u32 {
         self.asker.capability_calls_used()
     }
+    fn calls_to_report(&self) -> u32 {
+        self.asker.calls_to_report()
+    }
     fn command_words(&self) -> Vec<String> {
         self.asker.command_words()
     }

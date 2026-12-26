@@ -19,6 +19,7 @@ use tokio::time::Sleep;
 #[derive(Clone, Debug)]
 pub struct CallBudget {
     used: Arc<AtomicU32>,
+    read_only: Arc<AtomicU32>,
     maximum: u32,
 }
 
@@ -27,6 +28,7 @@ impl CallBudget {
     pub fn new(maximum: u32) -> Self {
         Self {
             used: Arc::new(AtomicU32::new(0)),
+            read_only: Arc::default(),
             maximum,
         }
     }
@@ -35,6 +37,7 @@ impl CallBudget {
     pub fn resume(used: u32, maximum: u32) -> Self {
         Self {
             used: Arc::new(AtomicU32::new(used)),
+            read_only: Arc::default(),
             maximum,
         }
     }
@@ -42,6 +45,17 @@ impl CallBudget {
     #[must_use]
     pub fn used(&self) -> u32 {
         self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn record_read_only(&self) {
+        self.read_only.fetch_add(1, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn used_beyond_reads(&self) -> u32 {
+        // Reads load first: a read that ends between the two loads must not hide another call.
+        let read_only = self.read_only.load(Ordering::Acquire);
+        self.used().saturating_sub(read_only)
     }
 
     #[must_use]

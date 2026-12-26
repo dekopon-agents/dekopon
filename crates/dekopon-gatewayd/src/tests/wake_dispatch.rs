@@ -1373,7 +1373,7 @@ async fn a_reminder_that_reached_neither_model_nor_chat_is_answered_once_both_ar
 async fn a_channel_reminder_whose_work_went_unreported_says_so_under_its_note() {
     let directory = temporary();
     let responses = vec![
-        probe_listing(),
+        writing_probe_listing(),
         upper_proposal("maybe"),
         ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
     ];
