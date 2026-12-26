@@ -25,7 +25,8 @@ The model proposes; a separate broker authorizes and executes provider effects.
 - gatewayd (`crates/dekopon-gatewayd/src`): `lib.rs` boot, `gateway.rs` generation swap and reload,
   `wake.rs` and `wake/store.rs`, `session.rs`, `memory/`, `transport/`, `config.rs`. brokerd
   (`crates/dekopon-brokerd/src`): `lib.rs` boot, `secrets.rs` and `secrets/`, `refresh_scheduler.rs`,
-  `reaper.rs`, `provider_manager.rs`. Compiled-component cache: `crates/dekopon-broker-host/src/cwasm.rs`.
+  `reaper.rs`, `provider_manager.rs` and `provider_manager/`. Compiled-component cache:
+  `crates/dekopon-broker-host/src/cwasm.rs`.
   Chart: `charts/dekopon/templates/deployment.yaml` and `values.yaml`.
 - gatewayd tests: one file per topic in `crates/dekopon-gatewayd/src/tests/`; shared helpers (dispatcher,
   scripted model, recording drivers, stub broker, HTTP and Slack socket mocks) in `src/tests/support/`.
