@@ -1,4 +1,9 @@
-use std::{borrow::Cow, fmt, num::NonZeroU32, ops::ControlFlow};
+use std::{
+    borrow::Cow,
+    fmt,
+    num::{NonZeroU32, NonZeroUsize},
+    ops::ControlFlow,
+};
 
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 
@@ -717,11 +722,16 @@ pub enum Spending {
     PastLimit,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LiveText {
-    #[default]
-    Shown,
     Hidden,
+    FromChars(NonZeroUsize),
+}
+
+impl Default for LiveText {
+    fn default() -> Self {
+        Self::FromChars(NonZeroUsize::MIN)
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -764,10 +774,10 @@ impl CompletionOptions {
     }
 
     #[must_use]
-    pub const fn shows_live_text(&self) -> bool {
+    pub const fn text_can_have_been_seen(&self, sent_chars: usize) -> bool {
         match self.live_text {
-            LiveText::Shown => true,
             LiveText::Hidden => false,
+            LiveText::FromChars(first_seen) => sent_chars >= first_seen.get(),
         }
     }
 

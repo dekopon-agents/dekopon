@@ -621,3 +621,178 @@ async fn a_refused_discord_token_ends_the_retries() {
     );
     assert_eq!(http.calls().len(), 1);
 }
+
+fn discord_photo(assets: &str) -> Value {
+    json!([{
+        "id": "444444444444444444", "filename": "harbour.png", "content_type": "image/png",
+        "size": 16, "url": format!("{assets}/harbour.png")
+    }])
+}
+
+// Each event is dispatched after the turn of the one before it has ended.
+async fn discord_turns(events: Vec<Value>) -> (Vec<String>, Vec<String>) {
+    let count = events.len();
+    let directory = temporary();
+    let mut document = document(directory.path());
+    document["transports"][0] = json!({"name": "community-discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
+    document["routes"][0]["transport"] = json!("community-discord");
+    document["routes"][0]["conversation"] = json!({"kind": ["channel", "directMessage"]});
+    let config = resolved(directory.path(), &document).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(count, &["cli-probe.upper"])).await;
+    let models = ModelScript::new(std::iter::repeat_with(|| answer("done")).take(count));
+    let runner = runner(broker, Arc::clone(&models), 4);
+
+    let frames = (2_u64..)
+        .zip(events)
+        .map(|(sequence, event)| discord_dispatch(sequence, "MESSAGE_CREATE", event))
+        .collect();
+    let socket = spawn_discord_socket_mock(frames, None);
+    let http = spawn_http_mock(discord_handler(socket.url.clone()));
+    let mut transport = discord_with(
+        &http.base,
+        MessageContent::Requested,
+        LivenessSettings::default(),
+    );
+    let identity = transport.connect().await.expect("Discord connects");
+    let driver = Arc::new(RecordingDriver::default());
+    let mut dispatcher = Dispatcher::new(&runner, &routes)
+        .with_identities(BTreeMap::from([("community-discord".to_owned(), identity)]))
+        .with_drivers(BTreeMap::from([(
+            "community-discord".to_owned(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )]));
+    for _ in 0..count {
+        let message = next_message(&mut transport).await;
+        dispatcher.dispatch(&["stop".to_owned()], message);
+        while let Some(session) = dispatcher.sessions.join_next().await {
+            session.expect("the session completes");
+        }
+    }
+    let prompts = (0..models.requests())
+        .map(|turn| {
+            let (role, text) = models.prompt(turn).pop().expect("a prompt");
+            assert_eq!(role, "user");
+            text
+        })
+        .collect();
+    (prompts, driver.replies())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_discord_reply_that_mentions_the_agent_brings_the_message_it_answers() {
+    let channel = |id, content: &str| {
+        discord_message(
+            id,
+            DISCORD_CHANNEL,
+            Some(DISCORD_GUILD),
+            DISCORD_USER,
+            false,
+            content,
+        )
+    };
+    let reply = |original: &Value, content: &str| {
+        let mut event = channel(DISCORD_MESSAGE, content);
+        event["type"] = json!(19);
+        event["message_reference"] = json!({
+            "type": 0, "message_id": original["id"],
+            "channel_id": DISCORD_CHANNEL, "guild_id": DISCORD_GUILD
+        });
+        event["referenced_message"] = original.clone();
+        if content.contains(DISCORD_BOT) {
+            event["mentions"] = json!([{"id": DISCORD_BOT, "username": "dekopon"}]);
+        }
+        event
+    };
+    let mention = |words: &str| format!("<@{DISCORD_BOT}> {words}");
+    let assets = spawn_raw_http_mock(|_path| (200, "image/png", b"harbour pixels".to_vec()));
+
+    let mut photo = channel("333333333333333330", "");
+    photo["author"] = json!({"id": "888888888888888888", "username": "alice"});
+    photo["attachments"] = discord_photo(&assets.base);
+    let asked = reply(&photo, &mention("make this a cartoon"));
+    let (prompts, replies) = discord_turns(vec![photo, asked]).await;
+    assert_eq!(replies, ["done"]);
+    for part in ["make this a cartoon", "\"alice\"", "harbour.png"] {
+        assert!(prompts[0].contains(part), "{part}: {}", prompts[0]);
+    }
+
+    let stop = channel("333333333333333330", "stop");
+    let (prompts, replies) =
+        discord_turns(vec![reply(&stop, &mention("what does this mean?"))]).await;
+    assert_eq!(replies, ["done"]);
+    assert!(prompts[0].contains("]\nstop\n[/"), "{}", prompts[0]);
+
+    let mut mentioned = channel("333333333333333330", &mention("hello"));
+    mentioned["mentions"] = json!([{"id": DISCORD_BOT, "username": "dekopon"}]);
+    let (prompts, replies) = discord_turns(vec![reply(&mentioned, "I agree")]).await;
+    assert!(prompts.is_empty() && replies.is_empty(), "{prompts:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_discord_direct_message_is_answered_whatever_it_holds() {
+    let direct = |field: &str, value: Value| {
+        let mut event = discord_message(
+            DISCORD_MESSAGE,
+            "200000000000000004",
+            None,
+            DISCORD_USER,
+            false,
+            "",
+        );
+        event[field] = value;
+        event
+    };
+    let forward = |content: &str, attachments: Value| {
+        let mut event = direct(
+            "message_snapshots",
+            json!([{"message": {
+                "type": 0, "content": content, "attachments": attachments, "embeds": [],
+                "timestamp": "2026-01-01T00:00:00.000000+00:00", "edited_timestamp": null,
+                "flags": 0, "mentions": [], "mention_roles": [], "components": []
+            }}]),
+        );
+        event["message_reference"] = json!({
+            "type": 1, "message_id": "333333333333333330", "channel_id": DISCORD_CHANNEL
+        });
+        event["flags"] = json!(1 << 14);
+        event
+    };
+    let assets = spawn_raw_http_mock(|_path| (200, "image/png", b"harbour pixels".to_vec()));
+    for (event, part) in [
+        (
+            forward("the ferry leaves at noon", json!([])),
+            "the ferry leaves at noon",
+        ),
+        (forward("", discord_photo(&assets.base)), "harbour.png"),
+    ] {
+        let (prompts, replies) = discord_turns(vec![event]).await;
+        assert_eq!(replies, ["done"], "{part}");
+        assert!(prompts[0].contains(part), "{part}: {}", prompts[0]);
+        assert!(
+            prompts[0].contains("[quoted Discord forward"),
+            "{}",
+            prompts[0]
+        );
+    }
+
+    let sticker = json!([{"id": "555555555555555555", "name": "wave", "format_type": 1}]);
+    let mut answered = direct("sticker_items", sticker.clone());
+    answered["type"] = json!(19);
+    answered["referenced_message"] =
+        json!({"author": {"id": DISCORD_USER}, "content": "readable", "attachments": []});
+    for unreadable in [
+        direct("sticker_items", sticker),
+        direct("poll", json!({"question": {"text": "Lunch?"}})),
+        forward("", json!([])),
+        answered,
+    ] {
+        let (prompts, replies) = discord_turns(vec![unreadable]).await;
+        assert!(prompts.is_empty(), "{prompts:?}");
+        assert_eq!(
+            replies,
+            [crate::transport::InputRefusal::Unsupported.reply()]
+        );
+    }
+}

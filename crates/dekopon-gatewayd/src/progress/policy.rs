@@ -12,7 +12,7 @@ use dekopon_agent::{
     progress::FOLLOW_ACTIVITY_DELAY,
 };
 use dekopon_broker_protocol::ConversationKind;
-use dekopon_model::ModelText;
+use dekopon_model::{ModelText, model::LiveText};
 use futures_util::future::BoxFuture;
 use tokio::{
     sync::{Notify, oneshot, watch},
@@ -29,7 +29,7 @@ use crate::{
         adapter::{CallLines, EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
         cancel_label,
         card::{Cards, Surface},
-        live_answer::{Drawn, Finished, LiveAnswer},
+        live_answer::{Drawn, Finished, LiveAnswer, OPENS_AT_CHARS},
         text::{LiveNote, ProgressDetail, ProgressText, RenderState, Templates},
     },
     session::SessionCancellation,
@@ -404,14 +404,19 @@ fn writes_live_answer(
         && target.is_some_and(|target| SlackReplier::streams_to(target, reply))
 }
 
-pub(crate) fn shows_live_text(
+pub(crate) fn live_text(
     driver: &dyn ChatDriver,
     settings: LivenessSettings,
     target: Option<&LivenessTarget>,
     reply: &ReplyTarget,
-) -> bool {
-    active_stream(driver, settings, target).is_some()
-        || writes_live_answer(driver, settings, target, reply)
+) -> LiveText {
+    if active_stream(driver, settings, target).is_some() {
+        LiveText::default()
+    } else if writes_live_answer(driver, settings, target, reply) {
+        LiveText::FromChars(OPENS_AT_CHARS)
+    } else {
+        LiveText::Hidden
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
