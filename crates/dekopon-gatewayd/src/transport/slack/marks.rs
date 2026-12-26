@@ -216,6 +216,17 @@ impl Marks {
             .is_some_and(|mark| ts <= mark.as_str())
     }
 
+    pub(super) fn thread_gone(&self, channel: &str, root: &str) {
+        let mut state = self.state.lock();
+        if state
+            .saved
+            .get_mut(channel)
+            .is_some_and(|chat| chat.threads.remove(root).is_some())
+        {
+            self.changed(&mut state);
+        }
+    }
+
     pub(super) fn line(
         self: &Arc<Self>,
         channel: &str,

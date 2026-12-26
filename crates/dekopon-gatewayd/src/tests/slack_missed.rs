@@ -89,7 +89,9 @@ struct Chats {
     line: Option<mpsc::UnboundedSender<Push>>,
     connections: usize,
     channel_became_private: bool,
+    private_became_public: bool,
     asked: Vec<Vec<Value>>,
+    scripted: VecDeque<AssistantTurn>,
 }
 
 impl Chats {
@@ -192,7 +194,8 @@ impl Chats {
                 let channel = query["channel"].to_ascii_uppercase();
                 json!({"ok": true, "channel": {"id": channel, "is_im": channel.starts_with('D'),
                     "is_mpim": channel.starts_with('G'), "is_channel": channel.starts_with('C'),
-                    "is_private": channel == PRIVATE || (channel == CHANNEL && self.channel_became_private)}})
+                    "is_private": (channel == PRIVATE && !self.private_became_public)
+                        || (channel == CHANNEL && self.channel_became_private)}})
             }
             "conversations.history" => self.history(query),
             "conversations.replies" => self.thread(query),
@@ -298,13 +301,18 @@ impl FakeSlack {
     async fn model(&self, body: &str) -> Response {
         let request: Value = serde_json::from_str(body).unwrap();
         let messages = request["messages"].as_array().unwrap().clone();
-        let turn = {
+        let (turn, scripted) = {
             let mut chats = self.chats.lock();
             chats.asked.push(messages);
-            chats.asked.len()
+            (chats.asked.len(), chats.scripted.pop_front())
         };
-        self.unparked("model", "").await;
-        let reply = answer(&format!("answer {turn}"));
+        let reply = match scripted {
+            Some(reply) => reply,
+            None => {
+                self.unparked("model", "").await;
+                answer(&format!("answer {turn}"))
+            }
+        };
         answered(
             200,
             &json!({"choices": [{"message": reply, "finish_reason": "stop"}]}),
@@ -630,12 +638,14 @@ impl World {
     fn deliver(&self, message: &Value) {
         let channel = message["channel"].as_str().unwrap();
         let mut event = message.clone();
-        event["channel_type"] = json!(match channel {
-            ROOM => "mpim",
-            DIRECT => "im",
-            PRIVATE => "group",
-            _ => "channel",
-        });
+        if event["channel_type"].is_null() {
+            event["channel_type"] = json!(match channel {
+                ROOM => "mpim",
+                DIRECT => "im",
+                PRIVATE => "group",
+                _ => "channel",
+            });
+        }
         if channel == CHANNEL && message["text"].as_str().unwrap().contains("<@U0BOTBOT>") {
             event["type"] = json!("app_mention");
             event.as_object_mut().unwrap().remove("channel_type");
@@ -1619,4 +1629,185 @@ async fn a_recovered_line_uses_the_channels_current_privacy() {
         .unwrap()
         .unwrap();
     assert_eq!(marks["chats"][CHANNEL]["kind"], "PrivateChannel");
+}
+
+#[tokio::test]
+async fn a_deleted_post_costs_its_chat_nothing_and_is_asked_for_once() {
+    let world = World::new().await;
+    let first = world.start().await;
+    let direct = world.seed_direct().await;
+    let thread = world.followed(CHANNEL).await;
+    first.stop().await;
+    let deleted = [(DIRECT, direct), (CHANNEL, thread)];
+    world.see(|chats| {
+        chats.messages.retain(|message| {
+            !deleted.iter().any(|(channel, root)| {
+                message["channel"] == *channel
+                    && (message["ts"] == root.as_str() || message["thread_ts"] == root.as_str())
+            })
+        });
+    });
+    world.post(&said(DIRECT, None, ASKER, "are you there"));
+    for (catchups, start) in [(2, "the restart"), (3, "the next connect")] {
+        let running = world.start().await;
+        world.caught_up(catchups).await;
+        world.answers(3).await;
+        for (channel, root) in &deleted {
+            let asked = world.see(|chats| {
+                chats
+                    .calls
+                    .iter()
+                    .filter(|(method, query)| {
+                        method == "conversations.replies"
+                            && query["channel"] == *channel
+                            && query["ts"] == *root
+                    })
+                    .count()
+            });
+            assert_eq!(asked, 1, "{channel} after {start}");
+        }
+        running.stop().await;
+    }
+    let turns = world.turns_since(2);
+    assert_eq!(turns.len(), 1, "{turns:#?}");
+    in_order(&turns[0], &["are you there"]);
+    assert_eq!(world.events("gateway_slack_catchup_read_failed"), 0);
+}
+
+#[tokio::test]
+async fn the_late_note_leaves_the_posts_and_a_jobs_notice_in_place_in_shared_history() {
+    dekopon_test_support::supply_worker();
+    let world = World::new().await;
+    let first = world.start().await;
+    let root = world.followed(ROOM).await;
+    first.stop().await;
+    let mut missed = said(ROOM, Some(&root), ASKER, "summarize this quote");
+    missed["attachments"] = json!([{"is_msg_unfurl": true, "is_share": true,
+        "author_id": "UORIGINAL", "channel_id": "CORIGINAL", "ts": "1700000000.000100",
+        "text": "PRIVATE-TITLE"}]);
+    world.post(&missed);
+    let before = world.asked().len();
+    world.see(|chats| {
+        chats.scripted.push_back(script_call("echo finished &"));
+        chats.parked.insert(("model", ""));
+    });
+    let second = world.start().await;
+    world
+        .until("the job ends while the turn runs", |world| {
+            world.asked().len() == before + 2 && world.events("gateway_job_finished") == 1
+        })
+        .await;
+    world.settled().await;
+    world.see(|chats| chats.parked.clear());
+    world.answers(2).await;
+    let recovered = world.turns_since(before);
+    in_order(
+        &recovered[0],
+        &["Slack couldn't reach me until", "PRIVATE-TITLE"],
+    );
+    assert!(
+        recovered
+            .last()
+            .unwrap()
+            .contains("[gateway: job 1 finished"),
+        "{recovered:#?}"
+    );
+    let next = said(
+        ROOM,
+        Some(&root),
+        COLLEAGUE,
+        "<@U0BOTBOT> what came of that",
+    );
+    world.post(&next);
+    world.deliver(&next);
+    world.answers(3).await;
+    let replay = world.see(|chats| json!(chats.asked.last().unwrap()).to_string());
+    in_order(
+        &replay,
+        &[
+            "Slack supplied a link preview",
+            "summarize this quote",
+            "[gateway: job 1 finished",
+            "what came of that",
+        ],
+    );
+    assert!(!replay.contains("PRIVATE-TITLE"), "{replay}");
+    second.stop().await;
+}
+
+fn files_containing(directory: &Path, words: &str) -> usize {
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| {
+            if path.is_dir() {
+                files_containing(&path, words)
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                usize::from(String::from_utf8_lossy(&bytes).contains(words))
+            }
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn rows_of_a_channel_whose_kind_was_never_confirmed_are_not_released() {
+    let world = World::new().await;
+    let first = world.start().await;
+    let root = world.followed(PRIVATE).await;
+    first.stop().await;
+    let before = world.asked().len();
+    world.post(&said(
+        PRIVATE,
+        Some(&root),
+        COLLEAGUE,
+        "written while the channel was private",
+    ));
+    world.see(|chats| {
+        chats.private_became_public = true;
+        chats.parked.insert(("conversations.info", PRIVATE));
+    });
+    let second = world.start().await;
+    world
+        .until("the replies are read and the kind is asked for", |world| {
+            world.see(|chats| {
+                chats.calls.iter().any(|(method, query)| {
+                    method == "conversations.info" && query["channel"] == PRIVATE
+                })
+            })
+        })
+        .await;
+    let mut live = said(
+        PRIVATE,
+        Some(&root),
+        ASKER,
+        "<@U0BOTBOT> proceed from this live request",
+    );
+    live["channel_type"] = json!("channel");
+    world.deliver(&live);
+    tokio::time::timeout(Duration::from_secs(35), async {
+        while world.see(|chats| chats.posts.len()) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a stalled kind does not hold a live message indefinitely");
+    world.answers(2).await;
+    assert_eq!(world.events("gateway_slack_catchup_abandoned"), 1);
+    let turns = world.turns_since(before);
+    assert_eq!(turns.len(), 1, "{turns:#?}");
+    assert!(turns[0].contains("proceed from this live request"));
+    let prompts = world.see(|chats| json!(chats.asked).to_string());
+    assert!(!prompts.contains("written while the channel was private"));
+    world.see(|chats| chats.parked.clear());
+    second.stop().await;
+    let journal = world.directory.path().join("journal");
+    assert_ne!(
+        files_containing(&journal, "proceed from this live request"),
+        0
+    );
+    assert_eq!(
+        files_containing(&journal, "written while the channel was private"),
+        0
+    );
 }

@@ -5958,13 +5958,13 @@ async fn session_turn(
                 let source = room_record.map(|(source, text, before)| {
                     let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
                     let line = |room: overheard::RoomText| (room.id, room.text);
-                    let opening = before
+                    let posts = before
                         .into_iter()
                         .flatten()
                         .map(line)
                         .chain([(source.message_id.clone(), text)])
-                        .map(Some)
-                        .collect();
+                        .map(Some);
+                    let opening = missed.map(|_| None).into_iter().chain(posts).collect();
                     previews.retain_authored(
                         &mut captured,
                         opening,

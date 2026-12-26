@@ -235,6 +235,11 @@ impl Look {
                     {
                         self.request = None;
                     }
+                    match chat.reads.front().map(|read| &read.kind) {
+                        // Their privacy was never confirmed, and a public channel's rows must not pass as private.
+                        Some(ReadKind::ChannelKind) => chat.rows.clear(),
+                        Some(ReadKind::History | ReadKind::Replies { .. }) | None => {}
+                    }
                 }
                 chat.rows.sort_by(|a, b| stamp(a).cmp(&stamp(b)));
                 chat.rows.dedup_by(|a, b| stamp(a) == stamp(b));
@@ -307,7 +312,7 @@ impl Look {
                     {
                         chat.page(
                             &slack.name, &request.chat, &super::slack_timestamp(self.opened.0),
-                            &mut self.channel_kinds, result,
+                            &mut self.channel_kinds, &slack.marks, result,
                         );
                     }
                 }
@@ -343,6 +348,7 @@ impl Chat {
         chat: &marks::ChatKey,
         latest: &str,
         channel_kinds: &mut BTreeMap<String, SlackChannelKind>,
+        saved: &marks::Marks,
         result: Result<Value, Failed>,
     ) {
         let channel = &chat.channel;
@@ -370,21 +376,27 @@ impl Chat {
                 | Value::Object(_) => Err(TransportError::Response),
             }
         });
-        let (rows, cursor) = match parsed {
-            Ok(Page::Messages { rows, cursor }) => (rows, cursor),
-            Ok(Page::ChannelKind(kind)) => {
+        let (rows, cursor) = match (parsed, &read.kind) {
+            (Ok(Page::Messages { rows, cursor }), _) => (rows, cursor),
+            (Err(TransportError::Service { code }), ReadKind::Replies { root })
+                if code == "thread_not_found" =>
+            {
+                saved.thread_gone(channel, root);
+                (Vec::new(), String::new())
+            }
+            (Ok(Page::ChannelKind(kind)), _) => {
                 self.reads.pop_front();
                 self.marks.kind = kind;
                 channel_kinds.insert(channel.clone(), kind);
                 return;
             }
-            Err(error) if read.retries == 0 => {
+            (Err(error), _) if read.retries == 0 => {
                 read.retries = 1;
                 read.ready_at = Instant::now() + RETRY;
                 tracing::debug!(event = "gateway_slack_catchup_retry", transport, channel, thread, method = read.method(), error = %error);
                 return;
             }
-            Err(error) => {
+            (Err(error), _) => {
                 dekopon_core::warn_event!(event: "gateway_slack_catchup_read_failed", class: error.category(), error: &error, transport, channel, thread, method = read.method());
                 self.reads.clear();
                 self.rows.clear();
@@ -509,6 +521,7 @@ mod tests {
             rows: Vec::new(),
         };
         let mut channel_kinds = BTreeMap::from([(key.channel.clone(), SlackChannelKind::Channel)]);
+        let saved = marks::Marks::new("slack");
         for page in 0..PAGES {
             let messages = (page * 12 + 1..=page * 12 + 12)
                 .map(|row| json!({"ts": format!("1700000000.{row:06}")}))
@@ -518,6 +531,7 @@ mod tests {
                 &key,
                 "1700000001.000000",
                 &mut channel_kinds,
+                &saved,
                 Ok(json!({
                     "messages": messages, "response_metadata": {"next_cursor": "more"}
                 })),
