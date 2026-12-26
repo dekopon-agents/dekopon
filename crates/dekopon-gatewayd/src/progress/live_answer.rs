@@ -6,6 +6,7 @@ use tokio::{
 };
 
 use super::policy::Finalizing;
+use crate::session::SessionCancellation;
 use crate::transport::{
     LivenessTarget, MessageRef, OutboundReply, StreamedText, TransportError,
     limits::slack::STREAM_MAX_CHARS,
@@ -75,6 +76,8 @@ enum Withdrawn {
 }
 
 pub(super) struct LiveAnswer {
+    cancellation: SessionCancellation,
+    stop_through: Option<Instant>,
     text: watch::Receiver<StreamedText>,
     open: Option<Open>,
     withdrawn: Option<Withdrawn>,
@@ -84,8 +87,13 @@ pub(super) struct LiveAnswer {
 }
 
 impl LiveAnswer {
-    pub(super) fn new(text: watch::Receiver<StreamedText>) -> Self {
+    pub(super) fn new(
+        text: watch::Receiver<StreamedText>,
+        cancellation: SessionCancellation,
+    ) -> Self {
         Self {
+            cancellation,
+            stop_through: None,
             text,
             open: None,
             withdrawn: None,
@@ -125,6 +133,7 @@ impl LiveAnswer {
                     if self.withdrawal_stop().is_some() {
                         return;
                     }
+                    self.cancellation.stream_closed();
                     self.schedule();
                 }
                 changed = self.text.changed() => match changed {
@@ -205,6 +214,9 @@ impl LiveAnswer {
         let drawn = match &mut self.open {
             Some(open) => {
                 let result = traced(slack.append_stream(&open.message, &piece)).await;
+                if !self.cancellation.running() {
+                    self.stop_through.get_or_insert(through);
+                }
                 match result {
                     Ok(()) => {
                         open.sent += piece.len();
@@ -226,6 +238,7 @@ impl LiveAnswer {
             None => {
                 match traced(slack.start_stream(target, &piece)).await {
                     Ok(message) => {
+                        self.cancellation.stream_opened();
                         self.open = Some(Open {
                             message,
                             generation,
@@ -251,7 +264,7 @@ impl LiveAnswer {
 
     fn withdraw(&mut self, slack: &SlackReplier) {
         if let Some(open) = self.open.take() {
-            let through = Instant::now();
+            let through = self.stop_through.take().unwrap_or_else(Instant::now);
             self.withdrawn = Some(match slack.withdraw_stream(&open.message) {
                 Ok(removed) => Withdrawn::Leaving {
                     through,
@@ -259,6 +272,7 @@ impl LiveAnswer {
                     removed,
                 },
                 Err(error) => {
+                    self.cancellation.stream_closed();
                     rendered("error", Some(error.category()));
                     Withdrawn::Kept(open.message)
                 }
@@ -280,11 +294,12 @@ impl LiveAnswer {
 
     // The text of a turn that broke off stays above the reason, even in a message Slack closed.
     pub(super) async fn finish_in_place(
-        &self,
+        &mut self,
         slack: &SlackReplier,
         reply: &OutboundReply,
         finalizing: Finalizing,
     ) -> Finished {
+        let through = *self.stop_through.get_or_insert_with(Instant::now);
         let Some(open) = &self.open else {
             return Finished::Whole { showed: None };
         };
@@ -298,7 +313,6 @@ impl LiveAnswer {
             Writing::Appending => self.unsent(open, &reply.text),
             Writing::Frozen | Writing::StoppedByReader => None,
         };
-        let through = Instant::now();
         let stopped = || {
             Finished::StoppedByReader(StoppedStream {
                 message: open.message.clone(),

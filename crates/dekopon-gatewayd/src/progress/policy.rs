@@ -544,7 +544,8 @@ impl ProgressPolicy {
             counters,
             plan: shown_plan,
             cards,
-            live_answer: live_answer.then(|| LiveAnswer::new(text_rx.clone())),
+            live_answer: live_answer
+                .then(|| LiveAnswer::new(text_rx.clone(), cancellation.clone())),
         };
         #[expect(
             clippy::disallowed_methods,
@@ -1821,9 +1822,8 @@ impl Live {
         };
         self.coordination.seal();
         // Slack may hold back the card or a partial's removal, and a Stop then still ends the answer.
-        if self.ends_in_stream(&terminal) && matches!(terminal, Terminal::Answered(_)) {
-            self.cancellation.finishing_stream();
-        } else if let Terminal::Answered(reply) = &terminal
+        if let Terminal::Answered(reply) = &terminal
+            && !self.ends_in_stream(&terminal)
             && (self.live_answer.is_some()
                 || (self.cards.is_some()
                     && self.message.is_none()
@@ -2373,7 +2373,7 @@ impl Live {
         finalizing: Finalizing,
     ) -> Result<Delivery, OutboundReply> {
         let driver = Arc::clone(&self.driver);
-        let (Some(answer), Some(slack)) = (self.live_answer.take(), driver.slack()) else {
+        let (Some(mut answer), Some(slack)) = (self.live_answer.take(), driver.slack()) else {
             return Err(reply);
         };
         let finished = answer.finish_in_place(slack, &reply, finalizing).await;

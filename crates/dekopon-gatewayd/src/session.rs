@@ -1581,6 +1581,17 @@ impl SessionGate {
     }
 
     #[cfg(test)]
+    pub(crate) fn completing_for_test(&self, message: &InboundMessage) -> bool {
+        match self.in_flight.lock().holders.get(&admission_key(message)) {
+            Some(Holder::Session(mailbox)) => mailbox
+                .active
+                .iter()
+                .any(|turn| matches!(*turn.cancellation.state.lock(), SessionState::Completing(_))),
+            Some(Holder::Probe) | None => false,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_waiting(&self, message: &InboundMessage) -> bool {
         matches!(self.in_flight.lock().holders.get(&admission_key(message)), Some(Holder::Session(mailbox)) if mailbox.waiting(message) > 0)
     }
@@ -2246,6 +2257,7 @@ impl Drop for ProbeAdmission {
 #[derive(Clone, Copy, PartialEq)]
 enum SessionState {
     Running,
+    Streaming,
     Completing(Completion),
     Delivering,
     Cancelled {
@@ -2309,32 +2321,55 @@ impl SessionCancellation {
         let state = self.state.lock();
         match *state {
             SessionState::Cancelled { .. } => {}
-            SessionState::Running | SessionState::Completing(_) | SessionState::Delivering => {
+            SessionState::Running
+            | SessionState::Streaming
+            | SessionState::Completing(_)
+            | SessionState::Delivering => {
                 self.model.send_replace(false);
             }
         }
     }
 
-    fn running(&self) -> bool {
-        *self.state.lock() == SessionState::Running
+    pub(crate) fn running(&self) -> bool {
+        match *self.state.lock() {
+            SessionState::Running | SessionState::Streaming => true,
+            SessionState::Completing(_)
+            | SessionState::Delivering
+            | SessionState::Cancelled { .. } => false,
+        }
     }
 
     #[must_use]
     pub(crate) fn complete(&self) -> bool {
         let mut state = self.state.lock();
+        let completion = match *state {
+            SessionState::Cancelled { .. } => return false,
+            SessionState::Running | SessionState::Delivering => Completion::Sealed,
+            SessionState::Streaming => Completion::Stream,
+            SessionState::Completing(_) => return true,
+        };
+        *state = SessionState::Completing(completion);
+        true
+    }
+
+    pub(crate) fn stream_opened(&self) {
+        let mut state = self.state.lock();
         match *state {
-            SessionState::Cancelled { .. } => false,
-            SessionState::Running | SessionState::Completing(_) | SessionState::Delivering => {
-                *state = SessionState::Completing(Completion::Sealed);
-                true
+            SessionState::Running => *state = SessionState::Streaming,
+            SessionState::Completing(Completion::Sealed) => {
+                *state = SessionState::Completing(Completion::Stream)
             }
+            SessionState::Streaming
+            | SessionState::Completing(Completion::Stream | Completion::StreamStopRequested)
+            | SessionState::Delivering
+            | SessionState::Cancelled { .. } => {}
         }
     }
 
-    pub(crate) fn finishing_stream(&self) {
+    pub(crate) fn stream_closed(&self) {
         let mut state = self.state.lock();
-        if *state == SessionState::Completing(Completion::Sealed) {
-            *state = SessionState::Completing(Completion::Stream);
+        if *state == SessionState::Streaming {
+            *state = SessionState::Running;
         }
     }
 
@@ -2355,7 +2390,7 @@ impl SessionCancellation {
             SessionState::Delivering | SessionState::Completing(_) => {
                 *state = SessionState::Completing(Completion::Sealed);
             }
-            SessionState::Running | SessionState::Cancelled { .. } => {}
+            SessionState::Running | SessionState::Streaming | SessionState::Cancelled { .. } => {}
         }
     }
 
@@ -2391,7 +2426,10 @@ impl SessionCancellation {
             SessionState::Completing(_) if by != StopBy::Stream => {
                 return CancelOutcome::Completing;
             }
-            SessionState::Running | SessionState::Delivering | SessionState::Completing(_) => {}
+            SessionState::Running
+            | SessionState::Streaming
+            | SessionState::Delivering
+            | SessionState::Completing(_) => {}
         }
         let passed_on = *state == SessionState::Completing(Completion::StreamStopRequested);
         self.stop_locked(state, by);
@@ -2426,14 +2464,20 @@ impl SessionCancellation {
     pub(crate) fn cancelled_by_owner(&self) -> bool {
         match *self.state.lock() {
             SessionState::Cancelled { by_owner, .. } => by_owner,
-            SessionState::Running | SessionState::Completing(_) | SessionState::Delivering => false,
+            SessionState::Running
+            | SessionState::Streaming
+            | SessionState::Completing(_)
+            | SessionState::Delivering => false,
         }
     }
 
     pub(crate) fn source(&self) -> Option<CancelSource> {
         match *self.state.lock() {
             SessionState::Cancelled { source, .. } => Some(source),
-            SessionState::Running | SessionState::Completing(_) | SessionState::Delivering => None,
+            SessionState::Running
+            | SessionState::Streaming
+            | SessionState::Completing(_)
+            | SessionState::Delivering => None,
         }
     }
 

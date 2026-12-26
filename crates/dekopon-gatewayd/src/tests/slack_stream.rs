@@ -979,7 +979,7 @@ async fn a_stop_is_refused_once_the_whole_answer_is_on_its_way_into_the_chat() {
 #[derive(Clone)]
 struct PostsThenStreams {
     script: Arc<ModelScript>,
-    written: BTreeMap<usize, String>,
+    written: BTreeMap<usize, Vec<String>>,
     showing: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
@@ -1002,7 +1002,12 @@ impl ChatModel for PostsThenStreams {
         options: &CompletionOptions,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
-        if let Some(written) = self.written.get(&self.script.requests()) {
+        for written in self
+            .written
+            .get(&self.script.requests())
+            .into_iter()
+            .flatten()
+        {
             assert!(on_event(delta(written)).is_continue());
             self.showing
                 .lock()
@@ -1040,7 +1045,7 @@ async fn text_put_back_after_a_stop_shows_below_the_turns_own_post_and_the_next_
     let (show, showing) = std::sync::mpsc::channel();
     let model = PostsThenStreams {
         script: Arc::clone(&script),
-        written: BTreeMap::from([(1, written.clone())]),
+        written: BTreeMap::from([(1, vec![written.clone()])]),
         showing: Arc::new(Mutex::new(showing)),
     };
     let journal = temporary();
@@ -1113,7 +1118,7 @@ async fn assert_one_copy_of_each(removal: Reply, streams: usize) {
     let (show, showing) = std::sync::mpsc::channel();
     let model = PostsThenStreams {
         script: ModelScript::new([answer(&report), answer(&aside)]),
-        written: BTreeMap::from([(0, report.clone()), (1, aside.clone())]),
+        written: BTreeMap::from([(0, vec![report.clone()]), (1, vec![aside.clone()])]),
         showing: Arc::new(Mutex::new(showing)),
     };
     let runner = runner_with(broker, Arc::new(model), 4);
@@ -1572,21 +1577,50 @@ async fn next_stop(transport: &mut dyn ChatTransport) -> crate::transport::Cance
     request
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Signal {
+    EventFirst,
+    RefusalFirst,
+    RefusalOnly,
+    Removal,
+    Timeout,
+    RefusedEdit,
+    PendingAppend,
+    PendingAppendWithoutEvent,
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_during_the_last_write_spares_the_next_request_and_says_so_once() {
-    #[derive(PartialEq)]
-    enum Signal {
-        EventFirst,
-        RefusalFirst,
-        RefusalOnly,
-        Removal,
-    }
-    for signal in [
+    check_last_write([
         Signal::EventFirst,
         Signal::RefusalFirst,
         Signal::RefusalOnly,
         Signal::Removal,
-    ] {
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_on_removal_after_a_timeout_spares_the_next_request() {
+    check_last_write([Signal::Timeout]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_on_removal_after_a_refused_edit_spares_the_next_request() {
+    check_last_write([Signal::RefusedEdit]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_the_last_append_is_pending_spares_the_next_request_and_says_so_once() {
+    check_last_write([Signal::PendingAppendWithoutEvent, Signal::PendingAppend]).await;
+}
+
+async fn check_last_write(signals: impl IntoIterator<Item = Signal>) {
+    for signal in signals {
+        let pending = matches!(
+            signal,
+            Signal::PendingAppend | Signal::PendingAppendWithoutEvent
+        );
         let directory = temporary();
         let (broker, _) = stub_broker(directory.path(), listings(8, &["cli-probe.upper"])).await;
         let first = running_job(broker.clone()).await;
@@ -1597,14 +1631,20 @@ async fn a_stop_during_the_last_write_spares_the_next_request_and_says_so_once()
         let finish = Arc::new(tokio::sync::Notify::new());
         let editing = Arc::clone(&finish);
         let slack = ScriptedSlack::start(move |method, nth| match (method, nth) {
-            ("chat.update", 1) => {
-                Reply::ThrottledOnRelease(Arc::clone(&editing), Duration::from_secs(1))
+            ("chat.appendStream", 1) if pending => Reply::TakenOnRelease(Arc::clone(&waiting)),
+            ("chat.update", 1) if signal == Signal::RefusedEdit => {
+                Reply::Refused("cant_update_message")
             }
+            ("chat.update", _) => Reply::TakenOnRelease(Arc::clone(&editing)),
             ("auth.test", _) => {
                 Reply::Says(json!({ "ok": true, "user_id": BOT_USER, "team_id": TEAM }))
             }
             ("apps.connections.open", _) => Reply::Says(json!({ "ok": true, "url": url })),
-            ("chat.stopStream", 1) => {
+            ("chat.stopStream", 1) if signal == Signal::Timeout => Reply::Never,
+            ("chat.stopStream", 1) if signal == Signal::RefusedEdit => {
+                Reply::TakenOnRelease(Arc::clone(&waiting))
+            }
+            ("chat.stopStream", 1) if !pending => {
                 Reply::ThrottledOnRelease(Arc::clone(&waiting), Duration::from_secs(1))
             }
             ("chat.stopStream", _) => Reply::Refused("stopped_by_user"),
@@ -1616,14 +1656,16 @@ async fn a_stop_during_the_last_write_spares_the_next_request_and_says_so_once()
             LivenessConfig::default(),
         );
         transport.connect().await.unwrap();
-        let preview = words("w", 80);
+        let preview = pieces(if pending { 2 } else { 1 }, 300);
         let tail = if signal == Signal::Removal {
             words(" more", 2_000)
         } else {
             " unseen".to_owned()
         };
-        let script =
-            ModelScript::new([answer(&format!("{preview}{tail}")), answer("Next answer.")]);
+        let script = ModelScript::new([
+            answer(&format!("{}{tail}", preview.concat())),
+            answer("Next answer."),
+        ]);
         let (show, showing) = std::sync::mpsc::channel();
         let model = PostsThenStreams {
             script: Arc::clone(&script),
@@ -1646,8 +1688,23 @@ async fn a_stop_during_the_last_write_spares_the_next_request_and_says_so_once()
         ));
         slack.reached("chat.startStream", 1).await;
         show.send(()).unwrap();
-        slack.reached("chat.stopStream", 1).await;
-        if signal == Signal::EventFirst {
+        if pending {
+            slack.reached("chat.appendStream", 1).await;
+            show.send(()).unwrap();
+            let message = asked_in_a_thread();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !runner.gate.completing_for_test(&message) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the model finishes during the append");
+            assert!(slack.of("chat.stopStream").is_empty());
+        } else {
+            slack.reached("chat.stopStream", 1).await;
+        }
+        let event_first = matches!(signal, Signal::EventFirst | Signal::PendingAppend);
+        if event_first {
             feed.send(stop_event("u9xyz")).unwrap();
             dispatcher.press_stop(&next_stop(&mut transport).await);
         }
@@ -1670,7 +1727,8 @@ async fn a_stop_during_the_last_write_spares_the_next_request_and_says_so_once()
             feed.send(stop_event("u9xyz")).unwrap();
         } else {
             release.notify_one();
-            slack.reached("chat.update", 1).await;
+            let edits = 1 + usize::from(signal == Signal::RefusedEdit);
+            slack.reached("chat.update", edits).await;
         }
         feed.send(stop_event("uother")).unwrap();
         let mut remaining = 0;
@@ -1689,13 +1747,23 @@ async fn a_stop_during_the_last_write_spares_the_next_request_and_says_so_once()
         let rows = settled(&runner.jobs, &owner, Duration::from_secs(5)).await;
         assert_eq!(finished(&rows[0]).0, dekopon_process::JobOutcome::Cancelled);
         assert_eq!(script.requests(), 2);
-        assert_eq!(remaining, usize::from(signal != Signal::EventFirst));
+        assert_eq!(remaining, usize::from(!event_first));
+        if matches!(signal, Signal::Timeout | Signal::RefusedEdit) {
+            let stops = slack.of("chat.stopStream");
+            assert_eq!(stops.len(), 2);
+            assert!(stops[1]["markdown_text"].is_null());
+        }
         assert_eq!(
             slack.of("chat.stopStream")[0]["markdown_text"].is_null(),
             signal == Signal::Removal
         );
         let thread = slack.thread();
         assert_eq!(thread.len(), 2, "{thread:?}");
+        if pending {
+            assert_eq!(slack.of("chat.stopStream").len(), 1);
+            let text = thread[0]["text"].as_str().unwrap();
+            assert!(text.contains("w118") && !text.contains("unseen"), "{text}");
+        }
         assert!(
             thread[0]["text"]
                 .as_str()
