@@ -1391,7 +1391,7 @@ async fn a_tag_that_joins_the_running_turn_after_a_stop_follows_again() {
             models.release();
         }
         room.settle().await;
-        assert_eq!(room.replies().last().unwrap(), "412.", "{place:?}");
+        assert_eq!(room.replies(), ["409.\n\n412."], "{place:?}");
         assert!(room.follows(&tag), "{place:?}");
     }
 }
@@ -1885,15 +1885,17 @@ async fn a_private_threads_history_opens_with_all_that_was_said_and_done_in_its_
             models.release();
         }
         room.settle().await;
-        assert_eq!(room.replies(), ["410."], "{case}");
+        let opening = "Not yet.\n\n410.";
+        assert_eq!(room.replies(), [opening], "{case}");
         room.turn().await;
-        assert_eq!(room.replies(), ["410.", "Because it is gone."], "{case}");
+        assert_eq!(room.replies(), [opening, "Because it is gone."], "{case}");
         let prompt = models.prompt(models.requests() - 1);
         for text in [
             "409 or 412 here?",
             "CORRECTION I meant 410",
             "how the house runs",
             "LOOKED-UP-410",
+            opening,
             "why that one?",
         ] {
             said_once(&prompt, text, &case);

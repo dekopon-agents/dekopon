@@ -478,6 +478,31 @@ impl ServingGeneration {
     }
 }
 
+fn unrouted(message: InboundMessage, addressed: bool) {
+    let direct_message = message.conversation.kind == ConversationKind::DirectMessage;
+    if addressed || direct_message {
+        tracing::info!(
+            event = "gateway_message_ignored",
+            transport = %message.transport,
+            reason = "unrouted",
+            conversation.kind = message.conversation.kind.as_str(),
+            conversation.container = message.conversation.container.as_deref().unwrap_or_default(),
+            addressing_cause = if direct_message { "direct_message" } else { "mention" },
+            "gateway.message.ignored"
+        );
+    } else {
+        tracing::debug!(
+            event = "gateway_message_ignored",
+            transport = %message.transport,
+            reason = "unrouted",
+            conversation.kind = message.conversation.kind.as_str(),
+            conversation.container = message.conversation.container.as_deref().unwrap_or_default(),
+            "gateway.message.ignored"
+        );
+    }
+    message.tracking.finished(MessageOutcome::Unrouted);
+}
+
 impl Gateway {
     #[cfg(test)]
     pub(crate) fn new(
@@ -1020,28 +1045,7 @@ impl Gateway {
                 .is_some_and(|identity| identity.is_addressed(&message.text))
         });
         let Some((route_id, route)) = route else {
-            let direct_message = message.conversation.kind == ConversationKind::DirectMessage;
-            if addressed || direct_message {
-                tracing::info!(
-                    event = "gateway_message_ignored",
-                    transport = %message.transport,
-                    reason = "unrouted",
-                    conversation.kind = message.conversation.kind.as_str(),
-                    conversation.container = message.conversation.container.as_deref().unwrap_or_default(),
-                    addressing_cause = if direct_message { "direct_message" } else { "mention" },
-                    "gateway.message.ignored"
-                );
-            } else {
-                tracing::debug!(
-                    event = "gateway_message_ignored",
-                    transport = %message.transport,
-                    reason = "unrouted",
-                    conversation.kind = message.conversation.kind.as_str(),
-                    conversation.container = message.conversation.container.as_deref().unwrap_or_default(),
-                    "gateway.message.ignored"
-                );
-            }
-            message.tracking.finished(MessageOutcome::Unrouted);
+            unrouted(message, addressed);
             return;
         };
         if !addressed && trigger_removed(route, &message) {
