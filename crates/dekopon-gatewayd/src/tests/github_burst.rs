@@ -728,6 +728,7 @@ async fn a_dispatcher_ignored_delivery_keeps_its_receipt_trace() {
         let TransportEvent::Delivery(message, _) = &event else {
             panic!("delivery")
         };
+        assert_eq!(event.message_span().id(), message.receive_span.id());
         let trace = message
             .receive_span
             .context()

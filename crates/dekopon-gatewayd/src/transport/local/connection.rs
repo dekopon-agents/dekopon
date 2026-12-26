@@ -418,10 +418,15 @@ impl Connection {
     }
 
     async fn send(&self, event: TransportEvent) -> Result<(), Hangup> {
-        self.inbound.send(event).await.map_err(|error| {
-            tracing::debug!(error = %error, "gateway.local.inbound.closed");
-            Hangup
-        })
+        let received = event.message_span();
+        self.inbound
+            .send(event)
+            .instrument(received)
+            .await
+            .map_err(|error| {
+                tracing::debug!(error = %error, "gateway.local.inbound.closed");
+                Hangup
+            })
     }
 
     async fn refuse(&mut self, received: &tracing::Span, refusal: Refusal) -> Result<(), Hangup> {

@@ -74,11 +74,15 @@ impl Place {
 const BOT_POST: &str = "1700000000.000090";
 
 fn listing(granted: &[&str]) -> ResponseEnvelope {
+    listing_for("alice", granted)
+}
+
+fn listing_for(principal: &str, granted: &[&str]) -> ResponseEnvelope {
     ResponseEnvelope::chat_capabilities(
         granted.iter().map(|id| capability(id)).collect(),
         vec!["follow".to_owned()],
         BTreeMap::new(),
-        Some("alice".parse().unwrap()),
+        Some(principal.parse().unwrap()),
     )
 }
 
@@ -832,6 +836,110 @@ async fn a_leave_in_the_answering_turn_starts_no_follow_and_keeps_the_asker_hear
         };
         assert_eq!(room.replies(), own, "{place:?}");
         assert_eq!(room.ticket(&tag), FollowTicket::Absent, "{place:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_speakers_leave_controls_the_follow_only_when_authorized() {
+    let place = Place::Public;
+    for (active, denied) in [(false, true), (false, false), (true, false)] {
+        let directory = temporary();
+        let mut frames = vec![place.tag(ALICE, ASKED)];
+        let mut responses = vec![in_space(listing(&[STAY]))];
+        let mut script = Vec::new();
+        if active {
+            frames.push(place.reply(ALICE, SECOND, "<@u0botbot> and 412?"));
+            responses.push(in_space(listing(&[STAY])));
+            script.push(answer("409."));
+        }
+        frames.extend([
+            place.reply(BOB, THIRD, "<@u0botbot> just this answer, please"),
+            place.reply(CAROL, FOURTH, "and 428?"),
+            place.reply(ALICE, FIFTH, "and 429?"),
+        ]);
+        responses.extend([
+            in_space(listing_for("bob", &[LEAVE])),
+            invoked(LEAVE, json!({})),
+        ]);
+        if denied {
+            responses.push(ResponseEnvelope::invocation(
+                record_result(InvocationOutcome::Denied, Some("policy refused")),
+                vec![],
+                vec![],
+                vec![],
+            ));
+        }
+        responses.push(if denied {
+            in_space(listing_for("carol", &[STAY]))
+        } else {
+            in_space(listing(&[STAY]))
+        });
+        let held = script.len() + 1;
+        script.extend([
+            answer("Checking."),
+            super::participants::command_as("p2", "follow leave"),
+            answer("Done."),
+            answer("Next."),
+        ]);
+        let models = InterruptibleModel::at_request(script, held);
+        let mut room = Room::open(directory.path(), frames, responses, Arc::clone(&models)).await;
+        if active {
+            let first = room.turn().await;
+            assert!(room.follows(&first));
+        }
+        let tag = room.hear().await;
+        models.wait_until_entered().await;
+        let joined = room.hear().await;
+        let (posting, release) = room.driver.hold(Step::Reply);
+        models.release();
+        reached(posting).await;
+        assert_eq!(room.follows(&tag), active);
+        release.send(()).unwrap();
+        room.settle().await;
+        assert!(room.replies().last().unwrap().ends_with("Done."));
+        let calls = std::iter::from_fn(|| room.asked.try_recv().ok())
+            .filter(|request| {
+                matches!(
+                    request.request,
+                    BrokerRequest::Run { .. } | BrokerRequest::Invoke { .. }
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 1);
+        let BrokerRequest::Run {
+            word,
+            argv,
+            attestation: Some(claim),
+            ..
+        } = &calls[0].request
+        else {
+            panic!("expected an attested follow command");
+        };
+        assert_eq!(word, "follow");
+        assert_eq!(argv, &[dekopon_broker_protocol::Arg::Text("leave".into())]);
+        assert_eq!(claim.subjects, joined.subject);
+        assert_eq!(
+            claim.scope.as_ref().unwrap().participant.as_deref(),
+            Some("p2")
+        );
+        let ticket = room.ticket(&tag);
+        let before = models.requests();
+        room.turn().await;
+        room.after_the_quiet_time().await;
+        if denied {
+            assert!(ticket.invitation().is_some());
+            assert_eq!(models.requests(), before + 1);
+            assert_eq!(room.replies().last().unwrap(), "Next.");
+        } else {
+            assert_eq!(
+                (ticket, models.requests() - before),
+                (FollowTicket::Absent, 0),
+                "active: {active}"
+            );
+            room.turn().await;
+            room.after_the_quiet_time().await;
+            assert_eq!(models.requests(), before + usize::from(!active));
+        }
     }
 }
 

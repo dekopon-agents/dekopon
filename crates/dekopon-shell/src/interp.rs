@@ -59,7 +59,8 @@ use crate::{
     },
     limits::{Budget, OutputBuffer},
     parser::{
-        ParseError, Refusal, Script, expanded_pattern, parse_subscript, pattern_metacharacter,
+        ParseError, Refusal, Script, arithmetic_integer, expanded_pattern, parse_subscript,
+        pattern_metacharacter,
     },
     value::display,
 };
@@ -4958,7 +4959,12 @@ impl<'a> Evaluator<'a> {
         if let Some(status) = self.test_variable(&operands, subscript)? {
             return Ok(status);
         }
-        Ok(builtins::misc::evaluate_test("[[", &operands, self.invoker)?.status)
+        Ok(builtins::misc::evaluate_test(
+            builtins::misc::TestCommand::DoubleBracket,
+            &operands,
+            self.invoker,
+        )?
+        .status)
     }
 
     fn run_variable_test(&mut self, operands: &[String]) -> Result<Option<Executed>, FatalError> {
@@ -5715,7 +5721,7 @@ fn push_display(buffer: &mut String, value: &Value) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Number {
+pub(crate) enum Number {
     Integer(i64),
     Float(f64),
 }
@@ -5728,7 +5734,7 @@ impl Number {
         }
     }
 
-    fn as_f64(self) -> f64 {
+    pub(crate) fn as_f64(self) -> f64 {
         match self {
             Self::Integer(value) => value as f64,
             Self::Float(value) => value,
@@ -5753,7 +5759,9 @@ fn to_number(name: &str, text: &str) -> Result<Operand, CommandFailure> {
     let text = text.trim();
     Ok(Operand::Number(if text.is_empty() {
         Number::Integer(0)
-    } else if let Ok(integer) = text.parse::<i64>() {
+    } else if let Some(integer) = arithmetic_integer(text).map_err(|reason| {
+        CommandFailure::failed(format!("dekopon-shell: arithmetic: {name}: {reason}"))
+    })? {
         Number::Integer(integer)
     } else if let Some(float) = text.parse::<f64>().ok().filter(|float| float.is_finite()) {
         Number::Float(float)

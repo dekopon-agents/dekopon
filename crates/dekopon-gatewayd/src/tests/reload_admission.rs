@@ -46,7 +46,7 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
         api_version: ProtocolVersion::V1Alpha2,
         response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
     };
-    let mut broker = BrokerFixture::answering(root.path(), [response(), response()]);
+    let mut broker = BrokerFixture::answering(root.path(), [response(), response(), response()]);
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 3);
     let mut gateway = reloading_gateway(
         Arc::clone(&runner),
@@ -81,7 +81,7 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
     let digest = gateway.digest_for_test();
     document["sessions"] = json!({"maxConcurrent": tokio::sync::Semaphore::MAX_PERMITS + 1});
     write_config(root.path(), &document);
-    gateway.reconcile().await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert_eq!(gateway.digest_for_test(), digest);
     assert_eq!(runner.gate.max_concurrent(), 1);
 

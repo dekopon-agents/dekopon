@@ -4891,6 +4891,9 @@ mod driver_tests {
     }
 
     fn accepting(path: &str, body: &Value) -> (u16, Value) {
+        if let Some(code) = crate::tests::slack_size_error(path.trim_start_matches("/api/"), body) {
+            return (200, json!({"ok": false, "error": code}));
+        }
         if let Some(channel) = path.strip_prefix("/api/conversations.info?channel=") {
             return (
                 200,
@@ -7899,6 +7902,45 @@ mod driver_tests {
             }
             assert_eq!(sent.files, files, "{held}");
         }
+    }
+
+    #[test]
+    fn table_dimensions_include_the_header_in_both_forms() {
+        for (rows, columns, error) in [
+            (100, 20, None),
+            (101, 20, Some("invalid_blocks")),
+            (100, 21, Some("invalid_blocks")),
+        ] {
+            let row = vec![raw("x"); columns];
+            let line = format!("{}|\n", "|x".repeat(columns));
+            let text = format!(
+                "{line}{}|\n{}",
+                "|---".repeat(columns),
+                line.repeat(rows - 1)
+            );
+            for block in [
+                json!({"type": "table", "rows": vec![row; rows]}),
+                json!({"type": "markdown", "text": text}),
+            ] {
+                let (status, reply) =
+                    accepting("/api/chat.postMessage", &json!({"blocks": [block]}));
+                assert_eq!(status, 200);
+                assert_eq!(reply["ok"], error.is_none());
+                assert_eq!(reply["error"], json!(error));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_table_at_the_row_limit_keeps_its_formatting() {
+        let mock = spawn_slack_mock(accepting);
+        let text = table(super::TABLE_MAX_ROWS - 1, 1);
+        send_answer(&mock.base, &footed(&text), &CancelSignal::never())
+            .await
+            .unwrap();
+        let posts = answer_posts(&mock);
+        let last = posts.last().expect("the table is posted");
+        assert!(holds_table_block(last) || holds_markdown_table(last));
     }
 
     #[tokio::test]

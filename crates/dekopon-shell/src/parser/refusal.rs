@@ -150,11 +150,18 @@ pub(crate) enum Refusal {
     InvalidArithmeticLiteral {
         literal: String,
     },
+    InvalidOctalInteger {
+        literal: String,
+    },
     ArithmeticLiteralOutOfRange {
         literal: String,
     },
     ExpectedArithmeticVariable,
     BracedArithmeticVariable,
+    ArithmeticLength,
+    ArithmeticArgumentCount,
+    ArithmeticStatus,
+    ArithmeticSubstitution,
     ArithmeticCharacter {
         character: char,
     },
@@ -227,9 +234,14 @@ impl std::fmt::Display for Refusal {
             Self::FilePattern { word } => write!(formatter, "{word} is not matched against files here; loop over a command that lists them, or quote it to mean the text"),
             Self::ArithmeticTokenLimit => write!(formatter, "an arithmetic expansion may hold at most {MAX_ARITHMETIC_TOKENS} tokens; split the calculation across assignments"),
             Self::InvalidArithmeticLiteral { literal } => write!(formatter, "invalid arithmetic literal {literal:?}"),
+            Self::InvalidOctalInteger { literal } => write!(formatter, "invalid octal integer {literal} — remove leading zeros for decimal input"),
             Self::ArithmeticLiteralOutOfRange { literal } => write!(formatter, "arithmetic literal {literal:?} is out of range"),
             Self::ExpectedArithmeticVariable => formatter.write_str("expected a variable name after `$` in an arithmetic expansion"),
             Self::BracedArithmeticVariable => formatter.write_str("`${name}` is not supported inside an arithmetic expansion; write `name`, or `n[key]` for one item. One that isn't there counts as 0"),
+            Self::ArithmeticLength => formatter.write_str("arithmetic cannot expand `${#...}`. Save the count or length first, as in `n=${#a[@]}; i=$((RANDOM % n))` for a nonempty array or `n=${#m[@]}; (( n > 1 ))` for a table"),
+            Self::ArithmeticArgumentCount => formatter.write_str("arithmetic cannot expand `$#`. Save the argument count first, as in `n=$#; (( n > 1 ))`"),
+            Self::ArithmeticStatus => formatter.write_str("arithmetic cannot expand `$?`. Save the status immediately after the command you want to check, as in `status=$?; (( status == 0 ))`"),
+            Self::ArithmeticSubstitution => formatter.write_str("arithmetic cannot run a command substitution. Save its numeric output first, as in `n=$(echo 2); (( n > 1 ))`"),
             Self::ArithmeticCharacter { character } => write!(formatter, "unsupported character {character:?} in an arithmetic expansion"),
             Self::EmptyArithmetic => formatter.write_str("empty arithmetic expansion"),
             Self::TrailingArithmeticTokens => formatter.write_str("trailing tokens in an arithmetic expansion"),

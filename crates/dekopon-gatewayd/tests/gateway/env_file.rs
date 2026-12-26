@@ -1,4 +1,5 @@
 use std::{
+    io::ErrorKind::{ConnectionRefused, NotFound},
     os::unix::net::UnixListener,
     process::{Command, Output, Stdio},
     time::Instant,
@@ -343,18 +344,32 @@ async fn a_model_key_follows_inherited_then_file() {
             command.env(VARIABLE, value);
         }
         let mut child = GatewayChild(command.spawn().expect("gateway subprocess"));
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !socket.exists() {
-                assert!(child.0.try_wait().expect("child status").is_none());
+        let stream = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(status) = child.0.try_wait().expect("child status") {
+                    panic!("gateway exited before accepting a question: {status}");
+                }
+                match tokio::net::UnixStream::connect(&socket).await {
+                    Ok(stream) => break stream,
+                    Err(error) if matches!(error.kind(), NotFound | ConnectionRefused) => {
+                        tracing::trace!(%error, "waiting for the gateway socket");
+                    }
+                    Err(error) => panic!("connect to {}: {error}", socket.display()),
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the loaded gateway serves");
-        let reply = tokio::task::spawn_blocking(move || ask(&socket, "which key?"))
-            .await
-            .expect("ask");
-        assert_eq!(reply, expected);
+        .expect("the loaded gateway serves")
+        .into_std()
+        .expect("take the connected socket");
+        stream.set_nonblocking(false).expect("blocking chat I/O");
+        let lines = tokio::task::spawn_blocking(move || {
+            post_on(stream, "alice", "dalice", None, "which key?")
+        })
+        .await
+        .expect("ask");
+        assert_eq!(answer(&lines), expected);
         drop(child);
     }
     assert_eq!(

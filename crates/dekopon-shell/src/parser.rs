@@ -1156,11 +1156,23 @@ const ARITH_SYMBOLS: &[(&str, ArithSymbol)] = &[
     (",", ArithSymbol::Rejected(Refusal::ArithmeticComma)),
 ];
 
-#[allow(
+pub(crate) fn arithmetic_integer(text: &str) -> Result<Option<i64>, Refusal> {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if digits.starts_with('0') && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        if digits.contains(['8', '9']) {
+            return Err(Refusal::InvalidOctalInteger {
+                literal: text.to_owned(),
+            });
+        }
+        Ok(i64::from_str_radix(text, 8).ok())
+    } else {
+        Ok(text.parse().ok())
+    }
+}
+
+#[expect(
     clippy::map_err_ignore,
-    reason = "both discarded values cover a literal this scanner already shape-validated as an \
-              ASCII digit run with at most one interior dot: ParseFloatError is unreachable and \
-              ParseIntError can only be overflow, which the message it is replaced by states"
+    reason = "the scanner already validated the float as ASCII digits with one dot"
 )]
 fn tokenize_arithmetic(
     source: &str,
@@ -1204,14 +1216,16 @@ fn tokenize_arithmetic(
                 tokens.push((ArithToken::Float(value), line));
             } else {
                 let literal = &source[start..index];
-                let value = literal.parse::<i64>().map_err(|_| {
-                    ParseError::refused(
-                        line,
-                        Refusal::ArithmeticLiteralOutOfRange {
-                            literal: literal.to_owned(),
-                        },
-                    )
-                })?;
+                let value = arithmetic_integer(literal)
+                    .map_err(|reason| ParseError::refused(line, reason))?
+                    .ok_or_else(|| {
+                        ParseError::refused(
+                            line,
+                            Refusal::ArithmeticLiteralOutOfRange {
+                                literal: literal.to_owned(),
+                            },
+                        )
+                    })?;
                 tokens.push((ArithToken::Integer(value), line));
             }
             continue;
@@ -1227,10 +1241,13 @@ fn tokenize_arithmetic(
                 index += 1;
             }
             if start == index {
-                let refusal = if character == '$' && bytes.get(index) == Some(&b'{') {
-                    Refusal::BracedArithmeticVariable
-                } else {
-                    Refusal::ExpectedArithmeticVariable
+                let refusal = match &bytes[index..] {
+                    [b'#', ..] | [b'{', b'#', b'}', ..] => Refusal::ArithmeticArgumentCount,
+                    [b'?', ..] | [b'{', b'?', b'}', ..] => Refusal::ArithmeticStatus,
+                    [b'{', b'#', ..] => Refusal::ArithmeticLength,
+                    [b'{', ..] => Refusal::BracedArithmeticVariable,
+                    [b'(', next, ..] if *next != b'(' => Refusal::ArithmeticSubstitution,
+                    _ => Refusal::ExpectedArithmeticVariable,
                 };
                 return Err(ParseError::refused(line, refusal));
             }
@@ -2011,13 +2028,18 @@ mod tests {
             ("5++", Refusal::ArithmeticEnded),
             ("1,2", Refusal::ArithmeticComma),
             (
+                "08",
+                Refusal::InvalidOctalInteger {
+                    literal: "08".to_owned(),
+                },
+            ),
+            (
                 "9223372036854775808",
                 Refusal::ArithmeticLiteralOutOfRange {
                     literal: "9223372036854775808".to_owned(),
                 },
             ),
-            ("$", Refusal::ExpectedArithmeticVariable),
-            ("${x} + 1", Refusal::BracedArithmeticVariable),
+            ("$((1))", Refusal::ExpectedArithmeticVariable),
             ("é", Refusal::ArithmeticCharacter { character: 'é' }),
             ("1 2", Refusal::TrailingArithmeticTokens),
             ("1 +", Refusal::ArithmeticEnded),
@@ -2028,6 +2050,50 @@ mod tests {
             &format!("echo $(( {} ))", "1 ".repeat(4_097)),
             Refusal::ArithmeticTokenLimit,
         );
+    }
+
+    #[test]
+    fn arithmetic_refusals_explain_how_to_use_each_value_in_both_forms() {
+        for (bodies, refusal, message) in [
+            (
+                &["RANDOM % ${#a[@]}", "${#m[@]} > 1", "${#s}"][..],
+                Refusal::ArithmeticLength,
+                "arithmetic cannot expand `${#...}`. Save the count or length first, as in `n=${#a[@]}; i=$((RANDOM % n))` for a nonempty array or `n=${#m[@]}; (( n > 1 ))` for a table",
+            ),
+            (
+                &["$# > 1", "${#}"],
+                Refusal::ArithmeticArgumentCount,
+                "arithmetic cannot expand `$#`. Save the argument count first, as in `n=$#; (( n > 1 ))`",
+            ),
+            (
+                &["$? == 0", "${?}"],
+                Refusal::ArithmeticStatus,
+                "arithmetic cannot expand `$?`. Save the status immediately after the command you want to check, as in `status=$?; (( status == 0 ))`",
+            ),
+            (
+                &["$(echo 7) > 1"],
+                Refusal::ArithmeticSubstitution,
+                "arithmetic cannot run a command substitution. Save its numeric output first, as in `n=$(echo 2); (( n > 1 ))`",
+            ),
+            (
+                &["${x} + 1", "${m[key]}"],
+                Refusal::BracedArithmeticVariable,
+                "`${name}` is not supported inside an arithmetic expansion; write `name`, or `n[key]` for one item. One that isn't there counts as 0",
+            ),
+            (
+                &["$"],
+                Refusal::ExpectedArithmeticVariable,
+                "expected a variable name after `$` in an arithmetic expansion",
+            ),
+        ] {
+            for body in bodies {
+                for script in [format!("(( {body} ))"), format!("echo $(( {body} ))")] {
+                    let error = parse(&script).expect_err(&script);
+                    assert_eq!(error, ParseError::refused(1, refusal.clone()), "{script}");
+                    assert_eq!(error.reason(), message, "{script}");
+                }
+            }
+        }
     }
 
     #[test]
