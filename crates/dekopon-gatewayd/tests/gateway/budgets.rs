@@ -18,7 +18,7 @@ async fn boot_budgeted(directory: tempfile::TempDir) -> Fixture {
 
 async fn asked(fixture: &Fixture) -> String {
     let socket = fixture.socket();
-    tokio::task::spawn_blocking(move || ask(&socket, MAPPED_SUBJECT, "what broke?"))
+    tokio::task::spawn_blocking(move || ask(&socket, "what broke?"))
         .await
         .expect("the request completes")
 }

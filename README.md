@@ -47,24 +47,19 @@ With a [release](#install) on your `PATH`, this repository at its tag, Python 3 
 python3 examples/native-readonly/render.py ~/dekopon-try
 ```
 
-One terminal each, in order. The second hides your key:
+One terminal each, in order. The second hides your key; the third writes as Alice in a pretend chat
+and prints `HELLO`:
 
 ```console
 dekopon-brokerd --config ~/dekopon-try/broker.yaml
 echo 'OpenRouter key:' && OPENROUTER_API_KEY="$(read -rs key && printf %s "$key")" dekopon-gatewayd --config ~/dekopon-try/gatewayd.yaml
-nc -U ~/dekopon-try/local.sock
-```
-
-Paste into `nc`, then wait for `HELLO`:
-
-```json
-{"subject": "drn:tel:number::15550000001", "text": "shout hello"}
+dekopon-gatewayd fauxlack post --from alice --in dalice 'shout hello'
 ```
 
 Then this, refused because only `upper` is granted:
 
-```json
-{"subject": "drn:tel:number::15550000001", "text": "run `probe reverse --text hello` and quote what it prints"}
+```console
+dekopon-gatewayd fauxlack post --from alice --in dalice 'run `probe reverse --text hello` and quote what it prints'
 ```
 
 Next, [give it a login](docs/authorization.md#give-one-agent-a-login).
