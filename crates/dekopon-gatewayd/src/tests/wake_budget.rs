@@ -248,7 +248,7 @@ fn a_repeat_that_comes_due_again_in_the_wait_runs_one_late_turn() {
         .remove(0)
         .ticket
         .settle(DeliveryDisposition::OverBudget {
-            wait,
+            until: SystemTime::now() + wait,
             line: WaitLine::Said,
         })
         .unwrap();
@@ -435,4 +435,186 @@ async fn a_reminder_waits_out_a_real_budget_that_refills() {
     assert!(line.contains("It has room again in "), "{line}");
     assert!(request(&models, 0).contains(LATE));
     serving.stop().await;
+}
+
+type Offered = (InboundMessage, Option<crate::wake::DeliveryTicket>);
+
+async fn run_together(room: &Room, offered: Vec<Offered>) {
+    let turns = offered.into_iter().map(|(message, ticket)| {
+        crate::session::run_session_resolving(
+            Arc::clone(&room.runner),
+            journal_route(),
+            message,
+            Arc::clone(&room.chat) as Arc<dyn ChatDriver>,
+            (String::new(), None, ticket),
+            |_, _| Some((journal_route(), String::new())),
+        )
+    });
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        futures_util::future::join_all(turns),
+    )
+    .await
+    .expect("the turns ended");
+}
+
+async fn end_jobs(room: &Room, scripts: &[&str]) -> Vec<Offered> {
+    let mut arrivals = room.runner.jobs.take_arrivals();
+    let mut ended = Vec::new();
+    for script in scripts {
+        room.ends(script);
+        let arrived = tokio::time::timeout(Duration::from_secs(10), arrivals.recv()).await;
+        let Ok(Some(crate::jobs::Arrived::Finished(message, ticket))) = arrived else {
+            panic!("a job ended");
+        };
+        ended.push((message, ticket));
+    }
+    ended
+}
+
+fn due_jobs(store: &WakeStore) -> Vec<Offered> {
+    let due = store.take_due(SystemTime::now()).unwrap().jobs;
+    due.into_iter()
+        .map(|notice| {
+            let crate::wake::JobReport::Finished(job) = notice.report else {
+                panic!("the job ended in this process");
+            };
+            let late = crate::wake::late_note(Some(notice.due), SystemTime::now());
+            (job.message(&late), Some(notice.ticket))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_jobs_refused_in_one_turn_both_keep_waiting_through_a_second_refusal() {
+    let now = || refused(Retry::After(Duration::ZERO));
+    let (room, models) = room_with([now(), now(), Ok(answer("both read"))]);
+    let ended = end_jobs(&room, &["make one", "make two"]).await;
+    run_together(&room, ended).await;
+    let line = |id: u32| {
+        let refusal = refusal(Retry::After(Duration::ZERO));
+        format!("Job {id} ended.\n\n{refusal} I'll look at it then.")
+    };
+    assert_eq!(room.chat.posted(), [line(1), line(2)]);
+    for left in [2, 0] {
+        assert_eq!(room.owed_jobs(), 2);
+        let waiting = due_jobs(&room.store);
+        assert_eq!(waiting.len(), 2);
+        run_together(&room, waiting).await;
+        assert_eq!(room.owed_jobs(), left);
+    }
+    assert_eq!(room.chat.posted(), [line(1), line(2), "both read".into()]);
+    assert_eq!(models.requests(), 3);
+    let read: Vec<_> = models.prompt(2).into_iter().map(|(_, text)| text).collect();
+    let read = read.join("\n");
+    for script in ["make one", "make two"] {
+        assert_eq!(read.matches(script).count(), 1, "{read}");
+    }
+    assert_eq!(read.matches(LATE).count(), 2, "{read}");
+    assert!(room.store.next_at().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_job_that_joins_a_persons_refused_turn_keeps_waiting() {
+    let now = || refused(Retry::After(Duration::ZERO));
+    for waited in [false, true] {
+        let scripted = [now(), now(), Ok(answer("built"))];
+        let (room, models) = room_with(scripted.into_iter().skip(usize::from(!waited)));
+        let mut job = end_jobs(&room, &["make build"]).await;
+        let refusal = refusal(Retry::After(Duration::ZERO)).to_string();
+        let line = format!("Job 1 ended.\n\n{refusal} I'll look at it then.");
+        let mut said = vec![refusal, line];
+        if waited {
+            run_together(&room, job).await;
+            job = due_jobs(&room.store);
+            said.swap(0, 1);
+        }
+        job.insert(0, (wakes::slack_message("hello"), None));
+        run_together(&room, job).await;
+        assert_eq!(room.chat.posted(), said);
+        assert_eq!(room.owed_jobs(), 1);
+        run_together(&room, due_jobs(&room.store)).await;
+        assert_eq!(room.chat.posted().last().unwrap(), "built");
+        assert_eq!(models.requests(), 2 + usize::from(waited));
+        assert_eq!(room.owed_jobs(), 0);
+        assert!(room.store.next_at().is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_too_big_for_the_budget_is_not_run_again_when_the_chat_refuses_its_line() {
+    let too_big = refusal(Retry::Never).for_waiting_work().to_string();
+    let line = format!("Job 1 ended.\n\n{too_big}");
+    for restarted in [false, true] {
+        let (mut room, models) = room_with([refused(Retry::Never), refused(Retry::Never)]);
+        let refusals = if restarted { usize::MAX } else { 1 };
+        room.chat.refusals.store(refusals, Ordering::SeqCst);
+        let ended = end_jobs(&room, &["make build"]).await;
+        run_together(&room, ended).await;
+        assert_eq!(models.requests(), 1);
+        assert!(room.chat.posted().is_empty());
+        assert_eq!(room.owed_jobs(), 1);
+        if restarted {
+            let directory = room.into_directory();
+            let broker = socket(directory.path());
+            room = self::room(broker, directory, &models);
+        } else {
+            let runner = Arc::get_mut(&mut room.runner).unwrap();
+            runner.jobs = Arc::new(
+                crate::jobs::Jobs::new(4, Arc::clone(&runner.thread_owner))
+                    .with_ended_jobs(Arc::clone(&room.store)),
+            );
+        }
+        let serving = room.serve().await;
+        room.posted_once_and_settled(&[&line]).await;
+        assert_eq!(models.requests(), 1);
+        assert_eq!(room.owed_jobs(), 0);
+        serving.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_in_a_turn_too_big_for_the_budget_is_read_in_a_turn_of_its_own() {
+    let (room, models) = room_with([refused(Retry::Never), Ok(answer("built"))]);
+    let mut offered = end_jobs(&room, &["make build"]).await;
+    offered.insert(0, (wakes::slack_message("a very long message"), None));
+    run_together(&room, offered).await;
+    let too_big = refusal(Retry::Never).to_string();
+    assert_eq!(room.chat.posted(), [too_big.as_str()]);
+    tokio::time::sleep(SOON * 2).await;
+    run_together(&room, due_jobs(&room.store)).await;
+    assert_eq!(room.chat.posted(), [too_big.as_str(), "built"]);
+    assert_eq!(models.requests(), 2);
+    assert_eq!(room.owed_jobs(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_shorter_than_the_delay_after_a_failed_offer_ends_when_the_budget_resets() {
+    let wait = Duration::from_secs(5);
+    let short = || refused(Retry::After(wait));
+    for is_job in [false, true] {
+        let (mut room, _models) = room_with([short(), short()]);
+        let store = WakeStore::in_memory(crate::config::WakeBounds::default());
+        assert!(store.reoffer_after() > wait);
+        let runner = Arc::get_mut(&mut room.runner).unwrap();
+        runner.wakes = Some(Arc::clone(&store));
+        runner.jobs = Arc::new(
+            crate::jobs::Jobs::new(4, Arc::clone(&runner.thread_owner))
+                .with_ended_jobs(Arc::clone(&store)),
+        );
+        let offered = if is_job {
+            end_jobs(&room, &["make one", "make two"]).await
+        } else {
+            once(&store, anchor(), "call mom", Room::past());
+            let delivery = store.take_due(SystemTime::now()).unwrap().fired.remove(0);
+            vec![(delivery.fired.into_inbound(), Some(delivery.ticket))]
+        };
+        let (before, count) = (SystemTime::now(), offered.len());
+        run_together(&room, offered).await;
+        assert_eq!(room.chat.posted().len(), count);
+        let next = store.next_at().unwrap();
+        assert!(next >= before + wait && next <= SystemTime::now() + wait);
+        let due = store.take_due(SystemTime::now() + wait).unwrap();
+        assert_eq!(due.fired.len() + due.jobs.len(), count);
+    }
 }

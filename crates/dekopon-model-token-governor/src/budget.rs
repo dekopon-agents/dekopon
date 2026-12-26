@@ -230,28 +230,21 @@ impl Refusal {
 
     fn render(&self, formatter: &mut fmt::Formatter<'_>, voice: Voice<'_>) -> fmt::Result {
         let window = WindowName(self.meter);
-        let (subject, has, its, whole, item) = match voice {
-            Voice::First | Voice::Waiting => (
-                "I'm".to_owned(),
-                "I've".to_owned(),
-                "my",
-                "my".to_owned(),
-                match voice {
-                    Voice::Waiting => "work",
-                    Voice::First | Voice::Third(_) => "message",
-                },
-            ),
+        let (subject, has, its, whole) = match voice {
+            Voice::First | Voice::Waiting => {
+                ("I'm".to_owned(), "I've".to_owned(), "my", "my".to_owned())
+            }
             Voice::Third(agent) => (
                 format!("The agent {agent} is"),
                 format!("The agent {agent} has"),
                 "its",
                 format!("the agent {agent}'s"),
-                "request",
             ),
         };
-        let again = match voice {
-            Voice::First | Voice::Third(_) => "Try again",
-            Voice::Waiting => "It has room again",
+        let (item, again) = match voice {
+            Voice::First => ("message", "Try again"),
+            Voice::Waiting => ("work", "It has room again"),
+            Voice::Third(_) => ("request", "Try again"),
         };
         match self.retry {
             Retry::Never => write!(

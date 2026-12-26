@@ -2232,6 +2232,7 @@ async fn opening_notes_extend_the_wire_history_across_failures_restart_and_failo
             id: dekopon_process::JobId::new(1),
             agent: route.agent.clone(),
             ended: SystemTime::now(),
+            owed: crate::wake::Owed::Turn,
         };
         let api = serve_http(|_, _, body| {
             let response = if body.contains("unsent draft") {
@@ -2518,6 +2519,7 @@ async fn a_granted_thread_reader_keeps_the_openrouter_request_prefix() {
                     id: dekopon_process::JobId::new(1),
                     agent: route.agent.clone(),
                     ended: SystemTime::now(),
+                    owed: crate::wake::Owed::Turn,
                 }
             } else {
                 MessageId::Native(id.into())
@@ -6696,6 +6698,7 @@ async fn a_job_that_waited_for_the_budget_is_answered_and_recorded_once_in_a_sha
                 report: crate::wake::JobReport::Finished(job),
                 due,
                 ticket,
+                ..
             } = store.take_due(SystemTime::now()).unwrap().jobs.remove(0)
             else {
                 panic!("the job ended in this process");

@@ -168,6 +168,7 @@ fn job_result(place: &Conversation) -> InboundMessage {
         id: dekopon_process::JobId::new(1),
         agent: "reviewer".parse().unwrap(),
         ended: std::time::SystemTime::now(),
+        owed: crate::wake::Owed::Turn,
     };
     message
 }

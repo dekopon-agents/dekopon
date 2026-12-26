@@ -668,7 +668,7 @@ fn news_that_joins_a_late_turn_keeps_the_gateways_note_about_the_wait() {
     let wait = Duration::from_secs(3600);
     ticket
         .settle(DeliveryDisposition::OverBudget {
-            wait,
+            until: SystemTime::now() + wait,
             line: WaitLine::Said,
         })
         .unwrap();

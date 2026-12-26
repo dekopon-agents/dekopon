@@ -877,6 +877,7 @@ struct EndedJob {
     key: ConversationKey,
     report: JobReport,
     due: CameDue,
+    owes: Owed,
     offer: Offer,
     _owed: Option<local::Owed>,
 }
@@ -884,6 +885,14 @@ struct EndedJob {
 impl EndedJob {
     fn id(&self) -> JobId {
         self.report.id()
+    }
+
+    fn row(&self) -> JobRow {
+        JobRow {
+            due: Some(self.due),
+            owed: self.owes.clone(),
+            ..self.report.row()
+        }
     }
 
     fn withdrawn(&self) -> bool {
@@ -967,6 +976,7 @@ impl WakeStore {
                         waited: None,
                     },
                 }),
+                owes: row.owed.clone(),
                 report: JobReport::Restored(Box::new(row.into())),
                 offer: Offer::InFlight,
                 _owed: None,
@@ -1034,6 +1044,7 @@ impl WakeStore {
         JobNotice {
             report: job.report.clone(),
             due: job.due,
+            owed: job.owes.clone(),
             ticket: DeliveryTicket::issue(
                 job.key.clone(),
                 Delivered::Job(job.id()),
@@ -1047,6 +1058,7 @@ impl WakeStore {
             key: job.key(),
             _owed: job.anchor().owe(),
             due: CameDue::at(job.ended()),
+            owes: Owed::Turn,
             report: JobReport::Finished(Box::new(job)),
             offer: Offer::InFlight,
         };
@@ -1558,23 +1570,28 @@ impl WakeStore {
                 return Ok(None);
             }
             DeliveryDisposition::Unposted(text) => {
-                let saved = match delivered {
-                    Delivered::Wake(id) => self.owe_post(id, text),
-                    Delivered::Job(_) => Ok(()),
-                };
+                let owed = Owed::Post(text);
+                let saved = self.amend(
+                    delivered,
+                    |pending| pending.owed = owed.clone(),
+                    |job| job.owes = owed.clone(),
+                );
                 self.reoffer(delivered, now);
                 return saved.map(|()| None);
             }
-            DeliveryDisposition::OverBudget { wait, line } => {
-                let saved = self.wait_for_budget(delivered, line, now);
-                let soon = self.reoffer_after();
-                self.offer_at(
+            DeliveryDisposition::OverBudget { until, line } => {
+                let saved = self.amend(
                     delivered,
-                    now + match line {
-                        WaitLine::Owed => soon,
-                        WaitLine::Said => wait.max(soon),
+                    |pending| {
+                        let due = pending.due.get_or_insert(CameDue::at(now));
+                        due.waited = Some(line);
                     },
+                    |job| job.due.waited = Some(line),
                 );
+                match line {
+                    WaitLine::Owed => self.reoffer(delivered, now),
+                    WaitLine::Said => self.offer_at(delivered, until),
+                }
                 return saved.map(|()| None);
             }
         };
@@ -1607,25 +1624,6 @@ impl WakeStore {
         }
     }
 
-    // A failed save still leaves the text owed here, so this process never runs the turn again.
-    fn owe_post(&self, id: WakeId, text: String) -> Result<(), StoreFailed> {
-        let mut state = self.state.lock();
-        let Some(wake) = state.wakes.iter_mut().find(|wake| wake.id == id) else {
-            return Ok(());
-        };
-        let before = wake.clone();
-        if let Some(pending) = &mut wake.pending {
-            pending.delivery.owed = Owed::Post(text);
-        }
-        match &self.durable {
-            Some(store) => store.commit(changes(
-                std::slice::from_ref(&before),
-                std::slice::from_ref(wake),
-            )),
-            None => Ok(()),
-        }
-    }
-
     pub(super) fn promised(&self, delivered: Delivered) -> Option<(Promised, Option<WaitLine>)> {
         let state = self.state.lock();
         match delivered {
@@ -1649,12 +1647,12 @@ impl WakeStore {
         }
     }
 
-    // As with an owed text, a failed save still leaves the wait known to this process.
-    fn wait_for_budget(
+    // A failed save still leaves the change known here, so this process never repeats a turn or a line.
+    fn amend(
         &self,
         delivered: Delivered,
-        line: WaitLine,
-        now: SystemTime,
+        pending: impl FnOnce(&mut PendingDelivery),
+        ended: impl FnOnce(&mut EndedJob),
     ) -> Result<(), StoreFailed> {
         let mut state = self.state.lock();
         let changed = match delivered {
@@ -1663,9 +1661,8 @@ impl WakeStore {
                     return Ok(());
                 };
                 let before = wake.clone();
-                if let Some(pending) = &mut wake.pending {
-                    let due = pending.delivery.due.get_or_insert(CameDue::at(now));
-                    due.waited = Some(line);
+                if let Some(held) = &mut wake.pending {
+                    pending(&mut held.delivery);
                 }
                 changes(std::slice::from_ref(&before), std::slice::from_ref(wake))
             }
@@ -1673,15 +1670,11 @@ impl WakeStore {
                 let Some(job) = state.jobs.iter_mut().find(|job| job.id() == id) else {
                     return Ok(());
                 };
-                job.due.waited = Some(line);
+                ended(job);
                 if !job.report.durable() {
                     return Ok(());
                 }
-                let row = JobRow {
-                    due: Some(job.due),
-                    ..job.report.row()
-                };
-                vec![(job.key.clone(), Change::JobStarted(row))]
+                vec![(job.key.clone(), Change::JobStarted(job.row()))]
             }
         };
         match &self.durable {

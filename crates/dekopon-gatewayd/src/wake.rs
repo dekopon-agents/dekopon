@@ -311,6 +311,7 @@ impl Anchor {
                 agent: self.agent.clone(),
                 ended: std::time::SystemTime::now(),
                 withdrawn: dekopon_process::CancelSignal::never(),
+                owed: Owed::Turn,
             },
             text,
             job,

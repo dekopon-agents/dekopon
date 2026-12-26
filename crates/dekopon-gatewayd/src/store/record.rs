@@ -320,6 +320,8 @@ pub(crate) struct JobRow {
     pub(crate) phase: JobPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) due: Option<CameDue>,
+    #[serde(default, skip_serializing_if = "Owed::is_turn")]
+    pub(crate) owed: Owed,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

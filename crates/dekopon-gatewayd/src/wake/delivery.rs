@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::{sync::Arc, time::SystemTime};
 
 use dekopon_agent::wake::WakeId;
 use dekopon_concurrency::Mutex;
@@ -13,7 +10,7 @@ use crate::{
     collection::Dispositions,
     jobs::{FinishedJob, Withdrawal},
     pr_subscription::Words,
-    store::{CameDue, ConversationKey, JobRow, StoreFailed, WaitLine},
+    store::{CameDue, ConversationKey, JobRow, Owed, StoreFailed, WaitLine},
     transport::CancelRequest,
 };
 
@@ -144,6 +141,7 @@ pub(crate) struct Delivery {
 pub(crate) struct JobNotice {
     pub(crate) report: JobReport,
     pub(crate) due: CameDue,
+    pub(crate) owed: Owed,
     pub(crate) ticket: DeliveryTicket,
 }
 
@@ -220,7 +218,7 @@ pub(crate) enum DeliveryDisposition {
     Rejected,
     // Running this turn again could repeat its work or pay for its answers twice, so only this text is owed.
     Unposted(String),
-    OverBudget { wait: Duration, line: WaitLine },
+    OverBudget { until: SystemTime, line: WaitLine },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -311,6 +309,20 @@ impl DeliveryTicket {
             None => Ok(None),
         }
     }
+
+    pub(crate) async fn promised(&self) -> Option<(Promised, Option<WaitLine>)> {
+        let (store, delivered) = (Arc::clone(self.store.as_ref()?), self.delivered);
+        match dekopon_concurrency::offload(move || store.promised(delivered)).await {
+            Ok(promised) => promised,
+            Err(error) => {
+                dekopon_core::warn_event!(
+                    event: "gateway_wake_unread",
+                    class: dekopon_core::TaskOutcome::from(error).category()
+                );
+                None
+            }
+        }
+    }
 }
 
 impl Drop for DeliveryTicket {
@@ -325,21 +337,6 @@ impl Dispositions {
     pub(crate) fn with_delivery(mut self, ticket: Option<DeliveryTicket>) -> Self {
         self.deliveries.extend(ticket);
         self
-    }
-
-    pub(crate) async fn promised(&self) -> Option<(Promised, Option<WaitLine>)> {
-        let ticket = self.deliveries.first()?;
-        let (store, delivered) = (Arc::clone(ticket.store.as_ref()?), ticket.delivered);
-        match dekopon_concurrency::offload(move || store.promised(delivered)).await {
-            Ok(promised) => promised,
-            Err(error) => {
-                dekopon_core::warn_event!(
-                    event: "gateway_wake_unread",
-                    class: dekopon_core::TaskOutcome::from(error).category()
-                );
-                None
-            }
-        }
     }
 
     pub(crate) async fn settle(&mut self, disposition: DeliveryDisposition) -> Vec<String> {

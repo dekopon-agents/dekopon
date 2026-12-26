@@ -1647,6 +1647,7 @@ impl FinishedJob {
             deadline_ms: crate::store::millis(self.ended),
             phase: crate::store::JobPhase::Ended,
             due: None,
+            owed: crate::store::Owed::Turn,
         }
     }
 
@@ -2240,6 +2241,7 @@ impl JobControl for JobContext {
                 deadline_ms: crate::store::millis(std::time::SystemTime::now() + tree.remaining()),
                 phase: crate::store::JobPhase::Running,
                 due: None,
+                owed: crate::store::Owed::Turn,
             })
         });
         tracing::info!(name: "job.started", target: "job", {
