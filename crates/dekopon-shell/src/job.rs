@@ -80,8 +80,9 @@ pub(crate) enum Channels<T> {
     Separate { stdout: Box<T>, stderr: Box<T> },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) enum JobRouting {
+    #[default]
     Combined,
     Separate,
 }
@@ -591,6 +592,7 @@ pub(crate) type Waited = (JobId, Collection);
 
 #[derive(Default)]
 pub(crate) struct ScriptJobs {
+    pub(crate) routing: JobRouting,
     pub(crate) local: Arc<LocalJobs>,
     pub(crate) last: Option<JobId>,
     pub(crate) targets: BTreeMap<JobId, Started>,

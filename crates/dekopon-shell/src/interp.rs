@@ -652,7 +652,7 @@ struct StderrCapture {
 #[derive(Debug)]
 enum Flush {
     OnClose,
-    WithStdout,
+    WithStdout { depth: usize },
 }
 
 #[derive(Debug)]
@@ -905,6 +905,7 @@ pub(crate) enum CopyError {
 }
 
 pub(crate) struct JobCopy {
+    routing: JobRouting,
     script: Arc<Script>,
     statement: Arc<Statement>,
     scope: JobScope,
@@ -932,6 +933,7 @@ impl JobCopy {
             return Err(CopyError::Command);
         };
         Ok(Self {
+            routing: part.routing,
             scope: JobScope {
                 functions,
                 variables: variables.read()?,
@@ -960,7 +962,7 @@ pub(crate) struct JobRan {
 
 enum Execution {
     Root,
-    Foreground(nesting::Nesting, Arc<LocalJobs>, JobRouting),
+    Foreground(nesting::Nesting, Arc<LocalJobs>),
 }
 
 fn evaluate_job(
@@ -971,6 +973,7 @@ fn evaluate_job(
     execution: Execution,
 ) -> (JobRan, Option<LimitExceeded>) {
     let JobCopy {
+        routing,
         script,
         statement,
         scope,
@@ -983,10 +986,10 @@ fn evaluate_job(
             Arc::default(),
             budget.job_output(progress),
         ),
-        Execution::Foreground(depth, local, routing) => (
+        Execution::Foreground(depth, local) => (
             depth.fork(),
             Arc::clone(local),
-            OutputBuffer::for_job(progress, *routing),
+            OutputBuffer::for_job(progress, routing),
         ),
     };
     let Variables {
@@ -1027,6 +1030,7 @@ fn evaluate_job(
         last_status,
         last_substitution_status: ExitCode::SUCCESS,
         jobs: ScriptJobs {
+            routing,
             local,
             ..Default::default()
         },
@@ -1277,6 +1281,26 @@ impl<'a> Evaluator<'a> {
         StderrCapture::new(&self.limits, &self.budget, destination)
     }
 
+    fn redirect_stderr(&mut self, stdout: &Sink, stderr: &Sink) -> bool {
+        if *stderr == Sink::Diagnostics {
+            return false;
+        }
+        let mut capture = self.capture_stderr(stderr);
+        if stdout == stderr {
+            capture.flush = match Destination::resolve(self, stdout, OutputMode::Value) {
+                Destination::Terminal
+                | Destination::Buffer(..)
+                | Destination::Pipe
+                | Destination::Capture => Flush::WithStdout {
+                    depth: self.captures.len(),
+                },
+                Destination::Discard | Destination::Diagnostics => Flush::OnClose,
+            };
+        }
+        self.stderr_capture.push(capture);
+        true
+    }
+
     fn output_discarded(&self) -> bool {
         self.discard_capture_depth
             .is_some_and(|depth| self.captures.len() <= depth)
@@ -1289,8 +1313,13 @@ impl<'a> Evaluator<'a> {
 
     fn emit(&mut self, result: CommandResult) -> Result<(), FatalError> {
         self.emit_to(result, &Sink::Value)?;
+        self.flush_shared_stderr()
+    }
+
+    fn flush_shared_stderr(&mut self) -> Result<(), FatalError> {
         if let Some(capture) = self.stderr_capture.last_mut()
-            && let Flush::WithStdout = capture.flush
+            && let Flush::WithStdout { depth } = capture.flush
+            && depth == self.captures.len()
             && !capture.held.is_empty()
         {
             let output = StageOut::at(capture.destination.clone());
@@ -2355,6 +2384,7 @@ impl<'a> Evaluator<'a> {
         routing: JobRouting,
     ) -> Result<(JobId, Option<LimitExceeded>), JobRefusal> {
         let job = JobCopy {
+            routing,
             script: Arc::clone(&self.script),
             statement: Arc::clone(&background.statement),
             scope: self.scope(),
@@ -2365,7 +2395,7 @@ impl<'a> Evaluator<'a> {
             crate::JobProgress::for_job(self.budget.tree(), &self.limits),
             self.invoker,
             &self.budget,
-            Execution::Foreground(self.nesting.fork(), Arc::clone(&self.jobs.local), routing),
+            Execution::Foreground(self.nesting.fork(), Arc::clone(&self.jobs.local)),
         );
         if let Some(stored) = ran.files {
             files.get_or_init(|| stored);
@@ -2429,9 +2459,10 @@ impl<'a> Evaluator<'a> {
         let stdout = Destination::for_job(self, &Sink::Value);
         let stderr = Destination::for_job(self, &Sink::Diagnostics);
         if self.stdout.is_none() && self.jobs.at_join.is_none() {
-            return JobDestinations::Combined(stdout);
-        }
-        if stdout.reaches_a_pipe() || stderr.reaches_a_pipe() {
+            if self.jobs.routing == JobRouting::Combined {
+                return JobDestinations::Combined(stdout);
+            }
+        } else if stdout.reaches_a_pipe() || stderr.reaches_a_pipe() {
             let held = held_streams(statement);
             if !held.contains(&Sink::Value) {
                 if !held.contains(&Sink::Diagnostics) && stderr.reaches_a_pipe() {
@@ -2721,20 +2752,7 @@ impl<'a> Evaluator<'a> {
         if let Err(failure) = self.open_buffers(&[&stdout, &stderr]) {
             return self.failed(failure);
         }
-        let capturing = stderr != Sink::Diagnostics;
-        if capturing {
-            let mut capture = self.capture_stderr(&stderr);
-            if stdout == stderr {
-                capture.flush = match Destination::resolve(self, &stdout, OutputMode::Value) {
-                    Destination::Terminal | Destination::Buffer(..) => Flush::WithStdout,
-                    Destination::Discard
-                    | Destination::Diagnostics
-                    | Destination::Capture
-                    | Destination::Pipe => Flush::OnClose,
-                };
-            }
-            self.stderr_capture.push(capture);
-        }
+        let capturing = self.redirect_stderr(&stdout, &stderr);
         let previous_buffer = match &stdout {
             Sink::Buffer { name, .. } => self
                 .active_buffer
@@ -2902,10 +2920,7 @@ impl<'a> Evaluator<'a> {
             return Ok(Executed::Result(CommandResult::status(substitution_status)));
         }
 
-        let capturing = stderr != Sink::Diagnostics;
-        if capturing {
-            self.stderr_capture.push(self.capture_stderr(&stderr));
-        }
+        let capturing = self.redirect_stderr(&stdout, &stderr);
         let redirected = self.stdout_redirected;
         self.stdout_redirected |= stdout != Sink::Value;
         let active_buffer = (stdout != Sink::Value)
@@ -5058,6 +5073,7 @@ impl<'a> Evaluator<'a> {
         self.status_origin = origin;
         let (flow, captured) = nested?;
         flow.map_err(CommandFailure::Fatal)?;
+        self.flush_shared_stderr().map_err(CommandFailure::Fatal)?;
 
         let mut text = captured_text(captured);
         text.truncate(text.trim_end_matches('\n').len());

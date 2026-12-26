@@ -140,17 +140,19 @@ impl Destination {
     pub(super) fn for_job(evaluator: &Evaluator<'_>, sink: &Sink) -> Self {
         let destination = Self::resolve(evaluator, sink, OutputMode::Value);
         match destination {
-            Self::Diagnostics => evaluator
-                .stderr_capture
-                .last()
-                .map_or(Self::Terminal, |capture| capture.destination.clone()),
+            Self::Diagnostics => evaluator.stderr_capture.last().map_or_else(
+                || match evaluator.jobs.routing {
+                    JobRouting::Combined => Self::Terminal,
+                    JobRouting::Separate => Self::Diagnostics,
+                },
+                |capture| capture.destination.clone(),
+            ),
             Self::Discard | Self::Buffer(..) | Self::Pipe | Self::Capture | Self::Terminal => {
                 destination
             }
         }
     }
 
-    // A job's `Diagnostics` is the pipe of a stage around this one.
     pub(super) fn reaches_a_pipe(&self) -> bool {
         match self {
             Self::Pipe | Self::Diagnostics => true,
@@ -356,6 +358,15 @@ impl StageOut {
                 .find(|capture| capture.destination == self.destination)
         {
             capture.push_bytes(text.as_bytes());
+            if let Destination::Buffer(name, _) = &self.destination {
+                evaluator.flush_buffer_diagnostics(name);
+            }
+            return Ok(());
+        }
+        if self.destination == Destination::Diagnostics {
+            evaluator
+                .output
+                .write(OutputStream::Stderr, text.as_bytes());
             return Ok(());
         }
         if !text.is_empty() {

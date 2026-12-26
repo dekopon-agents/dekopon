@@ -4343,18 +4343,68 @@ fn a_job_can_copy_stdout_before_redirecting_it_to_a_file() {
         ("2>&1", "", "pipe: out\npipe: err\npipe: last"),
     ] {
         let script = format!("{{ {job} {redirect} & wait; }} | sed 's/^/pipe: /'; wait 1{after}");
-        check_pipeline_jobs(&script, expected);
-        let outcome = run(&script);
-        assert_eq!(
-            without_job_lines(&outcome),
-            expected,
-            "no slots: {outcome:?}"
-        );
+        check_pipeline_with_and_without_slots(&script, expected);
     }
     check_pipeline_jobs(
         &format!("{{ {job} & }} 2>&1 | sed 's/^/pipe: /'"),
         "pipe: [1]\npipe: out\npipe: err\npipe: last",
     );
+}
+
+fn check_pipeline_with_and_without_slots(script: &str, expected: &str) {
+    check_pipeline_jobs(script, expected);
+    let outcome = run(script);
+    assert_eq!(
+        without_job_lines(&outcome),
+        expected,
+        "no slots: {script}: {outcome:?}"
+    );
+}
+
+#[test]
+fn a_pipeline_job_waits_for_child_streams_separately() {
+    check_pipeline_with_and_without_slots("{ { cat missing & wait; } & } 2>/dev/null | wc -l", "0");
+    check_pipeline_with_and_without_slots(
+        "echo A > a; f() { for v in a missing; do cat $v & done; wait; }; for u in 1 2; do f & done 2>/dev/null | wc -l",
+        "2",
+    );
+    check_pipeline_with_and_without_slots(
+        "{ { { echo out; echo err >&2; } & wait 2>/dev/null; wait; } & wait; } | sed 's/^/pipe: /'",
+        "pipe: out\nerr",
+    );
+}
+
+#[test]
+fn a_pipeline_job_merges_function_and_inner_pipe_writes_in_order() {
+    let body = "echo first; echo err >&2; echo last;";
+    for (job, read) in [
+        ("f 2>&1".to_owned(), ""),
+        ("f >log 2>&1".to_owned(), "; cat log"),
+        (r#"echo "$(f 2>&1)""#.to_owned(), ""),
+        (
+            r#"echo "$({ echo first; echo "l$(echo err >&2; echo ast)"; } 2>&1)""#.to_owned(),
+            "",
+        ),
+        (format!("{{ {body} }} 2>&1 | cat"), ""),
+        (format!("for n in 1; do {body} done 2>&1 | cat"), ""),
+    ] {
+        check_pipeline_with_and_without_slots(
+            &format!("f() {{ {body} }}; {{ {job} & wait; }} 2>/dev/null | cat{read}"),
+            "first\nerr\nlast",
+        );
+    }
+}
+
+#[test]
+fn a_pipeline_job_flushes_the_stages_error_file_at_wait() {
+    for (redirect, prefix) in [("2>log", ""), ("2>>log", "old\n")] {
+        check_pipeline_with_and_without_slots(
+            &format!(
+                "echo old >log; {{ echo before >&2; {{ echo out; echo err >&2; }} & wait; cat log; echo end >&2; }} {redirect} | cat; echo after; cat log"
+            ),
+            &format!("out\n{prefix}before\nerr\nafter\n{prefix}before\nerr\nend"),
+        );
+    }
 }
 
 #[test]
