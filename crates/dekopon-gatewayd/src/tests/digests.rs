@@ -326,6 +326,7 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
     );
     let mut message = subscriptions::subscription_wake();
     message.message_id = MessageId::Wake {
+        due: std::time::SystemTime::now(),
         id: WakeId(1),
         notice: "digest".into(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
@@ -367,6 +368,7 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     let mut message = subscriptions::subscription_wake();
     let thread = message.conversation.thread.clone().unwrap();
     message.message_id = MessageId::Wake {
+        due: std::time::SystemTime::now(),
         id: WakeId(1),
         notice: "digest".into(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
@@ -421,6 +423,7 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
     );
     let mut message = subscriptions::subscription_wake();
     message.message_id = MessageId::Wake {
+        due: std::time::SystemTime::now(),
         id: WakeId(1),
         notice: "digest".into(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),

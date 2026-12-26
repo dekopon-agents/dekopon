@@ -1386,7 +1386,7 @@ async fn a_channel_reminder_whose_work_went_unreported_says_so_under_its_note() 
     route.limits.max_steps = 2;
     route.follow = true;
     let reminder = channel_anchor().inbound(
-        WakeId(1),
+        (WakeId(1), SystemTime::now()),
         "standup".to_owned(),
         ("standup".to_owned(), crate::wake::Owed::Turn),
         crate::wake::WakeOrigin::Scheduled,

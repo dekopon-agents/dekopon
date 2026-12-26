@@ -106,6 +106,7 @@ async fn an_owned_slack_dm_uses_the_saved_progress_detail_and_the_authored_reset
 
 fn as_wake(message: &mut InboundMessage) {
     message.message_id = MessageId::Wake {
+        due: std::time::SystemTime::now(),
         id: dekopon_agent::wake::WakeId(1),
         notice: "scheduled".into(),
         origin: crate::wake::WakeOrigin::Scheduled,

@@ -10,6 +10,7 @@ use dekopon_agent::wake::{
     CancelledWake, ListedWake, Subscribed, SubscriptionSummary, WakeId, WakeRefusal, WakeSummary,
     WatchSummary,
 };
+use dekopon_broker_protocol::ConversationKind;
 use dekopon_core::github::PullRequestRef;
 use dekopon_core::{AttestedSubject, PrincipalKind};
 use dekopon_process::{CancelHandle, CancelSignal, JobId};
@@ -488,7 +489,11 @@ impl Wake {
     }
 
     fn from_row(row: WakeRow, offer: Offer) -> Option<Self> {
-        let anchor = Anchor::restored(row.anchor)?;
+        let room = super::SlackRoom::stored(&row.anchor);
+        let anchor = Anchor {
+            room,
+            ..Anchor::restored(row.anchor)?
+        };
         let space = anchor.subject().principal_kind() == PrincipalKind::Space;
         let run_as = space.then_some(RunAs::Space);
         let watch = |watch: WatchRow, purpose: WatchPurpose| WakeKind::Watch {
@@ -626,6 +631,11 @@ impl Anchor {
             level: self
                 .level
                 .filter(|level| *level == dekopon_broker_protocol::ConversationLevel::Channel),
+            private_channel: self.room.is_recorded()
+                && match self.conversation.kind {
+                    ConversationKind::Channel | ConversationKind::Thread => true,
+                    ConversationKind::DirectMessage | ConversationKind::GroupDirectMessage => false,
+                },
         }
     }
 
@@ -677,9 +687,10 @@ impl Fired {
             ),
             WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription => self.text,
         };
+        let now = SystemTime::now();
         self.anchor.inbound(
-            self.id,
-            late_note(self.due, SystemTime::now()) + &text,
+            (self.id, self.due.map_or(now, CameDue::time)),
+            late_note(self.due, now) + &text,
             (self.notice, self.owed),
             self.origin,
             self.turn,
@@ -1769,6 +1780,10 @@ impl CameDue {
             at_ms: millis(at),
             waited: None,
         }
+    }
+
+    pub(crate) fn time(self) -> SystemTime {
+        at(self.at_ms)
     }
 }
 

@@ -2381,6 +2381,7 @@ async fn a_digests_job_reads_only_lasts_across_its_steps_and_ends_with_its_turn(
     let mut notices = runner.jobs.take_notices();
     let mut inbound = message("digest");
     inbound.message_id = MessageId::Wake {
+        due: std::time::SystemTime::now(),
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
