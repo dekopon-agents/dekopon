@@ -79,7 +79,7 @@ impl CallBudget {
 
     pub fn charge(&self) -> Result<(), LimitExceeded> {
         self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(1).filter(|next| *next <= self.maximum)
             })
             .map(|_| ())
@@ -218,7 +218,7 @@ impl Allowance {
         loop {
             let taken = self
                 .used
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                     used.checked_add(amount)
                         .filter(|next| *next <= self.maximum)
                 });
@@ -245,7 +245,7 @@ impl Allowance {
             (free >= short).then(|| free.min(short.max(batch)))
         };
         self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 granted(used).map(|granted| used.saturating_add(granted))
             })
             .ok()

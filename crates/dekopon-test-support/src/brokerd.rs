@@ -32,7 +32,7 @@ fn supplied(path: OsString) -> Result<PathBuf, String> {
 fn build() -> Result<PathBuf, String> {
     let executable = env::current_exe().expect("locate the test executable");
     let (target_dir, triple) = layout(&executable, COMPILATION_TARGET)
-        .expect("Cargo test executable is in the target directory's [triple/]profile/deps");
+        .expect("Cargo test executable is in the target directory's [triple/]profile/build/package/hash/out");
     let cargo = env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
 
     // Cargo releases the build lock before running test executables.
@@ -88,7 +88,10 @@ const COMPILATION_TARGET: &str = env!("DEKOPON_TEST_SUPPORT_TARGET");
 fn layout<'a>(executable: &'a Path, target: &str) -> Option<(&'a Path, Option<&'a OsStr>)> {
     let above_profile = executable
         .parent()
-        .filter(|dir| dir.ends_with("deps"))?
+        .filter(|dir| dir.ends_with("out"))?
+        .ancestors()
+        .nth(3)
+        .filter(|dir| dir.ends_with("build"))?
         .parent()?
         .parent()?;
     match above_profile.file_name().filter(|name| *name == target) {
@@ -121,7 +124,7 @@ mod tests {
 
     #[test]
     fn a_host_build_uses_the_directory_above_the_profile_as_the_target_root() {
-        let executable = Path::new("/work/target/debug/deps/broker-0123");
+        let executable = Path::new("/work/target/debug/build/dekopon-tui/0123/out/broker-0123");
         assert_eq!(
             layout(executable, TRIPLE),
             Some((Path::new("/work/target"), None))
@@ -130,7 +133,9 @@ mod tests {
 
     #[test]
     fn a_configured_target_build_passes_its_triple_and_the_root_above_it() {
-        let executable = Path::new("/work/target/x86_64-unknown-linux-gnu/debug/deps/broker-0123");
+        let executable = Path::new(
+            "/work/target/x86_64-unknown-linux-gnu/debug/build/dekopon-tui/0123/out/broker-0123",
+        );
         assert_eq!(
             layout(executable, TRIPLE),
             Some((Path::new("/work/target"), Some(OsStr::new(TRIPLE))))
@@ -144,7 +149,9 @@ mod tests {
 
     #[test]
     fn a_host_target_root_named_for_another_architecture_stays_the_host_root() {
-        let executable = Path::new("/work/aarch64-unknown-linux-gnu/debug/deps/broker-0123");
+        let executable = Path::new(
+            "/work/aarch64-unknown-linux-gnu/debug/build/dekopon-tui/0123/out/broker-0123",
+        );
         assert_eq!(
             layout(executable, TRIPLE),
             Some((Path::new("/work/aarch64-unknown-linux-gnu"), None))

@@ -5,7 +5,6 @@ use clap::{
     error::{ContextKind, ContextValue, ErrorKind},
 };
 
-#[must_use]
 pub fn render_cli_error(error: clap::Error, mut command: Command) -> ExitCode {
     command.build();
     if matches!(

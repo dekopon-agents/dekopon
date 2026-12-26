@@ -290,7 +290,7 @@ impl ProgressSink for ProgressAdapter {
             && text.checklist().is_none()
             && self
                 .notes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                     (count < MAX_NOTES_PER_SESSION).then_some(count + 1)
                 })
                 .is_err()

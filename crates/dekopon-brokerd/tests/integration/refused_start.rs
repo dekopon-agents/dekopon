@@ -1,13 +1,16 @@
 #![allow(clippy::unwrap_used)]
 
-use std::{fs, io::Read as _, net::TcpListener, process::Output, time::Duration};
+use std::{
+    fs, io::Read as _, net::TcpListener, os::unix::fs::PermissionsExt as _, process::Output,
+    time::Duration,
+};
 
 use dekopon_test_support::LoopbackServer;
 use serde_json::{Value, json};
 
 use crate::env_file::{
     broker, config_document, finished, finished_within, output_text, private_directory,
-    write_config,
+    write_config, write_owner_only,
 };
 
 const ABSENT: &str = "cli-probe.absent";
@@ -129,6 +132,40 @@ fn settings_that_do_not_parse_are_refused_in_the_log_and_sent_nowhere() {
         cause
     );
     assert_eq!(collector.stop().len(), 0, "{cause}");
+}
+
+#[tokio::test]
+async fn a_start_refused_for_undecodable_settings_never_shows_their_bytes() {
+    let sentinel = "Bearer-config-redaction-sentinel-7b4e926a";
+    let root = private_directory();
+    let path = root.path().join("broker.yaml");
+    let directory = root.path().join("broker.d");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    for document in [sentinel.to_owned(), format!("{sentinel}: true\n")] {
+        write_owner_only(&path, document.as_bytes());
+        write_owner_only(&directory.join("broker.yaml"), document.as_bytes());
+        for input in [&path, &directory] {
+            let error = dekopon_brokerd::load_storage_config(input)
+                .await
+                .unwrap_err();
+            let output = finished(broker().arg("--config").arg(input));
+            assert_eq!(output.status.code(), Some(1));
+            let event: Value = serde_json::from_slice(&output.stderr)
+                .expect("observed.rs emits one broker_exit JSON event");
+            assert_eq!(event["event"], "broker_exit");
+            assert_eq!(event["message"], "broker.exit");
+            assert_eq!(event["error.type"], "startup-or-serve");
+            let logged = event["error"].as_str().expect("error field");
+            assert!(
+                logged.ends_with(&dekopon_core::cause_chain(&error)),
+                "{logged}"
+            );
+            assert!(!logged.contains(sentinel), "{logged}");
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(sentinel));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(sentinel));
+        }
+    }
 }
 
 #[test]
