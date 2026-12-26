@@ -342,6 +342,7 @@ impl Folder {
                 .resumed()
                 .map(|resumed| Arc::clone(&resumed.file)),
             tracking: message.tracking.clone(),
+            jobs: Mutex::new("turn.jobs", Vec::new()),
             state: Mutex::new("running.file", State::Waiting(None, Vec::new())),
         })
     }
@@ -352,6 +353,10 @@ impl Folder {
 
     pub(super) fn take_cut_wake(&self, id: WakeId) -> bool {
         self.cut_wakes.lock().remove(&id)
+    }
+
+    pub(crate) fn directory(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
     fn path(&self, name: &str) -> Option<PathBuf> {
@@ -422,6 +427,7 @@ pub(crate) struct Resumed {
     pub(super) may_follow: MayFollow,
     pub(super) file: Arc<CutFile>,
     pub(super) owes_line: bool,
+    jobs: Option<String>,
     // The cut turn itself, when its chat keeps no history to find it in.
     carried: Vec<Item>,
     cut_in: CutIn,
@@ -437,6 +443,14 @@ enum CutIn {
 
 impl Resumed {
     pub(crate) fn note(&self, told: bool) -> String {
+        let note = self.continuation(told);
+        match &self.jobs {
+            Some(jobs) => format!("{note}\n{jobs}"),
+            None => note,
+        }
+    }
+
+    fn continuation(&self, told: bool) -> String {
         let mut note = "[gateway: go on with the request above.".to_owned();
         match self.cut_in {
             CutIn::BetweenScripts => {}
@@ -630,6 +644,7 @@ pub(crate) struct TurnFile {
     resumes: Option<Arc<CutFile>>,
     tracking: Tracking,
     state: Mutex<State>,
+    jobs: Mutex<Vec<Arc<crate::jobs::JobFile>>>,
 }
 
 // The file of a turn that no restart will take up.
@@ -642,11 +657,22 @@ impl Default for TurnFile {
             resumes: None,
             tracking: Tracking::default(),
             state: Mutex::new("running.file", State::Ended),
+            jobs: Mutex::new("turn.jobs", Vec::new()),
         }
     }
 }
 
 impl TurnFile {
+    pub(crate) fn told_jobs(&self, files: &[Arc<crate::jobs::JobFile>]) {
+        self.jobs.lock().extend_from_slice(files);
+    }
+
+    pub(super) fn saved(&self) {
+        for file in std::mem::take(&mut *self.jobs.lock()) {
+            file.remove();
+        }
+    }
+
     pub(super) fn opens_with(&self, opening: Opening) {
         if let State::Waiting(first, _) = &mut *self.state.lock() {
             *first = Some(Box::new(opening));

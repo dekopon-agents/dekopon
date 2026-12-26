@@ -806,6 +806,7 @@ fn room_document(directory: &Path) -> Value {
     });
     input["routes"][0]["conversation"] =
         json!({"kind": ["directMessage", "channel", "groupDirectMessage"]});
+    input["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
     input["sessions"] = json!({
         "memory": {"path": directory.join("journal")},
         "assets": {"path": directory.join("assets")},
@@ -979,7 +980,10 @@ impl Room {
         runner.wakes = Some(Arc::clone(&store));
         runner.jobs = Arc::new(
             crate::jobs::Jobs::new(4, Arc::clone(&runner.thread_owner))
-                .with_durable(Some(Arc::clone(&durable)), store.reserved_job_ids())
+                .with_folder(
+                    crate::session::Folder::beside(&directory.path().join("state.sqlite")),
+                    store.reserved_job_ids(),
+                )
                 .with_ended_jobs(Arc::clone(&store)),
         );
         Self {
@@ -1106,11 +1110,25 @@ impl Room {
     }
 
     fn owed_jobs(&self) -> usize {
-        self.durable
-            .restore(SystemTime::now())
-            .unwrap()
-            .interrupted_jobs
-            .len()
+        assert!(
+            self.durable
+                .restore(SystemTime::now())
+                .unwrap()
+                .interrupted_jobs
+                .is_empty()
+        );
+        fs::read_dir(self.directory.path().join("running"))
+            .into_iter()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("job-")
+            })
+            .count()
     }
 }
 
@@ -1614,9 +1632,7 @@ async fn a_job_notice_still_waiting_at_shutdown_is_announced_after_the_restart()
     room.posted_once_and_settled(&["the build ended"]).await;
     let (_, notice) = models.prompt(0).pop().unwrap();
     assert!(
-        notice.contains(
-            "[gateway: job 1 ended, but the gateway restarted before it could tell you; its output is gone]\nmake build"
-        ),
+        notice.contains("job 1, ended before that: `jobs --result 1`"),
         "{notice}"
     );
     assert_eq!(room.owed_jobs(), 0);

@@ -924,7 +924,17 @@ async fn a_cut_job_report_keeps_its_shared_history_while_waiting_for_budget() {
 #[tokio::test]
 async fn a_different_jobs_cut_report_does_not_restore_the_room() {
     let world = cut_job_report(PRIVATE, End::Kill).await;
-    let [path] = &world.running()[..] else {
+    let running = world
+        .running()
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("turn-")
+        })
+        .collect::<Vec<_>>();
+    let [path] = &running[..] else {
         panic!("one report was cut");
     };
     let written = fs::read_to_string(path).unwrap();
@@ -934,10 +944,256 @@ async fn a_different_jobs_cut_report_does_not_restore_the_room() {
     assert_eq!(*id, 1);
     *id = json!(2);
     fs::write(path, format!("{opening}\n{rest}")).unwrap();
+    let job = path.with_file_name("job-1.jsonl");
+    let written = fs::read_to_string(&job).unwrap();
+    let (header, rest) = written.split_once('\n').unwrap();
+    let mut header: Value = serde_json::from_str(header).unwrap();
+    assert_eq!(header["room"], "followed");
+    header["room"] = json!("outside");
+    fs::write(job, format!("{header}\n{rest}")).unwrap();
     let second = world.start().await;
     world.answers(3).await;
     let shown = world.shown();
-    assert!(shown.contains("job 1 ended"), "{shown}");
+    assert!(shown.contains("job 1, ended before that"), "{shown}");
     assert!(!shown.contains("first-step-42"), "{shown}");
     second.stop().await;
+}
+
+#[tokio::test]
+async fn a_restart_returns_both_jobs_to_the_cut_turn_without_running_them_again() {
+    dekopon_test_support::supply_worker();
+    for how in [End::Kill, End::Stop] {
+        let world = World::new().await;
+        let first = world.begin(how).await;
+        let finished = "echo finished-$((10 + 1))";
+        let cut = "{ echo first-$((20 + 2)); echo second-$((30 + 3)); sleep 60; echo never; }";
+        world.see(|chats| {
+            chats
+                .scripted
+                .push_back(script_call(&format!("{finished} & {cut} & sleep 60")));
+        });
+        world.say(&said(DIRECT, None, ASKER, "run both checks"));
+        world
+            .until("both jobs wrote their output", |world| {
+                let written = world.written();
+                written.contains("finished-11")
+                    && written.contains("Succeeded")
+                    && written.contains("second-33")
+            })
+            .await;
+        first.end().await;
+        world.logs.clear();
+        world.see(|chats| {
+            chats.scripted.extend([
+                script_call("jobs; jobs --result 1; jobs --result 2"),
+                script_call("echo fresh & wait"),
+                answer("only the second check needs work"),
+            ]);
+        });
+        let second = world.start().await;
+        world.answers(2).await;
+        let shown = world.shown();
+        in_order(
+            &shown,
+            &[
+                "run both checks",
+                NOTE,
+                GO_ON,
+                "1 was cut and 1 had ended without your seeing it. Nothing was run again.",
+                "job 1, ended before that: `jobs --result 1`",
+                "job 2, cut after",
+                "`jobs --result 2` has its script and what it had printed",
+                "[1] succeeded exit 0",
+                "[2] interrupted",
+                "[3]",
+                "fresh",
+            ],
+        );
+        assert_eq!(
+            shown
+                .matches("Of the jobs you had started in this chat")
+                .count(),
+            1,
+            "{shown}"
+        );
+        let results = shown
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|value| value.get("outcome").is_some())
+            .collect::<Vec<_>>();
+        let [one, two] = &results[..] else {
+            panic!("{shown}")
+        };
+        assert_eq!(one["script"], finished);
+        assert_eq!(one["outcome"], "succeeded");
+        assert_eq!(one["exit"], 0);
+        assert_eq!(one["output"], "finished-11");
+        assert_eq!(two["script"], cut);
+        assert_eq!(two["outcome"], "interrupted");
+        assert_eq!(two.get("exit"), Some(&Value::Null));
+        assert_eq!(two["output"], "first-22\nsecond-33");
+        assert_eq!(world.scripts_here(), 2);
+        assert_eq!(
+            world.posted(),
+            [GOES_ON, "only the second check needs work"]
+        );
+        assert!(world.running().is_empty(), "{:?}", world.running());
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_joined_or_waited_result_stays_until_the_turn_that_read_it_is_saved() {
+    dekopon_test_support::supply_worker();
+    for finish in ["sleep 1", "wait"] {
+        let world = World::new().await;
+        let first = world.begin(End::Kill).await;
+        world.see(|chats| {
+            chats.scripted.extend([
+                script_call(&format!("echo arrived-$((4 + 8)) & {finish}")),
+                script_call("sleep 60"),
+            ]);
+        });
+        world.say(&said(DIRECT, None, ASKER, "keep the result"));
+        world.asleep(2).await;
+        let shown = world.shown();
+        assert!(shown.contains("arrived-12"), "{shown}");
+        assert_eq!(
+            shown.contains("[gateway: job 1 finished"),
+            finish != "wait",
+            "{shown}"
+        );
+        first.end().await;
+        world.see(|chats| {
+            chats
+                .scripted
+                .extend([script_call("jobs --result 1"), answer("kept")]);
+        });
+        let second = world.start().await;
+        world.answers(2).await;
+        let shown = world.shown();
+        assert!(shown.contains("job 1, ended before that"), "{shown}");
+        assert!(shown.contains(r#""output":"arrived-12""#), "{shown}");
+        second.stop().await;
+        assert!(world.running().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_nested_job_keeps_complete_lines_and_an_old_cut_expires() {
+    use std::io::Write as _;
+    dekopon_test_support::supply_worker();
+    let world = World::new().await;
+    let first = world.begin(End::Kill).await;
+    world.see(|chats| {
+        chats.scripted.push_back(script_call(
+            "{ { echo nested-$((40+2)); sleep 60; } & sleep 60; } & sleep 60",
+        ));
+    });
+    world.say(&said(DIRECT, None, ASKER, "start a nested check"));
+    world
+        .until("nested output", |world| {
+            world.written().contains("nested-42")
+        })
+        .await;
+    first.end().await;
+    let dir = world.running()[0].parent().unwrap().to_owned();
+    let parent = dir.join("job-1.jsonl");
+    fs::File::open(&parent)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(86_401))
+        .unwrap();
+    let mut child = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("job-2.jsonl"))
+        .unwrap();
+    child.write_all(br#"{"Printed":"unfinished"#).unwrap();
+    drop(child);
+    world.see(|chats| {
+        chats
+            .scripted
+            .extend([script_call("jobs; jobs --result 2"), answer("nested")]);
+    });
+    let second = world.start().await;
+    world.answers(2).await;
+    let shown = world.shown();
+    assert!(!parent.exists());
+    assert!(!shown.contains("job 1, cut after"), "{shown}");
+    in_order(
+        &shown,
+        &[
+            "job 2, cut after",
+            "[2] interrupted",
+            r#""output":"nested-42""#,
+        ],
+    );
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn jobs_stay_in_memory_without_both_durable_sessions_and_chat_history() {
+    dekopon_test_support::supply_worker();
+    for durable in [false, true] {
+        let mut world = World::new().await;
+        if durable {
+            world.config["routes"][0]["memory"] = json!({"mode": "oneShot"});
+        } else {
+            world.config["sessions"]
+                .as_object_mut()
+                .unwrap()
+                .remove("durable");
+        }
+        let first = world.start().await;
+        world.see(|chats| {
+            chats
+                .scripted
+                .extend([script_call("sleep 60 & jobs"), answer("started")]);
+        });
+        world.say(&said(DIRECT, None, ASKER, "run a check"));
+        world.answers(1).await;
+        assert!(world.shown().contains("[1] running"), "{}", world.shown());
+        assert!(world.running().is_empty());
+        first.stop().await;
+        let second = world.start().await;
+        world.settled().await;
+        assert_eq!(world.asked().len(), 2);
+        assert!(world.running().is_empty());
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_background_wait_does_not_acknowledge_the_child_before_the_chat_hears() {
+    dekopon_test_support::supply_worker();
+    let world = World::new().await;
+    let first = world.begin(End::Kill).await;
+    world.see(|chats| {
+        chats.scripted.push_back(script_call(
+            "{ echo child-$((20+3)) & wait; echo held-$((40+2)); sleep 60; } & sleep 60",
+        ));
+    });
+    world.say(&said(DIRECT, None, ASKER, "run both checks"));
+    world
+        .until("the background wait returned", |world| {
+            world.written().contains("held-42")
+        })
+        .await;
+    first.end().await;
+    world.see(|chats| {
+        chats
+            .scripted
+            .extend([script_call("jobs --result 2"), answer("child done")]);
+    });
+    let second = world.start().await;
+    world.answers(2).await;
+    in_order(
+        &world.shown(),
+        &[
+            "job 1, cut after",
+            "job 2, ended before that",
+            r#""output":"child-23""#,
+        ],
+    );
+    second.stop().await;
+    assert!(world.running().is_empty());
 }

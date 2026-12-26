@@ -214,12 +214,13 @@ impl ChildOutput {
 }
 
 // Raw bytes as the script wrote them, before the display cut or lossy decoding touches them.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Capture {
     strategy: Arc<Strategy>,
     total: Counts,
     bound: Option<Unit>,
     reserved: usize,
+    #[serde(skip)]
     previews: Vec<JobPreview>,
     head: Arc<Vec<u8>>,
     tail: Vec<u8>,
@@ -571,7 +572,52 @@ fn shared(capture: Capture) -> Arc<Mutex<Capture>> {
     Arc::new(Mutex::new("shell.capture", capture))
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct JobPrint(Piece);
+
+#[derive(Deserialize, Serialize)]
+enum Piece {
+    Bytes(#[serde(with = "crate::script_process::bytes")] Vec<u8>),
+    Omitted(Counts),
+}
+
+impl JobPrint {
+    pub fn bytes(bytes: Vec<u8>) -> Self {
+        Self(Piece::Bytes(bytes))
+    }
+
+    pub(crate) fn omitted(counts: Counts) -> Self {
+        Self(Piece::Omitted(counts))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct JobTranscript(Capture);
+
+impl JobTranscript {
+    pub fn push(&mut self, print: &JobPrint) {
+        match &print.0 {
+            Piece::Bytes(bytes) => {
+                self.0.push(bytes);
+            }
+            Piece::Omitted(counts) => self.0.omit(*counts),
+        }
+    }
+
+    pub fn output(&self, reason: &str) -> crate::JobOutput {
+        self.0.job_view(reason)
+    }
+
+    pub fn capacity(&self) -> usize {
+        ceiling(&self.0.strategy.budget)
+    }
+}
+
 impl JobProgress {
+    pub fn transcript(&self) -> JobTranscript {
+        JobTranscript(Capture::new(Arc::clone(&self.0.lock().strategy)))
+    }
+
     pub(crate) fn for_job(tree: &TreeContext, limits: &Limits) -> Self {
         let strategy = tree
             .tool_output

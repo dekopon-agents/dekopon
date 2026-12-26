@@ -253,6 +253,7 @@ builtins! {
   --result N  one job as JSON: exit, outcome, output (a window), truncated, bytes, lines,
               kept.spool or kept.nowhere, assets
 While a job is running, --result shows output so far with outcome running and exit null.
+After a restart, jobs that were cut are listed as interrupted. Nothing starts them again: read --result N, then run what's missing.
 Example: `sleep 5 & jobs --result \"$!\"; wait`
 Reading leaves the output for `wait` and does not cancel the completion notice.
 Start one with `command &`. `$!` is its number, and `wait` prints what it wrote.

@@ -192,17 +192,10 @@ impl JobReport {
         }
     }
 
-    pub(super) fn row(&self) -> JobRow {
+    pub(super) fn files(&self) -> &[Arc<crate::jobs::JobFile>] {
         match self {
-            Self::Restored(job) => job.row.clone(),
-            Self::Finished(job) => job.row(),
-        }
-    }
-
-    pub(super) fn durable(&self) -> bool {
-        match self {
-            Self::Restored(_) => true,
-            Self::Finished(job) => job.durable(),
+            Self::Restored(_) => &[],
+            Self::Finished(job) => job.files(),
         }
     }
 
@@ -294,6 +287,12 @@ impl DeliveryTicket {
             conversation,
             delivered,
             store,
+        }
+    }
+
+    pub(crate) fn told(&self, turn: &crate::session::TurnFile) {
+        if let (Delivered::Job(id), Some(store)) = (self.delivered, &self.store) {
+            store.told(id, turn);
         }
     }
 

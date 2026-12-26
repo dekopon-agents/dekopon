@@ -208,7 +208,7 @@ async fn a_restart_in_the_wait_posts_no_second_line_and_keeps_the_due_time() {
         assert!(late.contains("your token budget was spent"), "{late}");
         if is_job {
             assert!(
-                late.contains("job 1 ended, but the gateway restarted"),
+                late.contains("job 1, ended before that: `jobs --result 1`"),
                 "{late}"
             );
             let due = late.split_once(LATE).unwrap().1.split_once(' ').unwrap().0;

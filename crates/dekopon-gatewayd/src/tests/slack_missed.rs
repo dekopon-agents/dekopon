@@ -2037,11 +2037,11 @@ async fn a_live_stop_leaves_the_notices_of_jobs_cut_by_a_restart(jobs: usize) {
     world.see(|chats| chats.parked.remove(&("apps.connections.open", "")));
     world.caught_up(2).await;
     world.see(|chats| chats.parked.clear());
-    world.answers(posts + 1 + jobs).await;
+    world.answers(posts + 2).await;
     let turns = world.turns_since(before);
-    assert_eq!(turns.len(), jobs, "{turns:#?}");
+    assert_eq!(turns.len(), 1, "{turns:#?}");
     for job in 1..=jobs {
-        let notice = format!("[gateway: job {job} was running when the gateway restarted");
+        let notice = format!("job {job}, cut after");
         assert!(
             turns.iter().any(|turn| turn.contains(&notice)),
             "{turns:#?}"

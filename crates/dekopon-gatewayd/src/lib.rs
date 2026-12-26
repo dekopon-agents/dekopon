@@ -412,7 +412,7 @@ async fn run_with_service(
         mail,
         jobs: Arc::new(
             jobs::Jobs::new(config.sessions.max_jobs, Arc::clone(&thread_owner))
-                .with_durable(durable.clone(), reserved_jobs)
+                .with_folder(Arc::clone(&running), reserved_jobs)
                 .with_ended_jobs(offers),
         ),
         metering: Arc::clone(&metering),

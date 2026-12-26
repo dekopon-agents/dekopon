@@ -740,8 +740,30 @@ impl Gateway {
                 sessions.spawn(session::tell(Arc::clone(driver), telling));
             }
         }
-        for turn in cut.going_on {
-            self.start_notice(&mut sessions, turn.inbound(), None);
+        let routes = Arc::clone(&self.active.load().routes);
+        let mut reports = self.runner.jobs.recover(routes).await;
+        for mut turn in cut.going_on {
+            let matching =
+                reports
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, notice)| match &notice.report {
+                        wake::JobReport::Finished(job)
+                            if notice.owed == wake::Owed::Turn && turn.accepts(job.anchor()) =>
+                        {
+                            let late = wake::late_note(Some(notice.due), SystemTime::now());
+                            Some((index, job.message(&late).text))
+                        }
+                        wake::JobReport::Restored(_) | wake::JobReport::Finished(_) => None,
+                    });
+            let ticket = matching.map(|(index, note)| {
+                turn.include_jobs(note);
+                reports.remove(index).ticket
+            });
+            self.start_notice(&mut sessions, turn.inbound(), ticket);
+        }
+        for notice in reports {
+            self.start_job_notice(&mut sessions, notice);
         }
         if let Some(replay) = self.replay.take() {
             for delivery in replay.wakes {

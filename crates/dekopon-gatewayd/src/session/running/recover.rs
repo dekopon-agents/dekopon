@@ -39,6 +39,14 @@ pub(crate) struct GoesOn {
 }
 
 impl GoesOn {
+    pub(crate) fn accepts(&self, anchor: &Anchor) -> bool {
+        self.anchor.same_thread(anchor)
+    }
+
+    pub(crate) fn include_jobs(&mut self, note: String) {
+        self.resumed.jobs = Some(note);
+    }
+
     pub(crate) fn inbound(self) -> InboundMessage {
         self.anchor.cut_inbound(self.resumed, self.trigger)
     }
@@ -202,7 +210,7 @@ impl Cut {
         {
             self.script_cut = true;
             let text = format!(
-                "[gateway: dekopon restarted at {} and cut this script. Any of its commands may have taken effect.]",
+                "[gateway: dekopon restarted at {} and cut this script. Any of its commands may have taken effect. Helpers it waited for in the foreground stopped with it.]",
                 humantime::format_rfc3339_seconds(now)
             );
             original.push(Item::Exchange(Exchange {
@@ -441,6 +449,7 @@ impl Start<'_> {
                         asked: cut.opening.asked,
                         may_follow: cut.opening.may_follow,
                         file: Arc::new(file),
+                        jobs: None,
                         owes_line: cut.opening.asked && cut.told.is_none(),
                         carried,
                         cut_in: match cut.shown {

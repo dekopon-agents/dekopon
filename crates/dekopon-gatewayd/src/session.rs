@@ -3182,6 +3182,12 @@ struct Admitting {
 
 // The store keeps a fired wake pending, so the next start gives it a whole turn instead of one the stop can cut.
 fn withholds(runner: &SessionRunner, message: &InboundMessage) -> bool {
+    if let MessageId::Job { id, .. } = message.message_id {
+        return runner
+            .offers()
+            .is_some_and(|store| store.stopping().is_cancelled())
+            && runner.jobs.file_for(id).is_some();
+    }
     let Some(id) = message.message_id.wake_id() else {
         return false;
     };
@@ -3419,6 +3425,11 @@ async fn run_admitted(
             | DeliveryDisposition::Refused => {}
         }
     }
+    if delivery == DeliveryDisposition::Handled {
+        for ticket in &receipts.deliveries {
+            ticket.told(&turn);
+        }
+    }
     for removal in receipts.settle(delivery).await {
         if answer(driver, &message, &removal).await {
             reply_delivered(outcome);
@@ -3446,8 +3457,14 @@ async fn run_admitted(
         span.record("error.type", span_failure.or(failure));
     }
     receipts.finish(outcome);
-    crate::memory::generation::drain(runner, deferred).await;
-    running::in_file(move || turn.close()).await;
+    let saved = crate::memory::generation::drain(runner, deferred).await;
+    running::in_file(move || {
+        if saved {
+            turn.saved();
+        }
+        turn.close();
+    })
+    .await;
     if let Some(table) = &runner.follow {
         for (line, why) in runner.gate.decide(&admission.lease.key, table) {
             if let Some(permit) = refuse_input(&runner.gate, &line, why) {
@@ -3589,8 +3606,9 @@ impl Endings {
     }
 }
 
-fn settle_read(joined: impl IntoIterator<Item = JoinedEnding>) {
+fn settle_read(turn: &TurnFile, joined: impl IntoIterator<Item = JoinedEnding>) {
     for ending in joined {
+        ending.ticket.told(turn);
         if let Err(crate::store::StoreFailed) = ending.ticket.settle(DeliveryDisposition::Handled) {
             dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
         }
@@ -3645,7 +3663,7 @@ impl SessionSteers {
 impl ModelUsageObserver for SessionSteers {
     fn observe(&self, _usage: Option<dekopon_model_token_governor::ModelUsage>) {
         let joined = self.endings.lock().read();
-        settle_read(joined);
+        settle_read(&self.turn, joined);
     }
 }
 
@@ -3785,7 +3803,7 @@ impl SessionSteers {
                             }
                             Endings::Read => Some(ended),
                         };
-                        settle_read(read.into_iter().flatten());
+                        settle_read(&self.turn, read.into_iter().flatten());
                     }
                     self.tracking.absorb(notice.tracking);
                     self.raw_texts.lock().push(TakenSteer::Notice);
@@ -5297,10 +5315,13 @@ async fn session_turn(
                 runner.broker.clone(),
                 route.job_limits(),
             )
-            .with_history(crate::jobs::History {
-                key: key.clone(),
-                access: assets.access().clone(),
-            })
+            .with_history(
+                crate::jobs::History {
+                    key: key.clone(),
+                    access: assets.access().clone(),
+                },
+                Arc::clone(&turn),
+            )
             .within(read_only_run.as_ref())
             .with_invitation(invitation.clone())
             .with_assets(Arc::clone(&assets), thread_asset_import.clone())
@@ -5439,6 +5460,7 @@ async fn session_turn(
     let participant_worker = participants::Worker::start(
         participant_requests,
         participants::Inputs {
+            turn: Arc::clone(&turn),
             broker: runner.broker.clone(),
             route: route.clone(),
             gate: runner.gate.clone(),
@@ -6160,7 +6182,8 @@ async fn session_turn(
     let mut joined = steers.endings.lock().read();
     if refused.is_none() && !joined.is_empty() {
         let read = std::mem::take(&mut joined);
-        drop(offload(move || settle_read(read)).await);
+        let file = Arc::clone(&turn);
+        drop(offload(move || settle_read(&file, read)).await);
     }
     if !cancelled && let Some(chain) = &route.failover {
         match &outcome {
@@ -7144,8 +7167,8 @@ async fn stopped(
         progress.accepted_text().as_deref(),
     )
     .await;
-    crate::memory::generation::drain(runner, deferred).await;
     Ended {
+        deferred,
         stopped_by: Some(by),
         delivery,
         ..MessageOutcome::Cancelled.into()
