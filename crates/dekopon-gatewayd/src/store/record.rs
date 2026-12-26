@@ -265,6 +265,23 @@ pub(crate) struct PendingDelivery {
     pub(crate) digest_check: CheckState,
     #[serde(default, skip_serializing_if = "Owed::is_turn")]
     pub(crate) owed: Owed,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) due: Option<CameDue>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CameDue {
+    pub(crate) at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) waited: Option<WaitLine>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum WaitLine {
+    Owed,
+    Said,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -301,6 +318,10 @@ pub(crate) struct JobRow {
     pub(crate) deadline_ms: u64,
     #[serde(default, skip_serializing_if = "JobPhase::is_running")]
     pub(crate) phase: JobPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) due: Option<CameDue>,
+    #[serde(default, skip_serializing_if = "Owed::is_turn")]
+    pub(crate) owed: Owed,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

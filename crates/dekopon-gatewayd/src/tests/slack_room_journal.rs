@@ -2232,6 +2232,7 @@ async fn opening_notes_extend_the_wire_history_across_failures_restart_and_failo
             id: dekopon_process::JobId::new(1),
             agent: route.agent.clone(),
             ended: SystemTime::now(),
+            owed: crate::wake::Owed::Turn,
         };
         let api = serve_http(|_, _, body| {
             let response = if body.contains("unsent draft") {
@@ -2518,6 +2519,7 @@ async fn a_granted_thread_reader_keeps_the_openrouter_request_prefix() {
                     id: dekopon_process::JobId::new(1),
                     agent: route.agent.clone(),
                     ended: SystemTime::now(),
+                    owed: crate::wake::Owed::Turn,
                 }
             } else {
                 MessageId::Native(id.into())
@@ -6643,6 +6645,99 @@ async fn job_turn_is_remembered(
         driver.0.lock()[1],
         (started.reply, "Two problems found.".into())
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_waited_for_the_budget_is_answered_and_recorded_once_in_a_shared_room() {
+    use dekopon_model_token_governor::{MeterKind, Refusal, Retry, Tokens};
+    for room in SHARED_ROOMS {
+        let (mut route, [started, later]) = shared_room(
+            room,
+            [
+                said("u1", ROOT, ROOT, "Count."),
+                said("u2", "1700000000.000003", ROOT, "Fix the second one."),
+            ],
+        );
+        route.background_job_max_runtime = Duration::from_secs(10);
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            ["alice", "alice", "alice", "alice", "bob"]
+                .map(|who| mapped(who, "cli-probe.upper"))
+                .into(),
+        )
+        .await;
+        let models = ModelScript::results([
+            Ok(script_call("printf %s%s kum quat &")),
+            Ok(answer("Counting.")),
+            Err(InferenceError::OverBudget(Refusal {
+                agent: route.agent.clone(),
+                meter: MeterKind::Credit,
+                limit: Tokens(1_000),
+                remaining: -10,
+                requested: Tokens(100),
+                retry: Retry::After(Duration::ZERO),
+            })),
+            Ok(answer("Two problems found.")),
+            Ok(answer("Fixed.")),
+        ]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let mut runner = Arc::into_inner(runner).unwrap();
+        let store = crate::wake::WakeStore::in_memory(crate::config::WakeBounds::default());
+        store.reoffer_after.set(Duration::ZERO).unwrap();
+        runner.jobs = Arc::new(
+            crate::jobs::Jobs::new(4, Arc::clone(&runner.thread_owner))
+                .with_ended_jobs(Arc::clone(&store)),
+        );
+        let runner = Arc::new(runner);
+        let mut notices = runner.jobs.take_notices();
+        let driver = Arc::new(RoomDriver::default());
+        let run = |message, ticket| {
+            crate::session::run_session_resolving(
+                Arc::clone(&runner),
+                route.clone(),
+                message,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+                (String::new(), None, ticket),
+                |_, _| None,
+            )
+        };
+        run(started, None).await;
+        drop(
+            tokio::time::timeout(Duration::from_secs(10), notices.recv())
+                .await
+                .unwrap(),
+        );
+        for _ in 0..2 {
+            let crate::wake::JobNotice {
+                report: crate::wake::JobReport::Finished(job),
+                due,
+                ticket,
+                ..
+            } = store.take_due(SystemTime::now()).unwrap().jobs.remove(0)
+            else {
+                panic!("the job ended in this process");
+            };
+            let late = crate::wake::late_note(Some(due), SystemTime::now());
+            run(job.message(&late), Some(ticket)).await;
+        }
+        assert!(store.next_at().is_none(), "{room:?}");
+        run(later, None).await;
+        let replies: Vec<_> = driver
+            .0
+            .lock()
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert_eq!(replies.len(), 4, "{replies:?}");
+        assert!(replies[1].starts_with("Job 1 ended."), "{replies:?}");
+        assert_eq!(replies[2], "Two problems found.");
+        let stored = joined(&models.prompt(4));
+        for part in ["[gateway: job 1 finished", "kumquat", "Two problems found."] {
+            assert_eq!(stored.matches(part).count(), 1, "{room:?} {part}: {stored}");
+        }
+    }
 }
 
 #[test]

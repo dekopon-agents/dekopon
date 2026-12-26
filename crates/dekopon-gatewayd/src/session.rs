@@ -12,8 +12,9 @@ use dekopon_agent::{
     meta::{AgentConfigView, MemoryConfigView, MemoryLevelView, SessionConfigView, SkillView},
     prompt::{
         ArrivalSource, CancellationProbe, ConversationTurn, Handoff, History, Limit, Listener,
-        MemoryFact, MemoryNotice, OmissionReason, PromptError, ReplaySource, ReplyDisposition,
-        Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under, run_prompt_session,
+        MemoryFact, MemoryNotice, ModelUsageObserver, OmissionReason, PromptError, ReplaySource,
+        ReplyDisposition, Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under,
+        run_prompt_session,
     },
     receipt::ReadReceipt,
 };
@@ -31,6 +32,7 @@ use dekopon_model::{
     model::{ChatModel, CompletionOptions, SessionConversation},
     openai::OpenAiClient,
 };
+use dekopon_model_token_governor::{Refusal, Retry};
 use dekopon_process::{
     CallBudget, CancelHandle, CancelSignal, Limits as ShellLimits, ShellThreads,
 };
@@ -74,7 +76,7 @@ use crate::{
         PostFate, ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
         credential_from, same_conversation,
     },
-    wake::{Anchor, DeliveryDisposition, SessionWakes},
+    wake::{Anchor, Announced, DeliveryDisposition, SessionWakes, WaitLine},
 };
 
 mod arrivals;
@@ -3104,7 +3106,9 @@ async fn run_admitted(
     }
     if let MessageId::Job { id, .. } = &message.message_id {
         match delivery {
-            DeliveryDisposition::Rejected | DeliveryDisposition::Unposted(_) => {
+            DeliveryDisposition::Rejected
+            | DeliveryDisposition::Unposted(_)
+            | DeliveryDisposition::OverBudget { .. } => {
                 runner.jobs.report_refused(*id);
             }
             DeliveryDisposition::Handled
@@ -3225,6 +3229,35 @@ enum TakenSteer {
     Notice,
 }
 
+struct JoinedEnding {
+    id: dekopon_process::JobId,
+    reply: ReplyTarget,
+    ticket: crate::wake::DeliveryTicket,
+}
+
+// Until a model has answered, the budget can still refuse this turn and every job's ending in it.
+enum Endings {
+    Unread(Vec<JoinedEnding>),
+    Read,
+}
+
+impl Endings {
+    fn read(&mut self) -> Vec<JoinedEnding> {
+        match std::mem::replace(self, Self::Read) {
+            Self::Unread(joined) => joined,
+            Self::Read => Vec::new(),
+        }
+    }
+}
+
+fn settle_read(joined: impl IntoIterator<Item = JoinedEnding>) {
+    for ending in joined {
+        if let Err(crate::store::StoreFailed) = ending.ticket.settle(DeliveryDisposition::Handled) {
+            dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
+        }
+    }
+}
+
 struct SessionSteers {
     spools: Arc<crate::spools::Live>,
     tracking: Tracking,
@@ -3245,6 +3278,7 @@ struct SessionSteers {
     received_at: tokio::time::Instant,
     inventory: Arc<Mutex<asset::InventoryUsage>>,
     raw_texts: Mutex<Vec<TakenSteer>>,
+    endings: Mutex<Endings>,
     previews: Mutex<slack_history::Previews>,
     room_posts: Mutex<Vec<String>>,
     questions: Arc<TurnQuestions>,
@@ -3260,6 +3294,13 @@ impl SessionSteers {
 
     fn drain(&self, mode: participants::DrainMode) -> Taken {
         self.runtime.block_on(self.listening.drain(mode))
+    }
+}
+
+impl ModelUsageObserver for SessionSteers {
+    fn observe(&self, _usage: Option<dekopon_model_token_governor::ModelUsage>) {
+        let joined = self.endings.lock().read();
+        settle_read(joined);
     }
 }
 
@@ -3369,13 +3410,19 @@ impl SessionSteers {
                 participants::Authorized::Notice(notice, deliveries) => {
                     if let MessageId::Job { id, .. } = &notice.message_id {
                         self.jobs.report_taken(*id);
-                    }
-                    for ticket in deliveries {
-                        if let Err(crate::store::StoreFailed) =
-                            ticket.settle(DeliveryDisposition::Handled)
-                        {
-                            dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
-                        }
+                        let ended = deliveries.into_iter().map(|ticket| JoinedEnding {
+                            id: *id,
+                            reply: notice.reply.clone(),
+                            ticket,
+                        });
+                        let read = match &mut *self.endings.lock() {
+                            Endings::Unread(joined) => {
+                                joined.extend(ended);
+                                None
+                            }
+                            Endings::Read => Some(ended),
+                        };
+                        settle_read(read.into_iter().flatten());
                     }
                     self.tracking.absorb(notice.tracking);
                     self.raw_texts.lock().push(TakenSteer::Notice);
@@ -4573,6 +4620,7 @@ async fn session_turn(
         mail,
         received_at: message.received_at,
         raw_texts: Mutex::new("session.raw_texts", Vec::new()),
+        endings: Mutex::new("session.endings", Endings::Unread(Vec::new())),
         opening: message.message_id.native_id().map(str::to_owned),
         previews: Mutex::new("session.previews", opening_previews),
         room_posts: Mutex::new("session.room_posts", room_posts),
@@ -5400,7 +5448,9 @@ async fn session_turn(
             if inspect_agent_config {
                 inputs = inputs.with_authorized_agent_config(&agent_config);
             }
-            inputs = inputs.with_decline_offer(decline_offer);
+            inputs = inputs
+                .with_decline_offer(decline_offer)
+                .with_usage_observer(session_steers.as_ref());
             if is_follow {
                 inputs = inputs.without_closing_answer();
             }
@@ -5579,6 +5629,22 @@ async fn session_turn(
         progress.seal();
         None
     };
+    let refused = match &outcome {
+        Err(SessionError::Prompt(PromptError::Model(InferenceError::OverBudget(refusal))))
+            if !cancelled =>
+        {
+            Some(Refused {
+                refusal,
+                at: SystemTime::now(),
+            })
+        }
+        Ok(_) | Err(_) => None,
+    };
+    let mut joined = steers.endings.lock().read();
+    if refused.is_none() && !joined.is_empty() {
+        let read = std::mem::take(&mut joined);
+        drop(offload(move || settle_read(read)).await);
+    }
     if !cancelled && let Some(chain) = &route.failover {
         match &outcome {
             Ok(_) if step != 0 => chain.remember(journal_key.journal_stem(), step),
@@ -5754,6 +5820,10 @@ async fn session_turn(
         };
     }
 
+    let postponed = match (receipts.deliveries.first(), &refused) {
+        (Some(ticket), Some(refused)) => postponed(ticket, refused).await,
+        (None, _) | (_, None) => None,
+    };
     let text_answer = images.is_empty() && outcome.is_ok();
     let (terminal, completed_outcome, failure) = match &outcome {
         Ok(outcome) => {
@@ -5862,11 +5932,15 @@ async fn session_turn(
                     runner.jobs.keep_untold_stops(stopped_jobs);
                 }
             }
-            (
-                Terminal::Failed(bound_outbound(&refusal.to_string())),
-                MessageOutcome::Refused,
-                None,
-            )
+            let terminal = match &postponed {
+                Some(Postponed::Waits { line: None, .. }) => Terminal::Silent,
+                Some(Postponed::Waits {
+                    line: Some(line), ..
+                }) => progress.fails_with(line),
+                Some(Postponed::Ends(line)) => progress.fails_with(line),
+                None => Terminal::Failed(bound_outbound(&refusal.to_string())),
+            };
+            (terminal, MessageOutcome::Refused, None)
         }
         Err(SessionError::Prompt(PromptError::UnreportedCapabilityWork)) => {
             dekopon_core::error_event!(
@@ -5963,6 +6037,25 @@ async fn session_turn(
             (terminal, MessageOutcome::Failed, Some(error.category()))
         }
     };
+    // Nothing is recorded: a room skips a message its journal holds, and that would drop the late turn.
+    if let Some(Postponed::Waits { until, line }) = postponed {
+        let posted = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
+        settle_refused(runner, driver, joined, refused.as_ref()).await;
+        if posted.accepted() {
+            reply_delivered(completed_outcome);
+        }
+        let (line, outcome) = if line.is_none() || posted.may_have_landed() {
+            (WaitLine::Said, completed_outcome)
+        } else {
+            (WaitLine::Owed, MessageOutcome::ReplyFailed)
+        };
+        return Ended {
+            span_failure: posted.failure(),
+            deferred,
+            delivery: DeliveryDisposition::OverBudget { until, line },
+            ..outcome.into()
+        };
+    }
     let leave_request = *leave_request.lock();
     let leave = if matches!(completed_outcome, MessageOutcome::Answered)
         && let Some(table) = runner.follow.as_ref()
@@ -6000,6 +6093,7 @@ async fn session_turn(
         }
     };
     let delivery = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
+    settle_refused(runner, driver, joined, refused.as_ref()).await;
     // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
     let notice = match &delivery {
         Delivery::Undelivered { answer, .. } => match asked {
@@ -6489,6 +6583,70 @@ struct StoppedTurn<'a> {
     delivery: DeliveryDisposition,
 }
 
+struct Refused<'a> {
+    refusal: &'a Refusal,
+    at: SystemTime,
+}
+
+enum Postponed {
+    Waits {
+        until: SystemTime,
+        line: Option<String>,
+    },
+    Ends(String),
+}
+
+async fn postponed(
+    ticket: &crate::wake::DeliveryTicket,
+    &Refused { refusal, at }: &Refused<'_>,
+) -> Option<Postponed> {
+    let (promised, waited) = ticket.promised().await?;
+    match (refusal.retry, promised.announced(), waited) {
+        (Retry::After(wait), Announced::Silent, _)
+        | (Retry::After(wait), Announced::InChat, Some(WaitLine::Said)) => Some(Postponed::Waits {
+            until: at + wait,
+            line: None,
+        }),
+        (Retry::After(wait), Announced::InChat, Some(WaitLine::Owed) | None) => {
+            Some(Postponed::Waits {
+                until: at + wait,
+                line: Some(promised.waits(refusal)),
+            })
+        }
+        (Retry::Never, Announced::InChat, _) => Some(Postponed::Ends(promised.ends(refusal))),
+        (Retry::Never, Announced::Silent, _) => None,
+    }
+}
+
+async fn settle_refused(
+    runner: &SessionRunner,
+    driver: &Arc<dyn ChatDriver>,
+    joined: Vec<JoinedEnding>,
+    refused: Option<&Refused<'_>>,
+) {
+    let Some(refused) = refused else { return };
+    for JoinedEnding { id, reply, ticket } in joined {
+        let delivery = match postponed(&ticket, refused).await {
+            Some(Postponed::Waits { until, line }) => {
+                let said = match &line {
+                    Some(line) => post(driver, &reply, line).await.may_have_landed(),
+                    None => true,
+                };
+                DeliveryDisposition::OverBudget {
+                    until,
+                    line: if said { WaitLine::Said } else { WaitLine::Owed },
+                }
+            }
+            // The whole turn was too big; alone, this ending may fit.
+            Some(Postponed::Ends(_)) | None => DeliveryDisposition::Rejected,
+        };
+        runner.jobs.report_refused(id);
+        if let Ok(Err(crate::store::StoreFailed)) = offload(move || ticket.settle(delivery)).await {
+            dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
+        }
+    }
+}
+
 fn unposted_reminder(progress: &ProgressPolicy) -> DeliveryDisposition {
     progress
         .take_unposted_reminder()
@@ -6860,14 +7018,14 @@ pub(crate) async fn answer_outside_session(
 }
 
 async fn answer(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str) -> bool {
-    post(driver, message, text).await == Delivery::Delivered
+    post(driver, &message.reply, text).await == Delivery::Delivered
 }
 
-async fn post(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str) -> Delivery {
+async fn post(driver: &Arc<dyn ChatDriver>, reply: &ReplyTarget, text: &str) -> Delivery {
     let result = driver
-        .reply(&message.reply, OutboundReply::text(bound_outbound(text)))
+        .reply(reply, OutboundReply::text(bound_outbound(text)))
         .await;
-    Delivery::of(result, message.reply.service())
+    Delivery::of(result, reply.service())
 }
 
 async fn post_failure(
@@ -6875,7 +7033,7 @@ async fn post_failure(
     message: &InboundMessage,
     text: &str,
 ) -> DeliveryDisposition {
-    let posted = post(driver, message, text).await;
+    let posted = post(driver, &message.reply, text).await;
     if posted == Delivery::Delivered {
         reply_delivered(MessageOutcome::Failed);
     }

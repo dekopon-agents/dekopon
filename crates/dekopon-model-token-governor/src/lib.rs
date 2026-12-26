@@ -18,7 +18,7 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
-pub use budget::{Budget, GuestRefusal, Refusal, Reservation, Retry};
+pub use budget::{Budget, GuestRefusal, Refusal, Reservation, Retry, WaitingRefusal};
 pub use ledger::{AdmittedCall, Ledger, NotAdmitted, RowId, SaveAdmitted, SaveSettled, Unsaved};
 pub use meter::{Meter, MeterKind, MeterSpec, MeterStatus, Opening, Tokens, UnixMillis, Verdict};
 pub use metering::{

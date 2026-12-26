@@ -476,6 +476,21 @@ fn a_guest_refusal_speaks_of_the_agent() {
     );
 }
 
+#[test]
+fn a_refusal_of_waiting_work_asks_nobody_to_try_again() {
+    let near = refusal(
+        MeterKind::Session { length: hours(5) },
+        1_000,
+        10,
+        100,
+        Retry::After(Duration::from_secs(90)),
+    );
+    assert_eq!(
+        near.for_waiting_work().to_string(),
+        "I'm at 99% of my token budget (5-hour session window): 10 tokens left and this work needs about 100. It has room again in 2 minutes."
+    );
+}
+
 type RecordFields = Vec<(String, String)>;
 
 #[derive(Clone, Default)]
