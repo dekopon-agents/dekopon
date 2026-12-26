@@ -28,7 +28,7 @@ use crate::{
         adapter::{CallLines, EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
         cancel_label,
         card::{Cards, Surface},
-        live_answer::{Drawn, Finished, LiveAnswer, OPENS_AT_CHARS},
+        live_answer::{Drawn, Finished, LiveAnswer, OPENS_AT_CHARS, Replacement},
         text::{LiveNote, ProgressDetail, ProgressText, RenderState, Templates},
     },
     session::SessionCancellation,
@@ -1907,9 +1907,23 @@ impl Live {
         let in_place = self.ends_in_stream(&terminal);
         let streamed = self.streamed_text(&terminal);
         if !in_place {
-            let (showed, kept) = self
+            let (showed, replacement) = self
                 .deliver_with_status(async |live| live.withdraw_live_answer().await)
                 .await;
+            let kept = match replacement {
+                Replacement::Post => None,
+                Replacement::Edit(message) => Some(message),
+                Replacement::StoppedByReader(message) => {
+                    let delivery = self.stop_streamed_answer(message, showed).await;
+                    record_terminal(
+                        &self.stopped(),
+                        &self.counters,
+                        self.edits,
+                        self.keep_alives,
+                    );
+                    return self.report_undelivered(delivery, generation).await;
+                }
+            };
             self.withdrawn = match &mut terminal {
                 Terminal::Answered(reply) => {
                     reply.replaces = kept.map(Box::new);
@@ -2233,26 +2247,40 @@ impl Live {
         };
         match answer.draw(slack, target).await {
             Drawn::Shown => {}
-            // Slack's own event about the same Stop may have come first.
-            Drawn::StoppedByReader if self.cancellation.source().is_some() => {}
-            Drawn::StoppedByReader => {
-                if let Err(error) = slack.reader_stopped(target) {
-                    let stopped = self.cancellation.cancel_for_owner(CancelVia::NativeStop);
-                    dekopon_core::warn_event!(
-                        event: "gateway_slack_stop_not_passed_on",
-                        class: error.category(),
-                        error: &error,
-                        transport = %self.transport,
-                        stopped
-                    );
-                }
-            }
+            Drawn::StoppedByReader => self.stopped_by_reader(target),
         }
     }
 
-    async fn withdraw_live_answer(&mut self) -> (Option<String>, Option<MessageRef>) {
+    fn stopped_by_reader(&self, target: &LivenessTarget) {
+        self.cancellation.start_delivery();
+        if self.cancellation.cancel_for_owner(CancelVia::NativeStop)
+            && let Some(slack) = self.driver.slack()
+            && let Err(error) = slack.reader_stopped(target)
+        {
+            dekopon_core::warn_event!(
+                event: "gateway_slack_stop_not_passed_on",
+                class: error.category(),
+                error: &error,
+                transport = %self.transport
+            );
+        }
+    }
+
+    async fn stop_streamed_answer(
+        &mut self,
+        message: MessageRef,
+        showed: Option<String>,
+    ) -> Delivery {
+        self.stopped_by_reader(&message.target);
+        self.discard().await;
+        self.message = Some(message);
+        self.withdrawn = showed;
+        Delivery::Stopped { confirmed: 0 }
+    }
+
+    async fn withdraw_live_answer(&mut self) -> (Option<String>, Replacement) {
         let (Some(answer), Some(slack)) = (self.live_answer.take(), self.driver.slack()) else {
-            return (None, None);
+            return (None, Replacement::Post);
         };
         let showed = answer.showing();
         (showed, answer.remove(slack).await)
@@ -2268,9 +2296,7 @@ impl Live {
         let (Some(answer), Some(slack)) = (self.live_answer.take(), driver.slack()) else {
             return Err(reply);
         };
-        let finished = answer
-            .finish(slack, &reply, finalizing, &self.cancellation)
-            .await;
+        let finished = answer.finish_in_place(slack, &reply, finalizing).await;
         let message = match finished {
             Finished::InPlace(message) => message,
             Finished::MayHaveLanded(source) => {
@@ -2279,9 +2305,22 @@ impl Live {
                     UndeliveredAnswer::said(&source, self.reply.service()),
                 ));
             }
-            Finished::Whole { showed, kept } => {
+            Finished::StoppedByReader(message) => {
+                return Ok(self.stop_streamed_answer(message, answer.showing()).await);
+            }
+            Finished::Whole { showed } => {
+                if finalizing == Finalizing::Answer {
+                    self.cancellation.start_delivery();
+                }
+                reply.replaces = match answer.remove(slack).await {
+                    Replacement::Post => None,
+                    Replacement::Edit(message) => Some(Box::new(message)),
+                    Replacement::StoppedByReader(message) if finalizing == Finalizing::Answer => {
+                        return Ok(self.stop_streamed_answer(message, showed).await);
+                    }
+                    Replacement::StoppedByReader(message) => Some(Box::new(message)),
+                };
                 self.withdrawn = showed;
-                reply.replaces = kept.map(Box::new);
                 return Err(reply);
             }
         };

@@ -121,8 +121,14 @@ pub(super) struct StreamRemoval {
     pub(super) working: Mark,
 }
 
+#[derive(Debug)]
+pub(crate) enum Removal {
+    Deleted,
+    StoppedByReader,
+}
+
 impl StreamRemoval {
-    async fn run(self, pauses: Arc<Pauses>) -> Result<(), TransportError> {
+    async fn run(self, pauses: Arc<Pauses>) -> Result<Removal, TransportError> {
         let stop = || {
             if self.working.shown.lock().get(&self.working.key).is_some() {
                 &self.stop_working
@@ -133,12 +139,17 @@ impl StreamRemoval {
         let never = CancelSignal::never();
         let removing = |method| Call::waiting(method, &never, Retry::ThrottledOrUnclear);
         let stopped = pauses.send(removing("chat.stopStream"), || stop().try_clone());
-        if let Err(failed) = stopped.await {
-            tracing::debug!(
+        match stopped.await {
+            Ok(_) => {}
+            Err(Failed::Refused {
+                error: TransportError::Service { code },
+                ..
+            }) if code == super::stream::STOPPED_BY_USER => return Ok(Removal::StoppedByReader),
+            Err(failed) => tracing::debug!(
                 event = "gateway_slack_stream_stop_failed",
                 category = TransportError::from(failed).category(),
                 "gateway.slack.stream.stop.failed"
-            );
+            ),
         }
         let deleted = pauses.send(removing("chat.delete"), || self.delete.try_clone());
         match deleted.await.map_err(TransportError::from) {
@@ -146,7 +157,7 @@ impl StreamRemoval {
                 warn_left("chat.delete", &error);
                 Err(error)
             }
-            Ok(_) | Err(_) => Ok(()),
+            Ok(_) | Err(_) => Ok(Removal::Deleted),
         }
     }
 }
@@ -208,7 +219,7 @@ impl Removals {
         &self,
         pauses: &Arc<Pauses>,
         removal: StreamRemoval,
-    ) -> oneshot::Receiver<Result<(), TransportError>> {
+    ) -> oneshot::Receiver<Result<Removal, TransportError>> {
         let (removed, done) = oneshot::channel();
         let span = tracing::info_span!(parent: None, "slack.stream_removal");
         join_trace(&span, dekopon_telemetry::current_trace_context());

@@ -12,7 +12,7 @@ use super::{
     DEFAULT_PROGRESS_COOLDOWN, PostFailure, SlackReplier, Tables, TextPosts, answer_blocks,
     call::{Call, Failed, Retry},
     footer_uuid, notification_text,
-    removal::{Mark, StreamRemoval},
+    removal::{Mark, Removal, StreamRemoval},
 };
 use crate::transport::{
     LivenessTarget, MessageRef, OutboundReply, PostFate, ReplyTarget, TransportError,
@@ -26,6 +26,8 @@ pub(crate) enum StreamFailure {
     MayHaveLanded(TransportError),
     Refused(TransportError),
 }
+
+pub(super) const STOPPED_BY_USER: &str = "stopped_by_user";
 
 pub(super) struct ReaderStop {
     pub(super) user_id: String,
@@ -217,7 +219,7 @@ impl SlackReplier {
     pub(crate) fn withdraw_stream(
         &self,
         message: &MessageRef,
-    ) -> Result<oneshot::Receiver<Result<(), TransportError>>, TransportError> {
+    ) -> Result<oneshot::Receiver<Result<Removal, TransportError>>, TransportError> {
         let body = message_body(message)?;
         let mut still_working = body.clone();
         still_working["session_status"] = json!("processing");
@@ -283,7 +285,7 @@ impl SlackReplier {
                 if let TransportError::Service { code } = &error {
                     match code.as_str() {
                         "ratelimited" => held(),
-                        "stopped_by_user" => StreamFailure::StoppedByReader,
+                        STOPPED_BY_USER => StreamFailure::StoppedByReader,
                         "message_not_in_streaming_state" => StreamFailure::Closed,
                         _ => StreamFailure::Refused(error),
                     }
