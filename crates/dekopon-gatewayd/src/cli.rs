@@ -148,9 +148,10 @@ results, up to 8 MiB in all, and loses them when it stops.
 --json prints a line when a command starts and one when it ends:
   {"call":{"state":"started","id":1,"command":"gh pr diff 12"},"traceId":"..."}
   {"call":{"state":"done","id":1,"exit":0,"ms":812},"traceId":"..."}
-An id counts within one trace id. A command that a stop cuts off ends as "done" with exit 126, or as
-"cancelled" without an exit code. A command is the program and its arguments after the shell
-expanded them, cut at 500 characters; its output is never shown. Only provider commands have lines:
+An id counts within one trace id. A command that a stop or the time limit cuts off while it runs ends
+as "cancelled" without an exit code; one stopped before it was sent ends as "done" with exit 126. A
+command is the program and its arguments after the shell expanded them, cut at 500 characters; its
+output is never shown. Only provider commands have lines:
 shell builtins such as echo and sleep have none, and neither do commands inside a background job. A
 reply with "late":true answers something this command did not send.
 

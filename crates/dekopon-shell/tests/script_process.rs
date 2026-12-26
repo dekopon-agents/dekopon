@@ -169,6 +169,14 @@ impl CapabilityInvoker for Provider {
                         stderr: "out of memory".to_owned(),
                     });
                 }
+                if path == "held.md" || path == "lost.md" {
+                    while path == "held.md" && tree.check_active().is_ok() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return RunResult::Uncertain(CapabilityCallResult::Denied {
+                        reason: "it may have completed".to_owned(),
+                    });
+                }
                 assert_eq!(path, "notes.md");
                 let mut stdout = UnixStream::from(streams.stdout);
                 stdout.write_all(b"old\n").unwrap();
@@ -401,6 +409,51 @@ fn a_stop_ends_the_check_and_names_the_command_it_cut_off() {
         outcome.output,
         "said\nprobe.upper: denied: stopped while running; it may have completed\ndekopon-shell: script cancelled"
     );
+}
+
+#[test]
+fn a_file_read_cut_off_while_running_is_traced_as_stopped_and_not_as_denied() {
+    let traced_read = |path: &str, timeout: Duration, provider: &Provider| {
+        let limits = Limits {
+            timeout,
+            ..Limits::default()
+        };
+        let (_, spans) = traced(|| check_with(&format!("grep x {path}"), limits, provider));
+        let (_, fields) = spans
+            .iter()
+            .find(|(path, _)| path.last().is_some_and(|last| last == "shell.command:fs"))
+            .unwrap_or_else(|| panic!("no fs in {spans:?}"));
+        (
+            fields["outcome"].clone(),
+            fields["shell.command.exit_code"].clone(),
+        )
+    };
+    let whole = Limits::default().timeout;
+    let read = |outcome: &str| (outcome.to_owned(), "126".to_owned());
+
+    assert_eq!(
+        traced_read("held.md", Duration::from_millis(700), &Provider::default()),
+        read("timed-out")
+    );
+    assert_eq!(
+        traced_read("lost.md", whole, &Provider::default()),
+        read("denied")
+    );
+
+    let (stop, signal) = CancelSignal::pair();
+    let provider = Provider {
+        cancelled: vec![signal],
+        ..Provider::default()
+    };
+    let stopped = std::thread::scope(|scope| {
+        let check = scope.spawn(|| traced_read("held.md", whole, &provider));
+        while provider.sizes.lock().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.cancel();
+        check.join().unwrap()
+    });
+    assert_eq!(stopped, read("cancelled"));
 }
 
 #[test]

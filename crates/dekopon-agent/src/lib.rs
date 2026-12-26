@@ -672,7 +672,13 @@ impl CapabilityInvoker for BrokerLeg {
             });
             (id, word, Instant::now())
         });
-        let mut outcome = self.run_call(call, streams, tree);
+        let ran = self.run_call(call, streams, tree);
+        let cut_off = ran.is_err();
+        let mut outcome = ran.unwrap_or_else(|CutOff| {
+            dekopon_shell::RunResult::Uncertain(CapabilityCallResult::Denied {
+                reason: "stopped while running; it may have completed".to_owned(),
+            })
+        });
         // A command can return help without invoking a capability, leaving decline available.
         match &outcome {
             dekopon_shell::RunResult::Invoked { capability, .. } => {
@@ -698,11 +704,16 @@ impl CapabilityInvoker for BrokerLeg {
             | dekopon_shell::RunResult::Returned(result)
             | dekopon_shell::RunResult::NotRun(result)
             | dekopon_shell::RunResult::Uncertain(result)) = &outcome;
+            let (outcome, exit) = if cut_off {
+                (ToolOutcome::Cancelled, None)
+            } else {
+                (call_outcome(result), Some(result.into()))
+            };
             self.emit(ProgressEvent::ToolFinished {
                 id,
                 word,
-                outcome: call_outcome(result),
-                exit: Some(result.into()),
+                outcome,
+                exit,
                 duration: started.elapsed(),
             });
         }
@@ -888,6 +899,10 @@ fn storage_never_opened(error: &ClientError) -> Option<CapabilityCallResult> {
         detail: None,
     })
 }
+
+// The broker had the command when Stop, the end of the parent's work or the time limit came.
+#[cfg(unix)]
+struct CutOff;
 
 #[cfg(unix)]
 fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
@@ -1144,13 +1159,13 @@ impl BrokerLeg {
         call: dekopon_shell::RunCall,
         streams: dekopon_shell::Streams,
         tree: &TreeContext,
-    ) -> dekopon_shell::RunResult {
+    ) -> Result<dekopon_shell::RunResult, CutOff> {
         use dekopon_broker_protocol::RunRequest;
         use dekopon_shell::RunResult;
         if self.cancel.is_cancelled() || tree.is_cancelled() {
-            return RunResult::NotRun(CapabilityCallResult::Denied {
+            return Ok(RunResult::NotRun(CapabilityCallResult::Denied {
                 reason: "session-cancelled".to_owned(),
-            });
+            }));
         }
         let word = call.word.clone();
         let invocation = self.identifiers.next_invocation();
@@ -1183,20 +1198,20 @@ impl BrokerLeg {
             output,
         ) = match prepared {
             None => {
-                return RunResult::NotRun(CapabilityCallResult::Denied {
+                return Ok(RunResult::NotRun(CapabilityCallResult::Denied {
                     reason: "script-cancelled".to_owned(),
-                });
+                }));
             }
             Some(Err(refusal)) => {
                 dekopon_core::warn_event!(target: "dekopon_agent::audit", { audit.event = "agent.chat_asset_input.refused", reason = refusal.reason() }, "agent.chat_asset_input.refused");
-                return RunResult::NotRun(self.asset_refusal(refusal));
+                return Ok(RunResult::NotRun(self.asset_refusal(refusal)));
             }
             Some(Ok(prepared)) => prepared,
         };
         if cancel.is_cancelled() || tree.remaining().is_zero() {
-            return RunResult::NotRun(CapabilityCallResult::Denied {
+            return Ok(RunResult::NotRun(CapabilityCallResult::Denied {
                 reason: "script-cancelled".to_owned(),
-            });
+            }));
         }
         assets.streams = Some(dekopon_broker_protocol::Streams {
             stdin: streams.stdin,
@@ -1238,13 +1253,11 @@ impl BrokerLeg {
             })
         });
         match submitted {
-            None => RunResult::Uncertain(CapabilityCallResult::Denied {
-                reason: "stopped while running; it may have completed".to_owned(),
-            }),
-            Some(Err(error)) => run_failure(error),
+            None => Err(CutOff),
+            Some(Err(error)) => Ok(run_failure(error)),
             Some(Ok(response)) => {
                 drop(call_watch);
-                self.render_run(response, &word, &invocation_text, output, tree)
+                Ok(self.render_run(response, &word, &invocation_text, output, tree))
             }
         }
     }
@@ -4377,6 +4390,105 @@ mod tests {
                     format!("finished 1 {CAPABILITY} Cancelled None"),
                 ]
             );
+        }
+
+        enum Cause {
+            Stop,
+            ParentEnd,
+            TimeLimit,
+            BrokerLost,
+        }
+
+        async fn assert_running_command_finishes(cause: Cause, finished: &str, said: &str) {
+            let directory = private_broker_directory();
+            let (mut leg, mut observed, release) = stub_leg_parked(directory.path()).await;
+            leg.command_words.insert("probe".to_owned());
+            let (stop, stopped) = CancelSignal::pair();
+            let (over, ended) = CancelSignal::pair();
+            let (sink, progress) = recording_sink();
+            let calls = dekopon_process::CallBudget::new(4);
+            let leg = leg
+                .with_cancel_signal(stopped)
+                .with_progress(progress, calls.clone());
+            let limits = Limits {
+                timeout: match cause {
+                    Cause::TimeLimit => Duration::from_secs(2),
+                    Cause::Stop | Cause::ParentEnd | Cause::BrokerLost => Limits::default().timeout,
+                },
+                ..Limits::default()
+            };
+            let tree = dekopon_process::TreeContext::new(
+                limits,
+                calls,
+                dekopon_test_support::shell_threads(),
+            )
+            .with_parent_cancel(ended);
+            let run = tokio::task::spawn_blocking(move || {
+                let (_reader, stdout) = dekopon_shell::Streams::socket_pair().unwrap();
+                let call = dekopon_shell::RunCall {
+                    word: "probe".to_owned(),
+                    argv: Vec::new(),
+                };
+                let streams = dekopon_shell::Streams {
+                    stdin: None,
+                    stdout: stdout.into(),
+                };
+                leg.run(call, streams, &tree)
+            });
+            assert!(matches!(
+                observed.recv().await.unwrap().request,
+                BrokerRequest::Run { .. }
+            ));
+            match cause {
+                Cause::Stop => stop.cancel(),
+                Cause::ParentEnd => over.cancel(),
+                Cause::TimeLimit => {}
+                Cause::BrokerLost => drop(release),
+            }
+            let dekopon_shell::RunResult::Uncertain(result) = run.await.unwrap() else {
+                panic!("the command was running");
+            };
+            assert_eq!(ExitCode::from(&result), ExitCode::DENIED);
+            let CapabilityCallResult::Denied { reason } = result else {
+                panic!("the script reads a refusal's status");
+            };
+            assert!(reason.starts_with(said), "{reason}");
+            assert_eq!(
+                sink.labels(),
+                [
+                    "started 1 `probe` arguments=0 calls=0/4",
+                    "accepted",
+                    finished
+                ]
+            );
+        }
+
+        const CUT_OFF: &str = "finished 1 probe Cancelled None";
+        const CUT_OFF_SAID: &str = "stopped while running; it may have completed";
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_running_command_cut_off_by_stop_finishes_as_cancelled() {
+            assert_running_command_finishes(Cause::Stop, CUT_OFF, CUT_OFF_SAID).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_running_command_cut_off_by_its_parents_end_finishes_as_cancelled() {
+            assert_running_command_finishes(Cause::ParentEnd, CUT_OFF, CUT_OFF_SAID).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_running_command_cut_off_by_the_time_limit_finishes_as_cancelled() {
+            assert_running_command_finishes(Cause::TimeLimit, CUT_OFF, CUT_OFF_SAID).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_running_command_whose_broker_is_lost_still_finishes_as_denied() {
+            assert_running_command_finishes(
+                Cause::BrokerLost,
+                "finished 1 probe Denied Some(126)",
+                "the broker did not record an outcome for this invocation",
+            )
+            .await;
         }
 
         #[tokio::test(flavor = "multi_thread")]
