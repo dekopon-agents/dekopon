@@ -342,10 +342,8 @@ impl Builtin {
                 return Ok(Executed::Result(result));
             }
             Self::Wait => {
-                let executed = evaluator.run_simple_builtin(builtins::jobs::wait, arguments, input);
-                let ready = std::mem::take(&mut evaluator.jobs.ready);
-                evaluator.collect_waited(ready, executed.as_ref().err())?;
-                return executed;
+                drop(input);
+                return evaluator.wait_for_jobs(arguments);
             }
             Self::Kill => {
                 return evaluator.run_simple_builtin(builtins::jobs::kill, arguments, input);
@@ -2073,6 +2071,7 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                 })();
+                let status = status.and_then(|status| stage.wait_for_writers().map(|()| status));
                 let mut targets = std::mem::take(&mut stage.jobs.targets);
                 if let Err(FatalError::Limit(_)) = &status {
                     stage.collect_finished_jobs(
@@ -2239,10 +2238,14 @@ impl<'a> Evaluator<'a> {
         Ok(match started {
             Ok((id, limit)) => {
                 self.write_line(&format!("[{id}]"));
-                let output = Destination::for_job(self, &Sink::Value);
+                let mut output = Destination::for_job(self, &Sink::Value);
+                if output == Destination::Pipe && !background.writes_to_stdout() {
+                    output = Destination::for_job(self, &Sink::Diagnostics);
+                }
                 self.jobs.targets.insert(
                     id,
                     Started {
+                        text: Arc::clone(&background.text),
                         completion,
                         output: Some(output),
                         files,
@@ -2313,6 +2316,35 @@ impl<'a> Evaluator<'a> {
         completion.publish(&result);
         let id = control.file(Arc::clone(&background.text), started, result)?;
         Ok((id, limit))
+    }
+
+    fn wait_for_jobs(&mut self, arguments: &[String]) -> Result<Executed, FatalError> {
+        let executed =
+            self.run_simple_builtin(builtins::jobs::wait, arguments, StageInput::Inherited);
+        let cut_off = std::mem::take(&mut self.jobs.cut_off);
+        if executed.is_err() {
+            for id in cut_off {
+                let text = self.jobs.targets.get(&id).map(|job| &*job.text);
+                self.stopped_calls.push(crate::job::cut_off(id, text));
+            }
+        }
+        let ready = std::mem::take(&mut self.jobs.ready);
+        self.collect_waited(ready, executed.as_ref().err())?;
+        executed
+    }
+
+    fn wait_for_writers(&mut self) -> Result<(), FatalError> {
+        let writers: Vec<_> = self
+            .jobs
+            .targets
+            .iter()
+            .filter(|(_, job)| job.output == Some(Destination::Pipe))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        if !writers.is_empty() {
+            self.wait_for_jobs(&writers)?;
+        }
+        Ok(())
     }
 
     fn collect_finished_jobs(&mut self, targets: impl IntoIterator<Item = (JobId, Started)>) {

@@ -39,6 +39,7 @@ struct Provider {
     sizes: Mutex<Vec<usize>>,
     dropped: Mutex<Vec<u64>>,
     waiting: Option<WaitingJob>,
+    endless: Option<EndlessJob>,
 }
 
 // Keeps a job's process until its test runs it.
@@ -65,9 +66,40 @@ impl JobControl for WaitingJob {
     }
 }
 
+// A job that outlasts whoever waits for it.
+struct EndlessJob;
+
+impl JobControl for EndlessJob {
+    fn start(&self, _: JobSeed) -> Result<JobId, JobRefusal> {
+        Ok(JobId::new(1))
+    }
+
+    fn list(&self) -> Vec<JobSummary> {
+        Vec::new()
+    }
+
+    fn wait(
+        &self,
+        ids: &[JobId],
+        keep_waiting: &dyn Fn() -> bool,
+    ) -> Vec<Result<JobWait, JobRefusal>> {
+        while keep_waiting() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ids.iter().map(|_| Ok(JobWait::Interrupted)).collect()
+    }
+
+    fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
+        Err(JobRefusal::NotYours(id))
+    }
+}
+
 impl CapabilityInvoker for Provider {
     fn job_control(&self) -> Option<&dyn JobControl> {
-        self.waiting.as_ref().map(|jobs| jobs as &dyn JobControl)
+        match &self.waiting {
+            Some(jobs) => Some(jobs),
+            None => self.endless.as_ref().map(|jobs| jobs as &dyn JobControl),
+        }
     }
 
     fn cancel_signals(&self) -> Vec<CancelSignal> {
@@ -659,6 +691,7 @@ fn stopped(script: &str, meanwhile: impl FnOnce(u32)) -> (ScriptOutcome, Duratio
     let (stop, signal) = CancelSignal::pair();
     let provider = Provider {
         cancelled: vec![signal],
+        endless: Some(EndlessJob),
         ..Provider::default()
     };
     let limits = Limits {
@@ -714,6 +747,47 @@ fn a_process_that_ignores_a_stop_is_killed_and_the_gateway_says_the_script_ended
         );
         assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
         assert!(took >= Duration::from_secs(1), "{took:?}");
+    });
+}
+
+#[test]
+fn a_script_cut_off_while_a_stage_waits_names_the_job() {
+    let said = "job 1 (fetch \"$u\"): still running when this script ended; see `jobs --result 1`";
+    alone("a_script_cut_off_while_a_stage_waits_names_the_job", || {
+        for script in [
+            r#"{ fetch "$u" & } | cat; echo never"#,
+            r#"{ fetch "$u" & wait; } | cat; echo never"#,
+        ] {
+            let (outcome, _) = stopped(script, |_| {});
+            assert_eq!(
+                outcome.output,
+                format!("[1]\n{said}\ndekopon-shell: script cancelled"),
+                "{script}"
+            );
+            assert_eq!(outcome.exit_code, ExitCode::CANCELLED, "{script}");
+        }
+        let (killed, _) = stopped(r#"{ fetch "$u" & } | cat"#, |process| {
+            let process = rustix::process::Pid::from_raw(process.try_into().unwrap()).unwrap();
+            rustix::process::kill_process(process, rustix::process::Signal::STOP).unwrap();
+        });
+        assert_eq!(
+            killed.output,
+            format!("{said}\ndekopon-shell: script cancelled")
+        );
+        let limits = Limits {
+            timeout: Duration::from_secs(1),
+            ..Limits::default()
+        };
+        let provider = Provider {
+            endless: Some(EndlessJob),
+            ..Provider::default()
+        };
+        let late = check_with(r#"{ fetch "$u" & } | cat; echo never"#, limits, &provider);
+        assert_eq!(
+            late.output,
+            format!("[1]\n{said}\ndekopon-shell: script exceeded its 1000ms deadline")
+        );
+        assert_eq!(late.exit_code, ExitCode::TIMEOUT);
     });
 }
 
