@@ -28,6 +28,11 @@ impl Turns {
     fn holding(turns: impl IntoIterator<Item = Option<threads::Receiver<()>>>) -> Arc<Self> {
         Arc::new(Self(Mutex::new(turns.into_iter().collect())))
     }
+
+    // A turn has its place before its own thread asks the model and takes an entry.
+    async fn taken_down_to(&self, left: usize) {
+        yield_until("the turn asks the model", || self.0.lock().len() == left).await;
+    }
 }
 
 struct HeldTurn(Arc<Turns>);
@@ -273,9 +278,11 @@ const ASKED: &str = "asked to stop, waiting for 30 s of quiet";
 async fn people_are_answered_until_thirty_seconds_after_the_last_turn_ends() {
     let (capture, _guard) = capture_spans();
     let (finish, held) = threads::channel();
-    let room = Room::open(Turns::holding([Some(held), None])).await;
+    let turns = Turns::holding([Some(held), None]);
+    let room = Room::open(Arc::clone(&turns)).await;
     room.say(message("a long one"));
     room.running(1).await;
+    turns.taken_down_to(1).await;
     room.signal().await;
     pass(20).await;
     room.say(InboundMessage {
@@ -590,9 +597,11 @@ async fn a_reminder_due_during_the_wait_is_posted_and_the_quiet_begins_again() {
 async fn a_turn_that_never_ends_is_stopped_at_the_longest_wait() {
     let (capture, _guard) = capture_spans();
     let (_never, held) = threads::channel();
-    let room = Room::open(Turns::holding([Some(held)])).await;
+    let turns = Turns::holding([Some(held)]);
+    let room = Room::open(Arc::clone(&turns)).await;
     room.say(message("forever"));
     room.running(1).await;
+    turns.taken_down_to(0).await;
     let asked = room.signal().await;
     let people = room.people.clone();
     let stopped = room.stopped_with_a_thread_held().await;
@@ -612,9 +621,11 @@ async fn a_turn_that_never_ends_is_stopped_at_the_longest_wait() {
 async fn a_second_signal_begins_the_stop_at_once() {
     let (capture, _guard) = capture_spans();
     let (_never, held) = threads::channel();
-    let room = Room::open(Turns::holding([Some(held)])).await;
+    let turns = Turns::holding([Some(held)]);
+    let room = Room::open(Arc::clone(&turns)).await;
     room.say(message("forever"));
     room.running(1).await;
+    turns.taken_down_to(0).await;
     room.signal().await;
     pass(60).await;
     let again = room.signal().await;

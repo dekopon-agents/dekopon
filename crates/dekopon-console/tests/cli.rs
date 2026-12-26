@@ -817,30 +817,32 @@ fn a_collector_that_never_answers_leaves_the_scripts_own_code() {
     let fixture = pty_broker_fixture();
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let telemetry = fixture.socket.with_file_name("telemetry.yaml");
-    std::fs::write(
-        &telemetry,
-        format!(
-            "endpoint: http://{}\nexportTimeoutMs: 200\n",
-            silent.local_addr().unwrap()
-        ),
-    )
-    .unwrap();
-    let output = run(&fixture, SUBJECT)
-        .arg("--telemetry")
-        .arg(telemetry)
-        .arg("nosuch")
-        .output()
+    for collector in [
+        silent.local_addr().unwrap().to_string(),
+        "127.0.0.1:9".to_owned(),
+    ] {
+        std::fs::write(
+            &telemetry,
+            format!("endpoint: http://{collector}\nexportTimeoutMs: 200\n"),
+        )
         .unwrap();
-    let message = stderr(&output);
-    assert!(
-        message.contains("warning: telemetry flush/shutdown failed"),
-        "{message}"
-    );
-    assert_eq!(output.status.code(), Some(127), "{message}");
-    assert_eq!(
-        stdout(&output),
-        "dekopon-shell: nosuch: command not found\n"
-    );
+        let output = run(&fixture, SUBJECT)
+            .arg("--telemetry")
+            .arg(&telemetry)
+            .arg("nosuch")
+            .output()
+            .unwrap();
+        let message = stderr(&output);
+        assert!(
+            message.contains("warning: telemetry flush/shutdown failed"),
+            "{message}"
+        );
+        assert_eq!(output.status.code(), Some(127), "{message}");
+        assert_eq!(
+            stdout(&output),
+            "dekopon-shell: nosuch: command not found\n"
+        );
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

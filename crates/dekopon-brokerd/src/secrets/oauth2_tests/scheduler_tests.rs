@@ -330,6 +330,19 @@ async fn a_record_that_becomes_unreadable_mid_run_is_reported_once_and_never_ref
     assert!(!capture.text().contains(path.to_str().unwrap()));
 }
 
+// Yields and never sleeps: an idle runtime moves the paused clock past the request's own timeout.
+async fn refresh_saved(path: &Path, at: u64) {
+    let bound = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        if record["lastRefresh"] == at {
+            break;
+        }
+        assert!(std::time::Instant::now() < bound, "not saved: {record}");
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn transient_due_attempt_retries_after_five_minutes() {
     let dir = tempfile::tempdir().unwrap();
@@ -383,6 +396,7 @@ async fn transient_due_attempt_retries_after_five_minutes() {
     })
     .await
     .expect("retry due request");
+    refresh_saved(&path, 22 * 3600 + 5 * 60).await;
     stop.send(()).expect("stop receiver");
     task.await.unwrap().unwrap();
     let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -433,17 +447,7 @@ async fn reboot_recomputes_a_failed_due_attempt_from_the_record() {
         .await
         .expect("boot due request");
         if expected == 2 {
-            tokio::time::timeout(Duration::from_secs(20), async {
-                loop {
-                    let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-                    if record["lastRefresh"] == 22 * 3600 {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("persist on reboot");
+            refresh_saved(&path, 22 * 3600).await;
         }
         stop.send(()).expect("stop receiver");
         task.await.unwrap().unwrap();
