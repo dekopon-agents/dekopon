@@ -602,7 +602,7 @@ impl SlackTransport {
 
     async fn release_look(
         &mut self,
-        released: catchup::Released<SlackChannelKind>,
+        released: catchup::Released<SlackChannelKind, InboundMessage>,
     ) -> Result<(), TransportError> {
         let team = self.team_id.clone().ok_or(TransportError::Response)?;
         let catchup::Released {

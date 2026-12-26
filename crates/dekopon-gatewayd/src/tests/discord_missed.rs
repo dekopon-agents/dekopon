@@ -14,9 +14,15 @@ const DIRECT: &str = "200000000000000001";
 const TAGGED: &str = "200000000000000002";
 const FOLLOWED: &str = "200000000000000003";
 const THREAD: &str = "200000000000000004";
+const OTHER_USER: &str = "200000000000000005";
+const MANAGED_ROLE: &str = "200000000000000006";
 
 fn current_snowflake() -> u64 {
-    let now = SystemTime::now()
+    snowflake_ago(Duration::ZERO)
+}
+
+fn snowflake_ago(age: Duration) -> u64 {
+    let now = (SystemTime::now() - age)
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap();
     (u64::try_from(now.as_millis()).unwrap() - 1_420_070_400_000) << 22
@@ -54,6 +60,8 @@ struct Chats {
     posts: Vec<(String, Value)>,
     prompts: Vec<String>,
     park_model: bool,
+    role_failures: usize,
+    role_reads: usize,
 }
 
 struct Discord {
@@ -105,6 +113,18 @@ async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> 
         return json_response(
             200,
             json!({"choices":[{"message":answer(&format!("answer {turn}")), "finish_reason":"stop"}]}),
+        );
+    }
+    if url.path() == format!("/api/v10/guilds/{DISCORD_GUILD}/roles") {
+        let mut chats = discord.chats.lock();
+        chats.role_reads += 1;
+        if chats.role_failures > 0 {
+            chats.role_failures -= 1;
+            return json_response(500, json!({"message":"roles unavailable"}));
+        }
+        return json_response(
+            200,
+            json!([{"id": MANAGED_ROLE, "tags": {"bot_id": DISCORD_BOT}}]),
         );
     }
     if let Some(channel) = url.path().strip_prefix("/api/v10/channels/") {
@@ -326,8 +346,12 @@ impl World {
     fn post(&mut self, channel: &str, text: &str, tagged: bool) -> Value {
         self.next_id = current_snowflake().max(self.next_id + 1);
         let row = row(self.next_id, channel, text, tagged);
-        self.discord.chats.lock().rows.push(row.clone());
+        self.store(&row);
         row
+    }
+
+    fn store(&self, row: &Value) {
+        self.discord.chats.lock().rows.push(row.clone());
     }
 
     fn push(&self, frame: Value) {
@@ -397,12 +421,29 @@ async fn discord_recovers_a_dm_a_tag_and_followed_channel_and_thread_after_resta
     let prompts = world.prompts();
     let chats = world.discord.chats.lock();
     assert_eq!(chats.posts.len(), 8);
-    for ((channel, _), prompt) in chats.posts[4..].iter().zip(&prompts[4..]) {
+    let mut answered = BTreeSet::new();
+    for (channel, post) in &chats.posts[4..] {
+        assert!(
+            answered.insert(channel.as_str()),
+            "duplicate answer in {channel}"
+        );
+        let number = post["content"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("answer ")
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let prompt = &prompts[number - 1];
         let (_, text, _) = missed.iter().find(|(id, _, _)| id == channel).unwrap();
         assert!(prompt.contains(text), "{prompt}");
         assert!(prompt.contains("Discord couldn't reach me"), "{prompt}");
         assert!(prompt.contains(" UTC"), "{prompt}");
     }
+    assert_eq!(answered, BTreeSet::from([DIRECT, TAGGED, FOLLOWED, THREAD]));
     assert_eq!(
         chats
             .reads
@@ -668,8 +709,17 @@ async fn discord_bounds_a_look_to_ten_pages_and_one_hundred_eligible_lines() {
     for _ in 0..902 {
         world.post(TAGGED, "chatter", false);
     }
-    world.post(TAGGED, "below the eligible-line budget", true);
-    for _ in 0..99 {
+    let excluded = world.post(TAGGED, "below the eligible-line budget", true);
+    {
+        let mut chats = world.discord.chats.lock();
+        let row = chats
+            .rows
+            .iter_mut()
+            .find(|row| row["id"] == excluded["id"])
+            .unwrap();
+        row["author"]["id"] = json!(OTHER_USER);
+    }
+    for _ in 0..100 {
         world.post(TAGGED, "tag withdrawn by the missed stop", true);
     }
     world.post(TAGGED, "stop", false);
@@ -699,4 +749,276 @@ async fn discord_bounds_a_look_to_ten_pages_and_one_hundred_eligible_lines() {
     assert_eq!(chats.prompts.len(), 2);
     assert!(chats.prompts[1].contains("live after the capped look"));
     assert!(!chats.prompts[1].contains("tag withdrawn by the missed stop"));
+    assert!(
+        chats
+            .prompts
+            .iter()
+            .all(|prompt| !prompt.contains("below the eligible-line budget"))
+    );
+}
+
+#[tokio::test]
+async fn discord_does_not_read_back_a_live_stop_that_cancelled_work() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    for (index, channel) in [TAGGED, THREAD].into_iter().enumerate() {
+        world.discord.chats.lock().park_model = true;
+        let running = world.post(channel, "cancel this running request", true);
+        world.deliver(&running);
+        world
+            .until("running request reaches the model", || {
+                world.prompts().len() == index + 1
+            })
+            .await;
+        let stop = world.post(channel, "stop", false);
+        world.deliver(&stop);
+        world
+            .until("live stop cancels the turn", || {
+                world
+                    .logs
+                    .events_where(
+                        "dekopon_gatewayd",
+                        &[("event", "gateway_session_cancelled")],
+                    )
+                    .len()
+                    == index + 1
+            })
+            .await;
+    }
+    first.stop().await;
+    let second = world.start().await;
+    world
+        .until(
+            "both marked chats were checked without replaying their stops",
+            || {
+                world
+                    .logs
+                    .events_where(
+                        "dekopon_gatewayd",
+                        &[
+                            ("event", "gateway_discord_catchup"),
+                            ("chats.looked", "2"),
+                            ("lines.found", "0"),
+                        ],
+                    )
+                    .len()
+                    == 1
+            },
+        )
+        .await;
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn discord_keeps_a_fresh_waiter_when_the_previous_mark_expires() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    world.config["sessions"]["maxConcurrent"] = json!(1);
+    let first = world.start().await;
+    let old = row(
+        snowflake_ago(Duration::from_hours(25)),
+        TAGGED,
+        "yesterday's request",
+        true,
+    );
+    world.store(&old);
+    world.deliver(&old);
+    world.answers(1).await;
+
+    world.discord.chats.lock().park_model = true;
+    let blocker = world.post(DIRECT, "hold the only turn slot", false);
+    world.deliver(&blocker);
+    world
+        .until("the only slot is occupied", || world.prompts().len() == 2)
+        .await;
+    let waiting = world.post(TAGGED, "fresh request in an idle chat", true);
+    world.deliver(&waiting);
+    world
+        .until("the request waits for a slot", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd::audit",
+                    &[("audit.event", "gateway.admission"), ("outcome", "queued")],
+                )
+                .is_empty()
+        })
+        .await;
+    first.stop().await;
+    let before = world.discord.chats.lock().posts.len();
+    world.discord.chats.lock().park_model = false;
+    world.discord.changed.notify_waiters();
+    let second = world.start().await;
+    world.answers(before + 1).await;
+    second.stop().await;
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.prompts.len(), 3);
+    assert!(chats.prompts[2].contains("fresh request in an idle chat"));
+    assert!(chats.prompts[2].contains("Discord couldn't reach me"));
+    assert!(
+        chats
+            .posts
+            .iter()
+            .filter(|(channel, _)| channel == TAGGED)
+            .all(|(_, post)| post["content"] != "Stopped.")
+    );
+}
+
+#[tokio::test]
+async fn discord_applies_a_missed_follow_stop_before_counting_later_chatter() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    world.follow(FOLLOWED);
+    let first = world.start().await;
+    world.seed(FOLLOWED).await;
+    first.stop().await;
+    world.post(FOLLOWED, "stop", false);
+    for _ in 0..100 {
+        world.post(FOLLOWED, "chatter after the follow stopped", false);
+    }
+    let second = world.start().await;
+    world
+        .until("missed stop ends the follow", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd::gateway",
+                    &[("audit.event", "gateway.follow"), ("operation", "banished")],
+                )
+                .is_empty()
+        })
+        .await;
+    let tag = world.post(FOLLOWED, "explicit request after the follow stopped", true);
+    world.deliver(&tag);
+    world.answers(2).await;
+    second.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("explicit request after the follow stopped"));
+    assert!(!prompts[1].contains("chatter after the follow stopped"));
+}
+
+#[tokio::test]
+async fn discord_follow_only_recovers_untagged_lines_sent_during_the_invitation() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    let seed = row(
+        snowflake_ago(Duration::from_secs(120)),
+        FOLLOWED,
+        "seed request",
+        true,
+    );
+    world.store(&seed);
+    world.deliver(&seed);
+    world.answers(1).await;
+    let before = row(
+        snowflake_ago(Duration::from_secs(60)),
+        FOLLOWED,
+        "written before the follow",
+        false,
+    );
+    world.store(&before);
+    world.deliver(&before);
+    world
+        .until("live line is ignored before the follow", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd::gateway",
+                    &[
+                        ("event", "gateway_message_ignored"),
+                        ("reason", "not-addressed"),
+                    ],
+                )
+                .is_empty()
+        })
+        .await;
+    first.stop().await;
+    world.follow(FOLLOWED);
+    for index in 0..100 {
+        world.store(&row(
+            snowflake(&before) + index + 1,
+            FOLLOWED,
+            "earlier chatter",
+            false,
+        ));
+    }
+    world.post(FOLLOWED, "written during the follow", false);
+    let second = world.start().await;
+    world.answers(2).await;
+    second.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("written during the follow"));
+    assert!(
+        !prompts
+            .iter()
+            .any(|prompt| prompt.contains("written before the follow")
+                || prompt.contains("earlier chatter"))
+    );
+    assert!(
+        world
+            .logs
+            .events_where(
+                "dekopon_gatewayd",
+                &[
+                    ("event", "gateway_discord_catchup_capped"),
+                    ("channel", FOLLOWED)
+                ],
+            )
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn discord_resolves_replayed_role_tags_and_stops_before_deduplicating_history() {
+    let id = snowflake_ago(Duration::from_secs(1));
+    let role_row = |offset, text| {
+        let mut row = row(
+            id + offset,
+            TAGGED,
+            &format!("<@&{MANAGED_ROLE}> {text}"),
+            false,
+        );
+        row["mention_roles"] = json!([MANAGED_ROLE]);
+        row
+    };
+    let withdrawn = role_row(1, "request withdrawn by a managed-role stop");
+    let stop = role_row(2, "stop");
+    let kept = role_row(3, "managed-role request after stop");
+    let mut world = World::new(vec![
+        vec![],
+        [&withdrawn, &stop, &kept]
+            .into_iter()
+            .map(|line| discord_dispatch(snowflake(line), "MESSAGE_CREATE", line.clone()))
+            .collect(),
+    ])
+    .await;
+    let gateway = world.start().await;
+    let seed = row(id, TAGGED, "seed request", true);
+    world.store(&seed);
+    world.deliver(&seed);
+    world.answers(1).await;
+    world.discord.chats.lock().role_failures = 3;
+    for line in [&withdrawn, &stop, &kept] {
+        world.store(line);
+    }
+    world.push(json!({"op":7,"d":null}));
+    assert_eq!(world.handshake().await["op"], 6);
+    world.answers(2).await;
+    let tag = world.post(TAGGED, "ordinary tag after the resume", true);
+    world.deliver(&tag);
+    world.answers(3).await;
+    gateway.stop().await;
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.role_reads, 4);
+    assert_eq!(chats.posts.len(), 3);
+    assert_eq!(chats.prompts.len(), 3);
+    assert!(chats.prompts[1].contains("managed-role request after stop"));
+    assert!(chats.prompts[1].contains("Discord couldn't reach me"));
+    assert!(chats.prompts[2].contains("ordinary tag after the resume"));
+    assert!(
+        !chats
+            .prompts
+            .iter()
+            .any(|prompt| prompt.contains("withdrawn by a managed-role stop"))
+    );
 }

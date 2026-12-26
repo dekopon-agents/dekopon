@@ -8,7 +8,7 @@ use tokio::time::Instant;
 
 use super::{Call, HISTORY_PAGE_LIMIT, SlackChannelKind, SlackReplier, canonical_timestamp};
 use crate::transport::{
-    TransportError,
+    InboundMessage, TransportError,
     catchup::{self, LINES, Opened, PAGES, RETRY, Readback},
     marks,
 };
@@ -93,6 +93,7 @@ impl Readback for Chat {
     type Driver = SlackReplier;
     type Cache = BTreeMap<String, SlackChannelKind>;
     type Place = SlackChannelKind;
+    type Live = InboundMessage;
     const FINISHED: &'static str = "gateway_slack_catchup";
 
     fn open(marks: marks::ChatMarks, opened: Opened) -> Option<Self> {
@@ -366,11 +367,8 @@ mod tests {
             channel: "C0ROOM".to_owned(),
             thread: Some(root.to_owned()),
         };
-        let marks = marks::ChatMarks {
-            kind: marks::Kind::Slack(SlackChannelKind::Channel),
-            top: None,
-            threads: BTreeMap::from([(root.to_owned(), root.to_owned())]),
-        };
+        let mut marks = marks::ChatMarks::new(marks::Kind::Slack(SlackChannelKind::Channel));
+        marks.threads.insert(root.to_owned(), root.to_owned());
         let mut chat = Chat {
             marks,
             kind: SlackChannelKind::Channel,

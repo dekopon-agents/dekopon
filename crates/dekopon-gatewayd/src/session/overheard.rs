@@ -40,19 +40,23 @@ impl Due {
         self,
         table: &FollowTable,
         key: &str,
-        received_at: tokio::time::Instant,
+        message: &InboundMessage,
     ) -> Option<u64> {
         // A follow may begin during a slow lookup, after somebody wrote the line.
-        let written_before = match self {
-            Self::AtOnce | Self::Catchup => table
-                .invited(key)
-                .is_some_and(|(_, since)| received_at < since),
-            Self::WhenQuiet => false,
-        };
-        table
-            .ticket(key, SystemTime::now())
-            .invitation()
-            .filter(|_| !written_before)
+        let active = || table.ticket(key, SystemTime::now()).invitation();
+        match self {
+            Self::Catchup if message.transport_kind == ChatTransportKind::Discord => {
+                let sent = message.tracking.line()?.sent()?;
+                active().filter(|invitation| table.invited_at(key, *invitation, sent))
+            }
+            Self::AtOnce | Self::Catchup => {
+                let written_before = table
+                    .invited(key)
+                    .is_some_and(|(_, since)| message.received_at < since);
+                active().filter(|_| !written_before)
+            }
+            Self::WhenQuiet => active(),
+        }
     }
 }
 
@@ -586,7 +590,7 @@ impl SessionGate {
         let due = Due::of(&message);
         let mut floor = self.in_flight.lock();
         let follow = route.follow_key(&message.conversation);
-        if let Some(invitation) = due.invitation(table, &follow, message.received_at) {
+        if let Some(invitation) = due.invitation(table, &follow, &message) {
             if let Some(why) = due.refusal(&message) {
                 message.message_id = MessageId::Native(id);
                 return Hearing::Refused(Box::new(message), why);

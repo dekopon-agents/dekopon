@@ -69,9 +69,26 @@ pub(in crate::transport) struct ChatMarks {
     pub(in crate::transport) kind: Kind,
     pub(in crate::transport) top: Option<String>,
     pub(in crate::transport) threads: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discord_waiting: Option<DiscordWaiting>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct DiscordWaiting {
+    before: String,
+    newest: String,
 }
 
 impl ChatMarks {
+    pub(in crate::transport) fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            top: None,
+            threads: BTreeMap::new(),
+            discord_waiting: None,
+        }
+    }
+
     pub(in crate::transport) fn newest(&self) -> Option<&str> {
         self.top
             .iter()
@@ -121,7 +138,25 @@ fn expire(saved: &mut Saved, now: SystemTime) {
     let oldest = now.checked_sub(HORIZON).unwrap_or(SystemTime::UNIX_EPOCH);
     saved.retain(|_, chat| {
         let recent = |ts: &str| chat.kind.sent(ts).is_some_and(|sent| sent >= oldest);
-        chat.threads.retain(|_, ts| recent(ts));
+        if chat
+            .discord_waiting
+            .as_ref()
+            .is_some_and(|waiting| !recent(&waiting.newest))
+        {
+            chat.discord_waiting = None;
+        }
+        chat.threads.retain(|_, ts| {
+            if recent(ts) {
+                return true;
+            }
+            if let Some(waiting) = &chat.discord_waiting {
+                if *ts < waiting.before {
+                    ts.clone_from(&waiting.before);
+                }
+                return true;
+            }
+            false
+        });
         if chat.top.as_ref().is_some_and(|ts| !recent(ts)) {
             chat.top = None;
         }
@@ -133,6 +168,20 @@ fn expire(saved: &mut Saved, now: SystemTime) {
 struct Room {
     pending: BTreeSet<String>,
     dealt: BTreeSet<String>,
+}
+
+impl Room {
+    fn discord_waiting(&self) -> Option<DiscordWaiting> {
+        Some(DiscordWaiting {
+            before: discord_before(self.pending.first()?)?,
+            newest: self.pending.last()?.clone(),
+        })
+    }
+}
+
+fn discord_before(stamp: &str) -> Option<String> {
+    let id = stamp.parse::<u64>().ok()?;
+    Some(format!("{:020}", id.saturating_sub(1)))
 }
 
 #[derive(Default)]
@@ -236,6 +285,7 @@ impl Marks {
                                     kind: chat.kind.clone(),
                                     top: None,
                                     threads: BTreeMap::from([(root.clone(), mark.clone())]),
+                                    discord_waiting: None,
                                 },
                                 waiting: state.rooms.contains_key(&(channel.clone(), root.clone())),
                             },
@@ -405,11 +455,10 @@ impl Line {
         }
         let mut state = self.marks.state.lock();
         if !queued
-            && (matches!(self.kind, Kind::Discord(_))
-                || !state
-                    .saved
-                    .get(&self.chat.channel)
-                    .is_some_and(|chat| chat.threads.contains_key(&self.root)))
+            && !state
+                .saved
+                .get(&self.chat.channel)
+                .is_some_and(|chat| chat.threads.contains_key(&self.root))
         {
             return;
         }
@@ -427,12 +476,15 @@ impl Line {
         chat.threads
             .entry(self.root.clone())
             .or_insert_with(|| self.just_before());
-        state
+        let room = state
             .rooms
             .entry((self.chat.channel.clone(), self.root.clone()))
-            .or_default()
-            .pending
-            .insert(self.ts.clone());
+            .or_default();
+        room.pending.insert(self.ts.clone());
+        if let Kind::Discord(_) = self.kind {
+            let waiting = room.discord_waiting();
+            self.saved_chat(&mut state).discord_waiting = waiting;
+        }
         *status = Status::Waiting;
         self.marks.changed(&mut state);
     }
@@ -455,11 +507,7 @@ impl Line {
         state
             .saved
             .entry(self.chat.channel.clone())
-            .or_insert_with(|| ChatMarks {
-                kind: self.kind.clone(),
-                top: None,
-                threads: BTreeMap::new(),
-            })
+            .or_insert_with(|| ChatMarks::new(self.kind.clone()))
     }
 
     fn just_before(&self) -> String {
@@ -467,10 +515,7 @@ impl Line {
             Kind::Slack(_) => slack_instant(&self.ts)
                 .and_then(|at| at.checked_sub(Duration::from_micros(1)))
                 .map_or_else(|| self.ts.clone(), slack_timestamp),
-            Kind::Discord(_) => self.ts.parse::<u64>().map_or_else(
-                |_| self.ts.clone(),
-                |id| format!("{:020}", id.saturating_sub(1)),
-            ),
+            Kind::Discord(_) => discord_before(&self.ts).unwrap_or_else(|| self.ts.clone()),
         }
     }
 
@@ -543,18 +588,28 @@ impl Line {
         if let Some(through) = &through {
             room.dealt.retain(|ts| ts > through);
         }
+        let discord_waiting = match self.kind {
+            Kind::Discord(_) => room.discord_waiting(),
+            Kind::Slack(_) => None,
+        };
         if room.pending.is_empty() {
             state.rooms.remove(&key);
         }
-        if let Some(through) = through
-            && let Some(mark) = state
-                .saved
-                .get_mut(&self.chat.channel)
-                .and_then(|chat| chat.threads.get_mut(&self.root))
-            && *mark < through
-        {
-            *mark = through;
-            self.marks.changed(&mut state);
+        if let Some(chat) = state.saved.get_mut(&self.chat.channel) {
+            let mut changed = matches!(self.kind, Kind::Discord(_));
+            if changed {
+                chat.discord_waiting = discord_waiting;
+            }
+            if let Some(through) = through
+                && let Some(mark) = chat.threads.get_mut(&self.root)
+                && *mark < through
+            {
+                *mark = through;
+                changed = true;
+            }
+            if changed {
+                self.marks.changed(&mut state);
+            }
         }
     }
 }
@@ -678,9 +733,6 @@ mod tests {
         };
         assert_eq!(through(), 8);
         older.taken();
-        let chatter = marks.discord_line(&conversation, 11);
-        chatter.arrive(false);
-        chatter.taken();
         assert_eq!(through(), 10);
         assert!(
             marks

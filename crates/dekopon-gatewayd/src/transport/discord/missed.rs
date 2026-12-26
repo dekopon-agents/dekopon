@@ -35,6 +35,7 @@ impl Readback for Chat {
     type Driver = DiscordDriver;
     type Cache = ();
     type Place = Conversation;
+    type Live = super::Routed;
     const FINISHED: &'static str = "gateway_discord_catchup";
 
     fn open(marks: marks::ChatMarks, _: Opened) -> Option<Self> {

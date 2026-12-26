@@ -24,6 +24,7 @@ pub(super) trait Readback: Sized {
     type Driver;
     type Cache: Default;
     type Place;
+    type Live;
     const FINISHED: &'static str;
 
     fn open(marks: marks::ChatMarks, opened: Opened) -> Option<Self>;
@@ -52,10 +53,10 @@ pub(super) trait Readback: Sized {
     fn release(self, timed_out: bool) -> (Self::Place, Vec<Value>);
 }
 
-pub(super) struct Released<P> {
+pub(super) struct Released<P, L> {
     pub(super) chat: marks::ChatKey,
     pub(super) history: Option<(P, Vec<Value>)>,
-    pub(super) live: Vec<InboundMessage>,
+    pub(super) live: Vec<L>,
     pub(super) opened: Opened,
 }
 
@@ -70,9 +71,9 @@ pub(super) struct Look<R: Readback> {
     found: usize,
 }
 
-struct Chat<R> {
+struct Chat<R: Readback> {
     read: Option<R>,
-    live: Vec<InboundMessage>,
+    live: Vec<R::Live>,
     deadline: Option<Instant>,
 }
 
@@ -121,40 +122,24 @@ impl<R: Readback> Look<R> {
         look
     }
 
-    pub(super) fn hold(&mut self, message: Box<InboundMessage>) -> Result<(), Box<InboundMessage>> {
-        let Some(line) = message.tracking.line() else {
-            return Err(message);
-        };
+    pub(super) fn hold_line(
+        &mut self,
+        line: &marks::Line,
+        message: R::Live,
+    ) -> Result<(), R::Live> {
         let Some(chat) = self.chats.get_mut(line.chat()) else {
             return Err(message);
         };
         line.held_for_look();
         let first = *chat.deadline.get_or_insert_with(|| Instant::now() + WAIT);
-        chat.live.push(*message);
+        chat.live.push(message);
         if chat.live.len() >= LIVE_LIMIT {
             chat.deadline = Some(first.min(Instant::now()));
         }
         Ok(())
     }
 
-    pub(super) fn enrich(&mut self, late: InboundMessage) -> Result<(), Box<InboundMessage>> {
-        let Some(held) = self
-            .chats
-            .values_mut()
-            .flat_map(|chat| &mut chat.live)
-            .find(|held| {
-                held.message_id.native_id() == late.message_id.native_id()
-                    && held.subject == late.subject
-                    && held.conversation == late.conversation
-            })
-        else {
-            return Err(Box::new(late));
-        };
-        held.absorb(late);
-        Ok(())
-    }
-
-    pub(super) async fn next(&mut self, driver: &Arc<R::Driver>) -> Released<R::Place> {
+    pub(super) async fn next(&mut self, driver: &Arc<R::Driver>) -> Released<R::Place, R::Live> {
         loop {
             let now = Instant::now();
             let ready = self.chats.iter().find_map(|(key, chat)| {
@@ -242,6 +227,32 @@ impl<R: Readback> Look<R> {
             duration_ms = self.opened.1.elapsed().as_millis() as u64,
             "Chat catch-up ended"
         );
+    }
+}
+
+impl<R: Readback<Live = InboundMessage>> Look<R> {
+    pub(super) fn hold(&mut self, message: Box<InboundMessage>) -> Result<(), Box<InboundMessage>> {
+        let Some(line) = message.tracking.line() else {
+            return Err(message);
+        };
+        self.hold_line(&line, *message).map_err(Box::new)
+    }
+
+    pub(super) fn enrich(&mut self, late: InboundMessage) -> Result<(), Box<InboundMessage>> {
+        let Some(held) = self
+            .chats
+            .values_mut()
+            .flat_map(|chat| &mut chat.live)
+            .find(|held| {
+                held.message_id.native_id() == late.message_id.native_id()
+                    && held.subject == late.subject
+                    && held.conversation == late.conversation
+            })
+        else {
+            return Err(Box::new(late));
+        };
+        held.absorb(late);
+        Ok(())
     }
 }
 
