@@ -107,12 +107,6 @@ impl PartCalls {
         }
     }
 
-    fn count_then_record(&self, call: DriverCall) -> Result<(), TransportError> {
-        let outcome = self.count();
-        self.record(call);
-        outcome
-    }
-
     // Tests wait on the count and then read the list, so the call is in the list first.
     fn record_then_count(&self, call: DriverCall) -> Result<(), TransportError> {
         self.record(call);
@@ -407,7 +401,7 @@ impl TypingLease for RecordingTyping {
     }
 
     async fn renew(&self, target: &LivenessTarget) -> Result<(), TransportError> {
-        self.calls.count_then_record(DriverCall::Typing {
+        self.calls.record_then_count(DriverCall::Typing {
             target: rendered_target(target),
         })
     }
@@ -439,7 +433,7 @@ impl ProgressMessage for RecordingProgress {
         cancel: bool,
     ) -> Result<MessageRef, TransportError> {
         self.calls
-            .count_then_record(DriverCall::Progress(ProgressCall::Post {
+            .record_then_count(DriverCall::Progress(ProgressCall::Post {
                 target: rendered_target(target),
                 text: text.as_str().to_owned(),
                 cancel,
@@ -457,7 +451,7 @@ impl ProgressMessage for RecordingProgress {
         cancel: bool,
     ) -> Result<(), TransportError> {
         self.calls
-            .count_then_record(DriverCall::Progress(ProgressCall::Edit {
+            .record_then_count(DriverCall::Progress(ProgressCall::Edit {
                 message: rendered_message(message),
                 text: text.as_str().to_owned(),
                 cancel,
@@ -466,7 +460,7 @@ impl ProgressMessage for RecordingProgress {
 
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
         self.calls
-            .count_then_record(DriverCall::Progress(ProgressCall::Delete {
+            .record_then_count(DriverCall::Progress(ProgressCall::Delete {
                 message: rendered_message(message),
             }))
     }
@@ -477,7 +471,7 @@ impl ProgressMessage for RecordingProgress {
         reply: &OutboundReply,
     ) -> Result<(), TransportError> {
         self.calls
-            .count_then_record(DriverCall::Progress(ProgressCall::Finalize {
+            .record_then_count(DriverCall::Progress(ProgressCall::Finalize {
                 message: rendered_message(message),
                 text: reply.text.clone(),
             }))
@@ -498,7 +492,7 @@ impl TextStream for RecordingStream {
         cancel: bool,
     ) -> Result<MessageRef, TransportError> {
         self.calls
-            .count_then_record(DriverCall::Stream(StreamCall::Show {
+            .record_then_count(DriverCall::Stream(StreamCall::Show {
                 target: rendered_target(target),
                 message: message.map(rendered_message),
                 text: text.text.as_str().to_owned(),
@@ -518,7 +512,7 @@ impl TextStream for RecordingStream {
         _generation: u64,
     ) -> Result<(), TransportError> {
         self.calls
-            .count_then_record(DriverCall::Stream(StreamCall::Finalize {
+            .record_then_count(DriverCall::Stream(StreamCall::Finalize {
                 message: rendered_message(message),
                 text: reply.text.clone(),
             }))
@@ -548,7 +542,7 @@ impl SteerAck for RecordingSteerAck {
 #[async_trait]
 impl CancelButton for RecordingCancelButton {
     async fn ack(&self, press: &CancelPress) -> Result<(), TransportError> {
-        self.0.count_then_record(DriverCall::CancelAck {
+        self.0.record_then_count(DriverCall::CancelAck {
             subject: press.subject.clone(),
         })
     }

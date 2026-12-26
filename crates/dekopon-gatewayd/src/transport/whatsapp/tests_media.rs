@@ -914,9 +914,10 @@ pub(crate) async fn admitted_photo(
 }
 
 pub(crate) async fn admitted(origin: &str, webhook: &Value) -> (WhatsappTransport, InboundMessage) {
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve address");
-    let address = reservation.local_addr().expect("address");
-    drop(reservation);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
     let mut transport = WhatsappTransport::new(
         "wa".to_owned(),
         address,
@@ -931,7 +932,13 @@ pub(crate) async fn admitted(origin: &str, webhook: &Value) -> (WhatsappTranspor
         LivenessSettings::default(),
     )
     .expect("transport");
-    transport.connect().await.expect("listener");
+    webhook::serve(
+        listener,
+        transport.router(),
+        transport.name.clone(),
+        webhook::WEBHOOK_REQUEST_TIMEOUT,
+        &mut transport.server,
+    );
     let body = webhook.to_string();
     let digest = hmac_sha256(b"secret", body.as_bytes());
     let signature: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
