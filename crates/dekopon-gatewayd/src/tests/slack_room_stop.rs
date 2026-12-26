@@ -1226,6 +1226,7 @@ async fn a_public_threads_redelivered_stop_cannot_end_a_newer_invitation() {
                     received_at,
                 ),
                 TransportEvent::Connected { .. }
+                | TransportEvent::SlackCatchup { .. }
                 | TransportEvent::LateForward(_)
                 | TransportEvent::Delivery(..)
                 | TransportEvent::CancelRequested(_)

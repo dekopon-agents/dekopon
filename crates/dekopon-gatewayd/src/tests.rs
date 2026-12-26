@@ -179,6 +179,7 @@ mod slack_delivery;
 mod slack_downloads;
 mod slack_follow_route;
 mod slack_forwards;
+mod slack_missed;
 mod slack_pauses;
 mod slack_plan;
 mod slack_question_restart;

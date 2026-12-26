@@ -14,6 +14,14 @@ pub(super) struct Floor {
 }
 
 impl Floor {
+    fn leave_slack_waiters(&mut self) {
+        for holder in self.holders.values_mut() {
+            if let Holder::Session(mailbox) = holder {
+                drop(mailbox.withdraw(|_, entry| entry.message.tracking.leave_for_readback()));
+            }
+        }
+    }
+
     // Only what may take a waiting place keeps one: an unaddressed line or a job notice rides along.
     fn asks(&self, thread: &Thread) -> bool {
         match self.holders.get(&thread.key) {
@@ -263,10 +271,14 @@ impl Line {
     fn held_back(&self, index: usize, holders: &BTreeMap<AdmissionKey, Holder>) -> bool {
         let thread = &self.waiters[index].thread;
         let running = match holders.get(&thread.key) {
-            Some(Holder::Session(mailbox)) => mailbox.active.iter().any(|turn| {
-                !thread.independent
-                    || same_conversation(&thread.conversation, &turn.native_conversation)
-            }),
+            Some(Holder::Session(mailbox)) => {
+                mailbox.active.iter().any(|turn| {
+                    !thread.independent
+                        || same_conversation(&thread.conversation, &turn.native_conversation)
+                }) || mailbox.line.iter().any(|entry| {
+                    thread.owns(&entry.message) && entry.message.tracking.waits_for_catchup()
+                })
+            }
             Some(Holder::Probe) | None => false,
         };
         running
@@ -508,8 +520,13 @@ impl SessionGate {
         }
     }
 
+    pub(crate) fn leave_slack_waiters(&self) {
+        self.in_flight.lock().leave_slack_waiters();
+    }
+
     pub(crate) fn close_line(&self) {
         let mut floor = self.in_flight.lock();
+        floor.leave_slack_waiters();
         let Floor { holders, line } = &mut *floor;
         line.doors = Doors::Closed;
         let pending: Vec<_> = line

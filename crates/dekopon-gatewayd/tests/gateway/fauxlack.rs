@@ -570,6 +570,7 @@ fn config_problems(
             | dekopon_gatewayd::GatewaydError::TransportsLost
             | dekopon_gatewayd::GatewaydError::Journal { .. }
             | dekopon_gatewayd::GatewaydError::CacheKeySecret(_)
+            | dekopon_gatewayd::GatewaydError::SlackMarks
             | dekopon_gatewayd::GatewaydError::Store(_)
             | dekopon_gatewayd::GatewaydError::Proxy(_)
             | dekopon_gatewayd::GatewaydError::ControlApi(_)

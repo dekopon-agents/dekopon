@@ -386,6 +386,7 @@ impl Room {
                 received_at,
             ),
             TransportEvent::Connected { .. }
+            | TransportEvent::SlackCatchup { .. }
             | TransportEvent::LateForward(_)
             | TransportEvent::Delivery(..)
             | TransportEvent::CancelRequested(_)

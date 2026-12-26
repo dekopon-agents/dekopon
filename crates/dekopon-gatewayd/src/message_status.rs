@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::SystemTime};
 
 use dekopon_agent::CancelSource;
 use dekopon_concurrency::Mutex;
@@ -46,6 +46,8 @@ impl TurnWatch {
 struct Watchers {
     turn: Option<TurnWatch>,
     owed: Vec<Owed>,
+    slack: Option<Arc<crate::transport::slack::marks::Line>>,
+    missed: Option<SystemTime>,
 }
 
 #[derive(Clone)]
@@ -72,6 +74,7 @@ impl Tracking {
         Self::new(Watchers {
             turn: Some(turn),
             owed: owed.into_iter().collect(),
+            ..Watchers::default()
         })
     }
 
@@ -79,7 +82,52 @@ impl Tracking {
         Self::new(Watchers {
             turn: None,
             owed: owed.into_iter().collect(),
+            ..Watchers::default()
         })
+    }
+
+    pub(crate) fn slack_line(&self, line: Arc<crate::transport::slack::marks::Line>) {
+        self.0.lock().slack = Some(line);
+    }
+
+    pub(crate) fn line(&self) -> Option<Arc<crate::transport::slack::marks::Line>> {
+        self.0.lock().slack.clone()
+    }
+
+    pub(crate) fn waits_for_catchup(&self) -> bool {
+        self.line().is_some_and(|line| line.waits_for_catchup())
+    }
+
+    pub(crate) fn leave_for_readback(&self) -> bool {
+        self.line().is_some_and(|line| line.leave_for_readback())
+    }
+
+    pub(crate) fn taken(&self) {
+        if let Some(line) = self.line() {
+            line.taken();
+        }
+    }
+
+    pub(crate) async fn checkpoint(&self) -> Result<(), crate::store::StoreFailed> {
+        if let Some(line) = self.line() {
+            line.checkpoint().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn missed_at(&self, opened: SystemTime) {
+        self.0.lock().missed = Some(opened);
+    }
+
+    pub(crate) fn missed(&self) -> Option<SystemTime> {
+        self.0.lock().missed
+    }
+
+    pub(crate) fn time_line(&self, text: String) -> String {
+        match self.line().filter(|_| self.missed().is_some()) {
+            Some(line) => line.time_line(text),
+            None => text,
+        }
     }
 
     pub(crate) fn absorb(&self, other: Self) {
@@ -99,6 +147,7 @@ impl Tracking {
     }
 
     pub(crate) fn finished(&self, end: impl Into<TurnEnd>) {
+        self.taken();
         let end = end.into();
         let (turn, owed) = {
             let mut watchers = self.0.lock();

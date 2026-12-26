@@ -209,7 +209,13 @@ impl ChatTransport for RecoveringTransport {
                 match self.inner.next().await {
                     Ok(event) => return Ok(event),
                     Err(error) => {
-                        self.open(Some(error)).await?;
+                        let identity = self.open(Some(error)).await?;
+                        if self.inner.driver().slack().is_some() {
+                            return Ok(TransportEvent::Connected {
+                                name: self.name().to_owned(),
+                                identity,
+                            });
+                        }
                     }
                 }
             }

@@ -40,6 +40,7 @@ pub(crate) fn when_to_stop(
             return pending().await;
         }
         if longest_wait.is_zero() {
+            runner.gate.leave_slack_waiters();
             return;
         }
         let since = Instant::now();
@@ -58,6 +59,7 @@ pub(crate) fn when_to_stop(
             () = sleep(longest_wait) => Cause::LongestWait,
             () = reached.notified() => Cause::Quiet,
         };
+        runner.gate.leave_slack_waiters();
         cause.record(since.elapsed(), &runner);
     };
     (begins, QuietWatch { asked, quiet })
@@ -65,7 +67,11 @@ pub(crate) fn when_to_stop(
 
 impl QuietWatch {
     // Only the serve loop sees the sessions, so it asks only while it has none.
-    pub(super) async fn reached(&mut self, runner: &SessionRunner) {
+    pub(super) async fn reached(
+        &mut self,
+        runner: &SessionRunner,
+        still_quiet: impl FnOnce() -> bool,
+    ) {
         let asked = self.asked.wait_for(Option::is_some).await;
         let Some(asked) = asked.ok().and_then(|asked| *asked) else {
             return pending().await;
@@ -85,7 +91,11 @@ impl QuietWatch {
             }
             sleep_until(last_work + QUIET).await;
         }
-        self.quiet.notify_one();
+        if still_quiet() {
+            self.quiet.notify_one();
+        } else {
+            pending::<()>().await;
+        }
     }
 }
 
