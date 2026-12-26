@@ -787,3 +787,129 @@ async fn a_persons_stop_ends_the_turn_that_went_on_for_good() {
     assert_eq!(world.asked().len(), 3);
     third.stop().await;
 }
+
+#[tokio::test]
+async fn a_queued_picture_can_be_sent_once_after_a_cut() {
+    for how in [End::Kill, End::Stop] {
+        let world = World::granted(Grant::Pictures).await;
+        let first = world.begin(how).await;
+        dekopon_test_support::supply_worker();
+        let send = "gpt-image send chat-asset:1";
+        world.see(|chats| {
+            chats.scripted.extend([
+                script_call("gpt-image edit --prompt bars"),
+                script_call(send),
+                script_call(CUT),
+                script_call(send),
+            ])
+        });
+        world.say(&said(DIRECT, None, ASKER, "draw the bars"));
+        world.asleep(3).await;
+        assert!(
+            world.shown().contains("chat-asset:1 queued"),
+            "{}",
+            world.shown()
+        );
+        first.end().await;
+        assert!(world.see(|chats| chats.uploads.is_empty()));
+        let second = world.start().await;
+        world.answers(2).await;
+        second.stop().await;
+        let uploads = world.see(|chats| chats.uploads.clone());
+        assert_eq!(uploads.len(), 1, "{}", world.shown());
+        assert_eq!(uploads[0]["channel_id"], DIRECT);
+        assert_eq!(uploads[0]["files"].as_array().unwrap().len(), 1);
+        assert_eq!(uploads[0]["files"][0]["id"], "F1");
+    }
+}
+
+#[tokio::test]
+async fn a_picture_is_marked_sent_before_the_first_upload_request() {
+    for delivery in [answer("here"), script_call("chat slack message post bars")] {
+        let world = World::granted(Grant::Pictures).await;
+        let first = world.begin(End::Kill).await;
+        let describe = "files.getUploadURLExternal";
+        world.see(|chats| {
+            chats.parked.insert((describe, ""));
+            chats.scripted.extend([
+                script_call("gpt-image edit --prompt bars"),
+                script_call("gpt-image send chat-asset:1"),
+                delivery,
+            ]);
+        });
+        world.say(&said(DIRECT, None, ASKER, "draw the bars"));
+        world
+            .until("Slack receives the upload request", |world| {
+                world.see(|chats| chats.calls.iter().any(|(method, _)| method == describe))
+            })
+            .await;
+        first.end().await;
+        assert_eq!(world.asked().len(), 3);
+        let index: Value = serde_json::from_slice(
+            &fs::read(world.directory.path().join("assets/index.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(index["bindings"][0]["sent"], true);
+    }
+}
+
+async fn cut_job_report(channel: &str, how: End) -> World {
+    let world = World::new().await;
+    let first = world.begin(how).await;
+    let root = world.followed(channel).await;
+    world.see(|chats| {
+        chats.scripted.extend([
+            script_call("sleep 1 && echo built-$((20 + 3)) &"),
+            answer("started"),
+        ])
+    });
+    world.script_the_cut();
+    world.say(&said(
+        channel,
+        Some(&root),
+        ASKER,
+        "<@U0BOTBOT> build the release",
+    ));
+    world.asleep(5).await;
+    assert!(world.shown().contains("built-23"), "{}", world.shown());
+    first.end().await;
+    world
+}
+
+#[tokio::test]
+async fn a_cut_job_report_finds_its_first_steps_in_the_shared_chat() {
+    for channel in [ROOM, PRIVATE] {
+        for how in [End::Kill, End::Stop] {
+            let world = cut_job_report(channel, how).await;
+            let second = world.start().await;
+            world.answers(3).await;
+            assert_eq!(world.asked().len(), 6);
+            in_order(
+                &world.shown(),
+                &["build the release", "built-23", "first-step-42", CUT, NOTE],
+            );
+            second.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_different_jobs_cut_report_does_not_restore_the_room() {
+    let world = cut_job_report(PRIVATE, End::Kill).await;
+    let [path] = &world.running()[..] else {
+        panic!("one report was cut");
+    };
+    let written = fs::read_to_string(path).unwrap();
+    let (opening, rest) = written.split_once('\n').unwrap();
+    let mut opening: Value = serde_json::from_str(opening).unwrap();
+    let id = &mut opening["turn"]["origin"]["job"]["id"];
+    assert_eq!(*id, 1);
+    *id = json!(2);
+    fs::write(path, format!("{opening}\n{rest}")).unwrap();
+    let second = world.start().await;
+    world.answers(3).await;
+    let shown = world.shown();
+    assert!(shown.contains("job 1 ended"), "{shown}");
+    assert!(!shown.contains("first-step-42"), "{shown}");
+    second.stop().await;
+}

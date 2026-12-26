@@ -2974,8 +2974,6 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                     return Ok(None);
                 }
                 row.asset.sent = true;
-                // The following pin persists send state and recency in one index write.
-                self.store.retention.lock().mark_sent(key, &row.asset);
                 Ok(Some((row.asset.mime.clone(), row.asset.encoding)))
             })
             .unwrap_or(Err(BlobError::Unauthorized))?;
@@ -2988,6 +2986,21 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                 Ok(GeneratedImage::new(data, mime, encoding))
             })
             .transpose()
+    }
+    fn leaving_queue(&self, ids: &[u64]) -> Result<(), BlobError> {
+        let mut files = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let ScopedBlob { access, id, .. } = self.scoped(id);
+            let file = access
+                .with_active(|key| {
+                    row_mut(&mut self.store.entries.lock(), key, id)
+                        .map(|row| storage::Sought::of(key, &row.asset))
+                })
+                .ok_or(BlobError::Unauthorized)?
+                .ok_or(BlobError::Unknown)?;
+            files.push(file);
+        }
+        self.store.retention.lock().persist_sent(&files)
     }
     fn delivery_failed(&self, files: UndeliveredFiles) {
         self.access.with_active(|key| {
@@ -5318,6 +5331,43 @@ pub(crate) mod retention_tests {
     }
 
     #[tokio::test]
+    async fn a_failed_send_index_write_keeps_the_batch_out_of_the_upload() {
+        let world = Journaled::new();
+        let (capture, _guard) = crate::tests::capture_spans();
+        let turn = session(Arc::new(world.store), access("pictures"));
+        let queue = ReplyAttachments::new(
+            AttachmentLimit::new(2, Holding::OneAtATime),
+            Arc::<SessionAssets>::clone(&turn),
+            "slack".to_owned(),
+        );
+        for bytes in [b"abc", b"def"] {
+            let (fd, metadata) = received(bytes, "image/png", AssetEncoding::Identity);
+            let id = turn.register(fd, &metadata, "image.edit", "draw").unwrap();
+            queue.receive([], vec![], vec![id], ("image.send", "send"), None);
+            assert!(turn.send(id).unwrap().is_none());
+        }
+        assert_eq!(queue.remaining(), 0);
+        std::fs::create_dir(world.directory.path().join("assets/index.pending")).unwrap();
+        assert!(queue.take().is_empty());
+        let failed = turn.store.undelivered_files(&turn.access).unwrap();
+        assert_eq!(failed.failed.len(), 2);
+        let stopped = capture.events_where(
+            "dekopon_agent::audit",
+            &[("audit.event", "agent.asset.upload_stopped")],
+        );
+        assert_eq!(stopped.len(), 1);
+        assert!(stopped[0].field("error").is_some());
+        let index = turn.store.retention.lock().index_snapshot();
+        assert!(
+            index["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|file| file["sent"].is_null())
+        );
+    }
+
+    #[tokio::test]
     async fn generated_recall_preserves_encoding_and_send_state_and_never_reuses_removed_numbers() {
         let directory = tempfile::tempdir().unwrap();
         let journal = crate::memory::journal::Journal::open(
@@ -5372,6 +5422,7 @@ pub(crate) mod retention_tests {
         let draft = generate(&turn, b"def");
         let removed = generate(&turn, b"def");
         assert!(turn.send(sent).unwrap().is_some());
+        turn.leaving_queue(&[sent]).unwrap();
         save(&turn);
         let pending = directory.path().join("assets/index.pending");
         std::fs::create_dir(&pending).unwrap();

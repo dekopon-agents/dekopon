@@ -11,6 +11,7 @@ const KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Default)]
 pub(crate) struct CutTurns {
     pub(crate) going_on: Vec<GoesOn>,
+    pub(crate) job_rooms: BTreeMap<dekopon_process::JobId, SlackRoom>,
     pub(crate) told: Vec<Telling>,
     pub(crate) posts: Vec<(dekopon_core::TransportId, Post)>,
     cut: usize,
@@ -417,7 +418,10 @@ impl Start<'_> {
                 self.folder.cut_wakes.lock().insert(*id);
                 true
             }
-            Origin::Job => true,
+            Origin::Job { id } => {
+                turns.job_rooms.insert(*id, cut.opening.room);
+                true
+            }
             Origin::Message { .. }
             | Origin::Press { .. }
             | Origin::Followed { .. }
@@ -488,7 +492,7 @@ impl Start<'_> {
             origin @ (Origin::Message { .. } | Origin::Press { .. } | Origin::Event(_)) => {
                 origin.clone()
             }
-            Origin::Wake { .. } | Origin::Job | Origin::Subagent => return None,
+            Origin::Wake { .. } | Origin::Job { .. } | Origin::Subagent => return None,
         };
         Some((anchor, origin))
     }
@@ -620,7 +624,7 @@ impl Start<'_> {
         };
         // A row of its own runs a reminder again under the same id.
         let once = match &cut.opening.origin {
-            Origin::Wake { .. } | Origin::Job => false,
+            Origin::Wake { .. } | Origin::Job { .. } => false,
             Origin::Message { .. }
             | Origin::Press { .. }
             | Origin::Followed { .. }

@@ -88,6 +88,8 @@ struct Chats {
     parked: HashSet<(&'static str, &'static str)>,
     calls: Vec<(String, HashMap<String, String>)>,
     posts: Vec<Value>,
+    uploads: Vec<Value>,
+    upload_url: String,
     acks: Vec<String>,
     line: Option<mpsc::UnboundedSender<Push>>,
     connections: usize,
@@ -202,6 +204,22 @@ impl Chats {
             }
             "conversations.history" => self.history(query),
             "conversations.replies" => self.thread(query),
+            "files.getUploadURLExternal" => {
+                json!({"ok": true, "file_id": "F1", "upload_url": self.upload_url})
+            }
+            "files.completeUploadExternal" => {
+                let upload: Value = serde_json::from_str(body).unwrap();
+                let reply = json!({"ok": true, "files": upload["files"]});
+                self.posts
+                    .push(json!({"text": upload["initial_comment"].as_str().unwrap_or_default()}));
+                self.uploads.push(upload);
+                reply
+            }
+            "files.info" => {
+                let share =
+                    json!({"ts": ago(0), "thread_ts": self.uploads.last().unwrap()["thread_ts"]});
+                json!({"ok": true, "file": {"shares": {"private": {DIRECT: [share]}}}})
+            }
             "chat.postMessage" => {
                 let post: Value = serde_json::from_str(body).unwrap();
                 let channel = post["channel"].as_str().unwrap().to_ascii_uppercase();
@@ -382,15 +400,19 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
                         ResponseEnvelope::session_refused(&SessionRefusal::UnmappedSubject)
                     }
                     who => ResponseEnvelope::chat_capabilities(
-                        vec![capability(match grant {
-                            Grant::Nothing => "cli-probe.upper",
-                            Grant::Follow => STAY,
-                            Grant::Pictures => "gpt-image.edit",
-                        })],
+                        match grant {
+                            Grant::Nothing => vec![capability("cli-probe.upper")],
+                            Grant::Follow => vec![capability(STAY)],
+                            Grant::Pictures => vec![
+                                capability("gpt-image.edit"),
+                                capability("gpt-image.send"),
+                                capability("chat.slack.message.post"),
+                            ],
+                        },
                         match grant {
                             Grant::Nothing => Vec::new(),
                             Grant::Follow => vec!["follow".to_owned()],
-                            Grant::Pictures => vec!["gpt-image".to_owned()],
+                            Grant::Pictures => vec!["gpt-image".to_owned(), "chat".to_owned()],
                         },
                         BTreeMap::new(),
                         who.map(|who| {
@@ -410,6 +432,19 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
                 dekopon_broker_protocol::ERROR_STORAGE_ABSENT,
                 "no workspace is stored",
             ),
+            BrokerRequest::Run { word, .. } if grant == Grant::Pictures && word == "chat" => {
+                super::reply_attachments::post_proposal("bars")
+            }
+            BrokerRequest::Run { argv, .. }
+                if grant == Grant::Pictures
+                    && argv.contains(&dekopon_broker_protocol::Arg::Text("send".into())) =>
+            {
+                run.extend([
+                    plain_response(invoked("gpt-image.send", json!({}))),
+                    queued_response(1),
+                ]);
+                return dekopon_test_support::next_broker_reply(request, &mut run);
+            }
             BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::CarryWorkspace { .. }
@@ -531,7 +566,10 @@ impl World {
         let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", http.local_addr().unwrap());
         let slack = Arc::new(FakeSlack {
-            chats: Mutex::default(),
+            chats: Mutex::new(Chats {
+                upload_url: format!("{base}/upload"),
+                ..Default::default()
+            }),
             changed: Notify::new(),
             socket: format!("ws://{}", sockets.local_addr().unwrap()),
         });

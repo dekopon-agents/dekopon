@@ -71,7 +71,9 @@ pub(crate) enum Origin {
         #[serde(with = "crate::store::wake_id")]
         id: WakeId,
     },
-    Job,
+    Job {
+        id: dekopon_process::JobId,
+    },
     Subagent,
 }
 
@@ -87,7 +89,7 @@ impl Origin {
             },
             MessageId::Github(batch) => Self::Event(batch.clone()),
             MessageId::Wake { id, .. } => Self::Wake { id: *id },
-            MessageId::Job { .. } => Self::Job,
+            MessageId::Job { id, .. } => Self::Job { id: *id },
             MessageId::Subagent { .. } => Self::Subagent,
             MessageId::Resumed(resumed) => resumed.origin.clone(),
         }
@@ -97,7 +99,7 @@ impl Origin {
         match self {
             Self::Message { id } | Self::Press { id } | Self::Followed { id, .. } => Some(id),
             Self::Event(batch) => Some(batch.lead().delivery.as_str()),
-            Self::Wake { .. } | Self::Job | Self::Subagent => None,
+            Self::Wake { .. } | Self::Job { .. } | Self::Subagent => None,
         }
     }
 
@@ -108,7 +110,7 @@ impl Origin {
             | Self::Press { .. }
             | Self::Followed { .. }
             | Self::Wake { .. }
-            | Self::Job
+            | Self::Job { .. }
             | Self::Subagent => None,
         }
     }
@@ -122,7 +124,7 @@ impl Origin {
             | Self::Press { .. }
             | Self::Event(_)
             | Self::Wake { .. }
-            | Self::Job
+            | Self::Job { .. }
             | Self::Subagent => None,
         }
     }
@@ -494,7 +496,7 @@ impl Resumed {
             | Origin::Press { .. }
             | Origin::Event(_)
             | Origin::Wake { .. }
-            | Origin::Job
+            | Origin::Job { .. }
             | Origin::Subagent => false,
         }
     }
@@ -502,7 +504,7 @@ impl Resumed {
     pub(crate) const fn may_ask_to_follow(&self) -> bool {
         match &self.origin {
             Origin::Message { .. } | Origin::Press { .. } | Origin::Followed { .. } => true,
-            Origin::Event(_) | Origin::Wake { .. } | Origin::Job | Origin::Subagent => false,
+            Origin::Event(_) | Origin::Wake { .. } | Origin::Job { .. } | Origin::Subagent => false,
         }
     }
 
@@ -908,7 +910,7 @@ impl Opening {
             | Origin::Followed { .. }
             | Origin::Event(_)
             | Origin::Wake { .. }
-            | Origin::Job => PickUp::ByItself,
+            | Origin::Job { .. } => PickUp::ByItself,
             Origin::Subagent => PickUp::WhenTold,
         }
     }
