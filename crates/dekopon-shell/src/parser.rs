@@ -136,7 +136,7 @@ pub(crate) fn parse_substitution(
 
 fn check_duplication_order(redirects: &[Redirect], line: usize) -> Result<(), ParseError> {
     for (index, redirect) in redirects.iter().enumerate() {
-        let RedirectTarget::Stream(copied) = redirect.target else {
+        let RedirectTarget::Stream(copied @ Stream::Stderr) = redirect.target else {
             continue;
         };
         let reassigned = redirects[index + 1..].iter().any(|later| {
@@ -1973,13 +1973,15 @@ mod tests {
             );
         }
         assert_refusal(
-            "cmd 2>&1 > buf",
+            "cmd >&2 2> buf",
             Refusal::DuplicationOrder {
-                source: Stream::Stderr,
-                copied: Stream::Stdout,
+                source: Stream::Stdout,
+                copied: Stream::Stderr,
             },
         );
-        assert_eq!(redirects_of("cmd > buf 2>&1").len(), 2);
+        let redirects = redirects_of("cmd 2>&1 > buf");
+        assert_eq!(redirects[0].target, RedirectTarget::Stream(Stream::Stdout));
+        assert_eq!(redirects[1].source, Stream::Stdout);
     }
 
     #[test]

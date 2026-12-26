@@ -521,7 +521,7 @@ async fn listen(
 async fn refuse(control: Arc<Control>, cause: FatalError) {
     let message = format!("{}\n", interp::fatal_message(&cause)).into_bytes();
     let ended = Message::Ended {
-        closing: vec![Printed::Bytes(message)],
+        closing: vec![Printed::Bytes(crate::limits::OutputStream::Stderr, message)],
         exit: fatal_exit_code(&cause).get(),
     };
     let mut stream = control.stream.lock().await;

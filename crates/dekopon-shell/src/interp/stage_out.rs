@@ -20,6 +20,68 @@ pub(crate) enum Destination {
     Terminal,
 }
 
+pub(crate) enum JobDestinations {
+    Combined(Destination),
+    Separate {
+        stdout: Destination,
+        stderr: Destination,
+    },
+}
+
+impl JobDestinations {
+    pub(super) fn routing(&self) -> JobRouting {
+        match self {
+            Self::Combined(_) => JobRouting::Combined,
+            Self::Separate { .. } => JobRouting::Separate,
+        }
+    }
+
+    pub(super) fn writes_pipe(&self) -> bool {
+        match self {
+            Self::Combined(output) => *output == Destination::Pipe,
+            Self::Separate { stdout, stderr } => {
+                *stdout == Destination::Pipe || *stderr == Destination::Pipe
+            }
+        }
+    }
+
+    pub(super) fn each_mut(&mut self, mut visit: impl FnMut(&mut Destination)) {
+        match self {
+            Self::Combined(output) => visit(output),
+            Self::Separate { stdout, stderr } => {
+                visit(stdout);
+                visit(stderr);
+            }
+        }
+    }
+
+    pub(super) fn deliver(
+        self,
+        evaluator: &mut Evaluator<'_>,
+        id: JobId,
+        result: &Arc<crate::JobResult>,
+    ) -> Result<(), FatalError> {
+        use crate::job::Channels;
+        match self {
+            Self::Combined(output) => StageOut::at(output).wait_output(evaluator, id, result),
+            Self::Separate { stdout, stderr } => {
+                let out = StageOut::at(stdout);
+                let err = StageOut::at(stderr);
+                match &result.output.channels {
+                    Channels::Stdout => out.wait_output(evaluator, id, result),
+                    Channels::Combined => {
+                        err.wait_stream(evaluator, id, &result.output, OutputStream::Stderr)
+                    }
+                    Channels::Separate { stdout, stderr } => {
+                        out.wait_stream(evaluator, id, stdout, OutputStream::Stdout)?;
+                        err.wait_stream(evaluator, id, stderr, OutputStream::Stderr)
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct StageOut {
     destination: Destination,
@@ -102,7 +164,7 @@ impl Destination {
         }
     }
 
-    fn resolve(evaluator: &Evaluator<'_>, sink: &Sink, mode: OutputMode) -> Self {
+    pub(super) fn resolve(evaluator: &Evaluator<'_>, sink: &Sink, mode: OutputMode) -> Self {
         let active = evaluator.active_buffer_name();
         let discarded = evaluator.output_discarded();
         let diagnostics = evaluator.diagnostics_redirected();
@@ -208,7 +270,7 @@ impl StageOut {
         }
     }
 
-    pub(super) fn job(destination: Destination) -> Self {
+    pub(super) fn at(destination: Destination) -> Self {
         Self::with_destination(destination, OutputMode::Value, false)
     }
 
@@ -246,18 +308,27 @@ impl StageOut {
         id: JobId,
         result: &Arc<crate::JobResult>,
     ) -> Result<(), FatalError> {
-        if let Destination::Buffer(name, _) = &self.destination
-            && evaluator.jobs.last_command_outranks_output(name, id)
-        {
-            return Ok(());
-        }
         if self.terminal()
             && let Some(bytes) = evaluator.output.reserve_preview(id, result)
         {
             telemetry::stage_write(bytes, true, &None);
             return Ok(());
         }
-        let job = &result.output;
+        self.wait_stream(evaluator, id, &result.output, OutputStream::Stdout)
+    }
+
+    fn wait_stream(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        id: JobId,
+        job: &crate::JobOutput,
+        stream: OutputStream,
+    ) -> Result<(), FatalError> {
+        if let Destination::Buffer(name, _) = &self.destination
+            && evaluator.jobs.last_command_outranks_output(name, id)
+        {
+            return Ok(());
+        }
         let strategy = evaluator.budget.strategy().map(Arc::as_ref);
         let mut text = match job.fit_for(Some(id), |text| {
             self.fits_job(text, &evaluator.output, strategy)
@@ -272,11 +343,10 @@ impl StageOut {
         };
         let diagnostics = match self.destination {
             Destination::Buffer(_, Stream::Stderr) | Destination::Diagnostics => true,
+            Destination::Pipe | Destination::Terminal => stream == OutputStream::Stderr,
             Destination::Buffer(_, Stream::Stdout | Stream::Both)
             | Destination::Discard
-            | Destination::Pipe
-            | Destination::Capture
-            | Destination::Terminal => false,
+            | Destination::Capture => false,
         };
         if diagnostics
             && let Some(capture) = evaluator
@@ -422,7 +492,7 @@ impl StageOut {
             Destination::Buffer(name, _) => evaluator.append_buffer(name, bytes),
             Destination::Terminal => {
                 telemetry::stage_write(bytes.prefix.len(), true, &None);
-                bytes.write(&mut [], &mut evaluator.output);
+                bytes.write_to(&mut evaluator.output, OutputStream::Stdout);
             }
             Destination::Pipe => {
                 if let Some(stdout) = evaluator.stdout.as_mut() {
@@ -591,7 +661,7 @@ impl StageOut {
                 let result = CommandResult::value(Value::String(text.to_owned())).without_newline();
                 Self::capture_value(evaluator, result);
             }
-            Destination::Terminal => buffer.write(&mut [], &mut evaluator.output),
+            Destination::Terminal => buffer.write_to(&mut evaluator.output, OutputStream::Stdout),
         }
         Ok(true)
     }
@@ -608,11 +678,11 @@ impl StageOut {
                         capture.push_bytes(&self.pending);
                         capture.truncated |= self.truncated;
                     } else {
-                        evaluator.output.capture(&self.pending);
+                        evaluator.output.write(OutputStream::Stderr, &self.pending);
                         if self.truncated {
                             evaluator
                                 .output
-                                .push_block("... redirected diagnostics truncated ...");
+                                .diagnostic("... redirected diagnostics truncated ...");
                         }
                     }
                     return Ok(CommandResult::status(status));

@@ -4266,6 +4266,108 @@ fn a_jobs_error_lines_reach_the_pipe_its_stderr_points_to() {
     }
 }
 
+fn check_pipeline_jobs(script: &str, expected: &str) {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for invoker in [WithJobs::default(), late_jobs()] {
+        let outcome = shell.run(script, &invoker);
+        assert_eq!(
+            without_job_lines(&outcome),
+            expected,
+            "{script}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn parallel_reads_sort_only_stdout_unless_stderr_joins_the_pipe() {
+    for (redirect, expected) in [
+        ("", "pipe: out a\npipe: out b\nerr b\nerr a"),
+        ("2>/dev/null", "pipe: out a\npipe: out b"),
+        (
+            "2>&1",
+            "pipe: [1]\npipe: [2]\npipe: err a\npipe: err b\npipe: out a\npipe: out b",
+        ),
+    ] {
+        let script = format!(
+            r#"for u in b a; do {{ echo "out $u"; echo "err $u" >&2; }} & done {redirect} | sort | sed 's/^/pipe: /'; wait"#
+        );
+        check_pipeline_jobs(&script, expected);
+    }
+    check_pipeline_jobs(
+        "echo a > a; echo b > b; for f in a missing b; do cat $f & done | wc -l",
+        "2\ncat: missing: no such buffer, nor a readable workspace file: this agent has no `fs.read`",
+    );
+}
+
+#[test]
+fn a_pipeline_job_keeps_the_stages_destinations_through_either_wait() {
+    let both = "echo out; echo err >&2;";
+    for (body, stage, after, expected) in [
+        ("echo err >&2;", "", "", "err"),
+        (both, "", "", "pipe: out\nerr"),
+        (
+            both,
+            "2>log",
+            "; echo file; cat log",
+            "pipe: out\nfile\nerr",
+        ),
+        (both, "> f", "; echo file; cat f", "err\nfile\nout"),
+        (
+            "echo out; echo err >&2; echo last;",
+            "> f 2>&1",
+            "; cat f",
+            "out\nerr\nlast",
+        ),
+        (both, "2>&1 > f", "; cat f", "pipe: [1]\npipe: err\nout"),
+        (
+            "echo inner & wait; echo err >&2;",
+            "",
+            "",
+            "pipe: inner\nerr",
+        ),
+    ] {
+        for wait in ["", "wait 2>/dev/null;"] {
+            let script =
+                format!("{{ {{ {body} }} & {wait} }} {stage} | sed 's/^/pipe: /'; wait 1{after}");
+            check_pipeline_jobs(&script, expected);
+        }
+    }
+}
+
+#[test]
+fn a_job_can_copy_stdout_before_redirecting_it_to_a_file() {
+    let job = "{ echo out; echo err >&2; echo last; }";
+    for (redirect, after, expected) in [
+        ("2>&1 > f", "; cat f", "pipe: err\nout\nlast"),
+        ("> f 2>&1", "; cat f", "out\nerr\nlast"),
+        ("2>&1", "", "pipe: out\npipe: err\npipe: last"),
+    ] {
+        let script = format!("{{ {job} {redirect} & wait; }} | sed 's/^/pipe: /'; wait 1{after}");
+        check_pipeline_jobs(&script, expected);
+        let outcome = run(&script);
+        assert_eq!(
+            without_job_lines(&outcome),
+            expected,
+            "no slots: {outcome:?}"
+        );
+    }
+    check_pipeline_jobs(
+        &format!("{{ {job} & }} 2>&1 | sed 's/^/pipe: /'"),
+        "pipe: [1]\npipe: out\npipe: err\npipe: last",
+    );
+}
+
+#[test]
+fn discarded_diagnostics_can_fill_the_job_window_without_cutting_the_pipe() {
+    let shell =
+        Interpreter::new(Limits::default(), shell_threads()).with_tool_output(Default::default());
+    let script = r#"{ { echo first; awk 'BEGIN { for (i=0;i<50;i++) printf "%01000d",i }' >&2; echo last; } & } 2>/dev/null | cat; jobs --result 1 | jq .truncated"#;
+    for invoker in [WithJobs::default(), late_jobs()] {
+        let outcome = shell.run(script, &invoker);
+        assert_eq!(outcome.output, "first\nlast\ntrue");
+    }
+}
+
 fn late_jobs() -> WithJobs {
     let mut invoker = WithJobs::default();
     invoker.jobs.run_at_wait = Some(Mutex::default());

@@ -576,8 +576,8 @@ impl<'env> Host<'env> {
 
     fn print(self, printed: Printed, output: &mut OutputBuffer) {
         match printed {
-            Printed::Bytes(bytes) => output.capture(&bytes),
-            Printed::Omitted(counts) => output.omitted(counts),
+            Printed::Bytes(stream, bytes) => output.write(stream, &bytes),
+            Printed::Omitted(stream, counts) => output.omitted(stream, counts),
             Printed::Preview(id) => {
                 if let Some(result) = self.desk.result(id) {
                     output.push_preview(id, result);
@@ -991,7 +991,7 @@ impl Script<'_> {
             Err(fatal) => {
                 replay.close_all(fatal_outcome(&fatal));
                 output.push_stopped(&std::mem::take(&mut *stopped_calls.lock()));
-                output.push_block(&fatal_message(&fatal));
+                output.diagnostic(&fatal_message(&fatal));
                 fatal_exit_code(&fatal)
             }
         };
@@ -1093,7 +1093,7 @@ impl StartedSeed {
         } = seed;
         // The process has read them, and an open file keeps its space on the disk.
         drop(variables);
-        let mut output = OutputBuffer::for_job(progress);
+        let mut output = OutputBuffer::for_job(progress, seed.part.routing);
         let script = Script {
             invoker,
             budget: Budget::start_tree(limits, tree.clone()),
