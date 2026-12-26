@@ -469,7 +469,7 @@ struct World {
     slack: Arc<FakeSlack>,
     config: Value,
     logs: CaptureLayer,
-    _broker: BrokerFixture,
+    broker: BrokerFixture,
     _guard: tracing::subscriber::DefaultGuard,
 }
 
@@ -519,7 +519,7 @@ impl World {
             slack,
             config,
             logs,
-            _broker: broker,
+            broker,
             _guard: guard,
         }
     }
@@ -570,6 +570,8 @@ impl World {
                 "tests::slack_missed::slack_gateway_subprocess",
             ])
             .env("DEKOPON_SLACK_TEST_CONFIG", path)
+            // The CI shard reads the parent's stdout as a single libtest run.
+            .stdout(std::process::Stdio::null())
             .spawn()
             .expect("the fixture gateway subprocess starts");
         let child = GatewayChild(Some(child));
@@ -935,6 +937,48 @@ async fn a_held_live_tag_leads_the_readback_in_one_turn_and_a_late_retry_is_igno
     world.answers(2).await;
     assert_eq!(world.turns_since(1).len(), 1);
     third.stop().await;
+}
+
+#[tokio::test]
+async fn a_missed_request_leads_over_earlier_lines_from_two_other_speakers() {
+    let mut world = World::new().await;
+    let first = world.start().await;
+    let root = world.followed(ROOM).await;
+    first.stop().await;
+    drop(world.broker.recorded());
+
+    for (who, text) in [
+        (ASKER, "use the blue version"),
+        (COLLEAGUE, "keep the heading"),
+        (THIRD, "<@U0BOTBOT> apply those edits"),
+    ] {
+        world.post(&said(ROOM, Some(&root), who, text));
+    }
+    let second = world.start().await;
+    world.answers(2).await;
+    let turns = world.turns_since(1);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].matches(" UTC]").count(), 3);
+    in_order(
+        &turns[0],
+        &[
+            "Slack couldn't reach me until",
+            "use the blue version",
+            "keep the heading",
+            "apply those edits",
+        ],
+    );
+    let requester = world.broker.recorded().into_iter().find_map(|request| {
+        let BrokerRequest::Capabilities { attestation, .. } = request.request else {
+            return None;
+        };
+        attestation.map(|attestation| attestation.subjects.name().canonical())
+    });
+    assert_eq!(
+        requester.as_deref(),
+        Some("drn:slack:user:t0123abc:u7third")
+    );
+    second.stop().await;
 }
 
 #[tokio::test]
