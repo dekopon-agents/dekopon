@@ -1156,11 +1156,23 @@ const ARITH_SYMBOLS: &[(&str, ArithSymbol)] = &[
     (",", ArithSymbol::Rejected(Refusal::ArithmeticComma)),
 ];
 
-#[allow(
+pub(crate) fn arithmetic_integer(text: &str) -> Result<Option<i64>, Refusal> {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if digits.starts_with('0') && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        if digits.contains(['8', '9']) {
+            return Err(Refusal::InvalidOctalInteger {
+                literal: text.to_owned(),
+            });
+        }
+        Ok(i64::from_str_radix(text, 8).ok())
+    } else {
+        Ok(text.parse().ok())
+    }
+}
+
+#[expect(
     clippy::map_err_ignore,
-    reason = "both discarded values cover a literal this scanner already shape-validated as an \
-              ASCII digit run with at most one interior dot: ParseFloatError is unreachable and \
-              ParseIntError can only be overflow, which the message it is replaced by states"
+    reason = "the scanner already validated the float as ASCII digits with one dot"
 )]
 fn tokenize_arithmetic(
     source: &str,
@@ -1204,14 +1216,16 @@ fn tokenize_arithmetic(
                 tokens.push((ArithToken::Float(value), line));
             } else {
                 let literal = &source[start..index];
-                let value = literal.parse::<i64>().map_err(|_| {
-                    ParseError::refused(
-                        line,
-                        Refusal::ArithmeticLiteralOutOfRange {
-                            literal: literal.to_owned(),
-                        },
-                    )
-                })?;
+                let value = arithmetic_integer(literal)
+                    .map_err(|reason| ParseError::refused(line, reason))?
+                    .ok_or_else(|| {
+                        ParseError::refused(
+                            line,
+                            Refusal::ArithmeticLiteralOutOfRange {
+                                literal: literal.to_owned(),
+                            },
+                        )
+                    })?;
                 tokens.push((ArithToken::Integer(value), line));
             }
             continue;
@@ -2010,6 +2024,12 @@ mod tests {
             ("a[1][2]", Refusal::ArithmeticCharacter { character: '[' }),
             ("5++", Refusal::ArithmeticEnded),
             ("1,2", Refusal::ArithmeticComma),
+            (
+                "08",
+                Refusal::InvalidOctalInteger {
+                    literal: "08".to_owned(),
+                },
+            ),
             (
                 "9223372036854775808",
                 Refusal::ArithmeticLiteralOutOfRange {
