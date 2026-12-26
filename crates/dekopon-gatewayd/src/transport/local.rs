@@ -978,10 +978,9 @@ pub(crate) fn ending(end: TurnEnd) -> (Outcome, Option<&'static str>) {
             None => Outcome::Failed,
         },
         MessageOutcome::Cancelled => end.stopped_by.map_or(Outcome::Stopped, stop_outcome),
-        MessageOutcome::Refused
-        | MessageOutcome::Unauthorized
-        | MessageOutcome::Sealed
-        | MessageOutcome::FollowInactive => Outcome::Refused,
+        MessageOutcome::Refused | MessageOutcome::Unauthorized | MessageOutcome::FollowInactive => {
+            Outcome::Refused
+        }
         MessageOutcome::Unrouted => {
             return (
                 Outcome::Refused,

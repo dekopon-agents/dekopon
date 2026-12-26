@@ -5356,7 +5356,6 @@ mod driver_tests {
                 thread_ts: Some(message_ts.to_owned()),
             },
             transport: transport.name.clone(),
-            conversation: dekopon_broker_protocol::ConversationKind::Channel,
             detail: ProgressDetail::Plain,
             settings: liveness.settings,
             keep_alive: liveness.keep_alive.clone(),

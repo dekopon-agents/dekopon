@@ -226,7 +226,6 @@ async fn slack_agent_keeps_native_stop_through_retry_and_every_answer_part() {
                 thread_ts: Some(root.into()),
             },
             transport: "slack".into(),
-            conversation: dekopon_broker_protocol::ConversationKind::Channel,
             detail: ProgressDetail::Plain,
             settings: LivenessSettings {
                 mode: LivenessMode::Native,
@@ -330,7 +329,6 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             target: message.liveness,
             reply: message.reply,
             transport: "slack".to_owned(),
-            conversation: dekopon_broker_protocol::ConversationKind::Channel,
             detail: ProgressDetail::Plain,
             settings: settings.settings(),
             keep_alive,

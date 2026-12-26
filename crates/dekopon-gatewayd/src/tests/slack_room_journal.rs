@@ -713,7 +713,6 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
                 "cli-probe.count",
             ]))),
             horizon_ms: 0,
-            sealed_at_ms: None,
         },
     );
     assert!(
@@ -3578,7 +3577,7 @@ async fn another_group_speaker_recalls_the_chat_from_before_a_room_timeout() {
             "FIRST-QUESTION",
             "FIRST-ANSWER",
             "LONG-QUESTION",
-            crate::session::CHAT_WALL_CLOCK_REPLY,
+            crate::session::WALL_CLOCK_REPLY,
             "BOB-QUESTION",
         ] {
             assert!(
@@ -3590,55 +3589,50 @@ async fn another_group_speaker_recalls_the_chat_from_before_a_room_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn another_speaker_in_a_timed_out_private_thread_hits_the_seal() {
-    for still_followed in [false, true] {
-        let directory = temporary();
-        let journal = temporary();
-        let (broker, _) = stub_broker(
-            directory.path(),
-            vec![
-                mapped("alice", "cli-probe.upper"),
-                mapped("bob", "cli-probe.upper"),
-            ],
-        )
-        .await;
-        let mut runner =
-            journaled_runner(broker, Arc::new(ModelScript::forbidden()), journal.path());
-        let mut route = room_route();
-        route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
-        route.max_duration = Some(Duration::from_secs(30));
-        let root = "1700000000.000001";
-        let in_thread = |user: &str, id: &str, followed: bool| {
-            let mut inbound = room_message(user, id, root, "question");
-            inbound.conversation.kind = ConversationKind::Thread;
-            inbound.slack_private_follow = followed;
-            inbound
-        };
-        let driver = Arc::new(RoomDriver::default());
-        let (model, session) = begin_parked_turn(
-            &mut runner,
-            route.clone(),
-            in_thread("u1", root, true),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
-        finish_wall_clock_turn(&model, session).await;
-        let next = ModelScript::new([answer("LEAKED")]);
-        Arc::get_mut(&mut runner).unwrap().models =
-            Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
-        run_session(
-            runner,
-            route,
-            in_thread("u2", "1700000000.000002", still_followed),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
-        assert_eq!(next.requests(), 0, "still followed: {still_followed}");
-        assert_eq!(
-            driver.0.lock().last().unwrap().1,
-            crate::session::SEALED_THREAD_REPLY
-        );
-    }
+async fn another_speaker_carries_on_a_private_thread_that_ran_out_of_time() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            mapped("bob", "cli-probe.upper"),
+        ],
+    )
+    .await;
+    let mut runner = journaled_runner(broker, Arc::new(ModelScript::forbidden()), journal.path());
+    let mut route = room_route();
+    route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+    route.max_duration = Some(Duration::from_secs(30));
+    let root = "1700000000.000001";
+    let in_thread = |user: &str, id: &str, text: &str| {
+        let mut inbound = room_message(user, id, root, text);
+        inbound.conversation.kind = ConversationKind::Thread;
+        inbound.slack_private_follow = true;
+        inbound
+    };
+    let driver = Arc::new(RoomDriver::default());
+    let (model, session) = begin_parked_turn(
+        &mut runner,
+        route.clone(),
+        in_thread("u1", root, "LONG-QUESTION"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    finish_wall_clock_turn(&model, session).await;
+    let next = ModelScript::new([answer("carried on")]);
+    Arc::get_mut(&mut runner).unwrap().models =
+        Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
+    run_session(
+        runner,
+        route,
+        in_thread("u2", "1700000000.000002", "continue"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.0.lock().last().unwrap().1, "carried on");
+    let prompt = joined(&next.prompt(0));
+    assert!(prompt.contains("LONG-QUESTION"), "{prompt}");
 }
 
 const SOURCE: &str = "gsource";
@@ -5524,7 +5518,6 @@ async fn copied_legacy_turns_raise_the_next_number_in_a_live_room() {
         .adopt(
             &room_stem(&room.route, &source, None),
             &room_stem(&room.route, &inbound, None),
-            Duration::from_secs(3600),
             |_| true,
             &mut |_| {},
         )

@@ -4422,7 +4422,6 @@ pub(crate) mod retention_tests {
             let journal = crate::memory::journal::Journal::open(
                 &directory.path().join("journal"),
                 Duration::from_secs(3600),
-                Duration::from_secs(3600),
             )
             .unwrap();
             let store = Self::attach(directory.path(), &journal);
@@ -4517,7 +4516,6 @@ pub(crate) mod retention_tests {
                 .adopt(
                     &from.key.conversation.journal_stem(),
                     &into.key.conversation.journal_stem(),
-                    Duration::from_secs(3600),
                     |_| true,
                     &mut |_| {},
                 )
@@ -4727,12 +4725,9 @@ pub(crate) mod retention_tests {
     fn restart_recovers_a_journaled_upload_before_discarding_pending_bindings() {
         let directory = tempfile::tempdir().unwrap();
         let journal_path = directory.path().join("journal");
-        let journal = crate::memory::journal::Journal::open(
-            &journal_path,
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-        )
-        .unwrap();
+        let journal =
+            crate::memory::journal::Journal::open(&journal_path, Duration::from_secs(3600))
+                .unwrap();
         let path = directory.path().join("assets");
         let access = access("interrupted");
         let store = AssetStore::with_retention(8, Duration::from_secs(3600), 9)
@@ -4751,12 +4746,9 @@ pub(crate) mod retention_tests {
         // Appending without the dead store reproduces a crash before index reconciliation.
         journal_inventory(&journal, &access, &inventory, SystemTime::now());
         drop(journal);
-        let journal = crate::memory::journal::Journal::open(
-            &journal_path,
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-        )
-        .unwrap();
+        let journal =
+            crate::memory::journal::Journal::open(&journal_path, Duration::from_secs(3600))
+                .unwrap();
         let store = AssetStore::with_retention(8, Duration::from_secs(3600), 6)
             .with_storage(&path)
             .unwrap();
@@ -4826,12 +4818,9 @@ pub(crate) mod retention_tests {
         let directory = tempfile::tempdir().unwrap();
         let journal_path = directory.path().join("journal");
         let asset_path = directory.path().join("assets");
-        let journal = crate::memory::journal::Journal::open(
-            &journal_path,
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-        )
-        .unwrap();
+        let journal =
+            crate::memory::journal::Journal::open(&journal_path, Duration::from_secs(3600))
+                .unwrap();
         let store = AssetStore::with_retention(8, Duration::from_secs(3600), 3)
             .with_storage(&asset_path)
             .unwrap();
@@ -4890,12 +4879,9 @@ pub(crate) mod retention_tests {
         );
         drop(store);
         drop(journal);
-        let journal = crate::memory::journal::Journal::open(
-            &journal_path,
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-        )
-        .unwrap();
+        let journal =
+            crate::memory::journal::Journal::open(&journal_path, Duration::from_secs(3600))
+                .unwrap();
         let store = AssetStore::with_retention(8, Duration::from_secs(3600), 3)
             .with_storage(&asset_path)
             .unwrap();
@@ -4959,7 +4945,6 @@ pub(crate) mod retention_tests {
         let journal = crate::memory::journal::Journal::open(
             &directory.path().join("journal"),
             Duration::from_secs(3600),
-            Duration::from_secs(3600),
         )
         .unwrap();
         let path = directory.path().join("assets");
@@ -5009,7 +4994,6 @@ pub(crate) mod retention_tests {
         let directory = tempfile::tempdir().unwrap();
         let journal = crate::memory::journal::Journal::open(
             &directory.path().join("journal"),
-            Duration::from_secs(3600),
             Duration::from_secs(3600),
         )
         .unwrap();
@@ -5099,7 +5083,6 @@ pub(crate) mod retention_tests {
         let directory = tempfile::tempdir().unwrap();
         let journal = crate::memory::journal::Journal::open(
             &directory.path().join("journal"),
-            Duration::from_secs(3600),
             Duration::from_secs(3600),
         )
         .unwrap();
@@ -5213,7 +5196,6 @@ pub(crate) mod retention_tests {
         let journal = crate::memory::journal::Journal::open(
             &directory.path().join("journal"),
             Duration::from_secs(3600),
-            Duration::from_secs(3600),
         )
         .unwrap();
         let store = AssetStore::with_retention(8, Duration::from_secs(3600), 3)
@@ -5260,7 +5242,6 @@ pub(crate) mod retention_tests {
         let directory = tempfile::tempdir().unwrap();
         let journal = crate::memory::journal::Journal::open(
             &directory.path().join("journal"),
-            Duration::from_secs(3600),
             Duration::from_secs(3600),
         )
         .unwrap();
@@ -5311,12 +5292,9 @@ pub(crate) mod retention_tests {
     #[tokio::test]
     async fn sent_base64_files_keep_the_previous_journal_row_format() {
         let directory = tempfile::tempdir().unwrap();
-        let journal = crate::memory::journal::Journal::open(
-            directory.path(),
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-        )
-        .unwrap();
+        let journal =
+            crate::memory::journal::Journal::open(directory.path(), Duration::from_secs(3600))
+                .unwrap();
         let turn = session(store(8), access("pictures"));
         let (fd, metadata) = received(b"YWJj", "image/png", AssetEncoding::Base64);
         let id = turn
@@ -5345,7 +5323,6 @@ pub(crate) mod retention_tests {
         let directory = tempfile::tempdir().unwrap();
         let journal = crate::memory::journal::Journal::open(
             &directory.path().join("journal"),
-            Duration::from_secs(3600),
             Duration::from_secs(3600),
         )
         .unwrap();
@@ -5445,7 +5422,6 @@ pub(crate) mod retention_tests {
         let journal = crate::memory::journal::Journal::open(
             &directory.path().join("journal"),
             Duration::from_secs(3600),
-            Duration::from_secs(3600),
         )
         .unwrap();
         let path = directory.path().join("assets");
@@ -5493,7 +5469,6 @@ pub(crate) mod retention_tests {
         let directory = tempfile::tempdir().unwrap();
         let journal = crate::memory::journal::Journal::open(
             &directory.path().join("journal"),
-            Duration::from_secs(3600),
             Duration::from_secs(3600),
         )
         .unwrap();
@@ -5547,7 +5522,6 @@ pub(crate) mod retention_tests {
         let directory = tempfile::tempdir().unwrap();
         let journal = crate::memory::journal::Journal::open(
             &directory.path().join("journal"),
-            Duration::from_secs(3600),
             Duration::from_secs(3600),
         )
         .unwrap();
@@ -5646,7 +5620,6 @@ pub(crate) mod retention_tests {
         let directory = tempfile::tempdir().unwrap();
         let journal = crate::memory::journal::Journal::open(
             &directory.path().join("journal"),
-            Duration::from_secs(3600),
             Duration::from_secs(3600),
         )
         .unwrap();

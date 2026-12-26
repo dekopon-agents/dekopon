@@ -818,7 +818,6 @@ impl Journal {
         &self,
         from: &str,
         into: &str,
-        forget_after: std::time::Duration,
         mut take: impl FnMut(&Header) -> bool,
         requeue: &mut dyn FnMut(Replacement),
     ) -> Result<Adopted, JournalError> {
@@ -832,9 +831,6 @@ impl Journal {
         let Some(source) = self.record_snapshot(from, false)? else {
             return Ok(adopted);
         };
-        let sealed_ms = self
-            .read_seal(from, forget_after)?
-            .map(|seal| super::millis(seal.at));
         let path = self.path(into);
         let held = match self.record_snapshot(into, false) {
             Err(JournalError::Corrupt) => {
@@ -862,7 +858,6 @@ impl Journal {
                 .room_message
                 .as_ref()
                 .is_some_and(|room| !known.contains(room.message_id.as_str()))
-                && sealed_ms.is_none_or(|seal| head.header.at_ms > seal)
                 && take(&head.header)
             {
                 rows.push((&source.file, head));
@@ -1354,15 +1349,8 @@ impl Audience {
         }
     }
 
-    pub(crate) fn admits(
-        &self,
-        header: &Header,
-        horizon_ms: u64,
-        sealed_at_ms: Option<u64>,
-    ) -> bool {
-        self.matches(header)
-            && header.at_ms >= horizon_ms
-            && sealed_at_ms.is_none_or(|seal| header.at_ms > seal)
+    pub(crate) fn admits(&self, header: &Header, horizon_ms: u64) -> bool {
+        self.matches(header) && header.at_ms >= horizon_ms
     }
 }
 
@@ -1805,10 +1793,9 @@ impl Journal {
         dir: &std::path::Path,
         max_age: std::time::Duration,
         retention: std::time::Duration,
-        seal_retention: std::time::Duration,
         queue: NonZeroUsize,
     ) -> Result<(Self, Boot), JournalError> {
-        let journal = Self::create(dir, max_age, retention, seal_retention)?;
+        let journal = Self::create(dir, max_age, retention)?;
         let boot = journal.load_summary_tasks(queue)?;
         Ok((journal, boot))
     }

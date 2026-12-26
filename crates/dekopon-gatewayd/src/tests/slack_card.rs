@@ -67,7 +67,6 @@ impl Job {
                 thread_ts: thread.map(str::to_owned),
             },
             transport: "scientist-slack".to_owned(),
-            conversation: dekopon_broker_protocol::ConversationKind::Channel,
             detail,
             settings: LivenessSettings {
                 mode: LivenessMode::Native,

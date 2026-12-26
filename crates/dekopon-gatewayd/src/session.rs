@@ -6,8 +6,7 @@ use std::{
 };
 
 use dekopon_agent::{
-    BrokerLeg, BrokerLegError, BudgetLimit, CancelSource, IdSequence, ProgressEvent, ProgressSink,
-    ShellRuntime,
+    BrokerLeg, BrokerLegError, CancelSource, IdSequence, ProgressEvent, ProgressSink, ShellRuntime,
     attachment::{AssetDeliveryDisposition, ChatAssetInputs, ReplyAttachments},
     meta::{AgentConfigView, MemoryConfigView, MemoryLevelView, SessionConfigView, SkillView},
     prompt::{
@@ -48,8 +47,8 @@ use crate::{
         Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
-        Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past,
-        SealedConversation, Seed, Window,
+        Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past, Seed,
+        Window,
     },
     gateway::quiet::Activity,
     jobs::{JobContext, TurnQuestions},
@@ -112,8 +111,7 @@ pub(crate) const FAILURE_REPLY: &str = "Stopped: something broke on my side, not
 pub(crate) const UNREPORTED_WORK_REPLY: &str = "I did some real work but lost track of how it ended. Check what changed before you ask again, so nothing happens twice.";
 pub(crate) const STOPPED_REPLY: &str = "Stopped. Anything I already did was not undone.";
 pub(crate) const NOTHING_RUNNING_REPLY: &str = "Nothing of yours is running here.";
-pub(crate) const WALL_CLOCK_REPLY: &str = "Stopped: this hit its time limit. Start a new conversation with a smaller ask. Anything I already did was not undone.";
-pub(crate) const CHAT_WALL_CLOCK_REPLY: &str = "Stopped: this hit its time limit. Ask me to carry on, or for a smaller piece. Anything I already did was not undone.";
+pub(crate) const WALL_CLOCK_REPLY: &str = "I went over my time limit and stopped. Say continue if you want me to keep going. Anything I already did was not undone.";
 pub(crate) const MODEL_PROVIDER_REPLY: &str = "Stopped: the model provider is having trouble and I couldn't get an answer out of it. That's on their side, not yours. Try again in a few minutes. Anything I already did was not undone.";
 pub(crate) const MODEL_DEADLINE_REPLY: &str = "Stopped: the model took too long to answer. That's on the provider's side. Try again, or ask for a smaller piece. Anything I already did was not undone.";
 pub(crate) const MODEL_RATE_LIMITED_REPLY: &str = "Stopped: the model provider is rate-limiting me. That's not something you did. Try again in a few minutes. Anything I already did was not undone.";
@@ -124,7 +122,6 @@ pub(crate) const MODEL_CONTEXT_TOO_LONG_REPLY: &str = "Stopped: this conversatio
 pub(crate) const EMPTY_ANSWER_REPLY: &str = "Stopped: the model came back with nothing. That's not something you did. Ask again. Anything I already did was not undone.";
 pub(crate) const MAX_STEPS_REPLY: &str = "Stopped: this needed more steps than I get per message. Ask me to carry on, or split it up. Anything I already did was not undone.";
 pub(crate) const SESSION_TASK_REPLY: &str = "Stopped: I lost track of this session on my side. That's not something you did. Ask again. Anything I already did was not undone.";
-pub(crate) const SEALED_THREAD_REPLY: &str = "This thread ran out of time earlier and is closed now. Start a new one, and keep the ask smaller.";
 pub(crate) const EMPTY_REPLY: &str = "(Nothing to add in words.)";
 
 const CHAT_HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1099,7 +1096,6 @@ pub(crate) enum MessageOutcome {
     Failed,
     ReplyFailed,
     Cancelled,
-    Sealed,
     Unauthorized,
     FollowInactive,
     Steered,
@@ -1118,7 +1114,6 @@ impl MessageOutcome {
             Self::Failed => "failed",
             Self::ReplyFailed => "reply-failed",
             Self::Cancelled => "cancelled",
-            Self::Sealed => "sealed",
             Self::Unauthorized => "unauthorized",
             Self::FollowInactive => "follow-inactive",
             Self::Steered => "steered",
@@ -1137,7 +1132,6 @@ impl MessageOutcome {
             | Self::Failed
             | Self::ReplyFailed
             | Self::Cancelled
-            | Self::Sealed
             | Self::Unauthorized
             | Self::FollowInactive
             | Self::Steered
@@ -1155,7 +1149,6 @@ impl MessageOutcome {
             | Self::Declined
             | Self::Refused
             | Self::Cancelled
-            | Self::Sealed
             | Self::Unauthorized
             | Self::FollowInactive
             | Self::Steered
@@ -2314,7 +2307,6 @@ pub(crate) struct SessionRunner {
     pub reply_on_busy: bool,
     pub conversations: ConversationStore,
     pub pending_notices: Mutex<HashMap<ConversationKey, PendingNotice>>,
-    pub sealed_conversations: Mutex<HashMap<ConversationKey, SealedConversation>>,
     pub journal: Option<Arc<Journal>>,
     pub summaries: Option<crate::memory::engine::Sender>,
     pub follow: Option<Arc<crate::follow::FollowTable>>,
@@ -2357,7 +2349,6 @@ struct Recall<'a> {
     route: &'a BoundRoute,
     message: &'a InboundMessage,
     driver: &'a dyn ChatDriver,
-    sealed_at: Option<SystemTime>,
 }
 
 impl Recall<'_> {
@@ -3647,11 +3638,6 @@ async fn session_turn(
         &message.conversation,
         (!shared_state && !shared_room).then(|| message.subject.name()),
     );
-    let mut seal_key = if shared_room && message.is_slack_group_dm() {
-        key.slack_room(route.session_thread(&message.conversation))
-    } else {
-        key.clone()
-    };
     if shared_room {
         key = key.slack_room_participant(message.subject.name());
     }
@@ -3729,20 +3715,6 @@ async fn session_turn(
     } else {
         None
     };
-    let mut sealed = sealed_conversation(
-        runner,
-        &seal_key,
-        route
-            .memory
-            .window()
-            .map_or(crate::config::DEFAULT_FORGET_AFTER, |window| {
-                window.forget_after
-            }),
-    )
-    .await;
-    if reject_sealed_thread(runner, message, driver, sealed).await {
-        return MessageOutcome::Sealed.into();
-    }
     let leg = match connect(runner, route, message).await {
         Ok(leg) => leg,
         Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::SessionRefused(
@@ -3976,21 +3948,6 @@ async fn session_turn(
             },
             message.conversation.thread.clone(),
         );
-        seal_key = key.clone();
-        sealed = sealed_conversation(
-            runner,
-            &seal_key,
-            route
-                .memory
-                .window()
-                .map_or(crate::config::DEFAULT_FORGET_AFTER, |window| {
-                    window.forget_after
-                }),
-        )
-        .await;
-        if reject_sealed_thread(runner, message, driver, sealed).await {
-            return MessageOutcome::Sealed.into();
-        }
     }
     // Same-sender steers use this leg; other senders and wakes open their own follow-up leg.
     let granted = leg.granted();
@@ -4121,7 +4078,6 @@ async fn session_turn(
         route,
         message,
         driver: driver.as_ref(),
-        sealed_at: sealed.map(|seal| seal.at),
     };
     if let (true, Some(_), Some(window)) = (message.is_slack_group_dm(), &room_message, window) {
         slack_history::carry_moves(&recall, window, &identifiers).await;
@@ -4676,7 +4632,6 @@ async fn session_turn(
         target: message.liveness.clone(),
         reply: message.reply.clone(),
         transport: message.transport.clone(),
-        conversation: message.conversation.kind,
         detail,
         liveness: Arc::clone(&liveness),
         settings,
@@ -5010,7 +4965,6 @@ async fn session_turn(
         .as_ref()
         .filter(|_| window.is_some())
         .cloned();
-    let memory_seal = sealed.map(|seal| seal.at);
     let journal_age = runner
         .journal
         .as_ref()
@@ -5341,7 +5295,6 @@ async fn session_turn(
                                 u64::try_from(window.forget_after.as_millis()).unwrap_or(u64::MAX),
                             )
                         })),
-                        sealed_at_ms: memory_seal.map(journal::millis),
                     },
                 );
                 let tools = match forgetting {
@@ -5500,7 +5453,6 @@ async fn session_turn(
                             by,
                             participant: participant.as_ref(),
                             others: steers.others(),
-                            seal_key: &seal_key,
                             deferred,
                             delivery: unposted_reminder(&progress),
                         },
@@ -5723,7 +5675,6 @@ async fn session_turn(
                 by,
                 participant: participant.as_ref(),
                 others: steers.others(),
-                seal_key: &seal_key,
                 deferred,
                 delivery: unposted_reminder(&progress),
             },
@@ -6204,134 +6155,6 @@ async fn session_turn(
     }
 }
 
-async fn reject_sealed_thread(
-    runner: &SessionRunner,
-    message: &InboundMessage,
-    driver: &Arc<dyn ChatDriver>,
-    sealed: Option<SealedConversation>,
-) -> bool {
-    // A seal bars model turns; refusing a post already owed would settle its wake with the note unread.
-    if message.message_id.owed_post().is_some() {
-        return false;
-    }
-    match message.conversation.kind {
-        ConversationKind::Thread if sealed.is_some() => {
-            revoke_thread_ownership(runner, message).await;
-            tracing::info!(
-                event = "gateway_session_rejected",
-                reason = "sealed",
-                "gateway.session.rejected"
-            );
-            if !matches!(message.message_id, MessageId::Follow(..))
-                && !crate::wake::space_wake(message)
-                && !message
-                    .thread_continuation
-                    .as_ref()
-                    .is_some_and(|continuation| continuation.inherited)
-                && answer(driver, message, SEALED_THREAD_REPLY).await
-            {
-                reply_delivered(MessageOutcome::Sealed);
-            }
-            return true;
-        }
-        ConversationKind::Thread
-        | ConversationKind::DirectMessage
-        | ConversationKind::GroupDirectMessage
-        | ConversationKind::Channel => {}
-    }
-    false
-}
-
-async fn sealed_conversation(
-    runner: &SessionRunner,
-    key: &ConversationKey,
-    forget_after: Duration,
-) -> Option<SealedConversation> {
-    let Some(journal) = runner.journal.as_ref() else {
-        return runner.sealed_conversations.lock().get(key).copied();
-    };
-    let journal = Arc::clone(journal);
-    let stem = key.journal_stem();
-    let result = offload(move || journal.sealed(&stem, forget_after)).await;
-    match result {
-        Ok(Ok(sealed)) => return sealed,
-        Ok(Err(error)) => dekopon_core::warn_event!(
-            event: "gateway_recall_failed",
-            class: error.label(),
-            error: &error,
-            source = "seal"
-        ),
-        Err(error) => dekopon_core::warn_event!(
-            event: "gateway_recall_failed",
-            class: "task",
-            source = "seal",
-            failure = dekopon_core::TaskOutcome::from(error).category()
-        ),
-    }
-    None
-}
-
-pub(crate) async fn seal_conversation(
-    runner: &SessionRunner,
-    route: &BoundRoute,
-    message: &InboundMessage,
-    key: &ConversationKey,
-) -> bool {
-    if route.follow
-        && let Some(table) = runner.follow.as_ref()
-    {
-        let table = Arc::clone(table);
-        let follow_key = route.follow_key(&message.conversation);
-        let left = offload(move || table.leave(&follow_key)).await;
-        match left {
-            Ok(Ok(())) => tracing::info!(
-                audit.event = "gateway.follow",
-                operation = "sealed",
-                route = route.route_index,
-                "gateway.follow"
-            ),
-            Ok(Err(error)) => dekopon_core::warn_event!(
-                audit.event = "gateway.follow",
-                operation = "refused",
-                route = route.route_index,
-                reason = error.label(),
-                "gateway.follow"
-            ),
-            Err(_) => dekopon_core::warn_event!(
-                audit.event = "gateway.follow",
-                operation = "refused",
-                route = route.route_index,
-                reason = "task",
-                "gateway.follow"
-            ),
-        }
-    }
-    let seal = SealedConversation {
-        at: SystemTime::now(),
-    };
-    let Some(journal) = runner.journal.as_ref() else {
-        runner.sealed_conversations.lock().insert(key.clone(), seal);
-        return true;
-    };
-    let journal = Arc::clone(journal);
-    let stem = key.journal_stem();
-    let result = offload(move || journal.seal(&stem, seal.at)).await;
-    match result {
-        Ok(Ok(())) => return true,
-        Ok(Err(error)) => dekopon_core::warn_event!(
-            event: "gateway_journal_seal_failed",
-            class: error.label(),
-            error: &error
-        ),
-        Err(error) => dekopon_core::warn_event!(
-            event: "gateway_journal_seal_failed",
-            class: "task",
-            failure = dekopon_core::TaskOutcome::from(error).category()
-        ),
-    }
-    false
-}
-
 fn follow_failure(line: &str) -> String {
     bound_outbound(&format!("{line}\nMention me if you still need a reply."))
 }
@@ -6427,26 +6250,6 @@ fn route_model_key(model: &ModelConfig) -> dekopon_model::model::ModelKey {
     ModelKey::new(backend, model.vendor_model())
 }
 
-pub(crate) const fn seals(by: CancelSource, kind: ConversationKind) -> bool {
-    match (by, kind) {
-        (
-            CancelSource::Budget {
-                limit: BudgetLimit::WallClock,
-            },
-            ConversationKind::Thread,
-        ) => true,
-        (
-            CancelSource::Budget {
-                limit: BudgetLimit::WallClock,
-            },
-            ConversationKind::DirectMessage
-            | ConversationKind::GroupDirectMessage
-            | ConversationKind::Channel,
-        )
-        | (CancelSource::User { .. } | CancelSource::Operator, _) => false,
-    }
-}
-
 async fn end_reply(
     runner: &SessionRunner,
     message: &InboundMessage,
@@ -6473,13 +6276,7 @@ async fn deliver_stop(
         "gateway.session.cancelled"
     );
     let by = cancellation.source().unwrap_or(CancelSource::Operator);
-    let cause = StopCause::cancelled(by, message.conversation.kind);
-    let terminal = if seals(by, message.conversation.kind) {
-        revoke_thread_ownership(runner, message).await;
-        Terminal::Stopped(cause)
-    } else {
-        remember_stop(runner, key, cause)
-    };
+    let terminal = remember_stop(runner, key, StopCause::Cancelled(by));
     if end_reply(runner, message, progress, cancellation, terminal)
         .await
         .accepted()
@@ -6493,7 +6290,6 @@ struct StoppedTurn<'a> {
     by: CancelSource,
     participant: Option<&'a SessionParticipant>,
     others: Vec<String>,
-    seal_key: &'a ConversationKey,
     deferred: Deferred,
     delivery: DeliveryDisposition,
 }
@@ -6516,7 +6312,6 @@ async fn stopped(
         by,
         participant,
         others,
-        seal_key,
         mut deferred,
         delivery,
     } = turn;
@@ -6535,12 +6330,6 @@ async fn stopped(
     )
     .await;
     crate::memory::generation::drain(runner, deferred).await;
-    if seals(by, message.conversation.kind) {
-        if !seal_conversation(runner, route, message, seal_key).await {
-            remember_stop(runner, key, StopCause::SealedThread);
-        }
-        runner.conversations.remove(key, EvictionReason::Sealed);
-    }
     Ended {
         stopped_by: Some(by),
         delivery,

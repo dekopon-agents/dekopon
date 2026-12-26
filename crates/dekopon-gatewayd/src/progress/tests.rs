@@ -28,8 +28,7 @@ use crate::{
         text::{RenderState, TemplateField},
     },
     session::{
-        CHAT_WALL_CLOCK_REPLY, FAILURE_REPLY, MODEL_DECLINED_REPLY, STOPPED_REPLY,
-        SessionCancellation,
+        FAILURE_REPLY, MODEL_DECLINED_REPLY, STOPPED_REPLY, SessionCancellation, WALL_CLOCK_REPLY,
     },
     transport::{
         CancelButton, CancelPress, ChatDriver, InboundReaction, LivenessTarget, MessageRef,
@@ -629,7 +628,6 @@ fn inputs(
             place: Default::default(),
         },
         transport: "local".to_owned(),
-        conversation: dekopon_broker_protocol::ConversationKind::DirectMessage,
         detail,
         settings: liveness.settings,
         keep_alive: liveness.keep_alive.clone(),
@@ -997,7 +995,7 @@ async fn every_terminal_clears_status_text_before_delivery_and_native_cleanup() 
             Terminal::Stopped(StopCause::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
             })),
-            Some(CHAT_WALL_CLOCK_REPLY),
+            Some(WALL_CLOCK_REPLY),
         ),
         (Terminal::Silent, None),
     ] {
@@ -1291,7 +1289,7 @@ async fn every_terminal_outcome_removes_or_replaces_the_note_surface() {
             Terminal::Stopped(StopCause::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
             })),
-            vec![Call::Finalize(CHAT_WALL_CLOCK_REPLY.to_owned())],
+            vec![Call::Finalize(WALL_CLOCK_REPLY.to_owned())],
         ),
         (Terminal::Silent, vec![Call::Delete]),
     ] {
@@ -3663,11 +3661,7 @@ fn stopped_turns_use_the_failure_template_only_for_causes_without_a_fixed_reply(
             StopCause::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
             }),
-            "Stopped: this hit its time limit. Ask me to carry on, or for a smaller piece. Anything I already did was not undone.",
-        ),
-        (
-            StopCause::SealedThread,
-            "Stopped: this hit its time limit. Start a new conversation with a smaller ask. Anything I already did was not undone.",
+            "I went over my time limit and stopped. Say continue if you want me to keep going. Anything I already did was not undone.",
         ),
         (
             StopCause::Cancelled(CancelSource::User {

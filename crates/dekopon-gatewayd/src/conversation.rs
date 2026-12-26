@@ -437,7 +437,6 @@ pub(crate) enum EvictionReason {
     Capacity,
     GrantChanged,
     RoomChanged,
-    Sealed,
 }
 
 impl EvictionReason {
@@ -447,14 +446,8 @@ impl EvictionReason {
             Self::Capacity => "capacity",
             Self::GrantChanged => "grant-changed",
             Self::RoomChanged => "room-changed",
-            Self::Sealed => "sealed",
         }
     }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct SealedConversation {
-    pub at: std::time::SystemTime,
 }
 
 pub(crate) struct ConversationStore {

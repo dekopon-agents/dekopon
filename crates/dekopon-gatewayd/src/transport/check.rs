@@ -113,7 +113,6 @@ impl Answer {
                     | MessageOutcome::Failed
                     | MessageOutcome::ReplyFailed
                     | MessageOutcome::Cancelled
-                    | MessageOutcome::Sealed
                     | MessageOutcome::Unauthorized
                     | MessageOutcome::FollowInactive
                     | MessageOutcome::Steered

@@ -106,10 +106,6 @@ pub(crate) fn runner_tracking(
             "session.pending_notices",
             Default::default(),
         ),
-        sealed_conversations: dekopon_concurrency::Mutex::new(
-            "session.sealed_conversations",
-            Default::default(),
-        ),
         broker,
         models: Arc::new(ModelCache::new(models)),
         gate: SessionGate::new(max_concurrent),

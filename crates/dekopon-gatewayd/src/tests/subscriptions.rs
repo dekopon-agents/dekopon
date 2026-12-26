@@ -602,54 +602,40 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
 }
 
 #[tokio::test]
-async fn busy_and_sealed_subscription_wakes_remain_audited_without_slack_http_calls() {
-    for sealed in [false, true] {
-        let (capture, _guard) = capture_spans();
-        let directory = temporary();
-        let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
-        let models = ModelScript::new([]);
-        let running = runner(broker, Arc::clone(&models), 1);
-        let http = spawn_http_mock(slack_handler(Vec::new()));
-        let transport = slack_with(
-            &http.base,
-            SlackExperience::Classic,
-            LivenessConfig::default(),
-        );
-        let mut bound = route(model_config());
-        bound.transport = "scientist-slack".into();
-        let message = subscription_wake();
-        let held = if sealed {
-            let key = crate::conversation::ConversationKey::of(
-                &bound.agent,
-                &bound.transport,
-                &message.conversation,
-                Some(message.subject.name()),
-            );
-            assert!(crate::session::seal_conversation(&running, &bound, &message, &key).await);
-            None
-        } else {
-            Some(
-                running
-                    .gate
-                    .admit_probe(("dev".into(), "another-conversation".into()))
-                    .unwrap(),
+async fn busy_subscription_wakes_remain_audited_without_slack_http_calls() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+    let models = ModelScript::new([]);
+    let running = runner(broker, Arc::clone(&models), 1);
+    let http = spawn_http_mock(slack_handler(Vec::new()));
+    let transport = slack_with(
+        &http.base,
+        SlackExperience::Classic,
+        LivenessConfig::default(),
+    );
+    let mut bound = route(model_config());
+    bound.transport = "scientist-slack".into();
+    let _held = running
+        .gate
+        .admit_probe(("dev".into(), "another-conversation".into()))
+        .unwrap();
+    run_session(
+        Arc::clone(&running),
+        bound,
+        subscription_wake(),
+        transport.driver(),
+    )
+    .await;
+    assert_eq!(models.requests(), 0);
+    assert!(http.calls().is_empty());
+    assert_eq!(
+        capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_session_rejected"), ("reason", "busy")]
             )
-        };
-        run_session(running, bound, message, transport.driver()).await;
-        drop(held);
-        assert_eq!(models.requests(), 0);
-        assert!(http.calls().is_empty());
-        assert_eq!(
-            capture
-                .events_where(
-                    "dekopon_gatewayd",
-                    &[
-                        ("event", "gateway_session_rejected"),
-                        ("reason", if sealed { "sealed" } else { "busy" })
-                    ]
-                )
-                .len(),
-            1
-        );
-    }
+            .len(),
+        1
+    );
 }
