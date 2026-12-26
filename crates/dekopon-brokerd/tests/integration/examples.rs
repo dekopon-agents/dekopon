@@ -1499,6 +1499,37 @@ fn broker_diff_refuses_unparseable_policy_in_either_input() {
 }
 
 #[test]
+fn broker_diff_says_why_the_broker_refuses_either_input() {
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let previous = copy_broker_diff_example(&temporary.path().join("previous"));
+    let invalid = copy_broker_diff_example(&temporary.path().join("invalid"));
+    write_broker_fixture(
+        &invalid.with_file_name("policies.cedar"),
+        &read("policies.cedar").replace("http-probe.fetch", "http-probe.purge"),
+    );
+    let cause = "broker policy could not start: policy permits capability http-probe.purge, \
+                 which has no constraint set";
+
+    let check = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+        .arg("check")
+        .arg(&invalid)
+        .output()
+        .expect("run broker check");
+    let report = String::from_utf8(check.stdout).expect("check report");
+    assert!(report.contains(&format!("problem\t{cause}\n")), "{report}");
+
+    for (proposed, baseline) in [(&invalid, &previous), (&previous, &invalid)] {
+        let output = broker_diff(proposed, baseline, &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).expect("diff refusal"),
+            format!("dekopon-brokerd: {cause}\n")
+        );
+    }
+}
+
+#[test]
 fn broker_diff_refuses_invalid_wasm_in_either_input() {
     let temporary = tempfile::tempdir().expect("fixture root");
     let previous = copy_broker_diff_example(&temporary.path().join("previous"));

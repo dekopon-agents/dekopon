@@ -911,9 +911,10 @@ fn diff_problem(problem: &dekopon_brokerd::BrokerdError) -> String {
             };
             format!("{}: {cause}", path.display())
         }
-        BrokerdError::Config(_) | BrokerdError::Secrets(_) | BrokerdError::Socket(_) => {
-            error_chain(problem)
-        }
+        BrokerdError::Config(_)
+        | BrokerdError::Secrets(_)
+        | BrokerdError::Socket(_)
+        | BrokerdError::Broker(_) => error_chain(problem),
         BrokerdError::Host(BrokerHostError::ArtifactMetadata { path, source }) => {
             format!(
                 "{}: could not inspect provider artifact ({})",
@@ -956,7 +957,6 @@ fn diff_problem(problem: &dekopon_brokerd::BrokerdError) -> String {
         | BrokerdError::Snapshot { .. }
         | BrokerdError::ManifestMetadata { .. }
         | BrokerdError::ManifestMetadataTooLarge { .. }
-        | BrokerdError::Broker(_)
         | BrokerdError::Context(_)
         | BrokerdError::UnreachablePeerUids { .. }
         | BrokerdError::Server(_)
