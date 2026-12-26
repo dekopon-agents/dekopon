@@ -19,7 +19,7 @@ use sha2::{Digest as _, Sha256};
 use tracing::instrument::WithSubscriber as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use super::{SecretMapError, SignedJwtConfigError, load, tests::write};
+use super::{SecretMapError, SignedJwtConfigError, load, test_support::write};
 use crate::{
     github_app::GithubAppKey,
     token_issuer::{IssueError, SelfSignedIssuer, SignedJwtConfig, thumbprint},
