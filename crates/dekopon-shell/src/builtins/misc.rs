@@ -10,8 +10,9 @@ use serde_json::Value;
 use super::{BuiltinContext, CommandFailure, CommandResult, unsupported_flag};
 use crate::{
     CapabilityInvoker,
-    interp::{reads_workspace, telemetry::StageObservation},
+    interp::{Number, reads_workspace, telemetry::StageObservation},
     limits::Budget,
+    parser::arithmetic_integer,
 };
 
 pub(super) const ECHO_HELP: &str = "-n -e -E";
@@ -249,7 +250,9 @@ fn format_pass(format: &str, values: &[String]) -> Result<(String, usize), Comma
             Some('s') => output.push(next.next().map_or("", String::as_str)),
             Some('d') => {
                 let argument = next.next().map_or("0", String::as_str);
-                if let Ok(integer) = argument.trim().parse::<i64>() {
+                if let Some(integer) = arithmetic_integer(argument.trim())
+                    .map_err(|reason| CommandFailure::failed(format!("printf: {reason}")))?
+                {
                     output.push(&integer.to_string());
                 } else {
                     let number = argument.trim().parse::<f64>().map_err(|_| {
@@ -284,7 +287,7 @@ pub(crate) fn test(
     arguments: &[String],
     _input: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
-    evaluate_test("test", arguments, context.invoker)
+    evaluate_test(TestCommand::Test, arguments, context.invoker)
 }
 
 pub(crate) fn test_bracket(
@@ -298,11 +301,28 @@ pub(crate) fn test_bracket(
     if last != "]" {
         return Err(CommandFailure::usage("[: missing closing `]`"));
     }
-    evaluate_test("[", rest, context.invoker)
+    evaluate_test(TestCommand::Bracket, rest, context.invoker)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TestCommand {
+    Test,
+    Bracket,
+    DoubleBracket,
+}
+
+impl std::fmt::Display for TestCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Test => "test",
+            Self::Bracket => "[",
+            Self::DoubleBracket => "[[",
+        })
+    }
 }
 
 pub(crate) fn evaluate_test(
-    command: &str,
+    command: TestCommand,
     arguments: &[String],
     invoker: &dyn CapabilityInvoker,
 ) -> Result<CommandResult, CommandFailure> {
@@ -343,27 +363,27 @@ pub(crate) fn evaluate_test(
             "<" => left < right,
             ">" => left > right,
             "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
-                if let (Ok(left), Ok(right)) =
-                    (left.trim().parse::<i64>(), right.trim().parse::<i64>())
-                {
-                    match operator.as_str() {
+                let left = parse_number(command, left)?;
+                let right = parse_number(command, right)?;
+                match (left, right) {
+                    (Number::Integer(left), Number::Integer(right)) => match operator.as_str() {
                         "-eq" => left == right,
                         "-ne" => left != right,
                         "-lt" => left < right,
                         "-le" => left <= right,
                         "-gt" => left > right,
                         _ => left >= right,
-                    }
-                } else {
-                    let left = parse_number(command, left)?;
-                    let right = parse_number(command, right)?;
-                    match operator.as_str() {
-                        "-eq" => (left - right).abs() < f64::EPSILON,
-                        "-ne" => (left - right).abs() >= f64::EPSILON,
-                        "-lt" => left < right,
-                        "-le" => left <= right,
-                        "-gt" => left > right,
-                        _ => left >= right,
+                    },
+                    (Number::Float(_), _) | (_, Number::Float(_)) => {
+                        let (left, right) = (left.as_f64(), right.as_f64());
+                        match operator.as_str() {
+                            "-eq" => (left - right).abs() < f64::EPSILON,
+                            "-ne" => (left - right).abs() >= f64::EPSILON,
+                            "-lt" => left < right,
+                            "-le" => left <= right,
+                            "-gt" => left > right,
+                            _ => left >= right,
+                        }
                     }
                 }
             }
@@ -392,9 +412,18 @@ pub(crate) fn evaluate_test(
     reason = "ParseFloatError has one meaning, \"not a float literal\", over an operand the \
               message quotes back in full"
 )]
-fn parse_number(command: &str, text: &str) -> Result<f64, CommandFailure> {
+fn parse_number(command: TestCommand, text: &str) -> Result<Number, CommandFailure> {
+    let integer = match command {
+        TestCommand::Test | TestCommand::Bracket => text.trim().parse().ok(),
+        TestCommand::DoubleBracket => arithmetic_integer(text.trim())
+            .map_err(|reason| CommandFailure::failed(format!("{command}: {reason}")))?,
+    };
+    if let Some(value) = integer {
+        return Ok(Number::Integer(value));
+    }
     text.trim()
         .parse::<f64>()
+        .map(Number::Float)
         .map_err(|_| CommandFailure::usage(format!("{command}: {text:?} is not a number")))
 }
 

@@ -624,6 +624,21 @@ pub(crate) enum TransportEvent {
     },
 }
 
+impl TransportEvent {
+    pub(crate) fn message_span(&self) -> tracing::Span {
+        match self {
+            Self::Message(message) | Self::LateForward(message) | Self::Delivery(message, _) => {
+                message.receive_span.clone()
+            }
+            Self::Connected { .. }
+            | Self::SlackCatchup { .. }
+            | Self::CancelRequested(_)
+            | Self::Question(_)
+            | Self::FollowLeave { .. } => tracing::Span::none(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum OwnerStop {
     All,

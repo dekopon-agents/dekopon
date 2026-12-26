@@ -28,6 +28,7 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
             GenerationOutcome::Refused,
             GenerationOutcome::Active,
             GenerationOutcome::Active,
+            GenerationOutcome::Active,
         ]
         .map(|outcome| ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
@@ -90,7 +91,7 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
 
     let digest = gateway.digest_for_test();
     fs::write(&path, "metering: [").unwrap();
-    gateway.reconcile().await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert_eq!(gateway.digest_for_test(), digest);
     assert_eq!(balances(), [(150, 110); 4]);
     assert!(broker.recorded().is_empty());
@@ -579,6 +580,10 @@ async fn gateway_refusal_identifies_each_unknown_route_without_echoing_its_value
 #[tokio::test]
 async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     use crate::proxy::tests::{JAIL, pki};
+    use dekopon_broker_protocol::{
+        BrokerResponse, GenerationOutcome, ProtocolVersion, gateway_control::ConfigFile,
+    };
+    use dekopon_test_support::BrokerFixture;
     let pki = pki();
     let tls = pki.directory.path();
     let root = catalog_root();
@@ -619,7 +624,7 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     .with_reload_owners(
         path,
         candidate,
-        broker_generation(dekopon_broker_protocol::GenerationOutcome::Active),
+        broker_generation(GenerationOutcome::Active),
         crate::gateway::ResidentModels {
             credentials: Arc::new(crate::session::ConfiguredModels::default()),
             proxy: Some(Arc::new(proxy)),
@@ -630,7 +635,33 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     config["models"][1]["apiKeyEnv"] = json!("DEKOPON_RELOAD_WITNESS_SECOND_KEY");
     write_config(root.path(), &config);
     let (capture, _guard) = capture_spans();
-    gateway.reconcile().await;
+    let serving = gateway.generation_for_test();
+    let policy = ConfigFile::at_root(Path::new("policy.cedar"), b"// updated");
+    let mut active = broker_generation(GenerationOutcome::Active);
+    active.files.push(policy.clone());
+    let mut broker = BrokerFixture::answering(
+        root.path(),
+        [active, broker_generation(GenerationOutcome::Refused)].map(|generation| {
+            ResponseEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                response: BrokerResponse::Generation(generation),
+            }
+        }),
+    );
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    let refreshed = gateway.generation_for_test();
+    assert_eq!(refreshed.config.broker, [policy]);
+    assert_eq!(refreshed.config.gateway, serving.config.gateway);
+    assert!(Arc::ptr_eq(&refreshed.routes, &serving.routes));
+    for _ in 0..2 {
+        reconcile_to_observe(&mut gateway, &mut broker).await;
+        assert!(Arc::ptr_eq(&refreshed, &gateway.generation_for_test()));
+    }
+    assert!(
+        capture
+            .events_where("dekopon_gatewayd", &[("event", "gateway_reload_recovered")])
+            .is_empty()
+    );
     let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].field("error.type"), Some("proxy-model"));

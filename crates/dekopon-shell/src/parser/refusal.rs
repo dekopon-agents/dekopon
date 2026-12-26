@@ -150,6 +150,9 @@ pub(crate) enum Refusal {
     InvalidArithmeticLiteral {
         literal: String,
     },
+    InvalidOctalInteger {
+        literal: String,
+    },
     ArithmeticLiteralOutOfRange {
         literal: String,
     },
@@ -227,6 +230,7 @@ impl std::fmt::Display for Refusal {
             Self::FilePattern { word } => write!(formatter, "{word} is not matched against files here; loop over a command that lists them, or quote it to mean the text"),
             Self::ArithmeticTokenLimit => write!(formatter, "an arithmetic expansion may hold at most {MAX_ARITHMETIC_TOKENS} tokens; split the calculation across assignments"),
             Self::InvalidArithmeticLiteral { literal } => write!(formatter, "invalid arithmetic literal {literal:?}"),
+            Self::InvalidOctalInteger { literal } => write!(formatter, "invalid octal integer {literal} — remove leading zeros for decimal input"),
             Self::ArithmeticLiteralOutOfRange { literal } => write!(formatter, "arithmetic literal {literal:?} is out of range"),
             Self::ExpectedArithmeticVariable => formatter.write_str("expected a variable name after `$` in an arithmetic expansion"),
             Self::BracedArithmeticVariable => formatter.write_str("`${name}` is not supported inside an arithmetic expansion; write `name`, or `n[key]` for one item. One that isn't there counts as 0"),

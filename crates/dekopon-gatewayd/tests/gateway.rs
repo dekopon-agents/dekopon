@@ -463,7 +463,17 @@ async fn wait_for_socket<T: std::fmt::Debug>(path: &Path, task: &mut tokio::task
 }
 
 fn post(socket: &Path, person: &str, place: &str, thread: Option<&str>, text: &str) -> Vec<Value> {
-    let mut stream = UnixStream::connect(socket).expect("the pretend chat accepts a caller");
+    let stream = UnixStream::connect(socket).expect("the pretend chat accepts a caller");
+    post_on(stream, person, place, thread, text)
+}
+
+fn post_on(
+    mut stream: UnixStream,
+    person: &str,
+    place: &str,
+    thread: Option<&str>,
+    text: &str,
+) -> Vec<Value> {
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
         .expect("read timeout configures");

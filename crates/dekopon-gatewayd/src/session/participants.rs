@@ -106,15 +106,15 @@ impl Table {
     }
 }
 
-pub(super) struct Runtime<I> {
+pub(super) struct Runtime {
     pub tool_output: Arc<dekopon_core::tool_output::Strategy>,
-    pub asker: ShellRuntime<I>,
+    pub asker: ShellRuntime<crate::follow::FollowInvoker<Arc<BrokerLeg>>>,
     pub table: Option<Arc<Mutex<Table>>>,
     pub spool: Arc<BrokerLeg>,
     pub live: Arc<crate::spools::Live>,
 }
 
-impl<I: dekopon_shell::CapabilityInvoker> Runtime<I> {
+impl Runtime {
     pub(super) fn asked(&self) -> Option<Asked> {
         let asked = self.asker.questions()?.take()?;
         let joined = self
@@ -129,7 +129,7 @@ impl<I: dekopon_shell::CapabilityInvoker> Runtime<I> {
     }
 }
 
-impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<I> {
+impl ScriptRuntime for Runtime {
     fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
         let Some(name) = participant else {
             return self
@@ -149,7 +149,12 @@ impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<I> {
         let selected = table.lock().select(name);
         match selected {
             Some((Handle::ASKER, _)) => self.asker.run_for_model(script, Arc::clone(&self.tool_output)),
-            Some((_, leg)) => ShellRuntime { invoker: leg, limits: self.asker.limits, calls: self.asker.calls.clone(), threads: self.asker.threads.clone() }.run_for_model(script, Arc::clone(&self.tool_output)),
+            Some((_, leg)) => ShellRuntime {
+                invoker: self.asker.invoker.for_joined(leg),
+                limits: self.asker.limits,
+                calls: self.asker.calls.clone(),
+                threads: self.asker.threads.clone(),
+            }.run_for_model(script, Arc::clone(&self.tool_output)),
             None => dekopon_shell::ScriptOutcome {
                 output: "Unknown participant handle: use a handle in this turn's authenticated attribution lines.".to_owned(),
                 exit_code: dekopon_process::ExitCode::from(2),

@@ -9,7 +9,8 @@ use std::{
 use arc_swap::ArcSwap;
 use dekopon_broker_protocol::{
     BrokerClient, ChatTransportKind, ClientError, Conversation, ConversationKind, Generation,
-    GenerationOutcome, gateway_control::ServingConfig,
+    GenerationOutcome,
+    gateway_control::{ConfigFile, ServingConfig},
 };
 use dekopon_concurrency::offload;
 use dekopon_core::{
@@ -339,11 +340,6 @@ struct ReloadState {
     rejected: Option<config::RawCandidate>,
 }
 
-enum Unsettled {
-    Monitor(BrokerFailure),
-    Proxy(crate::proxy::ProxyStartError),
-}
-
 struct BrokerFailure(ClientError);
 
 impl std::fmt::Display for BrokerFailure {
@@ -377,12 +373,6 @@ impl std::fmt::Display for BrokerFailure {
             | ClientError::MalformedRefusal { .. }
             | ClientError::UnexpectedResponse => write!(f, "{error}"),
         }
-    }
-}
-
-impl From<ClientError> for Unsettled {
-    fn from(error: ClientError) -> Self {
-        Self::Monitor(BrokerFailure(error))
     }
 }
 
@@ -2196,6 +2186,53 @@ impl ReloadState {
             Some((&self.config, &self.sources, &self.active.load_full().routes)),
         )
         .await;
+        let raw = report.raw;
+        let prepared = self.prepare(candidate, report);
+        let observed = match self.observe_broker().await {
+            Ok(observed) => observed,
+            Err(error) => {
+                let cause = BrokerFailure(error);
+                if prepared.is_none() {
+                    tracing::debug!(cause = %cause, "broker observation failed during gateway refusal");
+                } else if self.unreported(raw.refusing("monitor").refusing(&cause.to_string())) {
+                    dekopon_core::warn_event!(
+                        event: "gateway_reload_monitor_failed",
+                        class: "broker-monitor",
+                        cause = %cause
+                    );
+                }
+                return;
+            }
+        };
+        let Some((candidate, refreshed_proxy)) = prepared else {
+            self.refresh_files(None, observed.files);
+            return;
+        };
+        let Ok(digest) = serving_digest(&candidate, &observed.digest) else {
+            return;
+        };
+        let changed = digest != self.gateway_digest;
+        self.settle(candidate, observed, digest, refreshed_proxy);
+        if changed {
+            self.expire_absent_mail().await;
+        }
+    }
+
+    async fn observe_broker(&self) -> Result<Generation, ClientError> {
+        let broker = &self.config.broker;
+        let client = BrokerClient::new(&broker.socket_path, broker.server_uid, broker.frame)?;
+        let observed = client.observe_generation().await?;
+        match observed.outcome {
+            GenerationOutcome::Active => Ok(observed),
+            GenerationOutcome::Refused => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        candidate: Option<Candidate>,
+        report: crate::CheckReport,
+    ) -> Option<(Candidate, Option<Arc<ModelProxy>>)> {
         let Some(candidate) = candidate else {
             let entries = report
                 .problems
@@ -2221,34 +2258,36 @@ impl ReloadState {
                     error = %error
                 );
             }
-            return;
+            return None;
         };
-        let raw = report.raw;
-        if let Err(unsettled) = self.activate(candidate).await {
-            let identity = match &unsettled {
-                Unsettled::Monitor(cause) => raw.refusing("monitor").refusing(&cause.to_string()),
-                Unsettled::Proxy(_) => raw.refusing("proxy-model"),
-            };
-            if !self.unreported(identity) {
-                return;
-            }
-            match unsettled {
-                Unsettled::Monitor(cause) => dekopon_core::warn_event!(
-                    event: "gateway_reload_monitor_failed",
-                    class: "broker-monitor",
-                    cause = %cause
-                ),
-                Unsettled::Proxy(error) => {
-                    self.rejected = Some(raw);
+        let serving = self.active.load();
+        if serving.proxy.is_none()
+            || candidate.config.proxy.is_none()
+            || (candidate.config.models == self.config.models
+                && candidate.routes.guests() == serving.routes.guests())
+        {
+            return Some((candidate, None));
+        }
+        match crate::proxy::build(
+            candidate.routes.guests(),
+            &candidate.config.models,
+            &self.credentials,
+            &self.metering,
+        ) {
+            Ok(proxy) => Some((candidate, Some(proxy))),
+            Err(error) => {
+                if self.unreported(report.raw.refusing("proxy-model")) {
+                    self.rejected = Some(report.raw);
                     dekopon_core::warn_event!(
                         event: "gateway_reload_refused",
                         class: "proxy-model",
                         applied = false,
                         active_generation.digest = %self.gateway_digest,
-                        rejected_generation.digest = %raw.digest(),
+                        rejected_generation.digest = %report.raw.digest(),
                         error = %reload_problem(&GatewaydError::Proxy(error))
                     );
                 }
+                None
             }
         }
     }
@@ -2257,44 +2296,22 @@ impl ReloadState {
         self.unsettled.replace(raw) != Some(raw)
     }
 
-    async fn activate(&mut self, candidate: Candidate) -> Result<(), Unsettled> {
-        let refreshed_proxy = if candidate.config.models != self.config.models
-            || candidate.routes.guests() != self.active.load().routes.guests()
+    fn refresh_files(&mut self, candidate: Option<Candidate>, broker: Vec<ConfigFile>) {
+        let serving = self.active.load();
+        if serving.config.broker == broker
+            && candidate
+                .as_ref()
+                .is_none_or(|next| next.files == serving.config.gateway)
         {
-            match (
-                self.active.load().proxy.is_some(),
-                candidate.config.proxy.as_ref(),
-            ) {
-                (true, Some(_)) => match crate::proxy::build(
-                    candidate.routes.guests(),
-                    &candidate.config.models,
-                    &self.credentials,
-                    &self.metering,
-                ) {
-                    Ok(proxy) => Some(proxy),
-                    Err(error) => return Err(Unsettled::Proxy(error)),
-                },
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let broker = &candidate.config.broker;
-        let client = BrokerClient::new(&broker.socket_path, broker.server_uid, broker.frame)?;
-        let observed = client.observe_generation().await?;
-        match observed.outcome {
-            GenerationOutcome::Active => {}
-            GenerationOutcome::Refused => return Err(ClientError::UnexpectedResponse.into()),
+            return;
         }
-        let Ok(digest) = serving_digest(&candidate, &observed.digest) else {
-            return Ok(());
-        };
-        let changed = digest != self.gateway_digest;
-        self.settle(candidate, observed, digest, refreshed_proxy);
-        if changed {
-            self.expire_absent_mail().await;
+        let mut next = (**serving).clone();
+        next.config.broker = broker;
+        if let Some(candidate) = candidate {
+            next.config.gateway = candidate.files;
+            self.sources = candidate.sources;
         }
-        Ok(())
+        self.active.store(Arc::new(next));
     }
 
     async fn expire_absent_mail(&self) {
@@ -2323,21 +2340,9 @@ impl ReloadState {
         digest: String,
         refreshed_proxy: Option<Arc<ModelProxy>>,
     ) {
-        let config = ServingConfig {
-            gateway: candidate.files,
-            broker: broker.files,
-        };
-        let people = Arc::new(broker.people);
         let repaired = self.unsettled.take().is_some();
         if digest == self.gateway_digest {
-            let serving = self.active.load();
-            if serving.config != config {
-                self.sources = candidate.sources;
-                self.active.store(Arc::new(ServingGeneration {
-                    config,
-                    ..(**serving).clone()
-                }));
-            }
+            self.refresh_files(Some(candidate), broker.files);
             if repaired {
                 tracing::info!(
                     event = "gateway_reload_applied",
@@ -2361,8 +2366,11 @@ impl ReloadState {
             routes: Arc::new(candidate.routes),
             stop_words: Arc::new(candidate.config.stop_words.clone()),
             proxy,
-            config,
-            people,
+            config: ServingConfig {
+                gateway: candidate.files,
+                broker: broker.files,
+            },
+            people: Arc::new(broker.people),
             _digest: digest.clone(),
         }));
         candidate.config.emit_effective_indicators();

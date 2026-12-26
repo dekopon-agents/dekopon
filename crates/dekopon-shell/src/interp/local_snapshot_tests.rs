@@ -49,7 +49,7 @@ fn local_assignment_and_restore_keep_snapshot_globals_shared() {
         frames: vec![Frame {
             kind: super::FrameKind::Function,
             locals: BTreeMap::from([("n".into(), Some(Binding::Scalar("0".to_owned())))]),
-            positional: Vec::new(),
+            positional: Some(Vec::new()),
         }],
         functions: BTreeMap::new(),
         function_names: BTreeSet::new(),

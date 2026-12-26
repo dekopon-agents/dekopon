@@ -75,8 +75,7 @@ struct Started {
     files: Arc<ReturnedFiles>,
 }
 
-pub(super) struct Desk<'a> {
-    script: &'a str,
+pub(super) struct Desk {
     local: Arc<LocalJobs>,
     started: Mutex<BTreeMap<JobId, Started>>,
     results: Mutex<BTreeMap<JobId, Arc<JobResult>>>,
@@ -90,10 +89,9 @@ fn remember(results: &Mutex<BTreeMap<JobId, Arc<JobResult>>>, id: JobId, result:
     }
 }
 
-impl<'a> Desk<'a> {
-    pub(super) fn new(script: &'a str) -> Self {
+impl Desk {
+    pub(super) fn new() -> Self {
         Self {
-            script,
             local: Arc::default(),
             started: Mutex::new("shell.script_process.started", BTreeMap::new()),
             results: Mutex::new("shell.script_process.results", BTreeMap::new()),
@@ -195,7 +193,6 @@ impl<'a> Desk<'a> {
             completion: completion.clone(),
             progress: JobProgress::for_job(host.tree, &host.limits),
             text: Arc::clone(&text),
-            script: self.script.into(),
             part,
             variables,
             files: Arc::downgrade(&files),
@@ -410,7 +407,7 @@ mod tests {
         let tree = TreeContext::new(limits, CallBudget::new(1), crate::test_threads());
         let (over, _signal) = CancelSignal::pair();
         let stopped_calls = Mutex::new("shell.stopped_calls", Vec::new());
-        let desk = Desk::new("");
+        let desk = Desk::new();
         let host = Host {
             invoker: &NoCapabilities,
             limits,

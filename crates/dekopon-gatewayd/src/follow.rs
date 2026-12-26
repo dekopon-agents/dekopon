@@ -695,13 +695,18 @@ impl LeaveTarget {
     }
 }
 
+enum FollowRole {
+    Asker(Option<Invites>),
+    Joined,
+}
+
 pub(crate) struct FollowInvoker<I> {
     inner: I,
     ticket: Option<(Arc<FollowTable>, String, FollowHome, usize)>,
     admission: Option<u64>,
     leave: Arc<Mutex<Option<LeaveTarget>>>,
     pending: PendingFollows,
-    turn: Option<Invites>,
+    role: FollowRole,
     file: Option<Arc<crate::session::TurnFile>>,
 }
 
@@ -716,7 +721,7 @@ impl<I> FollowInvoker<I> {
             admission: None,
             leave: Arc::new(Mutex::new("follow.leave", None)),
             pending: Arc::new(Mutex::new("follow.pending", Vec::new())),
-            turn: None,
+            role: FollowRole::Asker(None),
             file: None,
         }
     }
@@ -727,8 +732,27 @@ impl<I> FollowInvoker<I> {
     }
 
     pub(crate) fn in_turn(mut self, turn: Invites) -> Self {
-        self.turn = Some(turn);
+        self.role = FollowRole::Asker(Some(turn));
         self
+    }
+
+    pub(crate) fn for_joined(&self, inner: I) -> Self {
+        Self {
+            inner,
+            ticket: self.ticket.clone(),
+            admission: self.admission,
+            leave: self.leave_request(),
+            pending: self.pending_follows(),
+            role: FollowRole::Joined,
+            file: self.file.clone(),
+        }
+    }
+
+    fn refuses_before_dispatch(&self) -> bool {
+        match self.role {
+            FollowRole::Asker(_) => self.ticket.is_none(),
+            FollowRole::Joined => false,
+        }
     }
 
     pub(crate) fn with_admission(mut self, invitation: Option<u64>) -> Self {
@@ -786,7 +810,9 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
         tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
         use dekopon_shell::RunResult;
-        if call.word == "follow" && self.ticket.is_none() && self.inner.has_command_word(&call.word)
+        if call.word == "follow"
+            && self.refuses_before_dispatch()
+            && self.inner.has_command_word(&call.word)
         {
             return RunResult::Returned(CapabilityCallResult::Failed {
                 error: "follow is not enabled on this route".to_owned(),
@@ -857,7 +883,7 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
         tree: &TreeContext,
     ) -> CapabilityCallResult {
         let follow_capability = proposal.capability.starts_with("dekopon-provider-follow.");
-        if follow_capability && self.ticket.is_none() {
+        if follow_capability && self.refuses_before_dispatch() {
             return CapabilityCallResult::Failed {
                 error: "follow is not enabled on this route".to_owned(),
                 detail: None,
@@ -911,9 +937,10 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
                 let by = Inviter::Agent { expected, asked_at };
                 table.invite(key, home.clone(), *route, by)
             };
-            let invited = match &self.turn {
-                Some(turn) => turn.stay(*route, invite),
-                None => invite(None),
+            let invited = match &self.role {
+                FollowRole::Asker(Some(turn)) => turn.stay(*route, invite),
+                FollowRole::Asker(None) => invite(None),
+                FollowRole::Joined => return result,
             };
             match invited {
                 Ok(pending) => {
@@ -1357,6 +1384,14 @@ mod tests {
             ResultLeg(CapabilityCallResult::Succeeded),
             ticket(&table, &key),
         );
+        assert!(matches!(
+            call(
+                &success.for_joined(ResultLeg(CapabilityCallResult::Succeeded)),
+                STAY,
+                json!({})
+            ),
+            CapabilityCallResult::Succeeded
+        ));
         assert!(matches!(
             call(&success, "dekopon-provider-follow.leave", json!({})),
             CapabilityCallResult::Succeeded

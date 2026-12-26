@@ -153,6 +153,32 @@ fn a_line_appended_to_a_workspace_file_and_saved_back_keeps_the_rest_of_the_file
 }
 
 #[test]
+fn a_script_saved_in_one_message_runs_with_arguments_there_and_in_the_next() {
+    let check = "#!/usr/bin/env bash\necho \"$0: $1 and $2\"\nexit 3\n";
+    let save =
+        format!("fs put check.sh <<'EOF'\n{check}EOF\nbash check.sh main 'a b'; echo \"exit $?\"");
+    let (_, results) = session(
+        true,
+        &["fs.read", "fs.write"],
+        &[
+            &save,
+            "bash check.sh next 2",
+            "echo 'greet() { echo \"hi $1\"; }' | fs put lib.sh",
+            "source lib.sh; greet Ann; bash check.sh a b | wc -l",
+        ],
+    );
+    assert_eq!(
+        results,
+        [
+            "check.sh: main and a b\nexit 3\n[exit code: 0]",
+            "check.sh: next and 2\n[exit code: 3]",
+            "[exit code: 0]",
+            "hi Ann\n1\n[exit code: 0]",
+        ]
+    );
+}
+
+#[test]
 fn only_an_agent_that_can_run_fs_put_is_told_to_keep_files_with_it() {
     for (word, grants, told) in [
         (true, &["fs.read", "fs.write"][..], true),
@@ -165,7 +191,9 @@ fn only_an_agent_that_can_run_fs_put_is_told_to_keep_files_with_it() {
             .split_once("\n- Variables and `> NAME` files last one script.")
             .unwrap();
         assert_eq!(
-            after.starts_with(" To keep a file for later scripts: `CMD | fs put NAME`."),
+            after.starts_with(
+                " To keep a file for later scripts: `CMD | fs put NAME`. Run a saved script with `bash NAME ARGS`; `source NAME` keeps its functions."
+            ),
             told,
             "{word} {grants:?}: {after}"
         );

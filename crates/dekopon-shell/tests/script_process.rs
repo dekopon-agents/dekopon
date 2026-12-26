@@ -770,6 +770,7 @@ fn a_stop_leaves_no_process_behind() {
     alone("a_stop_leaves_no_process_behind", || {
         for script in [
             "echo said; while true; do :; done",
+            "echo 'echo said; while true; do :; done' > loop.sh; bash loop.sh",
             "echo said; own-script 'while true; do :; done'",
             "echo said; own-script \"own-script 'jq -n \\\"def f: f; f\\\"'\"",
         ] {
@@ -906,6 +907,43 @@ fn a_table_reaches_a_jobs_own_process_with_its_keys_in_order() {
     let outcome = job.run(&provider, &tree);
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
     assert_eq!(outcome.output.render(), "z a b c d:it's");
+}
+
+#[test]
+fn a_job_runs_with_functions_of_the_script_and_of_every_file_it_sourced() {
+    let files = r#"echo 'other() { echo wrong; }; lib() { echo "lib $1"; }' > lib.sh; echo 'more() { lib more; }' > more.sh; "#;
+    for (script, expected) in [
+        (
+            "source lib.sh; . more.sh; own() { more; lib own; }; own",
+            "lib more\nlib own",
+        ),
+        ("source lib.sh; echo typed", "typed"),
+    ] {
+        let (provider, job, tree) = job_of(&format!("{files}{script}"));
+        let outcome = job.run(&provider, &tree);
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{script}");
+        assert_eq!(outcome.output.render(), expected, "{script}");
+    }
+}
+
+#[test]
+fn a_job_started_in_a_saved_file_or_its_function_is_the_files_own_statement() {
+    for script in [
+        r#"echo 'f() { echo no; }; { f; } & wait' > no.sh; echo 'said() { echo "$0 $1"; }; said "$1" &' > job.sh; bash job.sh hi"#,
+        r#"echo 'start() { echo "job.sh $1" & }' > lib.sh; echo unused; source lib.sh; start hi"#,
+    ] {
+        let provider = Provider {
+            waiting: Some(WaitingJob::default()),
+            ..Provider::default()
+        };
+        let limits = Limits::default();
+        let outcome = interpreter(limits).run(script, &provider);
+        assert_eq!(outcome.output.trim_start_matches("unused\n"), "[1]");
+        let job = provider.waiting.as_ref().unwrap().0.lock().take().unwrap();
+        let tree = TreeContext::new(limits, CallBudget::new(9), shell_threads());
+        let outcome = job.run(&provider, &tree);
+        assert_eq!(outcome.output.render(), "job.sh hi", "{script}");
+    }
 }
 
 #[test]
