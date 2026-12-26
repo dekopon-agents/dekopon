@@ -14,6 +14,7 @@ async fn partial_reply_event(
         target: None,
         reply,
         transport: "chat".into(),
+        conversation: dekopon_broker_protocol::ConversationKind::DirectMessage,
         detail: ProgressDetail::Plain,
         settings: LivenessSettings::default(),
         keep_alive: KeepAlive::default(),

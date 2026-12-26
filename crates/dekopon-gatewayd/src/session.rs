@@ -113,6 +113,7 @@ pub(crate) const UNREPORTED_WORK_REPLY: &str = "I did some real work but lost tr
 pub(crate) const STOPPED_REPLY: &str = "Stopped. Anything I already did was not undone.";
 pub(crate) const NOTHING_RUNNING_REPLY: &str = "Nothing of yours is running here.";
 pub(crate) const WALL_CLOCK_REPLY: &str = "Stopped: this hit its time limit. Start a new conversation with a smaller ask. Anything I already did was not undone.";
+pub(crate) const CHAT_WALL_CLOCK_REPLY: &str = "Stopped: this hit its time limit. Ask me to carry on, or for a smaller piece. Anything I already did was not undone.";
 pub(crate) const MODEL_PROVIDER_REPLY: &str = "Stopped: the model provider is having trouble and I couldn't get an answer out of it. That's on their side, not yours. Try again in a few minutes. Anything I already did was not undone.";
 pub(crate) const MODEL_DEADLINE_REPLY: &str = "Stopped: the model took too long to answer. That's on the provider's side. Try again, or ask for a smaller piece. Anything I already did was not undone.";
 pub(crate) const MODEL_RATE_LIMITED_REPLY: &str = "Stopped: the model provider is rate-limiting me. That's not something you did. Try again in a few minutes. Anything I already did was not undone.";
@@ -4681,6 +4682,7 @@ async fn session_turn(
         target: message.liveness.clone(),
         reply: message.reply.clone(),
         transport: message.transport.clone(),
+        conversation: message.conversation.kind,
         detail,
         liveness: Arc::clone(&liveness),
         settings,
@@ -6441,12 +6443,23 @@ fn route_model_key(model: &ModelConfig) -> dekopon_model::model::ModelKey {
     ModelKey::new(backend, model.vendor_model())
 }
 
-const fn seals(by: CancelSource) -> bool {
-    match by {
-        CancelSource::Budget {
-            limit: BudgetLimit::WallClock,
-        } => true,
-        CancelSource::User { .. } | CancelSource::Operator => false,
+pub(crate) const fn seals(by: CancelSource, kind: ConversationKind) -> bool {
+    match (by, kind) {
+        (
+            CancelSource::Budget {
+                limit: BudgetLimit::WallClock,
+            },
+            ConversationKind::Thread,
+        ) => true,
+        (
+            CancelSource::Budget {
+                limit: BudgetLimit::WallClock,
+            },
+            ConversationKind::DirectMessage
+            | ConversationKind::GroupDirectMessage
+            | ConversationKind::Channel,
+        )
+        | (CancelSource::User { .. } | CancelSource::Operator, _) => false,
     }
 }
 
@@ -6476,11 +6489,12 @@ async fn deliver_stop(
         "gateway.session.cancelled"
     );
     let by = cancellation.source().unwrap_or(CancelSource::Operator);
-    let terminal = if seals(by) && message.conversation.kind == ConversationKind::Thread {
+    let cause = StopCause::cancelled(by, message.conversation.kind);
+    let terminal = if seals(by, message.conversation.kind) {
         revoke_thread_ownership(runner, message).await;
-        Terminal::Stopped(StopCause::Cancelled(by))
+        Terminal::Stopped(cause)
     } else {
-        remember_stop(runner, key, StopCause::Cancelled(by))
+        remember_stop(runner, key, cause)
     };
     if end_reply(runner, message, progress, cancellation, terminal)
         .await
@@ -6537,9 +6551,9 @@ async fn stopped(
     )
     .await;
     crate::memory::generation::drain(runner, deferred).await;
-    if seals(by) {
+    if seals(by, message.conversation.kind) {
         if !seal_conversation(runner, route, message, seal_key).await {
-            remember_stop(runner, key, StopCause::Cancelled(by));
+            remember_stop(runner, key, StopCause::SealedThread);
         }
         runner.conversations.remove(key, EvictionReason::Sealed);
     }

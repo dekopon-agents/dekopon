@@ -11,6 +11,7 @@ use dekopon_agent::{
     attachment::{AttachmentReference, PostError, PostReport, ReplyAttachments},
     progress::FOLLOW_ACTIVITY_DELAY,
 };
+use dekopon_broker_protocol::ConversationKind;
 use dekopon_model::{ModelText, model::LiveText};
 use futures_util::future::BoxFuture;
 use tokio::{
@@ -366,6 +367,7 @@ pub(crate) struct ProgressInputs {
     pub target: Option<LivenessTarget>,
     pub reply: ReplyTarget,
     pub transport: String,
+    pub conversation: ConversationKind,
     pub detail: ProgressDetail,
     pub liveness: Arc<ResolvedLiveness>,
     pub settings: LivenessSettings,
@@ -1059,6 +1061,7 @@ struct Live {
     target: Option<LivenessTarget>,
     reply: ReplyTarget,
     transport: String,
+    conversation: ConversationKind,
     detail: ProgressDetail,
     liveness: Arc<ResolvedLiveness>,
     settings: LivenessSettings,
@@ -1115,6 +1118,7 @@ impl Live {
             target: inputs.target,
             reply: inputs.reply,
             transport: inputs.transport,
+            conversation: inputs.conversation,
             detail: inputs.detail,
             liveness: inputs.liveness,
             settings: inputs.settings,
@@ -1774,7 +1778,7 @@ impl Live {
             Terminal::Failed(_) | Terminal::Stopped(_) if let Some(text) = &reminder => {
                 Terminal::Failed(text.clone())
             }
-            Terminal::Stopped(StopCause::Cancelled(_))
+            Terminal::Stopped(StopCause::Cancelled(_) | StopCause::SealedThread)
                 if self.visibility.defers_activity()
                     && self.message.is_none()
                     && !self.indicator_active
@@ -1991,15 +1995,18 @@ impl Live {
         delivery
     }
 
+    fn stopped(&self) -> Terminal {
+        let by = self.cancellation.source().unwrap_or(CancelSource::Operator);
+        Terminal::Stopped(StopCause::cancelled(by, self.conversation))
+    }
+
     fn notice(&self, delivery: &Delivery) -> Option<Terminal> {
         match delivery {
             Delivery::NotDelivered
             | Delivery::Delivered
             | Delivery::MissingAttachments(_)
             | Delivery::UnconfirmedAttachments => None,
-            Delivery::Stopped { .. } => Some(Terminal::Stopped(StopCause::Cancelled(
-                self.cancellation.source().unwrap_or(CancelSource::Operator),
-            ))),
+            Delivery::Stopped { .. } => Some(self.stopped()),
             Delivery::Undelivered { answer, .. } => {
                 Some(Terminal::Failed(answer.line().to_owned()))
             }
@@ -2014,6 +2021,7 @@ impl Live {
                 CancelVia::MainBox => false,
             },
             StopCause::Cancelled(CancelSource::Operator | CancelSource::Budget { .. })
+            | StopCause::SealedThread
             | StopCause::Model(..)
             | StopCause::EmptyAnswer
             | StopCause::MaxSteps
@@ -2072,7 +2080,7 @@ impl Live {
             Terminal::Stopped(cause) => {
                 let stopped = cause.line(&self.liveness.templates);
                 match (cause, streamed) {
-                    (StopCause::Cancelled(_), Some(partial)) => {
+                    (StopCause::Cancelled(_) | StopCause::SealedThread, Some(partial)) => {
                         self.finalize(
                             OutboundReply::text(ended(partial.as_str(), &stopped)),
                             generation,
@@ -2080,7 +2088,7 @@ impl Live {
                         )
                         .await
                     }
-                    (StopCause::Cancelled(_), None) => {
+                    (StopCause::Cancelled(_) | StopCause::SealedThread, None) => {
                         self.finalize(OutboundReply::text(stopped), generation, Finalizing::Line)
                             .await
                     }
@@ -2713,13 +2721,16 @@ fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32,
             audit.event = "gateway.progress",
             kind = match terminal {
                 Terminal::Answered(_) | Terminal::Question(_) => "terminal_answered",
-                Terminal::Stopped(StopCause::Cancelled(_)) => "terminal_cancelled",
+                Terminal::Stopped(StopCause::Cancelled(_) | StopCause::SealedThread) => "terminal_cancelled",
                 Terminal::Stopped(StopCause::Model(..) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
                 | Terminal::Failed(_) => "terminal_failed",
                 Terminal::Silent => "terminal_silent",
             },
             by = match terminal {
                 Terminal::Stopped(StopCause::Cancelled(by)) => Some(cancel_label(*by)),
+                Terminal::Stopped(StopCause::SealedThread) => Some(cancel_label(CancelSource::Budget {
+                    limit: BudgetLimit::WallClock,
+                })),
                 Terminal::Stopped(StopCause::Model(..) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
                 | Terminal::Answered(_) | Terminal::Question(_) | Terminal::Failed(_) | Terminal::Silent => None,
             },
@@ -2787,8 +2798,9 @@ async fn run(
                 return;
             }
             () = cancellation.cancelled() => {
-                let by = cancellation.source().unwrap_or(CancelSource::Operator);
-                let delivered = pending.ready(text).terminal(Terminal::Stopped(StopCause::Cancelled(by))).await;
+                let live = pending.ready(text);
+                let stopped = live.stopped();
+                let delivered = live.terminal(stopped).await;
                 if delivered.accepted() {
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
                 }
@@ -2866,9 +2878,9 @@ async fn run_live(
                 return;
             }
             () = cancellation.cancelled() => {
-                let by = cancellation.source().unwrap_or(CancelSource::Operator);
                 surface.drain_plan(&mut events);
-                let delivered = surface.terminal(Terminal::Stopped(StopCause::Cancelled(by))).await;
+                let stopped = surface.stopped();
+                let delivered = surface.terminal(stopped).await;
                 if delivered.accepted() {
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
                 }

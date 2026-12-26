@@ -3516,11 +3516,13 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
 }
 
 #[tokio::test(start_paused = true)]
-async fn another_group_speaker_recalls_nothing_from_before_a_room_timeout() {
+async fn another_group_speaker_recalls_the_chat_from_before_a_room_timeout() {
     let root = "1700000000.000001";
-    for (level, bob_root) in [
-        (MemoryLevel::Thread, root),
-        (MemoryLevel::Channel, "1700000000.000009"),
+    for (level, bob_root, restart) in [
+        (MemoryLevel::Thread, root, false),
+        (MemoryLevel::Thread, root, true),
+        (MemoryLevel::Channel, "1700000000.000009", false),
+        (MemoryLevel::Channel, "1700000000.000009", true),
     ] {
         let directory = temporary();
         let journal = temporary();
@@ -3534,7 +3536,7 @@ async fn another_group_speaker_recalls_nothing_from_before_a_room_timeout() {
         )
         .await;
         let mut runner = journaled_runner(
-            broker,
+            broker.clone(),
             Arc::new(ModelScript::new([answer("FIRST-ANSWER")])),
             journal.path(),
         );
@@ -3557,8 +3559,13 @@ async fn another_group_speaker_recalls_nothing_from_before_a_room_timeout() {
         .await;
         finish_wall_clock_turn(&model, session).await;
         let next = ModelScript::new([answer("fresh")]);
-        Arc::get_mut(&mut runner).unwrap().models =
-            Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
+        if restart {
+            drop(runner);
+            runner = journaled_runner(broker, Arc::new(Arc::clone(&next)), journal.path());
+        } else {
+            Arc::get_mut(&mut runner).unwrap().models =
+                Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
+        }
         run_session(
             runner,
             route,
@@ -3567,13 +3574,18 @@ async fn another_group_speaker_recalls_nothing_from_before_a_room_timeout() {
         )
         .await;
         let prompt = joined(&next.prompt(0));
-        assert!(prompt.contains("BOB-QUESTION"), "{level:?}: {prompt}");
-        assert!(
-            ["FIRST-QUESTION", "FIRST-ANSWER", "LONG-QUESTION"]
-                .iter()
-                .all(|text| !prompt.contains(text)),
-            "{level:?}: {prompt}"
-        );
+        for kept in [
+            "FIRST-QUESTION",
+            "FIRST-ANSWER",
+            "LONG-QUESTION",
+            crate::session::CHAT_WALL_CLOCK_REPLY,
+            "BOB-QUESTION",
+        ] {
+            assert!(
+                prompt.contains(kept),
+                "{level:?}, restart {restart}, {kept}: {prompt}"
+            );
+        }
     }
 }
 

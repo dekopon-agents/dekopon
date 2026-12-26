@@ -56,7 +56,7 @@ impl CancelOrigin {
     const fn reply(self) -> &'static str {
         match self {
             Self::User(_) | Self::Operator => crate::session::STOPPED_REPLY,
-            Self::WallClock => crate::session::WALL_CLOCK_REPLY,
+            Self::WallClock => crate::session::CHAT_WALL_CLOCK_REPLY,
         }
     }
 
