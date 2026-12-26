@@ -625,7 +625,7 @@ fn a_subscripts_nested_expansions_keep_their_own_quotes_newlines_and_substitutio
         "a[$(( $(echo 0 # )\n) + 1 ))]=x",
         "a[\"$(( $(echo 0 # )\n) + 1 ))\"]+=x",
     ] {
-        assert_refusal_line(script, 1, Refusal::ExpectedArithmeticVariable);
+        assert_refusal_line(script, 1, Refusal::ArithmeticSubstitution);
     }
     assert_refusal_line("a[${i[$(if true)]}]=x", 1, MISSING_THEN);
 }

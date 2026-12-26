@@ -13,6 +13,7 @@ pub(super) const PAUSE: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub(super) enum Reply {
     Taken,
+    TakenOnRelease(Arc<tokio::sync::Notify>),
     Throttled,
     ThrottledOnRelease(Arc<tokio::sync::Notify>, Duration),
     Refused(&'static str),
@@ -36,12 +37,6 @@ pub(super) struct ScriptedSlack {
 impl ScriptedSlack {
     // `script` answers the nth call of a method, counted from one.
     pub(super) fn start(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
-        Self::reading(move |method, nth, _| script(method, nth))
-    }
-
-    pub(super) fn reading(
-        script: impl Fn(&str, usize, &Value) -> Reply + Send + Sync + 'static,
-    ) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock endpoint binds");
         listener
             .set_nonblocking(true)
@@ -74,8 +69,17 @@ impl ScriptedSlack {
                         calls.push((method.clone(), body.clone()));
                         calls.iter().filter(|(called, _)| *called == method).count()
                     };
-                    let (head, answer) = match script(&method, nth, &body) {
-                        Reply::Taken => {
+                    let mut reply = script(&method, nth);
+                    if let Reply::Taken | Reply::TakenOnRelease(_) = reply
+                        && let Some(code) = slack_size_error(&method, &body)
+                    {
+                        reply = Reply::Refused(code);
+                    }
+                    let (head, answer) = match reply {
+                        reply @ (Reply::Taken | Reply::TakenOnRelease(_)) => {
+                            if let Reply::TakenOnRelease(released) = reply {
+                                released.notified().await;
+                            }
                             let second = if method == "chat.startStream" { 1 } else { 0 };
                             let ts = format!("170000000{second}.{:06}", 99 + nth);
                             kept.lock().push((method, body.clone(), ts.clone()));
@@ -159,6 +163,37 @@ impl ScriptedSlack {
         .await
         .unwrap_or_else(|_elapsed| panic!("{method} is called {count} times: {:?}", self.calls));
     }
+}
+
+#[tokio::test]
+async fn oversized_edits_get_the_scripted_refusal_or_slacks_default() {
+    let slack = ScriptedSlack::start(|_, nth| match nth {
+        3 => Reply::Refused("cant_update_message"),
+        _ => Reply::Taken,
+    });
+    let expanded =
+        "&amp;&lt;&gt;:white_check_mark::smiling_face_with_smiling_eyes_and_hand_covering_mouth:";
+    let limit = format!("{}&<>✅🤭", "é".repeat(4_000 - expanded.len()));
+    let client = reqwest::Client::new();
+    for (suffix, error) in [
+        ("", None),
+        ("x", Some("msg_too_long")),
+        ("x", Some("cant_update_message")),
+    ] {
+        let response = client
+            .post(format!("{}/api/chat.update", slack.base))
+            .body(json!({"text": format!("{limit}{suffix}")}).to_string())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(reply["ok"], error.is_none());
+        assert_eq!(reply["error"], json!(error));
+    }
+    assert_eq!(slack.taken.lock().len(), 1);
 }
 
 pub(super) async fn pass(time: Duration) {

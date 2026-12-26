@@ -74,8 +74,23 @@ impl JobRoom {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) enum Channels<T> {
+    Combined,
+    Stdout,
+    Separate { stdout: Box<T>, stderr: Box<T> },
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) enum JobRouting {
+    #[default]
+    Combined,
+    Separate,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JobOutput {
     text: JobText,
+    pub(crate) channels: Channels<JobOutput>,
     pub receipt: dekopon_core::spool::Receipt,
 }
 
@@ -93,6 +108,7 @@ impl JobOutput {
     ) -> Self {
         Self {
             text: JobText::Inline(text, strategy),
+            channels: Channels::Combined,
             receipt,
         }
     }
@@ -103,6 +119,7 @@ impl JobOutput {
     ) -> Self {
         Self {
             text: JobText::Cut(window),
+            channels: Channels::Combined,
             receipt,
         }
     }
@@ -424,6 +441,7 @@ pub(crate) struct Definition {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct JobPart {
+    pub(crate) routing: JobRouting,
     pub(crate) texts: Vec<Arc<str>>,
     pub(crate) statement: Definition,
     pub(crate) functions: BTreeMap<String, Definition>,
@@ -546,7 +564,7 @@ pub(crate) fn cut_off(id: JobId, text: Option<&str>) -> String {
 pub(crate) struct Started {
     pub(crate) text: Arc<str>,
     pub(crate) completion: JobCompletion,
-    pub(crate) output: Option<crate::interp::stage_out::Destination>,
+    pub(crate) output: Option<crate::interp::stage_out::JobDestinations>,
     pub(crate) files: Arc<ReturnedFiles>,
 }
 
@@ -574,6 +592,7 @@ pub(crate) type Waited = (JobId, Collection);
 
 #[derive(Default)]
 pub(crate) struct ScriptJobs {
+    pub(crate) routing: JobRouting,
     pub(crate) local: Arc<LocalJobs>,
     pub(crate) last: Option<JobId>,
     pub(crate) targets: BTreeMap<JobId, Started>,

@@ -136,7 +136,7 @@ pub(crate) fn parse_substitution(
 
 fn check_duplication_order(redirects: &[Redirect], line: usize) -> Result<(), ParseError> {
     for (index, redirect) in redirects.iter().enumerate() {
-        let RedirectTarget::Stream(copied) = redirect.target else {
+        let RedirectTarget::Stream(copied @ Stream::Stderr) = redirect.target else {
             continue;
         };
         let reassigned = redirects[index + 1..].iter().any(|later| {
@@ -1241,10 +1241,13 @@ fn tokenize_arithmetic(
                 index += 1;
             }
             if start == index {
-                let refusal = if character == '$' && bytes.get(index) == Some(&b'{') {
-                    Refusal::BracedArithmeticVariable
-                } else {
-                    Refusal::ExpectedArithmeticVariable
+                let refusal = match &bytes[index..] {
+                    [b'#', ..] | [b'{', b'#', b'}', ..] => Refusal::ArithmeticArgumentCount,
+                    [b'?', ..] | [b'{', b'?', b'}', ..] => Refusal::ArithmeticStatus,
+                    [b'{', b'#', ..] => Refusal::ArithmeticLength,
+                    [b'{', ..] => Refusal::BracedArithmeticVariable,
+                    [b'(', next, ..] if *next != b'(' => Refusal::ArithmeticSubstitution,
+                    _ => Refusal::ExpectedArithmeticVariable,
                 };
                 return Err(ParseError::refused(line, refusal));
             }
@@ -1987,13 +1990,15 @@ mod tests {
             );
         }
         assert_refusal(
-            "cmd 2>&1 > buf",
+            "cmd >&2 2> buf",
             Refusal::DuplicationOrder {
-                source: Stream::Stderr,
-                copied: Stream::Stdout,
+                source: Stream::Stdout,
+                copied: Stream::Stderr,
             },
         );
-        assert_eq!(redirects_of("cmd > buf 2>&1").len(), 2);
+        let redirects = redirects_of("cmd 2>&1 > buf");
+        assert_eq!(redirects[0].target, RedirectTarget::Stream(Stream::Stdout));
+        assert_eq!(redirects[1].source, Stream::Stdout);
     }
 
     #[test]
@@ -2036,8 +2041,7 @@ mod tests {
                     literal: "9223372036854775808".to_owned(),
                 },
             ),
-            ("$", Refusal::ExpectedArithmeticVariable),
-            ("${x} + 1", Refusal::BracedArithmeticVariable),
+            ("$((1))", Refusal::ExpectedArithmeticVariable),
             ("é", Refusal::ArithmeticCharacter { character: 'é' }),
             ("1 2", Refusal::TrailingArithmeticTokens),
             ("1 +", Refusal::ArithmeticEnded),
@@ -2048,6 +2052,50 @@ mod tests {
             &format!("echo $(( {} ))", "1 ".repeat(4_097)),
             Refusal::ArithmeticTokenLimit,
         );
+    }
+
+    #[test]
+    fn arithmetic_refusals_explain_how_to_use_each_value_in_both_forms() {
+        for (bodies, refusal, message) in [
+            (
+                &["RANDOM % ${#a[@]}", "${#m[@]} > 1", "${#s}"][..],
+                Refusal::ArithmeticLength,
+                "arithmetic cannot expand `${#...}`. Save the count or length first, as in `n=${#a[@]}; i=$((RANDOM % n))` for a nonempty array or `n=${#m[@]}; (( n > 1 ))` for a table",
+            ),
+            (
+                &["$# > 1", "${#}"],
+                Refusal::ArithmeticArgumentCount,
+                "arithmetic cannot expand `$#`. Save the argument count first, as in `n=$#; (( n > 1 ))`",
+            ),
+            (
+                &["$? == 0", "${?}"],
+                Refusal::ArithmeticStatus,
+                "arithmetic cannot expand `$?`. Save the status immediately after the command you want to check, as in `status=$?; (( status == 0 ))`",
+            ),
+            (
+                &["$(echo 7) > 1"],
+                Refusal::ArithmeticSubstitution,
+                "arithmetic cannot run a command substitution. Save its numeric output first, as in `n=$(echo 2); (( n > 1 ))`",
+            ),
+            (
+                &["${x} + 1", "${m[key]}"],
+                Refusal::BracedArithmeticVariable,
+                "`${name}` is not supported inside an arithmetic expansion; write `name`, or `n[key]` for one item. One that isn't there counts as 0",
+            ),
+            (
+                &["$"],
+                Refusal::ExpectedArithmeticVariable,
+                "expected a variable name after `$` in an arithmetic expansion",
+            ),
+        ] {
+            for body in bodies {
+                for script in [format!("(( {body} ))"), format!("echo $(( {body} ))")] {
+                    let error = parse(&script).expect_err(&script);
+                    assert_eq!(error, ParseError::refused(1, refusal.clone()), "{script}");
+                    assert_eq!(error.reason(), message, "{script}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -1420,6 +1420,46 @@ fn leading_zero_integers_match_bash_in_arithmetic_and_decimal_tests() {
 }
 
 #[test]
+fn arithmetic_refusals_show_repairs_that_preserve_the_value() {
+    fn example(script: &str, assignment: &str) -> String {
+        let error = run(script);
+        assert_eq!(error.exit_code, ExitCode::SYNTAX, "{error:?}");
+        error
+            .output
+            .split('`')
+            .find(|part| part.starts_with(assignment))
+            .unwrap_or_else(|| panic!("missing {assignment} example in {error:?}"))
+            .to_owned()
+    }
+
+    let pick = example("a=(x y z); i=$((RANDOM % ${#a[@]}))", "n=${#a");
+    let draw = output(&format!("a=(x y z); {pick}; echo $n ${{a[i]}}"));
+    assert!(matches!(draw.as_str(), "3 x" | "3 y" | "3 z"), "{draw}");
+    assert_eq!(
+        output(&format!(
+            "a=(x y z); for RANDOM in 3 4 5; do {pick}; echo ${{a[i]}}; done"
+        )),
+        "x\ny\nz"
+    );
+
+    let table = example("declare -A m=([a]=1 [b]=2); (( ${#m[@]} > 1 ))", "n=${#m");
+    let args = example("(( $# > 1 ))", "n=$#");
+    let status = example("false; (( $? == 0 ))", "status=$?");
+    let substitution = example("(( $(echo 2) > 1 ))", "n=$(");
+    for (script, expected) in [
+        (
+            format!("declare -A m=([a]=1 [b]=2); {table}; echo $n $?"),
+            "2 0",
+        ),
+        (format!("f() {{ {args}; echo $n $?; }}; f x y z"), "3 0"),
+        (format!("false; {status}; echo $status $?"), "1 1"),
+        (format!("{substitution}; echo $n $?"), "2 0"),
+    ] {
+        assert_eq!(output(&script), expected, "{script}");
+    }
+}
+
+#[test]
 fn invalid_octal_integers_name_the_operand_and_explain_decimal_input() {
     let literal = "dekopon-shell: syntax error: line 1";
     let variable = "dekopon-shell: arithmetic: n";
@@ -4335,6 +4375,158 @@ fn a_jobs_error_lines_reach_the_pipe_its_stderr_points_to() {
             let output = outcome.output.trim_start_matches("[1]\n");
             assert_eq!(output, expected, "{script}: {outcome:?}");
         }
+    }
+}
+
+fn check_pipeline_jobs(script: &str, expected: &str) {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for invoker in [WithJobs::default(), late_jobs()] {
+        let outcome = shell.run(script, &invoker);
+        assert_eq!(
+            without_job_lines(&outcome),
+            expected,
+            "{script}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn parallel_reads_sort_only_stdout_unless_stderr_joins_the_pipe() {
+    for (redirect, expected) in [
+        ("", "pipe: out a\npipe: out b\nerr b\nerr a"),
+        ("2>/dev/null", "pipe: out a\npipe: out b"),
+        (
+            "2>&1",
+            "pipe: [1]\npipe: [2]\npipe: err a\npipe: err b\npipe: out a\npipe: out b",
+        ),
+    ] {
+        let script = format!(
+            r#"for u in b a; do {{ echo "out $u"; echo "err $u" >&2; }} & done {redirect} | sort | sed 's/^/pipe: /'; wait"#
+        );
+        check_pipeline_jobs(&script, expected);
+    }
+    check_pipeline_jobs(
+        "echo a > a; echo b > b; for f in a missing b; do cat $f & done | wc -l",
+        "2\ncat: missing: no such buffer, nor a readable workspace file: this agent has no `fs.read`",
+    );
+}
+
+#[test]
+fn a_pipeline_job_keeps_the_stages_destinations_through_either_wait() {
+    let both = "echo out; echo err >&2;";
+    for (body, stage, after, expected) in [
+        ("echo err >&2;", "", "", "err"),
+        (both, "", "", "pipe: out\nerr"),
+        (
+            both,
+            "2>log",
+            "; echo file; cat log",
+            "pipe: out\nfile\nerr",
+        ),
+        (both, "> f", "; echo file; cat f", "err\nfile\nout"),
+        (
+            "echo out; echo err >&2; echo last;",
+            "> f 2>&1",
+            "; cat f",
+            "out\nerr\nlast",
+        ),
+        (both, "2>&1 > f", "; cat f", "pipe: [1]\npipe: err\nout"),
+        (
+            "echo inner & wait; echo err >&2;",
+            "",
+            "",
+            "pipe: inner\nerr",
+        ),
+    ] {
+        for wait in ["", "wait 2>/dev/null;"] {
+            let script =
+                format!("{{ {{ {body} }} & {wait} }} {stage} | sed 's/^/pipe: /'; wait 1{after}");
+            check_pipeline_jobs(&script, expected);
+        }
+    }
+}
+
+#[test]
+fn a_job_can_copy_stdout_before_redirecting_it_to_a_file() {
+    let job = "{ echo out; echo err >&2; echo last; }";
+    for (redirect, after, expected) in [
+        ("2>&1 > f", "; cat f", "pipe: err\nout\nlast"),
+        ("> f 2>&1", "; cat f", "out\nerr\nlast"),
+        ("2>&1", "", "pipe: out\npipe: err\npipe: last"),
+    ] {
+        let script = format!("{{ {job} {redirect} & wait; }} | sed 's/^/pipe: /'; wait 1{after}");
+        check_pipeline_with_and_without_slots(&script, expected);
+    }
+    check_pipeline_jobs(
+        &format!("{{ {job} & }} 2>&1 | sed 's/^/pipe: /'"),
+        "pipe: [1]\npipe: out\npipe: err\npipe: last",
+    );
+}
+
+fn check_pipeline_with_and_without_slots(script: &str, expected: &str) {
+    check_pipeline_jobs(script, expected);
+    let outcome = run(script);
+    assert_eq!(
+        without_job_lines(&outcome),
+        expected,
+        "no slots: {script}: {outcome:?}"
+    );
+}
+
+#[test]
+fn a_pipeline_job_waits_for_child_streams_separately() {
+    check_pipeline_with_and_without_slots("{ { cat missing & wait; } & } 2>/dev/null | wc -l", "0");
+    check_pipeline_with_and_without_slots(
+        "echo A > a; f() { for v in a missing; do cat $v & done; wait; }; for u in 1 2; do f & done 2>/dev/null | wc -l",
+        "2",
+    );
+    check_pipeline_with_and_without_slots(
+        "{ { { echo out; echo err >&2; } & wait 2>/dev/null; wait; } & wait; } | sed 's/^/pipe: /'",
+        "pipe: out\nerr",
+    );
+}
+
+#[test]
+fn a_pipeline_job_merges_function_and_inner_pipe_writes_in_order() {
+    let body = "echo first; echo err >&2; echo last;";
+    for (job, read) in [
+        ("f 2>&1".to_owned(), ""),
+        ("f >log 2>&1".to_owned(), "; cat log"),
+        (r#"echo "$(f 2>&1)""#.to_owned(), ""),
+        (
+            r#"echo "$({ echo first; echo "l$(echo err >&2; echo ast)"; } 2>&1)""#.to_owned(),
+            "",
+        ),
+        (format!("{{ {body} }} 2>&1 | cat"), ""),
+        (format!("for n in 1; do {body} done 2>&1 | cat"), ""),
+    ] {
+        check_pipeline_with_and_without_slots(
+            &format!("f() {{ {body} }}; {{ {job} & wait; }} 2>/dev/null | cat{read}"),
+            "first\nerr\nlast",
+        );
+    }
+}
+
+#[test]
+fn a_pipeline_job_flushes_the_stages_error_file_at_wait() {
+    for (redirect, prefix) in [("2>log", ""), ("2>>log", "old\n")] {
+        check_pipeline_with_and_without_slots(
+            &format!(
+                "echo old >log; {{ echo before >&2; {{ echo out; echo err >&2; }} & wait; cat log; echo end >&2; }} {redirect} | cat; echo after; cat log"
+            ),
+            &format!("out\n{prefix}before\nerr\nafter\n{prefix}before\nerr\nend"),
+        );
+    }
+}
+
+#[test]
+fn discarded_diagnostics_can_fill_the_job_window_without_cutting_the_pipe() {
+    let shell =
+        Interpreter::new(Limits::default(), shell_threads()).with_tool_output(Default::default());
+    let script = r#"{ { echo first; awk 'BEGIN { for (i=0;i<50;i++) printf "%01000d",i }' >&2; echo last; } & } 2>/dev/null | cat; jobs --result 1 | jq .truncated"#;
+    for invoker in [WithJobs::default(), late_jobs()] {
+        let outcome = shell.run(script, &invoker);
+        assert_eq!(outcome.output, "first\nlast\ntrue");
     }
 }
 

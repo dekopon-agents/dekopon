@@ -1142,6 +1142,7 @@ impl Gateway {
                 let had_work = match stopped.running {
                     CancelOutcome::Cancelled
                     | CancelOutcome::AlreadyCancelled
+                    | CancelOutcome::FinishingStream
                     | CancelOutcome::Completing => true,
                     CancelOutcome::NoSession | CancelOutcome::OtherSubject => stopped.still_ending,
                 };
@@ -1263,6 +1264,11 @@ impl Gateway {
     }
 
     pub(crate) fn stop_by_button(&self, tasks: &mut JoinSet<()>, request: &CancelRequest) {
+        if let StopPlace::Stream { through, .. } = request.place {
+            let stopped = self.stop(request, transport::OwnerStop::Through(through));
+            self.say(tasks, &request.transport, Vec::new(), stopped.edits);
+            return;
+        }
         let mut stopped = self.stop(request, transport::OwnerStop::All);
         let edits = std::mem::take(&mut stopped.edits);
         if stopped.needs_answer()

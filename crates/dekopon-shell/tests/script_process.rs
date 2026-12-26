@@ -560,6 +560,21 @@ fn a_background_job_in_a_check_runs_in_the_foreground_and_is_traced() {
 }
 
 #[test]
+fn a_foreground_job_in_a_check_keeps_diagnostics_out_of_the_count() {
+    for wait in ["", "wait;"] {
+        let script = format!(
+            "{{ {{ echo first; echo error >&2; echo last; }} & {wait} }} | wc -l; wait 1; jobs --result 1 | jq -r .output"
+        );
+        let outcome = check(&script);
+        assert_eq!(
+            outcome.output,
+            "2\nno background slots here, so this job runs in the foreground\n[1]\nerror\nfirst\nerror\nlast",
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn a_command_the_gateway_cannot_start_stops_the_check_before_a_later_stage_answers() {
     let limits = Limits::default();
     let shell = interpreter(limits);
