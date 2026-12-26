@@ -3749,6 +3749,172 @@ async fn a_private_thread_followed_by_a_turn_that_ran_out_of_time_keeps_its_fini
 const SOURCE: &str = "gsource";
 const SOURCE_B: &str = "gsourceb";
 
+const STAY: &str = "dekopon-provider-follow.stay";
+
+fn space_follower(principal: &str) -> ResponseEnvelope {
+    ResponseEnvelope::chat_capabilities(
+        vec![capability(STAY)],
+        vec!["follow".to_owned()],
+        BTreeMap::new(),
+        Some(principal.parse().unwrap()),
+    )
+    .with_space(Some(vec![STAY.parse().unwrap()]))
+}
+
+#[tokio::test]
+async fn a_third_speaker_in_a_newly_followed_private_thread_reads_each_post_once_as_typed() {
+    let root = "1700000000.000001";
+    for (bob_posts, job_ends, cut) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let case = format!("bob posts {bob_posts}, job ends {job_ends}, cut {cut}");
+        let directory = temporary();
+        let journal = temporary();
+        let hold = Arc::new(HeldRun::default());
+        let asker =
+            space_follower("alice").with_memories(vec![dekopon_broker_protocol::OpenMemory {
+                name: "house".parse().unwrap(),
+                about: "how the house runs".to_owned(),
+                access: dekopon_broker_protocol::StorageAccess::ReadOnly,
+            }]);
+        let (broker, _) = scripted_broker(
+            directory.path(),
+            [
+                asker,
+                invoked(STAY, json!({})),
+                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+            ]
+            .into_iter()
+            .chain(bob_posts.then(|| space_follower("bob")))
+            .chain([space_follower("carol")])
+            .map(plain_response)
+            .collect(),
+            &[],
+            Some(Arc::clone(&hold)),
+        )
+        .await;
+        let ending = (!cut).then(|| answer("SETTLED"));
+        let model = InterruptibleModel::at_request(
+            [
+                script_call("follow stay"),
+                script_call("printf %s%s kum quat"),
+            ]
+            .into_iter()
+            .chain(ending)
+            .chain([answer("hello carol")]),
+            if cut { 3 } else { 0 },
+        );
+        let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
+        Arc::get_mut(&mut runner).unwrap().follow = Some(Arc::new(
+            crate::follow::FollowTable::restored(None, Vec::new(), SystemTime::now()),
+        ));
+        let mut route = persistent_route(model_config(), window());
+        route.follow = true;
+        if cut {
+            route.max_duration = Some(Duration::from_secs(5));
+        }
+        let driver = Arc::new(RoomDriver::default());
+        let post = |user: &str, id: &str, typed: &str| {
+            let mut inbound = room_message(user, id, root, typed);
+            inbound.conversation.kind = ConversationKind::Thread;
+            inbound.text =
+                format!("{typed}\n[quoted Slack forward]\nQUOTED-TEXT\n[/quoted Slack forward]");
+            inbound.slack_room_text =
+                Some(crate::transport::SlackRoomText::WithPreview(typed.into()));
+            inbound
+        };
+        let run = |inbound| {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                inbound,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+        };
+        let first = post("u1", root, "ALICE-WORDS");
+        let notice = jobs_e2e::notice_for(&first, 8);
+        let notice_text = notice.text.clone();
+        let turn = tokio::spawn(run(first));
+        tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
+            .await
+            .unwrap();
+        if bob_posts {
+            run(post("u2", "1700000000.000002", "BOB-WORDS")).await;
+        }
+        if job_ends {
+            run(notice).await;
+        }
+        hold.release.notify_one();
+        if cut {
+            model.wait_until_entered().await;
+            tokio::time::pause();
+        }
+        turn.await.unwrap();
+        if cut {
+            tokio::time::resume();
+        }
+        let mut third = room_message("u3", "1700000000.000003", root, "CAROL-WORDS");
+        third.conversation.kind = ConversationKind::Thread;
+        third.slack_private_follow = true;
+        run(third).await;
+        assert_eq!(model.requests(), 4, "{case}");
+        assert_eq!(driver.0.lock().last().unwrap().1, "hello carol", "{case}");
+
+        let asked = joined(&model.prompt(0));
+        assert!(asked.contains("[gateway: participant joined"), "{asked}");
+        assert!(asked.contains("QUOTED-TEXT"), "{asked}");
+        let during = joined(&model.prompt(1));
+        assert_eq!(during.contains("BOB-WORDS"), bob_posts, "{during}");
+        assert_eq!(during.contains(&notice_text), job_ends, "{during}");
+
+        let prompt = model.prompt(3);
+        let text = joined(&prompt);
+        assert!(!text.contains("QUOTED-TEXT"), "{case}: {prompt:?}");
+        assert!(!text.contains("participant joined"), "{case}: {prompt:?}");
+        for (words, times) in [
+            ("ALICE-WORDS", 1),
+            ("BOB-WORDS", usize::from(bob_posts)),
+            (notice_text.as_str(), usize::from(job_ends)),
+            ("CAROL-WORDS", 1),
+        ] {
+            assert_eq!(text.matches(words).count(), times, "{case}: {prompt:?}");
+        }
+        let reply = if cut {
+            crate::session::WALL_CLOCK_REPLY
+        } else {
+            "SETTLED"
+        };
+        let mut rest = prompt.iter();
+        for (role, words) in [
+            (
+                "user",
+                "[gateway: authenticated participant: alice]\nALICE-WORDS",
+            ),
+            ("user", "- house (read-only): how the house runs"),
+            ("tool", ""),
+        ]
+        .into_iter()
+        .chain(bob_posts.then_some((
+            "user",
+            "[gateway: authenticated participant: bob]\nBOB-WORDS",
+        )))
+        .chain(job_ends.then_some(("user", notice_text.as_str())))
+        .chain([
+            ("tool", "kumquat"),
+            ("assistant", reply),
+            ("user", "CAROL-WORDS"),
+        ]) {
+            assert!(
+                rest.any(|(seen, said)| seen == role && said.contains(words)),
+                "{case}, {words}: {prompt:?}"
+            );
+        }
+    }
+}
+
 fn in_group(mut inbound: InboundMessage, channel: &str) -> InboundMessage {
     inbound.conversation.id = channel.into();
     inbound.reply = ReplyTarget::Slack {

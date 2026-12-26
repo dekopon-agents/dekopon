@@ -3213,6 +3213,7 @@ enum TakenSteer {
         arrived: Vec<u64>,
     },
     Untagged(overheard::RoomText),
+    Joined,
     Notice,
 }
 
@@ -3327,7 +3328,7 @@ impl SessionSteers {
                     handle,
                 } => {
                     if let Some(fact) = join {
-                        self.raw_texts.lock().push(TakenSteer::Notice);
+                        self.raw_texts.lock().push(TakenSteer::Joined);
                         shown.push(Shown::new(fact));
                     }
                     shown.push(self.stage_request(message, participant.as_ref(), handle));
@@ -3472,7 +3473,7 @@ impl SessionSteers {
                     text.push_str("\n\n");
                     text.push_str(raw);
                 }
-                TakenSteer::Untagged(_) | TakenSteer::Notice => {}
+                TakenSteer::Untagged(_) | TakenSteer::Joined | TakenSteer::Notice => {}
             }
         }
         text
@@ -3484,7 +3485,7 @@ impl SessionSteers {
             .iter()
             .filter_map(|steer| match steer {
                 TakenSteer::Person { by, text, .. } => (by == person).then_some(text.as_str()),
-                TakenSteer::Untagged(_) | TakenSteer::Notice => None,
+                TakenSteer::Untagged(_) | TakenSteer::Joined | TakenSteer::Notice => None,
             })
             .collect::<Vec<_>>()
             .join("\n\n")
@@ -5615,12 +5616,11 @@ async fn session_turn(
                     .map(|((source, text, before), captured)| {
                         let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
                         let line = |room: overheard::RoomText| (room.id, room.text);
-                        let opening = before
-                            .into_iter()
-                            .flatten()
-                            .map(line)
-                            .chain([(source.message_id.clone(), text)])
-                            .collect();
+                        let mut opening: Vec<_> =
+                            before.into_iter().map(|room| room.map(line)).collect();
+                        // What is left before the post is its speaker's join line, which nobody posted.
+                        opening.resize(preceding, None);
+                        opening.push(Some((source.message_id.clone(), text)));
                         previews.retain_authored(
                             captured,
                             opening,
@@ -5669,7 +5669,9 @@ async fn session_turn(
                         .chain([registered.arrived])
                         .chain(steers.raw_texts.lock().iter_mut().map(|steer| match steer {
                             TakenSteer::Person { arrived, .. } => std::mem::take(arrived),
-                            TakenSteer::Untagged(_) | TakenSteer::Notice => Vec::new(),
+                            TakenSteer::Untagged(_) | TakenSteer::Joined | TakenSteer::Notice => {
+                                Vec::new()
+                            }
                         }))
                         .collect(),
                     attachments: route

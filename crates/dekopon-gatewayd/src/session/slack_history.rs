@@ -99,25 +99,36 @@ impl Previews {
     pub(super) fn retain_authored(
         &self,
         captured: &mut CapturedTurn,
-        opening: Vec<(String, String)>,
+        opening: Vec<Option<(String, String)>>,
         cap: usize,
         steers: &mut [TakenSteer],
         memories: Option<&str>,
     ) {
-        let asked = opening.len();
+        let asked = opening.iter().flatten().count();
         let mut opening = opening.into_iter();
         let mut steers = steers.iter_mut();
+        let mut led = false;
         captured.original.retain_mut(|item| {
             match item {
                 Item::User(_) => {
-                    let Some((id, text)) = opening.next() else {
+                    let Some(Some((id, text))) = opening.next() else {
                         return false;
                     };
                     *item = Item::User(self.keep(&id, text, cap));
+                    led = true;
                 }
                 Item::Steer(_) => {
-                    if let Some((id, text)) = opening.next() {
-                        *item = Item::Steer(self.keep(&id, text, cap));
+                    if let Some(lead) = opening.next() {
+                        let Some((id, text)) = lead else {
+                            return false;
+                        };
+                        let kept = self.keep(&id, text, cap);
+                        *item = if led {
+                            Item::Steer(kept)
+                        } else {
+                            Item::User(kept)
+                        };
+                        led = true;
                         return true;
                     }
                     let (id, text) = match steers.next() {
@@ -131,7 +142,7 @@ impl Previews {
                             };
                             kept
                         }
-                        None => return false,
+                        Some(TakenSteer::Joined) | None => return false,
                     };
                     *item = Item::Steer(self.keep(&id, text, cap));
                 }
@@ -701,8 +712,8 @@ mod tests {
         Previews::default().retain_authored(
             &mut captured,
             vec![
-                ("1".to_owned(), "overheard".to_owned()),
-                ("2".to_owned(), "asked".to_owned()),
+                Some(("1".to_owned(), "overheard".to_owned())),
+                Some(("2".to_owned(), "asked".to_owned())),
             ],
             1_024,
             &mut [TakenSteer::Notice],
