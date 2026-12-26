@@ -14,6 +14,11 @@ The model proposes; a separate broker authorizes and executes provider effects.
 - The code is the reference for keys, fields, defaults, events and errors: read the types,
   `dekopon-gatewayd check`, `dekopon-brokerd check` and `--help`, not a doc.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md#change-guidelines) for implementation conventions.
+- **Don't add Rust rules to this file.** A general one belongs in xrl/agents'
+  [RUST_STYLE.md](https://github.com/xrl/agents/blob/main/RUST_STYLE.md), which every Rust project of
+  the owner shares: open the pull request there. The general rules under
+  [Rust guidelines](#rust-guidelines) are a temporary copy of that file, so don't edit them here.
+  This file takes only what is particular to Dekopon.
 - Write documentation only under the [Documentation](#documentation) rules, then make what survives
   clear with the [`succinct-docs` skill](.claude/skills/succinct-docs/SKILL.md).
 - This file and the documents it links are the whole contract. A cloud agent in a bare checkout has
