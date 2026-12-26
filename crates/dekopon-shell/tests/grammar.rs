@@ -45,6 +45,9 @@ mod live;
 #[path = "grammar/pipe_files.rs"]
 mod pipe_files;
 
+#[path = "grammar/saved_scripts.rs"]
+mod saved_scripts;
+
 #[path = "grammar/subagents.rs"]
 mod subagents;
 
@@ -1761,8 +1764,6 @@ fn eval_is_rejected_as_a_sandbox_escape() {
 fn ambient_authority_commands_are_rejected_by_name() {
     for (script, expected) in [
         ("exec echo hi", "exec"),
-        ("source other.sh", "source"),
-        (". other.sh", "source"),
         ("trap x INT", "trap"),
         ("export X=1", "export"),
     ] {

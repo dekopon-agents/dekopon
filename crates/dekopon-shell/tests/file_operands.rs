@@ -165,6 +165,9 @@ fn cat(input: &Value, stdout: UnixStream) -> Result<(), CapabilityCallResult> {
                 &dekopon_core::ProviderFailureDetail::new("provider-exit", &whole).message,
             ));
         }
+        "check.sh" => "#!/bin/bash\necho \"$0 $# $1\"\nexit 3\n".to_owned(),
+        "reads.sh" => "wc -l two.rs; cat denied.txt\n".to_owned(),
+        "broken.sh" => "echo one\necho two\nif true; fi\n".to_owned(),
         "bytes.bin" => return serve(b"\xff\n", stdout),
         "unanswered.txt" => {
             return Err(CapabilityCallResult::Unanswered {
@@ -458,6 +461,77 @@ fn a_file_fs_cannot_read_fails_with_its_message_and_status_and_no_result() {
             );
         }
     }
+}
+
+#[test]
+fn a_saved_script_is_read_as_cat_reads_a_file_with_the_same_refusals() {
+    for command in ["bash", "sh", "source", "."] {
+        for (path, message, status) in [
+            (
+                "gone.sh",
+                "fs cat: 'gone.sh': not-found: no such file or directory",
+                1,
+            ),
+            ("src", "fs: src: is a directory", 1),
+            (
+                "denied.txt",
+                "fs.read: denied: policy refused this path",
+                126,
+            ),
+            (
+                "bytes.bin",
+                "bytes.bin: this file isn't text: invalid utf-8 sequence of 1 bytes from index 0",
+                1,
+            ),
+            (
+                "broken.sh",
+                "broken.sh: syntax error: line 3: expected `then` in an `if` statement",
+                2,
+            ),
+        ] {
+            let (outcome, _) = run(&format!("{command} {path}"));
+            assert_eq!(outcome.output, format!("{command}: {message}"));
+            assert_eq!(outcome.exit_code.get(), status, "{command} {path}");
+            assert_eq!(outcome.capability_calls, 1, "{command} {path}");
+        }
+        let workspace = Workspace {
+            grants: &[],
+            ..Workspace::default()
+        };
+        let outcome = run_in(&workspace, &format!("{command} check.sh"));
+        assert_eq!(
+            outcome.output,
+            format!(
+                "{command}: check.sh: no such buffer, nor a readable workspace file: this agent has no `fs.read`"
+            )
+        );
+        assert_eq!(outcome.capability_calls, 0);
+    }
+}
+
+#[test]
+fn a_saved_script_gives_no_permission_and_spends_the_callers_calls() {
+    let (typed, _) = run("wc -l two.rs; cat denied.txt");
+    let (saved, _) = run("bash reads.sh");
+    assert_eq!(saved.output, typed.output);
+    assert_eq!(saved.exit_code, typed.exit_code);
+    assert_eq!(saved.capability_calls, typed.capability_calls + 1);
+
+    let (outcome, _) =
+        run("bash check.sh 'a b' c; echo $?; echo echo mine > check.sh; sh check.sh");
+    assert_eq!(outcome.output, "check.sh 2 a b\n3\nmine");
+    assert_eq!(outcome.capability_calls, 1);
+
+    let limits = Limits {
+        max_capability_calls: 2,
+        ..Limits::default()
+    };
+    let outcome = Interpreter::new(limits, shell_threads())
+        .run("bash reads.sh; echo unreached", &Workspace::default());
+    assert_eq!(
+        outcome.output,
+        "2\ndekopon-shell: the turn's capability-call budget of 2 is spent"
+    );
 }
 
 #[test]

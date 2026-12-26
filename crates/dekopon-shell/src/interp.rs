@@ -15,6 +15,7 @@ mod live;
 use live::Live;
 mod nesting;
 mod place;
+mod saved_script;
 mod several_files;
 pub(crate) mod stage_out;
 mod unset;
@@ -53,8 +54,8 @@ use crate::{
         Resolution, xargs,
     },
     job::{
-        Change, Collection, Files, FinishedFile, FinishedFiles, JobPart, LocalJobs, ReturnedFile,
-        ReturnedFiles, ScriptJobs, Started, Stored, Writer, WrittenFiles,
+        Change, Collection, Definition, Files, FinishedFile, FinishedFiles, JobPart, LocalJobs,
+        ReturnedFile, ReturnedFiles, ScriptJobs, Started, Stored, Writer, WrittenFiles,
     },
     limits::{Budget, OutputBuffer},
     parser::{
@@ -395,6 +396,12 @@ impl Builtin {
             },
             Self::Base64 => Ok(Reading::One(ParsedStream::Base64(arguments), None)),
             Self::Xargs => return evaluator.run_xargs(arguments, input, stdout_sink),
+            Self::Bash | Self::Sh => {
+                return evaluator.run_bash(self.name(), arguments, input, stdout_sink);
+            }
+            Self::Source | Self::Dot => {
+                return evaluator.run_source(self.name(), arguments, input, stdout_sink);
+            }
         };
         evaluator.run_stream(self.name(), parsed, input, stdout_sink)
     }
@@ -717,18 +724,29 @@ impl StderrCapture {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 enum FrameKind {
     #[default]
     Function,
     Prefix,
+    Program {
+        name: String,
+    },
+    Sourced,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Frame {
     kind: FrameKind,
     locals: BTreeMap<String, Option<Binding>>,
-    positional: Vec<Value>,
+    // Without its own, a frame sees those of the frame around it.
+    positional: Option<Vec<Value>>,
+}
+
+#[derive(Clone)]
+struct Function {
+    script: Arc<Script>,
+    body: Arc<Program>,
 }
 
 #[cfg(test)]
@@ -787,6 +805,23 @@ pub(crate) fn syntax_error(error: ParseError) -> String {
     format!("dekopon-shell: syntax error: {error}")
 }
 
+fn first_globals(prev: Option<&str>) -> Arc<BTreeMap<String, Binding>> {
+    Arc::new(
+        prev.map(|prev| ("PREV".to_owned(), prev.to_owned()))
+            .into_iter()
+            .chain([("IFS".to_owned(), DEFAULT_IFS.to_owned())])
+            .map(|(name, text)| (name, Binding::Scalar(text)))
+            .chain([
+                ("RANDOM".to_owned(), Binding::Live(Live::Random)),
+                (
+                    "SECONDS".to_owned(),
+                    Binding::Live(Live::Seconds(std::time::Instant::now())),
+                ),
+            ])
+            .collect(),
+    )
+}
+
 pub(crate) fn execute(
     script: Script,
     prev: Option<&str>,
@@ -803,20 +838,7 @@ pub(crate) fn execute(
         budget,
         nesting: nesting::Nesting::root(),
         limits,
-        globals: Arc::new(
-            prev.map(|prev| ("PREV".to_owned(), prev.to_owned()))
-                .into_iter()
-                .chain([("IFS".to_owned(), DEFAULT_IFS.to_owned())])
-                .map(|(name, text)| (name, Binding::Scalar(text)))
-                .chain([
-                    ("RANDOM".to_owned(), Binding::Live(Live::Random)),
-                    (
-                        "SECONDS".to_owned(),
-                        Binding::Live(Live::Seconds(std::time::Instant::now())),
-                    ),
-                ])
-                .collect(),
-        ),
+        globals: first_globals(prev),
         frames: Vec::new(),
         functions: BTreeMap::new(),
         function_names: BTreeSet::new(),
@@ -865,16 +887,24 @@ pub(crate) struct JobCopy {
 }
 
 impl JobCopy {
-    pub(crate) fn take(script: &str, part: JobPart, variables: &Stored) -> Result<Self, CopyError> {
-        let script = Script::parse(script)?;
-        let definitions = &script.definitions;
+    pub(crate) fn take(part: JobPart, variables: &Stored) -> Result<Self, CopyError> {
+        let scripts = part
+            .texts
+            .iter()
+            .map(|text| Script::parse(text).map(Arc::new))
+            .collect::<Result<Vec<_>, _>>()?;
         let functions = part
             .functions
             .into_iter()
-            .map(|(name, number)| Some((name, definitions.function(number)?)))
+            .map(|(name, Definition { text, number })| {
+                let script = Arc::clone(scripts.get(text)?);
+                let body = script.definitions.function(number)?;
+                Some((name, Function { script, body }))
+            })
             .collect::<Option<_>>();
-        let (Some(statement), Some(functions)) = (definitions.job(part.statement), functions)
-        else {
+        let Definition { text, number } = part.statement;
+        let script = scripts.get(text).cloned().ok_or(CopyError::Command)?;
+        let (Some(statement), Some(functions)) = (script.definitions.job(number), functions) else {
             return Err(CopyError::Command);
         };
         Ok(Self {
@@ -883,7 +913,7 @@ impl JobCopy {
                 variables: variables.read()?,
             },
             statement,
-            script: Arc::new(script),
+            script,
         })
     }
 
@@ -1121,7 +1151,7 @@ struct Evaluator<'a> {
     output: OutputBuffer,
     globals: Arc<BTreeMap<String, Binding>>,
     frames: Vec<Frame>,
-    functions: BTreeMap<String, Arc<Program>>,
+    functions: BTreeMap<String, Function>,
     function_names: BTreeSet<String>,
     buffers: Arc<BTreeMap<String, CapturedBytes>>,
     captures: Vec<Substitution>,
@@ -1147,7 +1177,7 @@ struct Evaluator<'a> {
 }
 
 struct JobScope {
-    functions: BTreeMap<String, Arc<Program>>,
+    functions: BTreeMap<String, Function>,
     variables: Variables,
 }
 
@@ -1168,7 +1198,7 @@ pub(crate) fn fatal_message(fatal: &FatalError) -> String {
             "dekopon-shell: step budget exhausted after {maximum} steps; the script is doing too much work or looping without progress"
         ),
         FatalError::Limit(LimitExceeded::RecursionDepth { maximum }) => format!(
-            "dekopon-shell: function calls, `$( )` substitutions, `${{ }}` expansions, `$(( ))` sums and compound commands (`if`, `for`, `while`, `case`, `{{ }}`, `[[ ]]`) nested deeper than {maximum} levels while running; replace recursion with a loop, or move inner results into variables first"
+            "dekopon-shell: function calls, saved scripts, `$( )` substitutions, `${{ }}` expansions, `$(( ))` sums and compound commands (`if`, `for`, `while`, `case`, `{{ }}`, `[[ ]]`) nested deeper than {maximum} levels while running; replace recursion with a loop, or move inner results into variables first"
         ),
         FatalError::Limit(LimitExceeded::Deadline { timeout_ms }) => {
             format!("dekopon-shell: script exceeded its {timeout_ms}ms deadline")
@@ -1368,8 +1398,8 @@ impl<'a> Evaluator<'a> {
         self.frames
             .iter()
             .rev()
-            .find(|frame| frame.kind == FrameKind::Function)
-            .map_or(&[][..], |frame| frame.positional.as_slice())
+            .find_map(|frame| frame.positional.as_deref())
+            .unwrap_or_default()
     }
 
     #[expect(
@@ -1420,8 +1450,11 @@ impl<'a> Evaluator<'a> {
             }
             Statement::Function(definition) => {
                 self.function_names.insert(definition.name.clone());
-                self.functions
-                    .insert(definition.name.clone(), Arc::clone(&definition.body));
+                let function = Function {
+                    script: Arc::clone(&self.script),
+                    body: Arc::clone(&definition.body),
+                };
+                self.functions.insert(definition.name.clone(), function);
                 self.last_status = ExitCode::SUCCESS;
                 Ok(Flow::Normal)
             }
@@ -1733,8 +1766,8 @@ impl<'a> Evaluator<'a> {
             }
             if argument == "--" || argument == "++" {
                 return Err(unsupported_option(
-                    "set: `--` sets positional parameters, which this shell has only inside a \
-                     function and only from its arguments",
+                    "set: `--` sets positional parameters, which this shell takes only from the \
+                     arguments of a function or a saved script",
                 ));
             }
             index += 1;
@@ -1915,18 +1948,16 @@ impl<'a> Evaluator<'a> {
                     outcome
                         .diagnostics
                         .write(&mut self.stderr_capture, &mut self.output);
+                    if index == 0
+                        && let (Some(slot), Some(reader)) =
+                            (self.stdin.last_mut(), outcome.enclosing)
+                    {
+                        *slot = reader;
+                    }
                     match outcome.status {
-                        Ok(status) => {
-                            if index == 0
-                                && let (Some(slot), Some(reader)) =
-                                    (self.stdin.last_mut(), outcome.enclosing)
-                            {
-                                *slot = reader;
-                            }
-                            stages.push(status);
-                        }
+                        Ok(status) => stages.push(status),
                         Err(error) => {
-                            fatal.get_or_insert(error);
+                            fatal = Some(error.after(fatal.take()));
                             stages.push(ExitCode::FAILURE);
                         }
                     }
@@ -1941,7 +1972,10 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        let executed = fatal.map_or(executed, Err);
+        let executed = match executed {
+            Err(last) => Err(last.after(fatal)),
+            Ok(executed) => fatal.map_or(Ok(executed), Err),
+        };
         let collected = deferred.map_or(Ok(()), |ready| {
             self.collect_waited(ready, executed.as_ref().err())
         });
@@ -2180,12 +2214,25 @@ impl<'a> Evaluator<'a> {
             functions,
             variables,
         } = self.scope();
-        let definitions = &self.script.definitions;
+        let mut scripts = Vec::new();
+        let mut defined = |script: &Arc<Script>, number: Option<usize>| {
+            let number = number?;
+            let known = scripts.iter().position(|known| Arc::ptr_eq(known, script));
+            let text = known.unwrap_or_else(|| {
+                scripts.push(Arc::clone(script));
+                scripts.len() - 1
+            });
+            Some(Definition { text, number })
+        };
+        let statement = self.script.definitions.job_number(&background.statement);
+        let statement = defined(&self.script, statement);
         let functions = functions
             .into_iter()
-            .map(|(name, body)| Some((name, definitions.function_number(&body)?)))
+            .map(|(name, Function { script, body })| {
+                let number = script.definitions.function_number(&body);
+                Some((name, defined(&script, number)?))
+            })
             .collect::<Option<_>>();
-        let statement = definitions.job_number(&background.statement);
         let (Some(functions), Some(statement)) = (functions, statement) else {
             return Err(JobRefusal::Unserved);
         };
@@ -2201,8 +2248,11 @@ impl<'a> Evaluator<'a> {
             progress: crate::JobProgress::for_job(self.budget.tree(), &self.limits),
             completion: completion.clone(),
             text: Arc::clone(&background.text),
-            script: Arc::clone(&self.script.text),
             part: JobPart {
+                texts: scripts
+                    .iter()
+                    .map(|script| Arc::clone(&script.text))
+                    .collect(),
                 statement,
                 functions,
             },
@@ -3291,6 +3341,14 @@ impl<'a> Evaluator<'a> {
                 self.completed(outcome)
             }
             Resolution::NotFound => {
+                if let Some(path) = command.strip_prefix("./") {
+                    return self.failed(CommandFailure::Status {
+                        message: format!(
+                            "dekopon-shell: {command}: a file isn't run by its path; run it as `bash {path}`"
+                        ),
+                        status: ExitCode::DENIED,
+                    });
+                }
                 let call = crate::RunCall {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
@@ -3516,12 +3574,13 @@ impl<'a> Evaluator<'a> {
                 Err(failure) => self.failed(failure)?,
             },
             ControlWord::Return => {
-                if !self
-                    .frames
-                    .iter()
-                    .any(|frame| frame.kind == FrameKind::Function)
-                {
-                    self.write_line("dekopon-shell: return: only valid inside a function");
+                if !self.frames.iter().any(|frame| match &frame.kind {
+                    FrameKind::Function | FrameKind::Sourced => true,
+                    FrameKind::Prefix | FrameKind::Program { .. } => false,
+                }) {
+                    self.write_line(
+                        "dekopon-shell: return: only valid inside a function or a file run with `source`",
+                    );
                     return Ok(Some(Executed::Result(CommandResult::status(
                         ExitCode::SYNTAX,
                     ))));
@@ -3558,13 +3617,11 @@ impl<'a> Evaluator<'a> {
                 self.completed(result)?
             }
             ControlWord::Shift => {
-                let Some(frame) = self
-                    .frames
-                    .iter_mut()
-                    .rev()
-                    .find(|frame| frame.kind == FrameKind::Function)
-                else {
-                    self.write_line("dekopon-shell: shift: only valid inside a function");
+                let mut frames = self.frames.iter_mut().rev();
+                let Some(positional) = frames.find_map(|frame| frame.positional.as_mut()) else {
+                    self.write_line(
+                        "dekopon-shell: shift: only valid inside a function or a file run with arguments",
+                    );
                     return Ok(Some(Executed::Result(CommandResult::status(
                         ExitCode::SYNTAX,
                     ))));
@@ -3573,10 +3630,10 @@ impl<'a> Evaluator<'a> {
                     Ok(count) => count,
                     Err(failure) => return self.failed(failure).map(Some),
                 };
-                if count > frame.positional.len() {
+                if count > positional.len() {
                     Executed::Result(CommandResult::status(ExitCode::FAILURE))
                 } else {
-                    frame.positional.drain(..count);
+                    positional.drain(..count);
                     Executed::Result(CommandResult::status(ExitCode::SUCCESS))
                 }
             }
@@ -3596,53 +3653,18 @@ impl<'a> Evaluator<'a> {
         input: StageInput,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
-        let Some(body) = self.functions.get(name).cloned() else {
+        let Some(Function { script, body }) = self.functions.get(name).cloned() else {
             self.write_line(&crate::command_not_found(name));
             return Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)));
         };
-
-        self.budget.charge_step()?;
-        let origin = self.status_origin;
-        let flow = self.nested(|this| {
-            let positional = arguments
-                .iter()
-                .map(|argument| Value::String(argument.clone()))
-                .collect::<Vec<_>>();
-            this.frames.push(Frame {
-                kind: FrameKind::Function,
-                locals: BTreeMap::new(),
-                positional,
-            });
-            let piped = match input {
-                StageInput::Piped(reader) => {
-                    this.stdin.push(reader);
-                    true
-                }
-                StageInput::Inherited => false,
-            };
-            let previous_discard = this.discard_capture_depth;
-            let previous_diagnostics = this.diagnostics_depth;
-            let enclosing_loops = std::mem::take(&mut this.loop_depth);
-            if *stdout_sink == Sink::Diagnostics {
-                this.diagnostics_depth = Some(this.captures.len());
-            }
-            match stdout_sink {
-                Sink::Discard => this.discard_capture_depth = Some(this.captures.len()),
-                Sink::Buffer { .. } | Sink::Diagnostics => this.discard_capture_depth = None,
-                Sink::Value => {}
-            }
-            let flow = this.execute_program(&body);
-            this.loop_depth = enclosing_loops;
-            this.discard_capture_depth = previous_discard;
-            this.diagnostics_depth = previous_diagnostics;
-            if piped {
-                this.stdin.pop();
-            }
-            this.frames.pop();
-            Ok::<_, FatalError>(flow)
-        });
-        self.status_origin = origin;
-        let flow = flow?;
+        let frame = Frame {
+            kind: FrameKind::Function,
+            positional: Some(positional(arguments)),
+            ..Frame::default()
+        };
+        let enclosing_loops = std::mem::take(&mut self.loop_depth);
+        let flow = self.run_called(frame, (&script, &body), input, stdout_sink);
+        self.loop_depth = enclosing_loops;
 
         let mut result = CommandResult::status(self.last_status);
         Ok(match flow? {
@@ -3653,6 +3675,49 @@ impl<'a> Evaluator<'a> {
             Flow::Exit(status) => Executed::Flow(Flow::Exit(status)),
             Flow::Normal | Flow::Break(_) | Flow::Continue(_) => Executed::Result(result),
         })
+    }
+
+    fn run_called(
+        &mut self,
+        frame: Frame,
+        (script, body): (&Arc<Script>, &Program),
+        input: StageInput,
+        stdout_sink: &Sink,
+    ) -> Result<Flow, FatalError> {
+        self.budget.charge_step()?;
+        let origin = self.status_origin;
+        let flow = self.nested(|this| {
+            let caller = std::mem::replace(&mut this.script, Arc::clone(script));
+            this.frames.push(frame);
+            let piped = match input {
+                StageInput::Piped(reader) => {
+                    this.stdin.push(reader);
+                    true
+                }
+                StageInput::Inherited => false,
+            };
+            let previous_discard = this.discard_capture_depth;
+            let previous_diagnostics = this.diagnostics_depth;
+            if *stdout_sink == Sink::Diagnostics {
+                this.diagnostics_depth = Some(this.captures.len());
+            }
+            match stdout_sink {
+                Sink::Discard => this.discard_capture_depth = Some(this.captures.len()),
+                Sink::Buffer { .. } | Sink::Diagnostics => this.discard_capture_depth = None,
+                Sink::Value => {}
+            }
+            let flow = this.execute_program(body);
+            this.discard_capture_depth = previous_discard;
+            this.diagnostics_depth = previous_diagnostics;
+            if piped {
+                this.stdin.pop();
+            }
+            this.frames.pop();
+            this.script = caller;
+            flow
+        });
+        self.status_origin = origin;
+        flow
     }
 
     fn run_xargs(
@@ -4577,7 +4642,13 @@ impl<'a> Evaluator<'a> {
 
     fn argument(&self, position: usize) -> Option<Value> {
         match position.checked_sub(1) {
-            None => Some(Value::String("dekopon-shell".to_owned())),
+            None => {
+                let program = self.frames.first().and_then(|frame| match &frame.kind {
+                    FrameKind::Program { name } => Some(name.as_str()),
+                    FrameKind::Function | FrameKind::Prefix | FrameKind::Sourced => None,
+                });
+                Some(Value::String(program.unwrap_or("dekopon-shell").to_owned()))
+            }
             Some(index) => self.positional().get(index).cloned(),
         }
     }
@@ -5465,6 +5536,10 @@ fn parse_shift_count(arguments: &[String]) -> Result<usize, CommandFailure> {
             "shift: accepts at most one parameter count",
         )),
     }
+}
+
+fn positional(arguments: &[String]) -> Vec<Value> {
+    arguments.iter().cloned().map(Value::String).collect()
 }
 
 fn unwind_break(level: u32) -> Flow {

@@ -35,8 +35,8 @@ thread_local! {
     static SUBSTITUTION_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// Two parses of one text number their jobs and functions alike, so a script's process can name one
-// to the gateway.
+// Two parses of one text number their jobs and functions alike, so a script can name one to its
+// job's process.
 #[derive(Debug, Default)]
 pub(crate) struct Definitions {
     jobs: Vec<Arc<Statement>>,
