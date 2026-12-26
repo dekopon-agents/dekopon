@@ -489,7 +489,8 @@ pub(crate) mod tests {
             "apiVersion: dekopon.dev/gatewayd/v1alpha1\n\
              catalogPath: dekopon.yaml\n\
              broker: {{ socketPath: /run/dekopon/broker.sock, serverUid: 501 }}\n\
-             transports: [{{name: dev, kind: local, socketPath: dev.sock}}]\n\
+             fauxlack: {{socketPath: fauxlack.sock, servers: [{{id: acme, users: [{{id: udekopon, name: dekopon, bot: true}}]}}]}}\n\
+             transports: [{{name: dev, kind: fauxlack, server: acme, bot: udekopon}}]\n\
              models:\n\
              - {{name: local, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: q, timeoutMs: 1000, classes: [reasoning]}}\n\
              - {{name: claude-opus, kind: anthropic, model: claude-opus-4-1, apiKeyEnv: ANTHROPIC_API_KEY}}\n\

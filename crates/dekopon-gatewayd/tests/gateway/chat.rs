@@ -9,8 +9,9 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{
-    Audit, Fixture, Indicators, MAPPED_SUBJECT, ModelHold, OTHER_MAPPED_SUBJECT, Timing,
-    UNMAPPED_SUBJECT, bash_tool_call, boot, boot_held, boot_with, field, final_answer, has,
+    Audit, Fixture, Indicators, ModelHold, Timing, bash_tool_call, boot_with, field, final_answer,
+    has,
+    local::{MAPPED_SUBJECT, OTHER_MAPPED_SUBJECT, UNMAPPED_SUBJECT, boot, boot_held, timing},
     temporary,
 };
 
@@ -301,7 +302,7 @@ async fn a_message_past_the_waiting_line_is_told_the_gateway_is_full() {
         &Timing {
             model_hold: Some(hold.clone()),
             max_concurrent_sessions: Some(1),
-            ..Timing::default()
+            ..timing()
         },
     )
     .await;
@@ -341,7 +342,7 @@ async fn a_turn_out_of_time_exits_differently_from_a_stopped_one() {
         &Timing {
             model_hold: Some(hold.clone()),
             max_duration_ms: Some(1_000),
-            ..Timing::default()
+            ..timing()
         },
     )
     .await;
@@ -538,7 +539,7 @@ async fn boot_with_jobs(responses: Vec<Value>) -> Fixture {
         false,
         &Timing {
             jobs: true,
-            ..Timing::default()
+            ..timing()
         },
     )
     .await
@@ -557,7 +558,7 @@ async fn each_command_of_a_turn_prints_a_line_when_it_starts_and_when_it_ends() 
             "word='two words'; probe upper --text \"$word\"; probe upper --colour red; probe upper --text last",
         ),
         final_answer("Done."),
-    ], "off", false, &Timing { indicators: Indicators::Off, ..Timing::default() })
+    ], "off", false, &Timing { indicators: Indicators::Off, ..timing() })
     .await;
     let mut asked = command(&fixture.socket(), MAPPED_SUBJECT, "review");
     asked.arg("--json").arg("run them");
@@ -648,7 +649,7 @@ async fn listen_waits_for_a_job_that_another_person_never_hears_of() {
         &Timing {
             jobs: true,
             model_hold: Some(hold.clone()),
-            ..Timing::default()
+            ..timing()
         },
     )
     .await;
@@ -828,8 +829,8 @@ async fn a_chat_that_names_nobody_comes_from_the_only_person_listed() {
         "plain",
         false,
         &Timing {
-            only_person: true,
-            ..Timing::default()
+            local_subjects: Some(&[MAPPED_SUBJECT]),
+            ..timing()
         },
     )
     .await;
@@ -1021,7 +1022,7 @@ async fn listen_waits_for_a_reminder_and_a_watch() {
         false,
         &Timing {
             wakes: Some(Vec::new()),
-            ..Timing::default()
+            ..timing()
         },
     )
     .await;

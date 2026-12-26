@@ -1584,6 +1584,23 @@ mod unit_tests {
     }
 
     #[tokio::test]
+    async fn a_file_where_the_socket_belongs_is_refused_and_kept() {
+        let directory = private_directory();
+        let path = directory.path().join("taken.sock");
+        fs::write(&path, "not a socket").expect("a file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("a private file");
+        assert!(matches!(
+            transport(path.clone()).connect().await,
+            Err(super::TransportError::InsecureSocket { path: refused })
+                if refused == path.display().to_string()
+        ));
+        assert_eq!(
+            fs::read_to_string(&path).expect("the file survives"),
+            "not a socket"
+        );
+    }
+
+    #[tokio::test]
     async fn local_messages_and_stops_without_a_list_never_reach_dispatch() {
         use crate::config::TransportConfig;
 
