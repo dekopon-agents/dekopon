@@ -26,7 +26,7 @@ impl Due {
         }
     }
 
-    fn of(message: &InboundMessage) -> Self {
+    pub(crate) fn of(message: &InboundMessage) -> Self {
         if message.tracking.missed().is_some() {
             Self::Catchup
         } else if message.is_slack_group_dm() || message.slack_room_text.is_some() {
@@ -34,6 +34,25 @@ impl Due {
         } else {
             Self::WhenQuiet
         }
+    }
+
+    pub(crate) fn invitation(
+        self,
+        table: &FollowTable,
+        key: &str,
+        received_at: tokio::time::Instant,
+    ) -> Option<u64> {
+        // A follow may begin during a slow lookup, after somebody wrote the line.
+        let written_before = match self {
+            Self::AtOnce | Self::Catchup => table
+                .invited(key)
+                .is_some_and(|(_, since)| received_at < since),
+            Self::WhenQuiet => false,
+        };
+        table
+            .ticket(key, SystemTime::now())
+            .invitation()
+            .filter(|_| !written_before)
     }
 }
 
@@ -567,19 +586,7 @@ impl SessionGate {
         let due = Due::of(&message);
         let mut floor = self.in_flight.lock();
         let follow = route.follow_key(&message.conversation);
-        // Slack can take a while to say what kind of room a line is from, so the room's follow may
-        // have begun after somebody wrote it.
-        let written_before = match due {
-            Due::AtOnce | Due::Catchup => table
-                .invited(&follow)
-                .is_some_and(|(_, since)| message.received_at < since),
-            Due::WhenQuiet => false,
-        };
-        if let Some(invitation) = table
-            .ticket(&follow, SystemTime::now())
-            .invitation()
-            .filter(|_| !written_before)
-        {
+        if let Some(invitation) = due.invitation(table, &follow, message.received_at) {
             if let Some(why) = due.refusal(&message) {
                 message.message_id = MessageId::Native(id);
                 return Hearing::Refused(Box::new(message), why);
@@ -823,7 +830,7 @@ pub(super) struct RoomText {
 
 pub(super) struct Heard {
     pub(super) text: String,
-    pub(super) missed: Option<SystemTime>,
+    pub(super) missed: Option<crate::transport::marks::Missed>,
     pub(super) room: Option<RoomText>,
 }
 

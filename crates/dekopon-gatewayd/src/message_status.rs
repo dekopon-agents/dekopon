@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::SystemTime};
 
+use crate::transport::marks;
+
 use dekopon_agent::CancelSource;
 use dekopon_concurrency::Mutex;
 use tokio::sync::oneshot;
@@ -46,8 +48,8 @@ impl TurnWatch {
 struct Watchers {
     turn: Option<TurnWatch>,
     owed: Vec<Owed>,
-    slack: Option<Arc<crate::transport::slack::marks::Line>>,
-    missed: Option<SystemTime>,
+    line: Option<Arc<marks::Line>>,
+    missed: Option<marks::Missed>,
 }
 
 #[derive(Clone)]
@@ -86,12 +88,12 @@ impl Tracking {
         })
     }
 
-    pub(crate) fn slack_line(&self, line: Arc<crate::transport::slack::marks::Line>) {
-        self.0.lock().slack = Some(line);
+    pub(crate) fn mark_line(&self, line: Arc<marks::Line>) {
+        self.0.lock().line = Some(line);
     }
 
-    pub(crate) fn line(&self) -> Option<Arc<crate::transport::slack::marks::Line>> {
-        self.0.lock().slack.clone()
+    pub(crate) fn line(&self) -> Option<Arc<marks::Line>> {
+        self.0.lock().line.clone()
     }
 
     pub(crate) fn waits_for_catchup(&self) -> bool {
@@ -115,11 +117,11 @@ impl Tracking {
         Ok(())
     }
 
-    pub(crate) fn missed_at(&self, opened: SystemTime) {
-        self.0.lock().missed = Some(opened);
+    pub(crate) fn missed_at(&self, service: marks::Service, opened: SystemTime) {
+        self.0.lock().missed = Some(marks::Missed::new(service, opened));
     }
 
-    pub(crate) fn missed(&self) -> Option<SystemTime> {
+    pub(crate) fn missed(&self) -> Option<marks::Missed> {
         self.0.lock().missed
     }
 

@@ -834,8 +834,8 @@ impl Gateway {
                                 self.dispatch(&mut sessions, *message);
                             });
                         }
-                        TransportEvent::SlackCatchup { transport, chat, opened, lines } => {
-                            self.dispatch_catchup(&mut sessions, lines);
+                        TransportEvent::Catchup { transport, chat, opened, lines } => {
+                            self.dispatch_catchup(&mut sessions, &chat, lines);
                             self.open_caught_up_chat(&mut sessions, &transport, &chat, opened);
                         }
                         TransportEvent::LateForward(late) => {
@@ -877,11 +877,11 @@ impl Gateway {
                 // Last, so whatever has already arrived starts its turn before the quiet can end.
                 () = async {
                     match quiet.as_mut() {
-                        Some(quiet) => quiet.reached(&self.runner, || !self.holds_slack_live()).await,
+                        Some(quiet) => quiet.reached(&self.runner, || !self.holds_catchup_live()).await,
                         None => std::future::pending().await,
                     }
                 }, if sessions.is_empty() && choices.is_empty() && !self.runner.gate.holds_untagged()
-                    && !self.holds_slack_live() => {},
+                    && !self.holds_catchup_live() => {},
             }
         }
 
@@ -960,31 +960,37 @@ impl Gateway {
         {
             dekopon_core::warn_event!(event: "gateway_left_work_cancel_abandoned", class: "timeout");
         }
-        for slack in self.drivers.values().filter_map(|driver| driver.slack()) {
-            slack.checkpoint_marks().await;
+        for marks in self
+            .drivers
+            .values()
+            .filter_map(|driver| driver.catchup_marks())
+        {
+            marks.checkpoint_marks().await;
         }
         outcome
     }
 
-    fn holds_slack_live(&self) -> bool {
+    fn holds_catchup_live(&self) -> bool {
         self.drivers
             .values()
-            .filter_map(|driver| driver.slack())
-            .any(transport::slack::SlackReplier::holds_live_for_catchup)
+            .filter_map(|driver| driver.catchup_marks())
+            .any(|marks| marks.holds_live())
     }
 
     fn open_caught_up_chat(
         &self,
         sessions: &mut JoinSet<()>,
         transport: &str,
-        chat: &transport::slack::marks::ChatKey,
+        chat: &transport::marks::ChatKey,
         opened: tokio::time::Instant,
     ) {
         let Some(driver) = self.drivers.get(transport) else {
             return;
         };
-        let Some(slack) = driver.slack() else { return };
-        slack.open_caught_up_chat(chat, opened);
+        let Some(marks) = driver.catchup_marks() else {
+            return;
+        };
+        marks.open_chat(chat, opened);
         let now = tokio::time::Instant::now();
         for key in self.runner.gate.ready_after_catchup(transport, chat) {
             sessions.spawn(session::run_ready(
@@ -996,8 +1002,67 @@ impl Gateway {
         }
     }
 
-    fn dispatch_catchup(&self, sessions: &mut JoinSet<()>, lines: Vec<InboundMessage>) {
+    fn discord_catchup_candidate(
+        &self,
+        generation: &ServingGeneration,
+        message: &InboundMessage,
+    ) -> bool {
+        if self.stop_word(generation, message).is_some() {
+            return true;
+        }
+        let Some(route) = generation.routes.route(message) else {
+            return false;
+        };
+        if message.addressed == Some(true)
+            || message.conversation.kind == ConversationKind::DirectMessage
+        {
+            return true;
+        }
+        !trigger_removed(route, message)
+            && route.supports_follow(&message.conversation)
+            && self.runner.follow.as_ref().is_some_and(|table| {
+                session::Due::of(message)
+                    .invitation(
+                        table,
+                        &route.follow_key(&message.conversation),
+                        message.received_at,
+                    )
+                    .is_some()
+            })
+    }
+
+    fn dispatch_catchup(
+        &self,
+        sessions: &mut JoinSet<()>,
+        chat: &transport::marks::ChatKey,
+        mut lines: Vec<InboundMessage>,
+    ) {
         let generation = self.active.load();
+        if let Some(first) = lines.first()
+            && first.transport_kind == ChatTransportKind::Discord
+        {
+            let transport = first.transport.clone();
+            let mut candidates = 0;
+            lines.reverse();
+            lines.retain(|message| {
+                if message.tracking.missed().is_none() {
+                    return true;
+                }
+                if !self.discord_catchup_candidate(&generation, message) {
+                    return false;
+                }
+                candidates += 1;
+                candidates <= transport::catchup::LINES
+            });
+            lines.reverse();
+            let omitted = candidates.saturating_sub(transport::catchup::LINES);
+            if omitted > 0 {
+                dekopon_core::warn_event!(
+                    event: "gateway_discord_catchup_capped", class: "read-limit",
+                    transport, channel = %chat.channel, lines.omitted = omitted
+                );
+            }
+        }
         let stops: Vec<_> = lines
             .iter()
             .enumerate()
@@ -1009,7 +1074,9 @@ impl Gateway {
         for message in &lines {
             if let Some(line) = message.tracking.line() {
                 line.arrive(
-                    message.addressed == Some(true)
+                    (message.transport_kind == ChatTransportKind::Discord
+                        && self.discord_catchup_candidate(&generation, message))
+                        || message.addressed == Some(true)
                         || message.conversation.kind == ConversationKind::DirectMessage
                         || message
                             .thread_continuation
@@ -2029,7 +2096,7 @@ fn reload_reason(problem: &GatewaydError) -> &'static str {
         | GatewaydError::Fauxlack(_)
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
-        | GatewaydError::SlackMarks
+        | GatewaydError::CatchupMarks { .. }
         | GatewaydError::Problems { .. } => "preparation",
     }
 }
@@ -2097,7 +2164,7 @@ pub(crate) fn reload_problem(problem: &GatewaydError) -> String {
         | GatewaydError::Fauxlack(_)
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
-        | GatewaydError::SlackMarks
+        | GatewaydError::CatchupMarks { .. }
         | GatewaydError::Problems { .. } => error_chain(problem),
     }
 }
@@ -2142,7 +2209,7 @@ fn reload_entries(problem: &GatewaydError) -> Vec<(&'static str, String)> {
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Probe(_)
-        | GatewaydError::SlackMarks
+        | GatewaydError::CatchupMarks { .. }
         | GatewaydError::Problems { .. } => vec![(reload_reason(problem), reload_problem(problem))],
     }
 }
