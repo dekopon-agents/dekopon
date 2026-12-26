@@ -21,7 +21,6 @@ use std::{
 use dekopon_agent::memory::{CapturedTurn, Item};
 use dekopon_core::{AgentId, AssetNumber, asset::AssetKind};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use self::records::{Audience, Boot, Snapshot, walk};
@@ -30,7 +29,7 @@ use super::record::{
     TurnId, TurnRecord,
 };
 use crate::{
-    asset::{AssetRef, AssetSourceRef, PendingAsset, StoredKey},
+    asset::{AssetRef, AssetSourceRef, ChatFile, PendingAsset},
     config::{MemoryWindow, memory::AttachmentSummaries},
     conversation::{ROOM_JOURNAL_PREFIX, SealedConversation},
     memory::engine::Replacement,
@@ -292,17 +291,12 @@ impl records::Header {
         }
     }
 
-    fn stored_keys<'a>(&'a self, stem: &'a str) -> impl Iterator<Item = StoredKey> + 'a {
-        let grant = match self.room_message {
-            Some(_) => String::new(),
-            None => self.grant.hex(),
-        };
+    fn chat_files<'a>(&'a self, stem: &'a str) -> impl Iterator<Item = ChatFile> + 'a {
         self.assets.iter().map(move |asset| {
-            StoredKey::new(
+            ChatFile::new(
                 stem.to_owned(),
                 asset.id,
                 Duration::from_millis(asset.at_ms),
-                grant.clone(),
             )
         })
     }
@@ -483,7 +477,7 @@ impl Journal {
         let _lock = self.lock.lock();
         *self.assets.lock() = Some(std::sync::Arc::downgrade(assets));
         let mut references = HashSet::new();
-        self.visit_headers(|stem, header| references.extend(header.stored_keys(stem)))?;
+        self.visit_headers(|stem, header| references.extend(header.chat_files(stem)))?;
         assets.lock().reconcile(&references).map_err(blob_error)
     }
 
@@ -494,12 +488,12 @@ impl Journal {
             .and_then(std::sync::Weak::upgrade)
     }
 
-    fn asset_references(&self, stem: &str) -> Result<HashSet<StoredKey>, JournalError> {
+    fn asset_references(&self, stem: &str) -> Result<HashSet<ChatFile>, JournalError> {
         Ok(self
             .record_snapshot(stem, true)?
             .iter()
             .flat_map(|snapshot| &snapshot.records)
-            .flat_map(|head| head.header.stored_keys(stem))
+            .flat_map(|head| head.header.chat_files(stem))
             .collect())
     }
 
@@ -719,11 +713,6 @@ impl Journal {
         // between current ones.
         let newest = snapshot.records.last().filter(|head| current(&head.header));
         let (assets, next_asset_id) = newest.map_or((Vec::new(), 1), |newest| {
-            if let Audience::Relaxed(grant) = audience
-                && newest.header.grant != *grant
-            {
-                return (Vec::new(), newest.header.next_asset_id);
-            }
             let assets = newest
                 .header
                 .assets
@@ -855,7 +844,7 @@ impl Journal {
         })?;
         self.retain_spools(header.spools());
         if let Some(assets) = self.attached_assets() {
-            assets.lock().retain_record(header.stored_keys(stem));
+            assets.lock().retain_record(header.chat_files(stem));
         }
         let sync = || {
             file.sync_all()?;
@@ -1333,20 +1322,6 @@ pub(crate) fn mint_turn_id() -> u64 {
         Some(next(last))
     })
     .map_or(now, next)
-}
-
-pub(crate) fn grant_digest(granted: &[String]) -> String {
-    let mut digest = Sha256::new();
-    for capability in granted {
-        digest.update((capability.len() as u64).to_be_bytes());
-        digest.update(capability.as_bytes());
-    }
-    digest
-        .finalize()
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 pub(crate) fn millis(at: SystemTime) -> u64 {

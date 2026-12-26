@@ -4112,7 +4112,7 @@ async fn session_turn(
     let audience = match &room {
         Some(_) => Audience::SlackRoom(grant),
         None => match leg.continuity_policy() {
-            ContinuityPolicy::Relaxed => Audience::Relaxed(grant),
+            ContinuityPolicy::Relaxed => Audience::Relaxed,
             ContinuityPolicy::Paranoid => Audience::Grant(grant),
         },
     };
@@ -4166,6 +4166,7 @@ async fn session_turn(
                 &key,
                 room.as_ref(),
                 &granted,
+                leg.continuity_policy(),
                 window,
                 if runner.journal.is_some() {
                     Seed::Journal
@@ -4214,7 +4215,7 @@ async fn session_turn(
             Window::Owned(History::default()),
             runner.conversations.route_cache_key(route),
             None,
-            AssetAccess::one_shot(key.clone(), crate::memory::journal::grant_digest(&granted)),
+            AssetAccess::one_shot(key.clone(), GrantDigest::of(&granted).hex()),
         ),
     };
     let span = tracing::Span::current();
