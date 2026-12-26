@@ -16,6 +16,9 @@ jobs:
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.actor.login == 'dependabot[bot]'
     runs-on: ubuntu-24.04
+    environment: # the release App's key, given to main alone
+      name: release
+      deployment: false
     steps:
       # The built-in GITHUB_TOKEN cannot add a pull request to a merge queue.
       - name: Mint a release App token

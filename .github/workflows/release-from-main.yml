@@ -40,6 +40,9 @@ jobs:
   cut:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    environment: # the release App's key, given to main alone
+      name: release
+      deployment: false
     env:
       VERSION: ${{ inputs.version }}
       CHART_VERSION: ${{ inputs.chart_version }}
