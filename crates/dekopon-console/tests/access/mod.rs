@@ -272,7 +272,7 @@ fn a_live_call_gets_a_login(
     .into_iter()
     .any(|login| {
         let mut decision = broker
-            .authorize_invocation(&context, &capability)
+            .authorize_invocation(&context, &capability, None)
             .unwrap_or_else(|refusal| panic!("the call is allowed: {}", refusal.reason));
         broker
             .check_login(&context, &capability, login, &mut decision)

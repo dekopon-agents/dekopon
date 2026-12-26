@@ -236,6 +236,7 @@ pub struct BrokerLeg {
     participant: Option<SessionParticipant>,
     space: Option<Vec<dekopon_core::CapabilityId>>,
     retired_workspaces: Vec<dekopon_broker_protocol::RetiredWorkspace>,
+    memories: Vec<dekopon_broker_protocol::OpenMemory>,
     cancel: CancelSignal,
     script_tree: dekopon_concurrency::Mutex<Option<TreeContext>>,
     attachments: Option<Arc<ReplyAttachments>>,
@@ -270,6 +271,7 @@ impl BrokerLeg {
             participant,
             space,
             retired_workspaces,
+            memories,
         } = surface;
         let reuse = available
             .iter()
@@ -291,6 +293,7 @@ impl BrokerLeg {
             participant,
             space,
             retired_workspaces,
+            memories,
             cancel: CancelSignal::never(),
             script_tree: dekopon_concurrency::Mutex::new("agent.script_tree", None),
             attachments: None,
@@ -440,6 +443,11 @@ impl BrokerLeg {
     #[must_use]
     pub fn retired_workspaces(&self) -> &[dekopon_broker_protocol::RetiredWorkspace] {
         &self.retired_workspaces
+    }
+
+    #[must_use]
+    pub fn memories(&self) -> &[dekopon_broker_protocol::OpenMemory] {
+        &self.memories
     }
 
     #[must_use]
@@ -1476,6 +1484,7 @@ impl BrokerLeg {
                             id,
                             capability: parsed,
                             trace_parent: self.identifiers.trace_parent(),
+                            memory: None,
                             secret_use,
                             input,
                         };
@@ -2487,6 +2496,7 @@ mod tests {
                 participant: None,
                 space: None,
                 retired_workspaces: Vec::new(),
+                memories: Vec::new(),
                 cancel: CancelSignal::never(),
                 script_tree: dekopon_concurrency::Mutex::new("agent.script_tree", None),
                 attachments: None,
@@ -3025,6 +3035,7 @@ mod tests {
                                 trace_parent,
                                 capability: CAPABILITY.parse().unwrap(),
                                 input: json!({"uri":uri}),
+                                memory: None,
                                 secret_use: None,
                             },
                         )

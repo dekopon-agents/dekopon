@@ -54,7 +54,8 @@ pub(super) async fn record_refusal(
         participant,
         posts: &[],
     };
-    record_message(runner, route, room, &Previews::default(), (None, None)).await;
+    let said = Said::Posts { memories: None };
+    record_message(runner, route, room, &Previews::default(), said, None).await;
 }
 
 #[derive(Clone, Copy)]
@@ -110,7 +111,9 @@ impl Previews {
         opening: Vec<Option<(String, String)>>,
         cap: usize,
         steers: &mut [TakenSteer],
+        memories: Option<&str>,
     ) {
+        let asked = opening.iter().flatten().count();
         let mut opening = opening.into_iter();
         let mut steers = steers.iter_mut();
         let mut led = false;
@@ -161,6 +164,19 @@ impl Previews {
             }
             true
         });
+        if let Some(memories) = memories {
+            let after = captured
+                .original
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| matches!(item, Item::User(_) | Item::Steer(_)))
+                .take(asked)
+                .last()
+                .map_or(0, |(index, _)| index + 1);
+            captured
+                .original
+                .insert(after, Item::Steer(Kept::new(memories, cap)));
+        }
     }
 }
 
@@ -174,8 +190,13 @@ pub(super) async fn keep_reply(
 ) {
     if opens_private_room(route, room.message, deferred) && room.participant.is_some() {
         // A follow this turn started makes the thread a room, whose journal never saw this turn.
-        let turn = deferred.opening.take();
-        record_message(runner, route, room, previews, (turn, reply)).await;
+        let said = match deferred.opening.take() {
+            Some(turn) => Said::Turn(turn),
+            None => Said::Posts {
+                memories: deferred.memories.as_deref(),
+            },
+        };
+        record_message(runner, route, room, previews, said, reply).await;
         return;
     }
     let Some(reply) = reply else {
@@ -203,7 +224,10 @@ pub(super) async fn keep_reply(
                     class: dekopon_core::TaskOutcome::from(error).category()
                 );
             }
-            record_message(runner, route, room, previews, (None, Some(reply))).await;
+            let said = Said::Posts {
+                memories: deferred.memories.as_deref(),
+            };
+            record_message(runner, route, room, previews, said, Some(reply)).await;
         }
         None => {}
     }
@@ -218,12 +242,18 @@ fn capture_cap(route: &BoundRoute) -> usize {
         })
 }
 
+enum Said<'a> {
+    Turn(CapturedTurn),
+    Posts { memories: Option<&'a str> },
+}
+
 async fn record_message(
     runner: &SessionRunner,
     route: &BoundRoute,
     room: Room<'_>,
     previews: &Previews,
-    (turn, delivered_reply): (Option<CapturedTurn>, Option<&str>),
+    said: Said<'_>,
+    delivered_reply: Option<&str>,
 ) {
     let Room {
         key,
@@ -256,16 +286,20 @@ async fn record_message(
         .slack_room(route.session_thread(&message.conversation))
         .journal_stem();
     let cap = capture_cap(route);
-    let mut captured = turn.unwrap_or_else(|| CapturedTurn {
-        model: route_model_key(&route.model),
-        original: std::iter::once(Item::User(previews.keep(&source.message_id, text, cap)))
-            .chain(
-                posts
-                    .iter()
-                    .map(|(id, text)| Item::Steer(previews.keep(id, text.clone(), cap))),
-            )
-            .collect(),
-    });
+    let mut captured = match said {
+        Said::Turn(turn) => turn,
+        Said::Posts { memories } => CapturedTurn {
+            model: route_model_key(&route.model),
+            original: std::iter::once(Item::User(previews.keep(&source.message_id, text, cap)))
+                .chain(memories.map(|memories| Item::Steer(Kept::new(memories, cap))))
+                .chain(
+                    posts
+                        .iter()
+                        .map(|(id, text)| Item::Steer(previews.keep(id, text.clone(), cap))),
+                )
+                .collect(),
+        },
+    };
     captured
         .original
         .extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
@@ -676,4 +710,46 @@ fn marker_micros(ts: &str) -> Option<u64> {
         .ok()?
         .checked_mul(1_000_000)?
         .checked_add(micros.parse().ok()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listing_follows_the_message_it_was_shown_with() {
+        let kept = |text: &str| Kept::new(text, 1_024);
+        let mut captured = CapturedTurn {
+            model: dekopon_model::model::ModelKey::new(
+                dekopon_model::model::Backend::Codex,
+                "model",
+            ),
+            original: vec![
+                Item::User(kept("framed")),
+                Item::Steer(kept("framed")),
+                Item::Step,
+                Item::Steer(kept("[notice]")),
+            ],
+        };
+        Previews::default().retain_authored(
+            &mut captured,
+            vec![
+                Some(("1".to_owned(), "overheard".to_owned())),
+                Some(("2".to_owned(), "asked".to_owned())),
+            ],
+            1_024,
+            &mut [TakenSteer::Notice],
+            Some("listing"),
+        );
+        assert_eq!(
+            captured.original,
+            [
+                Item::User(kept("overheard")),
+                Item::Steer(kept("asked")),
+                Item::Steer(kept("listing")),
+                Item::Step,
+                Item::Steer(kept("[notice]")),
+            ]
+        );
+    }
 }

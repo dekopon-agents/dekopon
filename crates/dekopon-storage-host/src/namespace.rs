@@ -61,7 +61,8 @@ impl ResourceIdentity {
                         StorageScope::Space
                         | StorageScope::SharedConversation
                         | StorageScope::Agent
-                        | StorageScope::Instance,
+                        | StorageScope::Instance
+                        | StorageScope::Memory,
                     ) => 1024,
                 };
                 value.len() <= maximum

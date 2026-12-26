@@ -1852,7 +1852,12 @@ async fn a_private_threads_history_opens_with_all_that_was_said_and_done_in_its_
             answer("410."),
             answer("Because it is gone."),
         ];
-        let mut responses = vec![in_space(listing(&[STAY]))];
+        let house = dekopon_broker_protocol::OpenMemory {
+            name: "house".parse().unwrap(),
+            about: "how the house runs".to_owned(),
+            access: dekopon_broker_protocol::StorageAccess::ReadOnly,
+        };
+        let mut responses = vec![in_space(listing(&[STAY])).with_memories(vec![house])];
         if corrector != ALICE {
             responses.push(in_space(listing(&[STAY])));
         }
@@ -1887,6 +1892,7 @@ async fn a_private_threads_history_opens_with_all_that_was_said_and_done_in_its_
         for text in [
             "409 or 412 here?",
             "CORRECTION I meant 410",
+            "how the house runs",
             "LOOKED-UP-410",
             "why that one?",
         ] {

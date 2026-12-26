@@ -710,6 +710,7 @@ async fn run_command_reading_the_clock_traps() {
     assert_eq!(
         outcome,
         CommandRunOutcome::Proposed {
+            memory: None,
             secret_use: None,
             capability: "clock.now".parse().expect("capability"),
             input: json!({}),
@@ -949,6 +950,7 @@ async fn a_hand_rolled_run_command_guest_renders_help_and_proposes() {
     assert_eq!(
         outcome,
         CommandRunOutcome::Proposed {
+            memory: None,
             secret_use: None,
             capability: "clock.now".parse().expect("capability"),
             input: json!({}),
@@ -1076,6 +1078,7 @@ async fn a_run_command_provider_renders_help_reads_stdin_and_declines() {
     assert_eq!(
         outcome,
         CommandRunOutcome::Proposed {
+            memory: None,
             secret_use: None,
             capability: capability.clone(),
             input: json!({"text": "", "piped": true}),

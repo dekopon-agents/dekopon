@@ -3436,7 +3436,12 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
                 vec!["follow".to_owned()],
                 BTreeMap::new(),
                 Some("alice".parse().unwrap()),
-            ),
+            )
+            .with_memories(vec![dekopon_broker_protocol::OpenMemory {
+                name: "house".parse().unwrap(),
+                about: "how the house runs".to_owned(),
+                access: dekopon_broker_protocol::StorageAccess::ReadOnly,
+            }]),
             invoked(stay, json!({})),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
             mapped("alice", "cli-probe.upper"),
@@ -3491,6 +3496,14 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
         prompt
             .iter()
             .any(|(role, text)| role == "user" && text.contains("remember PINEAPPLE")),
+        "{prompt:?}"
+    );
+    assert!(
+        prompt.iter().any(|(role, text)| role == "user"
+            && text.starts_with(
+                "[gateway: Shown with the message above, for the person who sent it.]"
+            )
+            && text.ends_with("\n- house (read-only): how the house runs")),
         "{prompt:?}"
     );
     assert!(
