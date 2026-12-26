@@ -7,7 +7,6 @@ pub(crate) struct SignInputs {
     target: LivenessTarget,
     reply: ReplyTarget,
     transport: String,
-    conversation: ConversationKind,
     detail: ProgressDetail,
     liveness: Arc<ResolvedLiveness>,
 }
@@ -18,7 +17,6 @@ impl SignInputs {
             target: message.liveness.clone()?,
             reply: message.reply.clone(),
             transport: message.transport.clone(),
-            conversation: message.conversation.kind,
             detail: route.progress_detail,
             liveness: route
                 .indicators
@@ -77,7 +75,6 @@ impl Shown {
                 target: Some(self.inputs.target),
                 reply: self.inputs.reply,
                 transport: self.inputs.transport,
-                conversation: self.inputs.conversation,
                 detail: self.inputs.detail,
                 settings,
                 keep_alive: self.inputs.liveness.keep_alive.clone(),

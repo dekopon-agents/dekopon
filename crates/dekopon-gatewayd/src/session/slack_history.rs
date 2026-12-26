@@ -5,7 +5,11 @@ pub(super) fn enabled(route: &BoundRoute, message: &InboundMessage) -> bool {
     message.is_slack_room() && route.stores_memory()
 }
 
-fn opens_private_room(route: &BoundRoute, message: &InboundMessage, deferred: &Deferred) -> bool {
+pub(super) fn opens_private_room(
+    route: &BoundRoute,
+    message: &InboundMessage,
+    deferred: &Deferred,
+) -> bool {
     !deferred.follows.is_empty()
         && !message.is_slack_room()
         && message.slack_room_text.is_some()
@@ -406,9 +410,7 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
     let destination =
         ConversationKey::of(&recall.route.agent, &recall.route.transport, &pooled, None);
     let mark = destination.slack_room(None).journal_stem();
-    let after = recall
-        .sealed_at
-        .map_or(horizon(window), |seal| horizon(window).max(seal));
+    let after = horizon(window);
     let read = {
         let (journal, mark) = (Arc::clone(&journal), mark.clone());
         offload(move || journal.moved_through(&mark)).await
@@ -586,7 +588,6 @@ impl Lineage<'_> {
         let Some(journal) = runner.journal.clone() else {
             return Some(journal::records::Adopted::default());
         };
-        let forget_after = self.window.forget_after;
         let summaries = runner.summaries.clone();
         // A stem copied before a later one fails stays copied, so its summaries queue either way.
         let copied = offload(move || {
@@ -603,7 +604,6 @@ impl Lineage<'_> {
                     let adopted = journal.adopt(
                         &from,
                         &into,
-                        forget_after,
                         |header| {
                             header.at_ms < moved_us / 1000
                                 && header.room_message.as_ref().is_some_and(|room| {

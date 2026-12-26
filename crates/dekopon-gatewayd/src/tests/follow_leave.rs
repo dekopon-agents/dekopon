@@ -246,61 +246,6 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
     assert!(observed.try_recv().is_err());
 }
 
-#[tokio::test]
-async fn sealing_one_private_speaker_ends_the_shared_follow_marker() {
-    let directory = temporary();
-    let journal_dir = temporary();
-    let broker = ResolvedBroker {
-        socket_path: directory.path().join("unused.sock"),
-        server_uid: crate::current_uid(),
-        frame: FrameLimits::default(),
-        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
-    };
-    let mut runner = journaled_runner(
-        broker,
-        Arc::new(ModelScript::new([answer("unused")])),
-        journal_dir.path(),
-    );
-    let table = Arc::new(crate::follow::FollowTable::restored(
-        None,
-        Vec::new(),
-        SystemTime::now(),
-    ));
-    Arc::get_mut(&mut runner).unwrap().follow = Some(Arc::clone(&table));
-    let mut route = route(model_config());
-    route.follow = true;
-    let first = message("hello");
-    let mut second = message("hello from another speaker");
-    second.subject =
-        dekopon_core::AttestedSubject::one("drn:tel:number::16034700183".parse().expect("subject"))
-            .unwrap();
-    let key = crate::follow::follow_key(
-        &route.transport,
-        route.agent.as_str(),
-        first.conversation.container.as_deref(),
-        &first.conversation.key(),
-    );
-    table
-        .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
-        .unwrap();
-    assert!(matches!(
-        table.ticket(&key, SystemTime::now()),
-        crate::follow::FollowTicket::Active { .. }
-    ));
-    let private_key = ConversationKey::of(
-        &route.agent,
-        &route.transport,
-        &second.conversation,
-        Some(second.subject.name()),
-    );
-    assert!(crate::session::seal_conversation(&runner, &route, &second, &private_key).await);
-    assert_eq!(
-        table.ticket(&key, SystemTime::now()),
-        crate::follow::FollowTicket::Absent
-    );
-    assert!(!journal_dir.path().join(format!("{key}.followed")).exists());
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn slack_follow_mute_and_lapse_close_the_ticket_without_a_model_call() {
     let mentioned = format!("<@{BOT_USER}> mute");

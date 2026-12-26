@@ -684,7 +684,6 @@ async fn a_restart_mid_asset_summary_resumes_on_the_next_turn() {
         world.dir.path(),
         Duration::from_secs(3600),
         Duration::from_secs(3600),
-        Duration::from_secs(3600),
         64.try_into().unwrap(),
     )
     .unwrap();

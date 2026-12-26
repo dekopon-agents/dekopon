@@ -1661,7 +1661,6 @@ mod tests {
             target: message.liveness,
             reply: message.reply,
             transport: message.transport,
-            conversation: message.conversation.kind,
             detail: ProgressDetail::Plain,
             settings,
             keep_alive: liveness.keep_alive.clone(),

@@ -82,7 +82,6 @@ impl Fixture {
             target: message.liveness,
             reply: message.reply,
             transport: message.transport,
-            conversation: message.conversation.kind,
             detail: ProgressDetail::Plain,
             settings: LivenessSettings {
                 mode: LivenessMode::Native,

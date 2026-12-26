@@ -356,10 +356,6 @@ async fn run_with_service(
             "session.pending_notices",
             Default::default(),
         ),
-        sealed_conversations: dekopon_concurrency::Mutex::new(
-            "session.sealed_conversations",
-            Default::default(),
-        ),
         broker: config.broker.clone(),
         models: Arc::clone(&models),
         summaries: engine.as_ref().map(|(sender, _)| sender.clone()),
@@ -755,7 +751,6 @@ async fn open_journal(
             &config.dir,
             limits,
             config.retention,
-            config.seal_retention,
             queue,
             SystemTime::now(),
         )

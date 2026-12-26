@@ -119,22 +119,13 @@ pub(crate) fn journaled_runner(
             "session.pending_notices",
             Default::default(),
         ),
-        sealed_conversations: dekopon_concurrency::Mutex::new(
-            "session.sealed_conversations",
-            Default::default(),
-        ),
         broker,
         models: Arc::new(ModelCache::new(models)),
         gate: SessionGate::new(4),
         reply_on_busy: true,
         conversations: ConversationStore::new(1024),
         journal: Some(Arc::new(
-            crate::journal::Journal::open(
-                journal,
-                Duration::from_secs(3600),
-                Duration::from_secs(3600),
-            )
-            .expect("journal"),
+            crate::journal::Journal::open(journal, Duration::from_secs(3600)).expect("journal"),
         )),
         summaries: None,
         follow: None,

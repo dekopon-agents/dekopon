@@ -1024,8 +1024,7 @@ impl Room {
     fn remembers(&mut self) {
         let runner = Arc::get_mut(&mut self.runner).unwrap();
         runner.journal = Some(Arc::new(
-            crate::journal::Journal::open(&self.directory.path().join("journal"), DAY, DAY)
-                .unwrap(),
+            crate::journal::Journal::open(&self.directory.path().join("journal"), DAY).unwrap(),
         ));
     }
 

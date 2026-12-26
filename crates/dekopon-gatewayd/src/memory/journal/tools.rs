@@ -24,7 +24,6 @@ const MAX_READ_BYTES: u64 = 16 * 1024;
 pub(crate) struct Admission {
     pub audience: Audience,
     pub horizon_ms: u64,
-    pub sealed_at_ms: Option<u64>,
 }
 
 pub(crate) struct ForgetGrant<'a> {
@@ -141,11 +140,9 @@ impl<'a> JournalMemoryTools<'a> {
     }
 
     fn admitted(&self, head: &Head) -> bool {
-        self.admission.audience.admits(
-            &head.header,
-            self.admission.horizon_ms,
-            self.admission.sealed_at_ms,
-        )
+        self.admission
+            .audience
+            .admits(&head.header, self.admission.horizon_ms)
     }
 
     fn pinned(&self, turn: TurnId, subject: Subject) -> Option<Option<Rung>> {

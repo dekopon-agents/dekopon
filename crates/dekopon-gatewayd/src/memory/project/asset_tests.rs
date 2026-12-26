@@ -43,7 +43,6 @@ fn memory_tools(world: &World, native_inputs: NativeInputs) -> JournalMemoryTool
         Admission {
             audience: Audience::Grant(fixture().grant),
             horizon_ms: 0,
-            sealed_at_ms: None,
         },
     )
     .with_assets(MemoryAssets {
@@ -438,7 +437,6 @@ async fn attachment_memory_off_refuses_asset_pins_and_keeps_their_replay_inert()
         Admission {
             audience: Audience::Grant(fixture().grant),
             horizon_ms: 0,
-            sealed_at_ms: None,
         },
     );
     let number = header.arrived[0].number;

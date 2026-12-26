@@ -35,7 +35,6 @@ pub(crate) fn journal() -> (tempfile::TempDir, Arc<Journal>) {
         dir.path(),
         Duration::from_secs(3600),
         Duration::from_secs(3600),
-        Duration::from_secs(3600),
         64.try_into().unwrap(),
     )
     .unwrap();
@@ -174,7 +173,6 @@ fn arrival(item: u32, number: u64) -> ArrivedAsset {
 fn reopen(dir: &std::path::Path) -> (Journal, Boot) {
     Journal::open_records(
         dir,
-        Duration::from_secs(3600),
         Duration::from_secs(3600),
         Duration::from_secs(3600),
         64.try_into().unwrap(),
@@ -602,33 +600,6 @@ fn the_backward_window_skips_bodies_and_joins_side_lines_in_file_order() {
     assert!(DECODED_BYTES.get() < 64 * 1024);
 }
 
-#[test]
-fn seal_readers_keep_a_whole_inode_and_never_wait_on_the_writer() {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let (_dir, journal) = journal();
-    let stem = "agent/hash";
-    journal
-        .seal(stem, UNIX_EPOCH + Duration::from_millis(1))
-        .unwrap();
-    let mut original = File::open(journal.seal_path(stem)).unwrap();
-    journal.seal(stem, SystemTime::now()).unwrap();
-    let mut bytes = Vec::new();
-    original.read_to_end(&mut bytes).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<super::super::Seal>(&bytes)
-            .unwrap()
-            .at_ms,
-        1
-    );
-    let _writer = journal.lock.lock();
-    assert!(
-        journal
-            .sealed(stem, Duration::from_secs(3600))
-            .unwrap()
-            .is_some()
-    );
-}
-
 fn generated(id: u64) -> AssetRow {
     AssetRow {
         id,
@@ -729,13 +700,6 @@ fn fields_a_newer_release_added_anywhere_in_a_journal_are_ignored() {
     journal.rewrite_records(STEM, |_| true).unwrap();
     assert!(journal.record_snapshot(STEM, true).is_ok());
 
-    std::fs::write(journal.seal_path(STEM), r#"{"atMs":1,"unknown":[1]}"#).unwrap();
-    assert!(
-        journal
-            .sealed(STEM, Duration::from_secs(3600))
-            .unwrap()
-            .is_some()
-    );
     std::fs::write(
         path.with_extension("moved"),
         r#"{"through":"1","unknown":[1]}"#,
@@ -1162,13 +1126,9 @@ fn an_adopted_record_is_renumbered_into_ts_order_with_its_running_slot_requeued(
 
     let (queue, _dispatcher) = summary_queue(&journal);
     let adopted = journal
-        .adopt(
-            from,
-            into,
-            Duration::from_secs(3600),
-            |_| true,
-            &mut |replacement| queue.replace(replacement, &mut Vec::new()),
-        )
+        .adopt(from, into, |_| true, &mut |replacement| {
+            queue.replace(replacement, &mut Vec::new())
+        })
         .unwrap();
 
     assert_eq!((adopted.copied, adopted.skipped), (2, 0));
@@ -1211,7 +1171,7 @@ fn an_adopted_record_is_renumbered_into_ts_order_with_its_running_slot_requeued(
     );
     assert_eq!(
         journal
-            .adopt(from, into, Duration::from_secs(3600), |_| true, &mut |_| {})
+            .adopt(from, into, |_| true, &mut |_| {})
             .unwrap()
             .copied,
         0,
@@ -1233,16 +1193,15 @@ fn room_row(record: u64, ts: &str, at_ms: u64) -> TurnRecord {
 }
 
 #[test]
-fn relaxed_admission_still_checks_room_membership_expiry_and_seals() {
+fn relaxed_admission_still_checks_room_membership_and_expiry() {
     let audience = Audience::Relaxed;
     let header = encode_record(&mut std::io::sink(), &fixture(), vec![]).unwrap();
-    assert!(audience.admits(&header, 0, None));
-    assert!(!audience.admits(&header, 2, None));
-    assert!(!audience.admits(&header, 0, Some(1)));
+    assert!(audience.admits(&header, 0));
+    assert!(!audience.admits(&header, 2));
     let room = room_row(1, "1700000000.000010", 1);
     let header = encode_record(&mut std::io::sink(), &room, vec![]).unwrap();
-    assert!(!audience.admits(&header, 0, None));
-    assert!(Audience::SlackRoom(GrantDigest([1; 8])).admits(&header, 0, None));
+    assert!(!audience.admits(&header, 0));
+    assert!(Audience::SlackRoom(GrantDigest([1; 8])).admits(&header, 0));
 }
 
 fn completed(journal: &Journal, stem: &str) -> Vec<(u64, u64)> {
@@ -1269,9 +1228,7 @@ fn copied_room_turns_reserve_their_numbers_without_replacing_the_destination_inv
         row.next_asset_id = id + 1;
         journal.append_record(stem, &row, Vec::new()).unwrap();
     }
-    journal
-        .adopt(from, into, Duration::from_secs(3600), |_| true, &mut |_| {})
-        .unwrap();
+    journal.adopt(from, into, |_| true, &mut |_| {}).unwrap();
     let snapshot = journal.record_snapshot(into, true).unwrap().unwrap();
     let latest = &snapshot.records.last().unwrap().header;
     assert_eq!(latest.next_asset_id, 1004);
@@ -1295,9 +1252,7 @@ fn a_merged_room_keeps_completion_times_and_ages_out_only_expired_records() {
             .append_record(stem, &room_row(record, ts, at_ms), Vec::new())
             .unwrap();
     }
-    journal
-        .adopt(from, into, Duration::from_secs(3600), |_| true, &mut |_| {})
-        .unwrap();
+    journal.adopt(from, into, |_| true, &mut |_| {}).unwrap();
     assert_eq!(
         completed(&journal, into),
         [(1, 10), (2, 100), (3, 50), (4, 110)]
@@ -1461,13 +1416,9 @@ fn an_adoption_whose_cap_pass_fails_keeps_the_requeues_of_the_records_it_moved()
     block_rewrite(&journal, STEM);
     let (queue, _dispatcher) = summary_queue(&journal);
 
-    let adopted = journal.adopt(
-        &from,
-        &into,
-        Duration::from_secs(3600),
-        |_| true,
-        &mut |replacement| queue.replace(replacement, &mut Vec::new()),
-    );
+    let adopted = journal.adopt(&from, &into, |_| true, &mut |replacement| {
+        queue.replace(replacement, &mut Vec::new())
+    });
 
     assert!(
         matches!(adopted, Err(JournalError::Io { .. })),
@@ -1523,13 +1474,9 @@ fn an_adopted_record_the_cap_then_moves_is_queued_once_under_its_final_id() {
     let (queue, _dispatcher) = summary_queue(&journal);
 
     journal
-        .adopt(
-            &from,
-            &into,
-            Duration::from_secs(3600),
-            |_| true,
-            &mut |replacement| queue.replace(replacement, &mut Vec::new()),
-        )
+        .adopt(&from, &into, |_| true, &mut |replacement| {
+            queue.replace(replacement, &mut Vec::new())
+        })
         .unwrap();
 
     assert_eq!(completed(&journal, &into), [(2, 150)]);
@@ -1554,13 +1501,9 @@ fn successive_adoptions_into_one_stem_queue_each_record_once_under_its_final_id(
 
         for from in ["agent/room-a", "agent/room-b"] {
             journal
-                .adopt(
-                    from,
-                    into,
-                    Duration::from_secs(3600),
-                    |_| true,
-                    &mut |replacement| queue.replace(replacement, &mut Vec::new()),
-                )
+                .adopt(from, into, |_| true, &mut |replacement| {
+                    queue.replace(replacement, &mut Vec::new())
+                })
                 .unwrap();
         }
 
@@ -1587,9 +1530,7 @@ fn an_adopted_record_keeps_its_reply_mode_instruction_as_sent() {
     journal.append_record(from, &row, Vec::new()).unwrap();
     let source = journal.record_snapshot(from, true).unwrap().unwrap();
 
-    journal
-        .adopt(from, into, Duration::from_secs(3600), |_| true, &mut |_| {})
-        .unwrap();
+    journal.adopt(from, into, |_| true, &mut |_| {}).unwrap();
 
     let carried = journal.record_snapshot(into, true).unwrap().unwrap();
     assert_eq!(read_body(&carried, 0), read_body(&source, 0));
@@ -1597,50 +1538,4 @@ fn an_adopted_record_keeps_its_reply_mode_instruction_as_sent() {
         carried.records[0].header.spans[0].field,
         Field::Instruction { .. }
     ));
-}
-
-#[test]
-fn an_adoption_leaves_behind_what_the_sources_seal_cut() {
-    let (_dir, journal) = journal();
-    let (from, into) = ("agent/room-from", "agent/room-into");
-    for (record, ts, at_ms) in [
-        (1, "1700000000.000010", 1_000),
-        (2, "1700000000.000030", 3_000),
-    ] {
-        let mut row = fixture();
-        row.id = RecordId(NonZeroU64::new(record).unwrap());
-        row.at_ms = at_ms;
-        row.room_message = Some(RoomMessage {
-            author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
-            message_id: ts.to_owned(),
-            native_root: ts.to_owned(),
-            others: Vec::new(),
-        });
-        journal.append_record(from, &row, Vec::new()).unwrap();
-    }
-    journal
-        .seal(from, UNIX_EPOCH + Duration::from_secs(2))
-        .unwrap();
-
-    let adopted = journal
-        .adopt(from, into, Duration::from_secs(3600), |_| true, &mut |_| {})
-        .unwrap();
-
-    assert_eq!((adopted.copied, adopted.skipped), (1, 1));
-    let kept = journal
-        .record_snapshot(into, true)
-        .unwrap()
-        .unwrap()
-        .records
-        .iter()
-        .map(|head| {
-            head.header
-                .room_message
-                .as_ref()
-                .unwrap()
-                .message_id
-                .clone()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(kept, ["1700000000.000030"]);
 }
