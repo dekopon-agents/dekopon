@@ -2634,6 +2634,27 @@ async fn a_pooled_room_replays_the_reader_only_for_the_current_thread() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_room_warns_when_the_root_leaves_the_replay_window() {
+    let responses = (0..4).map(|_| mapped("alice", "cli-probe.upper")).collect();
+    let mut room = Lineage::new(MemoryLevel::Thread, responses).await;
+    if let MemoryPolicy::Persistent(window) = &mut room.route.memory {
+        window.limits.max_turns = 1;
+    }
+    room.post(SOURCE, S1, S1, "opening question").await;
+    room.post(SOURCE, S2, S1, "first reply").await;
+    room.post(SOURCE, S3, S1, "second reply").await;
+    room.post(SOURCE, S4, S1, "follow up").await;
+
+    let first = joined(&room.models.prompt(1));
+    assert!(first.contains("opening question"));
+    assert!(!first.contains("Some earlier messages"));
+    let last = joined(&room.models.prompt(3));
+    assert!(!last.contains("opening question"));
+    assert!(last.contains("second reply"));
+    assert!(last.contains("Some earlier messages"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_restart_replays_the_room_gap_without_the_previous_speakers_reader() {
     let directory = temporary();
     let journal = temporary();
