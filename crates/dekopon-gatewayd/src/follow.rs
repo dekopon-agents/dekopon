@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use crate::{
     asset::{AssetSourceRef, PendingAsset, UNNAMED_FILE},
     journal::FollowMarker,
+    session::Invites,
     store::{Change, ConversationKey, DurableStore, FollowRow, StoreFailed},
     transport::{InboundMessage, MessageId},
 };
@@ -25,6 +26,7 @@ use crate::{
 const LAPSE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TICKETS: usize = 1024;
 pub(crate) const LEAVE: &str = "dekopon-provider-follow.leave";
+pub(crate) const STAY: &str = "dekopon-provider-follow.stay";
 
 pub(crate) struct Overheard<'a>(pub &'a InboundMessage);
 
@@ -82,10 +84,6 @@ impl FollowTicket {
             Self::Active { invitation, .. } => Some(invitation),
             Self::Absent | Self::Lapsed => None,
         }
-    }
-
-    pub(crate) fn admits(self, message: &MessageId) -> bool {
-        matches!((self, message), (Self::Active { invitation, .. }, MessageId::Follow(_, accepted)) if invitation == *accepted)
     }
 }
 
@@ -145,6 +143,7 @@ pub(crate) enum FollowError {
     Leaving,
     Absent,
     Clock,
+    Stopped,
 }
 
 impl FollowError {
@@ -155,6 +154,7 @@ impl FollowError {
             Self::Leaving => "leaving",
             Self::Absent => "absent",
             Self::Clock => "clock",
+            Self::Stopped => "stopped",
         }
     }
 }
@@ -185,6 +185,45 @@ pub(crate) struct FollowTable {
     leaving: Mutex<HashMap<String, Leaving>>,
     disk: Mutex<()>,
     next_seq: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Inviter {
+    Agent {
+        expected: Option<u64>,
+        asked_at: Option<tokio::time::Instant>,
+    },
+    Answer {
+        tagged_at: tokio::time::Instant,
+    },
+}
+
+impl Inviter {
+    const fn cause(self) -> Option<&'static str> {
+        match self {
+            Self::Agent { .. } => None,
+            Self::Answer { .. } => Some("answer"),
+        }
+    }
+
+    // A stop ends the follow unless it came before this.
+    const fn since(self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Agent { asked_at, .. } => asked_at,
+            Self::Answer { tagged_at } => Some(tagged_at),
+        }
+    }
+
+    pub(crate) fn refused(self, route: usize, error: FollowError) {
+        dekopon_core::warn_event!(
+            audit.event = "gateway.follow",
+            operation = "refused",
+            cause = self.cause(),
+            route,
+            reason = error.label(),
+            "gateway.follow"
+        );
+    }
 }
 
 #[must_use]
@@ -390,15 +429,45 @@ impl FollowTable {
         }
     }
 
-    pub(crate) fn stay(
+    pub(crate) fn invite(
+        self: &Arc<Self>,
+        key: &str,
+        home: FollowHome,
+        route: usize,
+        by: Inviter,
+    ) -> Result<PendingFollow, FollowError> {
+        let now = SystemTime::now();
+        let operation = match by {
+            Inviter::Answer { .. } if self.ticket(key, now).invitation().is_some() => "refreshed",
+            Inviter::Agent { .. } | Inviter::Answer { .. } => "invited",
+        };
+        let invited = self.stay(key, home, now, route, by);
+        match &invited {
+            Ok(_) => tracing::info!(
+                audit.event = "gateway.follow",
+                operation,
+                cause = by.cause(),
+                route,
+                "gateway.follow"
+            ),
+            Err(error) => by.refused(route, *error),
+        }
+        invited
+    }
+
+    fn stay(
         self: &Arc<Self>,
         key: &str,
         home: FollowHome,
         now: SystemTime,
         route: usize,
-        expected: Option<u64>,
+        by: Inviter,
     ) -> Result<PendingFollow, FollowError> {
         let mut marked = self.mark(now, home)?;
+        let expected = match by {
+            Inviter::Agent { expected, .. } => expected,
+            Inviter::Answer { .. } => None,
+        };
         let leaving = self.leaving.lock();
         if leaving.contains_key(key) {
             return Err(FollowError::Leaving);
@@ -431,6 +500,9 @@ impl FollowTable {
         }
         if let Some(active) = resident.get(key) {
             marked.continues(active);
+        }
+        if let Some(since) = by.since() {
+            marked.since = marked.since.min(since);
         }
         resident.insert(key.to_owned(), marked.clone());
         Ok(PendingFollow {
@@ -620,6 +692,7 @@ pub(crate) struct FollowInvoker<I> {
     admission: Option<u64>,
     leave: Arc<Mutex<Option<LeaveTarget>>>,
     pending: PendingFollows,
+    turn: Option<Invites>,
 }
 
 impl<I> FollowInvoker<I> {
@@ -633,7 +706,13 @@ impl<I> FollowInvoker<I> {
             admission: None,
             leave: Arc::new(Mutex::new("follow.leave", None)),
             pending: Arc::new(Mutex::new("follow.pending", Vec::new())),
+            turn: None,
         }
+    }
+
+    pub(crate) fn in_turn(mut self, turn: Invites) -> Self {
+        self.turn = Some(turn);
+        self
     }
 
     pub(crate) fn with_admission(mut self, invitation: Option<u64>) -> Self {
@@ -786,7 +865,7 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
         secret_use: Option<&dekopon_core::SecretUseProposal>,
         result: CapabilityCallResult,
     ) -> CapabilityCallResult {
-        let stay = capability == "dekopon-provider-follow.stay"
+        let stay = capability == STAY
             && secret_use.is_none()
             && input.as_object().is_some_and(serde_json::Map::is_empty);
         let leave = capability == LEAVE
@@ -808,32 +887,32 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
             )
             && let Some((table, key, home, route)) = &self.ticket
         {
-            match table.stay(
-                key,
-                home.clone(),
-                SystemTime::now(),
-                *route,
-                target.invitation().or(self.admission),
-            ) {
-                Ok(pending) => {
-                    self.pending.lock().push(pending);
-                    tracing::info!(
-                        audit.event = "gateway.follow",
-                        operation = "invited",
-                        route,
-                        "gateway.follow"
-                    )
-                }
+            let expected = target.invitation().or(self.admission);
+            let invite = |asked_at| {
+                let by = Inviter::Agent { expected, asked_at };
+                table.invite(key, home.clone(), *route, by)
+            };
+            let invited = match &self.turn {
+                Some(turn) => turn.stay(*route, invite),
+                None => invite(None),
+            };
+            match invited {
+                Ok(pending) => self.pending.lock().push(pending),
                 Err(error) => {
-                    dekopon_core::warn_event!(
-                        audit.event = "gateway.follow",
-                        operation = "refused",
-                        route,
-                        reason = error.label(),
-                        "gateway.follow"
-                    );
+                    let error = match error {
+                        FollowError::Stopped => {
+                            "not following this chat: after this request somebody here said stop \
+                             or mute, or gave a thumbs-down. The next message that mentions you \
+                             can start a follow again."
+                        }
+                        FollowError::Store
+                        | FollowError::Full
+                        | FollowError::Leaving
+                        | FollowError::Absent
+                        | FollowError::Clock => "follow marker was not persisted",
+                    };
                     return CapabilityCallResult::Failed {
-                        error: "follow marker was not persisted".to_owned(),
+                        error: error.to_owned(),
                         detail: None,
                     };
                 }
@@ -851,7 +930,17 @@ impl FollowTable {
         home: FollowHome,
         now: SystemTime,
     ) -> Result<(), FollowError> {
-        self.stay(key, home, now, 0, None)?.write();
+        self.stay(
+            key,
+            home,
+            now,
+            0,
+            Inviter::Agent {
+                expected: None,
+                asked_at: None,
+            },
+        )?
+        .write();
         Ok(())
     }
 
@@ -1419,11 +1508,7 @@ mod tests {
         table.leave(&key).unwrap();
         assert!(store.restore(now).unwrap().follows.is_empty());
         table.stay_and_write(&key, home(), now).unwrap();
-        assert!(
-            !table
-                .ticket(&key, now)
-                .admits(&MessageId::Follow("old".into(), invitation))
-        );
+        assert_ne!(table.ticket(&key, now).invitation(), Some(invitation));
         seed.persist(
             &key,
             &FollowHome::Retained,
@@ -1541,23 +1626,24 @@ mod tests {
         let now = SystemTime::now();
         let invite = |at| {
             table.stay_and_write(&key, home(), at).unwrap();
-            let FollowTicket::Active { invitation, .. } = table.ticket(&key, at) else {
-                panic!("invite should be active")
-            };
-            MessageId::Follow("message".into(), invitation)
+            table
+                .ticket(&key, at)
+                .invitation()
+                .expect("invite should be active")
         };
+        let current = |at| table.ticket(&key, at).invitation();
         let original = invite(now);
         table.refresh(&key, now, None).unwrap();
-        assert!(table.ticket(&key, now).admits(&original));
+        assert_eq!(current(now), Some(original));
         assert_eq!(invite(now), original);
         table.leave(&key).unwrap();
         let second = invite(now);
-        assert!(!table.ticket(&key, now).admits(&original));
+        assert_ne!(current(now), Some(original));
         let after_lapse = now + LAPSE;
-        assert!(!table.ticket(&key, after_lapse).admits(&second));
+        assert_ne!(current(after_lapse), Some(second));
         let fresh = invite(after_lapse);
-        assert!(!table.ticket(&key, after_lapse).admits(&second));
-        assert!(table.ticket(&key, after_lapse).admits(&fresh));
+        assert_ne!(current(after_lapse), Some(second));
+        assert_eq!(current(after_lapse), Some(fresh));
     }
 
     #[test]
@@ -1666,7 +1752,18 @@ mod tests {
         }
         let fresh = "f".repeat(64);
         let (capture, _guard) = crate::tests::capture_spans();
-        let pending = table.stay(&fresh, home(), now, 0, None).unwrap();
+        let pending = table
+            .stay(
+                &fresh,
+                home(),
+                now,
+                0,
+                Inviter::Agent {
+                    expected: None,
+                    asked_at: None,
+                },
+            )
+            .unwrap();
         let swept = capture.events_where(
             "dekopon_gatewayd",
             &[("audit.event", "gateway.follow"), ("cause", "lapse")],
@@ -1692,8 +1789,30 @@ mod tests {
         let now = SystemTime::now();
         let key = "a".repeat(64);
         lapse(&table, &key, now);
-        let first = table.stay(&"b".repeat(64), home(), now, 0, None).unwrap();
-        let second = table.stay(&key, home(), now, 1, None).unwrap();
+        let first = table
+            .stay(
+                &"b".repeat(64),
+                home(),
+                now,
+                0,
+                Inviter::Agent {
+                    expected: None,
+                    asked_at: None,
+                },
+            )
+            .unwrap();
+        let second = table
+            .stay(
+                &key,
+                home(),
+                now,
+                1,
+                Inviter::Agent {
+                    expected: None,
+                    asked_at: None,
+                },
+            )
+            .unwrap();
         second.write();
         first.write();
         assert!(matches!(
@@ -1726,8 +1845,17 @@ mod tests {
             let (sent, stayed) = std::sync::mpsc::sync_channel(1);
             let (staying, staying_key) = (&table, &key);
             let staying = scope.spawn(move || {
-                sent.send(staying.stay(staying_key, home(), now, 0, None))
-                    .unwrap()
+                sent.send(staying.stay(
+                    staying_key,
+                    home(),
+                    now,
+                    0,
+                    Inviter::Agent {
+                        expected: None,
+                        asked_at: None,
+                    },
+                ))
+                .unwrap()
             });
             let pending = stayed.recv_timeout(Duration::from_secs(2));
             assert!(table.writing_for_test());

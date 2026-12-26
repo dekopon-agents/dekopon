@@ -397,7 +397,6 @@ async fn a_wake_on_the_first_private_reply_joins_the_invited_thread_journal() {
         .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
         .unwrap();
     let wake = next_message(&mut transport).await;
-    assert!(wake.slack_private_follow);
     dispatch(&mut dispatcher, wake).await;
     let rows = journal_records(&journal.path().join(stem).with_extension("jsonl"));
     assert_eq!(rows.len(), 1);

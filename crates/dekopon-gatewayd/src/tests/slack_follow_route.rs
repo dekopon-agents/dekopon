@@ -315,22 +315,10 @@ async fn a_slack_mention_names_the_files_of_the_post_it_takes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a_ticket() {
-    for (experience, ticket, admitted) in [
-        (
-            SlackExperience::Agent,
-            false,
-            &["1700000000.000004", "1700000000.000005"][..],
-        ),
-        (
-            SlackExperience::Agent,
-            true,
-            &[
-                "1700000000.000002",
-                "1700000000.000004",
-                "1700000000.000005",
-            ][..],
-        ),
-        (SlackExperience::Classic, false, &["1700000000.000005"][..]),
+    for (experience, ticket) in [
+        (SlackExperience::Agent, false),
+        (SlackExperience::Agent, true),
+        (SlackExperience::Classic, false),
     ] {
         let fixture = SlackFollowFixture::new().await;
         if ticket {
@@ -388,32 +376,33 @@ async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a
             ownership.claim(owned_follow_claim());
         }
         let mut received = Vec::new();
-        for _ in admitted {
+        for _ in 0..4 {
             received.push(next_message(&mut transport).await);
         }
+        let read: Vec<_> = received
+            .iter()
+            .filter_map(|message| message.message_id.native_id())
+            .collect();
         assert_eq!(
-            received
-                .iter()
-                .map(|message| message.message_id.clone())
-                .collect::<Vec<_>>(),
-            admitted
-                .iter()
-                .map(|ts| MessageId::Native((*ts).to_owned()))
-                .collect::<Vec<_>>(),
-            "{experience:?}, ticket {ticket}"
+            read,
+            [
+                "1700000000.000002",
+                "1700000000.000003",
+                "1700000000.000004",
+                "1700000000.000005",
+            ],
+            "{experience:?}, ticket {ticket}: only what opens no thread is left out"
         );
-        if experience == SlackExperience::Classic {
-            continue;
-        }
-        let owned = received
-            .into_iter()
-            .find(|message| message.message_id == MessageId::Native("1700000000.000004".into()))
-            .expect("owned continuation admitted");
-        assert!(
+        let sentinel = received.pop().unwrap();
+        assert_eq!(sentinel.addressed, Some(true));
+        let owned = received.pop().unwrap();
+        let inherited = experience == SlackExperience::Agent;
+        assert_eq!(
             owned
                 .thread_continuation
                 .as_ref()
-                .is_some_and(|continuation| continuation.inherited)
+                .is_some_and(|continuation| continuation.inherited),
+            inherited
         );
         let (broker, _observed) =
             stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
@@ -421,13 +410,17 @@ async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a
         let driver = Arc::new(RecordingDriver::default());
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
         let mut sessions = tokio::task::JoinSet::new();
+        for unowned in received {
+            gateway.dispatch(&mut sessions, unowned);
+        }
+        assert_eq!(sessions.len(), usize::from(ticket), "{experience:?}");
         gateway.dispatch(&mut sessions, owned);
-        assert_eq!(sessions.len(), 1);
         while let Some(result) = sessions.join_next().await {
             result.expect("owned continuation session completes");
         }
-        assert_eq!(models.requests(), 1);
-        assert_eq!(driver.replies(), ["Edited."]);
+        assert_eq!(models.requests(), usize::from(inherited));
+        let edited: &[&str] = if inherited { &["Edited."] } else { &[] };
+        assert_eq!(driver.replies(), edited, "{experience:?}");
     }
 }
 

@@ -137,7 +137,10 @@ pub(super) fn takes_a_waiting_place(message: &InboundMessage) -> bool {
         | MessageId::QuestionAnswer(_)
         | MessageId::Github(_)
         | MessageId::Subagent { .. } => true,
-        MessageId::Wake { .. } | MessageId::Job { .. } | MessageId::Follow(..) => false,
+        MessageId::Wake { .. }
+        | MessageId::Job { .. }
+        | MessageId::Follow(..)
+        | MessageId::Untagged(_) => false,
     }
 }
 
@@ -150,7 +153,8 @@ pub(super) fn refused_when_full(message: &InboundMessage) -> bool {
         | MessageId::Github(_)
         | MessageId::Wake { .. }
         | MessageId::Job { .. }
-        | MessageId::Follow(..) => false,
+        | MessageId::Follow(..)
+        | MessageId::Untagged(_) => false,
     }
 }
 
@@ -178,6 +182,16 @@ impl Line {
 
     pub(super) fn waits_on(&self, key: &AdmissionKey) -> bool {
         self.threads().any(|thread| thread.key == *key)
+    }
+
+    // Whoever takes a turn or a request out of a chat calls this: what waited only for it goes too.
+    pub(super) fn tidy(&self, holders: &mut BTreeMap<AdmissionKey, Holder>, key: &AdmissionKey) {
+        if let Some(Holder::Session(mailbox)) = holders.get_mut(key) {
+            mailbox.drop_undecided();
+            if mailbox.spent() && !self.waits_on(key) {
+                holders.remove(key);
+            }
+        }
     }
 
     fn threads(&self) -> impl Iterator<Item = &Thread> {
@@ -283,9 +297,7 @@ impl Line {
             return Some((waiter.call, Vec::new()));
         };
         let entries = mailbox.take_thread(&thread);
-        if mailbox.spent() && !self.waits_on(&thread.key) {
-            holders.remove(&thread.key);
-        }
+        self.tidy(holders, &thread.key);
         Some((waiter.call, entries))
     }
 }
@@ -439,7 +451,7 @@ impl SessionGate {
             span: tracing::Span::none(),
             sign: match Attendance::of(&entry.message) {
                 Attendance::Person => SignInputs::of(&entry.route, &entry.message).map(Box::new),
-                Attendance::Followed | Attendance::Unattended => None,
+                Attendance::Followed | Attendance::Undecided | Attendance::Unattended => None,
             },
         })
     }

@@ -191,7 +191,6 @@ impl Chat {
 
     async fn hear(&mut self) -> InboundMessage {
         let message = next_message(&mut self.transport).await;
-        self.gateway.dispatch_group_stop(&mut self.stops, &message);
         self.gateway.dispatch(&mut self.sessions, message.clone());
         message
     }
@@ -355,9 +354,10 @@ async fn the_askers_reply_in_a_followed_private_thread_is_their_own_request() {
     assert!(matches!(own.message_id, MessageId::Native(_)), "{own:?}");
     chat.settle().await;
     assert_eq!(chat.driver.replies(), ["409.", "412 then."]);
-    for _ in 0..2 {
-        let line = next_message(&mut chat.transport).await;
-        assert!(matches!(line.message_id, MessageId::Follow(..)), "{line:?}");
+    let _held = chat.take_every_place();
+    for waiting in 1..=2 {
+        chat.hear().await;
+        assert_eq!(chat.waiting(), waiting);
     }
 }
 
@@ -1153,8 +1153,10 @@ async fn leaving_from_a_buttons_answer_ends_what_made_it_the_askers_thread() {
         chat.gateway.dispatch(&mut chat.sessions, pressed.clone());
         chat.settle().await;
         assert_eq!(chat.ticket(&pressed), FollowTicket::Absent, "{place:?}");
-        let next = chat.hear().await;
-        assert!(next.text.contains("one more?"), "{place:?}: {}", next.text);
+        chat.hear().await;
+        chat.after(QUIET).await;
+        assert_eq!(chat.driver.replies(), ["409.", "Bye."], "{place:?}");
+        chat.hear().await;
         chat.settle().await;
         assert_eq!(chat.driver.replies(), ["409.", "Bye.", "Back."]);
     }
