@@ -64,7 +64,8 @@ use crate::{
     metering::{ChatProviderGovernor, Reports},
     progress::{
         AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ShownSign, StopCause,
-        Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, stopped_partway,
+        Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, UnsentFiles, Visibility, WaitingSign,
+        stopped_partway,
     },
     routes::{BoundRoute, RoutingTable},
     settings::{Overrides, Owner, PrivateThread, ThreadTurn},
@@ -5695,11 +5696,10 @@ async fn session_turn(
                             .get(&key)
                             .map(|notice| notice.told_to(&journal_access));
                         answer.or_else(|| {
-                            // Only Slack says which files may have arrived; a file another service
-                            // took without answering is still called failed.
-                            let files = slack_turn
-                                .then(|| runner.assets.undelivered_files(&journal_access))?;
-                            files.map(PreviousTurn::UndeliveredFiles)
+                            runner
+                                .assets
+                                .undelivered_files(&journal_access)
+                                .map(PreviousTurn::UndeliveredFiles)
                         })
                     },
                     access: journal_access,
@@ -6024,18 +6024,21 @@ async fn session_turn(
     };
     let delivery = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
     // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
-    if (answered || asked.is_some())
-        && let Delivery::Undelivered { answer, .. } = &delivery
-    {
-        let notice = match asked {
-            Some(question) => PendingNotice::question(answer, &question, asked_in),
-            None => PendingNotice::of(answer.notice()),
-        };
-        runner.pending_notices.lock().insert(key.clone(), notice);
-    }
-    if answered && let Delivery::Stopped { confirmed } = &delivery {
-        let by = cancellation.source().unwrap_or(CancelSource::Operator);
-        let notice = PendingNotice::of(stopped_partway(by, *confirmed));
+    let notice = match &delivery {
+        Delivery::Undelivered { answer, .. } => match asked {
+            Some(question) => Some(PendingNotice::question(answer, &question, asked_in)),
+            None => answered.then(|| PendingNotice::of(answer.notice())),
+        },
+        Delivery::Stopped { confirmed } => answered.then(|| {
+            let by = cancellation.source().unwrap_or(CancelSource::Operator);
+            PendingNotice::of(stopped_partway(by, *confirmed))
+        }),
+        Delivery::Delivered
+        | Delivery::MissingAttachments(_)
+        | Delivery::UnconfirmedAttachments
+        | Delivery::NotDelivered => None,
+    };
+    if let Some(notice) = notice {
         runner.pending_notices.lock().insert(key.clone(), notice);
     }
     let delivered = delivery.accepted();
@@ -6044,7 +6047,8 @@ async fn session_turn(
         reply_delivered(completed_outcome);
     }
     let accepted = progress.accepted_text();
-    let interrupted = only_confirmed_text(&delivery, answered, text_answer);
+    // The conversation keeps only the answer text the transport confirmed.
+    let interrupted = !delivered && (answered || text_answer);
     let posts = progress.posted_text();
     let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
     let captured = if interrupted {
@@ -6079,8 +6083,8 @@ async fn session_turn(
         (Ok(_), Delivery::MissingAttachments(failed))
         | (
             Ok(_),
-            Delivery::Partial {
-                failed_attachments: failed,
+            Delivery::Undelivered {
+                files: UnsentFiles::Only(failed),
                 ..
             },
         ) => AssetDeliveryDisposition::Partial { failed },
@@ -6088,7 +6092,7 @@ async fn session_turn(
             Ok(_),
             Delivery::UnconfirmedAttachments
             | Delivery::Undelivered {
-                files: PostFate::Unconfirmed,
+                files: UnsentFiles::All(PostFate::Unconfirmed),
                 ..
             },
         ) => AssetDeliveryDisposition::Unconfirmed,
@@ -6096,10 +6100,9 @@ async fn session_turn(
             Ok(_),
             Delivery::Stopped { .. }
             | Delivery::Undelivered {
-                files: PostFate::Refused,
+                files: UnsentFiles::All(PostFate::Refused),
                 ..
             }
-            | Delivery::Failed { .. }
             | Delivery::NotDelivered,
         ) => AssetDeliveryDisposition::Failed,
         (Err(_), _) => AssetDeliveryDisposition::Abandoned,
@@ -6367,18 +6370,6 @@ fn limit_notice(limit: &Limit) -> PreviousTurn {
 fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause) -> Terminal {
     remember(runner, key, cause.notice());
     Terminal::Stopped(cause)
-}
-
-// Whether the conversation keeps only the answer text the transport confirmed: a text answer that
-// didn't all land, or an answer with images that was stopped or whose text didn't land.
-fn only_confirmed_text(delivery: &Delivery, answered: bool, text_answer: bool) -> bool {
-    !delivery.accepted()
-        && (text_answer
-            || (answered
-                && matches!(
-                    delivery,
-                    Delivery::Undelivered { .. } | Delivery::Stopped { .. }
-                )))
 }
 
 fn stopped_record(
@@ -6887,7 +6878,7 @@ async fn post(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str
     let result = driver
         .reply(&message.reply, OutboundReply::text(bound_outbound(text)))
         .await;
-    Delivery::of(result)
+    Delivery::of(result, message.reply.service())
 }
 
 async fn post_failure(
@@ -6977,37 +6968,6 @@ impl SessionError {
             | Self::ModelCredential(_)
             | Self::Prompt(_) => Default::default(),
         }
-    }
-}
-
-#[cfg(test)]
-mod answer_record_tests {
-    use super::only_confirmed_text;
-    use crate::{
-        progress::{Delivery, UndeliveredAnswer},
-        transport::PostFate,
-    };
-
-    #[test]
-    fn an_image_answer_whose_text_may_not_have_landed_keeps_only_confirmed_text() {
-        let lost = Delivery::Undelivered {
-            confirmed: 0,
-            cause: "deadline",
-            answer: UndeliveredAnswer {
-                fate: PostFate::Unconfirmed,
-                rest: false,
-                said: "deadline".to_owned(),
-            },
-            files: PostFate::Refused,
-        };
-        assert!(only_confirmed_text(&lost, true, false));
-        assert!(only_confirmed_text(&lost, true, true));
-        assert!(
-            !only_confirmed_text(&lost, false, false),
-            "a failure line is no answer"
-        );
-        assert!(!only_confirmed_text(&Delivery::Delivered, true, false));
-        assert!(!only_confirmed_text(&Delivery::Delivered, true, true));
     }
 }
 

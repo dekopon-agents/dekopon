@@ -4,7 +4,7 @@ use dekopon_agent::{BudgetLimit, CancelSource, CancelVia};
 use dekopon_model::error::{FailureClass, InferenceError, InferenceErrorKind, TransportFailure};
 use dekopon_model_auth::chatgpt::ChatGptError;
 
-use crate::transport::PostFate;
+use crate::transport::{PostFate, TransportError};
 
 use crate::session::{
     EMPTY_ANSWER_REPLY, FAILURE_REPLY, MAX_STEPS_REPLY, MODEL_AUTHENTICATION_REPLY,
@@ -35,8 +35,8 @@ pub(crate) use footer::Footer;
 pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
 pub(crate) use policy::{
     AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ProgressShown,
-    Shown as ShownSign, SignInputs, Terminal, Visibility, WaitingSign, bounded, live_text,
-    session_status_renewal, shows_card,
+    Shown as ShownSign, SignInputs, Terminal, UnsentFiles, Visibility, WaitingSign, bounded,
+    live_text, session_status_renewal, shows_card,
 };
 pub(crate) use template::{
     FooterTemplate, FooterTemplates, TemplateSlot, TemplateView, takes_template,
@@ -121,10 +121,22 @@ pub(crate) struct UndeliveredAnswer {
 }
 
 impl UndeliveredAnswer {
-    // Slack's code when it gave one, from the documented list or as its length, else the cause.
-    pub(crate) fn said(source: &crate::transport::TransportError) -> String {
-        if let crate::transport::TransportError::Service { code } = source {
-            format!("Slack said {}", code.logged())
+    // The service's code when it gave one, from the documented list or as its length, else the
+    // cause.
+    pub(crate) fn said(source: &TransportError, service: &str) -> String {
+        if let TransportError::Service { code } = source {
+            format!("{service} said {}", code.logged())
+        } else if let TransportError::ReplyRefused {
+            status,
+            service_code,
+        } = source
+        {
+            match service_code {
+                Some(code) => format!("{service} said {code}"),
+                None => format!("{service} said http-{status}"),
+            }
+        } else if let TransportError::MediaUpload(source) = source {
+            Self::said(source, service)
         } else {
             source.category().to_owned()
         }

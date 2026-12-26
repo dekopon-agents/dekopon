@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::transport::{TextUnit, split_message};
+use crate::transport::{Chunk, TextUnit, split_answer};
 
 #[derive(Clone, Debug)]
 pub(crate) enum Footer {
@@ -33,19 +33,22 @@ impl Footer {
         suffix: Option<&str>,
         max: usize,
         unit: TextUnit,
-    ) -> Vec<String> {
+    ) -> Vec<Chunk> {
         let mut chunks = if text.trim().is_empty() && suffix.is_some() {
             Vec::new()
         } else {
-            split_message(text, max, unit)
+            split_answer(text, max, unit)
         };
         if let Some(suffix) = suffix {
             if let Some(last) = chunks.last_mut()
-                && let Some(caption) = Self::caption(last, suffix, max, unit)
+                && let Some(caption) = Self::caption(&last.text, suffix, max, unit)
             {
-                *last = caption;
+                last.text = caption;
             } else {
-                chunks.push(suffix.to_owned());
+                chunks.push(Chunk {
+                    text: suffix.to_owned(),
+                    confirms: text.len(),
+                });
             }
         }
         chunks
@@ -86,11 +89,16 @@ mod tests {
     #[test]
     fn a_footer_stays_whole_after_the_last_service_sized_answer_chunk() {
         let suffix = "-# model · 1 step · 7 s";
-        let chunks = Footer::chunks(&"😀".repeat(20), Some(suffix), 40, TextUnit::Utf16);
-        assert_eq!(chunks, ["😀".repeat(20), suffix.to_owned()]);
+        let texts = |text: &str| {
+            Footer::chunks(text, Some(suffix), 40, TextUnit::Utf16)
+                .into_iter()
+                .map(|chunk| chunk.text)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            Footer::chunks("", Some(suffix), 40, TextUnit::Utf16),
-            [suffix]
+            texts(&"😀".repeat(20)),
+            ["😀".repeat(20), suffix.to_owned()]
         );
+        assert_eq!(texts(""), [suffix]);
     }
 }

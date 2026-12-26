@@ -872,6 +872,7 @@ fn broker_back(
 #[derive(Default)]
 struct Chat {
     refusals: AtomicUsize,
+    losses: AtomicUsize,
     posted: Mutex<Vec<String>>,
 }
 
@@ -899,6 +900,13 @@ impl ChatDriver for Chat {
             .is_ok()
         {
             return Err(TransportError::Closed);
+        }
+        if self
+            .losses
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+            .is_ok()
+        {
+            return Err(TransportError::Response);
         }
         self.posted.lock().push(reply.text);
         Ok(())
@@ -1396,6 +1404,22 @@ async fn a_channel_reminder_whose_work_went_unreported_says_so_under_its_note() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_whose_answer_may_have_arrived_is_not_offered_again() {
+    let directory = temporary();
+    let broker = broker_back(directory.path(), Vec::new());
+    let models = ModelScript::new([answer("call mom now"), answer("twice")]);
+    let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+    room.chat.losses.store(1, Ordering::SeqCst);
+    once(&room.store, anchor(), "call mom", Room::past());
+    let serving = room.serve().await;
+    room.posted_once_and_settled(&["I may not have delivered my answer."])
+        .await;
+    assert_eq!(models.requests(), 1);
+    assert!(wakes::stored_wakes(&room.store).is_empty());
+    serving.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_note_still_owed_is_not_posted_once_the_broker_denies_the_reminder() {
     let directory = temporary();
     let scripted = [
@@ -1409,7 +1433,8 @@ async fn a_note_still_owed_is_not_posted_once_the_broker_denies_the_reminder() {
     let broker = broker_back(directory.path(), scripted.into());
     let models = ModelScript::new([answer("done"), answer("twice")]);
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
-    room.chat.refusals.store(1, Ordering::SeqCst);
+    // The answer and the line about it.
+    room.chat.refusals.store(2, Ordering::SeqCst);
     once(&room.store, channel_anchor(), "standup", Room::past());
     let serving = room.serve().await;
     room.until(|| wakes::stored_wakes(&room.store).is_empty())
