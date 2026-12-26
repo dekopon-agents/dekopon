@@ -1050,8 +1050,8 @@ impl Room {
         table
             .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
             .unwrap();
-        let invitation = table.ticket(&key, SystemTime::now()).invitation().unwrap();
-        inbound.message_id = MessageId::Follow("1700000000.000001".into(), invitation);
+        inbound.slack_private_follow = false;
+        inbound.received_at = tokio::time::Instant::now();
         inbound
     }
 
@@ -2155,6 +2155,7 @@ async fn a_followed_turn_at_work_when_the_gateway_stops_is_told_in_a_group_and_k
         next.text = "go on".to_owned();
         next.slack_room_text = Some(crate::transport::SlackRoomText::Authored("go on".into()));
         next.addressed = Some(true);
+        next.slack_private_follow = kind == ConversationKind::Thread;
         let serving = room.serve().await;
         serving.send(next).await;
         room.posted_once_and_settled(&["it is green"]).await;

@@ -40,6 +40,8 @@ pub(crate) struct Deferred {
     pub pins: Vec<(TurnId, PinLine)>,
     pub choice: Option<(TurnId, ChoiceLine)>,
     pub record: Option<PostReply>,
+    // The turn as a thread's shared history keeps it, when its follow makes the thread a room.
+    pub opening: Option<CapturedTurn>,
     pub memories: Option<String>,
 }
 
@@ -163,6 +165,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
         pins,
         choice,
         record,
+        opening: _,
         memories: _,
     } = deferred;
     if record.is_none() {

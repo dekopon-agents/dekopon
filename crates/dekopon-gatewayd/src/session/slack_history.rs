@@ -12,6 +12,19 @@ fn opens_private_room(route: &BoundRoute, message: &InboundMessage, deferred: &D
         && route.stores_memory()
 }
 
+pub(super) fn opening_post(
+    route: &BoundRoute,
+    message: &InboundMessage,
+    participant: Option<&SessionParticipant>,
+    deferred: &Deferred,
+) -> Option<(String, String)> {
+    if !opens_private_room(route, message, deferred) {
+        return None;
+    }
+    let text = attributed_prompt(Some(participant?), message.slack_authored()?);
+    Some((source(message)?.message_id, text))
+}
+
 pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
     let message_id = message.message_id.room_id()?;
     Some(RoomMessage {
@@ -39,9 +52,10 @@ pub(super) async fn record_refusal(
         key,
         message,
         participant,
-        others: &[],
+        posts: &Posts::default(),
     };
-    record_message(runner, route, room, &Previews::default(), None, None).await;
+    let said = Said::Posts { memories: None };
+    record_message(runner, route, room, &Previews::default(), said, None).await;
 }
 
 #[derive(Clone, Copy)]
@@ -49,7 +63,45 @@ pub(super) struct Room<'a> {
     pub(super) key: &'a ConversationKey,
     pub(super) message: &'a InboundMessage,
     pub(super) participant: Option<&'a SessionParticipant>,
-    pub(super) others: &'a [String],
+    pub(super) posts: &'a Posts,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Posts {
+    pub(super) before_the_lead: Vec<(String, String)>,
+    pub(super) after_the_lead: Vec<(String, String)>,
+}
+
+impl Posts {
+    pub(super) fn ids(&self) -> Vec<String> {
+        self.before_the_lead
+            .iter()
+            .chain(&self.after_the_lead)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn around(
+        &self,
+        (lead, text): (&str, String),
+        memories: Option<&str>,
+        previews: &Previews,
+        cap: usize,
+    ) -> Vec<Item> {
+        let keep = |(id, text): &(String, String)| previews.keep(id, text.clone(), cap);
+        let mut said = self
+            .before_the_lead
+            .iter()
+            .map(keep)
+            .chain([previews.keep(lead, text, cap)])
+            .chain(memories.map(|memories| Kept::new(memories, cap)))
+            .chain(self.after_the_lead.iter().map(keep));
+        said.next()
+            .map(Item::User)
+            .into_iter()
+            .chain(said.map(Item::Steer))
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -94,25 +146,36 @@ impl Previews {
     pub(super) fn retain_authored(
         &self,
         captured: &mut CapturedTurn,
-        opening: Vec<(String, String)>,
+        opening: Vec<Option<(String, String)>>,
         cap: usize,
         steers: &mut [TakenSteer],
         memories: Option<&str>,
     ) {
-        let asked = opening.len();
+        let asked = opening.iter().flatten().count();
         let mut opening = opening.into_iter();
         let mut steers = steers.iter_mut();
+        let mut led = false;
         captured.original.retain_mut(|item| {
             match item {
                 Item::User(_) => {
-                    let Some((id, text)) = opening.next() else {
+                    let Some(Some((id, text))) = opening.next() else {
                         return false;
                     };
                     *item = Item::User(self.keep(&id, text, cap));
+                    led = true;
                 }
                 Item::Steer(_) => {
-                    if let Some((id, text)) = opening.next() {
-                        *item = Item::Steer(self.keep(&id, text, cap));
+                    if let Some(lead) = opening.next() {
+                        let Some((id, text)) = lead else {
+                            return false;
+                        };
+                        let kept = self.keep(&id, text, cap);
+                        *item = if led {
+                            Item::Steer(kept)
+                        } else {
+                            Item::User(kept)
+                        };
+                        led = true;
                         return true;
                     }
                     let (id, text) = match steers.next() {
@@ -126,7 +189,7 @@ impl Previews {
                             };
                             kept
                         }
-                        None => return false,
+                        Some(TakenSteer::Joined) | None => return false,
                     };
                     *item = Item::Steer(self.keep(&id, text, cap));
                 }
@@ -165,13 +228,19 @@ pub(super) async fn keep_reply(
 ) {
     if opens_private_room(route, room.message, deferred) && room.participant.is_some() {
         // A follow this turn started makes the thread a room, whose journal never saw this turn.
-        let memories = deferred.memories.as_deref();
-        record_message(runner, route, room, previews, memories, reply).await;
+        let said = match deferred.opening.take() {
+            Some(turn) => Said::Turn(turn),
+            None => Said::Posts {
+                memories: deferred.memories.as_deref(),
+            },
+        };
+        record_message(runner, route, room, previews, said, reply).await;
         return;
     }
-    let Some(reply) = reply else {
+    // A notice that is offered again would be taken for a duplicate of its own record.
+    if reply.is_none() && room.message.message_id.is_reoffered() {
         return;
-    };
+    }
     match deferred.record.as_mut() {
         Some(PostReply {
             room_message: Some(_),
@@ -180,7 +249,7 @@ pub(super) async fn keep_reply(
         }) => {
             captured
                 .original
-                .push(Item::Assistant(Kept::new(reply, capture_cap(route))));
+                .extend(reply.map(|reply| Item::Assistant(Kept::new(reply, capture_cap(route)))));
         }
         Some(_) => {}
         None if enabled(route, room.message) && room.participant.is_some() => {
@@ -194,8 +263,10 @@ pub(super) async fn keep_reply(
                     class: dekopon_core::TaskOutcome::from(error).category()
                 );
             }
-            let memories = deferred.memories.as_deref();
-            record_message(runner, route, room, previews, memories, Some(reply)).await;
+            let said = Said::Posts {
+                memories: deferred.memories.as_deref(),
+            };
+            record_message(runner, route, room, previews, said, reply).await;
         }
         None => {}
     }
@@ -210,19 +281,24 @@ fn capture_cap(route: &BoundRoute) -> usize {
         })
 }
 
+enum Said<'a> {
+    Turn(CapturedTurn),
+    Posts { memories: Option<&'a str> },
+}
+
 async fn record_message(
     runner: &SessionRunner,
     route: &BoundRoute,
     room: Room<'_>,
     previews: &Previews,
-    memories: Option<&str>,
+    said: Said<'_>,
     delivered_reply: Option<&str>,
 ) {
     let Room {
         key,
         message,
         participant,
-        others,
+        posts,
     } = room;
     let (Some(journal), Some(window), Some(source)) = (
         runner.journal.clone(),
@@ -232,7 +308,7 @@ async fn record_message(
         return;
     };
     let source = RoomMessage {
-        others: others.to_vec(),
+        others: posts.ids(),
         ..source
     };
     let text = match participant {
@@ -249,10 +325,16 @@ async fn record_message(
         .slack_room(route.session_thread(&message.conversation))
         .journal_stem();
     let cap = capture_cap(route);
-    let model = route_model_key(&route.model);
-    let mut original = vec![Item::User(previews.keep(&source.message_id, text, cap))];
-    original.extend(memories.map(|memories| Item::Steer(Kept::new(memories, cap))));
-    original.extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
+    let mut captured = match said {
+        Said::Turn(turn) => turn,
+        Said::Posts { memories } => CapturedTurn {
+            model: route_model_key(&route.model),
+            original: posts.around((&source.message_id, text), memories, previews, cap),
+        },
+    };
+    captured
+        .original
+        .extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
     enum Failure {
         Recall(journal::RecallFailure),
         Append(journal::AppendError),
@@ -273,7 +355,7 @@ async fn record_message(
                 &journal::Entry {
                     at,
                     grant: &GrantDigest::of(&[]),
-                    captured: &CapturedTurn { model, original },
+                    captured: &captured,
                     room_message: Some(source),
                     plan: None,
                     attachments: Default::default(),
@@ -667,6 +749,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn posts_are_kept_in_the_order_they_were_heard_around_the_lead() {
+        let kept = |text: &str| Kept::new(text, 1_024);
+        let post = |text: &str| (text.to_owned(), text.to_owned());
+        let posts = Posts {
+            before_the_lead: vec![post("1"), post("2")],
+            after_the_lead: vec![post("4")],
+        };
+        assert_eq!(
+            posts.around(
+                ("3", "3".to_owned()),
+                Some("listing"),
+                &Previews::default(),
+                1_024
+            ),
+            [
+                Item::User(kept("1")),
+                Item::Steer(kept("2")),
+                Item::Steer(kept("3")),
+                Item::Steer(kept("listing")),
+                Item::Steer(kept("4")),
+            ]
+        );
+        assert_eq!(posts.ids(), ["1", "2", "4"]);
+    }
+
+    #[test]
     fn a_listing_follows_the_message_it_was_shown_with() {
         let kept = |text: &str| Kept::new(text, 1_024);
         let mut captured = CapturedTurn {
@@ -684,8 +792,8 @@ mod tests {
         Previews::default().retain_authored(
             &mut captured,
             vec![
-                ("1".to_owned(), "overheard".to_owned()),
-                ("2".to_owned(), "asked".to_owned()),
+                Some(("1".to_owned(), "overheard".to_owned())),
+                Some(("2".to_owned(), "asked".to_owned())),
             ],
             1_024,
             &mut [TakenSteer::Notice],

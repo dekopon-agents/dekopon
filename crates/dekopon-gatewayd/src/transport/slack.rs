@@ -113,22 +113,6 @@ fn slack_message_identity<'a>(
     ))
 }
 
-fn group_message_id(
-    ts: &str,
-    addressed: bool,
-    stop: bool,
-    observed: Option<u64>,
-    current: crate::follow::FollowTicket,
-) -> Option<MessageId> {
-    if let Some(id) = observed.filter(|id| Some(*id) == current.invitation())
-        && (!addressed || stop)
-    {
-        return Some(MessageId::Follow(ts.to_owned(), id));
-    }
-    // A stop can still cancel the speaker's own explicitly addressed work.
-    (addressed || stop).then(|| MessageId::Native(ts.to_owned()))
-}
-
 struct Receipt {
     trace: Option<dekopon_telemetry::TraceContextParts>,
     observation: Observation,
@@ -137,8 +121,6 @@ struct Receipt {
 #[derive(Clone)]
 struct Observation {
     received_at: tokio::time::Instant,
-    invitation: Option<u64>,
-    thread_invitation: Option<u64>,
     invitations: Arc<[u64]>,
 }
 
@@ -471,8 +453,6 @@ impl SlackTransport {
             }
             return Some(first.observation.clone());
         }
-        let invitation = self.group_invitation_at_receipt(team, event);
-        let thread_invitation = self.thread_invitation_at_receipt(team, event);
         let invitations = if event["type"].as_str() == Some("reaction_added") {
             self.generation
                 .as_ref()
@@ -485,8 +465,6 @@ impl SlackTransport {
         };
         let observation = Observation {
             received_at: tokio::time::Instant::now(),
-            invitation,
-            thread_invitation,
             invitations,
         };
         self.receipts.insert(
@@ -499,73 +477,10 @@ impl SlackTransport {
         Some(observation)
     }
 
-    fn thread_invitation_at_receipt(&self, team: Option<&str>, event: &Value) -> Option<u64> {
-        if matches!(
-            event["channel_type"].as_str(),
-            Some("im" | "mpim" | "channel")
-        ) {
-            return None;
-        }
-        let team = team.or(self.team_id.as_deref())?;
-        let channel = event["channel"].as_str()?;
-        let thread = event["thread_ts"].as_str()?;
-        let room = Conversation {
-            kind: ConversationKind::Thread,
-            container: Some(team.to_ascii_lowercase()),
-            id: channel.to_ascii_lowercase(),
-            thread: Some(thread.to_owned()),
-        };
-        let generation = self.generation.as_ref()?;
-        let table = generation.follow_table()?;
-        let active = generation.load();
-        let route = active.routes.follow_routes(&self.name, &room).next()?;
-        table
-            .ticket(&route.follow_key(&room), SystemTime::now())
-            .invitation()
-    }
-
-    fn group_invitation_at_receipt(&self, team: Option<&str>, event: &Value) -> Option<u64> {
-        let generation = self.generation.as_ref()?;
-        let table = generation.follow_table()?;
-        if matches!(event["channel_type"].as_str(), Some("im" | "channel")) {
-            return None;
-        }
-        let channel = event["channel"].as_str()?;
-        // This candidate only identifies an existing invitation. Slack must still verify the room kind.
-        let private_thread = event["channel_type"].as_str() == Some("group")
-            || self.channel_kinds.get(&format!("{}:{channel}", team?))
-                == Some(&SlackChannelKind::PrivateChannel);
-        let thread = if private_thread {
-            Some(event["thread_ts"].as_str()?.to_owned())
-        } else {
-            None
-        };
-        let room = Conversation {
-            kind: if private_thread {
-                ConversationKind::Thread
-            } else {
-                ConversationKind::GroupDirectMessage
-            },
-            container: Some(team.or(self.team_id.as_deref())?.to_ascii_lowercase()),
-            id: channel.to_ascii_lowercase(),
-            thread,
-        };
-        let active = generation.load();
-        let route = active.routes.follow_routes(&self.name, &room).next()?;
-        table
-            .ticket(&route.follow_key(&room), SystemTime::now())
-            .invitation()
-    }
-
     #[cfg(test)]
     async fn accept(&mut self, frame: &Value, received: &Span) -> Result<(), TransportError> {
-        let payload = &frame["payload"];
-        let event = &payload["event"];
-        let team = payload["team_id"].as_str().or(self.team_id.as_deref());
         let observed = Some(Observation {
             received_at: tokio::time::Instant::now(),
-            invitation: self.group_invitation_at_receipt(team, event),
-            thread_invitation: self.thread_invitation_at_receipt(team, event),
             invitations: self
                 .generation
                 .as_ref()
@@ -586,8 +501,6 @@ impl SlackTransport {
     ) -> Result<Option<InboundMessage>, TransportError> {
         let observed = Some(Observation {
             received_at: tokio::time::Instant::now(),
-            invitation: self.group_invitation_at_receipt(Some(team), event),
-            thread_invitation: self.thread_invitation_at_receipt(Some(team), event),
             invitations: Arc::default(),
         });
         self.routable_observed(team, event, received, observed)
@@ -715,20 +628,22 @@ impl SlackTransport {
             thread: Some(root.unwrap_or(ts).to_owned()),
         };
         let active = generation.load();
-        let Some(invitation) = active
+        let Some(route) = active
             .routes
             .follow_routes(&self.name, &conversation)
-            .find_map(|route| self.follow_ticket(route, &conversation).invitation())
+            .next()
         else {
             return Ok(());
         };
-        // The first receipt decides, so a redelivered thumbs down cannot end a newer invitation.
-        if !observed
-            .as_ref()
-            .is_some_and(|first| first.invitations.contains(&invitation))
-        {
+        let Some(first) = observed else {
             return Ok(());
-        }
+        };
+        // The first receipt decides, so a redelivered thumbs down cannot end a newer invitation.
+        let invitation = generation
+            .follow_table()
+            .map(|table| table.ticket(&route.follow_key(&conversation), SystemTime::now()))
+            .and_then(crate::follow::FollowTicket::invitation)
+            .filter(|invitation| first.invitations.contains(invitation));
         if !self.human_reactor(user).await {
             return Ok(());
         }
@@ -740,22 +655,10 @@ impl SlackTransport {
             transport: self.name.clone(),
             conversation,
             invitation,
+            received_at: first.received_at,
             received: received.clone(),
         });
         Ok(())
-    }
-
-    fn follow_ticket(
-        &self,
-        route: &crate::routes::BoundRoute,
-        conversation: &Conversation,
-    ) -> crate::follow::FollowTicket {
-        self.generation
-            .as_ref()
-            .and_then(crate::gateway::CurrentGeneration::follow_table)
-            .map_or(crate::follow::FollowTicket::Absent, |table| {
-                table.ticket(&route.follow_key(conversation), SystemTime::now())
-            })
     }
 
     #[expect(
@@ -848,18 +751,7 @@ impl SlackTransport {
                 .follow_routes(&self.name, &conversation)
                 .next()
         });
-        let ticket = follow_route.map_or(crate::follow::FollowTicket::Absent, |route| {
-            self.follow_ticket(route, &conversation)
-        });
-        let followed = ticket != crate::follow::FollowTicket::Absent;
-        let private_thread =
-            posted_in == SlackChannelKind::PrivateChannel && kind == ConversationKind::Thread;
-        let previous_private_invitation = private_thread
-            && observed
-                .as_ref()
-                .is_some_and(|receipt| receipt.thread_invitation.is_some());
         let projection = project_message(event, top_text);
-        let mut message_id = MessageId::Native(ts.to_owned());
         // Use the original receipt so a redelivered stop cannot cancel newer work.
         let received_at = follow_route
             .and(observed.as_ref())
@@ -893,69 +785,34 @@ impl SlackTransport {
                     .stop_cause(Some(&self.identity), &projection.control, false)
                     .is_some()
             });
-        let thread_continuation = match (kind != ConversationKind::DirectMessage, self.experience) {
-            (true, _)
-                if (kind == ConversationKind::GroupDirectMessage
-                    || (private_thread && (followed || previous_private_invitation)))
-                    && follow_route.is_some() =>
-            {
-                let stop = generation.as_ref().is_some_and(|active| {
-                    active
-                        .stop_cause(Some(&self.identity), &projection.control, true)
-                        .is_some()
-                });
-                let observed = observed.as_ref().and_then(|o| {
-                    if posted_in == SlackChannelKind::PrivateChannel {
-                        o.thread_invitation
-                    } else {
-                        o.invitation
-                    }
-                });
-                let continuation = continuation.filter(|_| private_thread);
-                let own_request = !stop
-                    && continuation
-                        .as_ref()
-                        .is_some_and(|continuation| continuation.inherited);
-                if !own_request {
-                    let Some(id) =
-                        group_message_id(ts, explicitly_addressed, stop, observed, ticket)
-                    else {
-                        return Ok(None);
-                    };
-                    message_id = id;
-                }
-                continuation
-            }
-            (true, SlackExperience::Agent) => {
-                addressed = mentions_agent;
-                let inherited = continuation
-                    .as_ref()
-                    .is_some_and(|continuation| continuation.inherited);
-                if !addressed && !inherited && !followed && !ambient && !stop {
-                    return Ok(None);
-                }
-                continuation
-            }
-            (true, SlackExperience::Classic)
-                if !explicitly_addressed && !followed && !ambient && !stop =>
-            {
+        // The chat's queue decides whether anybody listens to an untagged line there.
+        let followable = follow_route.is_some()
+            && match kind {
+                ConversationKind::Thread | ConversationKind::GroupDirectMessage => true,
+                ConversationKind::Channel | ConversationKind::DirectMessage => false,
+            };
+        // Nobody owns a thread of a group direct message that a route can follow.
+        let thread_continuation = continuation
+            .filter(|_| kind != ConversationKind::GroupDirectMessage || follow_route.is_none());
+        if kind != ConversationKind::DirectMessage {
+            // Slack sends a mention twice, and only the first is read, so a line that goes on
+            // untagged would hide its own mention.
+            addressed = match self.experience {
+                SlackExperience::Agent => mentions_agent,
+                SlackExperience::Classic if followable => mentions_agent,
+                SlackExperience::Classic => explicitly_addressed,
+            };
+            let inherited = thread_continuation
+                .as_ref()
+                .is_some_and(|continuation| continuation.inherited);
+            if !addressed && !inherited && !followable && !ambient && !stop {
                 return Ok(None);
             }
-            _ if follow_route.is_some()
-                && !explicitly_addressed
-                && !followed
-                && !ambient
-                && !stop =>
-            {
-                return Ok(None);
-            }
-            _ => None,
-        };
+        }
         let reply_thread = match (kind, self.experience) {
             (ConversationKind::DirectMessage, SlackExperience::Classic) => None,
             _ => Some(root_ts.clone()),
         };
-        let slack_private_follow = private_thread && (followed || previous_private_invitation);
         // The joined thread must come from reply_thread, not thread_ts, since Slack omits thread_ts
         // on a thread's own opening message, which would misfile that first turn if read directly.
         conversation.thread.clone_from(&reply_thread);
@@ -971,9 +828,9 @@ impl SlackTransport {
             transport_kind: ChatTransportKind::Slack,
             subject,
             conversation,
-            message_id,
+            message_id: MessageId::Native(ts.to_owned()),
             control_text: Some(projection.control),
-            slack_private_follow,
+            slack_private_follow: false,
             // Any private-channel turn carries its room text, since its turn may start the follow
             // that makes its thread a room, and that room's journal must begin with it.
             slack_room_text: (kind == ConversationKind::GroupDirectMessage
@@ -1010,13 +867,6 @@ impl SlackTransport {
     }
 
     fn remember_for_late_forward(&mut self, team: &str, event: &Value, message: &InboundMessage) {
-        let requested = matches!(message.message_id, MessageId::Follow(..))
-            || message.addressed == Some(true)
-            || message.conversation.kind == ConversationKind::DirectMessage
-            || message
-                .thread_continuation
-                .as_ref()
-                .is_some_and(|continuation| continuation.inherited);
         let (Some(channel), Some(ts), Some(user)) = (
             event["channel"].as_str(),
             event["ts"].as_str(),
@@ -1024,10 +874,7 @@ impl SlackTransport {
         ) else {
             return;
         };
-        if requested
-            && message.trigger_instructions.is_none()
-            && forward_attachment(event).is_none()
-        {
+        if message.trigger_instructions.is_none() && forward_attachment(event).is_none() {
             self.late_forwards.insert(
                 format!("{team}:{channel}:{ts}"),
                 LateForward::of(user, message),
@@ -9398,17 +9245,25 @@ mod driver_tests {
         for event in [
             gif("look", GROUP_CHANNEL, "mpim", POSTED_TS, Some(INBOUND_TS)),
             gif("look", CHANNEL, "channel", POSTED_TS, Some(INBOUND_TS)),
-            gif("look", CHANNEL, "channel", STREAM_TS, None),
         ] {
-            assert!(
-                transport
-                    .routable(TEAM, &event, &Span::none())
-                    .await
-                    .expect("readable")
-                    .is_none(),
-                "alt text neither addresses, stops nor triggers: {event}"
-            );
+            let line = transport
+                .routable(TEAM, &event, &Span::none())
+                .await
+                .expect("readable")
+                .expect("the queue decides whether anybody listens");
+            assert_eq!(line.addressed, Some(false), "{event}");
+            assert_eq!(line.control_text(), "look", "{event}");
+            assert!(line.trigger_instructions.is_none(), "{event}");
         }
+        let opening = gif("look", CHANNEL, "channel", STREAM_TS, None);
+        assert!(
+            transport
+                .routable(TEAM, &opening, &Span::none())
+                .await
+                .expect("readable")
+                .is_none(),
+            "alt text neither addresses, stops nor triggers"
+        );
         assert!(transport.thread_ownership.owned.lock().order.is_empty());
         let typed_stop = gif(
             "stop",

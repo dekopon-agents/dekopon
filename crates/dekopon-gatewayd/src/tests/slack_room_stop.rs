@@ -78,6 +78,22 @@ fn followed(mut msg: InboundMessage, invitation: u64) -> InboundMessage {
     msg
 }
 
+// A line as Slack's reader hands it over, before the chat's queue decides.
+fn untagged(mut msg: InboundMessage) -> InboundMessage {
+    msg.slack_private_follow = false;
+    msg.addressed = Some(false);
+    msg.received_at = tokio::time::Instant::now();
+    msg
+}
+
+// A public thread's line starts a turn only after half a minute's quiet.
+async fn quiet(gate: &crate::session::SessionGate) {
+    until("the line waits", || gate.untagged_for_test() == 1).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+}
+
 fn invitation(table: &FollowTable, key: &str) -> u64 {
     let FollowTicket::Active { invitation, .. } = table.ticket(key, SystemTime::now()) else {
         panic!("the room has an active invitation");
@@ -223,7 +239,7 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
             None,
             Arc::new(RecordingDriver::default()),
         );
-        send(&sender, if explicit { lead } else { followed(lead, old) });
+        send(&sender, if explicit { lead } else { untagged(lead) });
         let listing_request = Exchange::accept(&listener).await;
         listing_request
             .answer(ResponseEnvelope::chat_capabilities(
@@ -239,12 +255,9 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
         );
         send(
             &sender,
-            followed(native_message(BOB, SECOND, SECOND, "Old queued work."), old),
+            untagged(native_message(BOB, SECOND, SECOND, "Old queued work.")),
         );
-        send(
-            &sender,
-            followed(native_message(ALICE, STOP, STOP, "stop"), old),
-        );
+        send(&sender, untagged(native_message(ALICE, STOP, STOP, "stop")));
         until_left(&table, &key).await;
         table
             .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
@@ -298,7 +311,7 @@ enum Said {
     ThumbsDown,
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_silent() {
     for (kind, private) in [
         (ConversationKind::GroupDirectMessage, false),
@@ -344,6 +357,7 @@ async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_si
             let id = invitation(&table, &key);
             running.follow = Some(Arc::clone(&table));
             let jobs = Arc::clone(&running.jobs);
+            let gate = running.gate.clone();
             let driver = Arc::new(RecordingDriver::default());
             let (sender, task) = start_gateway(
                 Arc::new(running),
@@ -351,7 +365,10 @@ async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_si
                 None,
                 Arc::clone(&driver) as Arc<dyn ChatDriver>,
             );
-            send(&sender, followed(lead, id));
+            send(&sender, untagged(lead));
+            if kind == ConversationKind::Thread && !private {
+                quiet(&gate).await;
+            }
             let mut unanswered = Vec::new();
             while unanswered.len() < 2 {
                 let asked = Exchange::accept(&listener).await;
@@ -362,14 +379,7 @@ async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_si
                 }
             }
             match said {
-                Said::Word(word) => {
-                    let mut stop = in_chat(ALICE, STOP, word);
-                    stop.addressed = Some(false);
-                    if private || kind == ConversationKind::GroupDirectMessage {
-                        stop = followed(stop, id);
-                    }
-                    send(&sender, stop);
-                }
+                Said::Word(word) => send(&sender, untagged(in_chat(ALICE, STOP, word))),
                 Said::ThumbsDown => {
                     let reaction = in_chat(ALICE, STOP, "");
                     sender
@@ -377,7 +387,8 @@ async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_si
                             subject: Box::new(reaction.subject),
                             transport: TRANSPORT.to_owned(),
                             conversation: reaction.conversation,
-                            invitation: id,
+                            invitation: Some(id),
+                            received_at: reaction.received_at,
                             received: tracing::Span::none(),
                         })
                         .unwrap();
@@ -502,10 +513,9 @@ impl Chat {
     }
 
     fn say_followed(&self, user: &str, ts: &str, text: &str) {
-        let id = invitation(&self.table, &self.key);
         send(
             &self.sender,
-            followed(native_message(user, ts, FIRST, text), id),
+            untagged(native_message(user, ts, FIRST, text)),
         );
     }
 
@@ -591,7 +601,7 @@ async fn retried_stop(
     slack
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_redelivered_stop_ends_only_what_its_sender_asked_before_it() {
     for still_followed in [true, false] {
         let models = ModelScript::new([
@@ -604,7 +614,8 @@ async fn a_redelivered_stop_ends_only_what_its_sender_asked_before_it() {
         let owner = crate::jobs::JobOwner::of(&first);
         let mut chat = Chat::followed_in(&models, "channel", &first.conversation).await;
         let id = invitation(&chat.table, &chat.key);
-        send(&chat.sender, followed(first, id));
+        send(&chat.sender, untagged(first));
+        quiet(&chat.gate).await;
         let _old = chat.next_run().await;
         until("the first turn answered", || {
             chat.driver.replies() == ["Started."]
@@ -772,7 +783,7 @@ async fn a_finished_job_that_waited_behind_another_turn_starts_nothing_after_the
     assert_eq!(models.requests(), 4);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn whoever_speaks_next_in_a_followed_chat_hears_once_of_the_report_its_stop_dropped() {
     let readable = "`jobs --result 1` shows the result.";
     let kept = "Its result is kept for the person who started it, where they started it.";
@@ -808,8 +819,10 @@ async fn whoever_speaks_next_in_a_followed_chat_hears_once_of_the_report_its_sto
             "groupDirectMessage"
         };
         let mut chat = Chat::followed_in(&models, route_kind, &lead.conversation).await;
-        let id = invitation(&chat.table, &chat.key);
-        send(&chat.sender, followed(lead.clone(), id));
+        send(&chat.sender, untagged(lead.clone()));
+        if kind == ConversationKind::Thread {
+            quiet(&chat.gate).await;
+        }
         let mut turn = None;
         for run in [chat.next_run().await, chat.next_run().await] {
             if format!("{:?}", run.request.request).contains("turn") {
@@ -822,7 +835,7 @@ async fn whoever_speaks_next_in_a_followed_chat_hears_once_of_the_report_its_sto
             chat.gate.has_waiting(&lead)
         })
         .await;
-        send(&chat.sender, followed(in_chat(stopper, STOP, "stop"), id));
+        send(&chat.sender, untagged(in_chat(stopper, STOP, "stop")));
         until_left(&chat.table, &chat.key).await;
         drop(turn);
         send(&chat.sender, in_chat(speaker, NEXT, "What happened?"));
@@ -1073,6 +1086,7 @@ async fn a_pending_group_stop_cannot_cancel_a_reinvitation_after_expiry() {
     let key = routes.routes()[0].follow_key(&first.conversation);
     table.stay_and_write(&key, FollowHome::Memory, now).unwrap();
     let old = invitation(&table, &key);
+    let stop = untagged(native_message(ALICE, STOP, FIRST, "stop"));
     let later = now + Duration::from_secs(25 * 60 * 60);
     table
         .stay_and_write(&key, FollowHome::Memory, later)
@@ -1086,11 +1100,8 @@ async fn a_pending_group_stop_cannot_cancel_a_reinvitation_after_expiry() {
         None,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     );
-    send(
-        &sender,
-        followed(native_message(ALICE, STOP, FIRST, "stop"), old),
-    );
-    send(&sender, followed(first, new));
+    send(&sender, stop);
+    send(&sender, untagged(first));
     Exchange::accept(&listener)
         .await
         .answer(listing("bob", vec![capability("cli-probe.upper")]))
@@ -1183,52 +1194,56 @@ async fn a_public_threads_redelivered_stop_cannot_end_a_newer_invitation() {
         table.finish_group_stop(&key, old).unwrap();
         let new = invite();
         assert_ne!(new, old);
-        match said {
-            Said::Word(_) => {
-                let (broker, _requests) = stub_broker(temporary().path(), Vec::new()).await;
-                let mut running =
-                    Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
-                running.follow = Some(Arc::clone(&table));
-                let waiting = Arc::new(running);
-                let gateway = Gateway::serving(
-                    Arc::clone(&waiting),
-                    generation,
-                    Arc::default(),
-                    Arc::default(),
-                );
-                let mut sessions = tokio::task::JoinSet::new();
-                let redelivered = next_message(&mut slack).await;
-                assert_eq!(redelivered.message_id, MessageId::Native(STOP.to_owned()));
-                gateway.dispatch(&mut sessions, redelivered);
-                assert_eq!(invitation(&table, &key), new, "{said:?}");
-                assert_eq!(
-                    waiting.gate.untagged_for_test(),
-                    0,
-                    "{said:?}: the old stop is not chatter for the new invitation"
-                );
-                let fresh = next_message(&mut slack).await;
-                gateway.dispatch(&mut sessions, fresh);
-                assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
-                while let Some(saved) = sessions.join_next().await {
-                    saved.unwrap();
-                }
+        let (broker, _requests) = stub_broker(temporary().path(), Vec::new()).await;
+        let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+        running.follow = Some(Arc::clone(&table));
+        let gate = running.gate.clone();
+        let gateway = Gateway::serving(
+            Arc::new(running),
+            generation,
+            Arc::default(),
+            Arc::default(),
+        );
+        let mut sessions = tokio::task::JoinSet::new();
+        for left in [Some(new), None] {
+            let event = tokio::time::timeout(TIMEOUT, slack.next())
+                .await
+                .unwrap()
+                .unwrap();
+            match event {
+                TransportEvent::Message(stop) => gateway.dispatch(&mut sessions, *stop),
+                TransportEvent::FollowLeave {
+                    transport,
+                    conversation,
+                    subject,
+                    invitation,
+                    received_at,
+                    ..
+                } => gateway.thumbs_down(
+                    &mut sessions,
+                    (&transport, &conversation, &subject),
+                    invitation,
+                    received_at,
+                ),
+                TransportEvent::Connected { .. }
+                | TransportEvent::LateForward(_)
+                | TransportEvent::Delivery(..)
+                | TransportEvent::CancelRequested(_)
+                | TransportEvent::Question(_) => panic!("{said:?}: neither a stop nor a reaction"),
             }
-            Said::ThumbsDown => {
-                let left = tokio::time::timeout(TIMEOUT, slack.next())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let TransportEvent::FollowLeave { invitation, .. } = left else {
-                    panic!("only the new thumbs down asks to leave");
-                };
-                assert_eq!(invitation, new);
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(100), slack.next())
-                        .await
-                        .is_err(),
-                    "the redelivered thumbs down asked to leave too"
-                );
-            }
+            assert_eq!(
+                table.ticket(&key, SystemTime::now()).invitation(),
+                left,
+                "{said:?}"
+            );
+            assert_eq!(
+                gate.untagged_for_test(),
+                0,
+                "{said:?}: a stop is not chatter for the new invitation"
+            );
+        }
+        while let Some(saved) = sessions.join_next().await {
+            saved.unwrap();
         }
     }
 }
@@ -1307,7 +1322,8 @@ async fn a_bare_room_stop_cancels_its_senders_explicit_turn_with_or_without_an_i
         let msg = tokio::time::timeout(TIMEOUT, next_message(&mut slack))
             .await
             .expect("bare stop reaches dispatch");
-        assert_eq!(matches!(msg.message_id, MessageId::Follow(..)), invited);
+        assert_eq!(msg.message_id, MessageId::Native(STOP.to_owned()));
+        assert_eq!(msg.addressed, Some(false));
         let (sender, task) = start_gateway(
             Arc::new(running),
             generation,
@@ -1345,9 +1361,25 @@ async fn private_thread_follow_keeps_neighbor_quiet_and_explicit_turn_native() {
     table
         .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
         .unwrap();
-    let old = invitation(&table, &key);
     let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
     generation.set_follow(Some(Arc::clone(&table)));
+    let (broker, _requests) = stub_broker(directory.path(), Vec::new()).await;
+    let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+    running.follow = Some(Arc::clone(&table));
+    let gate = running.gate.clone();
+    let _held = gate
+        .admit_probe(("other".to_owned(), "other".to_owned()))
+        .expect("the only place is free");
+    let gateway = Gateway::serving(
+        Arc::new(running),
+        generation.clone(),
+        Arc::default(),
+        Arc::new(BTreeMap::from([(
+            TRANSPORT.to_owned(),
+            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        )])),
+    );
+    let mut sessions = tokio::task::JoinSet::new();
     let event = |user, ts, root, text| {
         let mut event = group_event(user, ts, Some(root), text);
         event["channel_type"] = json!("group");
@@ -1372,8 +1404,9 @@ async fn private_thread_follow_keeps_neighbor_quiet_and_explicit_turn_native() {
     )
     .await;
     let followed = next_message(&mut slack).await;
-    assert!(matches!(followed.message_id, MessageId::Follow(_, id) if id == old));
     assert_eq!(followed.conversation.thread.as_deref(), Some(FIRST));
+    gateway.dispatch(&mut sessions, followed);
+    assert_eq!(gate.untagged_for_test(), 1);
     let explicit = next_message(&mut slack).await;
     assert!(matches!(explicit.message_id, MessageId::Native(ref id) if id == NEXT));
     assert_eq!(explicit.conversation.thread.as_deref(), Some(FIRST));
@@ -1389,7 +1422,7 @@ async fn private_thread_follow_keeps_neighbor_quiet_and_explicit_turn_native() {
         .unwrap();
     assert!(
         matches!(reaction, TransportEvent::FollowLeave { invitation, conversation, .. }
-        if invitation == second && conversation.thread.as_deref() == Some(SECOND))
+        if invitation == Some(second) && conversation.thread.as_deref() == Some(SECOND))
     );
 }
 
@@ -1538,7 +1571,7 @@ async fn invite_restart_stop(directory: &Path, broker: ResolvedBroker) {
             matches!(&stop, TransportEvent::FollowLeave { conversation, subject, invitation: stamped, .. }
             if conversation.thread.as_deref() == Some(SECOND)
                 && subject.name() == &Subject::slack_user(TEAM, BOB).unwrap()
-                && *stamped == invitation(&table, &key))
+                && *stamped == Some(invitation(&table, &key)))
         );
         sender.try_send(stop).unwrap();
         finish_gateway(sender, task).await;
@@ -1670,7 +1703,7 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_the_stop_to_be_sa
         });
         ready.await.unwrap();
         stop.received_at = tokio::time::Instant::now();
-        send(&sender, if room { followed(stop, old) } else { stop });
+        send(&sender, if room { untagged(stop) } else { stop });
         send(&sender, in_chat(NEXT, "Please follow again."));
         tokio::time::timeout(TIMEOUT, async {
             while !table.waiting_for_group_stop_for_test(&key) {
@@ -1724,7 +1757,6 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
     table
         .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
         .unwrap();
-    let old = invitation(&table, &key);
     running.follow = Some(Arc::clone(&table));
     let jobs = Arc::clone(&running.jobs);
     let owner = crate::jobs::JobOwner::of(&message);
@@ -1767,7 +1799,7 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
     assert!(jobs.list(&owner).is_empty(), "the check's job is not hers");
     send(
         &sender,
-        followed(native_message(ALICE, STOP, FIRST, "stop"), old),
+        untagged(native_message(ALICE, STOP, FIRST, "stop")),
     );
     until_left(&table, &key).await;
     child.answer(probe_listing()).await;

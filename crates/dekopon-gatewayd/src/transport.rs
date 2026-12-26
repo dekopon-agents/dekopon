@@ -137,6 +137,7 @@ impl InboundMessage {
             | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
             | MessageId::Follow(..)
+            | MessageId::Untagged(_)
             | MessageId::Wake { .. } => self.received_at,
         }
     }
@@ -250,6 +251,8 @@ pub(crate) enum MessageId {
     QuestionAnswer(String),
     Github(Box<dekopon_core::github::GithubBatch>),
     Follow(String, u64),
+    // Nobody has decided yet whether the agent listens to this one.
+    Untagged(String),
     Wake {
         id: WakeId,
         notice: String,
@@ -288,7 +291,11 @@ impl MessageId {
             Self::Subagent { ended, .. } => ended.is_cancelled(),
             Self::Job { withdrawn, .. } => withdrawn.is_cancelled(),
             Self::Wake { turn, .. } => turn.is_cancelled(),
-            Self::Native(_) | Self::QuestionAnswer(_) | Self::Github(_) | Self::Follow(..) => false,
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Untagged(_) => false,
         }
     }
 
@@ -299,6 +306,7 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
+            | Self::Untagged(_)
             | Self::Job { .. }
             | Self::Subagent { .. } => !self.withdrawn(),
         }
@@ -311,6 +319,7 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
+            | Self::Untagged(_)
             | Self::Wake { .. }
             | Self::Job { .. } => None,
         }
@@ -323,6 +332,7 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
+            | Self::Untagged(_)
             | Self::Wake { .. } => false,
         }
     }
@@ -350,13 +360,17 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
+            | Self::Untagged(_)
             | Self::Wake { .. } => None,
         }
     }
 
     pub(crate) fn room_id(&self) -> Option<String> {
         match self {
-            Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id.clone()),
+            Self::Native(id)
+            | Self::QuestionAnswer(id)
+            | Self::Follow(id, _)
+            | Self::Untagged(id) => Some(id.clone()),
             Self::Subagent { asker, asked, .. } => Some(job_room_id(asker.job(), *asked)),
             Self::Job { id, ended, .. } => Some(job_room_id(*id, *ended)),
             Self::Github(_) | Self::Wake { .. } => None,
@@ -365,7 +379,10 @@ impl MessageId {
 
     pub(crate) fn native_id(&self) -> Option<&str> {
         match self {
-            Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id),
+            Self::Native(id)
+            | Self::QuestionAnswer(id)
+            | Self::Follow(id, _)
+            | Self::Untagged(id) => Some(id),
             Self::Github(_) | Self::Wake { .. } | Self::Job { .. } | Self::Subagent { .. } => None,
         }
     }
@@ -389,6 +406,7 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
+            | Self::Untagged(_)
             | Self::Subagent { .. }
             | Self::Job { .. } => None,
         }
@@ -401,6 +419,7 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
+            | Self::Untagged(_)
             | Self::Subagent { .. } => false,
         }
     }
@@ -425,6 +444,7 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
+            | Self::Untagged(_)
             | Self::Subagent { .. } => None,
         }
     }
@@ -436,6 +456,7 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
+            | Self::Untagged(_)
             | Self::Subagent { .. }
             | Self::Job { .. } => None,
         }
@@ -448,6 +469,7 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
+            | Self::Untagged(_)
             | Self::Subagent { .. }
             | Self::Job { .. } => None,
         }
@@ -455,9 +477,11 @@ impl MessageId {
 
     pub(crate) const fn trigger(&self) -> Trigger {
         match self {
-            Self::Native(_) | Self::QuestionAnswer(_) | Self::Follow(..) | Self::Github(_) => {
-                Trigger::Message
-            }
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Follow(..)
+            | Self::Untagged(_)
+            | Self::Github(_) => Trigger::Message,
             Self::Wake {
                 origin: WakeOrigin::Digest(_),
                 ..
@@ -474,9 +498,10 @@ impl MessageId {
 impl fmt::Display for MessageId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => {
-                formatter.write_str(id)
-            }
+            Self::Native(id)
+            | Self::QuestionAnswer(id)
+            | Self::Follow(id, _)
+            | Self::Untagged(id) => formatter.write_str(id),
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),
@@ -537,7 +562,8 @@ pub(crate) enum TransportEvent {
         subject: Box<AttestedSubject>,
         transport: String,
         conversation: Conversation,
-        invitation: u64,
+        invitation: Option<u64>,
+        received_at: tokio::time::Instant,
         received: tracing::Span,
     },
 }
