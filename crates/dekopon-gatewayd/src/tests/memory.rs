@@ -676,7 +676,6 @@ async fn shutdown_aborts_summaries_within_the_drain() {
         journal_dir.path(),
         crate::memory::journal::Limits::of_age(Duration::from_secs(3600)),
         Duration::from_secs(3600),
-        Duration::from_secs(3600),
         64.try_into().unwrap(),
         SystemTime::now(),
     )
@@ -991,7 +990,6 @@ async fn a_boot_cap_cut_leaves_one_task_per_surviving_pending_record_for_a_one_s
             directory.path(),
             crate::memory::journal::Limits::of_age(Duration::from_secs(3600)),
             Duration::from_secs(3600),
-            Duration::from_secs(3600),
             64.try_into().unwrap(),
             SystemTime::now(),
         )
@@ -1026,7 +1024,6 @@ async fn a_boot_cap_cut_leaves_one_task_per_surviving_pending_record_for_a_one_s
             Some(crate::config::ResolvedJournal {
                 dir: directory.path().to_owned(),
                 retention: Duration::from_secs(3600),
-                seal_retention: Duration::from_secs(3600),
             }),
             &settings,
         )
@@ -2277,6 +2274,14 @@ async fn no_journal_write_precedes_delivery() {
     stopped.max_duration = Some(Duration::from_millis(300));
     let mut inbound = message("take too long");
     inbound.conversation.kind = ConversationKind::Thread;
+    let stopped_stem = ConversationKey::of(
+        &stopped.agent,
+        &stopped.transport,
+        &inbound.conversation,
+        None,
+    )
+    .journal_stem();
+    let stopped_path = journal_path(journal_dir.path(), &stopped_stem);
     let driver = Arc::new(RecordingDriver::default());
     let session = tokio::spawn(run_session(
         Arc::clone(&runner),
@@ -2288,24 +2293,11 @@ async fn no_journal_write_precedes_delivery() {
         driver.replies().len() == 1
     })
     .await;
-    let seals = |dir: &Path| {
-        fs::read_dir(dir)
-            .unwrap()
-            .filter(|entry| {
-                entry
-                    .as_ref()
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "sealed")
-            })
-            .count()
-    };
-    assert_eq!(seals(journal_dir.path()), 0);
+    assert!(!stopped_path.exists());
     held.release();
     session.await.unwrap();
     assert_eq!(model.interrupted.load(Ordering::SeqCst), 1);
-    assert_eq!(seals(journal_dir.path()), 1);
+    assert_eq!(journal_records(&stopped_path).len(), 1);
 
     let directory = temporary();
     let journal_dir = temporary();
@@ -2700,12 +2692,8 @@ fn call_pairs(body: &Value) -> (BTreeMap<String, usize>, BTreeMap<String, usize>
 async fn a_degrade_never_orphans_a_call() {
     use dekopon_agent::memory::{Item, Kept, Tool};
     let journal_dir = temporary();
-    let journal = crate::journal::Journal::open(
-        journal_dir.path(),
-        Duration::from_secs(3600),
-        Duration::from_secs(3600),
-    )
-    .unwrap();
+    let journal =
+        crate::journal::Journal::open(journal_dir.path(), Duration::from_secs(3600)).unwrap();
     let stem = dev_stem();
     let grant = crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"]));
     let key = dekopon_model::model::ModelKey::new(
@@ -2823,15 +2811,11 @@ async fn a_degrade_never_orphans_a_call() {
 }
 
 #[test]
-fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
+fn a_narrowed_grant_stops_admission_past_side_lines() {
     use dekopon_agent::memory_tools::{MemoryRefusal, MemoryTools as _, Rung, Target};
     let journal_dir = temporary();
-    let journal = crate::journal::Journal::open(
-        journal_dir.path(),
-        Duration::from_secs(3600),
-        Duration::from_secs(3600),
-    )
-    .unwrap();
+    let journal =
+        crate::journal::Journal::open(journal_dir.path(), Duration::from_secs(3600)).unwrap();
     let stem = dev_stem();
     let wide = crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper", "extra.cap"]));
     let narrow = crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"]));
@@ -2888,14 +2872,13 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
             )
             .unwrap()
     };
-    let tools = |grant: &crate::memory::record::GrantDigest, sealed_at_ms: Option<u64>| {
+    let tools = |grant: &crate::memory::record::GrantDigest| {
         crate::memory::journal::JournalMemoryTools::new(
             &journal,
             stem.clone(),
             crate::memory::journal::tools::Admission {
                 audience: crate::memory::journal::records::Audience::Grant(grant.clone()),
                 horizon_ms: 0,
-                sealed_at_ms,
             },
         )
     };
@@ -2909,7 +2892,7 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
     assert_eq!(records[0].header.id, narrow_record);
     assert_eq!(records[0].header.pin, Some(Rung::Metadata));
     assert!(after_narrowing.grant_boundary);
-    let narrowed = tools(&narrow, None);
+    let narrowed = tools(&narrow);
     assert!(matches!(
         narrowed.read(Target::Record(wide_record.0.get()), "native", None),
         Err(MemoryRefusal::RecordIneligible)
@@ -2924,36 +2907,6 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
             .is_ok()
     );
     assert!(narrowed.into_pins().is_empty());
-
-    let sealed_at = SystemTime::now();
-    journal.seal(&stem, sealed_at).unwrap();
-    std::thread::sleep(Duration::from_millis(5));
-    let resumed = append(&narrow, "after the seal");
-    side_lines(resumed);
-    let after_seal = recalled(&narrow);
-    let records = &after_seal.snapshot.as_ref().unwrap().records;
-    assert_eq!(
-        records
-            .iter()
-            .map(|head| head.header.id)
-            .collect::<Vec<_>>(),
-        [resumed]
-    );
-    assert!(!after_seal.grant_boundary);
-    let sealed = tools(&narrow, Some(crate::journal::millis(sealed_at)));
-    assert!(matches!(
-        sealed.read(Target::Record(narrow_record.0.get()), "native", None),
-        Err(MemoryRefusal::RecordIneligible)
-    ));
-    assert!(matches!(
-        sealed.set_pin(Target::Record(narrow_record.0.get()), "native"),
-        Err(MemoryRefusal::RecordIneligible)
-    ));
-    assert!(
-        sealed
-            .read(Target::Record(resumed.0.get()), "native", None)
-            .is_ok()
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -3170,7 +3123,6 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
         Admission {
             audience: crate::memory::journal::records::Audience::Grant(fixture().grant),
             horizon_ms: 0,
-            sealed_at_ms: None,
         },
     )
     .with_assets(MemoryAssets {
@@ -3780,7 +3732,7 @@ async fn a_thread_reply_recalls_its_channel_root_that_ran_out_of_time() {
     .await;
     assert_eq!(
         driver.replies(),
-        [crate::session::CHAT_WALL_CLOCK_REPLY, "carried on"]
+        [crate::session::WALL_CLOCK_REPLY, "carried on"]
     );
     assert!(
         next.prompt(0)
@@ -3789,36 +3741,6 @@ async fn a_thread_reply_recalls_its_channel_root_that_ran_out_of_time() {
         "{:?}",
         next.prompt(0)
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_wall_clock_stop_seals_the_thread_after_recording_what_the_model_saw() {
-    let directory = temporary();
-    let journal = temporary();
-    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let mut runner = journaled_runner(broker, Arc::new(ModelScript::forbidden()), journal.path());
-    let mut route = persistent_route(model_config(), window());
-    route.max_duration = Some(Duration::from_secs(30));
-    let mut inbound = message("summarize the report");
-    inbound.conversation.kind = ConversationKind::Thread;
-    let stem = ConversationKey::of(&route.agent, &route.transport, &inbound.conversation, None)
-        .journal_stem();
-    let driver = Arc::new(RecordingDriver::default());
-    let (model, session) = begin_parked_turn(
-        &mut runner,
-        route,
-        inbound,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    finish_wall_clock_turn(&model, session).await;
-    assert_eq!(driver.replies(), [crate::session::WALL_CLOCK_REPLY]);
-    assert_eq!(runner.conversations.tracked(), 0);
-    let records = journal_records(&journal_path(journal.path(), &stem));
-    assert_eq!(records.len(), 1);
-    let body = records[0].1.to_string();
-    assert!(body.contains("summarize the report"));
-    assert!(body.contains(crate::session::WALL_CLOCK_REPLY));
 }
 
 #[tokio::test(flavor = "multi_thread")]

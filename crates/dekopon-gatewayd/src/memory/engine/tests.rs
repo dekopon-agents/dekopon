@@ -519,13 +519,9 @@ async fn a_record_renumbered_while_its_task_waits_in_a_full_queue_is_still_summa
     let mut overflowed = Vec::new();
 
     journal
-        .adopt(
-            from,
-            into,
-            Duration::from_secs(3600),
-            |_| true,
-            &mut |replacement| sender.replace(replacement, &mut overflowed),
-        )
+        .adopt(from, into, |_| true, &mut |replacement| {
+            sender.replace(replacement, &mut overflowed)
+        })
         .unwrap();
     sender.overflow_all(overflowed);
 
@@ -642,13 +638,9 @@ async fn a_rejection_deferred_by_an_adoption_never_fails_the_record_its_cap_cut_
     let mut overflowed = Vec::new();
 
     journal
-        .adopt(
-            FROM,
-            INTO,
-            Duration::from_secs(3600),
-            |_| true,
-            &mut |replacement| sender.replace(replacement, &mut overflowed),
-        )
+        .adopt(FROM, INTO, |_| true, &mut |replacement| {
+            sender.replace(replacement, &mut overflowed)
+        })
         .unwrap();
     assert!(overflowed.is_empty(), "{overflowed:?}");
     sender.overflow_all(overflowed);
@@ -696,13 +688,9 @@ async fn an_overflow_written_after_another_rewrite_moved_its_id_marks_nothing() 
     gate.started.notified().await;
     let mut deferred = Vec::new();
     journal
-        .adopt(
-            FROM,
-            INTO,
-            Duration::from_secs(3600),
-            |_| true,
-            &mut |replacement| sender.replace(replacement, &mut deferred),
-        )
+        .adopt(FROM, INTO, |_| true, &mut |replacement| {
+            sender.replace(replacement, &mut deferred)
+        })
         .unwrap();
     assert_eq!(
         deferred
@@ -805,13 +793,9 @@ async fn a_continuation_returned_before_a_move_neither_overflows_nor_runs_under_
         let mut overflowed = Vec::new();
 
         journal
-            .adopt(
-                FROM,
-                INTO,
-                Duration::from_secs(3600),
-                |_| true,
-                &mut |replacement| sender.replace(replacement, &mut overflowed),
-            )
+            .adopt(FROM, INTO, |_| true, &mut |replacement| {
+                sender.replace(replacement, &mut overflowed)
+            })
             .unwrap();
         assert!(overflowed.is_empty(), "{overflowed:?}");
 
@@ -944,7 +928,6 @@ fn a_leftover_loading_marker_keeps_the_chat_it_names() {
     let (journal, boot) = Journal::boot(
         dir.path(),
         Limits::of_age(age),
-        age,
         age,
         64.try_into().unwrap(),
         now,
@@ -1215,7 +1198,6 @@ async fn shutdown_cancels_a_running_summary_call() {
         dir.path(),
         Duration::from_secs(3600),
         Duration::from_secs(3600),
-        Duration::from_secs(3600),
         64.try_into().unwrap(),
     )
     .unwrap();
@@ -1259,7 +1241,6 @@ async fn a_restart_mid_summary_requeues_and_resumes_from_the_original() {
     std::fs::write(&unloadable, b"{\"b\":[]}\n{broken\n").unwrap();
     let (journal, boot) = Journal::open_records(
         dir.path(),
-        Duration::from_secs(3600),
         Duration::from_secs(3600),
         Duration::from_secs(3600),
         64.try_into().unwrap(),

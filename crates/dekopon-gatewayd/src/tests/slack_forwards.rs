@@ -502,41 +502,10 @@ async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
     run_session(
         self::runner(broker, Arc::clone(&models), 4),
         slack_route(model_config(), window()),
-        gated_forward.clone(),
+        gated_forward,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
     assert_eq!(driver.replies(), [UNAUTHORIZED_REPLY]);
-    assert_eq!(models.requests(), 0);
-
-    let mut sealed_forward = gated_forward;
-    sealed_forward.conversation.kind = ConversationKind::Thread;
-    sealed_forward.conversation.thread = Some("1700000000.000001".to_owned());
-    let route = slack_route(model_config(), window());
-    let key = ConversationKey::of(
-        &route.agent,
-        &route.transport,
-        &sealed_forward.conversation,
-        None,
-    );
-    let directory = temporary();
-    let broker = ResolvedBroker {
-        socket_path: directory.path().join("absent.sock"),
-        server_uid: crate::current_uid(),
-        frame: FrameLimits::default(),
-        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
-    };
-    let models = ModelScript::forbidden();
-    let runner = self::runner(broker, Arc::clone(&models), 4);
-    assert!(crate::session::seal_conversation(&runner, &route, &sealed_forward, &key).await);
-    let driver = Arc::new(RecordingDriver::default());
-    run_session(
-        runner,
-        route,
-        sealed_forward,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(driver.replies(), [crate::session::SEALED_THREAD_REPLY]);
     assert_eq!(models.requests(), 0);
 }

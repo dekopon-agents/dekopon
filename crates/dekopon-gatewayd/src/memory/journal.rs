@@ -7,7 +7,7 @@ use dekopon_concurrency::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     num::{NonZeroU64, NonZeroUsize},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -31,15 +31,13 @@ use super::record::{
 use crate::{
     asset::{AssetRef, AssetSourceRef, ChatFile, PendingAsset},
     config::{MemoryWindow, memory::AttachmentSummaries},
-    conversation::{ROOM_JOURNAL_PREFIX, SealedConversation},
+    conversation::ROOM_JOURNAL_PREFIX,
     memory::engine::Replacement,
     spools::{Markers, Reason, Reclaimer, Stored},
 };
 
 const EXTENSION: &str = "jsonl";
-const SEAL_EXTENSION: &str = "sealed";
 const MOVED_EXTENSION: &str = "moved";
-const MAX_SEAL_BYTES: u64 = 4096;
 const WHATSAPP_MEDIA_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Serialize, Deserialize)]
@@ -122,12 +120,6 @@ impl RecallFailure {
             Self::Corrupt(_) => "corrupt",
         }
     }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Seal {
-    at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -332,7 +324,6 @@ pub(crate) struct Journal {
     pub(crate) agent_bytes: HashMap<String, u64>,
     pub(crate) max_bytes_per_agent: u64,
     retention: Duration,
-    seal_retention: Duration,
     lock: Mutex<()>,
     reclaimer: OnceLock<Arc<Reclaimer>>,
     markers: Mutex<Option<Markers>>,
@@ -343,26 +334,20 @@ pub(crate) struct Journal {
 
 impl Journal {
     #[cfg(test)]
-    pub fn open(
-        dir: &Path,
-        retention: Duration,
-        seal_retention: Duration,
-    ) -> Result<Self, JournalError> {
-        Self::open_at(dir, retention, seal_retention, SystemTime::now())
+    pub fn open(dir: &Path, retention: Duration) -> Result<Self, JournalError> {
+        Self::open_at(dir, retention, SystemTime::now())
     }
 
     #[cfg(test)]
     pub(crate) fn open_at(
         dir: &Path,
         retention: Duration,
-        seal_retention: Duration,
         now: SystemTime,
     ) -> Result<Self, JournalError> {
         Self::boot(
             dir,
             Limits::of_age(retention),
             retention,
-            seal_retention,
             NonZeroUsize::new(64).expect("positive queue"),
             now,
         )
@@ -374,11 +359,10 @@ impl Journal {
         dir: &Path,
         limits: Limits,
         retention: Duration,
-        seal_retention: Duration,
         queue: NonZeroUsize,
         now: SystemTime,
     ) -> Result<(Self, Boot), JournalError> {
-        let mut journal = Self::create(dir, limits.max_age, retention, seal_retention)?;
+        let mut journal = Self::create(dir, limits.max_age, retention)?;
         journal.agent_ages = limits.agent_ages;
         journal.agent_bytes = limits.agent_bytes;
         journal.max_bytes_per_agent = limits.max_bytes_per_agent;
@@ -392,12 +376,7 @@ impl Journal {
         Ok((journal, boot))
     }
 
-    fn create(
-        dir: &Path,
-        max_age: Duration,
-        retention: Duration,
-        seal_retention: Duration,
-    ) -> Result<Self, JournalError> {
+    fn create(dir: &Path, max_age: Duration, retention: Duration) -> Result<Self, JournalError> {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -406,7 +385,6 @@ impl Journal {
             agent_bytes: HashMap::new(),
             max_bytes_per_agent: DEFAULT_AGENT_BYTES,
             retention,
-            seal_retention,
             lock: Mutex::new("journal.writer", ()),
             reclaimer: OnceLock::new(),
             markers: Mutex::new("journal.markers", Default::default()),
@@ -540,34 +518,6 @@ impl Journal {
         Ok(())
     }
 
-    pub fn seal(&self, stem: &str, at: SystemTime) -> Result<(), JournalError> {
-        let _lock = self.lock.lock();
-        let _assets = AssetSync::of(self, stem);
-        let path = self.seal_path(stem);
-        let temporary = path.with_extension("sealed.tmp");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        serde_json::to_writer(&mut file, &Seal { at_ms: millis(at) }).map_err(io::Error::from)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, &path)?;
-        if let Some(parent) = path.parent() {
-            File::open(parent)?.sync_all()?;
-        }
-        Ok(())
-    }
-
-    pub fn sealed(
-        &self,
-        stem: &str,
-        forget_after: Duration,
-    ) -> Result<Option<SealedConversation>, JournalError> {
-        self.read_seal(stem, forget_after)
-    }
-
     // The newest Slack history read for group-move markers, so each marker is carried once.
     pub(crate) fn moved_through(&self, stem: &str) -> Result<Option<String>, JournalError> {
         match fs::read(self.dir.join(format!("{stem}.{MOVED_EXTENSION}"))) {
@@ -620,32 +570,6 @@ impl Journal {
         Ok(())
     }
 
-    fn seal_path(&self, stem: &str) -> PathBuf {
-        let name = Path::new(stem).file_name().unwrap_or_default();
-        self.dir.join(name).with_extension(SEAL_EXTENSION)
-    }
-
-    fn read_seal(
-        &self,
-        stem: &str,
-        forget_after: Duration,
-    ) -> Result<Option<SealedConversation>, JournalError> {
-        let path = self.seal_path(stem);
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let modified = file.metadata()?.modified()?;
-        if SystemTime::now()
-            .checked_sub(forget_after)
-            .is_some_and(|cutoff| modified < cutoff)
-        {
-            return Ok(None);
-        }
-        parse_seal(file).map(Some)
-    }
-
     pub fn recall(
         &self,
         stem: &str,
@@ -657,10 +581,6 @@ impl Journal {
             JournalError::Io { .. } => RecallFailure::Io(error),
             JournalError::Corrupt => RecallFailure::Corrupt(CorruptStem(stem.to_owned())),
         };
-        let seal_ms = self
-            .read_seal(stem, window.forget_after)
-            .map_err(failed)?
-            .map(|seal| millis(seal.at));
         let now_ms = millis(now);
         let horizon_ms = now_ms.saturating_sub(duration_millis(window.forget_after));
         let age_horizon_ms = now_ms.saturating_sub(duration_millis(self.age_for(stem)));
@@ -682,7 +602,7 @@ impl Journal {
             Err(error) => return Err(failed(error.into())),
         };
         let cutoff = horizon_ms.max(age_horizon_ms);
-        let current = |header: &records::Header| audience.admits(header, cutoff, seal_ms);
+        let current = |header: &records::Header| audience.admits(header, cutoff);
         let heard = snapshot
             .records
             .iter()
@@ -694,20 +614,9 @@ impl Journal {
                 .all(|head| current(&head.header));
         snapshot.records.drain(..heard);
         let next_notice = snapshot.records.last().and_then(|head| {
-            use dekopon_agent::arrival::PreviousTurn;
             let header = &head.header;
             let notice = header.next_notice.as_ref()?;
-            let seal = match notice {
-                PreviousTurn::TimedOut => None,
-                PreviousTurn::Stopped { .. }
-                | PreviousTurn::StoppedPartway { .. }
-                | PreviousTurn::Refused { .. }
-                | PreviousTurn::Unconfirmed { .. }
-                | PreviousTurn::UndeliveredFiles(_) => seal_ms,
-            };
-            audience
-                .admits(header, cutoff, seal)
-                .then(|| notice.clone())
+            current(header).then(|| notice.clone())
         });
         // A merged room keeps message order, not completion order, so an expired record can sit
         // between current ones.
@@ -1083,7 +992,6 @@ impl Journal {
     ) -> Result<u32, JournalError> {
         let mut reset = 0_u32;
         let cutoff = now.checked_sub(self.retention);
-        let seal_cutoff = now.checked_sub(self.seal_retention);
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -1148,40 +1056,6 @@ impl Journal {
                         }
                     }
                 }
-                continue;
-            }
-            let stale = match path.extension() {
-                Some(extension) if extension == SEAL_EXTENSION => {
-                    let modified = entry.metadata()?.modified()?;
-                    if seal_cutoff.is_some_and(|limit| modified < limit) {
-                        Some(Expiry::Seal)
-                    } else {
-                        match File::open(&path)
-                            .map_err(JournalError::from)
-                            .and_then(parse_seal)
-                        {
-                            Err(JournalError::Corrupt) => {
-                                remove(&path);
-                                dekopon_core::warn_event!(
-                                    event: "gateway_journal_reset",
-                                    class: "corrupt"
-                                );
-                                None
-                            }
-                            Err(JournalError::Io {
-                                kind: io::ErrorKind::NotFound,
-                            }) => None,
-                            Err(error) => return Err(error),
-                            Ok(_) => None,
-                        }
-                    }
-                }
-                _ => None,
-            };
-            if let Some(reason) = stale
-                && remove(&path)
-            {
-                expired(&[], reason);
             }
         }
         Ok(reset)
@@ -1286,19 +1160,6 @@ fn is_journal_file(path: &Path) -> io::Result<bool> {
         && path.metadata()?.is_file())
 }
 
-fn parse_seal(file: File) -> Result<SealedConversation, JournalError> {
-    let mut bytes = Vec::new();
-    file.take(MAX_SEAL_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SEAL_BYTES {
-        return Err(JournalError::Corrupt);
-    }
-    let seal = serde_json::from_slice::<Seal>(&bytes).map_err(|_invalid| JournalError::Corrupt)?;
-    UNIX_EPOCH
-        .checked_add(Duration::from_millis(seal.at_ms))
-        .map(|at| SealedConversation { at })
-        .ok_or(JournalError::Corrupt)
-}
-
 fn remove(path: &Path) -> bool {
     match fs::remove_file(path) {
         Ok(()) => true,
@@ -1361,12 +1222,11 @@ enum Expiry {
     FileAge,
     RecordAge,
     AgentCap,
-    Seal,
 }
 
 fn expired(evicted: &[RecordId], reason: Expiry) {
     let whole_file = match reason {
-        Expiry::FileAge | Expiry::Seal => true,
+        Expiry::FileAge => true,
         Expiry::RecordAge | Expiry::AgentCap => false,
     };
     if evicted.is_empty() && !whole_file {
@@ -1382,7 +1242,6 @@ fn expired(evicted: &[RecordId], reason: Expiry) {
                 Expiry::FileAge => "file-age",
                 Expiry::RecordAge => "record-age",
                 Expiry::AgentCap => "agent-cap",
-                Expiry::Seal => "seal",
             },
             "gateway.journal.expired"
         );

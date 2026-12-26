@@ -140,12 +140,7 @@ async fn tool_turn() {
         1_000_000,
     );
     Arc::get_mut(&mut runner).unwrap().journal = Some(Arc::new(
-        crate::journal::Journal::open(
-            journal.path(),
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-        )
-        .unwrap(),
+        crate::journal::Journal::open(journal.path(), Duration::from_secs(3600)).unwrap(),
     ));
     run_session(
         Arc::clone(&runner),

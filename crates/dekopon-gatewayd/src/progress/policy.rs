@@ -11,7 +11,6 @@ use dekopon_agent::{
     attachment::{AttachmentReference, PostError, PostReport, ReplyAttachments},
     progress::FOLLOW_ACTIVITY_DELAY,
 };
-use dekopon_broker_protocol::ConversationKind;
 use dekopon_model::{ModelText, model::LiveText};
 use futures_util::future::BoxFuture;
 use tokio::{
@@ -369,7 +368,6 @@ pub(crate) struct ProgressInputs {
     pub target: Option<LivenessTarget>,
     pub reply: ReplyTarget,
     pub transport: String,
-    pub conversation: ConversationKind,
     pub detail: ProgressDetail,
     pub liveness: Arc<ResolvedLiveness>,
     pub settings: LivenessSettings,
@@ -1068,7 +1066,6 @@ struct Live {
     target: Option<LivenessTarget>,
     reply: ReplyTarget,
     transport: String,
-    conversation: ConversationKind,
     detail: ProgressDetail,
     liveness: Arc<ResolvedLiveness>,
     settings: LivenessSettings,
@@ -1125,7 +1122,6 @@ impl Live {
             target: inputs.target,
             reply: inputs.reply,
             transport: inputs.transport,
-            conversation: inputs.conversation,
             detail: inputs.detail,
             liveness: inputs.liveness,
             settings: inputs.settings,
@@ -1782,7 +1778,7 @@ impl Live {
             Terminal::Failed(_) | Terminal::Stopped(_) if let Some(text) = &reminder => {
                 Terminal::Failed(text.clone())
             }
-            Terminal::Stopped(StopCause::Cancelled(_) | StopCause::SealedThread)
+            Terminal::Stopped(StopCause::Cancelled(_))
                 if self.visibility.defers_activity()
                     && self.message.is_none()
                     && !self.indicator_active
@@ -2005,7 +2001,7 @@ impl Live {
 
     fn stopped(&self) -> Terminal {
         let by = self.cancellation.source().unwrap_or(CancelSource::Operator);
-        Terminal::Stopped(StopCause::cancelled(by, self.conversation))
+        Terminal::Stopped(StopCause::Cancelled(by))
     }
 
     fn notice(&self, delivery: &Delivery) -> Option<Terminal> {
@@ -2029,7 +2025,6 @@ impl Live {
                 CancelVia::MainBox => false,
             },
             StopCause::Cancelled(CancelSource::Operator | CancelSource::Budget { .. })
-            | StopCause::SealedThread
             | StopCause::Model(..)
             | StopCause::EmptyAnswer
             | StopCause::MaxSteps
@@ -2088,7 +2083,7 @@ impl Live {
             Terminal::Stopped(cause) => {
                 let stopped = cause.line(&self.liveness.templates);
                 match (cause, streamed) {
-                    (StopCause::Cancelled(_) | StopCause::SealedThread, Some(partial)) => {
+                    (StopCause::Cancelled(_), Some(partial)) => {
                         self.finalize(
                             OutboundReply::text(ended(partial.as_str(), &stopped)),
                             generation,
@@ -2096,7 +2091,7 @@ impl Live {
                         )
                         .await
                     }
-                    (StopCause::Cancelled(_) | StopCause::SealedThread, None) => {
+                    (StopCause::Cancelled(_), None) => {
                         self.finalize(OutboundReply::text(stopped), generation, Finalizing::Line)
                             .await
                     }
@@ -2729,16 +2724,13 @@ fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32,
             audit.event = "gateway.progress",
             kind = match terminal {
                 Terminal::Answered(_) | Terminal::Question(_) => "terminal_answered",
-                Terminal::Stopped(StopCause::Cancelled(_) | StopCause::SealedThread) => "terminal_cancelled",
+                Terminal::Stopped(StopCause::Cancelled(_)) => "terminal_cancelled",
                 Terminal::Stopped(StopCause::Model(..) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
                 | Terminal::Failed(_) => "terminal_failed",
                 Terminal::Silent => "terminal_silent",
             },
             by = match terminal {
                 Terminal::Stopped(StopCause::Cancelled(by)) => Some(cancel_label(*by)),
-                Terminal::Stopped(StopCause::SealedThread) => Some(cancel_label(CancelSource::Budget {
-                    limit: BudgetLimit::WallClock,
-                })),
                 Terminal::Stopped(StopCause::Model(..) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
                 | Terminal::Answered(_) | Terminal::Question(_) | Terminal::Failed(_) | Terminal::Silent => None,
             },

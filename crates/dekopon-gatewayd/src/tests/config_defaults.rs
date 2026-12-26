@@ -321,7 +321,6 @@ async fn a_memory_path_enables_stored_turns_and_resolves_relative_to_the_config(
     assert_eq!(window.forget_after, Duration::from_secs(86_400));
     let journal = resolved.journal.expect("journal");
     assert_eq!(journal.retention, Duration::from_secs(7 * 86_400));
-    assert_eq!(journal.seal_retention, Duration::from_secs(86_400));
     assert!(journal.dir.is_absolute() && journal.dir.ends_with("journal"));
     let knobs = resolved.routes[0]
         .memory_knobs
