@@ -28,7 +28,7 @@ use dekopon_model::{
     blocking::BlockingModel,
     codex::CodexClient,
     inference::ModelClient,
-    model::{ChatModel, CompletionOptions, LiveText, SessionConversation},
+    model::{ChatModel, CompletionOptions, SessionConversation},
     openai::OpenAiClient,
 };
 use dekopon_process::{
@@ -85,6 +85,7 @@ mod failover;
 pub(crate) use failover::Failover;
 mod learned;
 mod mail;
+mod memories;
 pub(crate) use mail::MailRoom;
 mod overheard;
 pub(crate) use overheard::Due;
@@ -4661,17 +4662,12 @@ async fn session_turn(
         detail,
         visibility,
     );
-    let live_text = if crate::progress::shows_live_text(
+    let options = options.with_live_text(crate::progress::live_text(
         driver.as_ref(),
         settings,
         message.liveness.as_ref(),
         &message.reply,
-    ) {
-        LiveText::Shown
-    } else {
-        LiveText::Hidden
-    };
-    let options = options.with_live_text(live_text);
+    ));
     let slack_turn = !is_digest
         && driver.slack().is_some()
         && matches!(message.reply, ReplyTarget::Slack { .. });
@@ -4905,22 +4901,28 @@ async fn session_turn(
         MailNotices::Gateway => false,
         MailNotices::Command => mail::may_count(&leg),
     };
-    // Progress joins the leg after the count, or a followed thread would show work for a message the agent declines.
-    let leg = if counts_mail {
+    let mut memories = None;
+    // Progress joins the leg after these commands, or a followed thread would show work for a message the agent declines.
+    let leg = if counts_mail || !leg.memories().is_empty() {
         let leg = Arc::new(leg);
-        let runtime = ShellRuntime {
+        let runtime = || ShellRuntime {
             invoker: Arc::clone(&leg),
             limits: opening_limits,
             calls: calls.clone(),
             threads: runner.shell_threads.clone(),
         };
-        if let Some(notice) = mail::count(runner, runtime).await {
+        if counts_mail && let Some(notice) = mail::count(runner, runtime()).await {
             text.push_str("\n\n");
             text.push_str(&notice);
         }
-        // Only a gateway that is shutting down leaves the count holding the leg.
+        if !leg.memories().is_empty() {
+            let who = arrivals::runs_as(route, message);
+            memories = memories::listing(runner, runtime(), who).await;
+            deferred.memories = memories.as_deref().map(memories::recorded);
+        }
+        // Only a gateway that is shutting down leaves a command holding the leg.
         let Some(leg) = Arc::into_inner(leg) else {
-            return Ended::failed("mail-count-task");
+            return Ended::failed("opening-task");
         };
         leg
     } else {
@@ -5320,6 +5322,9 @@ async fn session_turn(
                     learned::append_team(&mut text, &notes, &who);
                 }
             }
+            if let Some(memories) = memories {
+                text.push_str(&memories);
+            }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_receipt(receipt)
                 .with_earlier(&earlier)
@@ -5662,6 +5667,7 @@ async fn session_turn(
                         opening,
                         cap,
                         &mut steers.raw_texts.lock(),
+                        deferred.memories.as_deref(),
                     );
                     retain_completed_work(
                         &mut captured,

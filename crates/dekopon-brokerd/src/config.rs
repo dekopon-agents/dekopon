@@ -9,7 +9,7 @@ use std::{
 
 use dekopon_broker::{
     AgentCredentials, AttestorGrant, AuthenticatedContext, BrokerLimits, ChatMemory, ContextError,
-    CredentialProblem,
+    CredentialProblem, MemoryConfig,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, DEFAULT_MAX_TOTAL_MEMORY_BYTES, LockedProviderSource,
@@ -21,7 +21,7 @@ use dekopon_broker_protocol::{
 };
 use dekopon_concurrency::offload;
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId,
+    Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId, MemoryName,
     PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, Subject,
     fragments::{self, FragmentError, MergeRules, Selection},
     projection::{Projection, ProjectionError},
@@ -83,6 +83,8 @@ pub struct BrokerdConfig {
     pub policies_path: Option<PathBuf>,
     #[serde(default)]
     pub capabilities: BTreeMap<ProviderId, ProviderCapabilities>,
+    #[serde(default)]
+    pub memories: BTreeMap<MemoryName, MemoryConfig>,
     #[serde(default)]
     pub provider_settings: BTreeMap<ProviderId, serde_json::Value>,
     #[serde(default)]
@@ -485,6 +487,7 @@ impl ConfigSnapshot {
             "agents",
             "policiesPath",
             "capabilities",
+            "memories",
         ];
         Self(
             mapping
@@ -750,6 +753,7 @@ pub struct ResolvedConfig {
     pub policies_path: Option<PathBuf>,
     pub policies: String,
     pub capabilities: BTreeMap<ProviderId, ProviderCapabilities>,
+    pub memories: BTreeMap<MemoryName, MemoryConfig>,
     pub host_limits: BrokerHostLimits,
     pub(crate) compile_on_load: bool,
     pub host_options: BrokerHostOptions,
@@ -922,7 +926,13 @@ pub async fn load_in(
 }
 
 const MERGE_RULES: MergeRules = MergeRules {
-    merged_by_name: &["principals", "agents", "capabilities", "providerSettings"],
+    merged_by_name: &[
+        "principals",
+        "agents",
+        "capabilities",
+        "memories",
+        "providerSettings",
+    ],
     concatenated: &["identities", "providers"],
 };
 const MAX_NON_PUBLIC_HTTPS: usize = 8;
@@ -1667,6 +1677,7 @@ async fn resolve(
         policies_path,
         policies: String::new(),
         capabilities: config.capabilities,
+        memories: config.memories,
         host_limits,
         compile_on_load: config.compile_on_load,
         host_options: BrokerHostOptions {

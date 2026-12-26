@@ -359,6 +359,7 @@ async fn invoke(
     let CommandRunOutcome::Proposed {
         capability,
         input,
+        memory: None,
         secret_use,
     } = outcome
     else {
@@ -387,6 +388,7 @@ async fn invoke(
                     .unwrap(),
                 capability,
                 input,
+                memory: None,
                 secret_use,
             },
             AssetInputs {

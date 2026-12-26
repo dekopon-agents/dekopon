@@ -43,7 +43,7 @@ fn done() -> Vec<u8> {
     )
 }
 
-async fn turn(
+pub(super) async fn turn(
     runner: &Arc<SessionRunner>,
     route: &BoundRoute,
     inbound: InboundMessage,
@@ -421,14 +421,14 @@ async fn failover_retries_only_unframed_truncation_before_output() {
     }
 }
 
-fn answer_events(text: &str) -> String {
+pub(super) fn answer_events(text: &str) -> String {
     format!(
         "data: {}\n\n",
         json!({"choices":[{"delta":{"content":text}}]})
     )
 }
 
-fn dropped_after(sent: &str) -> Vec<u8> {
+pub(super) fn dropped_after(sent: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sent}",
         sent.len() + 1
@@ -445,7 +445,7 @@ fn streamed_done() -> Vec<u8> {
     .into_bytes()
 }
 
-fn streaming_settings(base: &str) -> Value {
+pub(super) fn streaming_settings(base: &str) -> Value {
     let mut config = settings(base);
     config["models"][0]["stream"] = json!(true);
     config

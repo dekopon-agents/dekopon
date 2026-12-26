@@ -641,8 +641,10 @@ async fn the_spawn_command_accepts_the_same_model_segments_as_the_listener() {
             CommandRunOutcome::Proposed {
                 capability,
                 input,
+                memory,
                 secret_use,
             } => {
+                assert_eq!(memory, None);
                 assert_eq!(
                     capability.as_str(),
                     format!("gateway-control.{SPAWN_OPERATION}")

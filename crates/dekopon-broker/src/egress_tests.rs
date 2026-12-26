@@ -285,6 +285,7 @@ async fn invoke_scoped(
                     .parse()
                     .expect("traceparent"),
                 input,
+                memory: None,
                 secret_use: None,
             },
             dekopon_broker_host::asset::AssetInputs {

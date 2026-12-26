@@ -756,6 +756,7 @@ async fn boot_proposing(
     let CommandRunOutcome::Proposed {
         capability,
         input,
+        memory: None,
         secret_use: Some(mut secret_use),
     } = broker
         .run_command(
@@ -784,6 +785,7 @@ async fn boot_proposing(
             .parse()
             .unwrap(),
         input,
+        memory: None,
         secret_use: Some(secret_use),
     };
     let outcome = broker

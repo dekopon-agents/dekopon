@@ -1739,6 +1739,88 @@ fn secret_use_is_a_separate_exact_resource_decision() {
     assert!(matches!(unknown, PolicyBuildError::UnknownSecret { .. }));
 }
 
+fn world_with_memories() -> PolicyWorld {
+    world().with_memories(
+        ["house", "team"].map(|name| name.parse().unwrap()),
+        ["cli-probe.upper".parse().unwrap()],
+    )
+}
+
+fn memory_request(principal: &str, memory: &str) -> PolicyRequest {
+    PolicyRequest {
+        target: PolicyTarget::Memory {
+            memory: memory.parse().unwrap(),
+            capability: "cli-probe.upper".parse().unwrap(),
+            effect: EffectKind::ReadOnly,
+            risk: RiskLevel::Low,
+        },
+        ..capability_request(principal, "cli-probe.upper", session())
+    }
+}
+
+fn memory_permit(resource: &str) -> String {
+    format!(
+        r#"@id("opens")
+           permit(principal == Dekopon::Principal::"cpetersen",
+                  action == Dekopon::Action::"cli-probe.upper",
+                  resource == Dekopon::{resource});"#
+    )
+}
+
+#[test]
+fn a_permit_for_one_memory_opens_only_that_memory() {
+    let engine =
+        PolicyEngine::new(&memory_permit(r#"Memory::"house""#), &world_with_memories()).unwrap();
+    let house = engine.authorize(memory_request("cpetersen", "house"));
+    assert!(house.allowed, "{house:?}");
+    assert_eq!(house.determining_policy_ids, ["opens"]);
+    for (principal, memory) in [("cpetersen", "team"), ("direct-caller", "house")] {
+        assert!(!engine.authorize(memory_request(principal, memory)).allowed);
+    }
+}
+
+#[test]
+fn a_rule_that_names_an_undeclared_memory_is_refused_in_both_loading_modes() {
+    let text = memory_permit(r#"Memory::"hose""#);
+    let world = world_with_memories();
+    for error in [
+        PolicyEngine::new(&text, &world).unwrap_err(),
+        PolicyEngine::new_lenient(&text, &world).unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                error,
+                PolicyBuildError::UnknownMemory { ref policy, ref memory }
+                    if policy == "opens" && memory == "hose"
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_permit_on_the_provider_opens_no_memory() {
+    let engine = PolicyEngine::new(
+        &memory_permit(r#"Provider::"cli-probe""#),
+        &world_with_memories(),
+    )
+    .unwrap();
+    assert!(
+        !engine
+            .authorize(memory_request("cpetersen", "house"))
+            .allowed
+    );
+}
+
+#[test]
+fn a_memory_rule_for_an_unloaded_capability_is_tolerated_only_when_lenient() {
+    let text = memory_permit(r#"Memory::"house""#).replace("cli-probe.upper", "notes.read");
+    assert!(PolicyEngine::new(&text, &world_with_memories()).is_err());
+    let (_, unresolved) = PolicyEngine::new_lenient(&text, &world_with_memories()).unwrap();
+    assert_eq!(unresolved.len(), 1, "{unresolved:?}");
+    assert_eq!(unresolved[0].kind, UnresolvedKind::Capability);
+}
+
 #[test]
 fn world_refusal_names_all_reserved_and_duplicate_capabilities() {
     let error = PolicyWorld::new(

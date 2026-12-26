@@ -207,6 +207,7 @@ fn request(id: &str) -> InvocationRequest {
             .parse::<CapabilityId>()
             .expect("valid capability fixture"),
         trace_parent: TRACE_PARENT.parse().expect("valid traceparent fixture"),
+        memory: None,
         secret_use: None,
         input: json!({"text": "hello through broker"}),
     }
@@ -611,6 +612,7 @@ when { context.capability == "http-probe.fetch"
         id: "invoke-secret-service".parse().expect("invocation"),
         capability: "http-probe.fetch".parse().expect("capability"),
         trace_parent: TRACE_PARENT.parse().expect("valid traceparent fixture"),
+        memory: None,
         secret_use: Some(SecretUseProposal::HttpBearer {
             secret: "drn:secret:api/token".parse().expect("DRN"),
         }),
