@@ -268,30 +268,6 @@ async fn an_answer_appears_as_it_is_written_and_ends_as_the_same_answer_sent_who
     assert_whole_and_once(&slack, &answer).await;
 }
 
-fn length_as_slack_counts(text: &str) -> usize {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('✅', ":white_check_mark:")
-        .replace(
-            '🤭',
-            ":smiling_face_with_smiling_eyes_and_hand_covering_mouth:",
-        )
-        .chars()
-        .count()
-}
-
-fn limiting_edited_text() -> ScriptedSlack {
-    ScriptedSlack::reading(|method, _, body| {
-        let text = body["text"].as_str().unwrap_or_default();
-        if method == "chat.update" && length_as_slack_counts(text) > 4_000 {
-            Reply::Refused("msg_too_long")
-        } else {
-            Reply::Taken
-        }
-    })
-}
-
 fn repeated(text: &str, chars: usize) -> String {
     text.chars().cycle().take(chars).collect()
 }
@@ -304,7 +280,7 @@ async fn an_answer_past_an_edits_text_limit_as_slack_counts_it_still_ends_in_pla
         repeated("a < b & c > d ✅ ", 5_000),
         repeated("🤭", 5_000),
     ] {
-        let slack = limiting_edited_text();
+        let slack = taken();
         let turn = Turn::start(&slack);
         turn.write(1, &answer);
         slack.reached("chat.startStream", 1).await;
@@ -320,7 +296,7 @@ async fn an_answer_past_an_edits_text_limit_as_slack_counts_it_still_ends_in_pla
 
 #[tokio::test]
 async fn every_edit_that_fits_a_message_keeps_its_text_within_slacks_count() {
-    let slack = limiting_edited_text();
+    let slack = taken();
     let driver = slack_with(
         &slack.base,
         SlackExperience::Classic,

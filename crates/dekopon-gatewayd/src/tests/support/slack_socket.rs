@@ -151,8 +151,11 @@ pub(crate) fn slack_handler(
             let url = sockets.lock().pop_front().unwrap_or_default();
             json!({"ok": true, "url": url})
         }
-        "/api/chat.postMessage" => {
+        "/api/chat.postMessage" | "/api/chat.update" => {
             let post: Value = serde_json::from_str(body).unwrap();
+            if let Some(code) = slack_size_error(path.trim_start_matches("/api/"), &post) {
+                return json!({"ok": false, "error": code});
+            }
             json!({"ok": true, "channel": post["channel"], "ts": "1700000000.000100"})
         }
         _ if let Some(user) = path.strip_prefix("/api/users.info?user=") => {
