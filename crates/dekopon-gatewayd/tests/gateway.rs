@@ -1956,7 +1956,7 @@ async fn route_only_seen_reaches_the_local_steer_frame() {
     let hold = ModelHold::new();
     let fixture = boot_with(
         temporary(),
-        vec![final_answer("discarded"), final_answer("finished")],
+        vec![final_answer("a draft"), final_answer("finished")],
         "plain",
         false,
         &Timing {
@@ -1982,7 +1982,7 @@ async fn route_only_seen_reaches_the_local_steer_frame() {
     .expect("steer frame");
     assert_eq!(seen, [json!({"reaction": true})]);
     hold.release();
-    assert_eq!(asking.await.expect("answer"), "finished");
+    assert_eq!(asking.await.expect("answer"), "a draft\n\nfinished");
     fixture.shutdown().await;
 }
 

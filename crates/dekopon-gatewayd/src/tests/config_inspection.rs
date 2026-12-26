@@ -125,6 +125,7 @@ async fn an_authorized_agent_can_inspect_its_credential_free_effective_configura
             "bash".to_owned(),
             IMPROVEMENT_TOOL_NAME.to_owned(),
             AGENT_CONFIG_TOOL_NAME.to_owned(),
+            "drop_unsent_reply".to_owned(),
             "fetch_chat_asset".to_owned()
         ]
     );

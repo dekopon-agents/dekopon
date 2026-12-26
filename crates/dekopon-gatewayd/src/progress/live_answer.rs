@@ -51,16 +51,25 @@ pub(super) enum Drawn {
 pub(super) enum Finished {
     InPlace(MessageRef),
     MayHaveLanded(TransportError),
-    // Nothing of it is left in the chat, so the caller posts the whole text.
-    Whole { showed: Option<String> },
+    // The caller posts the whole text, over the message Slack kept if there is one.
+    Whole {
+        showed: Option<String>,
+        kept: Option<MessageRef>,
+    },
 }
 
-type Leaving = oneshot::Receiver<Result<(), TransportError>>;
+enum Withdrawn {
+    Leaving {
+        message: MessageRef,
+        removed: oneshot::Receiver<Result<(), TransportError>>,
+    },
+    Kept(MessageRef),
+}
 
 pub(super) struct LiveAnswer {
     text: watch::Receiver<StreamedText>,
     open: Option<Open>,
-    leaving: Option<Leaving>,
+    withdrawn: Option<Withdrawn>,
     starting: Starting,
     not_before: Instant,
     next: Option<Instant>,
@@ -71,7 +80,7 @@ impl LiveAnswer {
         Self {
             text,
             open: None,
-            leaving: None,
+            withdrawn: None,
             starting: Starting::Allowed,
             not_before: Instant::now(),
             next: None,
@@ -104,7 +113,7 @@ impl LiveAnswer {
             let next = self.next;
             tokio::select! {
                 biased;
-                () = gone(&mut self.leaving), if self.leaving.is_some() => self.schedule(),
+                () = settled(&mut self.withdrawn), if self.is_leaving() => self.schedule(),
                 changed = self.text.changed() => match changed {
                     Ok(()) => self.schedule(),
                     Err(_closed) => return std::future::pending().await,
@@ -119,6 +128,13 @@ impl LiveAnswer {
         }
     }
 
+    fn is_leaving(&self) -> bool {
+        match self.withdrawn {
+            Some(Withdrawn::Leaving { .. }) => true,
+            Some(Withdrawn::Kept(_)) | None => false,
+        }
+    }
+
     fn schedule(&mut self) {
         let text = self.text.borrow();
         let whole = text.text.as_str();
@@ -128,8 +144,8 @@ impl LiveAnswer {
                 Writing::Appending => (whole.len() > open.sent).then_some(self.not_before),
                 Writing::Frozen | Writing::StoppedByReader => None,
             },
-            // A message on its way out would show beside the new one.
-            (None, Starting::Allowed) if self.leaving.is_none() => {
+            // A withdrawn message still in the chat would show beside the new one.
+            (None, Starting::Allowed) if self.withdrawn.is_none() => {
                 opens(whole).then_some(self.not_before)
             }
             (None, Starting::Allowed | Starting::Over) => None,
@@ -211,17 +227,26 @@ impl LiveAnswer {
 
     fn withdraw(&mut self, slack: &SlackReplier) {
         if let Some(open) = self.open.take() {
-            match slack.withdraw_stream(&open.message) {
-                Ok(leaving) => self.leaving = Some(leaving),
-                Err(error) => rendered("error", Some(error.category())),
-            }
+            self.withdrawn = Some(match slack.withdraw_stream(&open.message) {
+                Ok(removed) => Withdrawn::Leaving {
+                    message: open.message,
+                    removed,
+                },
+                Err(error) => {
+                    rendered("error", Some(error.category()));
+                    Withdrawn::Kept(open.message)
+                }
+            });
         }
     }
 
-    // Returns once nothing of it shows, so that what replaces it is never a second copy.
-    pub(super) async fn remove(mut self, slack: &SlackReplier) {
+    // Gives back the message Slack kept, so that what replaces it is never a second copy.
+    pub(super) async fn remove(mut self, slack: &SlackReplier) -> Option<MessageRef> {
         self.withdraw(slack);
-        gone(&mut self.leaving).await;
+        settled(&mut self.withdrawn).await;
+        match self.withdrawn? {
+            Withdrawn::Leaving { message, .. } | Withdrawn::Kept(message) => Some(message),
+        }
     }
 
     // The text of a turn that broke off stays above the reason, even in a message Slack closed.
@@ -232,19 +257,18 @@ impl LiveAnswer {
         finalizing: Finalizing,
         cancellation: &SessionCancellation,
     ) -> Finished {
-        let finished = self.finish_in_place(slack, reply, finalizing).await;
-        match finished {
-            Finished::InPlace(_) | Finished::MayHaveLanded(_) => {}
-            Finished::Whole { .. } => {
+        match self.finish_in_place(slack, reply, finalizing).await {
+            finished @ (Finished::InPlace(_) | Finished::MayHaveLanded(_)) => finished,
+            Finished::Whole { showed, .. } => {
                 // Slack may hold back the removal, and a Stop then still ends the answer.
                 match finalizing {
                     Finalizing::Answer => cancellation.start_delivery(),
                     Finalizing::Line => {}
                 }
-                self.remove(slack).await;
+                let kept = self.remove(slack).await;
+                Finished::Whole { showed, kept }
             }
         }
-        finished
     }
 
     async fn finish_in_place(
@@ -254,10 +278,14 @@ impl LiveAnswer {
         finalizing: Finalizing,
     ) -> Finished {
         let Some(open) = &self.open else {
-            return Finished::Whole { showed: None };
+            return Finished::Whole {
+                showed: None,
+                kept: None,
+            };
         };
         let unfinished = || Finished::Whole {
             showed: self.showing(),
+            kept: None,
         };
         if !self.holds_current_text() || !slack.fits_one_message(reply) {
             return unfinished();
@@ -305,7 +333,7 @@ impl LiveAnswer {
                 } else {
                     self.showing()
                 };
-                return Finished::Whole { showed };
+                return Finished::Whole { showed, kept: None };
             }
         }
         slack.remember_streamed(&open.message, reply);
@@ -351,14 +379,21 @@ async fn traced<T>(
     result
 }
 
-async fn gone(leaving: &mut Option<Leaving>) {
-    let Some(removed) = leaving else { return };
-    match removed.await {
-        Ok(Ok(())) => rendered("withdrawn", None),
-        Ok(Err(error)) => rendered("error", Some(error.category())),
-        Err(_dropped) => rendered("error", Some("removal-dropped")),
-    }
-    *leaving = None;
+async fn settled(withdrawn: &mut Option<Withdrawn>) {
+    let Some(Withdrawn::Leaving { message, removed }) = withdrawn else {
+        return;
+    };
+    let category = match removed.await {
+        Ok(Ok(())) => {
+            rendered("withdrawn", None);
+            *withdrawn = None;
+            return;
+        }
+        Ok(Err(error)) => error.category(),
+        Err(_dropped) => "removal-dropped",
+    };
+    rendered("error", Some(category));
+    *withdrawn = Some(Withdrawn::Kept(message.clone()));
 }
 
 fn opens(text: &str) -> bool {

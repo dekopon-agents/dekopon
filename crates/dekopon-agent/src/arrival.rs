@@ -464,8 +464,9 @@ pub fn companion(input: impl Arrival) -> Option<String> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Expects {
+    #[default]
     Nothing,
     // Ends a turn's silence only where a subagent's question allowed it.
     Reply,

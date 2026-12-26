@@ -324,7 +324,7 @@ async fn a_discord_mention_brings_the_waiting_lines_into_the_running_turn() {
         result.expect("session completes");
     }
     assert_eq!(models.requests(), 2);
-    assert_eq!(driver.replies(), ["final"]);
+    assert_eq!(driver.replies(), ["draft\n\nfinal"]);
     let users = user_texts(models.prompt(1));
     let [.., finding, log, mention] = users.as_slice() else {
         panic!("the running turn sees both lines and the mention: {users:?}");

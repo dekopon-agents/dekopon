@@ -127,7 +127,7 @@ async fn three_signed_photos_and_a_question_share_one_turn_that_fetches_every_fi
         service.await.unwrap(),
         crate::ServeOutcome::Shutdown
     ));
-    assert_eq!(driver.replies(), ["They match."]);
+    assert_eq!(driver.replies(), ["What about it?\n\nThey match."]);
     assert_eq!(models.requests(), 5);
     assert_eq!(*fetcher.0.lock(), ["1", "2", "3"]);
     let joined = models.prompt(1);

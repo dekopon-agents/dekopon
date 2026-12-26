@@ -1890,11 +1890,14 @@ impl Live {
         let in_place = self.ends_in_stream(&terminal);
         let streamed = self.streamed_text(&terminal);
         if !in_place {
-            let showed = self
+            let (showed, kept) = self
                 .deliver_with_status(async |live| live.withdraw_live_answer().await)
                 .await;
-            self.withdrawn = match &terminal {
-                Terminal::Answered(_) => showed,
+            self.withdrawn = match &mut terminal {
+                Terminal::Answered(reply) => {
+                    reply.replaces = kept.map(Box::new);
+                    showed
+                }
                 Terminal::Question(_)
                 | Terminal::Failed(_)
                 | Terminal::Stopped(_)
@@ -1917,6 +1920,7 @@ impl Live {
             && driver.slack().is_some()
             && !in_place
             && (self.message.is_none()
+                || reply.replaces.is_some()
                 || driver
                     .text_posts(reply)
                     .is_some_and(|parts| !parts.fits_update()))
@@ -2229,13 +2233,12 @@ impl Live {
         }
     }
 
-    async fn withdraw_live_answer(&mut self) -> Option<String> {
+    async fn withdraw_live_answer(&mut self) -> (Option<String>, Option<MessageRef>) {
         let (Some(answer), Some(slack)) = (self.live_answer.take(), self.driver.slack()) else {
-            return None;
+            return (None, None);
         };
         let showed = answer.showing();
-        answer.remove(slack).await;
-        showed
+        (showed, answer.remove(slack).await)
     }
 
     // Gives the reply back when it still has to be posted whole.
@@ -2259,8 +2262,9 @@ impl Live {
                     UndeliveredAnswer::said(&source, self.reply.service()),
                 ));
             }
-            Finished::Whole { showed } => {
+            Finished::Whole { showed, kept } => {
                 self.withdrawn = showed;
+                reply.replaces = kept.map(Box::new);
                 return Err(reply);
             }
         };
@@ -2290,7 +2294,7 @@ impl Live {
                 self.counters.steers.load(Ordering::Relaxed) > self.steers_at_post
             }
         };
-        if self.message.is_some() && moved {
+        if self.message.is_some() && (moved || reply.replaces.is_some()) {
             self.discard().await;
             return self.deliver_as(reply, finalizing).await;
         }

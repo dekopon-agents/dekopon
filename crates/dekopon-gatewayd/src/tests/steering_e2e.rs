@@ -6,6 +6,7 @@ use crate::{
 use dekopon_test_support::Record;
 use tracing::instrument::WithSubscriber as _;
 
+pub(super) const KEPT: &str = "[gateway: The reply you just finished will be sent, with what you write next below it. Don't repeat it; answer only the new input. If the new input cancels that reply, call drop_unsent_reply and it won't be sent.]";
 pub(super) const WITHHELD: &str = "[gateway: The reply or question you just wrote has not been sent, because new input arrived first. Only the one you finish with will be. If what you wrote is still wanted, give it again in full. If the new input cancels it, leave it out.]";
 
 async fn finish_run(task: tokio::task::JoinHandle<()>) {
@@ -17,11 +18,12 @@ async fn finish_run(task: tokio::task::JoinHandle<()>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn both_steering_flavors_consume_the_second_message_before_one_final_reply() {
-    for (flavor, turns) in [
-        (Steering::Abort, vec![answer("final")]),
+    for (flavor, turns, reply) in [
+        (Steering::Abort, vec![answer("final")], "final"),
         (
             Steering::Boundary,
-            vec![answer("discarded draft"), answer("final")],
+            vec![answer("finished first"), answer("final")],
+            "finished first\n\nfinal",
         ),
     ] {
         let (capture, _subscriber) = capture_spans();
@@ -71,7 +73,7 @@ async fn both_steering_flavors_consume_the_second_message_before_one_final_reply
             usize::from(flavor == Steering::Abort)
         );
         assert_eq!(models.requests(), 2);
-        assert_eq!(driver.replies(), ["final"]);
+        assert_eq!(driver.replies(), [reply]);
         let retry = models.prompt(1);
         assert!(
             retry
@@ -81,7 +83,7 @@ async fn both_steering_flavors_consume_the_second_message_before_one_final_reply
         assert_eq!(
             retry
                 .iter()
-                .any(|(role, text)| role == "assistant" && text == "discarded draft"),
+                .any(|(role, text)| role == "assistant" && text == "finished first"),
             flavor == Steering::Boundary
         );
         assert_eq!(capability_listings(&mut observed), 1);
@@ -123,7 +125,7 @@ async fn oversized_steered_text_is_journaled_with_marked_prefixes_and_the_exact_
     }
     models.release();
     finish_run(held).await;
-    assert_eq!(driver.replies(), [accepted]);
+    assert_eq!(driver.replies(), [format!("draft\n\n{accepted}")]);
     assert_eq!(capability_listings(&mut observed), 1);
     let saved = only_saved_turn(journal.path(), &route);
     assert_eq!(
@@ -132,6 +134,77 @@ async fn oversized_steered_text_is_journaled_with_marked_prefixes_and_the_exact_
     );
     assert_eq!(saved.matches("{\"steer\":").count(), 3);
     assert!(saved.contains(accepted));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_turn_reads_each_sent_text_once_and_a_dropped_one_as_not_sent() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Memory {
+        Journal,
+        Resident,
+    }
+    let drop_reply = || tool_call("drop", "drop_unsent_reply", json!({}));
+    for memory in [Memory::Journal, Memory::Resident] {
+        for dropped in [false, true] {
+            let directory = temporary();
+            let (broker, _observed) =
+                stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+            let mut turns = vec![answer("the report")];
+            turns.extend(dropped.then(drop_reply));
+            turns.extend([answer("10,080"), answer("next")]);
+            let models = InterruptibleModel::new(turns);
+            let journal = temporary();
+            let factory = Arc::new(Arc::clone(&models));
+            let (runner, mut route) = match memory {
+                Memory::Journal => (
+                    journaled_runner(broker, factory, journal.path()),
+                    journal_route(),
+                ),
+                Memory::Resident => (
+                    runner_with(broker, factory, 1),
+                    persistent_route(model_config(), window()),
+                ),
+            };
+            route.steering = Steering::Boundary;
+            let driver = Arc::new(RecordingDriver::default());
+            let run = |text| {
+                run_session(
+                    Arc::clone(&runner),
+                    route.clone(),
+                    message(text),
+                    Arc::clone(&driver) as Arc<dyn ChatDriver>,
+                )
+            };
+            let held = tokio::spawn(run("write the report"));
+            models.wait_until_entered().await;
+            run("minutes in a week?").await;
+            models.release();
+            finish_run(held).await;
+            run("and now?").await;
+
+            let sent = if dropped {
+                "10,080"
+            } else {
+                "the report\n\n10,080"
+            };
+            assert_eq!(driver.replies(), [sent, "next"], "{memory:?}");
+            let prompt = models.prompt(models.requests() - 1);
+            let count = |wanted: &str| {
+                prompt
+                    .iter()
+                    .map(|(_, text)| text.matches(wanted).count())
+                    .sum::<usize>()
+            };
+            assert_eq!(count("10,080"), 1, "{prompt:?}");
+            let reports = match (memory, dropped) {
+                (Memory::Resident, true) => 0,
+                (Memory::Journal, true) | (Memory::Journal | Memory::Resident, false) => 1,
+            };
+            assert_eq!(count("the report"), 1 + reports, "{prompt:?}");
+            let told = usize::from(dropped && memory == Memory::Journal);
+            assert_eq!(count("Dropped. It won't be sent."), told, "{prompt:?}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -508,7 +581,7 @@ async fn the_pending_message_past_capacity_gets_busy_with_the_mailbox_cause() {
     ));
     models.release();
     finish_run(held).await;
-    assert_eq!(driver.replies(), [CAPACITY_REPLY, "finished"]);
+    assert_eq!(driver.replies(), [CAPACITY_REPLY, "finished\n\nfinished"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
