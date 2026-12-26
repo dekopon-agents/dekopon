@@ -374,7 +374,7 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
     println!("{stdout}");
     assert!(
         stdout.trim_end().ends_with(
-            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once"
+            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &  # works on after your reply; its answer starts your next turn here\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once"
         ),
         "{stdout}"
     );
@@ -471,10 +471,13 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
     for (args, wanted) in [
         (&["--help"][..], "message a running subagent"),
         (&["--help"], "or the agent that started you"),
-        (&["agent", "spawn", "--help"], "Start it with &"),
         (
             &["agent", "spawn", "--help"],
-            "A script that waits for it has the answer sooner, but can't be asked anything.",
+            "Start it with & and end your script: it works on after your reply, and its answer starts your next turn here.",
+        ),
+        (
+            &["agent", "spawn", "--help"],
+            "A script that waits has the answer in this turn, but can't be asked anything.",
         ),
         (
             &["agent", "message", "--help"],
