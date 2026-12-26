@@ -2,6 +2,7 @@ use std::{sync::Arc, time::SystemTime};
 
 use dekopon_agent::wake::WakeId;
 use dekopon_concurrency::Mutex;
+use dekopon_model_token_governor::Refusal;
 use dekopon_process::JobId;
 
 use super::{Anchor, Fired, WakeStore};
@@ -9,7 +10,7 @@ use crate::{
     collection::Dispositions,
     jobs::{FinishedJob, Withdrawal},
     pr_subscription::Words,
-    store::{ConversationKey, JobRow, StoreFailed},
+    store::{CameDue, ConversationKey, JobRow, Owed, StoreFailed, WaitLine},
     transport::CancelRequest,
 };
 
@@ -139,6 +140,8 @@ pub(crate) struct Delivery {
 #[must_use = "an ended job is reported by admitting its notice with the ticket in its dispositions"]
 pub(crate) struct JobNotice {
     pub(crate) report: JobReport,
+    pub(crate) due: CameDue,
+    pub(crate) owed: Owed,
     pub(crate) ticket: DeliveryTicket,
 }
 
@@ -187,6 +190,13 @@ impl JobReport {
         }
     }
 
+    pub(super) fn row(&self) -> JobRow {
+        match self {
+            Self::Restored(job) => job.row.clone(),
+            Self::Finished(job) => job.row(),
+        }
+    }
+
     pub(super) fn durable(&self) -> bool {
         match self {
             Self::Restored(_) => true,
@@ -208,6 +218,49 @@ pub(crate) enum DeliveryDisposition {
     Rejected,
     // Running this turn again could repeat its work or pay for its answers twice, so only this text is owed.
     Unposted(String),
+    OverBudget { until: SystemTime, line: WaitLine },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Announced {
+    InChat,
+    Silent,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Promised {
+    Reminder { note: String, announced: Announced },
+    Job(JobId),
+}
+
+impl Promised {
+    pub(crate) const fn announced(&self) -> Announced {
+        match self {
+            Self::Reminder { announced, .. } => *announced,
+            Self::Job(_) => Announced::InChat,
+        }
+    }
+
+    pub(crate) fn waits(&self, refusal: &Refusal) -> String {
+        let refusal = refusal.for_waiting_work();
+        self.line(&match self {
+            Self::Reminder { .. } => format!("{refusal} I'll work on it then."),
+            Self::Job(_) => format!("{refusal} I'll look at it then."),
+        })
+    }
+
+    pub(crate) fn ends(&self, refusal: &Refusal) -> String {
+        self.line(&refusal.for_waiting_work().to_string())
+    }
+
+    fn line(&self, reason: &str) -> String {
+        match self {
+            Self::Reminder { note, .. } => super::reminder_text(note, reason),
+            Self::Job(id) => {
+                crate::transport::bound_outbound(&format!("Job {id} ended.\n\n{reason}"))
+            }
+        }
+    }
 }
 
 pub(crate) struct TickEnd {
@@ -254,6 +307,20 @@ impl DeliveryTicket {
         match self.store.take() {
             Some(store) => store.settle(self, disposition),
             None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn promised(&self) -> Option<(Promised, Option<WaitLine>)> {
+        let (store, delivered) = (Arc::clone(self.store.as_ref()?), self.delivered);
+        match dekopon_concurrency::offload(move || store.promised(delivered)).await {
+            Ok(promised) => promised,
+            Err(error) => {
+                dekopon_core::warn_event!(
+                    event: "gateway_wake_unread",
+                    class: dekopon_core::TaskOutcome::from(error).category()
+                );
+                None
+            }
         }
     }
 }
