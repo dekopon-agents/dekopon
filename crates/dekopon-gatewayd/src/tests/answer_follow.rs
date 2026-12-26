@@ -1026,6 +1026,7 @@ async fn only_a_delivered_answer_to_a_persons_tag_starts_a_follow() {
         (
             "wake",
             from(MessageId::Wake {
+                due: std::time::SystemTime::now(),
                 id: dekopon_agent::wake::WakeId(1),
                 notice: String::new(),
                 owed: crate::wake::Owed::Turn,

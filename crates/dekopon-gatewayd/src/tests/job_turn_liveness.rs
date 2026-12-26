@@ -488,7 +488,7 @@ async fn a_digest_and_a_watchs_check_draw_nothing_while_they_work() {
             conversation_id: "c0123abc".into(),
         });
         let wake = Anchor::from_inbound(&person, &bound).unwrap().inbound(
-            dekopon_agent::wake::WakeId(1),
+            (dekopon_agent::wake::WakeId(1), std::time::SystemTime::now()),
             "check".into(),
             ("check".into(), crate::wake::Owed::Turn),
             origin,
@@ -519,7 +519,7 @@ fn only_a_persons_turn_lends_its_jobs_a_sign() {
     let wakes = Anchor::from_inbound(&person, &route);
     let reminder = Anchor::for_job(&person, &route).map(|anchor| {
         anchor.inbound(
-            dekopon_agent::wake::WakeId(1),
+            (dekopon_agent::wake::WakeId(1), std::time::SystemTime::now()),
             "check".into(),
             ("check".into(), crate::wake::Owed::Turn),
             crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),

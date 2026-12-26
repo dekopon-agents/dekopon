@@ -484,6 +484,7 @@ pub(super) fn subscription_wake() -> InboundMessage {
     message.subject = dekopon_core::AttestedSubject::one(subscription_anchor().subject().clone())
         .expect("one-form subject");
     message.message_id = MessageId::Wake {
+        due: std::time::SystemTime::now(),
         id: dekopon_agent::wake::WakeId(1),
         notice: "review".into(),
         origin: crate::wake::WakeOrigin::Subscription,

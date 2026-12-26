@@ -3840,6 +3840,9 @@ async fn session(
         && let Some(words) = turn.start_retold()
     {
         *notice = words.notice;
+        if let Some(room_text) = &mut message.slack_room_text {
+            *room_text = crate::transport::SlackRoomText::Authored(words.text.clone());
+        }
         message.text = words.text;
     }
     let cancellation = start.cancellation.clone();
@@ -4334,7 +4337,11 @@ async fn session_turn(
     ));
 
     let mut memory_facts = Vec::new();
-    let room_message = slack_history::source(message)
+    let ran_again = message
+        .message_id
+        .wake_id()
+        .map(|id| format!("[gateway: wake {id} ran again]"));
+    let mut room_message = slack_history::source(message)
         .zip(message.slack_authored())
         .filter(|_| shared_room && principal.is_some());
     let window = if shared_room && room_message.is_none() {
@@ -4379,11 +4386,15 @@ async fn session_turn(
                 .await;
             let (recalled_assets, next_asset_id) = match recalled {
                 Some(recalled) => {
-                    if let Some((incoming, _)) = &room_message
+                    if let Some((incoming, authored)) = &mut room_message
                         && recalled.contains_message(incoming)
                     {
-                        tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
-                        return MessageOutcome::Declined.into();
+                        // Slack repeats a post it already sent; the store offers a wake again only while its turn is owed.
+                        let Some(ran_again) = &ran_again else {
+                            tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
+                            return MessageOutcome::Declined.into();
+                        };
+                        *authored = ran_again;
                     }
                     recalled_notice = recalled.next_notice;
                     recalled_journal = recalled.snapshot;
@@ -6429,7 +6440,23 @@ async fn session_turn(
         ) => AssetDeliveryDisposition::Failed,
         (Err(_), _) => AssetDeliveryDisposition::Abandoned,
     });
-    commit_turn(&mut deferred, captured, answer);
+    let disposition = if delivered {
+        DeliveryDisposition::Handled
+    } else {
+        match reminder {
+            Some(note) if answered && !landed && !stopped => {
+                DeliveryDisposition::Unposted(crate::wake::reminder_text(note, UNDELIVERED_REPLY))
+            }
+            Some(_) | None => match unposted_reminder(&progress) {
+                DeliveryDisposition::Unposted(_) if model_away => DeliveryDisposition::Rejected,
+                delivery => delivery,
+            },
+        }
+    };
+    // Every offer of a wake that reached neither its model nor its chat would add the note again.
+    if !shared_room || disposition != DeliveryDisposition::Rejected {
+        commit_turn(&mut deferred, captured, answer);
+    }
     slack_history::keep_reply(
         runner,
         route,
@@ -6514,7 +6541,7 @@ async fn session_turn(
             stopped_by: None,
             span_failure: None,
             deferred,
-            delivery: DeliveryDisposition::Handled,
+            delivery: disposition,
         }
     } else {
         Ended {
@@ -6529,15 +6556,7 @@ async fn session_turn(
             // ask in, still names why the span is red.
             span_failure: reply_failure.or(turn_failure).or(Some("not-delivered")),
             deferred,
-            delivery: match reminder {
-                Some(note) if answered && !landed && !stopped => DeliveryDisposition::Unposted(
-                    crate::wake::reminder_text(note, UNDELIVERED_REPLY),
-                ),
-                Some(_) | None => match unposted_reminder(&progress) {
-                    DeliveryDisposition::Unposted(_) if model_away => DeliveryDisposition::Rejected,
-                    delivery => delivery,
-                },
-            },
+            delivery: disposition,
         }
     }
 }

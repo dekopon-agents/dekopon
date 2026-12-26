@@ -126,6 +126,7 @@ async fn a_reminder_and_a_job_ending_run_their_turns_in_a_thread_that_ran_out_of
         origin: crate::wake::WakeOrigin::Scheduled,
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
+        due: SystemTime::now(),
     };
     let job = MessageId::Job {
         owed: crate::wake::Owed::Turn,
@@ -385,6 +386,7 @@ async fn a_watchs_check_that_runs_out_of_time_hides_nothing_said_before_it() {
     .await;
     let mut check = message("check the build");
     check.message_id = MessageId::Wake {
+        due: std::time::SystemTime::now(),
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),

@@ -848,7 +848,7 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
                     crate::wake::Anchor::from_inbound(&message, &route)
                         .unwrap()
                         .inbound(
-                            dekopon_agent::wake::WakeId(1),
+                            (dekopon_agent::wake::WakeId(1), std::time::SystemTime::now()),
                             "reminder".into(),
                             ("scheduled".into(), crate::wake::Owed::Turn),
                             crate::wake::WakeOrigin::Scheduled,

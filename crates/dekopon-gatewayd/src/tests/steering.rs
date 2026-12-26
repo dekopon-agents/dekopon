@@ -808,6 +808,7 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
     let opened = "[message from your subagent in job 3; answer with `dekopon agent message 3.1 \"...\"`]\nwhich release?";
     let mut check = message("scheduled");
     check.message_id = MessageId::Wake {
+        due: std::time::SystemTime::now(),
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
@@ -835,6 +836,7 @@ fn a_withdrawn_question_starts_no_turn_and_the_message_behind_it_does() {
     let route = route(model_config());
     let mut check = message("scheduled");
     check.message_id = MessageId::Wake {
+        due: std::time::SystemTime::now(),
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
@@ -934,6 +936,7 @@ fn a_check_shares_its_turn_with_nothing() {
     for id in [1, 2] {
         let mut check = message("scheduled");
         check.message_id = MessageId::Wake {
+            due: std::time::SystemTime::now(),
             id: dekopon_agent::wake::WakeId(id),
             notice: String::new(),
             origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),

@@ -92,6 +92,7 @@ fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
         assert!(matches!(admit(job), crate::session::Admit::Queued));
         let mut wake = group_turn("u2", "another");
         wake.message_id = MessageId::Wake {
+            due: std::time::SystemTime::now(),
             id: dekopon_agent::wake::WakeId(1),
             notice: String::new(),
             origin: crate::wake::WakeOrigin::Scheduled,

@@ -259,6 +259,7 @@ pub(crate) enum MessageId {
         origin: WakeOrigin,
         owed: Owed,
         turn: crate::wake::WakeTurn,
+        due: std::time::SystemTime,
     },
     Job {
         origin: crate::session::JobOrigin,
@@ -280,9 +281,9 @@ pub(crate) enum MessageId {
 }
 
 // A moved room's journal is sorted by this id, among Slack's `seconds.micros` ones.
-fn job_room_id(job: dekopon_process::JobId, at: std::time::SystemTime) -> String {
+fn unposted_room_id(at: std::time::SystemTime, source: std::fmt::Arguments<'_>) -> String {
     let at = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    format!("{}.{:06}-job-{job}", at.as_secs(), at.subsec_micros())
+    format!("{}.{:06}-{source}", at.as_secs(), at.subsec_micros())
 }
 
 impl MessageId {
@@ -371,9 +372,13 @@ impl MessageId {
             | Self::QuestionAnswer(id)
             | Self::Follow(id, _)
             | Self::Untagged(id) => Some(id.clone()),
-            Self::Subagent { asker, asked, .. } => Some(job_room_id(asker.job(), *asked)),
-            Self::Job { id, ended, .. } => Some(job_room_id(*id, *ended)),
-            Self::Github(_) | Self::Wake { .. } => None,
+            Self::Subagent { asker, asked, .. } => Some(unposted_room_id(
+                *asked,
+                format_args!("job-{}", asker.job()),
+            )),
+            Self::Job { id, ended, .. } => Some(unposted_room_id(*ended, format_args!("job-{id}"))),
+            Self::Wake { id, due, .. } => Some(unposted_room_id(*due, format_args!("wake-{id}"))),
+            Self::Github(_) => None,
         }
     }
 

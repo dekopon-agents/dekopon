@@ -162,6 +162,8 @@ pub(crate) struct AnchorRow {
     pub(crate) scheduled_in: Option<TraceParent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) level: Option<dekopon_broker_protocol::ConversationLevel>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) private_channel: bool,
 }
 
 // `Conversation` refuses unknown fields because it is part of the broker's frames; a saved row may

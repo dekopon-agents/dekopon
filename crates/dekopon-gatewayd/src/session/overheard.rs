@@ -44,18 +44,17 @@ pub(crate) enum Hearing<T> {
     Line(T),
 }
 
-// A question can be asked, and a request can wait, from before its private thread was followed.
+// A question can be asked, a reminder set, and a request can wait, from before its private thread was followed.
 pub(crate) fn join_followed_room(
     table: Option<&FollowTable>,
     route: &BoundRoute,
     message: &mut InboundMessage,
 ) {
     let asked = match message.message_id {
-        MessageId::Native(_) | MessageId::QuestionAnswer(_) => true,
+        MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Wake { .. } => true,
         MessageId::Follow(..)
         | MessageId::Untagged(_)
         | MessageId::Github(_)
-        | MessageId::Wake { .. }
         | MessageId::Job { .. }
         | MessageId::Subagent { .. } => false,
     };
