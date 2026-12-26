@@ -265,7 +265,12 @@ async fn a_signed_pull_request_opens_with_all_facts_on_the_first_model_call() {
     );
     assert_eq!(
         models.tool_names(0),
-        ["bash", IMPROVEMENT_TOOL_NAME, "fetch_chat_asset"]
+        [
+            "bash",
+            IMPROVEMENT_TOOL_NAME,
+            "drop_unsent_reply",
+            "fetch_chat_asset"
+        ]
     );
 }
 

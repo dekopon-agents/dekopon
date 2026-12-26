@@ -983,6 +983,7 @@ pub(crate) struct OutboundReply {
     pub footer: Option<crate::progress::Footer>,
     pub text: String,
     pub images: Vec<GeneratedImage>,
+    pub replaces: Option<Box<MessageRef>>,
 }
 
 impl OutboundReply {
@@ -1002,6 +1003,7 @@ impl OutboundReply {
             footer: None,
             text: text.into(),
             images,
+            replaces: None,
         }
     }
 }

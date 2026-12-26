@@ -683,7 +683,12 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
             models.interrupted.load(std::sync::atomic::Ordering::SeqCst),
             0
         );
-        assert_eq!(driver.replies(), ["finished"]);
+        let sent = if restart {
+            "finished"
+        } else {
+            "draft\n\nfinished"
+        };
+        assert_eq!(driver.replies(), [sent]);
         assert_eq!(capability_listings(&mut observed), 2);
         let saved = only_saved_turn(journal.path(), &route);
         assert!(saved.contains("person said this"), "{saved}");
@@ -700,7 +705,7 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
         } else {
             assert_eq!(role, "assistant");
             assert_eq!(previous, "draft");
-            let shown = format!("{text}\n\n{}", steering_e2e::WITHHELD);
+            let shown = format!("{text}\n\n{}", steering_e2e::KEPT);
             assert_eq!(live.last().unwrap(), &("user".into(), shown));
             runner
         };

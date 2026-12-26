@@ -245,7 +245,7 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
     }
     models.release();
     finish(task).await;
-    assert_eq!(driver.replies(), ["final"]);
+    assert_eq!(driver.replies(), ["draft\n\nfinal"]);
     assert_eq!(models.requests(), 2);
     assert_eq!(models.interrupted.load(Ordering::SeqCst), 0);
     let prompt = models.prompt(1);
@@ -454,7 +454,7 @@ async fn the_ninth_participant_gets_an_independent_turn_and_handle() {
             .iter()
             .any(|(_, text)| text.contains("person9, handle p1") && text.contains("text from 9"))
     );
-    assert_eq!(driver.replies(), ["final", "ninth"]);
+    assert_eq!(driver.replies(), ["draft\n\nfinal", "ninth"]);
     assert_eq!(capability_listings(&mut observed), 9);
     assert!(
         !capture
@@ -1463,7 +1463,7 @@ async fn ana_joins_the_askers_turn(
     driver: Arc<dyn ChatDriver>,
     steps: Vec<AssistantTurn>,
 ) -> (Arc<InterruptibleModel>, Arc<SessionRunner>, BoundRoute) {
-    let models = InterruptibleModel::new([answer("draft")].into_iter().chain(steps));
+    let models = InterruptibleModel::new([answer("")].into_iter().chain(steps));
     let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
     let mut runner = Arc::into_inner(runner).unwrap();
     runner.wakes = Some(Arc::clone(store));
