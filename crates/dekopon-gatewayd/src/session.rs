@@ -75,7 +75,7 @@ use crate::{
         PostFate, ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
         credential_from, same_conversation,
     },
-    wake::{Anchor, Announced, DeliveryDisposition, SessionWakes, WaitLine},
+    wake::{Anchor, Announced, DeliveryDisposition, Owed, SessionWakes, WaitLine},
 };
 
 mod arrivals;
@@ -84,6 +84,7 @@ use arrivals::{Plan, Voice};
 use dekopon_agent::arrival::{Arrival, Cause, Lands, Opening, PreviousTurn, RunsAs, companion};
 mod failover;
 pub(crate) use failover::Failover;
+mod findings;
 mod learned;
 mod mail;
 mod memories;
@@ -4181,11 +4182,28 @@ async fn session_turn(
         }
         return MessageOutcome::Unauthorized.into();
     }
-    if let Some(text) = message.message_id.owed_post() {
-        return Ended {
-            delivery: post_failure(driver, message, text).await,
-            ..MessageOutcome::Failed.into()
-        };
+    match message.message_id.owed() {
+        Some(Owed::Post(text)) => {
+            return Ended {
+                delivery: post_failure(driver, message, text).await,
+                ..MessageOutcome::Failed.into()
+            };
+        }
+        Some(Owed::Finding(text)) => {
+            let granted = space_grants.map_or(granted, |grants| {
+                grants.iter().map(ToString::to_string).collect()
+            });
+            let chat = findings::Chat {
+                runner,
+                route,
+                message,
+                key: &key,
+                granted,
+                leg: &leg,
+            };
+            return chat.post(driver, text).await;
+        }
+        Some(Owed::Turn) | None => {}
     }
     let mapped_participants = !shared_room
         && participants::Mapping::for_turn(message) == participants::Mapping::Pending
@@ -7049,6 +7067,10 @@ async fn post_failure(
     if posted == Delivery::Delivered {
         reply_delivered(MessageOutcome::Failed);
     }
+    settled_post(&posted)
+}
+
+fn settled_post(posted: &Delivery) -> DeliveryDisposition {
     if posted.may_have_landed() {
         DeliveryDisposition::Handled
     } else {

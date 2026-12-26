@@ -30,10 +30,10 @@ fn checks_watch_for(pull_request: &PullRequestRef) -> String {
 pub(crate) const HELP: &str = concat!("wake COMMAND
   at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
   pr OWNER/REPO#42 NOTE               Wake when a workflow run on that pull request finishes, until it closes.
-  when SCRIPT --every T --for T NOTE  Watch until ready or time runs out.
+  when SCRIPT --every T --for T [--post] NOTE  Watch until ready or time runs out.
   list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
   cancel ID                           Cancel a pending wake. A turn that has already started goes on.
-  every T NOTE [--from WHEN] [--script SCRIPT]  Repeat until cancelled, first at WHEN if given. A check wakes on a new nonblank finding after its baseline. Leave clocks and ages out of what the script prints.
+  every T NOTE [--from WHEN] [--script SCRIPT [--post]]  Repeat until cancelled, first at WHEN if given. A check wakes on a new nonblank finding after its baseline. Leave clocks and ages out of what the script prints.
   digest SCRIPT --every T --for T NOTE  Post changed, nonempty snapshots in a mapped channel at most daily.
   subscriptions                       Show the pull requests followed here and their IDs. A direct message shows all of the person's.
   subscriptions cancel ID             Stop following one.
@@ -53,6 +53,8 @@ You wake each time a run on its current commit finishes, passed or not, and once
 SCRIPT exits 1 to keep waiting and 0 to wake you with what it printed. Any other exit wakes you with the error, so let a failed read through: hidden behind `exit 1`, it waits in silence until the time runs out. The script runs once now, and one that fails isn't set. A watch that's already ready prints its result and isn't set either.
 
 NOTE is what you'll be told when you wake. You get one ordinary turn here, with this conversation.
+
+--post puts NOTE and what the script printed in this chat as your message, and doesn't wake you, so it costs no turn, e.g. wake every 10m 'Open pull requests changed:' --script 'gh pr list -R owner/repo --json number,title' --post. Use it when that is already the whole message; leave it off when somebody has to think about it. A failed check, or time running out, still wakes you.
 
 It suits something that finishes elsewhere: a build, a merge, a site coming back. Waiting costs nothing; the turn it starts costs what a turn costs. Once a reply is sent you do nothing more until someone writes, so \"I'll keep an eye on it\" is only true with a wake behind it. When people here will write again soon anyway, it adds little.");
 
@@ -114,6 +116,8 @@ pub enum WakeRequest {
         from: Option<When>,
         #[arg(long)]
         script: Option<String>,
+        #[arg(long)]
+        post: bool,
     },
     Digest {
         script: String,
@@ -136,6 +140,8 @@ pub enum WakeRequest {
         every: Duration,
         #[arg(long = "for", value_name = "T", value_parser = duration)]
         until: Duration,
+        #[arg(long)]
+        post: bool,
         note: String,
     },
 }
@@ -172,10 +178,12 @@ pub enum WatchSummary {
         every: Duration,
         ends_in: Duration,
         last_output: String,
+        post: bool,
     },
     Repeat {
         every: Duration,
         last_output: Option<String>,
+        post: bool,
     },
 }
 
@@ -202,6 +210,14 @@ pub enum CancelledWake {
 pub enum WakeRefusal {
     #[error("repeating wakes require a chat with durable journal storage")]
     JournalRequired,
+    #[error(
+        "--post needs a check: wake every T NOTE --script SCRIPT --post. Without a script, leave --post off and you'll wake to write it"
+    )]
+    PostNeedsCheck,
+    #[error(
+        "nothing can be posted from here; leave --post off, and you'll wake and can comment with gh"
+    )]
+    NowhereToPost,
     #[error("repeating wakes cannot stay within the WhatsApp 24-hour window")]
     WhatsAppWindow,
     #[error("this space already has a daily digest; cancel it first")]
@@ -248,6 +264,8 @@ impl WakeRefusal {
     pub const fn telemetry_kind(&self) -> &'static str {
         match self {
             Self::JournalRequired => "journal-required",
+            Self::PostNeedsCheck => "post-needs-check",
+            Self::NowhereToPost => "nowhere-to-post",
             Self::WhatsAppWindow => "whatsapp-window",
             Self::DigestExists => "digest-exists",
             Self::SubscriptionsFull { .. } => "subscriptions-full",
@@ -562,20 +580,34 @@ fn render(summary: &WakeSummary) -> String {
         length(summary.due_in),
         summary.note
     );
+    let posts = |post: bool| {
+        if post {
+            "\nposts what it finds here by itself"
+        } else {
+            ""
+        }
+    };
     match &summary.watch {
         Some(WatchSummary::Bounded {
             every,
             ends_in,
             last_output,
+            post,
         }) => text.push_str(&format!(
-            "\nchecks every {} seconds, gives up in {} seconds\nlast output:\n{last_output}",
+            "\nchecks every {} seconds, gives up in {} seconds{}\nlast output:\n{last_output}",
             every.as_secs(),
             ends_in.as_secs(),
+            posts(*post),
         )),
-        Some(WatchSummary::Repeat { every, last_output }) => {
+        Some(WatchSummary::Repeat {
+            every,
+            last_output,
+            post,
+        }) => {
             text.push_str(&format!(
-                "\nrepeats every {} seconds until cancelled",
-                every.as_secs()
+                "\nrepeats every {} seconds until cancelled{}",
+                every.as_secs(),
+                posts(*post),
             ));
             if let Some(output) = last_output {
                 text.push_str(&format!("\nlast output:\n{output}"));

@@ -513,6 +513,7 @@ pub(crate) struct Probe {
     script: String,
     prev: CheckOutput,
     purpose: WatchPurpose,
+    post: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -551,6 +552,11 @@ impl Probe {
         self
     }
 
+    pub(crate) fn posting(mut self, post: bool) -> Self {
+        self.post = post;
+        self
+    }
+
     fn minimum_interval(&self, configured: Duration) -> Duration {
         match self.purpose {
             WatchPurpose::Ordinary => configured,
@@ -564,6 +570,7 @@ impl Probe {
             script: script.to_owned(),
             prev: CheckOutput::Waiting(String::new()),
             purpose: WatchPurpose::Ordinary,
+            post: false,
         }
     }
 
@@ -596,6 +603,7 @@ impl Probe {
             script,
             prev,
             purpose: WatchPurpose::Ordinary,
+            post: false,
         })
     }
 
@@ -859,10 +867,24 @@ impl WakeRegistrar for SessionWakes {
                 false
             }
         };
+        let post = match &request {
+            WakeRequest::Repeat {
+                post: true,
+                script: None,
+                ..
+            } => return Err(WakeRefusal::PostNeedsCheck),
+            WakeRequest::Repeat { post, .. } | WakeRequest::Watch { post, .. } => *post,
+            WakeRequest::Once { .. } | WakeRequest::Digest { .. } => false,
+        };
+        // A reply to a GitHub thread is dropped as if it had been sent.
+        if post && anchor.reply == ReplyTarget::GithubTrace {
+            return Err(WakeRefusal::NowhereToPost);
+        }
         let summary = match request {
             WakeRequest::Repeat {
                 note,
                 script,
+                post: _,
                 every_seconds,
                 from,
             } => {
@@ -871,7 +893,8 @@ impl WakeRegistrar for SessionWakes {
                 self.check(&note, first.unwrap_or_default())?;
                 let probe = script
                     .map(|script| self.baseline(&anchor, script, Baseline::Recurring, tree))
-                    .transpose()?;
+                    .transpose()?
+                    .map(|probe| probe.posting(post));
                 self.store.register(
                     anchor,
                     note,
@@ -894,6 +917,7 @@ impl WakeRegistrar for SessionWakes {
                 script,
                 every,
                 until,
+                post: _,
             }
             | WakeRequest::Digest {
                 note,
@@ -918,7 +942,9 @@ impl WakeRegistrar for SessionWakes {
                 } else {
                     Baseline::Watch
                 };
-                let probe = self.baseline(&self.anchor, script, baseline, tree)?;
+                let probe = self
+                    .baseline(&self.anchor, script, baseline, tree)?
+                    .posting(post);
                 let probe = if digest { probe.into_digest() } else { probe };
                 self.store.register(
                     anchor,
@@ -1064,12 +1090,41 @@ pub(crate) fn digest_reply(text: &str, limit: Option<&str>) -> String {
 }
 
 fn digest_text(text: &str, maximum: usize, marker: &str) -> String {
-    let escaped = text.replace('<', "&lt;").replace('>', "&gt;");
+    let escaped = without_slack_tags(text);
     if escaped.len() <= maximum {
         return escaped;
     }
     let end = escaped.floor_char_boundary(maximum.saturating_sub(marker.len()));
     format!("{}{marker}", &escaped[..end])
+}
+
+fn without_slack_tags(text: &str) -> String {
+    text.replace('<', "&lt;").replace('>', "&gt;")
+}
+
+pub(crate) fn finding_text(kind: ChatTransportKind, note: &str, output: &str) -> String {
+    let output = output.trim_end();
+    let printed = match kind {
+        ChatTransportKind::Slack | ChatTransportKind::Fauxlack => without_slack_tags(output),
+        // Telegram notifies whoever a plain @name names; a word joiner after the @ breaks the name.
+        ChatTransportKind::Telegram => output.replace('@', "@\u{2060}"),
+        // Discord posts go out with every mention off, and the others read none in a text.
+        ChatTransportKind::Discord
+        | ChatTransportKind::Whatsapp
+        | ChatTransportKind::Github
+        | ChatTransportKind::Local => output.to_owned(),
+    };
+    [note, &printed]
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub(crate) fn posted_text(id: WakeId) -> String {
+    format!(
+        "[gateway: wake {id} fired. It was set with --post, so your note and what its check printed were posted here as your message, without waking you.]"
+    )
 }
 
 pub(crate) fn reminder_text(note: &str, reason: &str) -> String {

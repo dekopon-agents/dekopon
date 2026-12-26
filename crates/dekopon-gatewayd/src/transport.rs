@@ -430,23 +430,10 @@ impl MessageId {
         }
     }
 
-    pub(crate) fn owed_post(&self) -> Option<&str> {
+    pub(crate) const fn owed(&self) -> Option<&Owed> {
         match self {
-            Self::Wake {
-                owed: Owed::Post(text),
-                ..
-            }
-            | Self::Job {
-                owed: Owed::Post(text),
-                ..
-            } => Some(text),
-            Self::Wake {
-                owed: Owed::Turn, ..
-            }
-            | Self::Job {
-                owed: Owed::Turn, ..
-            }
-            | Self::Native(_)
+            Self::Wake { owed, .. } | Self::Job { owed, .. } => Some(owed),
+            Self::Native(_)
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)

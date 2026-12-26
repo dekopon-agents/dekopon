@@ -223,6 +223,8 @@ pub(crate) struct RepeatCheck {
     pub(crate) script: String,
     pub(crate) prev: CheckOutput,
     pub(crate) state: CheckState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) post: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -256,6 +258,8 @@ pub(crate) struct WatchRow {
     pub(crate) prev: String,
     pub(crate) every_ms: u64,
     pub(crate) until_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) post: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -292,13 +296,14 @@ pub(crate) enum Owed {
     #[default]
     Turn,
     Post(String),
+    Finding(String),
 }
 
 impl Owed {
     const fn is_turn(&self) -> bool {
         match self {
             Self::Turn => true,
-            Self::Post(_) => false,
+            Self::Post(_) | Self::Finding(_) => false,
         }
     }
 }

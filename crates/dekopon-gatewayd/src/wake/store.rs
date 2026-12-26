@@ -22,7 +22,7 @@ use super::{
         Announced, Delivered, Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, JobReport,
         Promised, Replay, TurnState, WakeTurn,
     },
-    fired_text, late_note, record_digest,
+    finding_text, fired_text, late_note, posted_text, record_digest,
 };
 use crate::{
     config::WakeBounds,
@@ -244,7 +244,7 @@ impl Wake {
             }
             Some(pending) => {
                 let taken = match (&pending.delivery.owed, pending.offer) {
-                    (Owed::Post(_), _) => false,
+                    (Owed::Post(_) | Owed::Finding(_), _) => false,
                     (Owed::Turn, Offer::At(_)) => true,
                     (Owed::Turn, Offer::InFlight) => pending.turn.retell(&Words {
                         text: late_note(pending.delivery.due, now) + &words.text,
@@ -364,6 +364,7 @@ impl Wake {
                         .check
                         .as_ref()
                         .map(|check| check.prev.text().to_owned()),
+                    post: repeat.check.as_ref().is_some_and(|check| check.post),
                 }),
                 WakeKind::Watch {
                     probe,
@@ -373,6 +374,7 @@ impl Wake {
                     every: *every,
                     ends_in: until(*end),
                     last_output: probe.prev.text().to_owned(),
+                    post: probe.post,
                 }),
             },
         }
@@ -411,6 +413,17 @@ impl Wake {
         self.id
     }
 
+    fn found(&mut self, now: SystemTime, post: bool, output: &str) -> WakeId {
+        let mut pending = Pending::new(now, self.id, &self.note, "fired", Some(output));
+        if post {
+            pending.delivery.text = posted_text(self.id);
+            pending.delivery.owed =
+                Owed::Finding(finding_text(self.anchor.kind, &self.note, output));
+        }
+        self.pending = Some(pending);
+        self.id
+    }
+
     fn fired(&self) -> Option<Fired> {
         let pending = self.pending.as_ref()?;
         Some(Fired {
@@ -423,7 +436,7 @@ impl Wake {
             owed: pending.delivery.owed.clone(),
             under_another_agent: self.removed_once_delivered().then(|| {
                 match &pending.delivery.owed {
-                    Owed::Post(text) => text.clone(),
+                    Owed::Post(text) | Owed::Finding(text) => text.clone(),
                     Owed::Turn => format!(
                         "Reminder set before this chat got another agent: {}",
                         pending.delivery.notice
@@ -474,6 +487,7 @@ impl Wake {
                         prev: probe.prev.text().to_owned(),
                         every_ms: u64::try_from(every.as_millis()).unwrap_or(u64::MAX),
                         until_ms: millis(*until),
+                        post: probe.post,
                     };
                     match probe.purpose {
                         WatchPurpose::Ordinary => WakeRowKind::Watch(watch),
@@ -501,6 +515,7 @@ impl Wake {
                 script: watch.script,
                 prev: CheckOutput::Waiting(watch.prev),
                 purpose,
+                post: watch.post,
             },
             every: Duration::from_millis(watch.every_ms),
             until: at(watch.until_ms),
@@ -573,7 +588,7 @@ impl WakeRow {
         };
         let post = match owed {
             Owed::Turn => format!("{ended}: {notice}"),
-            Owed::Post(text) => format!("{text}\n\n{ended}."),
+            Owed::Post(text) | Owed::Finding(text) => format!("{text}\n\n{ended}."),
         };
         self.kind = WakeRowKind::Once;
         self.pending = Some(PendingDelivery {
@@ -777,19 +792,12 @@ impl Tick {
                     check.state = CheckState::Ready;
                     let changed = next != check.prev;
                     check.prev = next;
-                    return Some(match &check.prev {
-                        CheckOutput::Finding(output) if changed => {
-                            wake.pending = Some(Pending::new(
-                                now,
-                                wake.id,
-                                &wake.note,
-                                "fired",
-                                Some(output),
-                            ));
-                            Some(wake.id)
-                        }
+                    let post = check.post;
+                    let found = match &check.prev {
+                        CheckOutput::Finding(output) if changed => Some(output.clone()),
                         CheckOutput::Finding(_) | CheckOutput::Waiting(_) => None,
-                    });
+                    };
+                    return Some(found.map(|output| wake.found(now, post, &output)));
                 }
                 if wakes[index].is_digest() {
                     if wakes[index].expired_digest(now) {
@@ -839,7 +847,10 @@ impl Tick {
                     Verdict::Wait { output } => {
                         wakes[index].fire(now, "gave up waiting", Some(&output))
                     }
-                    Verdict::Fire { output } => wakes[index].fire(now, "fired", Some(&output)),
+                    Verdict::Fire { output } => {
+                        let post = probe.post;
+                        wakes[index].found(now, post, &output)
+                    }
                     Verdict::Failed { exit, output } => wakes[index].fire(
                         now,
                         &format!("stopped because its probe exited {}", exit.get()),
@@ -1297,6 +1308,7 @@ impl WakeStore {
                         script: probe.script,
                         state: CheckState::Ready,
                         prev: probe.prev,
+                        post: probe.post,
                     }),
                 };
                 (
@@ -1486,6 +1498,7 @@ impl WakeStore {
                                         script: check.script.clone(),
                                         prev: check.prev.clone(),
                                         purpose: WatchPurpose::Ordinary,
+                                        post: check.post,
                                     },
                                     due,
                                 });

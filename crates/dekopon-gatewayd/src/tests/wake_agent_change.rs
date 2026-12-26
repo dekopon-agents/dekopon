@@ -154,6 +154,10 @@ async fn a_wake_that_cannot_go_on_under_another_agent_posts_once_at_the_start() 
         };
         drop(tick.resolve(store, verdict, SystemTime::now()).unwrap());
     };
+    let found = |store: &WakeStore| {
+        let schedule = posts::every_minute("echo ready");
+        posts::found(store, anchor(), schedule, "build is green");
+    };
     let daily = |store: &WakeStore| {
         store
             .register(
@@ -176,7 +180,7 @@ async fn a_wake_that_cannot_go_on_under_another_agent_posts_once_at_the_start() 
         repeat(store);
         owe(store);
     };
-    let cases: [(Saved, &str); 6] = [
+    let cases: [(Saved, &str); 7] = [
         (
             &watched,
             "This watch has ended because this chat got another agent: tell me",
@@ -184,6 +188,10 @@ async fn a_wake_that_cannot_go_on_under_another_agent_posts_once_at_the_start() 
         (
             &fired_watch,
             "Reminder set before this chat got another agent: tell me\n\nbuild is green",
+        ),
+        (
+            &found,
+            "It answers again.\n\nbuild is green\n\nThis reminder repeated, and has ended because this chat got another agent.",
         ),
         (
             &repeat,

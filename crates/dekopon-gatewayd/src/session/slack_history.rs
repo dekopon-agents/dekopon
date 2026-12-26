@@ -280,7 +280,7 @@ pub(super) async fn keep_reply(
     }
 }
 
-fn capture_cap(route: &BoundRoute) -> usize {
+pub(super) fn capture_cap(route: &BoundRoute) -> usize {
     route
         .memory_knobs
         .as_ref()
@@ -343,33 +343,63 @@ async fn record_message(
     captured
         .original
         .extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
+    let record = Record {
+        stem,
+        audience: Audience::SlackRoom(GrantDigest::of(&[])),
+        grant: GrantDigest::of(&[]),
+        captured,
+        room_message: Some(source),
+    };
+    append(journal, window, record).await;
+}
+
+pub(super) struct Record {
+    pub(super) stem: String,
+    pub(super) audience: Audience,
+    pub(super) grant: GrantDigest,
+    pub(super) captured: CapturedTurn,
+    pub(super) room_message: Option<RoomMessage>,
+}
+
+pub(super) async fn append(journal: Arc<Journal>, window: MemoryWindow, record: Record) {
     enum Failure {
         Recall(journal::RecallFailure),
         Append(journal::AppendError),
         Retention,
     }
     let result = offload(move || {
+        let Record {
+            stem,
+            audience,
+            grant,
+            captured,
+            room_message,
+        } = record;
         let at = SystemTime::now();
-        let audience = Audience::SlackRoom(GrantDigest::of(&[]));
         let prior = journal
             .recall(&stem, &audience, window, at)
             .map_err(Failure::Recall)?;
-        if prior.contains_message(&source) {
-            return Ok(());
-        }
+        let first_asset_id = match &room_message {
+            Some(source) if prior.contains_message(source) => return Ok(()),
+            Some(_) => asset::FIRST_ROOM_ASSET_ID,
+            None => 1,
+        };
         journal
-            .append(
+            .append_turn(
                 &stem,
+                Vec::new(),
+                prior.next_notice,
+                Vec::new(),
                 &journal::Entry {
                     at,
-                    grant: &GrantDigest::of(&[]),
+                    grant: &grant,
                     captured: &captured,
-                    room_message: Some(source),
+                    room_message,
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
                     inventory: &prior.assets,
-                    next_asset_id: prior.next_asset_id.max(asset::FIRST_ROOM_ASSET_ID),
+                    next_asset_id: prior.next_asset_id.max(first_asset_id),
                 },
             )
             .map_err(Failure::Append)?
