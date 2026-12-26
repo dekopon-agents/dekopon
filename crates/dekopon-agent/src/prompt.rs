@@ -2882,7 +2882,7 @@ fn script_argument(tool: &str, arguments: &str) -> Result<BashArguments, PromptE
 
 const SCRIPT_TOOL_DESCRIPTION: &str = "\
 Run one script in Dekopon's sandboxed shell. Pass JSON, for example \
-`{\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}`; provider command words are not separate \
+`{\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}`; provider command words are not \
 tools. Optional `as`: participant handle, ignored on unmapped routes; default: asker. Returns combined output, \
 then `[exit code: N]`.
 
@@ -2890,7 +2890,7 @@ then `[exit code: N]`.
 Files appear then. Background jobs report later unless you wait. Costs: `jobs --help`. Free slots: `jobs`.
 - Provider `--help` pages: below, or run `<word> --help`. \
 `cap --list` prints granted capability IDs. Report refusals. Grants cannot escalate.
-- Files: an unquoted `chat-asset:N` word hands that file to a command: \
+- Files: an unquoted `chat-asset:N` word hands a command that file: \
 `asset cat chat-asset:3 | head`; quoted or inside a word it is plain text. \
 Name and type come from the list, contents only from a read that succeeded. \
 Text commands read workspace paths: `head -n 40 PATH`.
@@ -2902,11 +2902,12 @@ exists. Exit codes: 0 success; 1 ran and failed; 2 parse, usage, refused constru
 budget; 124 deadline; 126 refused: the message says what. The same command gets the same answer. 127 not a command here or \
 not granted, do not guess more names.
 - Builtins: `awk`, `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
-`sed`, `cut`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `jobs`, `wait`, `kill`, `wake`, `ask`. \
+`sed`, `cut`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `bash`/`sh`, `source`/`.`, `jobs`, `wait`, `kill`, `wake`, `ask`. \
 Every builtin answers `--help`; there is no separate `help` builtin.
 - Variables and `> NAME` files last one script.";
 
-const KEEP_FILE_DESCRIPTION: &str = " To keep a file for later scripts: `CMD | fs put NAME`.";
+const KEEP_FILE_DESCRIPTION: &str = " To keep a file for later scripts: `CMD | fs put NAME`. \
+Run a saved script with `bash NAME ARGS`; `source NAME` keeps its functions.";
 
 #[derive(Debug, Error)]
 pub enum PromptError {

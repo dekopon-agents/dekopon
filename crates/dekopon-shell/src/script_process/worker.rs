@@ -546,6 +546,7 @@ struct Script {
 
 enum Ready {
     Script {
+        text: String,
         prev: Option<String>,
         stdin: Option<UnixStream>,
     },
@@ -625,12 +626,16 @@ impl Script {
             .read_by(start.audience)
             .through(Arc::clone(&control));
         let (ready, surface) = match start.work {
-            Work::Script { prev, surface } => {
+            Work::Script {
+                text,
+                prev,
+                surface,
+            } => {
                 let stdin = sent.map(UnixStream::from);
-                (Ready::Script { prev, stdin }, surface)
+                (Ready::Script { text, prev, stdin }, surface)
             }
             Work::Job { part, variables } => {
-                let copy = copied(&start.script, part, variables, sent);
+                let copy = copied(part, variables, sent);
                 (Ready::Job(Box::new(copy)), control.surface())
             }
         };
@@ -644,10 +649,10 @@ impl Script {
         let relayed = tracing_subscriber::registry()
             .with(RelayLayer(move |event| relay.tell(&Message::Trace(event))));
         let exit = tracing::subscriber::with_default(relayed, || match ready {
-            Ready::Script { prev, stdin } => {
+            Ready::Script { text, prev, stdin } => {
                 let stdin =
                     stdin.map(|socket| PipeReader::from_timed_socket(socket, None, stage_read));
-                match parser::Script::parse(&start.script) {
+                match parser::Script::parse(&text) {
                     Ok(script) => {
                         interp::execute(script, prev.as_deref(), stdin, &gateway, budget).1
                     }
@@ -674,10 +679,9 @@ impl Script {
     }
 }
 
-fn copied(script: &str, part: JobPart, bytes: u64, sent: Option<OwnedFd>) -> JobCopy {
+fn copied(part: JobPart, bytes: u64, sent: Option<OwnedFd>) -> JobCopy {
     let Some(file) = sent else {
         uncopied(&"it came without its variables");
     };
-    JobCopy::take(script, part, &Stored::received((bytes, file)))
-        .unwrap_or_else(|error| uncopied(&error))
+    JobCopy::take(part, &Stored::received((bytes, file))).unwrap_or_else(|error| uncopied(&error))
 }

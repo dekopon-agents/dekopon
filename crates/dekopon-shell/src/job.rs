@@ -415,18 +415,24 @@ impl Stored {
     }
 }
 
-// Which of its script's definitions a job runs. Any parse of the same text numbers them alike.
+// Any parse of the same text numbers its definitions alike.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(crate) struct Definition {
+    pub(crate) text: usize,
+    pub(crate) number: usize,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct JobPart {
-    pub(crate) statement: usize,
-    pub(crate) functions: BTreeMap<String, usize>,
+    pub(crate) texts: Vec<Arc<str>>,
+    pub(crate) statement: Definition,
+    pub(crate) functions: BTreeMap<String, Definition>,
 }
 
 pub struct JobSeed {
     pub completion: JobCompletion,
     pub(crate) progress: crate::JobProgress,
     pub(crate) text: Arc<str>,
-    pub(crate) script: Arc<str>,
     pub(crate) part: JobPart,
     pub(crate) variables: Stored,
     pub(crate) files: Weak<ReturnedFiles>,

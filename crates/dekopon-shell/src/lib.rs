@@ -610,11 +610,10 @@ impl Interpreter {
         let mut tree = tree.clone();
         tree.tool_output = self.tool_output.clone();
         script_process::Script {
-            text: script,
             invoker,
             budget: limits::Budget::start_tree(self.limits, tree),
         }
-        .run(None)
+        .run(script, None)
     }
 
     pub fn run_child(
@@ -625,15 +624,14 @@ impl Interpreter {
         tree: &TreeContext,
     ) -> ChildOutcome {
         let child = script_process::Script {
-            text: script,
             invoker,
             budget: limits::Budget::start_tree(self.limits, tree.clone())
                 .read_by(limits::Audience::Child),
         };
         let stdin = stdin.and_then(|ChildStdin(reader)| reader.into_socket());
         let (output, exit_code) = match &tree.process {
-            Some(process) => child.joining(process, stdin),
-            None => child.in_a_process(None, stdin),
+            Some(process) => child.joining(script, process, stdin),
+            None => child.in_a_process(script, None, stdin),
         };
         output.into_child(exit_code)
     }
@@ -669,11 +667,10 @@ impl Interpreter {
         }
         tree.tool_output = self.tool_output.clone();
         script_process::Script {
-            text: script,
             invoker,
             budget: limits::Budget::start_tree(limits, tree).read_by(limits::Audience::Internal),
         }
-        .run(prev)
+        .run(script, prev)
     }
 }
 
@@ -743,7 +740,7 @@ pub(crate) mod in_place {
         ) -> SeedOutcome {
             let budget = Budget::start_tree(self.0.limits, tree.clone());
             let progress = seed.progress();
-            let ran = interp::JobCopy::take(&seed.script, seed.part, &seed.variables)
+            let ran = interp::JobCopy::take(seed.part, &seed.variables)
                 .unwrap()
                 .run(progress, invoker, &budget);
             if let (Some(stored), Some(held)) = (ran.files, seed.files.upgrade()) {

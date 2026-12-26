@@ -120,7 +120,7 @@ fn runtime_paths_preserve_their_measured_ceilings() {
         );
         assert_eq!(
             evaluator.output.render(),
-            "dekopon-shell: function calls, `$( )` substitutions, `${ }` expansions, `$(( ))` sums and compound commands (`if`, `for`, `while`, `case`, `{ }`, `[[ ]]`) nested deeper than 32 levels while running; replace recursion with a loop, or move inner results into variables first"
+            "dekopon-shell: function calls, saved scripts, `$( )` substitutions, `${ }` expansions, `$(( ))` sums and compound commands (`if`, `for`, `while`, `case`, `{ }`, `[[ ]]`) nested deeper than 32 levels while running; replace recursion with a loop, or move inner results into variables first"
         );
     }
 }
@@ -139,6 +139,46 @@ fn runtime_paths_refuse_two_thousand_levels_on_a_two_mib_stack() {
                     || {
                         let error = evaluator(&NoCalls, Limits::default())
                             .execute_program(&program)
+                            .expect_err("deep execution refused");
+                        assert_recursion_refusal(error);
+                    },
+                )
+                .expect("spawn evaluator thread")
+                .join()
+                .expect("join evaluator thread");
+        });
+    }
+}
+
+#[test]
+fn a_saved_file_that_runs_itself_ends_at_the_depth_limit_on_a_two_mib_stack() {
+    let deepest = [
+        ("$(", ")", 30),
+        ("if :; then ", "; fi", 63),
+        ("{ ", "; }", 31),
+    ];
+    let mut scripts = vec![
+        "echo 'bash f.sh' > f.sh; bash f.sh".to_owned(),
+        "echo '. f.sh' > f.sh; . f.sh".to_owned(),
+    ];
+    // The last file is parsed on top of thirty running ones.
+    scripts.extend(deepest.map(|(open, close, levels)| {
+        let last = format!("{}echo x{}", open.repeat(levels), close.repeat(levels));
+        format!(
+            "echo '{last}' > last.sh; n=30; echo 'if [ $n -eq 0 ]; then . last.sh; else n=$((n - 1)); . f.sh; fi' > f.sh; . f.sh"
+        )
+    }));
+    for script in scripts {
+        let script = Arc::new(crate::parser::Script::parse(&script).expect("script parses"));
+        let [permit] = crate::test_threads().reserve().unwrap();
+        std::thread::scope(|scope| {
+            permit
+                .spawn(
+                    scope,
+                    dekopon_process::ThreadName::new("sh-nesting-test"),
+                    || {
+                        let error = evaluator(&NoCalls, Limits::default())
+                            .execute_program(&script.program)
                             .expect_err("deep execution refused");
                         assert_recursion_refusal(error);
                     },

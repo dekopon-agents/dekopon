@@ -75,7 +75,6 @@ pub(crate) enum ProcessError {
 
 #[derive(Deserialize, Serialize)]
 struct Start {
-    script: String,
     work: Work,
     audience: Audience,
     limits: Limits,
@@ -90,6 +89,7 @@ struct Start {
 #[derive(Deserialize, Serialize)]
 enum Work {
     Script {
+        text: String,
         prev: Option<String>,
         surface: Surface,
     },
@@ -413,7 +413,7 @@ struct Host<'env> {
     tree: &'env TreeContext,
     over: &'env CancelHandle,
     stopped_calls: &'env dekopon_concurrency::Mutex<Vec<String>>,
-    desk: &'env jobs::Desk<'env>,
+    desk: &'env jobs::Desk,
 }
 
 async fn stopped(tree: &TreeContext) -> LimitExceeded {
@@ -821,20 +821,12 @@ fn sent(answered: Result<(), ProtocolError>) {
 }
 
 pub(crate) struct Script<'a> {
-    pub(crate) text: &'a str,
     pub(crate) invoker: &'a dyn CapabilityInvoker,
     pub(crate) budget: Budget,
 }
 
-fn start(
-    script: &str,
-    work: Work,
-    limits: Limits,
-    audience: Audience,
-    tree: &TreeContext,
-) -> Start {
+fn start(work: Work, limits: Limits, audience: Audience, tree: &TreeContext) -> Start {
     Start {
-        script: script.to_owned(),
         work,
         audience,
         limits,
@@ -875,24 +867,19 @@ fn connect(
 }
 
 impl Script<'_> {
-    fn start(&self, prev: Option<&str>, tree: &TreeContext) -> Start {
+    fn start(&self, text: &str, prev: Option<&str>, tree: &TreeContext) -> Start {
         let work = Work::Script {
+            text: text.to_owned(),
             prev: prev.map(str::to_owned),
             surface: Surface::of(self.invoker),
         };
-        start(
-            self.text,
-            work,
-            self.budget.limits,
-            self.budget.audience,
-            tree,
-        )
+        start(work, self.budget.limits, self.budget.audience, tree)
     }
 
-    pub(crate) fn run(self, prev: Option<&str>) -> ScriptOutcome {
+    pub(crate) fn run(self, text: &str, prev: Option<&str>) -> ScriptOutcome {
         let tree = self.budget.tree().clone();
         let calls_before = tree.calls().used();
-        let (mut output, exit_code) = self.in_a_process(prev, None);
+        let (mut output, exit_code) = self.in_a_process(text, prev, None);
         ScriptOutcome {
             output: output.render(),
             truncated: output.is_truncated(),
@@ -905,12 +892,13 @@ impl Script<'_> {
 
     pub(crate) fn in_a_process(
         self,
+        text: &str,
         prev: Option<&str>,
         stdin: Option<UnixStream>,
     ) -> (OutputBuffer, ExitCode) {
         let mut output = self.budget.output();
         let (exit_code, _) = self.supervised(&mut output, |script, tree| {
-            let start = script.start(prev, tree);
+            let start = script.start(text, prev, tree);
             let connection = connect(&start, stdin.map(OwnedFd::from), tree)?;
             tree.process = Some(connection.link.clone());
             Ok(connection)
@@ -920,12 +908,13 @@ impl Script<'_> {
 
     pub(crate) fn joining(
         self,
+        text: &str,
         process: &ProcessLink,
         stdin: Option<UnixStream>,
     ) -> (OutputBuffer, ExitCode) {
         let mut output = self.budget.output();
         let (exit_code, _) = self.supervised(&mut output, |script, tree| {
-            let start = script.start(None, tree);
+            let start = script.start(text, None, tree);
             let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
             let link = linked(&ours)?;
             let sent: Vec<_> = std::iter::once(theirs)
@@ -962,7 +951,7 @@ impl Script<'_> {
             .map_err(FatalError::Limit)
             .and_then(|()| connect(&self, &mut tree).map_err(FatalError::Process));
         let stopped_calls = dekopon_concurrency::Mutex::new("shell.stopped_calls", Vec::new());
-        let desk = jobs::Desk::new(self.text);
+        let desk = jobs::Desk::new();
         let mut replay = Replay::default();
         let mut returned = Returned::default();
         let host = Host {
@@ -1032,7 +1021,7 @@ impl StartedSeed {
             part: part.clone(),
             variables: variables.bytes,
         };
-        let start = start(&seed.script, work, limits, Audience::Model, tree);
+        let start = start(work, limits, Audience::Model, tree);
         let connected = variables
             .file
             .try_clone()
@@ -1098,7 +1087,6 @@ impl StartedSeed {
         } = self;
         let JobSeed {
             progress,
-            script: text,
             files: wanted,
             variables,
             ..
@@ -1107,7 +1095,6 @@ impl StartedSeed {
         drop(variables);
         let mut output = OutputBuffer::for_job(progress);
         let script = Script {
-            text: &text,
             invoker,
             budget: Budget::start_tree(limits, tree.clone()),
         };

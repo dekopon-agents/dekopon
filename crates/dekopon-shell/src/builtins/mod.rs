@@ -203,6 +203,20 @@ macro_rules! builtins {
     };
 }
 
+const BASH_HELP: &str = "run a script you saved: `bash FILE [ARG]...`. `sh` is the same.
+`echo 'echo \"hi $1\"; exit 3' > hi.sh; bash hi.sh Ann; echo $?` prints `hi Ann`, then `3`.
+FILE starts clean: it has its own `$0`, `$1` and `$@`, and none of your variables, functions or `set`
+options. `exit` ends only FILE. It sees your `> NAME` files, and you see those it writes.
+Its commands need the same permissions as if you typed them, and share this script's time, output and
+calls. To run it again in a later message, save it to the workspace: `CMD | fs put NAME`.
+There are no flags: put `set -e` in the file. To keep its functions and variables, use `source FILE`.";
+
+const SOURCE_HELP: &str = "run a script you saved, in this shell: `source FILE [ARG]...` or `. FILE [ARG]...`. Its functions
+and variables stay.
+`echo 'greet() { echo \"hi $1\"; }' > lib.sh; source lib.sh; greet Ann` prints `hi Ann`.
+`return` ends FILE; `exit` ends your script too. With an ARG, FILE has its own `$1` and `$@`, else yours.
+`bash FILE` runs one apart from your variables.";
+
 builtins! {
     Awk => "awk", "-F SEP -v NAME=VALUE";
     Echo => "echo", misc::ECHO_HELP;
@@ -255,6 +269,10 @@ If the script's time runs out first, a background job keeps going and reports ba
     Jq => "jq", jq::HELP;
     Base64 => "base64", encode::HELP;
     Xargs => xargs::NAME, xargs::HELP;
+    Bash => "bash", BASH_HELP;
+    Sh => "sh", BASH_HELP;
+    Source => "source", SOURCE_HELP;
+    Dot => ".", SOURCE_HELP;
 }
 
 impl Builtin {
@@ -286,6 +304,10 @@ impl Builtin {
                 patterns!("echo ab | sed -E 's/a|ab/X/'` prints `Xb")
             )),
             Self::Awk | Self::Cut | Self::Uniq | Self::Sort => Some(one_operand!()),
+            Self::Bash | Self::Sh | Self::Source | Self::Dot => Some(concat!(
+                one_operand!(),
+                " Reading it from the workspace costs one capability call each time it runs."
+            )),
             Self::Echo
             | Self::Printf
             | Self::Test
@@ -332,7 +354,11 @@ impl Builtin {
             | Self::Sort
             | Self::Jq
             | Self::Base64
-            | Self::Xargs => &[],
+            | Self::Xargs
+            | Self::Bash
+            | Self::Sh
+            | Self::Source
+            | Self::Dot => &[],
         }
     }
 }
@@ -596,10 +622,12 @@ mod tests {
     #[test]
     fn the_registry_covers_every_documented_builtin() {
         let expected = [
+            ".",
             "[",
             "ask",
             "awk",
             "base64",
+            "bash",
             "cap",
             "cat",
             "cut",
@@ -613,8 +641,10 @@ mod tests {
             "printf",
             "progress",
             "sed",
+            "sh",
             "sleep",
             "sort",
+            "source",
             "tail",
             "test",
             "true",
@@ -686,7 +716,8 @@ mod tests {
     #[test]
     fn every_command_that_reads_an_operand_says_a_workspace_path_will_do() {
         for name in [
-            "awk", "cat", "cut", "grep", "head", "jq", "sed", "sort", "tail", "uniq", "wc",
+            "awk", "bash", "cat", "cut", "grep", "head", "jq", "sed", "sort", "source", "tail",
+            "uniq", "wc",
         ] {
             let outcome = Interpreter::new(Limits::default(), crate::test_threads())
                 .run(&format!("{name} --help"), &NoCapabilities);
@@ -750,8 +781,6 @@ mod tests {
 pub(crate) enum RejectedCommand {
     Eval,
     Exec,
-    Source,
-    Dot,
     Trap,
     Fg,
     Bg,
@@ -762,8 +791,6 @@ impl RejectedCommand {
         match word {
             "eval" => Some(Self::Eval),
             "exec" => Some(Self::Exec),
-            "source" => Some(Self::Source),
-            "." => Some(Self::Dot),
             "trap" => Some(Self::Trap),
             "fg" => Some(Self::Fg),
             "bg" => Some(Self::Bg),
@@ -776,8 +803,6 @@ impl RejectedCommand {
         match self {
             Self::Eval => "eval",
             Self::Exec => "exec",
-            Self::Source => "source",
-            Self::Dot => ".",
             Self::Trap => "trap",
             Self::Fg => "fg",
             Self::Bg => "bg",
@@ -790,8 +815,6 @@ impl RejectedCommand {
             Self::Exec => {
                 "`exec` is excluded: this shell never replaces a process image and has no processes to replace"
             }
-            Self::Source => "`source` is excluded: there is no filesystem to read scripts from",
-            Self::Dot => "`.` (source) is excluded: there is no filesystem to read scripts from",
             Self::Trap => "`trap` is excluded: this shell has no signals",
             Self::Fg => {
                 "`fg` is excluded: jobs run detached and report when they finish; use `wait %N`"
@@ -806,8 +829,6 @@ impl RejectedCommand {
     pub(crate) const ALL: &[Self] = &[
         Self::Eval,
         Self::Exec,
-        Self::Source,
-        Self::Dot,
         Self::Trap,
         Self::Fg,
         Self::Bg,
@@ -949,7 +970,11 @@ impl Builtin {
             | Self::Sort
             | Self::Jq
             | Self::Base64
-            | Self::Xargs => panic!("not a grep/sed test"),
+            | Self::Xargs
+            | Self::Bash
+            | Self::Sh
+            | Self::Source
+            | Self::Dot => panic!("not a grep/sed test"),
         }
     }
     pub(crate) fn run_text(
@@ -997,7 +1022,11 @@ impl Builtin {
             | Self::Tail
             | Self::Jq
             | Self::Base64
-            | Self::Xargs => panic!("not a streaming text test"),
+            | Self::Xargs
+            | Self::Bash
+            | Self::Sh
+            | Self::Source
+            | Self::Dot => panic!("not a streaming text test"),
         }
     }
 }

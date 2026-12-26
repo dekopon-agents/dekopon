@@ -32,7 +32,11 @@ fn arguments(command: Builtin) -> Vec<String> {
         | Builtin::Sed
         | Builtin::Jq
         | Builtin::Base64
-        | Builtin::Xargs => panic!("not an extra text test"),
+        | Builtin::Xargs
+        | Builtin::Bash
+        | Builtin::Sh
+        | Builtin::Source
+        | Builtin::Dot => panic!("not an extra text test"),
     }
 }
 
