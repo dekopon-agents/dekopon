@@ -1,0 +1,689 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use dekopon_model::model::ModelTool;
+use dekopon_process::ExitCode;
+use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, CommandRun, ScriptOutcome};
+use serde_json::{Value, json};
+
+use super::{
+    BAD_SCRIPT_ARGUMENTS_FEEDBACK, RecordingRuntime, SCRIPT_TOOL_DESCRIPTION, SCRIPT_TOOL_NAME,
+    ScriptRuntime, ScriptedModel, SessionInputs, answer, format_script_outcome, limits, run_prompt,
+    run_prompt_session, script_argument, script_call, script_tool, tool_call,
+};
+
+#[test]
+fn a_bash_call_runs_its_command_and_names_the_arguments_it_ignored_on_the_span() {
+    use dekopon_test_support::CaptureLayer;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let capture = CaptureLayer::workspace();
+    let model = ScriptedModel::new([
+        tool_call(
+            "call-1",
+            SCRIPT_TOOL_NAME,
+            json!({ "command": "echo hi", "timeout": 30, "cwd": "/" }),
+        ),
+        script_call("call-2", "echo again"),
+        answer("done"),
+    ]);
+    let runtime = RecordingRuntime::new(0);
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(capture.clone()), || {
+        run_prompt_session(
+            &model,
+            &runtime,
+            SessionInputs::new("go", limits(3, 4)),
+            &[],
+        )
+        .0
+    })
+    .expect("extra arguments do not end the session");
+
+    assert_eq!(*runtime.scripts.lock(), ["echo hi", "echo again"]);
+    let scripts = capture
+        .spans()
+        .into_iter()
+        .filter(|(name, _)| *name == "prompt.script")
+        .map(|(_, fields)| fields)
+        .collect::<Vec<_>>();
+    assert_eq!(scripts.len(), 2, "{}", capture.spans_text());
+    assert!(
+        scripts[0].contains(r#"tool_call.ignored_arguments="cwd,timeout""#),
+        "{}",
+        scripts[0]
+    );
+    assert!(!scripts[1].contains("ignored_arguments"), "{}", scripts[1]);
+    let records = capture.records();
+    let script_records = records.iter().filter(|record| match record {
+        dekopon_test_support::Record::Span { name, .. } => *name == "prompt.script",
+        dekopon_test_support::Record::Event { .. } => false,
+    });
+    for (record, id) in script_records.zip(["call-1", "call-2"]) {
+        assert_eq!(record.field("gen_ai.tool.call.id"), Some(id));
+        assert_eq!(record.field(concat!("tool_call", ".index")), None);
+    }
+}
+
+#[test]
+fn provider_command_words_are_offered_to_the_model() {
+    let tool = script_tool(
+        &["gh".to_owned(), "fly".to_owned(), "gh".to_owned()],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    assert!(
+        tool.description.contains("Command words: fly, gh."),
+        "{}",
+        tool.description
+    );
+    assert_eq!(
+        tool.description.matches("run `<word> --help`").count(),
+        1,
+        "{}",
+        tool.description
+    );
+    assert_no_doubled_spaces(&tool.description);
+}
+
+#[test]
+fn an_alias_is_listed_with_the_command_it_runs() {
+    let help = BTreeMap::from([
+        ("fs".to_owned(), "Usage: fs <COMMAND>\n".to_owned()),
+        (
+            "ls".to_owned(),
+            "`ls` runs `fs ls`.\n\nUsage: fs ls [-l] <PATH>\n".to_owned(),
+        ),
+    ]);
+    let tool = script_tool(&["ls".to_owned(), "fs".to_owned()], &help, &BTreeMap::new());
+
+    assert!(
+        tool.description.contains("Command words: fs, ls."),
+        "{}",
+        tool.description
+    );
+    assert!(
+        tool.description
+            .contains("--help for `ls`:\n`ls` runs `fs ls`.\n\nUsage: fs ls"),
+        "{}",
+        tool.description
+    );
+}
+
+#[test]
+fn words_sharing_one_providers_page_get_it_once_with_every_word_named() {
+    let page = "Usage: openobserve <COMMAND>".to_owned();
+    let help = BTreeMap::from([
+        ("agent".to_owned(), page.clone()),
+        ("broker".to_owned(), page.clone()),
+        ("gh".to_owned(), "Usage: gh <command>".to_owned()),
+        ("openobserve".to_owned(), page),
+    ]);
+    let words = ["openobserve", "gh", "fly", "broker", "agent"].map(str::to_owned);
+    let tool = script_tool(&words, &help, &BTreeMap::new());
+
+    let (listing, pages) = tool
+        .description
+        .split_once("Command words: agent, broker, fly, gh, openobserve.")
+        .expect("word listing");
+    assert!(!listing.contains("Usage: gh"), "{}", tool.description);
+    assert!(!pages.contains("`fly`"), "{}", tool.description);
+
+    assert_eq!(
+        tool.description
+            .matches("Usage: openobserve <COMMAND>")
+            .count(),
+        1,
+        "{}",
+        tool.description
+    );
+    assert!(
+        tool.description
+            .contains("--help for `agent`, `broker`, `openobserve`:\nUsage: openobserve"),
+        "{}",
+        tool.description
+    );
+    assert!(
+        tool.description
+            .contains("--help for `gh`:\nUsage: gh <command>"),
+        "{}",
+        tool.description
+    );
+}
+
+struct StaticHelpRuntime {
+    words: Vec<String>,
+    help: BTreeMap<String, String>,
+}
+
+impl ScriptRuntime for StaticHelpRuntime {
+    fn capability_calls_used(&self) -> u32 {
+        0
+    }
+
+    fn run_script(&self, script: &str, _participant: Option<&str>) -> ScriptOutcome {
+        panic!("this fixture's runtime never runs a script: {script}")
+    }
+
+    fn command_words(&self) -> Vec<String> {
+        self.words.clone()
+    }
+
+    fn command_word_help(&self) -> BTreeMap<String, String> {
+        self.help.clone()
+    }
+}
+
+#[test]
+fn run_turns_bakes_in_whatever_command_word_help_the_runtime_reports() {
+    let runtime = StaticHelpRuntime {
+        words: vec!["gh".to_owned()],
+        help: BTreeMap::from([("gh".to_owned(), "Usage: gh <command>".to_owned())]),
+    };
+    let model = ScriptedModel::new([answer("done")]);
+
+    run_prompt(&model, &runtime, "go", None, limits(1, 1)).expect("prompt succeeds");
+
+    let tools = model.observed_tools.lock();
+    let script = tools[0]
+        .iter()
+        .find(|tool| tool.name == SCRIPT_TOOL_NAME)
+        .expect("bash tool offered");
+    assert!(
+        script.description.matches("Usage: gh <command>").count() == 1,
+        "{}",
+        script.description
+    );
+}
+
+#[test]
+fn the_progress_description_is_offered_only_by_the_session_opt_in() {
+    for enabled in [false, true] {
+        let model = ScriptedModel::new([answer("done")]);
+        let runtime = RecordingRuntime::new(0);
+        let mut inputs = SessionInputs::new("work", limits(1, 1));
+        if enabled {
+            inputs = inputs.with_progress_notes();
+        }
+        run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
+        let tools = model.observed_tools.lock();
+        let script = tools[0]
+            .iter()
+            .find(|tool| tool.name == SCRIPT_TOOL_NAME)
+            .unwrap();
+        let mut expected =
+            script_tool(&runtime.command_words(), &BTreeMap::new(), &BTreeMap::new()).description;
+        if enabled {
+            expected.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
+        }
+        assert_eq!(script.description, expected);
+    }
+}
+
+fn offered_script_tool(inputs: SessionInputs<'_>) -> ModelTool {
+    let model = ScriptedModel::new([answer("done")]);
+    run_prompt_session(&model, &RecordingRuntime::new(0), inputs, &[])
+        .0
+        .unwrap();
+    let tools = model.observed_tools.lock();
+    tools[0]
+        .iter()
+        .find(|tool| tool.name == SCRIPT_TOOL_NAME)
+        .expect("bash tool offered")
+        .clone()
+}
+
+#[test]
+fn the_shell_tool_asks_for_step_words_only_where_a_person_sees_them() {
+    let plain = offered_script_tool(SessionInputs::new("work", limits(1, 1)));
+    let words = RecordingRuntime::new(0).command_words();
+    let unchanged = script_tool(&words, &BTreeMap::new(), &BTreeMap::new());
+    assert_eq!(plain.description, unchanged.description);
+    assert_eq!(plain.parameters, unchanged.parameters);
+
+    let offered = offered_script_tool(SessionInputs::new("work", limits(1, 1)).with_step_words());
+    assert_eq!(offered.parameters["required"], json!(["command"]));
+    assert_eq!(
+        offered.parameters["properties"]["doing"]["type"],
+        json!("string")
+    );
+    let example = offered
+        .description
+        .split('`')
+        .find(|quoted| quoted.starts_with("{\"doing\""))
+        .expect("the description shows a whole call");
+    let mut call = script_argument(SCRIPT_TOOL_NAME, example).expect("the example is a call");
+    assert_eq!(
+        call.take_doing().unwrap().as_str(),
+        "Reading the pull request"
+    );
+    assert_eq!(call.command, "gh pr view 12 -R o/r");
+}
+
+fn assert_no_doubled_spaces(description: &str) {
+    assert!(
+        !description.contains("  "),
+        "the tool description contains a run of spaces: {description}"
+    );
+}
+
+struct NoCapabilities;
+
+impl CapabilityInvoker for NoCapabilities {
+    fn granted(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn invoke(
+        &self,
+        proposal: dekopon_shell::CommandProposal,
+        _streams: dekopon_shell::Streams,
+        _tree: &dekopon_process::TreeContext,
+    ) -> CapabilityCallResult {
+        panic!(
+            "a refused construct must never reach {}",
+            proposal.capability
+        );
+    }
+}
+
+fn refusal_list() -> Vec<&'static str> {
+    let listed = SCRIPT_TOOL_DESCRIPTION
+        .split_once("fails loudly and by name: ")
+        .expect("the description still names the constructs it refuses")
+        .1
+        .split_once(" are errors")
+        .expect("the refusal list still ends at `are errors`")
+        .0;
+    listed
+        .split(", ")
+        .map(|name| name.strip_prefix("and ").unwrap_or(name))
+        .collect()
+}
+
+#[test]
+fn the_bash_description_stays_short() {
+    let words = SCRIPT_TOOL_DESCRIPTION.split_whitespace().count();
+    assert!(words <= 300, "{words} words: cut before appending");
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("patterns in `${x%y}` are literal"));
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("prints what each wrote. Files appear then."));
+}
+
+#[test]
+fn the_builtin_list_names_every_text_command() {
+    let listed = SCRIPT_TOOL_DESCRIPTION
+        .split_once("- Builtins: ")
+        .and_then(|(_, rest)| rest.split_once(". "))
+        .map(|(list, _)| list.split(", ").flat_map(|names| names.split('/')))
+        .expect("the description still lists the builtins")
+        .map(|name| name.trim_matches('`'))
+        .collect::<BTreeSet<_>>();
+    // `progress` is described on its own, only in sessions that offer it.
+    let table = dekopon_shell::builtin_pages()
+        .map(|page| page.name)
+        .filter(|name| *name != "progress")
+        .collect::<BTreeSet<_>>();
+    assert_eq!(listed, table);
+}
+
+#[test]
+fn a_detached_job_is_not_among_the_refused_constructs() {
+    assert!(!refusal_list().iter().any(|name| name.contains('&')));
+}
+
+#[test]
+fn every_construct_the_description_calls_an_error_is_refused_by_the_shell() {
+    let refused = [
+        ("`eval`", "eval 'echo hi'", "eval"),
+        ("backticks", "echo `echo hi`", "backtick"),
+        ("subshells", "(echo hi)", "subshells"),
+        ("`<<<`", "cat <<<\"hi\"", "here-string"),
+    ];
+
+    assert_eq!(
+        refusal_list(),
+        refused.iter().map(|(name, ..)| *name).collect::<Vec<_>>()
+    );
+
+    for (name, script, expected) in refused {
+        let outcome = dekopon_shell::Interpreter::new(
+            dekopon_process::Limits::default(),
+            dekopon_test_support::shell_threads(),
+        )
+        .run(script, &NoCapabilities);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{name}: {outcome:?}");
+        assert!(
+            outcome.output.contains(expected),
+            "{name}: {}",
+            outcome.output
+        );
+    }
+}
+
+#[test]
+fn conditionals_and_errexit_are_supported_rather_than_refused() {
+    let listed = refusal_list();
+    assert!(!listed.iter().any(|name| name.contains("[[")), "{listed:?}");
+    assert!(
+        !listed.iter().any(|name| name.contains("set -e")),
+        "{listed:?}"
+    );
+
+    let conditional = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    )
+    .run(
+        "if [[ \"a\" == \"a\" ]]; then echo yes; fi",
+        &NoCapabilities,
+    );
+    assert_eq!(conditional.exit_code, ExitCode::SUCCESS, "{conditional:?}");
+    assert_eq!(conditional.output, "yes");
+
+    let errexit = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    )
+    .run("set -e\nnosuchcmd.here\necho after", &NoCapabilities);
+    assert_eq!(errexit.exit_code, ExitCode::NOT_FOUND, "{errexit:?}");
+    assert!(errexit.output.contains("`set -e` is on"), "{errexit:?}");
+    assert!(!errexit.output.contains("after"), "{errexit:?}");
+}
+
+struct OutcomeCapabilities;
+
+impl OutcomeCapabilities {
+    fn parse_command(
+        &self,
+        word: &str,
+        argv: &[String],
+        _stdin_piped: bool,
+    ) -> Option<Result<dekopon_shell::CommandProposal, CommandRun>> {
+        if word != "probe" {
+            return None;
+        }
+        let proposed = |capability: &str, input: Value| {
+            Ok(dekopon_shell::CommandProposal {
+                capability: capability.to_owned(),
+                input,
+                secret_use: None,
+            })
+        };
+        let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
+        Some(match argv.as_slice() {
+            ["--help"] => Err(CommandRun::Rendered {
+                stdout: "Usage: probe <get|door|broken|vault>\n".to_owned(),
+                stderr: String::new(),
+                status: 0,
+            }),
+            ["get", "--post-id", id] => proposed("posts.get", json!({ "postId": id })),
+            ["door"] => proposed("locked.door", json!({})),
+            ["broken"] => proposed("broken.thing", json!({})),
+            ["vault"] => proposed("vault.open", json!({})),
+            _ => Err(CommandRun::Failed {
+                message: "probe: usage: probe <get|door|broken|vault>".to_owned(),
+            }),
+        })
+    }
+}
+
+impl CapabilityInvoker for OutcomeCapabilities {
+    fn granted(&self) -> Vec<String> {
+        ["posts.get", "locked.door", "broken.thing"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn command_words(&self) -> Vec<String> {
+        vec!["probe".to_owned()]
+    }
+
+    fn run(
+        &self,
+        call: dekopon_shell::RunCall,
+        streams: dekopon_shell::Streams,
+        tree: &dekopon_process::TreeContext,
+    ) -> dekopon_shell::RunResult {
+        dekopon_test_support::run_parsed(self, call, streams, tree, Self::parse_command)
+    }
+
+    fn describe(&self, _capability: &str) -> Option<dekopon_shell::CapabilityDescription> {
+        None
+    }
+
+    fn invoke(
+        &self,
+        proposal: dekopon_shell::CommandProposal,
+        streams: dekopon_shell::Streams,
+        _tree: &dekopon_process::TreeContext,
+    ) -> CapabilityCallResult {
+        let capability = proposal.capability;
+        let input = proposal.input;
+        match capability.as_str() {
+            "posts.get" => streams.reply(&input),
+            "locked.door" => CapabilityCallResult::Denied {
+                reason: "policy says no".to_owned(),
+            },
+            "broken.thing" => CapabilityCallResult::Failed {
+                error: "upstream boom".to_owned(),
+                detail: None,
+            },
+            _ => CapabilityCallResult::NotFound,
+        }
+    }
+}
+
+#[test]
+fn every_outcome_the_description_explains_is_what_the_shell_produces() {
+    for (code, phrase) in [
+        (ExitCode::SUCCESS, "0 success"),
+        (ExitCode::FAILURE, "1 ran and failed"),
+        (
+            ExitCode::SYNTAX,
+            "2 parse, usage, refused construct or exhausted budget",
+        ),
+        (ExitCode::TIMEOUT, "124 deadline"),
+        (
+            ExitCode::DENIED,
+            "126 refused: the message says what. The same command gets the same answer.",
+        ),
+        (
+            ExitCode::NOT_FOUND,
+            "127 not a command here or not granted, do not guess more names",
+        ),
+    ] {
+        assert!(SCRIPT_TOOL_DESCRIPTION.contains(phrase), "{phrase}");
+        assert!(
+            phrase.starts_with(&format!("{} ", code.get())),
+            "{phrase} must name exit code {}",
+            code.get()
+        );
+    }
+
+    let not_found = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    )
+    .run("wikipedia_page --title x", &OutcomeCapabilities);
+    assert_eq!(not_found.exit_code, ExitCode::NOT_FOUND, "{not_found:?}");
+    assert!(
+        not_found.output.contains("command not found"),
+        "{not_found:?}"
+    );
+
+    let ungranted = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    )
+    .run("probe vault", &OutcomeCapabilities);
+    assert_eq!(ungranted.exit_code, ExitCode::NOT_FOUND, "{ungranted:?}");
+    assert!(ungranted.output.contains("vault.open"), "{ungranted:?}");
+
+    let denied = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    )
+    .run("probe door", &OutcomeCapabilities);
+    assert_eq!(denied.exit_code, ExitCode::DENIED, "{denied:?}");
+
+    let failed = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    )
+    .run("probe broken", &OutcomeCapabilities);
+    assert_eq!(failed.exit_code, ExitCode::FAILURE, "{failed:?}");
+    assert!(
+        failed
+            .output
+            .contains("broken.thing: failed: upstream boom"),
+        "{failed:?}"
+    );
+
+    let usage = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    )
+    .run("echo abc | grep '[0-9'", &OutcomeCapabilities);
+    assert_eq!(usage.exit_code, ExitCode::SYNTAX, "{usage:?}");
+    let declined = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    )
+    .run("probe bogus", &OutcomeCapabilities);
+    assert_eq!(declined.exit_code, ExitCode::SYNTAX, "{declined:?}");
+    assert!(declined.output.contains("probe: usage:"), "{declined:?}");
+
+    let help = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    )
+    .run("probe --help", &OutcomeCapabilities);
+    assert_eq!(help.exit_code, ExitCode::SUCCESS, "{help:?}");
+    assert!(help.output.contains("Usage: probe"), "{help:?}");
+    let proposed = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    )
+    .run("probe get --post-id 7", &OutcomeCapabilities);
+    assert_eq!(proposed.exit_code, ExitCode::SUCCESS, "{proposed:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&proposed.output)
+            .expect("the proposal's input is echoed as JSON"),
+        json!({"postId": "7"})
+    );
+    let listed = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    )
+    .run("cap --list", &OutcomeCapabilities);
+    assert_eq!(listed.exit_code, ExitCode::SUCCESS, "{listed:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&listed.output).expect("cap --list prints a JSON array"),
+        json!(["broken.thing", "locked.door", "posts.get"])
+    );
+}
+
+#[test]
+fn unmapped_route_schema_describes_as_as_ignored() {
+    let tool = script_tool(&[], &BTreeMap::new(), &BTreeMap::new());
+    assert_eq!(
+        tool.parameters["properties"]["as"]["description"],
+        "One authenticated participant handle from this turn (for example p2). Omit to use the asker. Applies only in mapped channels; ignored on unmapped routes."
+    );
+    assert!(tool.description.contains("ignored on unmapped routes"));
+}
+
+#[test]
+fn offers_exactly_one_scripting_tool() {
+    let tool = script_tool(&[], &BTreeMap::new(), &BTreeMap::new());
+
+    assert_eq!(tool.name, "bash");
+    assert_eq!(tool.parameters["properties"]["command"]["type"], "string");
+    assert_eq!(tool.parameters["required"], json!(["command"]));
+    assert_eq!(tool.parameters["additionalProperties"], json!(false));
+    let example = tool
+        .description
+        .split_once("for example `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(example, _)| example)
+        .expect("bash tool call example");
+    let arguments: serde_json::Value = serde_json::from_str(example).unwrap();
+    assert_eq!(
+        arguments,
+        json!({ "command": "gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200" })
+    );
+    assert!(BAD_SCRIPT_ARGUMENTS_FEEDBACK.contains(example));
+    assert!(!tool.description.contains("`script`"));
+    assert_eq!(
+        tool.description.matches("run `<word> --help`").count(),
+        1,
+        "{}",
+        tool.description
+    );
+    for retired in [
+        "kebab",
+        "JSON object",
+        "capability invocation",
+        "cap --describe",
+        "curl",
+        "`ls`",
+    ] {
+        assert!(
+            !tool.description.contains(retired),
+            "{retired}: {}",
+            tool.description
+        );
+    }
+    assert!(!tool.description.contains("Command words:"));
+    assert!(
+        tool.description
+            .contains("there is no separate `help` builtin")
+    );
+    assert_no_doubled_spaces(&tool.description);
+}
+
+#[test]
+fn returns_script_output_and_exit_code_to_the_model() {
+    let model = ScriptedModel::new([script_call("call-1", "echo hi"), answer("done")]);
+    let runtime = RecordingRuntime::new(0);
+
+    run_prompt(&model, &runtime, "run something", None, limits(4, 32))
+        .expect("prompt session succeeds");
+
+    let messages = model.tool_messages();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0], "ran 7 bytes\n[exit code: 0]");
+}
+
+#[test]
+fn spends_one_capability_budget_across_every_script_in_the_session() {
+    let model = ScriptedModel::new([
+        script_call("call-1", "one"),
+        script_call("call-2", "two"),
+        script_call("call-3", "three"),
+        answer("done"),
+    ]);
+    let runtime = RecordingRuntime::new(4).with_call_limit(10);
+
+    let outcome = run_prompt(&model, &runtime, "spend it", None, limits(8, 10))
+        .expect("prompt session succeeds");
+
+    let scripts = runtime.scripts.lock();
+    assert_eq!(*scripts, ["one", "two", "three"]);
+    assert_eq!(outcome.capability_invocations, 10);
+}
+
+#[test]
+fn formats_an_empty_script_outcome_without_a_leading_blank_line() {
+    let outcome = ScriptOutcome {
+        output: String::new(),
+        exit_code: ExitCode::NOT_FOUND,
+        truncated: false,
+        capability_calls: 0,
+        steps: 1,
+        whole: None,
+    };
+
+    assert_eq!(format_script_outcome(&outcome), "[exit code: 127]");
+}

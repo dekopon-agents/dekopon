@@ -40,8 +40,8 @@ async fn routes_are_not_blamed_for_a_transport_list_that_failed_itself() {
 
     let mut duplicate = document(directory.path());
     duplicate["transports"] = json!([
-        { "name": "dev", "kind": "local", "socketPath": directory.path().join("dev.sock") },
-        { "name": "dev", "kind": "local", "socketPath": directory.path().join("other.sock") }
+        { "name": "dev", "kind": "fauxlack", "server": "acme", "bot": "udekopon" },
+        { "name": "dev", "kind": "fauxlack", "server": "acme", "bot": "upeer" }
     ]);
     duplicate["routes"]
         .as_array_mut()
@@ -164,43 +164,41 @@ async fn bootable_with(
     (write_config(directory, &document), observed)
 }
 
+fn refusing_slack(name: &str) -> (HttpMock, Value) {
+    let http = spawn_http_mock(|_, _| json!({"ok": false, "error": "invalid_auth"}));
+    let transport = json!({
+        "name": name, "kind": "slackSocketMode", "endpoint": http.base,
+        "appTokenEnv": "PATH", "botTokenEnv": "PATH"
+    });
+    (http, transport)
+}
+
 #[tokio::test]
 async fn a_permanent_failure_of_the_only_transport_stops_the_gateway_and_preserves_its_cause() {
     let directory = temporary();
-    let refused = directory.path().join("only.sock");
-    fs::write(&refused, "not a socket").expect("write protected non-socket fixture");
-    let (path, mut observed) = bootable_with(
-        directory.path(),
-        json!([{ "name": "only", "kind": "local", "socketPath": refused }]),
-    )
-    .await;
+    let (http, only) = refusing_slack("only");
+    let (path, mut observed) = bootable_with(directory.path(), json!([only])).await;
     let error = tokio::time::timeout(
         Duration::from_secs(5),
         crate::run(&path, futures_util::stream::pending(), Duration::ZERO, 32),
     )
     .await
     .expect("startup is bounded")
-    .expect_err("a non-socket path refuses transport startup");
+    .expect_err("a refused login refuses transport startup");
     let crate::GatewaydError::TransportConnect { problems } = &error else {
         panic!("expected a terminal transport refusal: {error:?}");
     };
     let [problem] = problems.as_slice() else {
         panic!("expected one refusal: {problems:?}");
     };
-    assert!(
-        matches!(&problem.source, TransportError::InsecureSocket { path }
-            if path == &refused.display().to_string())
-    );
+    assert!(matches!(&problem.source, TransportError::Service { code } if code == "invalid_auth"));
     let rendered = error.to_string();
     assert!(rendered.contains("chat transport only failed"));
     assert!(
         rendered.contains(&problem.source.to_string()),
         "cause is rendered: {rendered}"
     );
-    assert_eq!(
-        fs::read_to_string(&refused).expect("fixture survives"),
-        "not a socket"
-    );
+    assert_eq!(http.calls().len(), 1, "a refused login is not retried");
     assert!(matches!(
         observed.try_recv(),
         Ok(RequestEnvelope {
@@ -225,28 +223,26 @@ async fn a_permanent_failure_of_the_only_transport_stops_the_gateway_and_preserv
 async fn a_transport_refused_at_boot_leaves_the_gateway_running_for_the_other() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
-    let refused = directory.path().join("refused.sock");
-    fs::write(&refused, "not a socket").expect("write protected non-socket fixture");
-    let healthy = directory.path().join("healthy.sock");
+    let (_http, refused) = refusing_slack("refused");
     let (path, _observed) = bootable_with(
         directory.path(),
         json!([
-            { "name": "healthy", "kind": "local", "socketPath": healthy },
-            { "name": "refused", "kind": "local", "socketPath": refused }
+            { "name": "healthy", "kind": "fauxlack", "server": "acme", "bot": "udekopon" },
+            refused
         ]),
     )
     .await;
-    let settled = async {
-        while capture
+    let unseen = |event, transport| {
+        capture
             .events_where(
                 "dekopon_gatewayd",
-                &[
-                    ("event", "gateway_transport_down"),
-                    ("transport", "refused"),
-                ],
+                &[("event", event), ("transport", transport)],
             )
             .is_empty()
-            || tokio::net::UnixStream::connect(&healthy).await.is_err()
+    };
+    let settled = async {
+        while unseen("gateway_transport_down", "refused")
+            || unseen("gateway_transport_connected", "healthy")
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -261,6 +257,6 @@ async fn a_transport_refused_at_boot_leaves_the_gateway_running_for_the_other() 
         ),
     )
     .await
-    .expect("the healthy transport listens and the refused one is reported")
+    .expect("the healthy transport connects and the refused one is reported")
     .expect("the gateway ends only when it is asked to");
 }
