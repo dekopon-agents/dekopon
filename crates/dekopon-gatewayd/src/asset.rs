@@ -229,6 +229,10 @@ impl AssetFence {
         self
     }
 
+    pub(crate) const fn continuity(&self) -> ContinuityPolicy {
+        self.continuity
+    }
+
     pub fn deactivate(&self) {
         let _gate = self.gate.lock();
         self.active.store(false, Ordering::Release);

@@ -138,6 +138,16 @@ impl AssetFetcher for Photo {
     }
 }
 
+fn opened(models: &ModelScript) -> Vec<Vec<u8>> {
+    let mut opened = Vec::new();
+    for bytes in std::mem::take(&mut *models.image_bytes.lock()) {
+        if !opened.contains(&bytes) {
+            opened.push(bytes);
+        }
+    }
+    opened
+}
+
 async fn files_opened_across_a_tool_change(
     policy: ContinuityPolicy,
     kind: ConversationKind,
@@ -248,14 +258,7 @@ async fn files_opened_across_a_tool_change(
             [["first", "second", "third"][turn as usize - 1]],
             "{context}"
         );
-        let opened: std::collections::BTreeSet<_> = std::mem::take(&mut *models.image_bytes.lock())
-            .into_iter()
-            .collect();
-        assert_eq!(
-            opened,
-            kept.iter().map(|bytes| bytes.to_vec()).collect(),
-            "{context} turn {turn}"
-        );
+        assert_eq!(opened(&models), kept, "{context} turn {turn}");
     }
     for (request, id) in [(4, 1), (5, 2), (8, 1), (9, 2), (10, 3)] {
         let result = tool_message(&models, request);
@@ -280,5 +283,82 @@ async fn a_relaxed_chats_files_open_under_their_old_numbers_across_tool_changes(
                 }
             }
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broker_that_turns_paranoid_hides_another_grants_picture_from_a_live_chat() {
+    for policy in [ContinuityPolicy::Relaxed, ContinuityPolicy::Paranoid] {
+        let listing = |principal: &str, tools: &[&str], policy| {
+            plain_response(
+                ResponseEnvelope::chat_capabilities(
+                    tools.iter().map(|tool| capability(tool)).collect(),
+                    vec!["gpt-image".to_owned()],
+                    BTreeMap::new(),
+                    Some(principal.parse().unwrap()),
+                )
+                .with_continuity_policy(policy),
+            )
+        };
+        let (directory, journal, assets) = (temporary(), temporary(), temporary());
+        let (broker, _observed) = stub_broker_assets(
+            directory.path(),
+            vec![
+                listing(
+                    "alice",
+                    &["cli-probe.upper", "gpt-image.edit"],
+                    ContinuityPolicy::Relaxed,
+                ),
+                plain_response(invoked("gpt-image.edit", json!({"prompt": "edit"}))),
+                asset_response(PICTURE, "image/png"),
+                listing("bob", &["gpt-image.edit"], ContinuityPolicy::Relaxed),
+                listing("bob", &["gpt-image.edit"], policy),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([
+            script_call("gpt-image edit --prompt edit"),
+            answer("first"),
+            answer("second"),
+            fetch_asset_call(1),
+            answer("third"),
+        ]);
+        models.capture_images.store(true, Ordering::SeqCst);
+        let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let store = asset_store().with_storage(assets.path()).unwrap();
+        store
+            .attach_journal(runner.journal.as_ref().unwrap())
+            .unwrap();
+        Arc::get_mut(&mut runner).unwrap().assets = Arc::new(store);
+        let mut model = model_config();
+        if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
+            *modalities = vec![crate::config::Modality::Image];
+        }
+        for (turn, sender, reply) in [
+            (1, "u9xyz", "first"),
+            (2, "u9abc", "second"),
+            (3, "u9abc", "third"),
+        ] {
+            let mut message = inbound(ConversationKind::Channel, turn * 2, "carry on");
+            message.subject = dekopon_core::AttestedSubject::one(
+                format!("drn:slack:user:t0123abc:{sender}").parse().unwrap(),
+            )
+            .unwrap();
+            let driver = Arc::new(RecordingDriver::default());
+            run_settled(
+                Arc::clone(&runner),
+                persistent_route(model.clone(), window()),
+                message,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+            assert_eq!(driver.replies(), [reply], "{policy:?}");
+        }
+        let kept: &[&[u8]] = match policy {
+            ContinuityPolicy::Relaxed => &[PICTURE],
+            ContinuityPolicy::Paranoid => &[],
+        };
+        let result = tool_message(&models, 4);
+        assert_eq!(opened(&models), kept, "{policy:?}: {result}");
     }
 }

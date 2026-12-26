@@ -437,6 +437,7 @@ pub(crate) enum EvictionReason {
     Capacity,
     GrantChanged,
     RoomChanged,
+    ContinuityChanged,
     Sealed,
 }
 
@@ -447,6 +448,7 @@ impl EvictionReason {
             Self::Capacity => "capacity",
             Self::GrantChanged => "grant-changed",
             Self::RoomChanged => "room-changed",
+            Self::ContinuityChanged => "continuity-changed",
             Self::Sealed => "sealed",
         }
     }
@@ -535,6 +537,8 @@ impl ConversationStore {
                 Some(EvictionReason::GrantChanged)
             } else if slot.room.as_ref() != room {
                 Some(EvictionReason::RoomChanged)
+            } else if room.is_none() && slot.asset_fence.continuity() != continuity {
+                Some(EvictionReason::ContinuityChanged)
             } else {
                 None
             }
