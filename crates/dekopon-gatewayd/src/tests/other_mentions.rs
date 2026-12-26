@@ -1,6 +1,6 @@
 use super::*;
 
-const NOTICE: &str = "This message carries no tag for you. If it, or a line that came in with it, speaks to you by your name or a short form of it, that line is addressed to you: answer it, briefly when it is a greeting or thanks. Default to silence on every other line, also one that only talks about you: reply only if you can help with a specific, useful contribution. For side talk, thanks not meant for you, or when you cannot help, call `decline_chat_reply` before doing any capability work. After capability work, report what happened instead of declining, even if you requested to leave the conversation.";
+const NOTICE: &str = "This message carries no tag for you. If it, or a line that came in with it, speaks to you by your name or a short form of it, that line is addressed to you: answer it, briefly when it is a greeting or thanks. An id such as <@U0123ABC> is a person or an app; if it matters who, look up who is in this conversation. If you still can't tell whether a line is for you, answer, and say why you weren't sure. Default to silence on every other line, also one that only talks about you: reply only if you can help with a specific, useful contribution. For side talk, thanks not meant for you, or when you cannot help, call `decline_chat_reply`; you may look something up first. After a call that changed something, or may have, report what happened instead of declining, even if you requested to leave the conversation.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Started {

@@ -1,4 +1,5 @@
 use crate::receipt::ReadReceipt;
+use dekopon_broker_protocol::EffectKind;
 use dekopon_core::{AgentId, PrincipalId, Subject, github::GithubId};
 use dekopon_process::{JobId, SubagentId};
 use std::{
@@ -427,10 +428,9 @@ fn joined(capabilities: Vec<crate::meta::EffectiveCapabilityView>) -> String {
     let mut providers = BTreeMap::<String, BTreeSet<String>>::new();
     for capability in capabilities {
         providers.entry(capability.provider).or_default().insert(
-            if capability.effect == "read-only" {
-                "read"
-            } else {
-                "write"
+            match capability.effect {
+                EffectKind::ReadOnly => "read",
+                EffectKind::LocalWrite | EffectKind::ExternalWrite => "write",
             }
             .to_owned(),
         );

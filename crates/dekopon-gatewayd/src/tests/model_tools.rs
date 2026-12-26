@@ -1,4 +1,5 @@
 use super::*;
+use dekopon_broker_protocol::EffectKind;
 
 fn read_skill(name: &str) -> AssistantTurn {
     tool_call(
@@ -166,7 +167,7 @@ async fn a_final_turn_decline_after_capability_work_warns_against_blind_retry() 
     let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![
-            probe_listing(),
+            writing_probe_listing(),
             upper_proposal("maybe"),
             ResponseEnvelope::invocation(
                 record_result(InvocationOutcome::Succeeded, None),
@@ -232,9 +233,9 @@ async fn a_step_stop_that_ends_in_a_decline_after_work_is_told_to_the_next_turn(
                 ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
             ]
         };
-        let responses = std::iter::once(probe_listing())
+        let responses = std::iter::once(writing_probe_listing())
             .chain(std::iter::repeat_with(run).take(runs).flatten())
-            .chain([probe_listing()])
+            .chain([writing_probe_listing()])
             .collect();
         let (broker, _observed) = stub_broker(directory.path(), responses).await;
         let models = ModelScript::new([work(), last_step, decline_reply(), answer("carried on")]);
@@ -259,6 +260,99 @@ async fn a_step_stop_that_ends_in_a_decline_after_work_is_told_to_the_next_turn(
             ),
             "{asked}"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untagged_line_ends_in_silence_after_reads_and_in_a_report_after_anything_else() {
+    const REPORT: &str = "Here is what happened.";
+    let read = || invoked("cli-probe.upper", json!({}));
+    let write = || invoked("cli-probe.store", json!({}));
+    let ended = |outcome| {
+        let result = record_result(outcome, Some("no"));
+        ResponseEnvelope::invocation(result, Vec::new(), Vec::new(), Vec::new())
+    };
+    let (once, twice) = ("probe one", "probe one; probe two");
+    for (case, script, max_steps, runs, silent) in [
+        ("a read", once, 4, vec![read()], true),
+        ("a read before the last reply", once, 1, vec![read()], true),
+        (
+            "a denied read",
+            once,
+            4,
+            vec![read(), ended(InvocationOutcome::Denied)],
+            true,
+        ),
+        (
+            "a failed read",
+            once,
+            4,
+            vec![read(), ended(InvocationOutcome::Failed)],
+            true,
+        ),
+        ("a write", once, 4, vec![write()], false),
+        (
+            "a denied write",
+            once,
+            4,
+            vec![write(), ended(InvocationOutcome::Denied)],
+            false,
+        ),
+        (
+            "a read, then a write",
+            twice,
+            4,
+            vec![read(), write()],
+            false,
+        ),
+        (
+            "a write, then a read",
+            twice,
+            4,
+            vec![write(), read()],
+            false,
+        ),
+        (
+            "a capability the session never listed",
+            once,
+            4,
+            vec![invoked("cli-probe.unlisted", json!({}))],
+            false,
+        ),
+        (
+            "a call whose outcome is unknown",
+            once,
+            4,
+            vec![ResponseEnvelope::error("internal", "lost")],
+            false,
+        ),
+    ] {
+        let directory = temporary();
+        let listing = probe_listing_of(vec![
+            capability("cli-probe.upper"),
+            capability_with("cli-probe.store", EffectKind::LocalWrite),
+        ]);
+        let calls = script.matches("probe").count();
+        let responses = std::iter::once(listing).chain(runs).collect();
+        let (broker, mut observed) = stub_broker(directory.path(), responses).await;
+        let models = ModelScript::new([script_call(script), decline_reply(), answer(REPORT)]);
+        let driver = Arc::new(RecordingDriver::default());
+        let mut route = persistent_route(model_config(), window());
+        route.limits.max_steps = max_steps;
+        run_session(
+            runner(broker, Arc::clone(&models), 4),
+            route,
+            owned_slack_message("<@u8other> which release?", true),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        let ran = std::iter::from_fn(|| observed.try_recv().ok())
+            .filter(|request| matches!(request.request, BrokerRequest::Run { .. }))
+            .count();
+        assert_eq!(ran, calls, "{case}");
+        let (replies, requests): (&[&str], _) = if silent { (&[], 2) } else { (&[REPORT], 3) };
+        assert_eq!(driver.replies(), replies, "{case}");
+        assert_eq!(models.requests(), requests, "{case}");
     }
 }
 
