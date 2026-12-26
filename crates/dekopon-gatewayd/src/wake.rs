@@ -721,10 +721,18 @@ impl SessionWakes {
         self.space_access.then(|| self.anchor.as_space()).flatten()
     }
 
+    fn runs_as_space(&self) -> bool {
+        self.anchor.subject().principal_kind() == dekopon_core::PrincipalKind::Space
+    }
+
+    fn followed_space(&self) -> Option<Anchor> {
+        (self.space_access || self.runs_as_space())
+            .then(|| self.anchor.as_space())
+            .flatten()
+    }
+
     fn scheduling_anchor(&self) -> Result<Anchor, WakeRefusal> {
-        if self.space_access
-            || self.anchor.subject().principal_kind() == dekopon_core::PrincipalKind::Space
-        {
+        if self.space_access || self.runs_as_space() {
             self.space_anchor()
         } else {
             Ok(self.anchor.clone())
@@ -826,14 +834,16 @@ impl WakeRegistrar for SessionWakes {
     }
 
     fn list_subscriptions(&self) -> Result<Vec<SubscriptionSummary>, WakeRefusal> {
-        Ok(self
-            .store
-            .list_subscriptions(&self.anchor, self.space().as_ref(), SystemTime::now()))
+        Ok(self.store.list_subscriptions(
+            &self.anchor,
+            self.followed_space().as_ref(),
+            SystemTime::now(),
+        ))
     }
 
     fn cancel_subscription(&self, id: WakeId) -> Result<CancelledWake, WakeRefusal> {
         self.store
-            .cancel_subscription(&self.anchor, self.space().as_ref(), id)
+            .cancel_subscription(&self.anchor, self.followed_space().as_ref(), id)
     }
 
     fn schedule(
