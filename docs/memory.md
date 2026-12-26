@@ -90,8 +90,8 @@ locator, and is evicted with its record.
 Direct messages belong to their sender. Ordinary channels share history.
 Both require matching grants under `paranoid`.
 
-With `relaxed`, you keep your conversation as tools change. Shared threads replay other
-people's tool results even to participants with fewer tools. Text a tool fetched can
+With `relaxed`, you keep your conversation and its files as tools change. Shared threads replay
+other people's tool results and files even to participants with fewer tools. Text a tool fetched can
 steer the model on another person's later turn.
 
 With storage, registered participants in a Slack group DM or invited or followed private

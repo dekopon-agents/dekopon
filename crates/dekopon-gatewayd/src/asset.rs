@@ -1,5 +1,5 @@
 mod storage;
-pub(crate) use storage::{Publication, Retention, StoredKey};
+pub(crate) use storage::{ChatFile, Publication, Retention};
 use storage::{RefetchOutcome, StoreFailure};
 
 use dekopon_concurrency::{AsyncMutex, Backpressure, Deadline, Mutex, Semaphore};
@@ -26,7 +26,9 @@ use dekopon_agent::{
         model_asset_limit_note,
     },
 };
-use dekopon_broker_protocol::{AssetEncoding, AssetRow, Derivation, DerivedAsset, NewAsset};
+use dekopon_broker_protocol::{
+    AssetEncoding, AssetRow, ContinuityPolicy, Derivation, DerivedAsset, NewAsset,
+};
 use dekopon_concurrency::{OffloadTrace, offload};
 use dekopon_core::asset::AssetKind;
 use dekopon_model::asset::{BlobError, BlobReference, BlobSource, DiskBlob};
@@ -194,6 +196,7 @@ pub(crate) struct AssetFence {
     active: AtomicBool,
     next_asset_id: AtomicU64,
     grant: Arc<String>,
+    continuity: ContinuityPolicy,
 }
 
 pub(crate) const FIRST_ROOM_ASSET_ID: u64 = 1001;
@@ -205,6 +208,7 @@ impl AssetFence {
             active: AtomicBool::new(true),
             next_asset_id: AtomicU64::new(1),
             grant: Arc::new(String::new()),
+            continuity: ContinuityPolicy::Paranoid,
         }
     }
 
@@ -218,6 +222,15 @@ impl AssetFence {
     pub(crate) fn with_grant(mut self, grant: String) -> Self {
         self.grant = Arc::new(grant);
         self
+    }
+
+    pub(crate) fn with_continuity(mut self, continuity: ContinuityPolicy) -> Self {
+        self.continuity = continuity;
+        self
+    }
+
+    pub(crate) const fn continuity(&self) -> ContinuityPolicy {
+        self.continuity
     }
 
     pub fn deactivate(&self) {
@@ -235,6 +248,7 @@ struct AssetStateKey {
     conversation: ConversationKey,
     generation: Option<u64>,
     grant: Arc<String>,
+    continuity: ContinuityPolicy,
 }
 
 #[derive(Clone)]
@@ -251,6 +265,7 @@ impl AssetAccess {
                 conversation,
                 generation: None,
                 grant: Arc::new(grant),
+                continuity: ContinuityPolicy::Paranoid,
             },
             fence: None,
             participant: None,
@@ -267,6 +282,7 @@ impl AssetAccess {
                 conversation,
                 generation: Some(generation),
                 grant: Arc::clone(&fence.grant),
+                continuity: fence.continuity,
             },
             fence: Some(fence),
             participant: None,
@@ -5584,6 +5600,107 @@ pub(crate) mod retention_tests {
             store.pin(&first, old, Recency::Keep),
             Err(BlobError::Unauthorized)
         );
+    }
+
+    #[test]
+    fn a_relaxed_chat_keeps_one_copy_of_a_file_after_the_grant_that_saved_it_is_forgotten() {
+        let mut world = Journaled::new();
+        let first = access("relaxed");
+        let later = |generation| {
+            AssetAccess::persistent(
+                first.key.conversation.clone(),
+                generation,
+                Arc::new(
+                    AssetFence::new()
+                        .with_grant(other_grant().hex())
+                        .with_continuity(ContinuityPolicy::Relaxed),
+                ),
+            )
+        };
+        let stem = first.key.conversation.journal_stem();
+        let recall = |world: &Journaled, access: &AssetAccess| {
+            let recalled = world
+                .journal
+                .recall(
+                    &stem,
+                    &crate::memory::journal::records::Audience::Relaxed,
+                    durable_window(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            world.store.restore(
+                access,
+                recalled.assets,
+                recalled.next_asset_id,
+                Instant::now(),
+            );
+        };
+        let read = |world: &Journaled, access: &AssetAccess, id| {
+            world
+                .store
+                .pin(access, id, Recency::Keep)
+                .unwrap()
+                .unwrap()
+                .read()
+                .unwrap()
+        };
+        world.file(&first, b"aaa", SystemTime::now());
+        first.fence.as_ref().unwrap().deactivate();
+        let saved = world.store.retention.lock().index_snapshot()["bindings"][0]["key"].clone();
+        assert_eq!(
+            saved,
+            json!({"stem": stem, "id": 1, "at_ms": saved["at_ms"], "grant": test_grant().hex()})
+        );
+
+        let second = later(2);
+        recall(&world, &second);
+        let new = register(&world.store, &second);
+        assert_eq!(new, 2);
+        assert_eq!(read(&world, &second, 1), b"aaa");
+        journal_inventory(
+            &world.journal,
+            &second,
+            &world.store.inventory(&second),
+            SystemTime::now(),
+        );
+        let turns = world
+            .journal
+            .record_snapshot(&stem, true)
+            .unwrap()
+            .unwrap()
+            .records
+            .iter()
+            .filter(|head| head.header.grant == test_grant())
+            .map(|head| head.header.turn)
+            .collect();
+        world.journal.forget(&stem, &turns, &mut |_| {}).unwrap();
+        second.fence.as_ref().unwrap().deactivate();
+        world.store = Journaled::attach(world.directory.path(), &world.journal);
+
+        let third = later(3);
+        recall(&world, &third);
+        assert_eq!(read(&world, &third, 1), b"aaa");
+        let photo = world.store.get_access(&third, 1, Instant::now()).unwrap();
+        let mut retention = world.store.retention.lock();
+        retention.mark_sent(&third.key, &photo);
+        let mut reopened = photo.clone();
+        assert!(matches!(
+            retention.lookup(&third.key, &mut reopened),
+            Attachment::Resident(_)
+        ));
+        assert!(reopened.sent);
+        for bytes in [b"bbb", b"ccc"] {
+            retention.store_bytes(&third.key, &photo, bytes).unwrap();
+            assert_eq!(
+                retention.index_snapshot()["bindings"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        retention.unbind(&third.key, &photo).unwrap();
+        assert_eq!(retention.index_snapshot()["bindings"], json!([]));
     }
 
     #[test]

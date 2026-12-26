@@ -927,7 +927,7 @@ fn reading_metadata_returns_the_envelope() {
 }
 
 #[test]
-fn relaxed_replay_keeps_the_transcript_but_does_not_rebind_live_files_to_another_grant() {
+fn only_relaxed_replay_keeps_another_grants_transcript_and_files() {
     let dir = tempfile::tempdir().unwrap();
     let journal = open(dir.path());
     let mut row = records::tests::fixture();
@@ -945,14 +945,13 @@ fn relaxed_replay_keeps_the_transcript_but_does_not_rebind_live_files_to_another
     row.next_asset_id = 2;
     journal.append_record(STEM, &row, vec![]).unwrap();
     let now = UNIX_EPOCH + Duration::from_millis(row.at_ms);
-    for (digest, files) in [(row.grant, 1), (grant(), 0)] {
-        let recalled = journal
-            .recall(STEM, &Audience::Relaxed(digest), window(), now)
-            .unwrap();
-        assert_eq!(recalled.snapshot.unwrap().records.len(), 1);
-        assert_eq!(recalled.assets.len(), files);
-        assert_eq!(recalled.next_asset_id, 2);
-        assert!(!recalled.grant_boundary);
+    assert_ne!(row.grant, grant());
+    for (audience, kept) in [(Audience::Relaxed, 1), (Audience::Grant(grant()), 0)] {
+        let recalled = journal.recall(STEM, &audience, window(), now).unwrap();
+        assert_eq!(recalled.snapshot.unwrap().records.len(), kept);
+        assert_eq!(recalled.assets.len(), kept);
+        assert_eq!(recalled.next_asset_id, kept as u64 + 1);
+        assert_eq!(recalled.grant_boundary, kept == 0);
     }
 }
 
