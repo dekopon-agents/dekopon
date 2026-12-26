@@ -774,6 +774,12 @@ pub(crate) fn project_with_strategy(
             .filter(|i| rungs[*i].is_some())
             .map(|i| natives[i].trimmable())
             .sum();
+        if let Some(native) = natives.last() {
+            let alone = projected_cost(&records[newest], rungs[newest], native, &rows[newest]);
+            if alone > budget {
+                trimmable += (alone - target).min(native.trimmable());
+            }
+        }
         for i in hot_from..records.len() {
             if i == newest {
                 trimmable = natives[i].trimmable();

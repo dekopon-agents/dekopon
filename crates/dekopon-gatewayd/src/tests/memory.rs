@@ -2758,6 +2758,46 @@ fn the_newest_turn_that_fits_alone_stays_whole_while_older_turns_are_cut_then_dr
 }
 
 #[test]
+fn a_newest_turn_too_big_by_itself_is_cut_before_any_older_turn_is_dropped() {
+    let diff = "x".repeat(2048);
+    let long = "y".repeat(5000);
+    for strategy in dekopon_core::tool_output::builtins().into_keys() {
+        for projection in PROJECTIONS {
+            for older in [&["First"][..], &["First", "Second", "Third"]] {
+                let (_dir, journal) = crate::memory::journal::records::tests::journal();
+                for question in older {
+                    append_review(&journal, question, &diff);
+                }
+                append_review(&journal, "Last", &long);
+                let project = |prior: &[crate::memory::project::PriorRecord]| {
+                    project_reviews(&journal, projection, prior, 8, 4000, strategy)
+                };
+                let projected = project(&[]);
+                assert!(projected.repacked && projected.omitted.is_empty());
+                let kept = shown(&projected);
+                let questions: Vec<_> = older.iter().copied().chain(["Last"]).collect();
+                assert_eq!(kept.len(), questions.len() * 4);
+                for (turn, question) in kept.chunks(4).zip(questions) {
+                    let whole = if question == "Last" { &long } else { &diff };
+                    let [asked, called, result, answered] = turn else {
+                        unreachable!()
+                    };
+                    assert_eq!((asked.0.as_str(), asked.1.as_str()), ("user", question));
+                    assert_eq!(called.2, ["{}"]);
+                    assert_eq!(result.0, "tool");
+                    assert!(!result.1.is_empty() && result.1.len() < whole.len());
+                    assert_eq!(answered.1, "Done");
+                }
+                append_captured(&journal, &dev_stem(), &[], &captured("Thanks", Some("Hi")));
+                let after = project(&projected.prior);
+                assert!(!after.repacked);
+                assert_eq!(shown(&after)[..kept.len()], kept);
+            }
+        }
+    }
+}
+
+#[test]
 fn an_oversized_latest_review_keeps_dialogue_and_ordered_call_pairs() {
     use dekopon_agent::memory::Tool;
     use dekopon_model::replay::ReplayMessage;
