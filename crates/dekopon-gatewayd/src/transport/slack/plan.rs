@@ -1,4 +1,4 @@
-use dekopon_agent::ProgressNote;
+use dekopon_agent::{ProgressEvent, ProgressNote};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,6 +26,60 @@ impl Plan {
             steps,
             stage: Stage::Running(0),
         })
+    }
+
+    // Says whether the person would see a difference.
+    pub(crate) fn observe(shown: &mut Option<Self>, event: &ProgressEvent) -> bool {
+        if let ProgressEvent::Note { text, .. } = event {
+            return Self::note(shown, text);
+        }
+        // A failure can still reach the person as an answer, which must not complete the plan.
+        if let (ProgressEvent::Failed { .. }, Some(plan)) = (event, shown) {
+            plan.stop();
+        }
+        false
+    }
+
+    fn note(shown: &mut Option<Self>, note: &ProgressNote) -> bool {
+        if let Some(plan) = shown {
+            return plan.advance(note);
+        }
+        *shown = Self::start(note);
+        shown.is_some()
+    }
+
+    pub(crate) fn unmoved(shown: Option<&Self>, note: &ProgressNote) -> Option<String> {
+        note.checklist()?;
+        let mut after = shown.cloned();
+        Self::note(&mut after, note);
+        if after.as_ref() != shown {
+            return None;
+        }
+        let Some(plan) = shown else {
+            return Some(
+                "no checklist is showing; start one with 2 or more steps: `chat-progress 'plan: Read | Compare'`"
+                    .to_owned(),
+            );
+        };
+        let index = match plan.stage {
+            Stage::Running(index) | Stage::DoneEarly(index) => index,
+            Stage::Stopped(_) => {
+                return Some("the checklist has stopped; nothing more moves it".to_owned());
+            }
+            Stage::Complete => {
+                return Some("the checklist is complete; nothing more moves it".to_owned());
+            }
+        };
+        let (step, steps) = (index + 1, plan.steps.len());
+        let next = if step == steps {
+            "done".to_owned()
+        } else {
+            (step + 1).to_string()
+        };
+        Some(format!(
+            "the checklist still shows step {step} of {steps}, \"{}\"; send `plan: {next}` when it's done",
+            plan.steps[index]
+        ))
     }
 
     pub(crate) fn advance(&mut self, note: &ProgressNote) -> bool {
