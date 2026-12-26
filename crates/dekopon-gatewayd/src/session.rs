@@ -3641,6 +3641,7 @@ async fn session_turn(
     if shared_room {
         key = key.slack_room_participant(message.subject.name());
     }
+    let room_key = key.slack_room(route.session_thread(&message.conversation));
     let is_follow = matches!(message.message_id, MessageId::Follow(..));
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
@@ -4052,18 +4053,17 @@ async fn session_turn(
     ));
 
     let mut memory_facts = Vec::new();
-    let room_message = slack_history::source(message)
+    let authored_message = slack_history::source(message)
         .zip(message.slack_authored())
-        .filter(|_| shared_room && principal.is_some());
+        .filter(|_| principal.is_some());
+    let room_message = authored_message.clone().filter(|_| shared_room);
     let window = if shared_room && room_message.is_none() {
         None
     } else {
         route.memory.window()
     };
     // The room scopes both replay and record tools. The live leg still belongs to the sender.
-    let room = room_message
-        .as_ref()
-        .map(|_| key.slack_room(route.session_thread(&message.conversation)));
+    let room = room_message.as_ref().map(|_| room_key.clone());
     let journal_key = room.as_ref().unwrap_or(&key);
     let grant = GrantDigest::of(&granted);
     let audience = match &room {
@@ -4300,16 +4300,21 @@ async fn session_turn(
         .take_undelivered_files(&asset_access)
         .or(recalled_files)
         .and_then(|files| companion(Opening::Previous(PreviousTurn::UndeliveredFiles(files))));
-    let previous_stop = runner
-        .pending_notices
-        .lock()
-        .remove(&key)
-        .or_else(|| recalled_notice.map(PendingNotice::of));
-    let stop_notice = previous_stop
-        .as_ref()
-        .map(|notice| notice.told_to(&asset_access))
-        .map(Opening::Previous)
-        .and_then(companion);
+    let mut previous_stops: Vec<_> = {
+        let mut pending = runner.pending_notices.lock();
+        std::iter::once(&key)
+            .chain(shared_room.then_some(&room_key))
+            .filter_map(|key| pending.remove_entry(key))
+            .collect()
+    };
+    if previous_stops.is_empty() {
+        previous_stops
+            .extend(recalled_notice.map(|notice| (key.clone(), PendingNotice::of(notice))));
+    }
+    let stop_notice = previous_stops
+        .iter()
+        .filter_map(|(_, notice)| companion(Opening::Previous(notice.told_to(&asset_access))))
+        .reduce(|notices, notice| format!("{notices}\n{notice}"));
     // A turn stopped before its first request leaves the stopped jobs for the next one to tell.
     let mut stopped_jobs = (!cancellation.signal().is_cancelled())
         .then(|| {
@@ -4997,8 +5002,8 @@ async fn session_turn(
         .as_ref()
         .map(|sender| Arc::clone(&sender.counts));
     let preceding = earlier.len();
-    let room_record = room_message.map(|(source, authored)| {
-        let text = if as_sent {
+    let room_record = authored_message.map(|(source, authored)| {
+        let text = if shared_room && as_sent {
             text.clone()
         } else {
             let shown = shown_notice.as_deref().unwrap_or(authored);
@@ -5419,6 +5424,12 @@ async fn session_turn(
     participant_worker.finish().await;
     left_work.settle();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
+    let opens_room = slack_history::opens_private_room(route, message, &deferred);
+    let stop_keys: Vec<_> = (!shared_room)
+        .then(|| key.clone())
+        .into_iter()
+        .chain((shared_room || opens_room).then_some(room_key))
+        .collect();
     let never_reached_a_model = match &result {
         Ok(turn) => turn.request.is_some(),
         Err(failure) => failure.never_ran(),
@@ -5443,7 +5454,8 @@ async fn session_turn(
             match steers.seal() {
                 Seal::Stopped => {
                     let by =
-                        deliver_stop(runner, &key, message, &mut progress, &cancellation).await;
+                        deliver_stop(runner, &stop_keys, message, &mut progress, &cancellation)
+                            .await;
                     return stopped(
                         runner,
                         route,
@@ -5477,7 +5489,7 @@ async fn session_turn(
             } else if is_follow {
                 Terminal::Silent
             } else {
-                remember_stop(runner, &key, StopCause::SessionTask)
+                remember_stop(runner, &stop_keys, StopCause::SessionTask)
             };
             let delivery = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
             let replied = delivery.accepted();
@@ -5526,7 +5538,7 @@ async fn session_turn(
             Seal::Sealed { .. } => false,
         };
     let stopped_by = if cancelled {
-        Some(deliver_stop(runner, &key, message, &mut progress, &cancellation).await)
+        Some(deliver_stop(runner, &stop_keys, message, &mut progress, &cancellation).await)
     } else {
         progress.seal();
         None
@@ -5592,35 +5604,44 @@ async fn session_turn(
                 && runner.journal.is_some()
             {
                 let mut captured = captured;
-                let source = room_record.map(|(source, text, before)| {
-                    let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
-                    let line = |room: overheard::RoomText| (room.id, room.text);
-                    let opening = before
-                        .into_iter()
-                        .flatten()
-                        .map(line)
-                        .chain([(source.message_id.clone(), text)])
-                        .collect();
-                    previews.retain_authored(
-                        &mut captured,
-                        opening,
-                        cap,
-                        &mut steers.raw_texts.lock(),
-                        deferred.memories.as_deref(),
-                    );
-                    retain_completed_work(
-                        &mut captured,
-                        if as_sent && !previews.any_sent() {
-                            ToolReasoning::Keep
-                        } else {
-                            ToolReasoning::Drop
-                        },
-                    );
-                    RoomMessage {
-                        others: steers.others(),
-                        ..source
-                    }
-                });
+                let mut opened = (opens_room && room_record.is_some()).then(|| captured.clone());
+                let for_room = if shared_room {
+                    Some(&mut captured)
+                } else {
+                    opened.as_mut()
+                };
+                let source = room_record
+                    .zip(for_room)
+                    .map(|((source, text, before), captured)| {
+                        let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
+                        let line = |room: overheard::RoomText| (room.id, room.text);
+                        let opening = before
+                            .into_iter()
+                            .flatten()
+                            .map(line)
+                            .chain([(source.message_id.clone(), text)])
+                            .collect();
+                        previews.retain_authored(
+                            captured,
+                            opening,
+                            cap,
+                            &mut steers.raw_texts.lock(),
+                            deferred.memories.as_deref(),
+                        );
+                        retain_completed_work(
+                            captured,
+                            if shared_room && as_sent && !previews.any_sent() {
+                                ToolReasoning::Keep
+                            } else {
+                                ToolReasoning::Drop
+                            },
+                        );
+                        RoomMessage {
+                            others: steers.others(),
+                            ..source
+                        }
+                    });
+                deferred.opened_room = opened;
                 deferred.record = Some(PostReply {
                     key: journal_key.clone(),
                     granted,
@@ -5656,7 +5677,7 @@ async fn session_turn(
                         .as_ref()
                         .and_then(|knobs| knobs.summaries.as_ref())
                         .map_or_default(|summaries| summaries.attachments),
-                    room_message: source,
+                    room_message: source.filter(|_| shared_room),
                     plan: crate::memory::generation::plan(route),
                     recalled,
                 });
@@ -5716,7 +5737,7 @@ async fn session_turn(
             if let Some(limit) = &outcome.limit
                 && outcome.answer.is_empty()
             {
-                remember(runner, &key, limit_notice(limit));
+                remember(runner, &stop_keys, limit_notice(limit));
             }
             let text = if is_digest {
                 let text = if outcome.answer.is_empty() && images.is_empty() {
@@ -5809,16 +5830,16 @@ async fn session_turn(
             );
             if matches!(error, PromptError::OutOfTokens(_)) {
                 if !is_follow {
-                    remember(runner, &key, limit_notice(&Limit::Tokens(refusal.clone())));
+                    remember(
+                        runner,
+                        &stop_keys,
+                        limit_notice(&Limit::Tokens(refusal.clone())),
+                    );
                 }
             } else {
                 // No model saw the notices this turn took, so the next turn still needs them.
-                if let Some(notice) = previous_stop {
-                    runner
-                        .pending_notices
-                        .lock()
-                        .entry(key.clone())
-                        .or_insert(notice);
+                for (key, notice) in previous_stops {
+                    runner.pending_notices.lock().entry(key).or_insert(notice);
                 }
                 if let Some(stopped_jobs) = stopped_jobs {
                     runner.jobs.keep_untold_stops(stopped_jobs);
@@ -5836,7 +5857,7 @@ async fn session_turn(
                 class: "unreported-capability-work"
             );
             if !is_follow {
-                remember(runner, &key, StopCause::MaxSteps.notice());
+                remember(runner, &stop_keys, StopCause::MaxSteps.notice());
             }
             (
                 if (is_follow && !room_follow) || (is_space_wake && reminder.is_none()) {
@@ -5870,14 +5891,14 @@ async fn session_turn(
                     } else if is_follow {
                         Terminal::Silent
                     } else {
-                        remember_stop(runner, &key, cause)
+                        remember_stop(runner, &stop_keys, cause)
                     }
                 }
                 SessionError::Prompt(PromptError::EmptyAnswer) => {
                     if is_follow {
                         Terminal::Silent
                     } else {
-                        remember_stop(runner, &key, StopCause::EmptyAnswer)
+                        remember_stop(runner, &stop_keys, StopCause::EmptyAnswer)
                     }
                 }
                 SessionError::Prompt(PromptError::MaxSteps { .. }) => {
@@ -5886,7 +5907,7 @@ async fn session_turn(
                     } else if is_follow {
                         Terminal::Silent
                     } else {
-                        remember_stop(runner, &key, StopCause::MaxSteps)
+                        remember_stop(runner, &stop_keys, StopCause::MaxSteps)
                     }
                 }
                 SessionError::Prompt(PromptError::TooManyToolCalls { actual, maximum }) => {
@@ -5967,10 +5988,13 @@ async fn session_turn(
             Some(question) => Some(PendingNotice::question(answer, &question, asked_in)),
             None => answered.then(|| PendingNotice::of(answer.notice())),
         },
-        Delivery::Stopped { confirmed } => answered.then(|| {
-            let by = cancellation.source().unwrap_or(CancelSource::Operator);
-            PendingNotice::of(stopped_partway(by, *confirmed))
-        }),
+        Delivery::Stopped { confirmed } => {
+            if answered {
+                let by = cancellation.source().unwrap_or(CancelSource::Operator);
+                remember(runner, &stop_keys, stopped_partway(by, *confirmed));
+            }
+            None
+        }
         Delivery::Delivered
         | Delivery::MissingAttachments(_)
         | Delivery::UnconfirmedAttachments
@@ -6160,11 +6184,11 @@ fn follow_failure(line: &str) -> String {
     bound_outbound(&format!("{line}\nMention me if you still need a reply."))
 }
 
-fn remember(runner: &SessionRunner, key: &ConversationKey, notice: PreviousTurn) {
-    runner
-        .pending_notices
-        .lock()
-        .insert(key.clone(), PendingNotice::of(notice));
+fn remember(runner: &SessionRunner, keys: &[ConversationKey], notice: PreviousTurn) {
+    runner.pending_notices.lock().extend(
+        keys.iter()
+            .map(|key| (key.clone(), PendingNotice::of(notice.clone()))),
+    );
 }
 
 fn limit_notice(limit: &Limit) -> PreviousTurn {
@@ -6177,8 +6201,8 @@ fn limit_notice(limit: &Limit) -> PreviousTurn {
     }
 }
 
-fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause) -> Terminal {
-    remember(runner, key, cause.notice());
+fn remember_stop(runner: &SessionRunner, keys: &[ConversationKey], cause: StopCause) -> Terminal {
+    remember(runner, keys, cause.notice());
     Terminal::Stopped(cause)
 }
 
@@ -6267,7 +6291,7 @@ async fn end_reply(
 
 async fn deliver_stop(
     runner: &SessionRunner,
-    key: &ConversationKey,
+    keys: &[ConversationKey],
     message: &InboundMessage,
     progress: &mut ProgressPolicy,
     cancellation: &SessionCancellation,
@@ -6277,7 +6301,7 @@ async fn deliver_stop(
         "gateway.session.cancelled"
     );
     let by = cancellation.source().unwrap_or(CancelSource::Operator);
-    let terminal = remember_stop(runner, key, StopCause::Cancelled(by));
+    let terminal = remember_stop(runner, keys, StopCause::Cancelled(by));
     if end_reply(runner, message, progress, cancellation, terminal)
         .await
         .accepted()

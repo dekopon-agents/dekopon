@@ -3597,6 +3597,7 @@ async fn another_speaker_carries_on_a_private_thread_that_ran_out_of_time() {
         vec![
             mapped("alice", "cli-probe.upper"),
             mapped("bob", "cli-probe.upper"),
+            mapped("alice", "cli-probe.upper"),
         ],
     )
     .await;
@@ -3620,19 +3621,129 @@ async fn another_speaker_carries_on_a_private_thread_that_ran_out_of_time() {
     )
     .await;
     finish_wall_clock_turn(&model, session).await;
-    let next = ModelScript::new([answer("carried on")]);
+    let next = ModelScript::new([answer("carried on"), answer("and again")]);
     Arc::get_mut(&mut runner).unwrap().models =
         Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
-    run_session(
-        runner,
-        route,
+    for inbound in [
         in_thread("u2", "1700000000.000002", "continue"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(driver.0.lock().last().unwrap().1, "carried on");
-    let prompt = joined(&next.prompt(0));
-    assert!(prompt.contains("LONG-QUESTION"), "{prompt}");
+        in_thread("u1", "1700000000.000003", "one more"),
+    ] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert_eq!(driver.0.lock().last().unwrap().1, "and again");
+    let told = joined(&next.prompt(0));
+    assert!(told.contains("LONG-QUESTION"), "{told}");
+    assert!(told.contains(TIMED_OUT), "{told}");
+    let later = joined(&next.prompt(1));
+    assert!(later.contains("carried on"), "{later}");
+    assert!(!later.contains(TIMED_OUT), "{later}");
+}
+
+const TIMED_OUT: &str = "the previous turn stopped before answering: it reached its time limit";
+
+#[tokio::test]
+async fn a_private_thread_followed_by_a_turn_that_ran_out_of_time_keeps_its_finished_steps() {
+    let stay = "dekopon-provider-follow.stay";
+    let root = "1700000000.000001";
+    for (speaker, restart) in [("u1", false), ("u2", false), ("u1", true)] {
+        let directory = temporary();
+        let journal = temporary();
+        let person = if speaker == "u1" { "alice" } else { "bob" };
+        let (broker, _) = stub_broker(
+            directory.path(),
+            vec![
+                mapped("alice", "cli-probe.upper"),
+                ResponseEnvelope::chat_capabilities(
+                    vec![capability(stay)],
+                    vec!["follow".to_owned()],
+                    BTreeMap::new(),
+                    Some("alice".parse().unwrap()),
+                ),
+                invoked(stay, json!({})),
+                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+                mapped(person, "cli-probe.upper"),
+            ],
+        )
+        .await;
+        let model = InterruptibleModel::at_request(
+            [
+                answer("EARLIER-ANSWER"),
+                script_call("follow stay"),
+                script_call("printf %s%s kum quat"),
+                answer("carried on"),
+            ],
+            4,
+        );
+        let table = Arc::new(crate::follow::FollowTable::restored(
+            None,
+            Vec::new(),
+            SystemTime::now(),
+        ));
+        let start = || {
+            let mut runner =
+                journaled_runner(broker.clone(), Arc::new(Arc::clone(&model)), journal.path());
+            Arc::get_mut(&mut runner).unwrap().follow = Some(Arc::clone(&table));
+            runner
+        };
+        let mut runner = start();
+        let mut route = persistent_route(model_config(), window());
+        route.follow = true;
+        route.max_duration = Some(Duration::from_secs(5));
+        let driver = Arc::new(RoomDriver::default());
+        let ask = |runner: &Arc<SessionRunner>, user: &str, id: &str, text: &str, followed| {
+            let mut inbound = room_message(user, id, root, text);
+            inbound.conversation.kind = ConversationKind::Thread;
+            inbound.slack_private_follow = followed;
+            run_session(
+                Arc::clone(runner),
+                route.clone(),
+                inbound,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+        };
+        ask(&runner, "u1", root, "EARLIER-QUESTION", false).await;
+        let cut = tokio::spawn(ask(
+            &runner,
+            "u1",
+            "1700000000.000002",
+            "LONG-QUESTION",
+            false,
+        ));
+        model.wait_until_entered().await;
+        tokio::time::pause();
+        cut.await.unwrap();
+        tokio::time::resume();
+        if restart {
+            drop(runner);
+            runner = start();
+        }
+        ask(&runner, speaker, "1700000000.000003", "continue", true).await;
+
+        assert_eq!(driver.0.lock().last().unwrap().1, "carried on");
+        let prompt = model.prompt(4);
+        let mut rest = prompt.iter();
+        for (role, text) in [
+            ("user", "LONG-QUESTION"),
+            ("tool", ""),
+            ("tool", "kumquat"),
+            ("assistant", crate::session::WALL_CLOCK_REPLY),
+            ("user", "continue"),
+        ] {
+            assert!(
+                rest.any(|(seen, said)| seen == role && said.contains(text)),
+                "{speaker}, restart {restart}, {text}: {prompt:?}"
+            );
+        }
+        let prompt = joined(&prompt);
+        assert!(!prompt.contains("EARLIER-"), "{prompt}");
+        assert_eq!(prompt.contains(TIMED_OUT), !restart, "{prompt}");
+    }
 }
 
 const SOURCE: &str = "gsource";

@@ -5,7 +5,11 @@ pub(super) fn enabled(route: &BoundRoute, message: &InboundMessage) -> bool {
     message.is_slack_room() && route.stores_memory()
 }
 
-fn opens_private_room(route: &BoundRoute, message: &InboundMessage, deferred: &Deferred) -> bool {
+pub(super) fn opens_private_room(
+    route: &BoundRoute,
+    message: &InboundMessage,
+    deferred: &Deferred,
+) -> bool {
     !deferred.follows.is_empty()
         && !message.is_slack_room()
         && message.slack_room_text.is_some()
@@ -41,7 +45,8 @@ pub(super) async fn record_refusal(
         participant,
         others: &[],
     };
-    record_message(runner, route, room, &Previews::default(), None, None).await;
+    let content = Content::Message(None);
+    record_message(runner, route, room, &Previews::default(), content, None).await;
 }
 
 #[derive(Clone, Copy)]
@@ -165,8 +170,11 @@ pub(super) async fn keep_reply(
 ) {
     if opens_private_room(route, room.message, deferred) && room.participant.is_some() {
         // A follow this turn started makes the thread a room, whose journal never saw this turn.
-        let memories = deferred.memories.as_deref();
-        record_message(runner, route, room, previews, memories, reply).await;
+        let content = match deferred.opened_room.take() {
+            Some(captured) => Content::Turn(captured),
+            None => Content::Message(deferred.memories.as_deref()),
+        };
+        record_message(runner, route, room, previews, content, reply).await;
         return;
     }
     let Some(reply) = reply else {
@@ -194,8 +202,8 @@ pub(super) async fn keep_reply(
                     class: dekopon_core::TaskOutcome::from(error).category()
                 );
             }
-            let memories = deferred.memories.as_deref();
-            record_message(runner, route, room, previews, memories, Some(reply)).await;
+            let content = Content::Message(deferred.memories.as_deref());
+            record_message(runner, route, room, previews, content, Some(reply)).await;
         }
         None => {}
     }
@@ -210,12 +218,17 @@ fn capture_cap(route: &BoundRoute) -> usize {
         })
 }
 
+enum Content<'a> {
+    Message(Option<&'a str>),
+    Turn(CapturedTurn),
+}
+
 async fn record_message(
     runner: &SessionRunner,
     route: &BoundRoute,
     room: Room<'_>,
     previews: &Previews,
-    memories: Option<&str>,
+    content: Content<'_>,
     delivered_reply: Option<&str>,
 ) {
     let Room {
@@ -249,10 +262,18 @@ async fn record_message(
         .slack_room(route.session_thread(&message.conversation))
         .journal_stem();
     let cap = capture_cap(route);
-    let model = route_model_key(&route.model);
-    let mut original = vec![Item::User(previews.keep(&source.message_id, text, cap))];
-    original.extend(memories.map(|memories| Item::Steer(Kept::new(memories, cap))));
-    original.extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
+    let mut captured = match content {
+        Content::Turn(captured) => captured,
+        Content::Message(memories) => CapturedTurn {
+            model: route_model_key(&route.model),
+            original: std::iter::once(Item::User(previews.keep(&source.message_id, text, cap)))
+                .chain(memories.map(|memories| Item::Steer(Kept::new(memories, cap))))
+                .collect(),
+        },
+    };
+    captured
+        .original
+        .extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
     enum Failure {
         Recall(journal::RecallFailure),
         Append(journal::AppendError),
@@ -273,7 +294,7 @@ async fn record_message(
                 &journal::Entry {
                     at,
                     grant: &GrantDigest::of(&[]),
-                    captured: &CapturedTurn { model, original },
+                    captured: &captured,
                     room_message: Some(source),
                     plan: None,
                     attachments: Default::default(),

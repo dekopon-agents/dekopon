@@ -40,6 +40,7 @@ pub(crate) struct Deferred {
     pub pins: Vec<(TurnId, PinLine)>,
     pub choice: Option<(TurnId, ChoiceLine)>,
     pub record: Option<PostReply>,
+    pub opened_room: Option<CapturedTurn>,
     pub memories: Option<String>,
 }
 
@@ -163,6 +164,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
         pins,
         choice,
         record,
+        opened_room: _,
         memories: _,
     } = deferred;
     if record.is_none() {
