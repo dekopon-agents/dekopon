@@ -69,7 +69,7 @@ broker:
             gh.pull-request.read:
               constraints:
                 http:
-                  maxResponseBytes: 262144
+                  maxRequests: 2
             gh.pull-request.diff: {}
             gh.pull-request.status:
               constraints:
@@ -123,9 +123,9 @@ broker:
   #   kubectl create secret generic dekopon-broker-secret-map \
   #     --from-file=secret-map.yaml=./secret-map.yaml
   # Its entry for drn:secret:github/pat binds each gh capability above once, inside its
-  # destinations and with maxInjections at that capability's maxRequests, and names where the token
-  # lives. A `kind: secureFile` source reads a file inside the pod: mount it with
-  # broker.secretBootstrapFiles.
+  # destinations, with maxInjections at that capability's maxRequests and `allowQuery: true`, and
+  # names where the token lives. A `kind: secureFile` source reads a file inside the pod: mount it
+  # with broker.secretBootstrapFiles.
   secretMap:
     existingSecret: dekopon-broker-secret-map
     existingSecretKey: secret-map.yaml
