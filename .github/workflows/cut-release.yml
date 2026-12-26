@@ -20,11 +20,30 @@ permissions:
   contents: read
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.crates.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: main
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release crate names on crates.io
+        id: crates
+        env:
+          SOURCE_SHA: ${{ inputs.sha || steps.main.outputs.commit }}
+        run: .github/scripts/check-release-crates.sh "$SOURCE_SHA"
+
   cut:
+    needs: check
+    if: needs.check.outputs.sha != ''
     uses: dekopon-agents/provider-workflows/.github/workflows/cut-release.yml@669ad6b7f083a1ec929af387706ba24f1ad4a3db
     with:
       tags: ${{ inputs.tags }}
-      sha: ${{ inputs.sha }}
+      sha: ${{ needs.check.outputs.sha }}
       package: dekopon-gatewayd
       dry_run: ${{ inputs.dry_run }}
     secrets:
