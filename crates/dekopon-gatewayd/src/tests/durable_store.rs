@@ -152,6 +152,7 @@ pub(super) fn job(anchor: &Anchor, id: u64, deadline_ms: u64) -> JobRow {
         script_head: "sleep 600".to_owned(),
         deadline_ms,
         phase: crate::store::JobPhase::Running,
+        due: None,
     }
 }
 

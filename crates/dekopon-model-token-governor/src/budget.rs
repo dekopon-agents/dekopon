@@ -223,15 +223,23 @@ impl Refusal {
         GuestRefusal(self)
     }
 
+    #[must_use]
+    pub const fn for_waiting_work(&self) -> WaitingRefusal<'_> {
+        WaitingRefusal(self)
+    }
+
     fn render(&self, formatter: &mut fmt::Formatter<'_>, voice: Voice<'_>) -> fmt::Result {
         let window = WindowName(self.meter);
         let (subject, has, its, whole, item) = match voice {
-            Voice::First => (
+            Voice::First | Voice::Waiting => (
                 "I'm".to_owned(),
                 "I've".to_owned(),
                 "my",
                 "my".to_owned(),
-                "message",
+                match voice {
+                    Voice::Waiting => "work",
+                    Voice::First | Voice::Third(_) => "message",
+                },
             ),
             Voice::Third(agent) => (
                 format!("The agent {agent} is"),
@@ -240,6 +248,10 @@ impl Refusal {
                 format!("the agent {agent}'s"),
                 "request",
             ),
+        };
+        let again = match voice {
+            Voice::First | Voice::Third(_) => "Try again",
+            Voice::Waiting => "It has room again",
         };
         match self.retry {
             Retry::Never => write!(
@@ -255,7 +267,7 @@ impl Refusal {
             ),
             Retry::After(wait) => write!(
                 formatter,
-                "{subject} at {}% of {its} token budget ({window}): {} tokens left and this {item} needs about {}. Try again in {}.",
+                "{subject} at {}% of {its} token budget ({window}): {} tokens left and this {item} needs about {}. {again} in {}.",
                 self.percent(),
                 grouped(i128::from(self.remaining)),
                 self.requested,
@@ -276,6 +288,7 @@ impl Refusal {
 #[derive(Clone, Copy)]
 enum Voice<'a> {
     First,
+    Waiting,
     Third(&'a AgentId),
 }
 
@@ -290,6 +303,14 @@ pub struct GuestRefusal<'a>(&'a Refusal);
 impl fmt::Display for GuestRefusal<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.render(formatter, Voice::Third(&self.0.agent))
+    }
+}
+
+pub struct WaitingRefusal<'a>(&'a Refusal);
+
+impl fmt::Display for WaitingRefusal<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.render(formatter, Voice::Waiting)
     }
 }
 

@@ -1662,10 +1662,15 @@ impl Gateway {
     }
 
     fn start_job_notice(&self, sessions: &mut JoinSet<()>, notice: wake::JobNotice) {
-        let wake::JobNotice { report, ticket } = notice;
+        let wake::JobNotice {
+            report,
+            due,
+            ticket,
+        } = notice;
+        let late = wake::late_note(Some(due), SystemTime::now());
         let job = match report {
             wake::JobReport::Finished(job) => {
-                self.start_notice(sessions, job.message(), Some(ticket));
+                self.start_notice(sessions, job.message(&late), Some(ticket));
                 return;
             }
             wake::JobReport::Restored(job) => job,
@@ -1694,7 +1699,7 @@ impl Gateway {
         };
         let mut message = anchor.job_inbound(
             row.id,
-            format!("[gateway: {headline}]\n{}", row.script_head),
+            format!("{late}[gateway: {headline}]\n{}", row.script_head),
             None,
         );
         job.withdrawal.covers(&mut message);

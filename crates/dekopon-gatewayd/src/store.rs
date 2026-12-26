@@ -29,8 +29,8 @@ pub use record::ConversationKey;
 use record::RecordVersion;
 pub(crate) use record::Snapshot;
 pub(crate) use record::{
-    AnchorRow, Change, CheckOutput, CheckState, FollowRow, JobPhase, JobRow, Owed, PendingDelivery,
-    RepeatCheck, RepeatRow, WakeRow, WakeRowKind, WatchRow,
+    AnchorRow, CameDue, Change, CheckOutput, CheckState, FollowRow, JobPhase, JobRow, Owed,
+    PendingDelivery, RepeatCheck, RepeatRow, WaitLine, WakeRow, WakeRowKind, WatchRow,
 };
 pub use schema::SchemaVersion;
 use schema::{STEPS, Step};

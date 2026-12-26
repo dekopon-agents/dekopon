@@ -776,7 +776,7 @@ async fn a_busy_notice_is_offered_again_without_a_busy_reply() {
     let crate::wake::JobReport::Finished(job) = offered.pop().unwrap().report else {
         panic!("the job ended in this process");
     };
-    assert_eq!(job.message().message_id.room_id(), room_id);
+    assert_eq!(job.message("").message_id.room_id(), room_id);
     let records = capture.events_where(
         "job",
         &[

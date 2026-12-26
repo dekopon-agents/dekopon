@@ -31,6 +31,7 @@ use dekopon_model::{
     model::{ChatModel, CompletionOptions, SessionConversation},
     openai::OpenAiClient,
 };
+use dekopon_model_token_governor::{Refusal, Retry};
 use dekopon_process::{
     CallBudget, CancelHandle, CancelSignal, Limits as ShellLimits, ShellThreads,
 };
@@ -74,7 +75,7 @@ use crate::{
         PostFate, ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
         credential_from, same_conversation,
     },
-    wake::{Anchor, DeliveryDisposition, SessionWakes},
+    wake::{Anchor, Announced, DeliveryDisposition, SessionWakes, WaitLine},
 };
 
 mod arrivals;
@@ -3104,7 +3105,9 @@ async fn run_admitted(
     }
     if let MessageId::Job { id, .. } = &message.message_id {
         match delivery {
-            DeliveryDisposition::Rejected | DeliveryDisposition::Unposted(_) => {
+            DeliveryDisposition::Rejected
+            | DeliveryDisposition::Unposted(_)
+            | DeliveryDisposition::OverBudget { .. } => {
                 runner.jobs.report_refused(*id);
             }
             DeliveryDisposition::Handled
@@ -5753,6 +5756,14 @@ async fn session_turn(
         };
     }
 
+    let postponed =
+        if let Err(SessionError::Prompt(PromptError::Model(InferenceError::OverBudget(refusal)))) =
+            &outcome
+        {
+            postponed(receipts, refusal).await
+        } else {
+            None
+        };
     let text_answer = images.is_empty() && outcome.is_ok();
     let (terminal, completed_outcome, failure) = match &outcome {
         Ok(outcome) => {
@@ -5872,11 +5883,15 @@ async fn session_turn(
                     runner.jobs.keep_untold_stops(stopped_jobs);
                 }
             }
-            (
-                Terminal::Failed(bound_outbound(&refusal.to_string())),
-                MessageOutcome::Refused,
-                None,
-            )
+            let terminal = match &postponed {
+                Some(Postponed::Waits { line: None, .. }) => Terminal::Silent,
+                Some(Postponed::Waits {
+                    line: Some(line), ..
+                }) => progress.fails_with(line),
+                Some(Postponed::Ends(line)) => progress.fails_with(line),
+                None => Terminal::Failed(bound_outbound(&refusal.to_string())),
+            };
+            (terminal, MessageOutcome::Refused, None)
         }
         Err(SessionError::Prompt(PromptError::UnreportedCapabilityWork)) => {
             dekopon_core::error_event!(
@@ -5972,6 +5987,24 @@ async fn session_turn(
             (terminal, MessageOutcome::Failed, Some(error.category()))
         }
     };
+    // Nothing is recorded: a room skips a message its journal holds, and that would drop the late turn.
+    if let Some(Postponed::Waits { wait, line }) = postponed {
+        let posted = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
+        if posted.accepted() {
+            reply_delivered(completed_outcome);
+        }
+        let (line, outcome) = if line.is_none() || posted.may_have_landed() {
+            (WaitLine::Said, completed_outcome)
+        } else {
+            (WaitLine::Owed, MessageOutcome::ReplyFailed)
+        };
+        return Ended {
+            span_failure: posted.failure(),
+            deferred,
+            delivery: DeliveryDisposition::OverBudget { wait, line },
+            ..outcome.into()
+        };
+    }
     let leave_request = *leave_request.lock();
     let leave = if matches!(completed_outcome, MessageOutcome::Answered)
         && let Some(table) = runner.follow.as_ref()
@@ -6496,6 +6529,32 @@ struct StoppedTurn<'a> {
     seal_key: &'a ConversationKey,
     deferred: Deferred,
     delivery: DeliveryDisposition,
+}
+
+enum Postponed {
+    Waits {
+        wait: Duration,
+        line: Option<String>,
+    },
+    Ends(String),
+}
+
+async fn postponed(receipts: &Dispositions, refusal: &Refusal) -> Option<Postponed> {
+    let (promised, waited) = receipts.promised().await?;
+    match (refusal.retry, promised.announced(), waited) {
+        (Retry::After(wait), Announced::Silent, _)
+        | (Retry::After(wait), Announced::InChat, Some(WaitLine::Said)) => {
+            Some(Postponed::Waits { wait, line: None })
+        }
+        (Retry::After(wait), Announced::InChat, Some(WaitLine::Owed) | None) => {
+            Some(Postponed::Waits {
+                wait,
+                line: Some(promised.waits(refusal)),
+            })
+        }
+        (Retry::Never, Announced::InChat, _) => Some(Postponed::Ends(promised.ends(refusal))),
+        (Retry::Never, Announced::Silent, _) => None,
+    }
 }
 
 fn unposted_reminder(progress: &ProgressPolicy) -> DeliveryDisposition {
