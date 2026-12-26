@@ -1917,6 +1917,104 @@ async fn the_late_note_leaves_the_posts_and_a_jobs_notice_in_place_in_shared_his
     second.stop().await;
 }
 
+async fn a_live_stop_leaves_the_notices_of_jobs_cut_by_a_restart(jobs: usize) {
+    dekopon_test_support::supply_worker();
+    let world = World::new().await;
+    let first = world.start().await;
+    let root = world.seed_direct().await;
+    let stop = said(DIRECT, None, ASKER, "stop");
+    world.post(&stop);
+    world.deliver(&stop);
+    world.acknowledged(&stop).await;
+    world.settled().await;
+    world.see(|chats| {
+        chats
+            .scripted
+            .extend((0..jobs).map(|_| script_call("sleep 60 &")));
+    });
+    let posts = world.see(|chats| chats.posts.len());
+    let work = said(DIRECT, Some(&root), ASKER, "start the long work");
+    world.post(&work);
+    world.deliver(&work);
+    world.answers(posts + 1).await;
+    let before = world.asked().len();
+    world.see(|chats| {
+        chats.parked.insert(("model", ""));
+        chats.parked.insert(("apps.connections.open", ""));
+    });
+    first.stop().await;
+    let second = world.boot();
+    world
+        .until("the turn of a job's notice begins", |world| {
+            world.asked().len() > before
+        })
+        .await;
+    world.see(|chats| chats.parked.remove(&("apps.connections.open", "")));
+    world.caught_up(2).await;
+    world.see(|chats| chats.parked.clear());
+    world.answers(posts + 1 + jobs).await;
+    let turns = world.turns_since(before);
+    assert_eq!(turns.len(), jobs, "{turns:#?}");
+    for job in 1..=jobs {
+        let notice = format!("[gateway: job {job} was running when the gateway restarted");
+        assert!(
+            turns.iter().any(|turn| turn.contains(&notice)),
+            "{turns:#?}"
+        );
+    }
+    for post in world.see(|chats| chats.posts.split_off(posts + 1)) {
+        assert_eq!(post["thread_ts"], root);
+        assert!(
+            post["text"].as_str().unwrap().starts_with("answer "),
+            "{post}"
+        );
+    }
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn a_live_stop_in_a_direct_message_is_not_carried_out_again_on_a_jobs_notice() {
+    a_live_stop_leaves_the_notices_of_jobs_cut_by_a_restart(1).await;
+}
+
+#[tokio::test]
+async fn a_live_stop_in_a_direct_message_is_not_carried_out_again_on_two_jobs_notices() {
+    a_live_stop_leaves_the_notices_of_jobs_cut_by_a_restart(2).await;
+}
+
+async fn a_live_stop_is_carried_out_once_over_a_restart(channel: &str) {
+    let world = World::new().await;
+    let first = world.start().await;
+    match channel {
+        DIRECT => world.seed_direct().await,
+        _ => world.followed(channel).await,
+    };
+    let stop = said(channel, None, ASKER, "stop");
+    world.post(&stop);
+    world.deliver(&stop);
+    world
+        .until("the stop is carried out", |world| {
+            world.events("gateway_session_stop_ignored") == 1
+        })
+        .await;
+    world.settled().await;
+    first.stop().await;
+    let second = world.start().await;
+    world.caught_up(2).await;
+    assert_eq!(world.events("gateway_session_stop_ignored"), 1);
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn a_live_stop_in_a_direct_message_is_carried_out_once_over_a_restart() {
+    a_live_stop_is_carried_out_once_over_a_restart(DIRECT).await;
+}
+
+#[tokio::test]
+async fn a_live_stop_in_a_group_direct_message_is_carried_out_once_over_a_restart() {
+    a_live_stop_is_carried_out_once_over_a_restart(ROOM).await;
+}
+
 fn files_containing(directory: &Path, words: &str) -> usize {
     fs::read_dir(directory)
         .unwrap()

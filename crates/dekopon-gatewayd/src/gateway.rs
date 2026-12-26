@@ -1059,7 +1059,11 @@ impl Gateway {
         let stop = self.stop_word(&generation, &message);
         let missed = message.tracking.missed().is_some();
         if let Some(line) = message.tracking.line() {
-            line.arrive(false);
+            line.arrive(
+                stop.is_some()
+                    && (message.conversation.kind == ConversationKind::DirectMessage
+                        || message.is_slack_group_dm()),
+            );
         }
         let followable = route
             .map(|(_, route)| route)
