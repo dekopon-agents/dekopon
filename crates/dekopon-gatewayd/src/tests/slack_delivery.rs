@@ -88,6 +88,7 @@ async fn slack_delivers_and_journals_an_answer_that_takes_several_messages() {
     for (path, body) in api.calls() {
         assert_eq!(path, "/api/chat.postMessage");
         let post: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(post["blocks"][0]["type"], "markdown");
         received.push_str(post["text"].as_str().unwrap());
     }
     assert_eq!(received, text);

@@ -45,6 +45,9 @@ mod live;
 #[path = "grammar/pipe_files.rs"]
 mod pipe_files;
 
+#[path = "grammar/saved_scripts.rs"]
+mod saved_scripts;
+
 #[path = "grammar/subagents.rs"]
 mod subagents;
 
@@ -1389,10 +1392,82 @@ fn diagnostics_inside_a_substitution_still_reach_the_output() {
 }
 
 #[test]
+fn leading_zero_integers_match_bash_in_arithmetic_and_decimal_tests() {
+    for script in [
+        "echo $((0644))",
+        "n=010; echo $((n+1))",
+        r#"i=010; a[8]=a; a[10]=b; echo "${a[i]}""#,
+        "((010 > 8))",
+        "[[ 010 -eq 10 ]]",
+        "printf '%d' 010",
+        r#"n=010; ((n++)); echo "$n""#,
+        "a=(010); echo $((a[0]))",
+        "n=-010; x=n; echo $((x)) $((-010))",
+        "printf '%d %d' -010 +010",
+        r#"a[010]=010; ((a[010]++)); echo "${a[8]}""#,
+        "n=0400000000000000001; echo $((n)) $((0400000000000000001)); printf %d $n",
+        "[[ 9007199254740992 -lt 0400000000000000001 ]]",
+        "[ 010 -eq 10 ]",
+        "test 010 -eq 10",
+        "[ 08 -eq 8 ]",
+        "[[ -010 -eq -8 ]]",
+        "echo $((0)) $((00)) $((missing+010))",
+        r#"declare -A m; m[010]=08; m[8]=x; echo "${m[010]}" "${m[8]}""#,
+        "[[ 010 == 8 ]]",
+    ] {
+        ifs::compare(&format!(r#"result=$({script}); probe args "$?" "$result""#));
+    }
+}
+
+#[test]
+fn invalid_octal_integers_name_the_operand_and_explain_decimal_input() {
+    let literal = "dekopon-shell: syntax error: line 1";
+    let variable = "dekopon-shell: arithmetic: n";
+    for (script, prefix, operand) in [
+        ("echo $((08))", literal, "08"),
+        ("((09))", literal, "09"),
+        ("n=08; echo $((n+1))", variable, "08"),
+        ("n=-09; x=n; ((x++))", variable, "-09"),
+        ("a[08]=x", "dekopon-shell: a[08]", "08"),
+        (
+            "i=09; a=(x); echo ${a[i]}",
+            "dekopon-shell: arithmetic: i",
+            "09",
+        ),
+        ("[[ 08 -eq 8 ]]", "[[", "08"),
+        ("[[ 9.0 -eq 09 ]]", "[[", "09"),
+        ("printf %d 08", "printf", "08"),
+        ("printf %d +09", "printf", "+09"),
+    ] {
+        let outcome = run(script);
+        assert_ne!(
+            outcome.exit_code,
+            ExitCode::SUCCESS,
+            "{script}: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.output,
+            format!(
+                "{prefix}: invalid octal integer {operand} — remove leading zeros for decimal input"
+            ),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn octal_integers_mix_with_floats_without_changing_decimal_fractions() {
+    assert_eq!(output("n=09.5; echo $((08.5+n+010))"), "26");
+    assert_eq!(code("[[ 010 -eq 8.0 ]]"), 0);
+    assert_eq!(output("printf '%d %f' 08.5 010"), "8 10.000000");
+}
+
+#[test]
 fn arithmetic_reads_empty_as_zero_and_refuses_text_that_is_not_a_number() {
     assert_eq!(output(r#"x=""; echo $(( (x + 7) / 2 ))"#), "3");
     assert_eq!(output("n=null; echo $(( n + 1 ))"), "1");
     assert_eq!(output("a=b; b=4; echo $(( a * 2 ))"), "8");
+    assert_eq!(code("n=010+1; echo $((n))"), 1);
     let outcome = run("size=12K; echo $(( size * 2 ))");
     assert_eq!(outcome.exit_code, ExitCode::FAILURE, "{outcome:?}");
     assert!(outcome.output.contains("12K"), "{outcome:?}");
@@ -1761,8 +1836,6 @@ fn eval_is_rejected_as_a_sandbox_escape() {
 fn ambient_authority_commands_are_rejected_by_name() {
     for (script, expected) in [
         ("exec echo hi", "exec"),
-        ("source other.sh", "source"),
-        (". other.sh", "source"),
         ("trap x INT", "trap"),
         ("export X=1", "export"),
     ] {

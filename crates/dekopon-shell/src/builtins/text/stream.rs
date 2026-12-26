@@ -456,7 +456,11 @@ mod tests {
                 | Builtin::Sort
                 | Builtin::Jq
                 | Builtin::Base64
-                | Builtin::Xargs => panic!("not a grep/sed test"),
+                | Builtin::Xargs
+                | Builtin::Bash
+                | Builtin::Sh
+                | Builtin::Source
+                | Builtin::Dot => panic!("not a grep/sed test"),
             };
             let error = crate::builtins::test_support::cancel_after_first_step(|reader, budget| {
                 command.run_text(&args, reader, budget, |_| Ok(true))
@@ -691,7 +695,11 @@ mod tests {
                 | Builtin::Sort
                 | Builtin::Jq
                 | Builtin::Base64
-                | Builtin::Xargs => panic!("not a grep/sed test"),
+                | Builtin::Xargs
+                | Builtin::Bash
+                | Builtin::Sh
+                | Builtin::Source
+                | Builtin::Dot => panic!("not a grep/sed test"),
             };
             let (mut writer, mut reader) = pipe::pipe(
                 None,

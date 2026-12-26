@@ -685,7 +685,7 @@ fn prefix_bindings_do_not_authorize_top_level_return() {
     assert_eq!(result.exit_code, ExitCode::SUCCESS);
     assert_eq!(
         result.output,
-        "dekopon-shell: return: only valid inside a function\nreached:2"
+        "dekopon-shell: return: only valid inside a function or a file run with `source`\nreached:2"
     );
     compare("f() { IFS=: return 7; probe args unreachable; }; f; probe args \"$?\"");
 }

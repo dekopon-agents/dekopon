@@ -102,7 +102,7 @@ impl Projected {
                 head.header
                     .room_message
                     .as_ref()
-                    .is_some_and(|message| message.message_id == root)
+                    .is_some_and(|message| message.posts().any(|id| id == root))
             });
         }
         if first.header.id.0 != std::num::NonZeroU64::MIN {

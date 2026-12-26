@@ -1158,6 +1158,137 @@ mod unit_tests {
         ProgressText::for_test(text)
     }
 
+    async fn assert_inbound_waits(
+        queue: &str,
+        site: &str,
+        mut inbound: dekopon_concurrency::Receiver<TransportEvent>,
+        reader: impl Future<Output = ()>,
+    ) {
+        use crate::tests::{attribute, exporting_provider};
+        use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
+        use tokio::time::{Duration, timeout};
+        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+        use tracing_subscriber::prelude::*;
+
+        drop(dekopon_concurrency::report());
+        let (provider, exported) = exporting_provider();
+        let _subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("inbound")))
+            .set_default();
+        let mut reader = std::pin::pin!(reader);
+        let hold = Duration::from_millis(10);
+        assert!(timeout(hold, &mut reader).await.is_err());
+        assert!(matches!(
+            inbound.try_recv(),
+            Ok(TransportEvent::Connected { .. })
+        ));
+        assert!(timeout(hold, &mut reader).await.is_err());
+        let first = crate::tests::expect_message(inbound.try_recv().unwrap());
+        assert_eq!(first.text, "first");
+        assert!(first.assets.is_empty());
+        let progress = futures_util::poll!(&mut reader);
+        let second = match inbound.try_recv().unwrap() {
+            TransportEvent::Message(message) => {
+                assert_eq!(message.assets.len(), 1);
+                message
+            }
+            TransportEvent::LateForward(message) => message,
+            TransportEvent::Connected { .. }
+            | TransportEvent::Catchup { .. }
+            | TransportEvent::Delivery(..)
+            | TransportEvent::CancelRequested(_)
+            | TransportEvent::Question(_)
+            | TransportEvent::FollowLeave { .. } => panic!("expected the second post"),
+        };
+        assert_eq!(second.text, "second");
+        if progress.is_pending() {
+            assert!(futures_util::poll!(&mut reader).is_pending());
+        }
+        assert!(inbound.is_empty());
+
+        let spans = exported.0.lock();
+        let waits: Vec<_> = spans
+            .iter()
+            .filter(|span| {
+                span.name == "sync.wait" && attribute(span, "sync.name").as_deref() == Some(queue)
+            })
+            .collect();
+        assert_eq!(waits.len(), 2);
+        assert_ne!(
+            waits[0].span_context.trace_id(),
+            waits[1].span_context.trace_id()
+        );
+        for (wait, message) in waits.into_iter().zip([&first, &second]) {
+            let context = message.receive_span.context();
+            let receipt = context.span();
+            let receipt = receipt.span_context();
+            assert_eq!(wait.parent_span_id, receipt.span_id(), "{queue}");
+            assert_eq!(wait.span_context.trace_id(), receipt.trace_id());
+            assert!(attribute(wait, "sync.site").unwrap().contains(site));
+            assert_eq!(attribute(wait, "sync.outcome").as_deref(), Some("acquired"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_inbound_waits_follow_plain_and_file_receipts() {
+        let mut local = transport(PathBuf::new());
+        let (sender, inbound) = dekopon_concurrency::Queue::backpressure("local.inbound", 1);
+        local.sender = sender;
+        local
+            .sender
+            .send(TransportEvent::Connected {
+                name: local.name.clone(),
+                identity: super::TransportIdentity::default(),
+            })
+            .await
+            .unwrap();
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        client
+            .write_all(
+                br#"{"text":"first"}
+{"text":"second","files":[{"name":"a.txt","bytes":1}]}
+{"data":"YQ=="}
+"#,
+            )
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut connection = super::Connection::new(&local);
+        assert_inbound_waits(
+            "local.inbound",
+            "transport/local/connection.rs:",
+            inbound,
+            connection.read(server.into_split().0),
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_inbound_waits_follow_each_message_receipt() {
+        let directory = private_directory();
+        let local = transport(directory.path().join("dev.sock"));
+        let (sender, inbound) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
+        assert_inbound_waits(
+            "gateway.inbound",
+            "dekopon-gatewayd/src/lib.rs:",
+            inbound,
+            async move {
+                for (text, event) in [
+                    ("first", TransportEvent::Message as fn(_) -> _),
+                    ("second", TransportEvent::LateForward),
+                ] {
+                    let mut message = crate::tests::message(text);
+                    message.receive_span = crate::transport::receive_span(message.transport_kind);
+                    local.sender.send(event(Box::new(message))).await.unwrap();
+                }
+                crate::read_transport(Box::new(local), sender, crate::StartRefusal::StopsGateway)
+                    .await
+                    .unwrap();
+            },
+        )
+        .await;
+    }
+
     fn streamed() -> StreamedText {
         let events = dekopon_model::events_from_transcript(
             dekopon_test_support::OPENAI_CHAT_COMPLETIONS_TWO_DELTAS,

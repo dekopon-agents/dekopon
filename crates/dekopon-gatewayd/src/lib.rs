@@ -58,6 +58,7 @@ use dekopon_process::ShellThreads;
 use futures_util::Stream;
 use thiserror::Error;
 use tokio::task::JoinSet;
+use tracing::Instrument as _;
 
 pub use config::{
     CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
@@ -1520,7 +1521,8 @@ async fn read_transport(
     let error = loop {
         match transport.next().await {
             Ok(event) => {
-                if sender.send(event).await.is_err() {
+                let received = event.message_span();
+                if sender.send(event).instrument(received).await.is_err() {
                     return Ok(());
                 }
             }

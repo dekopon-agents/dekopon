@@ -501,6 +501,41 @@ async fn two_posts_outside_a_thread_of_a_group_get_a_turn_each() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_group_remembers_a_waiting_root_read_with_a_tagged_reply() {
+    let place = Place::Group;
+    let root = "1700000000.000002";
+    let reply = "1700000000.000003";
+    let frames = [
+        (root, BOB, None, "the upload failed"),
+        (reply, ALICE, Some(root), "<@u0botbot> why did it fail?"),
+        ("1700000000.000004", ALICE, Some(root), "<@u0botbot> retry?"),
+    ]
+    .map(|(ts, user, thread, text)| events_envelope(ts, place.post(user, ts, thread, text)));
+    let models = ModelScript::new(script(["A conflict.", "Yes."]));
+    let mut chat = Chat::followed(
+        place,
+        frames,
+        ["alice", "bob", "alice"].map(grants),
+        Arc::clone(&models),
+    )
+    .await;
+    let taken = chat.take_every_place();
+    chat.hear().await;
+    chat.hear().await;
+    drop(taken);
+    chat.settle().await;
+    let lines = ["the upload failed", "why did it fail?"];
+    heard_once_in_order(&models.prompt(2), &lines, "the turn");
+    assert_eq!(chat.room_posts(reply), [root]);
+
+    chat.hear().await;
+    chat.settle().await;
+    let history = models.prompt(3);
+    heard_once_in_order(&history, &lines, "the history");
+    assert!(!says(&history, "Some earlier messages"), "{history:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_persons_message_leaves_the_others_lines_heard_once() {
     for text in ["hello all", "<@u0botbot> hello"] {
         let place = Place::Public;
