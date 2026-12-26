@@ -1446,7 +1446,6 @@ pub struct AssetsConfig {
 pub struct ResolvedJournal {
     pub dir: PathBuf,
     pub retention: Duration,
-    pub seal_retention: Duration,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -3155,15 +3154,14 @@ fn resolve_with_service(
             sync: durable.sync,
         });
     let journal = config.sessions.memory.path.as_ref().map(|path| {
-        let seal_retention = routes
+        let forget_after = routes
             .iter()
             .filter_map(|route| route.memory.window().map(|window| window.forget_after))
             .max()
             .unwrap_or(DEFAULT_FORGET_AFTER);
         ResolvedJournal {
             dir: resolve_path(path.clone()),
-            seal_retention,
-            retention: seal_retention.max(Duration::from_millis(
+            retention: forget_after.max(Duration::from_millis(
                 config.sessions.memory.retention.max_age_ms.get(),
             )),
         }

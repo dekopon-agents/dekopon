@@ -11,7 +11,6 @@ fn forgetful<'a>(journal: &'a Journal, stem: &str) -> JournalMemoryTools<'a> {
         Admission {
             audience: Audience::Grant(grant()),
             horizon_ms: 0,
-            sealed_at_ms: None,
         },
     )
     .with_forgetting(ForgetGrant { summaries: None })
@@ -131,7 +130,6 @@ fn forgotten_records_leave_with_their_summaries_and_pins_and_stay_gone_after_a_r
     let (journal, _boot) = Journal::boot(
         dir.path(),
         Limits::of_age(RETENTION),
-        RETENTION,
         RETENTION,
         NonZeroUsize::new(64).unwrap(),
         SystemTime::now(),

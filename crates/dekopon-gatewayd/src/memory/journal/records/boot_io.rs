@@ -9,7 +9,6 @@ fn boot(dir: &std::path::Path) -> Result<(Journal, Boot), JournalError> {
         dir,
         Duration::from_secs(3600),
         Duration::from_secs(3600),
-        Duration::from_secs(3600),
         64.try_into().unwrap(),
     )
 }

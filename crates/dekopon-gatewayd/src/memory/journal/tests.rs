@@ -18,7 +18,7 @@ use dekopon_model::{
     model::{Backend, ModelKey, ModelMessage},
     text::Text,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::*;
 use crate::{
@@ -53,7 +53,7 @@ fn window() -> MemoryWindow {
 }
 
 fn open(dir: &Path) -> Journal {
-    Journal::open(dir, RETENTION, RETENTION).unwrap()
+    Journal::open(dir, RETENTION).unwrap()
 }
 
 fn plan(parts: usize) -> SummaryPlan {
@@ -121,7 +121,6 @@ fn tools_for<'a>(journal: &'a Journal, grant: GrantDigest) -> JournalMemoryTools
         Admission {
             audience: Audience::Grant(grant),
             horizon_ms: 0,
-            sealed_at_ms: None,
         },
     )
 }
@@ -202,7 +201,6 @@ fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
             dir.path(),
             Limits::of_age(RETENTION),
             RETENTION,
-            RETENTION,
             NonZeroUsize::MIN,
             now,
         )
@@ -221,45 +219,33 @@ fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
 }
 
 #[test]
-fn a_seal_excludes_everything_except_an_unexpired_timeout_for_the_same_audience() {
+fn a_stop_notice_is_recalled_after_a_reopen_until_it_expires_and_only_for_its_audience() {
     use dekopon_agent::arrival::PreviousTurn;
     let now = SystemTime::now();
-    for (notice, timeout) in [
-        (
-            PreviousTurn::Stopped {
-                reason: "cancelled".into(),
-            },
-            false,
-        ),
-        (
-            PreviousTurn::StoppedPartway {
-                rest: true,
-                reason: "cancelled".into(),
-            },
-            false,
-        ),
-        (
-            PreviousTurn::Refused {
-                rest: false,
-                said: "refused".into(),
-            },
-            false,
-        ),
-        (
-            PreviousTurn::UndeliveredFiles(dekopon_agent::arrival::UndeliveredFiles {
-                failed: Vec::new(),
-                unconfirmed: vec!["asset-1.pdf (chat-asset:1)".into()],
-            }),
-            false,
-        ),
-        (PreviousTurn::TimedOut, true),
+    for notice in [
+        PreviousTurn::Stopped {
+            reason: "cancelled".into(),
+        },
+        PreviousTurn::StoppedPartway {
+            rest: true,
+            reason: "cancelled".into(),
+        },
+        PreviousTurn::Refused {
+            rest: false,
+            said: "refused".into(),
+        },
+        PreviousTurn::UndeliveredFiles(dekopon_agent::arrival::UndeliveredFiles {
+            failed: Vec::new(),
+            unconfirmed: vec!["asset-1.pdf (chat-asset:1)".into()],
+        }),
+        PreviousTurn::TimedOut,
     ] {
         let dir = tempfile::tempdir().unwrap();
         let journal = open(dir.path());
         let entry = Entry {
             at: now,
             grant: &grant(),
-            captured: &captured("sealed", None),
+            captured: &captured("stopped", None),
             room_message: None,
             plan: None,
             attachments: Default::default(),
@@ -279,10 +265,6 @@ fn a_seal_excludes_everything_except_an_unexpired_timeout_for_the_same_audience(
                 .unwrap()
         };
         assert!(recall(now, grant()).next_notice.is_some());
-        journal.seal(STEM, now).unwrap();
-        let sealed = recall(now, grant());
-        assert_eq!(sealed.next_notice.is_some(), timeout);
-        assert!(sealed.snapshot.unwrap().records.is_empty());
         assert!(recall(now, GrantDigest::of(&[])).next_notice.is_none());
         assert!(
             recall(now + RETENTION + Duration::from_secs(1), grant())
@@ -413,7 +395,6 @@ fn boot_resets_a_damaged_middle_even_with_a_torn_tail() {
         dir.path(),
         Limits::of_age(RETENTION),
         RETENTION,
-        RETENTION,
         NonZeroUsize::MIN,
         now,
     )
@@ -440,7 +421,6 @@ fn boot_resets_only_the_damaged_chat_with_or_without_a_leftover_loading_marker()
         let (_journal, boot) = Journal::boot(
             dir.path(),
             Limits::of_age(RETENTION),
-            RETENTION,
             RETENTION,
             NonZeroUsize::MIN,
             now,
@@ -528,20 +508,18 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
                 .recall(STEM, &Audience::Grant(grant()), window(), now)
                 .is_ok();
             let headers = reader.record_snapshot(STEM, true).is_ok();
-            let sealed = reader.sealed(STEM, RETENTION).is_ok();
             let read = tools_for(reader, grant()).read(
                 dekopon_agent::memory_tools::Target::Record(kept.0.get()),
                 "native",
                 None,
             );
-            tx.send((recalled, headers, sealed, read)).unwrap();
+            tx.send((recalled, headers, read)).unwrap();
         });
         let result = rx.recv_timeout(Duration::from_secs(3));
         drop(guard);
         worker.join().unwrap();
-        let (recalled, headers, sealed, read) =
-            result.expect("readers never wait on the writer lock");
-        assert!(recalled && headers && sealed);
+        let (recalled, headers, read) = result.expect("readers never wait on the writer lock");
+        assert!(recalled && headers);
         assert!(read.unwrap().contains("kept turn"));
     });
     let len = fs::metadata(&path).unwrap().len();
@@ -1231,38 +1209,6 @@ fn a_file_untouched_past_the_retention_is_deleted() {
 }
 
 #[test]
-fn a_seal_is_private_and_only_maintain_sweeps_a_corrupt_or_oversized_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
-    let now = SystemTime::now();
-    journal.seal(STEM, now).unwrap();
-    let sealed = journal.seal_path(STEM);
-    assert_eq!(
-        fs::metadata(&sealed).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let value: Value = serde_json::from_slice(&fs::read(&sealed).unwrap()).unwrap();
-    assert_eq!(value, json!({"atMs": millis(now)}));
-    let corrupt = "reviewer/".to_owned() + &"c".repeat(64);
-    let oversized = "reviewer/".to_owned() + &"d".repeat(64);
-    fs::write(journal.seal_path(&corrupt), b"not a marker").unwrap();
-    let mut marker = br#"{"atMs":1}"#.to_vec();
-    marker.resize(usize::try_from(MAX_SEAL_BYTES).unwrap() + 1, b' ');
-    fs::write(journal.seal_path(&oversized), marker).unwrap();
-    for stem in [&corrupt, &oversized] {
-        assert!(matches!(
-            journal.sealed(stem, RETENTION),
-            Err(JournalError::Corrupt)
-        ));
-        assert!(journal.seal_path(stem).exists());
-    }
-    journal.maintain(STEM, now, 1, &mut |_| {});
-    assert!(!journal.seal_path(&corrupt).exists());
-    assert!(!journal.seal_path(&oversized).exists());
-    assert!(journal.sealed(STEM, RETENTION).unwrap().is_some());
-}
-
-#[test]
 fn the_directory_and_its_files_are_private_to_the_daemon() {
     let parent = tempfile::tempdir().unwrap();
     let dir = parent.path().join("journal");
@@ -1573,7 +1519,6 @@ async fn only_leaving_persisted_history_releases_the_spool_with_the_eviction_rea
         forget_at(&journal, STEM, 0);
         forget_at(&journal, STEM, 1);
         assert_eq!(header_ids(&journal.path(STEM)), [3]);
-        journal.seal(STEM, now).unwrap();
         assert!(files.lock().removed.is_empty());
         match reason {
             "forget" => forget_at(&journal, STEM, 0),
@@ -1629,7 +1574,7 @@ async fn a_copied_room_spool_survives_until_both_journals_let_go_even_across_res
         assert!(journal.marked_spools().unwrap().contains("shared"));
         assert_eq!(
             journal
-                .adopt(&from, &into, RETENTION, |_| true, &mut |_| {})
+                .adopt(&from, &into, |_| true, &mut |_| {})
                 .unwrap()
                 .copied,
             1
