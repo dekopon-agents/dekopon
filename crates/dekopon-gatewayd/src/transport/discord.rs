@@ -3018,6 +3018,7 @@ mod unit_tests {
         settings: LivenessSettings,
     ) -> (ProgressPolicy, Arc<crate::progress::ProgressAdapter>) {
         let (policy, sink) = ProgressPolicy::start(ProgressInputs {
+            turn: std::sync::Arc::default(),
             driver,
             target: Some(target()),
             reply: ReplyTarget::Discord {

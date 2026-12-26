@@ -1003,7 +1003,9 @@ pub(crate) fn ending(end: TurnEnd) -> (Outcome, Option<&'static str>) {
 
 const fn stop_outcome(by: CancelSource) -> Outcome {
     match by {
-        CancelSource::User { .. } | CancelSource::Operator => Outcome::Stopped,
+        CancelSource::User { .. } | CancelSource::Operator | CancelSource::Restart => {
+            Outcome::Stopped
+        }
         CancelSource::Budget {
             limit: BudgetLimit::WallClock,
         } => Outcome::TimedOut,

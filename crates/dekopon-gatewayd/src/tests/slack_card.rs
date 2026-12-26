@@ -60,6 +60,7 @@ impl Job {
     ) -> Self {
         let cancellation = SessionCancellation::new();
         let (policy, sink) = ProgressPolicy::start(ProgressInputs {
+            turn: std::sync::Arc::default(),
             driver: Arc::clone(driver),
             target: Some(target(channel)),
             reply: ReplyTarget::Slack {

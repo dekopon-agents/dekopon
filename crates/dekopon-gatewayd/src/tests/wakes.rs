@@ -1689,7 +1689,7 @@ fn every_minute(store: &WakeStore, anchor: Anchor, due: SystemTime) -> WakeId {
     summary.unwrap().id
 }
 
-fn github_message() -> InboundMessage {
+pub(super) fn github_message() -> InboundMessage {
     InboundMessage {
         transport: "github".to_owned(),
         transport_kind: dekopon_broker_protocol::ChatTransportKind::Github,

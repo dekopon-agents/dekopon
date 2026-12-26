@@ -1674,6 +1674,7 @@ mod tests {
             ..ResolvedLiveness::default()
         });
         ProgressInputs {
+            turn: std::sync::Arc::default(),
             driver: Arc::new(driver(endpoint)),
             target: message.liveness,
             reply: message.reply,

@@ -1994,6 +1994,10 @@ impl SlackReplier {
         self.marks.restore(store).await
     }
 
+    pub(crate) fn hold_cut(&self, posts: Vec<marks::Post>) {
+        self.marks.hold_cut(posts);
+    }
+
     pub(crate) fn holds_live_for_catchup(&self) -> bool {
         self.marks.holds_live()
     }
@@ -5348,6 +5352,7 @@ mod driver_tests {
             conversation_id: CONVERSATION.to_owned(),
         };
         ProgressInputs {
+            turn: std::sync::Arc::default(),
             driver: Arc::clone(&transport.replier) as Arc<dyn ChatDriver>,
             target: Some(target),
             reply: ReplyTarget::Slack {

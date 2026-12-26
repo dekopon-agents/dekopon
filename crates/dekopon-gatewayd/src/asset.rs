@@ -1335,6 +1335,7 @@ pub(crate) struct SessionAssets {
     requester: Option<dekopon_core::PrincipalId>,
     stop: CancelSignal,
     pub(crate) inventory: Arc<Mutex<InventoryUsage>>,
+    pub(crate) turn: Option<Arc<crate::session::TurnFile>>,
 }
 
 #[derive(Default)]
@@ -1396,6 +1397,7 @@ impl SessionAssets {
             requester: None,
             stop: CancelSignal::never(),
             inventory: Arc::new(Mutex::new("asset.inventory", InventoryUsage::default())),
+            turn: None,
         }
     }
 
@@ -2881,7 +2883,7 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
         capability: &str,
         invocation: &str,
     ) -> Result<u64, BlobError> {
-        self.access.with_active(|key| {
+        let registered = self.access.with_active(|key| {
             let mut entries = self.store.entries.lock();
             let mut retention = self.store.retention.lock();
             let id = self.access.allocate_id(&self.store.next_one_shot_id);
@@ -2935,7 +2937,11 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             entry.assets.push(Row { asset, state });
             AssetStore::refresh_states(&mut entries, &mut retention);
             Ok(id)
-        }).unwrap_or(Err(BlobError::Unauthorized))
+        }).unwrap_or(Err(BlobError::Unauthorized));
+        if let (Ok(_), Some(turn)) = (&registered, &self.turn) {
+            turn.files(&self.store.inventory(&self.access));
+        }
+        registered
     }
     fn remove(&self, id: u64) -> Result<(), BlobError> {
         let ScopedBlob { access, id, .. } = self.scoped(id);

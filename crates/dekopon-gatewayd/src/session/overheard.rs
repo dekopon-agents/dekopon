@@ -51,7 +51,10 @@ pub(crate) fn join_followed_room(
     message: &mut InboundMessage,
 ) {
     let asked = match message.message_id {
-        MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Wake { .. } => true,
+        MessageId::Native(_)
+        | MessageId::QuestionAnswer(_)
+        | MessageId::Wake { .. }
+        | MessageId::Resumed(_) => true,
         MessageId::Follow(..)
         | MessageId::Untagged(_)
         | MessageId::Github(_)
@@ -430,10 +433,7 @@ impl Mailbox {
             let by = turn.introduction(&entry).filter(|_| before);
             rides_with_heard = by.is_some();
             match by {
-                Some(by) => {
-                    entry.message.tracking.taken();
-                    taken.push(Line { entry, by });
-                }
+                Some(by) => taken.push(Line { entry, by }),
                 None => line.push_back(entry),
             }
         }
@@ -561,7 +561,8 @@ impl SessionGate {
             | MessageId::Github(_)
             | MessageId::Wake { .. }
             | MessageId::Job { .. }
-            | MessageId::Subagent { .. } => return Hearing::Ignored,
+            | MessageId::Subagent { .. }
+            | MessageId::Resumed(_) => return Hearing::Ignored,
         };
         let key = admission_key(&message);
         let due = Due::of(&message);
@@ -815,6 +816,8 @@ impl Invites {
     }
 }
 
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct RoomText {
     pub(super) id: String,
     pub(super) text: String,
@@ -848,19 +851,11 @@ impl Listening {
     }
 
     pub(super) async fn drain(&self, mode: DrainMode) -> Taken {
-        let taken = self
-            .introduced(Lines::WithTheStep, |mailbox| {
-                mailbox.take(&self.cancellation, mode)
-            })
-            .await
-            .unwrap_or(Taken::Sealed(Seal::Stopped));
-        match taken.checkpoint().await {
-            Ok(()) => taken,
-            Err(crate::store::StoreFailed) => {
-                self.cancellation.cancel(CancelSource::Operator);
-                Taken::Sealed(Seal::Stopped)
-            }
-        }
+        self.introduced(Lines::WithTheStep, |mailbox| {
+            mailbox.take(&self.cancellation, mode)
+        })
+        .await
+        .unwrap_or(Taken::Sealed(Seal::Stopped))
     }
 
     pub(super) async fn before_the_lead(
@@ -874,14 +869,6 @@ impl Listening {
             })
             .await
             .unwrap_or_default();
-        if let Some(line) = lines
-            .iter()
-            .find_map(|line| line.entry.message.tracking.line())
-            && let Err(crate::store::StoreFailed) = line.checkpoint().await
-        {
-            self.cancellation.cancel(CancelSource::Operator);
-            return Vec::new();
-        }
         let mut heard = Vec::new();
         for line in lines {
             if let Some((text, mut own)) = self.hear(line, &message.tracking) {

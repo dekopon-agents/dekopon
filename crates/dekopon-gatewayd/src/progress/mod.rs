@@ -9,8 +9,8 @@ use crate::transport::{PostFate, TransportError};
 use crate::session::{
     EMPTY_ANSWER_REPLY, FAILURE_REPLY, MAX_STEPS_REPLY, MODEL_AUTHENTICATION_REPLY,
     MODEL_CONTEXT_TOO_LONG_REPLY, MODEL_DEADLINE_REPLY, MODEL_DECLINED_REPLY,
-    MODEL_OUT_OF_CREDIT_REPLY, MODEL_PROVIDER_REPLY, MODEL_RATE_LIMITED_REPLY, SESSION_TASK_REPLY,
-    WALL_CLOCK_REPLY,
+    MODEL_OUT_OF_CREDIT_REPLY, MODEL_PROVIDER_REPLY, MODEL_RATE_LIMITED_REPLY, PickUp,
+    SESSION_TASK_REPLY, WALL_CLOCK_REPLY,
 };
 
 mod adapter;
@@ -87,6 +87,7 @@ pub(crate) const fn cancel_label(source: CancelSource) -> &'static str {
             via: CancelVia::MainBox,
         } => "user:main-box",
         CancelSource::Operator => "operator",
+        CancelSource::Restart => "restart",
         CancelSource::Budget {
             limit: BudgetLimit::WallClock,
         } => "budget:wall-clock",
@@ -97,6 +98,7 @@ const fn cancel_reason(source: CancelSource) -> &'static str {
     match source {
         CancelSource::User { .. } => "the person stopped it",
         CancelSource::Operator => "the gateway stopped it",
+        CancelSource::Restart => "dekopon restarted",
         CancelSource::Budget {
             limit: BudgetLimit::WallClock,
         } => "it reached its time limit",
@@ -172,6 +174,7 @@ pub(crate) enum ModelReply {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum StopCause {
     Cancelled(CancelSource),
+    Restarted(PickUp),
     Model(InferenceErrorKind, ModelReply),
     EmptyAnswer,
     MaxSteps,
@@ -226,9 +229,10 @@ impl StopCause {
 
     pub(crate) fn line(self, templates: &Templates) -> String {
         crate::transport::bound_outbound(match self {
-            Self::Cancelled(CancelSource::User { .. } | CancelSource::Operator) => {
-                templates.stopped()
-            }
+            Self::Cancelled(
+                CancelSource::User { .. } | CancelSource::Operator | CancelSource::Restart,
+            ) => templates.stopped(),
+            Self::Restarted(pick_up) => pick_up.line(),
             Self::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
             }) => WALL_CLOCK_REPLY,
@@ -254,6 +258,7 @@ impl StopCause {
                 limit: BudgetLimit::WallClock,
             }) => return dekopon_agent::arrival::PreviousTurn::TimedOut,
             Self::Cancelled(source) => cancel_reason(source).to_owned(),
+            Self::Restarted(_) => cancel_reason(CancelSource::Restart).to_owned(),
             Self::Model(kind, _) => format!("the model call failed ({})", kind.as_str()),
             Self::EmptyAnswer => "the model returned an empty answer".to_owned(),
             Self::MaxSteps => "it reached its step limit".to_owned(),

@@ -144,7 +144,8 @@ pub(super) fn takes_a_waiting_place(message: &InboundMessage) -> bool {
         MessageId::Native(_)
         | MessageId::QuestionAnswer(_)
         | MessageId::Github(_)
-        | MessageId::Subagent { .. } => true,
+        | MessageId::Subagent { .. }
+        | MessageId::Resumed(_) => true,
         MessageId::Wake { .. }
         | MessageId::Job { .. }
         | MessageId::Follow(..)
@@ -162,7 +163,8 @@ pub(super) fn refused_when_full(message: &InboundMessage) -> bool {
         | MessageId::Wake { .. }
         | MessageId::Job { .. }
         | MessageId::Follow(..)
-        | MessageId::Untagged(_) => false,
+        | MessageId::Untagged(_)
+        | MessageId::Resumed(_) => false,
     }
 }
 

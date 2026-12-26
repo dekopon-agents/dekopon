@@ -58,7 +58,8 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
             | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
             | MessageId::Follow(..)
-            | MessageId::Untagged(_) => false,
+            | MessageId::Untagged(_)
+            | MessageId::Resumed(_) => false,
         }
 }
 
@@ -144,8 +145,10 @@ pub(crate) struct Anchor {
     liveness: Option<LivenessTarget>,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum SlackRoom {
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SlackRoom {
+    #[default]
     Outside,
     Recorded,
     Followed,
@@ -267,6 +270,16 @@ impl Anchor {
         })
     }
 
+    pub(crate) const fn room(&self) -> SlackRoom {
+        self.room
+    }
+
+    pub(crate) fn in_room(mut self, room: SlackRoom, liveness: Option<LivenessTarget>) -> Self {
+        self.room = room;
+        self.liveness = liveness;
+        self
+    }
+
     pub(crate) fn unstored(mut self) -> Self {
         self.durability = Durability::Memory;
         self
@@ -336,6 +349,20 @@ impl Anchor {
             job,
         );
         self.in_its_chat(message, shown)
+    }
+
+    pub(crate) fn cut_inbound(
+        &self,
+        resumed: crate::session::Resumed,
+        trigger: Option<crate::transport::slack::SlackTrigger>,
+    ) -> InboundMessage {
+        let text = resumed.note(false);
+        let message =
+            self.inbound_message(MessageId::Resumed(Box::new(resumed)), text.clone(), None);
+        InboundMessage {
+            trigger_instructions: trigger,
+            ..self.in_its_chat(message, text)
+        }
     }
 
     pub(crate) fn question_inbound(
@@ -1150,9 +1177,30 @@ pub(crate) fn late_note(due: Option<CameDue>, now: SystemTime) -> String {
     )
 }
 
+const ITS_NOTE: &str = " Your note from when it was scheduled:]\n";
+const NEWS_NOTE: &str = " Your note from then:]\n";
+
+// The first line of a reminder whose last run a restart cut, which the chat's history now holds.
+pub(crate) fn due_again(id: WakeId, text: &str) -> Option<String> {
+    let opens = |kind: &str, note: &str| {
+        let at = text.find(kind)?;
+        let (first, rest) = text[at..].split_once(note)?;
+        (!first.contains('\n')).then_some((&text[..at], first, rest))
+    };
+    if let Some((late, _, rest)) = opens(&format!("[gateway: wake {id} "), ITS_NOTE) {
+        return Some(format!(
+            "{late}[gateway: wake {id} is due again: a restart cut its run above. Check what that did before you repeat any of it.{ITS_NOTE}{rest}"
+        ));
+    }
+    let (late, first, rest) = opens(crate::pr_subscription::NEWS, NEWS_NOTE)?;
+    let first = first.trim_end_matches('.');
+    Some(format!(
+        "{late}{first}. A restart cut the run above that this news had started. Check what that did before you repeat any of it.{NEWS_NOTE}{rest}"
+    ))
+}
+
 pub(crate) fn fired_text(id: WakeId, note: &str, reason: &str, output: Option<&str>) -> String {
-    let mut text =
-        format!("[gateway: wake {id} {reason}. Your note from when it was scheduled:]\n{note}");
+    let mut text = format!("[gateway: wake {id} {reason}.{ITS_NOTE}{note}");
     if let Some(output) = output {
         text.push_str("\n[gateway: the probe printed:]\n");
         text.push_str(output);

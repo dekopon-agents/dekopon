@@ -31,7 +31,7 @@ use crate::{
         live_answer::{Drawn, Finished, LiveAnswer, OPENS_AT_CHARS},
         text::{LiveNote, ProgressDetail, ProgressText, RenderState, Templates},
     },
-    session::SessionCancellation,
+    session::{PickUp, SessionCancellation, TurnFile},
     transport::{
         ChatDriver, LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageRef, NativeStatus,
         OutboundReply, PostFate, ReplyTarget, Status, StreamedText, TextStream, TransportError,
@@ -162,7 +162,9 @@ impl Terminal {
     fn failure(&self, templates: &Templates) -> Option<String> {
         match self {
             Self::Failed(line) => Some(line.clone()),
-            Self::Stopped(StopCause::Cancelled(CancelSource::User { .. }))
+            Self::Stopped(
+                StopCause::Cancelled(CancelSource::User { .. }) | StopCause::Restarted(_),
+            )
             | Self::Answered(_)
             | Self::Question(_)
             | Self::Silent => None,
@@ -211,6 +213,8 @@ impl Visibility {
 
     fn final_delivery(self, terminal: Terminal) -> Terminal {
         match (self, terminal) {
+            // Only a turn that a person wrote into has this line.
+            (_, terminal @ Terminal::Stopped(StopCause::Restarted(_))) => terminal,
             (Self::Quiet | Self::QuietFollowWork, Terminal::Failed(_) | Terminal::Stopped(_)) => {
                 Terminal::Silent
             }
@@ -377,6 +381,7 @@ pub(crate) struct ProgressInputs {
     pub visibility: Visibility,
     pub answer: AnswerPlace,
     pub sign: Option<WaitingSign>,
+    pub turn: Arc<TurnFile>,
 }
 
 fn active_stream<'a>(
@@ -472,10 +477,12 @@ pub(crate) struct ProgressPolicy {
     counters: Arc<ProgressCounters>,
     terminal: Option<oneshot::Sender<TerminalRequest>>,
     worker: Option<tokio::task::JoinHandle<()>>,
+    turn: Arc<TurnFile>,
 }
 
 impl ProgressPolicy {
     pub(crate) fn start(inputs: ProgressInputs) -> (Self, Arc<ProgressAdapter>) {
+        let turn = Arc::clone(&inputs.turn);
         let coordination = Arc::new(Coordination::default());
         let (steps, cards) = if shows_card(
             inputs.driver.as_ref(),
@@ -566,6 +573,7 @@ impl ProgressPolicy {
                 counters: answers,
                 terminal: Some(terminal_tx),
                 worker: Some(worker),
+                turn,
             },
             adapter,
         )
@@ -692,8 +700,20 @@ impl ProgressPolicy {
         (!confirmed.is_empty()).then(|| confirmed.join("\n\n"))
     }
 
+    pub(crate) fn restart_line(&self) -> Option<PickUp> {
+        self.turn.restart_line()
+    }
+
+    pub(crate) fn restarted(&self) -> Terminal {
+        restarted(&self.turn)
+    }
+
+    pub(crate) fn shown_answer(&self) -> Option<String> {
+        self.coordination.accepted.lock().clone()
+    }
+
     pub(crate) fn accepted_text(&self) -> Option<String> {
-        let answer = self.coordination.accepted.lock().clone();
+        let answer = self.shown_answer();
         match (self.posted_text(), answer) {
             (Some(posts), Some(answer)) => Some(format!("{posts}\n\n{answer}")),
             (posts, answer) => posts.or(answer),
@@ -1084,6 +1104,7 @@ enum Reaction {
 )]
 struct Live {
     cancellation: SessionCancellation,
+    turn: Arc<TurnFile>,
     driver: Arc<dyn ChatDriver>,
     target: Option<LivenessTarget>,
     reply: ReplyTarget,
@@ -1140,6 +1161,7 @@ impl Live {
     ) -> Self {
         Self {
             cancellation: inputs.cancellation,
+            turn: inputs.turn,
             driver: inputs.driver,
             target: inputs.target,
             reply: inputs.reply,
@@ -1837,7 +1859,19 @@ impl Live {
         })
         .await;
         self.finish_plan(ending.unwrap_or(Phase::Stopped)).await;
+        let cause = match &terminal {
+            Terminal::Stopped(cause) => Some(*cause),
+            Terminal::Answered(_)
+            | Terminal::Question(_)
+            | Terminal::Failed(_)
+            | Terminal::Silent => None,
+        };
         let delivered = self.deliver_terminal(terminal).await;
+        if let Some(cause) = &cause
+            && delivered.accepted()
+        {
+            self.said(cause);
+        }
         if let Some(text) = reminder
             && !delivered.may_have_landed()
         {
@@ -1999,22 +2033,55 @@ impl Live {
             if !told.accepted() {
                 return delivery;
             }
+            self.said(cause);
             let kept = Delivery::Stopped {
                 confirmed: partial.len(),
             };
             self.coordination.accept(&kept, Some(partial));
             return kept;
         }
+        let cause = match &notice {
+            Some(Terminal::Stopped(cause)) => Some(*cause),
+            Some(
+                Terminal::Answered(_)
+                | Terminal::Question(_)
+                | Terminal::Failed(_)
+                | Terminal::Silent,
+            )
+            | None => None,
+        };
         if let Some(line) = self.notice_line(notice) {
-            self.finalize_in_place(OutboundReply::text(line), generation, Finalizing::Line)
+            let told = self
+                .finalize_in_place(OutboundReply::text(line), generation, Finalizing::Line)
                 .await;
+            if let Some(cause) = cause
+                && told.accepted()
+            {
+                self.said(&cause);
+            }
         }
         delivery
     }
 
+    fn said(&self, cause: &StopCause) {
+        match cause {
+            StopCause::Restarted(_) => self.turn.said_restart_line(),
+            StopCause::Cancelled(_)
+            | StopCause::Model(..)
+            | StopCause::EmptyAnswer
+            | StopCause::MaxSteps
+            | StopCause::SessionTask => {}
+        }
+    }
+
     fn stopped(&self) -> Terminal {
         let by = self.cancellation.source().unwrap_or(CancelSource::Operator);
-        Terminal::Stopped(StopCause::Cancelled(by))
+        match by {
+            CancelSource::Restart => restarted(&self.turn),
+            CancelSource::User { .. } | CancelSource::Operator | CancelSource::Budget { .. } => {
+                Terminal::Stopped(StopCause::Cancelled(by))
+            }
+        }
     }
 
     fn notice(&self, delivery: &Delivery) -> Option<Terminal> {
@@ -2037,7 +2104,10 @@ impl Live {
                 CancelVia::NativeStop | CancelVia::Button | CancelVia::StopReply => true,
                 CancelVia::MainBox => false,
             },
-            StopCause::Cancelled(CancelSource::Operator | CancelSource::Budget { .. })
+            StopCause::Cancelled(
+                CancelSource::Operator | CancelSource::Restart | CancelSource::Budget { .. },
+            )
+            | StopCause::Restarted(_)
             | StopCause::Model(..)
             | StopCause::EmptyAnswer
             | StopCause::MaxSteps
@@ -2096,7 +2166,7 @@ impl Live {
             Terminal::Stopped(cause) => {
                 let stopped = cause.line(&self.liveness.templates);
                 match (cause, streamed) {
-                    (StopCause::Cancelled(_), Some(partial)) => {
+                    (StopCause::Cancelled(_) | StopCause::Restarted(_), Some(partial)) => {
                         self.finalize(
                             OutboundReply::text(ended(partial.as_str(), &stopped)),
                             generation,
@@ -2104,7 +2174,7 @@ impl Live {
                         )
                         .await
                     }
-                    (StopCause::Cancelled(_), None) => {
+                    (StopCause::Cancelled(_) | StopCause::Restarted(_), None) => {
                         self.finalize(OutboundReply::text(stopped), generation, Finalizing::Line)
                             .await
                     }
@@ -2728,13 +2798,18 @@ fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32,
             audit.event = "gateway.progress",
             kind = match terminal {
                 Terminal::Answered(_) | Terminal::Question(_) => "terminal_answered",
-                Terminal::Stopped(StopCause::Cancelled(_)) => "terminal_cancelled",
+                Terminal::Stopped(StopCause::Cancelled(_) | StopCause::Restarted(_)) => {
+                    "terminal_cancelled"
+                }
                 Terminal::Stopped(StopCause::Model(..) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
                 | Terminal::Failed(_) => "terminal_failed",
                 Terminal::Silent => "terminal_silent",
             },
             by = match terminal {
                 Terminal::Stopped(StopCause::Cancelled(by)) => Some(cancel_label(*by)),
+                Terminal::Stopped(StopCause::Restarted(_)) => {
+                    Some(cancel_label(CancelSource::Restart))
+                }
                 Terminal::Stopped(StopCause::Model(..) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
                 | Terminal::Answered(_) | Terminal::Question(_) | Terminal::Failed(_) | Terminal::Silent => None,
             },
@@ -2940,6 +3015,12 @@ async fn answer_due(answer: &mut Option<LiveAnswer>) {
         Some(answer) => answer.due().await,
         None => std::future::pending().await,
     }
+}
+
+fn restarted(turn: &TurnFile) -> Terminal {
+    turn.restart_line().map_or(Terminal::Silent, |line| {
+        Terminal::Stopped(StopCause::Restarted(line))
+    })
 }
 
 fn acknowledge(done: oneshot::Sender<Delivery>, delivered: Delivery) {

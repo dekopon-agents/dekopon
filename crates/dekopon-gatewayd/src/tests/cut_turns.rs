@@ -1,0 +1,789 @@
+use super::*;
+
+const GOES_ON: &str = "A restart cut this off. I'll pick it up again in a minute.";
+const WHEN_TOLD: &str = "A restart cut this off. Write \"go on\" and I'll pick it up.";
+const SEND_AGAIN: &str = "A restart cut this off. Please send it again.";
+const STEP: &str = "echo first-step-$((40 + 2))";
+const CUT: &str = "echo second-$((40 + 3)); sleep 60; echo third-$((40 + 4))";
+const NOTE: &str = "[gateway: this request began at ";
+const BEFORE_ANSWER: &str = " and cut it here, before you answered. Nothing was run again, and your files are still there.]";
+const GO_ON: &str = "[gateway: go on with the request above.";
+
+impl World {
+    fn running(&self) -> Vec<PathBuf> {
+        files_in(&self.directory.path().join("state").join("running"))
+    }
+
+    fn written(&self) -> String {
+        self.running()
+            .iter()
+            .map(|path| fs::read_to_string(path).unwrap_or_default())
+            .collect()
+    }
+
+    fn say(&self, message: &Value) {
+        self.post(message);
+        self.deliver(message);
+    }
+
+    // Works on `message` until its second script is asleep.
+    async fn asleep_in(&self, message: &Value) {
+        let before = self.asked().len();
+        self.script_the_cut();
+        self.say(message);
+        self.asleep(before + 2).await;
+    }
+
+    fn script_the_cut(&self) {
+        dekopon_test_support::supply_worker();
+        self.see(|chats| {
+            chats.scripted.extend([script_call(STEP), script_call(CUT)]);
+        });
+    }
+
+    async fn asleep(&self, asked: usize) {
+        self.until("the second script runs", |world| {
+            world.asked().len() == asked && world.written().contains("sleep 60")
+        })
+        .await;
+        self.settled().await;
+    }
+
+    async fn cut_in(&self, how: End, message: &Value) {
+        let gateway = self.begin(how).await;
+        self.asleep_in(message).await;
+        gateway.end().await;
+        assert_eq!(self.running().len(), 1);
+    }
+
+    fn posted(&self) -> Vec<String> {
+        self.see(|chats| {
+            chats
+                .posts
+                .iter()
+                .map(|post| post["text"].as_str().unwrap().to_owned())
+                .collect()
+        })
+    }
+
+    // Everything the model was shown the last time it was asked.
+    fn shown(&self) -> String {
+        self.see(|chats| shown(chats.asked.last().unwrap()))
+    }
+
+    fn scripts_here(&self) -> usize {
+        self.logs
+            .events_where(
+                "dekopon_agent::audit",
+                &[("audit.event", "agent.tool.script")],
+            )
+            .len()
+    }
+
+    fn marks(&self) -> Value {
+        durable_store(self.directory.path())
+            .read_meta("slack-marks/fixture-slack")
+            .unwrap()
+            .unwrap()
+    }
+
+    fn set_marks(&self, marks: Value) {
+        durable_store(self.directory.path())
+            .write_meta("slack-marks/fixture-slack", || Some(marks))
+            .unwrap();
+    }
+
+    fn append(&self, lines: &[Value]) {
+        use std::io::Write as _;
+        let [path] = &self.running()[..] else {
+            panic!("one turn was cut");
+        };
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        for line in lines {
+            writeln!(file, "{line}").unwrap();
+        }
+    }
+}
+
+fn files_in(directory: &Path) -> Vec<PathBuf> {
+    match fs::read_dir(directory) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn shown(messages: &[Value]) -> String {
+    messages
+        .iter()
+        .flat_map(|message| {
+            let content = match message["content"].as_str() {
+                Some(text) => text.to_owned(),
+                None => message["content"].to_string(),
+            };
+            let calls = message["tool_calls"].as_array().into_iter().flatten();
+            std::iter::once(content).chain(calls.map(|call| {
+                call["function"]["arguments"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            }))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn a_cut_turn_goes_on_once_with_its_finished_steps_and_no_command_runs_again() {
+    for how in [End::Kill, End::Stop] {
+        let world = World::new().await;
+        let request = said(DIRECT, None, ASKER, "file the release notes");
+        world.cut_in(how, &request).await;
+        let told = world.posted();
+        assert_eq!(
+            told,
+            match how {
+                End::Kill => vec![],
+                End::Stop => vec![GOES_ON],
+            }
+        );
+        if let End::Stop = how {
+            assert_eq!(world.scripts_here(), 2);
+        }
+        world.logs.clear();
+        let second = world.start().await;
+        world.caught_up(1).await;
+        world.answers(2).await;
+        assert_eq!(world.posted(), [GOES_ON, "answer 3"]);
+        assert_eq!(world.asked().len(), 3, "{:#?}", world.asked());
+        let shown = world.shown();
+        let cut = match how {
+            End::Kill => "[gateway: dekopon restarted at ",
+            End::Stop => "second-43",
+        };
+        in_order(
+            &shown,
+            &[
+                "file the release notes",
+                "first-step-42",
+                "sleep 60",
+                cut,
+                NOTE,
+                BEFORE_ANSWER,
+                GO_ON,
+                "Check what the cut script did before you repeat any of it. The person has been told you're picking it up.]",
+            ],
+        );
+        assert!(!shown.contains("third-44"), "{shown}");
+        assert_eq!(shown.matches(NOTE).count(), 1);
+        assert_eq!(shown.matches("file the release notes").count(), 1);
+        assert_eq!(world.scripts_here(), 0);
+        assert!(world.running().is_empty());
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_turn_that_went_on_and_is_cut_again_waits_for_the_person() {
+    for how in [End::Kill, End::Stop] {
+        let world = World::new().await;
+        let request = said(DIRECT, None, ASKER, "file the release notes");
+        world.cut_in(End::Kill, &request).await;
+        world.see(|chats| {
+            chats
+                .scripted
+                .push_back(script_call("echo again; sleep 50"))
+        });
+        let second = world.begin(how).await;
+        world
+            .until("the turn that goes on is at work", |world| {
+                world.asked().len() == 3 && world.written().contains("sleep 50")
+            })
+            .await;
+        world.settled().await;
+        second.end().await;
+        let third = world.start().await;
+        world.answers(2).await;
+        assert_eq!(world.posted(), [GOES_ON, WHEN_TOLD]);
+        assert_eq!(world.asked().len(), 3);
+        assert!(world.running().is_empty());
+        world.say(&said(DIRECT, Some(ts(&request)), ASKER, "go on"));
+        world.answers(3).await;
+        let shown = world.shown();
+        in_order(
+            &shown,
+            &[
+                "file the release notes",
+                "sleep 60",
+                NOTE,
+                GO_ON,
+                "sleep 50",
+                NOTE,
+                "go on",
+            ],
+        );
+        assert_eq!(shown.matches(NOTE).count(), 2);
+        third.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_kill_on_either_side_of_the_mark_gets_one_answer() {
+    for channel in [DIRECT, ROOM] {
+        for mark_moved in [false, true] {
+            let world = World::new().await;
+            let first = world.start().await;
+            let root = match channel {
+                DIRECT => world.seed_direct().await,
+                _ => world.followed(channel).await,
+            };
+            first.stop().await;
+            let before = world.marks();
+            let request = said(channel, Some(&root), ASKER, "<@U0BOTBOT> file the notes");
+            world.cut_in(End::Kill, &request).await;
+            assert!(world.marks().to_string().contains(ts(&request)));
+            if !mark_moved {
+                world.set_marks(before);
+            }
+            let second = world.start().await;
+            world.caught_up(2).await;
+            world.answers(3).await;
+            assert_eq!(world.posted()[1..], [GOES_ON, "answer 4"], "{channel}");
+            assert_eq!(world.shown().matches("file the notes").count(), 1);
+            second.stop().await;
+            assert!(world.marks().to_string().contains(ts(&request)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_turn_cut_too_long_ago_waits_for_the_person() {
+    let world = World::new().await;
+    let request = said(DIRECT, None, ASKER, "file the release notes");
+    world.cut_in(End::Kill, &request).await;
+    let file = fs::File::options()
+        .append(true)
+        .open(&world.running()[0])
+        .unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(3700))
+        .unwrap();
+    let second = world.start().await;
+    world.answers(1).await;
+    assert_eq!(world.posted(), [WHEN_TOLD]);
+    assert_eq!(world.asked().len(), 2);
+    world.say(&said(DIRECT, Some(ts(&request)), ASKER, "go on"));
+    world.answers(2).await;
+    in_order(&world.shown(), &["file the release notes", NOTE, "go on"]);
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn another_agent_in_the_chat_neither_goes_on_nor_sees_the_cut_turn() {
+    let mut world = World::new().await;
+    let request = said(DIRECT, None, ASKER, "file the release notes");
+    world.cut_in(End::Kill, &request).await;
+    let catalog = world.directory.path().join("dekopon.yaml");
+    let reviewer = fs::read_to_string(&catalog).unwrap();
+    let writer = reviewer.replace("name: reviewer", "name: writer");
+    fs::write(&catalog, format!("{reviewer}---\n{writer}")).unwrap();
+    world.config["routes"][0]["agent"] = json!("writer");
+    let second = world.start().await;
+    world.answers(1).await;
+    assert_eq!(world.posted(), [WHEN_TOLD]);
+    assert_eq!(world.asked().len(), 2);
+    world.say(&said(DIRECT, Some(ts(&request)), ASKER, "go on"));
+    world.answers(2).await;
+    let shown = world.shown();
+    assert!(!shown.contains("file the release notes"), "{shown}");
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn a_turn_cut_while_the_model_thinks_is_not_told_of_a_script() {
+    let world = World::new().await;
+    world.see(|chats| chats.parked.insert(("model", "")));
+    let first = world.begin(End::Kill).await;
+    world.say(&said(DIRECT, None, ASKER, "file the release notes"));
+    world
+        .until("the model is asked", |world| {
+            world.asked().len() == 1 && !world.running().is_empty()
+        })
+        .await;
+    first.end().await;
+    world.see(|chats| chats.parked.clear());
+    let second = world.start().await;
+    world.answers(2).await;
+    let shown = world.shown();
+    in_order(
+        &shown,
+        &[
+            "file the release notes",
+            NOTE,
+            "[gateway: go on with the request above. The person has been told you're picking it up.]",
+        ],
+    );
+    assert!(!shown.contains("script"), "{shown}");
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_the_journal_had_not_yet_is_in_the_history_and_nothing_is_posted() {
+    let world = World::new().await;
+    let request = said(DIRECT, None, ASKER, "file the release notes");
+    world.cut_in(End::Kill, &request).await;
+    world.append(&[
+        json!({"item": {"assistant": {"text": "Filed as 12.", "original_bytes": 12}}}),
+        json!({"answer": "Filed as 12."}),
+        json!({"over": {"delivered": true, "said": "Filed as 12."}}),
+    ]);
+    let second = world.start().await;
+    world.settled().await;
+    assert!(world.posted().is_empty());
+    assert_eq!(world.asked().len(), 2);
+    assert!(world.running().is_empty());
+    world.say(&said(
+        DIRECT,
+        Some(ts(&request)),
+        ASKER,
+        "which number was it",
+    ));
+    world.answers(1).await;
+    let shown = world.shown();
+    in_order(
+        &shown,
+        &[
+            "file the release notes",
+            "Filed as 12.",
+            "which number was it",
+        ],
+    );
+    assert!(!shown.contains(NOTE), "{shown}");
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_that_may_have_arrived_is_kept_with_that_said() {
+    let world = World::new().await;
+    world.see(|chats| chats.parked.insert(("chat.postMessage", "")));
+    let first = world.begin(End::Kill).await;
+    world.say(&said(DIRECT, None, ASKER, "file the release notes"));
+    world
+        .until("the answer is on its way", |world| {
+            world.see(|chats| {
+                chats
+                    .calls
+                    .iter()
+                    .any(|(method, _)| method == "chat.postMessage")
+            })
+        })
+        .await;
+    first.end().await;
+    world.see(|chats| chats.parked.clear());
+    let second = world.start().await;
+    world
+        .until("the turn goes on", |world| {
+            world.posted().contains(&"answer 2".to_owned())
+        })
+        .await;
+    assert!(world.posted().contains(&GOES_ON.to_owned()));
+    in_order(
+        &world.shown(),
+        &[
+            "file the release notes",
+            "answer 1",
+            " and cut it here while your answer above was being posted. It may not have arrived.",
+            GO_ON,
+        ],
+    );
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn a_cut_followed_line_goes_on_in_its_shared_history_and_no_line_is_posted() {
+    for channel in [ROOM, CHANNEL, PRIVATE] {
+        for how in [End::Stop, End::Kill] {
+            let world = World::new().await;
+            let gateway = world.start().await;
+            let root = world.followed(channel).await;
+            gateway.stop().await;
+            // Read back, since a live line of a channel waits half a minute for the next one.
+            world.script_the_cut();
+            world.post(&said(channel, Some(&root), COLLEAGUE, "is the build green"));
+            let first = world.begin(how).await;
+            world.asleep(3).await;
+            first.end().await;
+            assert_eq!(world.posted().len(), 1, "{channel} {how:?}");
+            let second = world.start().await;
+            world.answers(2).await;
+            assert_eq!(world.posted()[1], "answer 4");
+            in_order(
+                &world.shown(),
+                &[
+                    "is the build green",
+                    "first-step-42",
+                    NOTE,
+                    "[gateway: go on with the request above. Check what the cut script did before you repeat any of it.]",
+                ],
+            );
+            assert!(!world.shown().contains("The person has been told"));
+            world
+                .next_speaker_reads(channel, &root, "is the build green")
+                .await;
+            second.stop().await;
+        }
+    }
+}
+
+impl World {
+    // The turn that went on is in the history that everyone in the chat shares.
+    async fn next_speaker_reads(&self, channel: &str, root: &str, request: &str) {
+        let posts = self.posted();
+        self.say(&said(channel, Some(root), ASKER, "<@U0BOTBOT> and now"));
+        self.answers(posts.len() + 1).await;
+        let shown = self.shown();
+        in_order(
+            &shown,
+            &[
+                request,
+                "first-step-42",
+                NOTE,
+                posts.last().unwrap(),
+                "and now",
+            ],
+        );
+        assert_eq!(shown.matches(request).count(), 1, "{shown}");
+        assert_eq!(shown.matches(NOTE).count(), 1, "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_cut_request_in_a_shared_chat_goes_on_in_the_same_history() {
+    for channel in [ROOM, PRIVATE] {
+        for how in [End::Kill, End::Stop] {
+            let world = World::new().await;
+            let first = world.begin(how).await;
+            let root = world.followed(channel).await;
+            let request = said(
+                channel,
+                Some(&root),
+                COLLEAGUE,
+                "<@U0BOTBOT> file the notes",
+            );
+            world.asleep_in(&request).await;
+            first.end().await;
+            let second = world.start().await;
+            world.answers(3).await;
+            assert_eq!(world.posted()[1..], [GOES_ON, "answer 4"]);
+            world
+                .next_speaker_reads(channel, &root, "file the notes")
+                .await;
+            second.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_line_written_while_dekopon_was_down_joins_the_turn_that_goes_on() {
+    let mut world = World::new().await;
+    world.config["routes"][0]["steering"] = json!("boundary");
+    let request = said(DIRECT, None, ASKER, "file the release notes");
+    world.cut_in(End::Kill, &request).await;
+    world.post(&said(DIRECT, Some(ts(&request)), ASKER, "and tag it 1.2"));
+    world.see(|chats| chats.parked.insert(("model", "")));
+    let second = world.start().await;
+    world.caught_up(1).await;
+    world
+        .until("the turn that goes on is at work", |world| {
+            world.asked().len() == 3
+        })
+        .await;
+    world.see(|chats| chats.parked.clear());
+    world.answers(2).await;
+    let shown = world.shown();
+    in_order(&shown, &["file the release notes", GO_ON, "and tag it 1.2"]);
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn a_follow_the_cut_turn_asked_for_holds() {
+    for (channel, how) in [
+        (CHANNEL, End::Kill),
+        (CHANNEL, End::Stop),
+        (PRIVATE, End::Kill),
+    ] {
+        let world = World::new().await;
+        dekopon_test_support::supply_worker();
+        let first = world.begin(how).await;
+        world.see(|chats| {
+            chats
+                .scripted
+                .extend([script_call("follow stay"), script_call(CUT)]);
+        });
+        let request = said(channel, None, ASKER, "<@U0BOTBOT> watch this release");
+        world.say(&request);
+        world
+            .until("the second script runs", |world| {
+                world.asked().len() == 2 && world.written().contains("sleep 60")
+            })
+            .await;
+        world.settled().await;
+        first.end().await;
+        let second = world.start().await;
+        world.answers(2).await;
+        second.stop().await;
+        world.post(&said(
+            channel,
+            Some(ts(&request)),
+            COLLEAGUE,
+            "it is out now",
+        ));
+        let third = world.start().await;
+        world.answers(3).await;
+        in_order(
+            &world.shown(),
+            &["watch this release", NOTE, "answer 3", "it is out now"],
+        );
+        third.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_turn_that_ends_leaves_no_file() {
+    let world = World::new().await;
+    let gateway = world.start().await;
+    let mut posts = 0;
+    for user in [ASKER, STRANGER] {
+        world.say(&said(CHANNEL, None, user, "<@U0BOTBOT> what is new"));
+        posts += 1;
+        world.answers(posts).await;
+        assert!(world.running().is_empty(), "{user}");
+    }
+    let journal = world.directory.path().join("journal");
+    let sealed = |mode| {
+        for path in files_in(&journal).iter().chain([&journal]) {
+            if path.is_dir() {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+    };
+    sealed(0o500);
+    world.say(&said(CHANNEL, None, ASKER, "<@U0BOTBOT> what else"));
+    posts += 1;
+    world.answers(posts).await;
+    world
+        .until("the failed save is over", |world| {
+            world.running().is_empty()
+        })
+        .await;
+    sealed(0o700);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_request_nothing_kept_is_asked_for_again() {
+    for (memory, durable) in [(true, false), (false, true)] {
+        let mut world = World::new().await;
+        if !memory {
+            world.config["routes"][0]["memory"] = json!({"mode": "oneShot"});
+        }
+        if !durable {
+            world.config["sessions"]
+                .as_object_mut()
+                .unwrap()
+                .remove("durable");
+        }
+        world.see(|chats| chats.parked.insert(("model", "")));
+        let first = world.start().await;
+        world.say(&said(DIRECT, None, ASKER, "file the release notes"));
+        world
+            .until("the model is asked", |world| world.asked().len() == 1)
+            .await;
+        world.settled().await;
+        assert!(!world.written().contains("file the release notes"));
+        first.stop().await;
+        world.see(|chats| chats.parked.clear());
+        assert_eq!(world.posted(), [SEND_AGAIN]);
+        let second = world.start().await;
+        world.settled().await;
+        assert_eq!(world.posted(), [SEND_AGAIN]);
+        assert_eq!(world.asked().len(), 1);
+        assert!(world.running().is_empty());
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_picture_the_cut_turn_made_is_still_there_to_send() {
+    let mut world = World::granted(Grant::Pictures).await;
+    let first = world.begin(End::Kill).await;
+    dekopon_test_support::supply_worker();
+    let (draw, send) = (
+        script_call("gpt-image edit --prompt bars"),
+        script_call("gpt-image send chat-asset:1"),
+    );
+    world.see(|chats| chats.scripted.extend([draw, script_call(CUT), send]));
+    world.say(&said(DIRECT, None, ASKER, "draw the bars"));
+    world.asleep(2).await;
+    first.end().await;
+    drop(world.broker.recorded());
+    let second = world.start().await;
+    world.answers(2).await;
+    let mut sent = Vec::new();
+    for request in world.broker.recorded() {
+        if let BrokerRequest::Run { assets, .. } = request.request {
+            sent.extend(assets.iter().map(|asset| (asset.id, asset.bytes)));
+        }
+    }
+    assert_eq!(sent, [(1, Some(12))]);
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn a_record_the_cut_turn_forgot_does_not_come_back_from_its_file() {
+    const DECISION: &str = "the friday deploy is approved";
+    let mut world = World::new().await;
+    world.config["routes"][0]["memory"]["forgetting"] = json!("on");
+    let first = world.begin(End::Kill).await;
+    let decided = said(DIRECT, None, ASKER, DECISION);
+    world.say(&decided);
+    world.answers(1).await;
+    dekopon_test_support::supply_worker();
+    world.see(|chats| {
+        chats.scripted.extend([
+            tool_call("find", "find_memory_records", json!({"terms": ["deploy"]})),
+            tool_call(
+                "read",
+                "read_memory_record",
+                json!({"recordId": 1, "representationId": "native"}),
+            ),
+            tool_call(
+                "forget",
+                "forget_memory_records",
+                json!({"topic": "that decision", "recordIds": [1]}),
+            ),
+            script_call(CUT),
+        ]);
+    });
+    world.say(&said(
+        DIRECT,
+        Some(ts(&decided)),
+        ASKER,
+        "forget that decision",
+    ));
+    world.asleep(5).await;
+    assert!(world.written().contains(DECISION));
+    first.end().await;
+    let second = world.start().await;
+    world.answers(3).await;
+    let shown = world.shown();
+    in_order(&shown, &["forget that decision", "sleep 60", NOTE, GO_ON]);
+    assert!(!shown.contains(DECISION), "{shown}");
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn a_part_of_the_answer_on_the_screen_is_finished_below_it() {
+    let world = World::new().await;
+    let request = said(DIRECT, None, ASKER, "file the release notes");
+    world.cut_in(End::Kill, &request).await;
+    world.append(&[json!({"cut": {"part": "The first half"}})]);
+    let second = world.start().await;
+    world.answers(2).await;
+    in_order(
+        &world.shown(),
+        &[
+            "file the release notes",
+            "The first half",
+            " and cut it here while your answer was being posted. The person sees the part above. Nothing was run again, and your files are still there.]",
+            "[gateway: finish the answer above. What you write next is a new message below that part.]",
+        ],
+    );
+    second.stop().await;
+}
+
+// Written by the release that began these files, and kept so that no later one stops reading them.
+const STORED: &str = include_str!("cut-turn.jsonl");
+
+#[tokio::test]
+async fn a_stored_file_is_read_with_a_field_and_a_line_that_this_release_does_not_know() {
+    let world = World::new().await;
+    let folder = world.directory.path().join("state").join("running");
+    let first = world.start().await;
+    first.stop().await;
+    let mut lines = STORED.lines().map(str::to_owned).collect::<Vec<_>>();
+    let mut opening: Value = serde_json::from_str(&lines[0]).unwrap();
+    opening["turn"]["later"] = json!({"new": true});
+    lines[0] = opening.to_string();
+    lines.insert(1, json!({"later": 7}).to_string());
+    fs::write(folder.join("turn-stored.jsonl"), lines.join("\n")).unwrap();
+    let old = folder.join("turn-old.jsonl");
+    fs::write(&old, STORED).unwrap();
+    fs::File::options()
+        .append(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(25 * 60 * 60))
+        .unwrap();
+    fs::write(folder.join("job-3.jsonl"), "{}").unwrap();
+    let second = world.start().await;
+    world.answers(2).await;
+    assert_eq!(world.posted(), [GOES_ON, "answer 1"]);
+    in_order(
+        &world.shown(),
+        &[
+            "file the release notes",
+            "first-step-42",
+            "sleep 60",
+            "and in French too",
+            NOTE,
+            GO_ON,
+        ],
+    );
+    world
+        .until("the turn is over", |world| world.running().len() == 1)
+        .await;
+    assert_eq!(world.running(), [folder.join("job-3.jsonl")]);
+    let counted: Vec<_> = world
+        .logs
+        .events_where("dekopon_gatewayd", &[("event", "gateway_cut_turns")])
+        .iter()
+        .map(|event| {
+            [
+                "turns.cut",
+                "turns.going_on",
+                "lines.unread",
+                "files.expired",
+            ]
+            .map(|name| event.field(name).unwrap().to_owned())
+        })
+        .collect();
+    assert_eq!(counted, [["0", "0", "0", "0"], ["1", "1", "1", "1"]]);
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn a_persons_stop_ends_the_turn_that_went_on_for_good() {
+    let world = World::new().await;
+    let request = said(DIRECT, None, ASKER, "file the release notes");
+    world.cut_in(End::Kill, &request).await;
+    world.see(|chats| chats.scripted.push_back(script_call("sleep 50")));
+    let second = world.start().await;
+    world
+        .until("the turn that goes on is at work", |world| {
+            world.asked().len() == 3 && world.written().contains("sleep 50")
+        })
+        .await;
+    world.settled().await;
+    world.say(&said(DIRECT, Some(ts(&request)), ASKER, "stop"));
+    world
+        .until("the turn is over", |world| world.running().is_empty())
+        .await;
+    second.stop().await;
+    let third = world.start().await;
+    world.settled().await;
+    let posted = world.posted();
+    assert_eq!(posted.len(), 2, "{posted:?}");
+    assert_eq!(posted[0], GOES_ON);
+    assert!(posted[1].starts_with("Stopped."), "{posted:?}");
+    assert_eq!(world.asked().len(), 3);
+    third.stop().await;
+}

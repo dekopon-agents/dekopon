@@ -199,6 +199,9 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
         .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
         .unwrap();
     runner.follow = Some(Arc::clone(&table));
+    let running = directory.path().join("running");
+    fs::create_dir(&running).unwrap();
+    runner.running = crate::session::Folder::beside(&directory.path().join("state.sqlite"));
     let driver = Arc::new(FarewellOrderDriver {
         table: Arc::clone(&table),
         key: key.clone(),
@@ -215,6 +218,7 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
     )
     .await
     .expect("farewell session completes");
+    assert_eq!(fs::read_dir(&running).unwrap().count(), 0);
     {
         let delivered = driver.delivered.lock();
         assert!(

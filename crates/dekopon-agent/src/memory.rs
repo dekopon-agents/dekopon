@@ -150,9 +150,39 @@ pub struct CapturedTurn {
     pub model: ModelKey,
 }
 
+impl CapturedTurn {
+    pub fn withhold_reads(&mut self, cap: usize) {
+        for item in &mut self.original {
+            if let Item::Exchange(exchange) = item
+                && exchange.call.tool == Tool::ReadMemoryRecord
+            {
+                exchange.result.text = Kept::new(READ_RESULT_NOT_KEPT, cap);
+            }
+        }
+    }
+}
+
+pub enum TurnLine<'a> {
+    Began {
+        model: &'a ModelKey,
+        opening: &'a [Item],
+    },
+    Item(&'a Item),
+    // `replace_instruction` changes the first item after it was handed on.
+    Instruction(Option<&'a Kept>),
+    Script(&'a Call),
+    // The stop that ends the turn cut the script whose result came just before.
+    Interrupted,
+    Model(&'a ModelKey),
+    Forgot,
+}
+
+pub type TurnObserver = std::sync::Arc<dyn Fn(TurnLine<'_>) + Send + Sync>;
+
 pub(crate) struct RecordBuilder {
     original: Vec<Item>,
     model: ModelKey,
+    observer: Option<TurnObserver>,
     cap: usize,
     pub(crate) tool_output: std::sync::Arc<dekopon_core::tool_output::Strategy>,
     reads: Reads,
@@ -172,36 +202,73 @@ impl RecordBuilder {
                 .chain([Item::User(Kept::new(user, cap))])
                 .collect(),
             model,
+            observer: None,
             cap,
             tool_output: Default::default(),
             reads: Reads::Kept,
         }
     }
 
+    pub(crate) fn observed_by(&mut self, observer: TurnObserver) {
+        observer(TurnLine::Began {
+            model: &self.model,
+            opening: &self.original,
+        });
+        self.observer = Some(observer);
+    }
+
+    fn tell(&self, line: TurnLine<'_>) {
+        if let Some(observer) = &self.observer {
+            observer(line);
+        }
+    }
+
+    fn push(&mut self, item: Item) {
+        self.tell(TurnLine::Item(&item));
+        self.original.push(item);
+    }
+
+    pub(crate) fn script_starts(&self, call: &ModelToolCall) {
+        self.tell(TurnLine::Script(&Call {
+            id: call.id.clone(),
+            tool: Tool::Bash,
+            arguments: Kept::new(&call.function.arguments, usize::MAX),
+        }));
+    }
+
+    pub(crate) fn script_interrupted(&self) {
+        self.tell(TurnLine::Interrupted);
+    }
+
     pub(crate) fn replace_instruction(&mut self, instruction: Option<&str>) {
         let Some(Item::Instruction(kept)) = self.original.first_mut() else {
             return;
         };
-        match instruction {
-            Some(text) => *kept = Kept::new(text, self.cap),
+        let replaced = instruction.map(|text| Kept::new(text, self.cap));
+        match &replaced {
+            Some(text) => kept.clone_from(text),
             None => drop(self.original.remove(0)),
         }
+        self.tell(TurnLine::Instruction(replaced.as_ref()));
     }
 
     // Record numbers move when a forget rewrites the journal, so every read in the turn is
     // withheld rather than matched to the removed records; surviving records keep their own text.
     pub(crate) fn withhold_reads(&mut self) {
         self.reads = Reads::Withheld;
+        self.tell(TurnLine::Forgot);
     }
 
     pub(crate) fn steer(&mut self, recorded: &str) {
-        self.original
-            .push(Item::Steer(Kept::new(recorded, self.cap)));
+        self.push(Item::Steer(Kept::new(recorded, self.cap)));
     }
 
     pub(crate) fn assistant(&mut self, turn: &AssistantTurn) {
-        if let Some(model) = turn.model_key() {
+        if let Some(model) = turn.model_key()
+            && self.model != *model
+        {
             self.model = model.clone();
+            self.tell(TurnLine::Model(model));
         }
         let before = self.original.len();
         match turn.opaque_reasoning() {
@@ -217,7 +284,7 @@ impl RecordBuilder {
                         continue;
                     }
                     if bytes.bytes().len() <= 64 * 1024 {
-                        self.original.push(Item::Reasoning(Reasoning::Opaque {
+                        self.push(Item::Reasoning(Reasoning::Opaque {
                             model: self.model.clone(),
                             bytes,
                         }));
@@ -238,11 +305,10 @@ impl RecordBuilder {
             ),
         }
         if let Some(text) = &turn.content {
-            self.original
-                .push(Item::Assistant(Kept::new(text, self.cap)));
+            self.push(Item::Assistant(Kept::new(text, self.cap)));
         }
         if self.original.len() == before {
-            self.original.push(Item::Step);
+            self.push(Item::Step);
         }
     }
 
@@ -293,7 +359,7 @@ impl RecordBuilder {
                 receipt,
             ),
         };
-        self.original.push(Item::Exchange(Exchange {
+        self.push(Item::Exchange(Exchange {
             call: Call {
                 id: call.id.clone(),
                 tool,
@@ -328,23 +394,16 @@ impl RecordBuilder {
         }
     }
 
-    pub(crate) fn finish(mut self) -> CapturedTurn {
-        match self.reads {
-            Reads::Kept => {}
-            Reads::Withheld => {
-                for item in &mut self.original {
-                    if let Item::Exchange(exchange) = item
-                        && exchange.call.tool == Tool::ReadMemoryRecord
-                    {
-                        exchange.result.text = Kept::new(READ_RESULT_NOT_KEPT, self.cap);
-                    }
-                }
-            }
-        }
-        CapturedTurn {
+    pub(crate) fn finish(self) -> CapturedTurn {
+        let mut captured = CapturedTurn {
             original: self.original,
             model: self.model,
+        };
+        match self.reads {
+            Reads::Kept => {}
+            Reads::Withheld => captured.withhold_reads(self.cap),
         }
+        captured
     }
 }
 

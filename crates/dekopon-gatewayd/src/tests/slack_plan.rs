@@ -78,6 +78,7 @@ impl Fixture {
         let message = inbound();
         let cancellation = SessionCancellation::new();
         let (policy, sink) = ProgressPolicy::start(ProgressInputs {
+            turn: std::sync::Arc::default(),
             driver: slack_with(&http.base, experience, LivenessConfig::default()).driver(),
             target: message.liveness,
             reply: message.reply,
