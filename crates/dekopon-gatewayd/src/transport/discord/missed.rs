@@ -5,7 +5,10 @@ use dekopon_core::RemoteText;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::{API_VERSION, Call, DiscordDriver, Route, decode, snowflake, snowflake_time};
+use super::{
+    API_VERSION, BotRole, Call, DiscordDriver, LookupFailure, Lookups, MAX_RATE_LIMIT_WAIT,
+    RateLimitRetry, Route, Routed, decode, snowflake, snowflake_time,
+};
 use crate::transport::{
     TransportError,
     catchup::{Opened, PAGES, RETRY, Readback, Request},
@@ -21,7 +24,18 @@ enum Cursor {
     Done,
 }
 
+enum Roles {
+    Unneeded,
+    Needed,
+    Reading {
+        deadline: Instant,
+        retry: RateLimitRetry,
+    },
+    Finished,
+}
+
 pub(super) struct Chat {
+    bot: String,
     conversation: Conversation,
     mark: String,
     through: u64,
@@ -29,22 +43,24 @@ pub(super) struct Chat {
     pages: usize,
     retry_at: Option<Instant>,
     rows: Vec<Value>,
+    roles: Roles,
 }
 
 impl Readback for Chat {
     type Driver = DiscordDriver;
-    type Cache = ();
+    type Cache = Lookups<BotRole>;
     type Place = Conversation;
     type Live = super::Routed;
     const FINISHED: &'static str = "gateway_discord_catchup";
 
-    fn open(marks: marks::ChatMarks, _: Opened) -> Option<Self> {
+    fn open(marks: marks::ChatMarks, _: Opened, bot: &str) -> Option<Self> {
         let mark = marks.newest()?.to_owned();
         let marks::Kind::Discord(conversation) = marks.kind else {
             return None;
         };
         let through = mark.parse().ok()?;
         Some(Self {
+            bot: bot.to_owned(),
             conversation,
             mark,
             through,
@@ -52,6 +68,7 @@ impl Readback for Chat {
             pages: 0,
             retry_at: None,
             rows: Vec::new(),
+            roles: Roles::Unneeded,
         })
     }
 
@@ -59,10 +76,23 @@ impl Readback for Chat {
         Some(&self.mark)
     }
 
-    fn finished(&self) -> bool {
+    fn held(&mut self, message: &Routed) {
+        if message.unresolved_role.is_some() {
+            self.need_roles();
+        }
+    }
+
+    fn finished(&self, cache: &Self::Cache) -> bool {
         match self.cursor {
             Cursor::Latest | Cursor::Before(_) => false,
-            Cursor::Done => true,
+            Cursor::Done => match self.roles {
+                Roles::Unneeded | Roles::Finished => true,
+                Roles::Needed | Roles::Reading { .. } => self
+                    .conversation
+                    .container
+                    .as_ref()
+                    .is_none_or(|guild| cache.values.contains_key(guild)),
+            },
         }
     }
 
@@ -72,8 +102,17 @@ impl Readback for Chat {
         chat: &marks::ChatKey,
         now: Instant,
     ) -> Option<Instant> {
-        if self.finished() {
-            return None;
+        if let Cursor::Done = self.cursor {
+            let Roles::Reading { deadline, .. } = self.roles else {
+                return None;
+            };
+            let guild = self.conversation.container.as_deref()?;
+            let route = Route::new(Call::FetchRoles, guild);
+            return Some(
+                driver
+                    .rest_cooldown(&route)
+                    .map_or(now, |pause| (now + pause).min(deadline)),
+            );
         }
         let route = Route::new(Call::FetchHistory, &chat.channel);
         let ready = self.retry_at.unwrap_or(now);
@@ -88,15 +127,36 @@ impl Readback for Chat {
         &self,
         driver: &Arc<DiscordDriver>,
         chat: &marks::ChatKey,
+        transport: &str,
         _: Opened,
     ) -> Option<Request> {
-        let channel = chat.channel.clone();
+        let driver = Arc::clone(driver);
         let before = match self.cursor {
             Cursor::Latest => None,
             Cursor::Before(id) => Some(id),
-            Cursor::Done => return None,
+            Cursor::Done => {
+                let Roles::Reading { deadline, .. } = self.roles else {
+                    return None;
+                };
+                let guild = self.conversation.container.clone()?;
+                let transport = transport.to_owned();
+                return Some(Box::pin(async move {
+                    if Instant::now() >= deadline {
+                        return Err(TransportError::RestCooldown);
+                    }
+                    driver
+                        .guild_roles(&guild, &transport)
+                        .await
+                        .map_err(|error| match error {
+                            LookupFailure::RateLimited => TransportError::RestCooldown,
+                            LookupFailure::Transient | LookupFailure::Permanent => {
+                                TransportError::Response
+                            }
+                        })
+                }));
+            }
         };
-        let driver = Arc::clone(driver);
+        let channel = chat.channel.clone();
         Some(Box::pin(
             async move { driver.history(&channel, before).await },
         ))
@@ -106,9 +166,33 @@ impl Readback for Chat {
         &mut self,
         _: &DiscordDriver,
         (chat, transport, opened): (&marks::ChatKey, &str, Opened),
-        (): &mut (),
+        cache: &mut Self::Cache,
         result: Result<Value, TransportError>,
     ) {
+        if let Cursor::Done = self.cursor {
+            if let Roles::Reading { deadline, retry } = &mut self.roles
+                && let Err(TransportError::RestCooldown) = &result
+                && Instant::now() < *deadline
+                && retry.take()
+            {
+                return;
+            }
+            match result {
+                Ok(body) => {
+                    if let Some(guild) = &self.conversation.container
+                        && let Some(role) = BotRole::read(&body, &self.bot, transport)
+                    {
+                        cache.insert(guild.clone(), role);
+                    }
+                }
+                Err(error) => dekopon_core::warn_event!(
+                    event: "gateway_discord_catchup_role_unresolved", class: error.category(),
+                    error: &error, transport, channel = %chat.channel
+                ),
+            }
+            self.roles = Roles::Finished;
+            return;
+        }
         match result.and_then(|page| self.accept(page, chat, transport, opened)) {
             Ok(()) => self.retry_at = None,
             Err(error) if self.retry_at.is_none() => {
@@ -124,6 +208,7 @@ impl Readback for Chat {
                 self.rows.clear();
             }
         }
+        self.start_roles();
     }
 
     fn abandoned(transport: &str, chat: &marks::ChatKey) {
@@ -139,6 +224,24 @@ impl Readback for Chat {
 }
 
 impl Chat {
+    fn need_roles(&mut self) {
+        if let Roles::Unneeded = self.roles
+            && self.conversation.container.is_some()
+        {
+            self.roles = Roles::Needed;
+            self.start_roles();
+        }
+    }
+
+    fn start_roles(&mut self) {
+        if let (Cursor::Done, Roles::Needed) = (self.cursor, &self.roles) {
+            self.roles = Roles::Reading {
+                deadline: Instant::now() + MAX_RATE_LIMIT_WAIT,
+                retry: RateLimitRetry::Once,
+            };
+        }
+    }
+
     fn accept(
         &mut self,
         body: Value,
@@ -173,9 +276,17 @@ impl Chat {
                 Ok((id, row))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.rows.extend(page.into_iter().filter_map(|(id, row)| {
-            (id > self.through && snowflake_time(id) <= opened.0).then_some(row)
-        }));
+        for (id, row) in page {
+            if id > self.through && snowflake_time(id) <= opened.0 {
+                if row["mention_roles"]
+                    .as_array()
+                    .is_some_and(|roles| !roles.is_empty())
+                {
+                    self.need_roles();
+                }
+                self.rows.push(row);
+            }
+        }
         self.pages += 1;
         let next = oldest.filter(|id| *id > self.through);
         self.cursor = match next {

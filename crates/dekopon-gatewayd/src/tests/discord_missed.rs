@@ -16,6 +16,7 @@ const FOLLOWED: &str = "200000000000000003";
 const THREAD: &str = "200000000000000004";
 const OTHER_USER: &str = "200000000000000005";
 const MANAGED_ROLE: &str = "200000000000000006";
+const ROLE_PAUSE: Duration = Duration::from_millis(1500);
 
 fn current_snowflake() -> u64 {
     snowflake_ago(Duration::ZERO)
@@ -52,6 +53,12 @@ fn snowflake(row: &Value) -> u64 {
     row["id"].as_str().unwrap().parse().unwrap()
 }
 
+fn role_row(id: u64, text: &str) -> Value {
+    let mut row = row(id, TAGGED, &format!("<@&{MANAGED_ROLE}> {text}"), false);
+    row["mention_roles"] = json!([MANAGED_ROLE]);
+    row
+}
+
 #[derive(Default)]
 struct Chats {
     rows: Vec<Value>,
@@ -60,8 +67,8 @@ struct Chats {
     posts: Vec<(String, Value)>,
     prompts: Vec<String>,
     park_model: bool,
-    role_failures: usize,
-    role_reads: usize,
+    role_failures: VecDeque<u16>,
+    role_reads: Vec<tokio::time::Instant>,
 }
 
 struct Discord {
@@ -117,10 +124,16 @@ async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> 
     }
     if url.path() == format!("/api/v10/guilds/{DISCORD_GUILD}/roles") {
         let mut chats = discord.chats.lock();
-        chats.role_reads += 1;
-        if chats.role_failures > 0 {
-            chats.role_failures -= 1;
-            return json_response(500, json!({"message":"roles unavailable"}));
+        chats.role_reads.push(tokio::time::Instant::now());
+        match chats.role_failures.pop_front() {
+            Some(429) => {
+                return json_response(
+                    429,
+                    json!({"retry_after": ROLE_PAUSE.as_secs_f64(), "global": false}),
+                );
+            }
+            Some(status) => return json_response(status, json!({"message":"roles unavailable"})),
+            None => {}
         }
         return json_response(
             200,
@@ -317,10 +330,21 @@ impl World {
     }
 
     async fn handshake(&mut self) -> Value {
-        tokio::time::timeout(Duration::from_secs(12), self.socket.sent.recv())
+        self.socket_payload(|frame| matches!(frame["op"].as_u64(), Some(2 | 6)))
             .await
-            .expect("Discord gets a handshake")
-            .unwrap()
+    }
+
+    async fn socket_payload(&mut self, accepts: impl Fn(&Value) -> bool) -> Value {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let frame = self.socket.sent.recv().await.unwrap();
+                if accepts(&frame) {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("Discord gets a matching gateway frame")
     }
 
     async fn start(&mut self) -> Running {
@@ -971,19 +995,9 @@ async fn discord_follow_only_recovers_untagged_lines_sent_during_the_invitation(
 #[tokio::test]
 async fn discord_resolves_replayed_role_tags_and_stops_before_deduplicating_history() {
     let id = snowflake_ago(Duration::from_secs(1));
-    let role_row = |offset, text| {
-        let mut row = row(
-            id + offset,
-            TAGGED,
-            &format!("<@&{MANAGED_ROLE}> {text}"),
-            false,
-        );
-        row["mention_roles"] = json!([MANAGED_ROLE]);
-        row
-    };
-    let withdrawn = role_row(1, "request withdrawn by a managed-role stop");
-    let stop = role_row(2, "stop");
-    let kept = role_row(3, "managed-role request after stop");
+    let withdrawn = role_row(id + 1, "request withdrawn by a managed-role stop");
+    let stop = role_row(id + 2, "stop");
+    let kept = role_row(id + 3, "managed-role request after stop");
     let mut world = World::new(vec![
         vec![],
         [&withdrawn, &stop, &kept]
@@ -997,7 +1011,7 @@ async fn discord_resolves_replayed_role_tags_and_stops_before_deduplicating_hist
     world.store(&seed);
     world.deliver(&seed);
     world.answers(1).await;
-    world.discord.chats.lock().role_failures = 3;
+    world.discord.chats.lock().role_failures = [500, 500, 500].into();
     for line in [&withdrawn, &stop, &kept] {
         world.store(line);
     }
@@ -1009,7 +1023,7 @@ async fn discord_resolves_replayed_role_tags_and_stops_before_deduplicating_hist
     world.answers(3).await;
     gateway.stop().await;
     let chats = world.discord.chats.lock();
-    assert_eq!(chats.role_reads, 4);
+    assert_eq!(chats.role_reads.len(), 4);
     assert_eq!(chats.posts.len(), 3);
     assert_eq!(chats.prompts.len(), 3);
     assert!(chats.prompts[1].contains("managed-role request after stop"));
@@ -1021,4 +1035,75 @@ async fn discord_resolves_replayed_role_tags_and_stops_before_deduplicating_hist
             .iter()
             .any(|prompt| prompt.contains("withdrawn by a managed-role stop"))
     );
+}
+
+#[tokio::test]
+async fn discord_applies_managed_role_stops_and_requests_after_a_replayed_role_lookup_is_limited() {
+    let id = snowflake_ago(Duration::from_secs(1));
+    let withdrawn = row(id + 1, TAGGED, "request withdrawn during the pause", true);
+    let stop = role_row(id + 2, "stop");
+    let kept = role_row(id + 3, "managed-role request after stop");
+    let ordinary = row(id + 4, TAGGED, "ordinary tag after the role request", true);
+    let lines = [&withdrawn, &stop, &kept, &ordinary];
+    let mut world = World::new(vec![
+        vec![],
+        lines
+            .into_iter()
+            .map(|line| discord_dispatch(snowflake(line), "MESSAGE_CREATE", line.clone()))
+            .collect(),
+    ])
+    .await;
+    let gateway = world.start().await;
+    let seed = row(id, TAGGED, "seed request", true);
+    world.store(&seed);
+    world.deliver(&seed);
+    world.answers(1).await;
+    world.discord.chats.lock().role_failures = [429].into();
+    for line in lines {
+        world.store(line);
+    }
+    world.push(json!({"op":7,"d":null}));
+    assert_eq!(world.handshake().await["op"], 6);
+    world
+        .until("Discord history read", || {
+            !world.discord.chats.lock().reads.is_empty()
+        })
+        .await;
+    world.push(json!({"op":1,"d":null}));
+    world
+        .socket_payload(|frame| frame["op"] == 1 && frame["d"] == snowflake(&ordinary))
+        .await;
+    let heartbeat = tokio::time::Instant::now();
+    world.answers(3).await;
+    gateway.stop().await;
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.prompts.len(), 3);
+    assert!(chats.prompts[1].contains("managed-role request after stop"));
+    assert!(chats.prompts[1].contains("Discord couldn't reach me"));
+    assert!(chats.prompts[2].contains("ordinary tag after the role request"));
+    assert_eq!(chats.role_reads.len(), 2);
+    assert!(heartbeat < chats.role_reads[1]);
+    assert!(chats.role_reads[1] - chats.role_reads[0] >= ROLE_PAUSE);
+}
+
+#[tokio::test]
+async fn discord_retries_a_rate_limited_role_lookup_for_history_after_restart() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    world.seed(TAGGED).await;
+    first.stop().await;
+    let id = current_snowflake().max(world.next_id + 1);
+    world.store(&role_row(id, "managed-role request from history"));
+    world.store(&row(id + 1, TAGGED, "ordinary tag from history", true));
+    world.discord.chats.lock().role_failures = [429].into();
+    let second = world.start().await;
+    world.answers(3).await;
+    second.stop().await;
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.role_reads.len(), 2);
+    assert!(chats.role_reads[1] - chats.role_reads[0] >= ROLE_PAUSE);
+    assert_eq!(chats.prompts.len(), 3);
+    assert!(chats.prompts[1].contains("managed-role request from history"));
+    assert!(chats.prompts[1].contains("Discord couldn't reach me"));
+    assert!(chats.prompts[2].contains("ordinary tag from history"));
 }

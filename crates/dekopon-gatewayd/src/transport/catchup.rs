@@ -22,14 +22,15 @@ pub(super) type Request = BoxFuture<'static, Result<Value, TransportError>>;
 
 pub(super) trait Readback: Sized {
     type Driver;
-    type Cache: Default;
+    type Cache;
     type Place;
     type Live;
     const FINISHED: &'static str;
 
-    fn open(marks: marks::ChatMarks, opened: Opened) -> Option<Self>;
+    fn open(marks: marks::ChatMarks, opened: Opened, owner: &str) -> Option<Self>;
     fn newest(&self) -> Option<&str>;
-    fn finished(&self) -> bool;
+    fn held(&mut self, _: &Self::Live) {}
+    fn finished(&self, cache: &Self::Cache) -> bool;
     fn ready_at(
         &self,
         driver: &Self::Driver,
@@ -40,6 +41,7 @@ pub(super) trait Readback: Sized {
         &self,
         driver: &Arc<Self::Driver>,
         chat: &marks::ChatKey,
+        transport: &str,
         opened: Opened,
     ) -> Option<Request>;
     fn page(
@@ -65,7 +67,6 @@ pub(super) struct Look<R: Readback> {
     transport: String,
     reported: bool,
     chats: BTreeMap<marks::ChatKey, Chat<R>>,
-    cache: R::Cache,
     request: Option<(marks::ChatKey, Request)>,
     looked: usize,
     found: usize,
@@ -83,6 +84,7 @@ impl<R: Readback> Look<R> {
         saved: BTreeMap<marks::ChatKey, marks::LookMark>,
         opened: Opened,
         transport: &str,
+        owner: &str,
     ) -> Self {
         let mut previous =
             previous.map_or_else(BTreeMap::new, |mut look| std::mem::take(&mut look.chats));
@@ -91,10 +93,16 @@ impl<R: Readback> Look<R> {
             let (live, deadline) = previous
                 .remove(&chat)
                 .map_or_else(|| (Vec::new(), None), |chat| (chat.live, chat.deadline));
+            let mut read = R::open(mark.marks, opened, owner);
+            if let Some(read) = &mut read {
+                for message in &live {
+                    read.held(message);
+                }
+            }
             chats.insert(
                 chat,
                 Chat {
-                    read: R::open(mark.marks, opened),
+                    read,
                     live,
                     deadline: deadline.or_else(|| mark.waiting.then_some(opened.1 + WAIT)),
                 },
@@ -111,7 +119,6 @@ impl<R: Readback> Look<R> {
             transport: transport.to_owned(),
             reported: false,
             chats,
-            cache: R::Cache::default(),
             request: None,
             looked: 0,
             found: 0,
@@ -131,6 +138,9 @@ impl<R: Readback> Look<R> {
             return Err(message);
         };
         line.held_for_look();
+        if let Some(read) = &mut chat.read {
+            read.held(&message);
+        }
         let first = *chat.deadline.get_or_insert_with(|| Instant::now() + WAIT);
         chat.live.push(message);
         if chat.live.len() >= LIVE_LIMIT {
@@ -139,12 +149,16 @@ impl<R: Readback> Look<R> {
         Ok(())
     }
 
-    pub(super) async fn next(&mut self, driver: &Arc<R::Driver>) -> Released<R::Place, R::Live> {
+    pub(super) async fn next(
+        &mut self,
+        driver: &Arc<R::Driver>,
+        cache: &mut R::Cache,
+    ) -> Released<R::Place, R::Live> {
         loop {
             let now = Instant::now();
             let ready = self.chats.iter().find_map(|(key, chat)| {
                 let timed_out = chat.deadline.is_some_and(|deadline| deadline <= now);
-                (timed_out || chat.read.as_ref().is_none_or(Readback::finished))
+                (timed_out || chat.read.as_ref().is_none_or(|read| read.finished(cache)))
                     .then(|| (key.clone(), timed_out))
             });
             if let Some((key, timed_out)) = ready
@@ -152,13 +166,13 @@ impl<R: Readback> Look<R> {
             {
                 if timed_out {
                     R::abandoned(&self.transport, &key);
-                    if self
-                        .request
-                        .as_ref()
-                        .is_some_and(|(active, _)| *active == key)
-                    {
-                        self.request = None;
-                    }
+                }
+                if self
+                    .request
+                    .as_ref()
+                    .is_some_and(|(active, _)| *active == key)
+                {
+                    self.request = None;
                 }
                 let history = chat.read.map(|read| read.release(timed_out));
                 self.looked += 1;
@@ -192,7 +206,7 @@ impl<R: Readback> Look<R> {
                 }
                 if let Some((key, read, _)) = selected {
                     self.request = read
-                        .request(driver, key, self.opened)
+                        .request(driver, key, &self.transport, self.opened)
                         .map(|request| (key.clone(), request));
                 }
             }
@@ -208,7 +222,7 @@ impl<R: Readback> Look<R> {
                     if let Some((key, _)) = self.request.take()
                         && let Some(read) = self.chats.get_mut(&key).and_then(|chat| chat.read.as_mut())
                     {
-                        read.page(driver, (&key, &self.transport, self.opened), &mut self.cache, result);
+                        read.page(driver, (&key, &self.transport, self.opened), cache, result);
                     }
                 }
             }

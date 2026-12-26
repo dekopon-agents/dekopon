@@ -516,6 +516,7 @@ impl DiscordTransport {
                         saved,
                         opened,
                         &self.name,
+                        bot,
                     ));
                     return Ok(());
                 }
@@ -579,7 +580,7 @@ impl DiscordTransport {
                         result = tokio::time::timeout_at(deadline, socket.next()) => result,
                         released = async {
                             match &mut self.look {
-                                Some(look) => look.next(&self.driver).await,
+                                Some(look) => look.next(&self.driver, &mut self.bot_roles).await,
                                 None => std::future::pending().await,
                             }
                         }, if matches!(phase, Phase::Serving) => {
@@ -836,28 +837,21 @@ impl DiscordTransport {
             live,
             opened,
         } = released;
-        let history_needs_role = history.as_ref().is_some_and(|(_, rows)| {
-            rows.iter().any(|row| {
-                row["mention_roles"]
-                    .as_array()
-                    .is_some_and(|roles| !roles.is_empty())
-            })
-        });
-        let pending_guild = live.iter().find_map(|routed| {
-            routed.unresolved_role.as_ref()?;
-            routed.message.conversation.container.as_deref()
-        });
-        let guild = pending_guild.or_else(|| {
-            history
-                .as_ref()
-                .filter(|_| history_needs_role)?
-                .0
+        let role = match &history {
+            Some((conversation, _)) => conversation
                 .container
                 .as_deref()
-        });
-        let role = match guild {
-            Some(guild) => self.bot_role(guild).await,
-            None => None,
+                .and_then(|guild| self.bot_roles.get(guild)),
+            None => {
+                let guild = live.iter().find_map(|routed| {
+                    routed.unresolved_role.as_ref()?;
+                    routed.message.conversation.container.as_deref()
+                });
+                match guild {
+                    Some(guild) => self.bot_role(guild).await,
+                    None => None,
+                }
+            }
         };
         let mut lines = Vec::new();
         for mut routed in live {
@@ -1313,26 +1307,8 @@ impl DiscordTransport {
             return Some(role);
         }
         let bot = self.identity.user_id.as_deref()?;
-        let body = self
-            .driver
-            .lookup(
-                &Route::new(Call::FetchRoles, guild_id),
-                &format!("guilds/{guild_id}/roles"),
-                &self.name,
-                "gateway_role_unresolved",
-                LOOKUP_TIMEOUT,
-            )
-            .await
-            .ok()?;
-        let Some(role) = BotRole::of(&body, bot) else {
-            tracing::debug!(
-                event = "gateway_role_unresolved",
-                transport = %self.name,
-                cause = "role-shape",
-                "gateway.role.unresolved"
-            );
-            return None;
-        };
+        let body = self.driver.guild_roles(guild_id, &self.name).await.ok()?;
+        let role = BotRole::read(&body, bot, &self.name)?;
         self.bot_roles.insert(guild_id.to_owned(), role.clone());
         Some(role)
     }
@@ -1550,6 +1526,19 @@ enum BotRole {
 }
 
 impl BotRole {
+    fn read(roles: &Value, bot_user: &str, transport: &str) -> Option<Self> {
+        let role = Self::of(roles, bot_user);
+        if role.is_none() {
+            tracing::debug!(
+                event = "gateway_role_unresolved",
+                transport,
+                cause = "role-shape",
+                "gateway.role.unresolved"
+            );
+        }
+        role
+    }
+
     fn of(roles: &Value, bot_user: &str) -> Option<Self> {
         let Some(role) = roles
             .as_array()?
@@ -1597,6 +1586,7 @@ impl<V: Clone> Lookups<V> {
 }
 
 enum LookupFailure {
+    RateLimited,
     Transient,
     Permanent,
 }
@@ -1999,7 +1989,7 @@ impl DiscordDriver {
                     return shape;
                 }
                 Err(LookupFailure::Permanent) => return None,
-                Err(LookupFailure::Transient) => {}
+                Err(LookupFailure::RateLimited | LookupFailure::Transient) => {}
             }
         }
         None
@@ -2020,7 +2010,7 @@ impl DiscordDriver {
                 cause = "rest-cooldown",
                 "gateway.discord.lookup.failed"
             );
-            return Err(LookupFailure::Transient);
+            return Err(LookupFailure::RateLimited);
         }
         let response = self
             .http
@@ -2062,14 +2052,24 @@ impl DiscordDriver {
             status = status.as_u16(),
             "gateway.discord.lookup.failed"
         );
-        if status.is_server_error()
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || status == reqwest::StatusCode::REQUEST_TIMEOUT
-        {
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            Err(LookupFailure::RateLimited)
+        } else if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
             Err(LookupFailure::Transient)
         } else {
             Err(LookupFailure::Permanent)
         }
+    }
+
+    async fn guild_roles(&self, guild: &str, transport: &str) -> Result<Value, LookupFailure> {
+        self.lookup(
+            &Route::new(Call::FetchRoles, guild),
+            &format!("guilds/{guild}/roles"),
+            transport,
+            "gateway_role_unresolved",
+            LOOKUP_TIMEOUT,
+        )
+        .await
     }
 
     async fn liveness_send(

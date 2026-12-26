@@ -96,7 +96,7 @@ impl Readback for Chat {
     type Live = InboundMessage;
     const FINISHED: &'static str = "gateway_slack_catchup";
 
-    fn open(marks: marks::ChatMarks, opened: Opened) -> Option<Self> {
+    fn open(marks: marks::ChatMarks, opened: Opened, _: &str) -> Option<Self> {
         let marks::Kind::Slack(kind) = marks.kind else {
             return None;
         };
@@ -123,7 +123,7 @@ impl Readback for Chat {
         self.marks.newest()
     }
 
-    fn finished(&self) -> bool {
+    fn finished(&self, _: &Self::Cache) -> bool {
         self.reads.is_empty()
     }
 
@@ -141,6 +141,7 @@ impl Readback for Chat {
         &self,
         slack: &Arc<SlackReplier>,
         chat: &marks::ChatKey,
+        _: &str,
         opened: Opened,
     ) -> Option<catchup::Request> {
         let read = self.reads.front()?;

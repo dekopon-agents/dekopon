@@ -145,6 +145,7 @@ pub(crate) struct SlackTransport {
     replier: Arc<SlackReplier>,
     socket: Option<Socket>,
     look: Option<catchup::Look<missed::Chat>>,
+    look_kinds: <missed::Chat as catchup::Readback>::Cache,
     mark_flush: Option<BoxFuture<'static, ()>>,
     identity: TransportIdentity,
     team_id: Option<String>,
@@ -208,6 +209,7 @@ impl SlackTransport {
             }),
             socket: None,
             look: None,
+            look_kinds: Default::default(),
             mark_flush: None,
             identity: TransportIdentity::default(),
             team_id: None,
@@ -282,7 +284,9 @@ impl SlackTransport {
             saved,
             opened,
             &self.name,
+            team,
         ));
+        self.look_kinds.clear();
         Ok(())
     }
 
@@ -293,7 +297,7 @@ impl SlackTransport {
             biased;
             released = async {
                 match &mut self.look {
-                    Some(look) => look.next(&self.replier).await,
+                    Some(look) => look.next(&self.replier, &mut self.look_kinds).await,
                     None => std::future::pending().await,
                 }
             } => {
