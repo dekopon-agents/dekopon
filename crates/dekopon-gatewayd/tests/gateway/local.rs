@@ -560,8 +560,10 @@ async fn shutdown_replies_once_to_each_local_socket_before_closing_it() {
         let ack: Value = serde_json::from_str(&ack).unwrap();
         assert_eq!(ack["reaction"], true);
         fixture.shutdown().await;
-        let mut replies = Vec::new();
-        for mut socket in [active, queued] {
+        for (mut socket, expected) in [
+            (active, "A restart cut this off. Please send it again."),
+            (queued, "Stopped. Anything I already did was not undone."),
+        ] {
             let mut answers = Vec::new();
             while let Some(line) = socket.next_line().await.unwrap() {
                 let frame: Value = serde_json::from_str(&line).unwrap();
@@ -569,10 +571,8 @@ async fn shutdown_replies_once_to_each_local_socket_before_closing_it() {
                     answers.push(reply.clone());
                 }
             }
-            replies.push(answers);
+            assert_eq!(answers, [expected]);
         }
-        let stopped = "Stopped. Anything I already did was not undone.";
-        assert_eq!(replies, [[stopped], [stopped]]);
     })
     .await
     .expect("both sockets close after the drain");
