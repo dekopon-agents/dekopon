@@ -825,7 +825,7 @@ impl Jobs {
     }
 
     fn announce(&self, job: FinishedJob) {
-        let message = job.message();
+        let message = job.message("");
         let id = job.id;
         let ticket = self.ended_jobs.as_ref().map(|store| {
             self.record(&job.anchor, || crate::store::Change::JobStarted(job.row()));
@@ -1635,22 +1635,33 @@ impl FinishedJob {
         &self.anchor
     }
 
-    fn row(&self) -> crate::store::JobRow {
+    pub(crate) const fn ended(&self) -> std::time::SystemTime {
+        self.ended
+    }
+
+    pub(crate) fn row(&self) -> crate::store::JobRow {
         crate::store::JobRow {
             id: self.id,
             anchor: self.anchor.row(),
             script_head: self.script_head.clone(),
-            deadline_ms: crate::store::millis(std::time::SystemTime::now()),
+            deadline_ms: crate::store::millis(self.ended),
             phase: crate::store::JobPhase::Ended,
+            due: None,
+            owed: crate::store::Owed::Turn,
         }
     }
 
-    pub(crate) fn message(&self) -> InboundMessage {
-        let mut message = self
-            .anchor
-            .job_inbound(self.id, self.body.clone(), self.trace);
+    pub(crate) fn message(&self, late: &str) -> InboundMessage {
+        let mut notice = self.receipt.clone();
+        let mut body = self.body.clone();
+        if !late.is_empty() {
+            body.truncate(notice.metadata);
+            body.insert_str(0, late);
+            notice.metadata = fit_notice(&mut body, &notice.result.output);
+        }
+        let mut message = self.anchor.job_inbound(self.id, body, self.trace);
         if let MessageId::Job { receipt, ended, .. } = &mut message.message_id {
-            *receipt = Some(self.receipt.clone());
+            *receipt = Some(notice);
             // A room knows a notice offered again by this time.
             *ended = self.ended;
         }
@@ -2230,6 +2241,8 @@ impl JobControl for JobContext {
                 script_head: dekopon_core::bounded_display(text).text().to_owned(),
                 deadline_ms: crate::store::millis(std::time::SystemTime::now() + tree.remaining()),
                 phase: crate::store::JobPhase::Running,
+                due: None,
+                owed: crate::store::Owed::Turn,
             })
         });
         tracing::info!(name: "job.started", target: "job", {

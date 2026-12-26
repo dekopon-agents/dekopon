@@ -1671,10 +1671,17 @@ impl Gateway {
     }
 
     fn start_job_notice(&self, sessions: &mut JoinSet<()>, notice: wake::JobNotice) {
-        let wake::JobNotice { report, ticket } = notice;
+        let wake::JobNotice {
+            report,
+            due,
+            owed,
+            ticket,
+        } = notice;
+        let late = wake::late_note(Some(due), SystemTime::now());
         let job = match report {
             wake::JobReport::Finished(job) => {
-                self.start_notice(sessions, job.message(), Some(ticket));
+                let message = owed_by_job(job.message(&late), owed);
+                self.start_notice(sessions, message, Some(ticket));
                 return;
             }
             wake::JobReport::Restored(job) => job,
@@ -1703,11 +1710,11 @@ impl Gateway {
         };
         let mut message = anchor.job_inbound(
             row.id,
-            format!("[gateway: {headline}]\n{}", row.script_head),
+            format!("{late}[gateway: {headline}]\n{}", row.script_head),
             None,
         );
         job.withdrawal.covers(&mut message);
-        self.start_notice(sessions, message, Some(ticket));
+        self.start_notice(sessions, owed_by_job(message, owed), Some(ticket));
     }
 
     fn start_notice(
@@ -1734,6 +1741,16 @@ impl Gateway {
             });
         }
     }
+}
+
+fn owed_by_job(mut message: InboundMessage, owes: wake::Owed) -> InboundMessage {
+    if let wake::Owed::Post(text) = &owes {
+        message.text.clone_from(text);
+    }
+    if let MessageId::Job { owed, .. } = &mut message.message_id {
+        *owed = owes;
+    }
+    message
 }
 
 fn persist_follow_leave(

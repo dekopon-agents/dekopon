@@ -247,6 +247,7 @@ struct Coordination {
 enum Reminder {
     Absent,
     Note(String),
+    Line(String),
     Unposted(String),
 }
 
@@ -272,9 +273,10 @@ impl Coordination {
         !self.posts.lock().is_empty()
     }
 
-    fn take_note(&self) -> Option<String> {
+    fn take_failure_line(&self, reason: &str) -> Option<String> {
         match std::mem::replace(&mut *self.reminder.lock(), Reminder::Absent) {
-            Reminder::Note(note) => Some(note),
+            Reminder::Note(note) => Some(crate::wake::reminder_text(&note, reason)),
+            Reminder::Line(line) => Some(line),
             Reminder::Absent | Reminder::Unposted(_) => None,
         }
     }
@@ -555,10 +557,15 @@ impl ProgressPolicy {
         *self.coordination.reminder.lock() = Reminder::Note(note.to_owned());
     }
 
+    pub(crate) fn fails_with(&self, line: &str) -> Terminal {
+        *self.coordination.reminder.lock() = Reminder::Line(line.to_owned());
+        Terminal::Failed(line.to_owned())
+    }
+
     pub(crate) fn take_unposted_reminder(&self) -> Option<String> {
         match std::mem::replace(&mut *self.coordination.reminder.lock(), Reminder::Absent) {
             Reminder::Unposted(text) => Some(text),
-            Reminder::Absent | Reminder::Note(_) => None,
+            Reminder::Absent | Reminder::Note(_) | Reminder::Line(_) => None,
         }
     }
 
@@ -1770,10 +1777,7 @@ impl Live {
 
     async fn terminal(mut self, terminal: Terminal) -> Delivery {
         let failure = terminal.failure(&self.liveness.templates);
-        let reminder = failure.and_then(|reason| {
-            let note = self.coordination.take_note()?;
-            Some(crate::wake::reminder_text(&note, &reason))
-        });
+        let reminder = failure.and_then(|reason| self.coordination.take_failure_line(&reason));
         let terminal = match terminal {
             Terminal::Failed(_) | Terminal::Stopped(_) if let Some(text) = &reminder => {
                 Terminal::Failed(text.clone())

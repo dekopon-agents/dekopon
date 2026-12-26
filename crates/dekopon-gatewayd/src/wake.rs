@@ -27,17 +27,17 @@ use crate::{
     message_status::Tracking,
     routes::{BoundRoute, RoutingTable},
     session::TurnParticipation,
-    store::{CheckOutput, CheckState, Durability},
+    store::{CameDue, CheckOutput, CheckState, Durability},
     transport::{InboundMessage, LivenessTarget, MessageId, ReplyTarget, receive_span},
 };
 
 mod delivery;
 pub(crate) mod store;
 
-pub(crate) use crate::store::Owed;
+pub(crate) use crate::store::{Owed, WaitLine};
 pub(crate) use delivery::{
-    Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, JobReport, Replay, TickEnd,
-    TickResult, WakeTurn,
+    Announced, Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, JobReport, Replay,
+    TickEnd, TickResult, WakeTurn,
 };
 pub(crate) use store::{Fired, Resolved, Tick, WakeStore};
 
@@ -312,6 +312,7 @@ impl Anchor {
                 agent: self.agent.clone(),
                 ended: std::time::SystemTime::now(),
                 withdrawn: dekopon_process::CancelSignal::never(),
+                owed: Owed::Turn,
             },
             text,
             job,
@@ -1034,6 +1035,23 @@ fn digest_text(text: &str, maximum: usize, marker: &str) -> String {
 
 pub(crate) fn reminder_text(note: &str, reason: &str) -> String {
     crate::transport::bound_outbound(&format!("Reminder: {note}\n\n{reason}"))
+}
+
+pub(crate) fn late_note(due: Option<CameDue>, now: SystemTime) -> String {
+    let Some(CameDue {
+        at_ms,
+        waited: Some(WaitLine::Owed | WaitLine::Said),
+    }) = due
+    else {
+        return String::new();
+    };
+    let due = SystemTime::UNIX_EPOCH + Duration::from_millis(at_ms);
+    let late = now.duration_since(due).unwrap_or_default();
+    format!(
+        "[gateway: this was due at {} and starts {} late. It waited because your token budget was spent.]\n",
+        humantime::format_rfc3339_seconds(due),
+        humantime::format_duration(Duration::from_secs(late.as_secs()))
+    )
 }
 
 pub(crate) fn fired_text(id: WakeId, note: &str, reason: &str, output: Option<&str>) -> String {

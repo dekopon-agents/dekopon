@@ -653,3 +653,34 @@ async fn busy_and_sealed_subscription_wakes_remain_audited_without_slack_http_ca
         );
     }
 }
+
+#[test]
+fn news_that_joins_a_late_turn_keeps_the_gateways_note_about_the_wait() {
+    use crate::wake::{DeliveryDisposition, WaitLine};
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    store.reoffer_after.set(Duration::ZERO).unwrap();
+    let now = SystemTime::now();
+    follow(&store, subscription_anchor(), now);
+    store.hear(&finished(1, 1), now).unwrap();
+    let (text, ticket) = begun(only(store.take_due(now).unwrap()));
+    assert!(text.starts_with("[gateway: there is news of"), "{text}");
+    let wait = Duration::from_secs(3600);
+    ticket
+        .settle(DeliveryDisposition::OverBudget {
+            until: SystemTime::now() + wait,
+            line: WaitLine::Said,
+        })
+        .unwrap();
+    store.hear(&finished(2, 1), now).unwrap();
+    assert!(store.take_due(now + wait / 2).unwrap().fired.is_empty());
+    let late = only(store.take_due(SystemTime::now() + wait).unwrap());
+    store.hear(&finished(3, 1), now + wait).unwrap();
+    let (text, ticket) = begun(late);
+    assert!(text.starts_with("[gateway: this was due at "), "{text}");
+    for run in ["#1", "#2", "#3"] {
+        assert!(text.contains(run), "{run}: {text}");
+    }
+    ticket.settle(HANDLED).unwrap();
+    assert!(store.take_due(now + wait * 2).unwrap().fired.is_empty());
+}

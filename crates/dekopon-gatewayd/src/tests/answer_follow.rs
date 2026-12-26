@@ -1043,6 +1043,7 @@ async fn only_a_delivered_answer_to_a_persons_tag_starts_a_follow() {
                 ended: SystemTime::now(),
                 withdrawn: CancelSignal::never(),
                 receipt: None,
+                owed: crate::wake::Owed::Turn,
             }),
             ok(),
             false,
