@@ -39,6 +39,9 @@ mod captures;
 #[path = "grammar/failures.rs"]
 mod failures;
 
+#[path = "grammar/live.rs"]
+mod live;
+
 #[path = "grammar/pipe_files.rs"]
 mod pipe_files;
 

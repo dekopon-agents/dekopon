@@ -20,6 +20,8 @@ fn compound_assignments_build_arrays_as_in_bash() {
 fn appends_and_element_writes_edit_arrays_as_in_bash() {
     for script in [
         r#"a=(one two three); i=1; probe args "${a[i]}" "${a[i+1]}" "${a[-1]}" "${#a[i]}""#,
+        r#"a=(p q r); i=1; probe args "${a[ i ]}" "${a[i + 1]}" "${a[$i - 1]}" "${a[i * 2]}" "${#a[5 % 3]}" "${a[7 % ${#a[@]}]}""#,
+        "a=(p q r); probe args \"${a[1\n+ 1]}\" ${a[1 + 1]}",
         r#"a=(); probe args "${a[@]}" "${#a[@]}"; a+=(""); probe args "${a[@]}" "${#a[@]}""#,
         r#"a=([3]=z); a[1]+=v; a[1]+=w; probe args "${a[@]}" "${#a[@]}" "${a[-3]}""#,
         r#"a=(one two); a+=("${a[@]}"); probe args "${a[@]}" "${#a[@]}""#,
