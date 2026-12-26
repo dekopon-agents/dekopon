@@ -597,6 +597,7 @@ async fn check_and_service_boot_report_transport_conflicts_together() {
         "plain",
         false,
     );
+    undeclare_fauxlack(&mut config);
     configure_gateway(&mut config, &["acme".into()]);
     config["transports"].as_array_mut().unwrap().push(
         json!({"name": "acme-chat", "kind": "fauxlack", "server": "acme", "bot": "udekopon"}),

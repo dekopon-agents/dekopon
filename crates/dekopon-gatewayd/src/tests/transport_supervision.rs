@@ -246,9 +246,10 @@ async fn serve_while(
 ) {
     let directory = temporary();
     let mut config = document(directory.path());
-    config["transports"].as_array_mut().unwrap().push(
-        json!({"name":"peer","kind":"local","socketPath":directory.path().join("peer.sock")}),
-    );
+    config["transports"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"peer","kind":"fauxlack","server":"acme","bot":"upeer"}));
     let mut route = config["routes"][0].clone();
     route["transport"] = json!("peer");
     config["routes"].as_array_mut().unwrap().push(route);
