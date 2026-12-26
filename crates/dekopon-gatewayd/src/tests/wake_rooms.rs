@@ -4,8 +4,9 @@ use crate::{
     config::MemoryLevel,
     follow::{FollowHome, FollowTable},
     routes::BoundRoute,
+    store::ConversationKey,
     transport::SlackRoomText,
-    wake::{Anchor, Delivery, WakeStore, store::Schedule},
+    wake::{Anchor, Delivery, Probe, Resolved, Verdict, WakeStore, store::Schedule},
 };
 use dekopon_broker_protocol::RouteKind;
 use std::time::SystemTime;
@@ -70,10 +71,41 @@ struct Room {
     directory: tempfile::TempDir,
     broker: ResolvedBroker,
     models: Arc<ModelScript>,
-    follow: Arc<FollowTable>,
-    store: Option<Arc<WakeStore>>,
-    runner: Arc<SessionRunner>,
+    gateway: Option<Gateway>,
     driver: Arc<RoomDriver>,
+}
+
+struct Gateway {
+    runner: Arc<SessionRunner>,
+    follow: Arc<FollowTable>,
+    store: Arc<WakeStore>,
+}
+
+impl Gateway {
+    fn boots(
+        store: Arc<WakeStore>,
+        broker: &ResolvedBroker,
+        models: &Arc<ModelScript>,
+        directory: &Path,
+    ) -> Self {
+        let now = SystemTime::now();
+        let durable = store.durable_for_test().unwrap();
+        let follows = durable.restore(now).unwrap().follows.into_iter();
+        let follows = follows
+            .map(|(key, row)| (FollowHome::Conversation(key.unwrap()), row))
+            .collect();
+        let follow = FollowTable::restored(Some(Arc::clone(durable)), follows, now);
+        let follow = Arc::new(follow);
+        let journal = directory.join("journal");
+        let runner = journaled_runner(broker.clone(), Arc::new(Arc::clone(models)), &journal);
+        let mut runner = Arc::into_inner(runner).unwrap();
+        runner.follow = Some(Arc::clone(&follow));
+        Self {
+            runner: Arc::new(runner),
+            follow,
+            store,
+        }
+    }
 }
 
 impl Room {
@@ -82,65 +114,55 @@ impl Room {
         who: [&str; N],
         turns: impl IntoIterator<Item = Result<AssistantTurn, InferenceError>>,
     ) -> Self {
+        let who = who.map(|who| mapped(who, "cli-probe.upper"));
+        Self::answered(chat, who.into(), turns).await
+    }
+
+    async fn answered(
+        chat: Chat,
+        broker: Vec<ResponseEnvelope>,
+        turns: impl IntoIterator<Item = Result<AssistantTurn, InferenceError>>,
+    ) -> Self {
         let directory = temporary();
-        let (broker, _) = host_action_responses(
-            directory.path(),
-            who.map(|who| mapped(who, "cli-probe.upper")).into(),
-            FIXTURE_WAKE_ACTIONS,
-        )
-        .await;
+        let (broker, _) =
+            host_action_responses(directory.path(), broker, FIXTURE_WAKE_ACTIONS).await;
         let models = ModelScript::results(turns);
-        let follow = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
         let store = wakes::wake_store(directory.path());
-        let runner = Self::runner(&broker, &models, directory.path(), &follow);
+        let gateway = Gateway::boots(store, &broker, &models, directory.path());
         Self {
             chat,
             route: chat.route(),
             directory,
             broker,
             models,
-            follow,
-            store: Some(store),
-            runner,
+            gateway: Some(gateway),
             driver: Arc::default(),
         }
     }
 
-    fn runner(
-        broker: &ResolvedBroker,
-        models: &Arc<ModelScript>,
-        directory: &Path,
-        follow: &Arc<FollowTable>,
-    ) -> Arc<SessionRunner> {
-        let journal = directory.join("journal");
-        let runner = journaled_runner(broker.clone(), Arc::new(Arc::clone(models)), &journal);
-        let mut runner = Arc::into_inner(runner).unwrap();
-        runner.follow = Some(Arc::clone(follow));
-        Arc::new(runner)
+    fn gateway(&self) -> &Gateway {
+        self.gateway.as_ref().unwrap()
     }
 
     fn store(&self) -> &Arc<WakeStore> {
-        self.store.as_ref().unwrap()
+        &self.gateway().store
     }
 
     fn restart(&mut self) {
         let bounds = self.store().bounds();
-        self.store = None;
-        self.store = Some(wakes::restored_wakes(self.directory.path(), bounds));
-        self.runner = Self::runner(
-            &self.broker,
-            &self.models,
-            self.directory.path(),
-            &self.follow,
-        );
+        self.gateway = None;
+        let directory = self.directory.path();
+        let store = wakes::restored_wakes(directory, bounds);
+        self.gateway = Some(Gateway::boots(store, &self.broker, &self.models, directory));
     }
 
     fn follows(&self) {
-        let key = self
-            .route
-            .follow_key(&self.chat.post("u1", 1, "").conversation);
-        self.follow
-            .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
+        let place = self.chat.post("u1", 2, "").conversation;
+        let transport = self.route.transport.parse().unwrap();
+        let home = FollowHome::Conversation(ConversationKey::of(&transport, &place));
+        self.gateway()
+            .follow
+            .stay_and_write(&self.route.follow_key(&place), home, SystemTime::now())
             .unwrap();
     }
 
@@ -148,12 +170,12 @@ impl Room {
         let key = self
             .route
             .follow_key(&self.chat.post("u1", 1, "").conversation);
-        self.follow.leave(&key).unwrap();
+        self.gateway().follow.leave(&key).unwrap();
     }
 
     fn anchor(&self) -> Anchor {
         let mut post = self.chat.post("u1", 1, "set it");
-        crate::session::join_followed_room(Some(&self.follow), &self.route, &mut post);
+        crate::session::join_followed_room(Some(&self.gateway().follow), &self.route, &mut post);
         Anchor::from_inbound(&post, &self.route).unwrap()
     }
 
@@ -175,7 +197,7 @@ impl Room {
 
     async fn run(&self, message: InboundMessage, ticket: Option<crate::wake::DeliveryTicket>) {
         crate::session::run_session_resolving(
-            Arc::clone(&self.runner),
+            Arc::clone(&self.gateway().runner),
             self.route.clone(),
             message,
             Arc::clone(&self.driver) as Arc<dyn ChatDriver>,
@@ -283,6 +305,119 @@ async fn a_repeating_reminder_leaves_each_firing_in_the_shared_history() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_watch_leaves_what_it_found_in_the_shared_history() {
+    for (chat, restarted, repeats) in SHARED.into_iter().flat_map(|chat| {
+        [(false, false), (true, false), (false, true)]
+            .map(|(restarted, repeats)| (chat, restarted, repeats))
+    }) {
+        let probe = Probe::scripted_for_test("echo ready");
+        let schedule = if repeats {
+            Schedule::Repeat {
+                probe: Some(probe),
+                every_seconds: 60.try_into().unwrap(),
+                first: None,
+            }
+        } else {
+            Schedule::Watch {
+                probe,
+                every: MINUTE,
+                until: 10 * MINUTE,
+            }
+        };
+        let turns = [says("The build passed."), says("Fine.")];
+        let mut room = Room::new(chat, ["alice", "bob"], turns).await;
+        room.follows();
+        room.reminds(room.anchor(), schedule);
+        if restarted {
+            room.restart();
+        }
+        let due = SystemTime::now() + MINUTE;
+        let tick = room.store().take_due(due).unwrap().ticks.remove(0);
+        let found = Verdict::Fire {
+            output: "build b-42 is green".to_owned(),
+        };
+        let Resolved::Fired(found) = tick.resolve(room.store(), found, due).unwrap() else {
+            panic!("a finding fires")
+        };
+        let Delivery { fired, ticket } = *found;
+        room.run(fired.into_inbound(), Some(ticket)).await;
+        room.says("u2", 3, "Which build?").await;
+        room.stands(1, &[(FIRED, 1), ("b-42", 1), ("The build passed.", 1)]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_wake_leaves_nothing_in_the_shared_history_and_a_refused_post_stays() {
+    for (chat, news) in SHARED
+        .into_iter()
+        .flat_map(|chat| [(chat, false), (chat, true)])
+    {
+        let broker = vec![
+            follow_dispatch::denied(),
+            follow_dispatch::denied(),
+            mapped("alice", "cli-probe.upper"),
+        ];
+        let room = Room::answered(chat, broker, [says("Fine.")]).await;
+        room.follows();
+        room.says("u2", 2, "The release is r-7313.").await;
+        if news {
+            let now = SystemTime::now();
+            subscriptions::follow(room.store(), room.anchor(), now);
+            let hear = |id| {
+                let report = subscriptions::finished(id, 1);
+                room.store().hear(&report, now).unwrap();
+            };
+            hear(1);
+            let Delivery { fired, ticket } = room.due(now);
+            let message = fired.into_inbound();
+            hear(2);
+            room.run(message, Some(ticket)).await;
+        } else {
+            room.reminds_once();
+            room.fires().await;
+        }
+        assert!(wakes::stored_wakes(room.store()).is_empty());
+        let removed = "I removed subscription";
+        let told = room.driver.0.lock().last().unwrap().1.clone();
+        assert_eq!(told.starts_with(removed), news, "{chat:?}: {told}");
+        room.says("u1", 3, "What did I miss?").await;
+        room.stands(
+            0,
+            &[
+                ("r-7313", 1),
+                ("gateway: wake", 0),
+                ("call mom", 0),
+                ("say how it went", 0),
+                ("failure", 0),
+            ],
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewed_subscription_learns_that_its_channel_is_private() {
+    let turns = [says("It failed."), says("Did it.")];
+    let mut room = Room::new(Chat::PrivateThread, ["alice", "bob"], turns).await;
+    room.follows();
+    let now = SystemTime::now();
+    let mut unmarked = room.chat.post("u1", 1, "follow it");
+    unmarked.slack_room_text = None;
+    let unmarked = Anchor::from_inbound(&unmarked, &room.route).unwrap();
+    subscriptions::follow(room.store(), unmarked, now);
+    let target = subscriptions::subscription_target("acme/widget", 17);
+    let note = "say how it went".to_owned();
+    room.store()
+        .subscribe(room.anchor(), (target, note), now, 10 * MINUTE)
+        .unwrap();
+    room.restart();
+    let report = subscriptions::finished(1, 1);
+    room.store().hear(&report, now).unwrap();
+    room.fires().await;
+    room.says("u2", 3, "Fix it.").await;
+    room.stands(1, &[("failure", 1), ("It failed.", 1)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_reads_the_history_its_thread_has_when_it_fires() {
     for (restarted, left) in [(false, false), (true, false), (false, true), (true, true)] {
         let turns = [
@@ -362,7 +497,7 @@ async fn a_reminder_that_neither_its_model_nor_its_chat_took_is_saved_once_when_
         room.reminds_once();
         let Delivery { fired, ticket } = room.due(SystemTime::now());
         crate::session::run_session_resolving(
-            Arc::clone(&room.runner),
+            Arc::clone(&room.gateway().runner),
             room.route.clone(),
             fired.into_inbound(),
             Arc::new(Deaf) as Arc<dyn ChatDriver>,

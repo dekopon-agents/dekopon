@@ -48,6 +48,10 @@ pub(super) async fn record_refusal(
     message: &InboundMessage,
     participant: Option<&SessionParticipant>,
 ) {
+    // Nobody posted a wake's words, and its news may be more than the chat may see once its person lost access.
+    if message.message_id.wake_id().is_some() {
+        return;
+    }
     let room = Room {
         key,
         message,

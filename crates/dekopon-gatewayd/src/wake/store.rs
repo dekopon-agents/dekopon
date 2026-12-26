@@ -1141,6 +1141,10 @@ impl WakeStore {
                 }) {
                     let previous_note = std::mem::replace(&mut wake.note, note);
                     wake.next_at = now + expiry;
+                    // An older release stored no mark for a private channel.
+                    if anchor.room.is_recorded() {
+                        wake.anchor.room = anchor.room;
+                    }
                     wake.tell_news(now);
                     return Ok(Subscribed::Again {
                         now: subscription_summary(wake, &target, now),
