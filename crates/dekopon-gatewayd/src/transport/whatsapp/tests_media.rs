@@ -1,5 +1,5 @@
 use super::*;
-use crate::transport::{PostFate, webhook::hmac_sha256};
+use crate::transport::{PostFate, limits::whatsapp::MAX_IMAGE_BYTES, webhook::hmac_sha256};
 use axum::{body::Body, http::HeaderMap, response::IntoResponse as _};
 use dekopon_agent::attachment::GeneratedImage;
 use parking_lot::Mutex;
@@ -422,7 +422,7 @@ async fn media_errors_are_bounded_and_name_the_failed_check() {
 #[tokio::test]
 async fn whatsapp_heif_refuses_wrong_brands_and_oversized_downloads() {
     const AVIF: &[u8] = b"\0\0\0\x14ftypavif\0\0\0\0mif1";
-    let oversized = vec![0; media::MAX_IMAGE_BYTES + 1];
+    let oversized = vec![0; MAX_IMAGE_BYTES + 1];
     for (advertised, body, requests) in [
         (AVIF, AVIF, 2),
         (oversized.as_slice(), HEIC, 1),
@@ -674,7 +674,7 @@ fn encoded_image(bytes: &[u8], encoding: dekopon_broker_protocol::AssetEncoding)
 async fn identity_and_base64_outputs_at_the_decoded_ceiling_upload_identical_bytes() {
     use dekopon_broker_protocol::AssetEncoding;
     let mut bytes = PNG.to_vec();
-    bytes.resize(media::MAX_IMAGE_BYTES, 0);
+    bytes.resize(MAX_IMAGE_BYTES, 0);
     for encoding in [AssetEncoding::Identity, AssetEncoding::Base64] {
         let peer = MediaPeer::new(|_, index| match index {
             0 => json_reply(json!({"id":"987"})),
@@ -834,14 +834,14 @@ async fn oversized_whatsapp_media_names_the_cap_before_any_upload_or_text() {
     use dekopon_agent::attachment::{AttachmentReference, MediaSendRefusal};
     use dekopon_broker_protocol::AssetEncoding;
     let mut bytes = PNG.to_vec();
-    bytes.resize(media::MAX_IMAGE_BYTES + 1, 0);
+    bytes.resize(MAX_IMAGE_BYTES + 1, 0);
     for encoding in [AssetEncoding::Identity, AssetEncoding::Base64] {
         let peer = MediaPeer::new(|_, _| panic!("preflight must send nothing")).await;
         let error = driver(&peer.origin)
             .reply(
                 &target(),
                 OutboundReply::with_images(
-                    "x".repeat(media::MAX_CAPTION_CHARS + 1),
+                    "x".repeat(MAX_CAPTION_CHARS + 1),
                     vec![png(), encoded_image(&bytes, encoding)],
                 ),
             )
@@ -1098,7 +1098,7 @@ async fn a_signed_pdf_document_becomes_one_message_with_one_lazy_asset_and_its_c
 #[tokio::test]
 async fn a_pdf_is_fetched_through_graph_metadata_then_the_trusted_download_once_each() {
     let mut bytes = PDF.to_vec();
-    bytes.resize(media::MAX_IMAGE_BYTES + 1, b' ');
+    bytes.resize(MAX_IMAGE_BYTES + 1, b' ');
     let served = bytes.clone();
     let peer = MediaPeer::new(move |origin, index| match index {
         0 => metadata(origin, "application/pdf", &served),
