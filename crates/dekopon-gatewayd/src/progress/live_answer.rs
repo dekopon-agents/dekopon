@@ -10,7 +10,8 @@ use crate::{
     session::SessionCancellation,
     transport::{
         LivenessTarget, MessageRef, OutboundReply, StreamedText, TransportError,
-        slack::{STREAM_MAX_CHARS, SlackReplier, StreamFailure},
+        limits::slack::STREAM_MAX_CHARS,
+        slack::{SlackReplier, StreamFailure},
     },
 };
 

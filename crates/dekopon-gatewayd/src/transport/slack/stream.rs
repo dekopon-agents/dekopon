@@ -18,9 +18,6 @@ use crate::transport::{
     LivenessTarget, MessageRef, OutboundReply, PostFate, ReplyTarget, TransportError,
 };
 
-// Slack counts every start, append and stop of one stream toward this.
-pub(crate) const STREAM_MAX_CHARS: usize = super::MARKDOWN_MAX_CHARS;
-
 #[derive(Debug)]
 pub(crate) enum StreamFailure {
     Held(Instant),

@@ -43,10 +43,9 @@ use tokio::{
 
 use crate::{
     conversation::ConversationKey,
-    transport::{AssetFetcher, MediaRefusal, deadline::within},
+    transport::{AssetFetcher, MediaRefusal, deadline::within, limits::shared::byte_limit},
 };
 
-pub(crate) const MAX_ASSETS_PER_MESSAGE: usize = 32;
 pub(crate) const VOICE_NOTE_NAME: &str = "voice note";
 pub(crate) const UNNAMED_FILE: &str = "attachment";
 
@@ -1317,28 +1316,6 @@ impl Registered {
 }
 
 const MAX_VIEWED_IMAGE_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
-
-pub(crate) fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
-    let top = mime.split_once('/').map_or(mime, |(top, _)| top).trim();
-    let gateway_media = match source {
-        Some(AssetSourceRef::WhatsApp { .. } | AssetSourceRef::Telegram { .. }) => {
-            top.eq_ignore_ascii_case("audio") || top.eq_ignore_ascii_case("video")
-        }
-        Some(
-            AssetSourceRef::Fauxlack { .. }
-            | AssetSourceRef::Slack { .. }
-            | AssetSourceRef::Discord { .. }
-            | AssetSourceRef::Generated { .. }
-            | AssetSourceRef::Local { .. },
-        )
-        | None => false,
-    };
-    if gateway_media {
-        dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64
-    } else {
-        dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64
-    }
-}
 
 const ASSET_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const ASSET_PLACE_TIMEOUT: Duration = Duration::from_secs(60);

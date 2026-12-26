@@ -4,8 +4,8 @@ use tokio::io::AsyncWriteExt as _;
 
 use super::wire::FileHeader;
 use crate::{
-    asset::{AssetSourceRef, HEAD_BYTES, PendingAsset, byte_limit, media_type},
-    transport::floor_boundary,
+    asset::{AssetSourceRef, HEAD_BYTES, PendingAsset, media_type},
+    transport::{floor_boundary, limits::shared::byte_limit},
 };
 
 const MAX_NAME_BYTES: usize = 128;

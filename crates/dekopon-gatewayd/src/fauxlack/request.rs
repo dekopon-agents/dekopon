@@ -7,12 +7,9 @@ use super::{
     Fauxlack, Server, wire,
     world::{Container, KEPT_BYTES, Person, number},
 };
-use crate::{
-    asset::MAX_ASSETS_PER_MESSAGE,
-    transport::local::{
-        upload::{Upload, UploadError},
-        wire::MAX_TEXT_BYTES,
-    },
+use crate::transport::{
+    limits::{local_and_fauxlack::MAX_TEXT_BYTES, shared::MAX_ASSETS_PER_MESSAGE},
+    local::upload::{Upload, UploadError},
 };
 
 const THREADS_NAMED: usize = 10;

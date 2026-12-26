@@ -24,8 +24,12 @@ use crate::{
         MessageId, MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry,
         ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit,
         TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
-        bound_inbound, credential_client, floor_boundary, jitter_below, receive_span,
-        record_conversation, reserve_for_chunk, retry_after_from_body, split_answer, split_message,
+        bound_inbound, credential_client, floor_boundary, jitter_below,
+        limits::discord::{
+            ATTACHMENTS_PER_REPLY, MAX_ATTACHMENTS, MAX_DESCRIPTION, MAX_MESSAGE_CHARS,
+        },
+        receive_span, record_conversation, reserve_for_chunk, retry_after_from_body, split_answer,
+        split_message,
     },
 };
 
@@ -38,16 +42,13 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const CHANNEL_LOOKUP_BUDGET: Duration = Duration::from_secs(6);
 const MAX_WAITING_MESSAGES: usize = 32;
 const REPLY_MESSAGE_TYPE: u64 = 19;
-const MAX_ATTACHMENTS: usize = 10;
 const MAX_ATTACHMENT_NAME_BYTES: usize = 128;
-const MAX_MESSAGE_CHARS: usize = 2_000;
 const IDENTIFY_INTERVAL: Duration = Duration::from_secs(5);
 const REST_TIMEOUT: Duration = Duration::from_secs(30);
 const LIVENESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(8);
 const MAX_REST_COOLDOWN: Duration = Duration::from_secs(300);
 const MIN_EDIT_INTERVAL: Duration = Duration::from_secs(2);
-const MAX_DESCRIPTION: usize = 4_096;
 const ANSWER_COLOR: u32 = 0xf28c28;
 const LIVE_LINES: usize = 5;
 const LIVE_CHARS: usize = 320;
@@ -1381,8 +1382,7 @@ pub(crate) struct DiscordDriver {
 #[async_trait]
 impl ChatDriver for DiscordDriver {
     fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
-        // Discord refuses an eleventh file on one message (error 30015).
-        dekopon_agent::attachment::AttachmentLimit::new(10, super::HELD_REPLY)
+        dekopon_agent::attachment::AttachmentLimit::new(ATTACHMENTS_PER_REPLY, super::HELD_REPLY)
     }
 
     async fn reply(
