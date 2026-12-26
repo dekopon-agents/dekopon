@@ -28,7 +28,7 @@ use dekopon_model::{
     blocking::BlockingModel,
     codex::CodexClient,
     inference::ModelClient,
-    model::{ChatModel, CompletionOptions, SessionConversation},
+    model::{ChatModel, CompletionOptions, LiveText, SessionConversation},
     openai::OpenAiClient,
 };
 use dekopon_model_token_governor::{Refusal, Retry};
@@ -5194,10 +5194,12 @@ async fn session_turn(
     let threads = runner.shell_threads.clone();
     let model_cancel = cancellation.model_watch();
     let listen_model = route.listen_model.clone();
-    let listen_options = CompletionOptions::default().with_session(
-        route.agent.clone(),
-        session_conversation(&message.conversation),
-    );
+    let listen_options = CompletionOptions::default()
+        .with_live_text(LiveText::Hidden)
+        .with_session(
+            route.agent.clone(),
+            session_conversation(&message.conversation),
+        );
     // Steering interrupts the model watch; like a script, a listening call ends only on a stop.
     let listen_cancel = cancellation.signal().watch();
     let adapter = Arc::clone(&sink);
