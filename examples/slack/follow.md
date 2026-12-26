@@ -1,8 +1,8 @@
-# Authorize follow in Slack
+# Follow in Slack
 
-Use a gateway journal and Slack thread events. Mount the [follow provider](follow-broker.yaml).
-Scope both [Cedar actions](follow.cedar) to the participants, agent and parent channel; a tag that
-opens a thread has the kind `channel`. They bind only the agent: anyone there can stop it.
+Use a journal and Slack thread events. Mount the [follow provider](follow-broker.yaml).
+Scope both [Cedar actions](follow.cedar) to participants, agent and parent channel; a tag opening a
+thread has kind `channel`. Anyone there can stop it.
 
-Answering a tag from someone granted `stay` brings everybody's later messages there to the agent
-for a day, unless it runs `follow leave`.
+Answering someone granted `stay` sends the agent everybody's messages for a day, unless it runs
+`follow leave`.
