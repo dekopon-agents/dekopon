@@ -7063,7 +7063,8 @@ async fn post_failure(
     message: &InboundMessage,
     text: &str,
 ) -> DeliveryDisposition {
-    let posted = post(driver, &message.reply, text).await;
+    let text = message.reply.bound_to_one_message(text);
+    let posted = post(driver, &message.reply, &text).await;
     if posted == Delivery::Delivered {
         reply_delivered(MessageOutcome::Failed);
     }

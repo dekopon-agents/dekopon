@@ -223,6 +223,34 @@ async fn a_wake_that_cannot_go_on_under_another_agent_posts_once_at_the_start() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_long_finding_is_one_message_under_another_agent_and_a_repeats_ending_is_kept() {
+    let ended = "\n\nThis reminder repeated, and has ended because this chat got another agent.";
+    for (repeats, ending) in [(false, "x"), (true, ended)] {
+        let directory = temporary();
+        save(directory.path(), |store| {
+            let schedule = if repeats {
+                posts::every_minute("exit 1")
+            } else {
+                posts::until_ready("exit 1")
+            };
+            posts::found(store, anchor(), schedule, &"x".repeat(4096));
+        });
+        let broker = broker_back(directory.path(), Vec::new());
+        let document = routed_to(directory.path(), "planner");
+        let mut room = restart(directory, document, broker, &ModelScript::forbidden()).await;
+        let serving = room.serve().await;
+        room.until(|| !room.chat.posted().is_empty()).await;
+        let posted = room.chat.posted().remove(0);
+        room.posted_once_and_settled(&[&posted]).await;
+        assert!(posted.len() <= 4096, "{}", posted.len());
+        assert!(posted.starts_with("It answers again.\n\nx"), "{posted}");
+        assert_eq!(posted.matches("truncated by the gateway").count(), 1);
+        assert!(posted.ends_with(ending), "{posted}");
+        serving.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_ending_that_never_reached_the_chat_is_undone_when_its_agent_is_back() {
     let directory = temporary();
     save(directory.path(), |store| {

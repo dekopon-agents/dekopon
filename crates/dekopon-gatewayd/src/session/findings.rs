@@ -12,7 +12,7 @@ pub(super) struct Chat<'a> {
 
 impl Chat<'_> {
     pub(super) async fn post(self, driver: &Arc<dyn ChatDriver>, text: &str) -> Ended {
-        let text = bound_outbound(text);
+        let text = self.message.reply.bound_to_one_message(text);
         let posted = post(driver, &self.message.reply, &text).await;
         let delivery = settled_post(&posted);
         if posted != Delivery::Delivered {
@@ -57,7 +57,7 @@ impl Chat<'_> {
             return;
         };
         let request = attributed_prompt(participant, &message.text);
-        let Some(journal) = runner.journal.clone() else {
+        if runner.journal.is_none() {
             let ConversationSeed {
                 lease, cache_key, ..
             } = runner.conversations.begin_in(
@@ -72,11 +72,11 @@ impl Chat<'_> {
             let turn = ConversationTurn::completed(request, text);
             lease.commit(window, Commit::Owned(turn), &cache_key, Instant::now());
             return;
-        };
+        }
         let cap = slack_history::capture_cap(route);
         let grant = GrantDigest::of(&granted);
         slack_history::append(
-            journal,
+            runner,
             window,
             slack_history::Record {
                 stem: key.journal_stem(),

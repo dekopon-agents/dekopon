@@ -389,6 +389,7 @@ impl Wake {
                 TurnState::Waiting => Some(ListedWake::WaitingItsTurn {
                     id: self.id,
                     note: self.note.clone(),
+                    post: matches!(pending.delivery.owed, Owed::Finding(_)),
                 }),
                 TurnState::Started | TurnState::Cancelled => None,
             },

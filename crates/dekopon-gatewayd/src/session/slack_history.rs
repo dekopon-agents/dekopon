@@ -308,11 +308,7 @@ async fn record_message(
         participant,
         posts,
     } = room;
-    let (Some(journal), Some(window), Some(source)) = (
-        runner.journal.clone(),
-        route.memory.window(),
-        source(message),
-    ) else {
+    let (Some(window), Some(source)) = (route.memory.window(), source(message)) else {
         return;
     };
     let source = RoomMessage {
@@ -350,7 +346,7 @@ async fn record_message(
         captured,
         room_message: Some(source),
     };
-    append(journal, window, record).await;
+    append(runner, window, record).await;
 }
 
 pub(super) struct Record {
@@ -361,7 +357,11 @@ pub(super) struct Record {
     pub(super) room_message: Option<RoomMessage>,
 }
 
-pub(super) async fn append(journal: Arc<Journal>, window: MemoryWindow, record: Record) {
+pub(super) async fn append(runner: &SessionRunner, window: MemoryWindow, record: Record) {
+    let Some(journal) = runner.journal.clone() else {
+        return;
+    };
+    let summaries = runner.summaries.clone();
     enum Failure {
         Recall(journal::RecallFailure),
         Append(journal::AppendError),
@@ -404,6 +404,8 @@ pub(super) async fn append(journal: Arc<Journal>, window: MemoryWindow, record: 
             )
             .map_err(Failure::Append)?
             .ok_or(Failure::Retention)?;
+        // Nothing arrived with this record, so no pending file ends here.
+        crate::memory::generation::maintain(&journal, summaries.as_ref(), &stem, None, 1);
         Ok(())
     })
     .await;

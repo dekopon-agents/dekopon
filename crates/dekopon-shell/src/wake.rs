@@ -16,8 +16,14 @@ use crate::{
 };
 
 macro_rules! checks_watch {
+    ($note:literal) => {
+        concat!(
+            "wake when 'gh pr checks 42 -R owner/repo > /dev/null; s=$?; case $s in 0) echo passed;; 1) echo failed;; 8) exit 1;; *) exit $s;; esac' --every 10m --for 6h ",
+            $note
+        )
+    };
     () => {
-        "wake when 'gh pr checks 42 -R owner/repo > /dev/null; s=$?; case $s in 0) echo passed;; 1) echo failed;; 8) exit 1;; *) exit $s;; esac' --every 10m --for 6h 'Say how the checks on #42 went.'"
+        checks_watch!("'Say how the checks on #42 went.'")
     };
 }
 
@@ -54,7 +60,11 @@ SCRIPT exits 1 to keep waiting and 0 to wake you with what it printed. Any other
 
 NOTE is what you'll be told when you wake. You get one ordinary turn here, with this conversation.
 
---post puts NOTE and what the script printed in this chat as your message, and doesn't wake you, so it costs no turn, e.g. wake every 10m 'Open pull requests changed:' --script 'gh pr list -R owner/repo --json number,title' --post. Use it when that is already the whole message; leave it off when somebody has to think about it. A failed check, or time running out, still wakes you.
+--post puts NOTE and what the script printed in this chat as your message, and doesn't wake you, so it costs no turn. This one posts that line, then passed or failed:
+
+    ", checks_watch!("--post 'The checks on #42 have ended:'"), "
+
+Use it when that is already the whole message; leave it off when somebody has to think about it. A failed check, or time running out, still wakes you.
 
 It suits something that finishes elsewhere: a build, a merge, a site coming back. Waiting costs nothing; the turn it starts costs what a turn costs. Once a reply is sent you do nothing more until someone writes, so \"I'll keep an eye on it\" is only true with a wake behind it. When people here will write again soon anyway, it adds little.");
 
@@ -196,7 +206,11 @@ pub enum WakeList {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ListedWake {
     Ahead(WakeSummary),
-    WaitingItsTurn { id: WakeId, note: String },
+    WaitingItsTurn {
+        id: WakeId,
+        note: String,
+        post: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -564,12 +578,21 @@ fn render_all(wakes: &[ListedWake]) -> String {
         .iter()
         .map(|wake| match wake {
             ListedWake::Ahead(summary) => render(summary),
-            ListedWake::WaitingItsTurn { id, note } => {
-                format!("wake {id}: due now, waiting its turn\nnote: {note}")
-            }
+            ListedWake::WaitingItsTurn { id, note, post } => format!(
+                "wake {id}: due now, waiting its turn\nnote: {note}{}",
+                posts(*post)
+            ),
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+const fn posts(post: bool) -> &'static str {
+    if post {
+        "\nposts what it finds by itself, where it was set"
+    } else {
+        ""
+    }
 }
 
 fn render(summary: &WakeSummary) -> String {
@@ -580,13 +603,6 @@ fn render(summary: &WakeSummary) -> String {
         length(summary.due_in),
         summary.note
     );
-    let posts = |post: bool| {
-        if post {
-            "\nposts what it finds here by itself"
-        } else {
-            ""
-        }
-    };
     match &summary.watch {
         Some(WatchSummary::Bounded {
             every,
@@ -623,7 +639,23 @@ mod tests {
     use clap::{CommandFactory as _, Parser as _};
     use std::collections::BTreeSet;
 
-    use super::{CAPABILITIES, WakeCall};
+    use super::{CAPABILITIES, ListedWake, WakeCall, WakeId, render_all};
+
+    #[test]
+    fn a_wake_waiting_its_turn_says_whether_it_posts_by_itself() {
+        let id = WakeId(7);
+        for (post, told) in [
+            (false, "note: It is up."),
+            (
+                true,
+                "note: It is up.\nposts what it finds by itself, where it was set",
+            ),
+        ] {
+            let note = "It is up.".to_owned();
+            let listed = render_all(&[ListedWake::WaitingItsTurn { id, note, post }]);
+            assert_eq!(listed, format!("wake 7: due now, waiting its turn\n{told}"));
+        }
+    }
 
     #[test]
     fn every_wake_command_acts_under_a_capability_that_offers_the_page() {

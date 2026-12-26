@@ -9,7 +9,7 @@ fn posting(script: &str) -> Probe {
     Probe::scripted_for_test(script).posting(true)
 }
 
-fn until_ready(script: &str) -> Schedule {
+pub(super) fn until_ready(script: &str) -> Schedule {
     Schedule::Watch {
         probe: posting(script),
         every: Duration::from_secs(60),
@@ -67,6 +67,16 @@ fn room(directory: tempfile::TempDir, models: &Arc<ModelScript>) -> Room {
     room
 }
 
+// The chat has a post before its history does, and the wake is settled after both.
+async fn settled(room: &Room) {
+    room.until(|| {
+        wakes::stored_wakes(&room.store)
+            .iter()
+            .all(|wake| wake["pending"].is_null())
+    })
+    .await;
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Home {
     Resident,
@@ -120,6 +130,7 @@ async fn a_finding_is_posted_without_a_turn_and_the_next_turn_has_it_as_the_agen
             room.until(|| room.chat.posted().len() == 2).await;
             room.posted_once_and_settled(&["hello", POSTED]).await;
             assert_eq!(models.requests(), 1, "{home:?}");
+            settled(&room).await;
             let kept = wakes::stored_wakes(&room.store);
             assert_eq!(kept.len(), usize::from(repeats), "{home:?} {kept:?}");
 
@@ -307,6 +318,162 @@ async fn a_finding_too_long_for_a_post_is_cut_and_says_so() {
     assert!(posted.len() <= crate::transport::MAX_OUTBOUND_TEXT_BYTES);
     assert!(!posted.contains('<'));
     serving.stop().await;
+}
+
+fn chats() -> [ReplyTarget; 4] {
+    [
+        ReplyTarget::Telegram {
+            chat_id: 42,
+            reply_to: None,
+            message_thread_id: None,
+        },
+        ReplyTarget::Discord {
+            channel_id: "100".to_owned(),
+            reply_to: None,
+        },
+        ReplyTarget::WhatsApp {
+            recipient: "15550000001".to_owned(),
+        },
+        ReplyTarget::Slack {
+            channel: "d0123abc".to_owned(),
+            thread_ts: None,
+        },
+    ]
+}
+
+fn anchor_replying(reply: ReplyTarget) -> Anchor {
+    let mut asked = wakes::slack_message("hi");
+    asked.transport = "dev".to_owned();
+    asked.reply = reply;
+    Anchor::from_inbound(&asked, &journal_route()).unwrap()
+}
+
+async fn long_finding(reply: ReplyTarget, schedule: fn(&str) -> Schedule) {
+    let directory = temporary();
+    {
+        let acquired = acquire(&directory.path().join("state.sqlite"));
+        let (store, _) = restored(&acquired, SystemTime::now());
+        let anchor = anchor_replying(reply.clone());
+        found(&store, anchor, schedule("exit 1"), &"x".repeat(4096));
+    }
+    let models = ModelScript::new([answer("the site")]);
+    let mut room = room(directory, &models);
+    room.remembers();
+    let serving = room.serve().await;
+    room.until(|| !room.chat.posted().is_empty()).await;
+    let posted = room.chat.posted().remove(0);
+    room.posted_once_and_settled(&[&posted]).await;
+    assert!(posted.starts_with("It answers again.\n\nx"), "{reply:?}");
+    assert!(posted.contains("truncated by the gateway"), "{reply:?}");
+    assert!(posted.len() <= 4096, "{reply:?} {}", posted.len());
+    serving.send(wakes::slack_message("what was that?")).await;
+    room.until(|| room.chat.posted().len() == 2).await;
+    let kept = models.prompt(0);
+    assert!(
+        kept.iter()
+            .any(|(role, text)| role == "assistant" && *text == posted),
+        "{reply:?} {kept:?}"
+    );
+    serving.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finding_over_one_message_is_cut_to_one_and_the_history_has_what_was_posted() {
+    let runs = chats().into_iter().flat_map(|reply| {
+        [until_ready, every_minute].map(|schedule| long_finding(reply.clone(), schedule))
+    });
+    futures_util::future::join_all(runs).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_set_before_a_restart_still_posts_what_it_finds_after_it() {
+    for schedule in [until_ready, every_minute] {
+        let directory = temporary();
+        {
+            let acquired = acquire(&directory.path().join("state.sqlite"));
+            let (store, _) = restored(&acquired, SystemTime::now());
+            let ago = Duration::from_secs(61);
+            set(&store, anchor(), schedule(PRINTS), ago);
+        }
+        let models = ModelScript::forbidden();
+        let mut room = room(directory, &models);
+        let serving = room.serve().await;
+        room.posted_once_and_settled(&[POSTED]).await;
+        assert_eq!(models.requests(), 0);
+        serving.stop().await;
+    }
+}
+
+fn journal_bytes(directory: &Path) -> u64 {
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                journal_bytes(&path)
+            } else {
+                fs::metadata(&path).unwrap().len()
+            }
+        })
+        .sum()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn findings_in_a_quiet_chat_keep_the_journal_within_its_agents_limit() {
+    const CAP: u64 = 8 * 1024;
+    const FINDINGS: usize = 5;
+    for followed in [false, true] {
+        let models = ModelScript::new([answer("the site")]);
+        let mut room = room(temporary(), &models);
+        let mut asked = if followed {
+            room.follows(ConversationKind::GroupDirectMessage, "hi")
+        } else {
+            wakes::slack_message("hi")
+        };
+        asked.transport = "dev".to_owned();
+        asked.addressed = Some(true);
+        room.remembers();
+        let runner = Arc::get_mut(&mut room.runner).unwrap();
+        let journal = Arc::get_mut(runner.journal.as_mut().unwrap()).unwrap();
+        journal.agent_bytes.insert("reviewer".to_owned(), CAP);
+        let anchor = Anchor::from_inbound(&asked, &journal_route()).unwrap();
+        let serving = room.serve().await;
+        let mut posted = Vec::new();
+        for finding in 0..FINDINGS {
+            let printed = format!("{finding}").repeat(3000);
+            let ago = Duration::from_secs(61);
+            let schedule = until_ready(&format!("echo {printed}"));
+            set(&room.store, anchor.clone(), schedule, ago);
+            serving.notice_new_wakes().await;
+            posted.push(format!("It answers again.\n\n{printed}"));
+            let expected: Vec<_> = posted.iter().map(String::as_str).collect();
+            room.posted_once_and_settled(&expected).await;
+            settled(&room).await;
+            let held = journal_bytes(&room.directory.path().join("journal"));
+            assert!((3000..=CAP).contains(&held), "{followed} {finding}: {held}");
+        }
+        asked.message_id = MessageId::Native("1700000000.000009".to_owned());
+        serving.send(asked).await;
+        room.until(|| room.chat.posted().len() == FINDINGS + 1)
+            .await;
+        let prompt = models.prompt(0);
+        let has = |finding: usize| prompt.iter().any(|(_, text)| *text == posted[finding]);
+        assert!(has(FINDINGS - 1) && !has(0), "{followed} {prompt:?}");
+        serving.stop().await;
+    }
+}
+
+#[test]
+fn a_finding_waiting_its_turn_is_listed_as_one_that_posts() {
+    use dekopon_shell::wake::ListedWake;
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    found(&store, anchor(), until_ready("exit 1"), "up");
+    let listed = store.list(anchor().subject(), SystemTime::now());
+    assert!(
+        matches!(listed[..], [ListedWake::WaitingItsTurn { post: true, .. }]),
+        "{listed:?}"
+    );
 }
 
 #[test]

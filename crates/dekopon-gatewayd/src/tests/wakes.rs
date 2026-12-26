@@ -202,22 +202,24 @@ async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_gran
     }
 }
 
-fn checks_example() -> String {
+fn checks_examples() -> [String; 2] {
     let shell = dekopon_shell::Interpreter::new(
         dekopon_process::Limits::default(),
         dekopon_test_support::shell_threads(),
     );
     let help = tokio::task::block_in_place(|| shell.run("wake --help", &NoProviders));
-    help.output
+    let examples: Vec<_> = help
+        .output
         .lines()
-        .find(|line| line.starts_with("    wake when '"))
-        .unwrap()
-        .trim()
-        .to_owned()
+        .filter(|line| line.starts_with("    wake when '"))
+        .map(|line| line.trim().to_owned())
+        .collect();
+    examples.try_into().unwrap()
 }
 
 fn checks_script() -> String {
-    checks_example()
+    let [checks_example, _] = checks_examples();
+    checks_example
         .strip_prefix("wake when '")
         .unwrap()
         .split_once("' --every")
@@ -2549,7 +2551,8 @@ async fn only_a_waiting_first_probe_registers_a_watch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_that_posts_says_so_when_it_is_set_and_listed_and_a_post_with_no_check_is_refused()
 {
-    const POSTS: &str = "\nposts what it finds here by itself\nlast output:\nstill down";
+    const POSTS: &str =
+        "\nposts what it finds by itself, where it was set\nlast output:\nstill down";
     let nowhere = "nothing can be posted from here; leave --post off";
     let down = "'echo still down; exit 1'";
     let watch = format!("wake when {down} --every 5m --for 1h --post 'It is up.'");
@@ -2583,9 +2586,12 @@ async fn a_check_that_posts_says_so_when_it_is_set_and_listed_and_a_post_with_no
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_help_example_reaches_its_first_check_where_the_shortest_interval_is_six_minutes() {
+async fn the_help_examples_reach_their_first_check_where_the_shortest_interval_is_six_minutes() {
+    let [wakes, posts] = checks_examples();
+    assert!(posts.contains(" --post "), "{posts}");
     for (command, feedback) in [
-        (checks_example(), "on its first run"),
+        (wakes, "on its first run"),
+        (posts, "on its first run"),
         (
             "wake when 'exit 1' --every 5m --for 1h report".to_owned(),
             "at most once every 360 seconds",
