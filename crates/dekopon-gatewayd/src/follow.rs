@@ -410,6 +410,12 @@ impl FollowTable {
             .map(|marked| (marked.invitation.0, marked.since))
     }
 
+    pub(crate) fn invited_at(&self, key: &str, invitation: u64, at: SystemTime) -> bool {
+        self.resident.lock().get(key).is_some_and(|entry| {
+            entry.invitation.0 == invitation && entry.marker.at_ms <= millis(at)
+        })
+    }
+
     pub(crate) fn running_invitation(&self, key: String, id: u64) -> Option<RunningInvitation> {
         let resident = self.resident.lock();
         let marked = resident.get(&key).filter(|entry| {

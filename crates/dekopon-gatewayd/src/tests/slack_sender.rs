@@ -749,6 +749,7 @@ async fn a_slow_slack_lookup_cannot_bind_a_message_or_reaction_to_a_new_invitati
                     received_at,
                 ),
                 TransportEvent::Connected { .. }
+                | TransportEvent::SlackCatchup { .. }
                 | TransportEvent::LateForward(_)
                 | TransportEvent::Delivery(..)
                 | TransportEvent::CancelRequested(_)

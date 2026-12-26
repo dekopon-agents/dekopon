@@ -521,6 +521,42 @@ impl DurableStore {
         })
     }
 
+    pub(crate) fn read_meta<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+    ) -> Result<Option<T>, StoreFailed> {
+        self.serving(|connection| {
+            let value: Option<String> = connection
+                .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            value
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|error| StoreError::from(io::Error::from(error)))
+        })
+    }
+
+    pub(crate) fn write_meta<T: serde::Serialize>(
+        &self,
+        name: &str,
+        snapshot: impl FnOnce() -> Option<T>,
+    ) -> Result<(), StoreFailed> {
+        self.serving(|connection| {
+            if let Some(value) = snapshot() {
+                let value = serde_json::to_string(&value)
+                    .map_err(|error| StoreError::from(io::Error::from(error)))?;
+                connection.execute(
+                    "INSERT OR REPLACE INTO meta (name, value) VALUES (?1, ?2)",
+                    params![name, value],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     #[track_caller]
     fn serving<T>(
         &self,

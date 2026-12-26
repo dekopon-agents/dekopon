@@ -13,6 +13,7 @@ const MAX_QUIET: Duration = Duration::from_secs(120);
 #[derive(Clone, Copy)]
 pub(crate) enum Due {
     AtOnce,
+    Catchup,
     WhenQuiet,
 }
 
@@ -20,13 +21,15 @@ impl Due {
     // Only where a line starts a turn at once is its sender told that it was too much.
     fn refusal(self, message: &InboundMessage) -> Option<InputRefusal> {
         match self {
-            Self::AtOnce => message.refusal(),
+            Self::AtOnce | Self::Catchup => message.refusal(),
             Self::WhenQuiet => None,
         }
     }
 
     fn of(message: &InboundMessage) -> Self {
-        if message.is_slack_group_dm() || message.slack_room_text.is_some() {
+        if message.tracking.missed().is_some() {
+            Self::Catchup
+        } else if message.is_slack_group_dm() || message.slack_room_text.is_some() {
             Self::AtOnce
         } else {
             Self::WhenQuiet
@@ -204,6 +207,7 @@ impl Running {
     pub(super) fn overhears(&self, line: &FollowUp) -> bool {
         self.hears_untagged()
             && line.followed()
+            && !line.message.tracking.waits_for_catchup()
             && self.participation == TurnParticipation::of(&line.message)
             && self.matches(&line.message)
             && line
@@ -248,7 +252,11 @@ impl Mailbox {
     }
 
     pub(super) fn spent(&self) -> bool {
-        self.active.is_empty() && !self.line.iter().any(FollowUp::untagged)
+        self.active.is_empty()
+            && !self.line.iter().any(|entry| {
+                entry.untagged()
+                    || (entry.plan.starts().is_some() && entry.message.tracking.line().is_some())
+            })
     }
 
     fn awaited(&self) -> bool {
@@ -320,7 +328,7 @@ impl Mailbox {
     fn keep_undecided(&mut self, route: &BoundRoute, mut message: InboundMessage, due: Due) {
         let admitted_at = tokio::time::Instant::now();
         let due = match due {
-            Due::AtOnce => admitted_at,
+            Due::AtOnce | Due::Catchup => admitted_at,
             Due::WhenQuiet => self.quiet_until(&message.conversation, admitted_at),
         };
         self.make_room_for_untagged();
@@ -354,12 +362,14 @@ impl Mailbox {
     ) -> Option<usize> {
         let first = self.line.iter().find(|queued| {
             queued.followed()
+                && !queued.message.tracking.waits_for_catchup()
                 && queued.due <= now
                 && !self.blocks(&queued.route, &queued.message)
                 && !excluded(queued)
         })?;
         self.line.iter().rposition(|queued| {
             queued.followed()
+                && !queued.message.tracking.waits_for_catchup()
                 && queued.due <= now
                 && same_conversation(&queued.message.conversation, &first.message.conversation)
         })
@@ -421,7 +431,10 @@ impl Mailbox {
             let by = turn.introduction(&entry).filter(|_| before);
             rides_with_heard = by.is_some();
             match by {
-                Some(by) => taken.push(Line { entry, by }),
+                Some(by) => {
+                    entry.message.tracking.taken();
+                    taken.push(Line { entry, by });
+                }
                 None => line.push_back(entry),
             }
         }
@@ -479,7 +492,9 @@ impl Floor {
     ) -> Step {
         if line.due > now {
             Step::At(line.due)
-        } else if mailbox.blocks(&line.route, &line.message) {
+        } else if line.message.tracking.waits_for_catchup()
+            || mailbox.blocks(&line.route, &line.message)
+        {
             Step::Behind
         } else if free && !self.line.excludes(key, &line.route, &line.message) {
             Step::Start
@@ -556,7 +571,7 @@ impl SessionGate {
         // Slack can take a while to say what kind of room a line is from, so the room's follow may
         // have begun after somebody wrote it.
         let written_before = match due {
-            Due::AtOnce => table
+            Due::AtOnce | Due::Catchup => table
                 .invited(&follow)
                 .is_some_and(|(_, since)| message.received_at < since),
             Due::WhenQuiet => false,
@@ -569,6 +584,9 @@ impl SessionGate {
             if let Some(why) = due.refusal(&message) {
                 message.message_id = MessageId::Native(id);
                 return Hearing::Refused(Box::new(message), why);
+            }
+            if let Some(line) = message.tracking.line() {
+                line.arrive(true);
             }
             // After a `follow stay` in mid-turn, what was said before it still waits for the turn's
             // end, and a later line mustn't overtake it.
@@ -595,6 +613,9 @@ impl SessionGate {
             && let Some(Holder::Session(mailbox)) = floor.holders.get_mut(&key)
             && mailbox.awaited()
         {
+            if let Some(line) = message.tracking.line() {
+                line.arrive(true);
+            }
             message.message_id = MessageId::Untagged(id);
             mailbox.keep_undecided(route, message, due);
             return Hearing::Undecided;
@@ -733,6 +754,7 @@ impl SessionGate {
                 .iter()
                 .map(|line| {
                     line.followed()
+                        && !line.message.tracking.waits_for_catchup()
                         && line.due <= now
                         && !mailbox.blocks(&line.route, &line.message)
                         && mailbox.gives_up_at(line) <= now
@@ -802,6 +824,7 @@ pub(super) struct RoomText {
 
 pub(super) struct Heard {
     pub(super) text: String,
+    pub(super) missed: Option<SystemTime>,
     pub(super) room: Option<RoomText>,
 }
 
@@ -826,11 +849,19 @@ impl Listening {
     }
 
     pub(super) async fn drain(&self, mode: DrainMode) -> Taken {
-        self.introduced(Lines::WithTheStep, |mailbox| {
-            mailbox.take(&self.cancellation, mode)
-        })
-        .await
-        .unwrap_or(Taken::Sealed(Seal::Stopped))
+        let taken = self
+            .introduced(Lines::WithTheStep, |mailbox| {
+                mailbox.take(&self.cancellation, mode)
+            })
+            .await
+            .unwrap_or(Taken::Sealed(Seal::Stopped));
+        match taken.checkpoint().await {
+            Ok(()) => taken,
+            Err(crate::store::StoreFailed) => {
+                self.cancellation.cancel(CancelSource::Operator);
+                Taken::Sealed(Seal::Stopped)
+            }
+        }
     }
 
     pub(super) async fn before_the_lead(
@@ -844,6 +875,14 @@ impl Listening {
             })
             .await
             .unwrap_or_default();
+        if let Some(line) = lines
+            .iter()
+            .find_map(|line| line.entry.message.tracking.line())
+            && let Err(crate::store::StoreFailed) = line.checkpoint().await
+        {
+            self.cancellation.cancel(CancelSource::Operator);
+            return Vec::new();
+        }
         let mut heard = Vec::new();
         for line in lines {
             if let Some((text, mut own)) = self.hear(line, &message.tracking) {
@@ -918,8 +957,10 @@ impl Listening {
                 text,
                 with_preview,
             });
+        let missed = message.tracking.missed();
+        let text = message.tracking.time_line(text);
         tracking.absorb(message.tracking);
-        Some((Heard { text, room }, receipts))
+        Some((Heard { text, room, missed }, receipts))
     }
 
     fn still_follows(&self, line: &FollowUp) -> bool {

@@ -554,6 +554,12 @@ pub(crate) enum TransportEvent {
         identity: TransportIdentity,
     },
     Message(Box<InboundMessage>),
+    SlackCatchup {
+        transport: String,
+        chat: slack::marks::ChatKey,
+        opened: tokio::time::Instant,
+        lines: Vec<InboundMessage>,
+    },
     LateForward(Box<InboundMessage>),
     Delivery(Box<InboundMessage>, github::AdmissionTicket),
     CancelRequested(CancelRequest),

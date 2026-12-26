@@ -646,7 +646,19 @@ impl Mailbox {
             .message
             .receive_span
             .in_scope(|| record_admission(&entry.message, label.label(), depth + 1, None));
-        self.line.push_back(entry);
+        let older = entry.message.tracking.missed().and_then(|_| {
+            let stamp = entry.message.message_id.native_id()?;
+            self.line.iter().position(|waiting| {
+                same_conversation(&waiting.message.conversation, &entry.message.conversation)
+                    && waiting.message.tracking.line().is_some()
+                    && waiting
+                        .message
+                        .message_id
+                        .native_id()
+                        .is_some_and(|id| id > stamp)
+            })
+        });
+        self.line.insert(older.unwrap_or(self.line.len()), entry);
         if steered {
             Admit::Steered
         } else {
@@ -752,12 +764,14 @@ impl Mailbox {
                     && let Some(by) = turn.introduction(&entry)
                 {
                     rides_with_heard = true;
+                    entry.message.tracking.taken();
                     taken.push(Queued::Untagged(Box::new(overheard::Line { entry, by })));
                 } else {
                     self.line.push_back(entry);
                 }
                 continue;
             }
+            entry.message.tracking.taken();
             let deliveries = std::mem::take(&mut entry.receipts.deliveries);
             entry.receipts.finish(MessageOutcome::Steered);
             if entry.plan.post() {
@@ -893,6 +907,16 @@ impl Queued {
     }
 }
 
+impl Queued {
+    fn slack_mark(&self) -> Option<Arc<crate::transport::slack::marks::Line>> {
+        match self {
+            Self::Request(message) => message.tracking.line(),
+            Self::Untagged(line) => line.entry.message.tracking.line(),
+            Self::Notice(..) | Self::Enrichment(..) | Self::Speech(_) | Self::Mail => None,
+        }
+    }
+}
+
 fn turn_ids(message: &InboundMessage) -> VecDeque<TurnId> {
     message
         .message_id
@@ -961,7 +985,7 @@ impl Running {
                 };
             }
             with_post = false;
-            if part.undecided() {
+            if part.undecided() || part.message.tracking.waits_for_catchup() {
                 return Selection::Wait;
             }
             let native = self.matches(&part.message);
@@ -1146,6 +1170,17 @@ pub(crate) enum Taken {
     Sealed(Seal),
 }
 
+impl Taken {
+    async fn checkpoint(&self) -> Result<(), crate::store::StoreFailed> {
+        if let Self::Steers(steers) = self
+            && let Some(line) = steers.iter().find_map(Queued::slack_mark)
+        {
+            line.checkpoint().await?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct StopOutcome {
     pub running: CancelOutcome,
     pub cancelled: BTreeSet<String>,
@@ -1315,6 +1350,34 @@ impl SessionGate {
         line.serve(holders, &self.permits);
     }
 
+    pub(crate) fn ready_after_catchup(
+        &self,
+        transport: &str,
+        chat: &crate::transport::slack::marks::ChatKey,
+    ) -> Vec<AdmissionKey> {
+        let mut floor = self.in_flight.lock();
+        let Floor { holders, line } = &mut *floor;
+        line.serve(holders, &self.permits);
+        holders
+            .iter()
+            .filter_map(|(key, holder)| match holder {
+                Holder::Session(mailbox)
+                    if key.0 == transport
+                        && mailbox.line.iter().any(|entry| {
+                            entry
+                                .message
+                                .tracking
+                                .line()
+                                .is_some_and(|line| line.in_chat(chat))
+                        }) =>
+                {
+                    Some(key.clone())
+                }
+                Holder::Session(_) | Holder::Probe => None,
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn has_session(&self, message: &InboundMessage) -> bool {
         match self.in_flight.lock().holders.get(&admission_key(message)) {
@@ -1391,11 +1454,15 @@ impl SessionGate {
         // The store offers a delivery with a ticket again, so it never also waits in line.
         let offered_again = !receipts.deliveries.is_empty();
         let untagged = Attendance::of(&message) == Attendance::Followed;
+        let deferring = message.tracking.waits_for_catchup();
+        let quiet_batch = matches!(due, Due::Catchup);
         let due = match due {
-            Due::AtOnce => admitted_at,
+            Due::AtOnce | Due::Catchup => admitted_at,
             Due::WhenQuiet => mailbox.quiet_until(&message.conversation, admitted_at),
         };
-        let place = if due > admitted_at
+        let place = if deferring
+            || quiet_batch
+            || due > admitted_at
             || blocked
             || line.excludes(&key, route, &message)
             || mailbox.waiting(&message) != 0
@@ -1417,7 +1484,7 @@ impl SessionGate {
                 admitted_at,
                 due,
             };
-            if untagged {
+            if deferring || untagged {
                 line.changed.notify_one();
                 return mailbox.enqueue(entry);
             }
@@ -1456,6 +1523,7 @@ impl SessionGate {
             return Admit::Queued;
         };
         plan.open(&mut message);
+        message.tracking.taken();
         let admission = self.start(mailbox, key, admitted_at, running);
         Admit::Admitted(admission, message, receipts)
     }
@@ -1960,7 +2028,11 @@ impl SessionGate {
                 }
                 None => line.holds(key, &queued.message),
             };
-            if elsewhere || queued.untagged() || queued.plan.starts().is_none() {
+            if elsewhere
+                || queued.untagged()
+                || queued.plan.starts().is_none()
+                || queued.message.tracking.waits_for_catchup()
+            {
                 index += 1;
                 continue;
             }
@@ -2105,6 +2177,7 @@ impl SessionGate {
             rider.plan.lands = Lands::RidesWith(running.lead.clone());
         }
         next.plan.open(&mut next.message);
+        next.message.tracking.taken();
         next.route = route;
         let admission = self.start(mailbox, key.clone(), next.admitted_at, running);
         Some(Next::Turn(Box::new(ResolvedFollowUp {
@@ -2728,7 +2801,7 @@ pub(crate) fn run_session_serving(
     run_turns(runner, driver, ready, resolve)
 }
 
-pub(crate) fn run_untagged(
+pub(crate) fn run_ready(
     runner: Arc<SessionRunner>,
     (key, now): (AdmissionKey, tokio::time::Instant),
     driver: Arc<dyn ChatDriver>,
@@ -2906,6 +2979,9 @@ async fn turn_away(
 ) {
     let mut told = false;
     for (message, mut receipts) in entries {
+        if why == Unserved::Shutdown && message.tracking.leave_for_readback() {
+            continue;
+        }
         let notice = crate::jobs::Notice::of(&message);
         if let Some(notice) = &notice {
             notice.record(runner.jobs.unheard());
@@ -3145,6 +3221,9 @@ async fn run_admitted(
     mut receipts: Dispositions,
     (admission, serving, sign): (SessionAdmission, &Serving, Option<WaitingSign>),
 ) -> SessionAdmission {
+    if let Err(crate::store::StoreFailed) = message.tracking.checkpoint().await {
+        return admission;
+    }
     if matches!(message.message_id, MessageId::Github(_))
         || message.trigger_instructions.is_some()
         || crate::wake::space_wake(&message)
@@ -3402,6 +3481,7 @@ struct SessionSteers {
     listing: asset::Listing,
     delivery_notice: Option<String>,
     stop_notice: Option<String>,
+    catchup_note: std::sync::atomic::AtomicBool,
     participant: Option<SessionParticipant>,
     participants: Option<participants::Drain>,
     mail: Option<mail::TurnMail>,
@@ -3503,6 +3583,20 @@ impl SessionSteers {
     ) -> Vec<Shown> {
         let mut shown = Vec::new();
         for entry in steers {
+            let missed = match &entry {
+                participants::Authorized::Request { message, .. } => message.tracking.missed(),
+                participants::Authorized::Untagged(line) => line.entry.message.tracking.missed(),
+                participants::Authorized::Preview(..)
+                | participants::Authorized::Speech(_)
+                | participants::Authorized::Notice(..)
+                | participants::Authorized::Mail => None,
+            };
+            if let Some(opened) = missed
+                && !self.catchup_note.swap(true, Ordering::Relaxed)
+            {
+                self.raw_texts.lock().push(TakenSteer::Notice);
+                shown.push(Shown::new(crate::transport::slack::marks::note(opened)));
+            }
             match entry {
                 participants::Authorized::Request {
                     message,
@@ -3604,14 +3698,14 @@ impl SessionSteers {
             | MessageId::Wake { .. } => String::new(),
         };
         let optional = answer_is_optional(&steer);
+        let words = steer.tracking.time_line(steer.text.clone());
         self.tracking.absorb(steer.tracking);
         let seconds = steer
             .received_at
             .saturating_duration_since(self.received_at)
             .as_secs();
         let text = bound_inbound(&format!(
-            "[gateway: {post}sent while you were working, +{seconds}s]\n{}",
-            steer.text
+            "[gateway: {post}sent while you were working, +{seconds}s]\n{words}"
         ));
         let registered =
             self.store
@@ -4720,12 +4814,19 @@ async fn session_turn(
         );
     }
     let mut opening_previews = slack_history::Previews::for_post(message, &text);
-    let (mut earlier, before): (Vec<_>, Vec<_>) = listening
-        .before_the_lead(message, receipts)
-        .await
+    let heard = listening.before_the_lead(message, receipts).await;
+    let missed = message
+        .tracking
+        .missed()
+        .or_else(|| heard.iter().find_map(|heard| heard.missed));
+    let (mut earlier, before): (Vec<_>, Vec<_>) = heard
         .into_iter()
         .map(|heard| (heard.text, heard.room))
         .unzip();
+    let text = message.tracking.time_line(text);
+    if let Some(opened) = missed {
+        earlier.insert(0, crate::transport::slack::marks::note(opened));
+    }
     let room_posts = slack_history::Posts {
         before_the_lead: before
             .iter()
@@ -4758,6 +4859,7 @@ async fn session_turn(
         listing,
         delivery_notice,
         stop_notice,
+        catchup_note: std::sync::atomic::AtomicBool::new(missed.is_some()),
         participant: participant.clone(),
         participants: participant_drain,
         mail,
