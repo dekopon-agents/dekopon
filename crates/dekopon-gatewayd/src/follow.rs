@@ -111,6 +111,7 @@ struct Marked {
 impl Marked {
     fn continues(&mut self, earlier: &Self) {
         self.invitation = earlier.invitation;
+        self.marker.at_ms = earlier.marker.at_ms;
         self.since = earlier.since;
         self.cancel.clone_from(&earlier.cancel);
         self.signal.clone_from(&earlier.signal);
@@ -410,6 +411,12 @@ impl FollowTable {
             .map(|marked| (marked.invitation.0, marked.since))
     }
 
+    pub(crate) fn invited_at(&self, key: &str, invitation: u64, at: SystemTime) -> bool {
+        self.resident.lock().get(key).is_some_and(|entry| {
+            entry.invitation.0 == invitation && entry.marker.at_ms <= millis(at)
+        })
+    }
+
     pub(crate) fn running_invitation(&self, key: String, id: u64) -> Option<RunningInvitation> {
         let resident = self.resident.lock();
         let marked = resident.get(&key).filter(|entry| {
@@ -503,6 +510,8 @@ impl FollowTable {
         }
         if let Some(since) = by.since() {
             marked.since = marked.since.min(since);
+            let invited = now.checked_sub(since.elapsed()).unwrap_or(UNIX_EPOCH);
+            marked.marker.at_ms = marked.marker.at_ms.min(millis(invited));
         }
         resident.insert(key.to_owned(), marked.clone());
         Ok(PendingFollow {

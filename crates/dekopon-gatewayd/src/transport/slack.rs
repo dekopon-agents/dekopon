@@ -1,7 +1,9 @@
 mod call;
 pub(crate) mod card;
 mod cell;
+pub(crate) mod marks;
 mod message;
+mod missed;
 pub(crate) mod plan;
 pub(crate) mod question;
 mod reactions;
@@ -122,6 +124,7 @@ struct Receipt {
 struct Observation {
     received_at: tokio::time::Instant,
     invitations: Arc<[u64]>,
+    catchup: Option<SystemTime>,
 }
 
 struct Socket {
@@ -140,6 +143,8 @@ pub(crate) struct SlackTransport {
     http: reqwest::Client,
     replier: Arc<SlackReplier>,
     socket: Option<Socket>,
+    look: Option<missed::Look>,
+    mark_flush: Option<BoxFuture<'static, ()>>,
     identity: TransportIdentity,
     team_id: Option<String>,
     seen: SeenIds,
@@ -173,6 +178,7 @@ impl SlackTransport {
             app_token: Redacted::new(app_token),
             http: http.clone(),
             replier: Arc::new(SlackReplier {
+                marks: Arc::new(marks::Marks::new(&name)),
                 name,
                 endpoint,
                 bot_token: Redacted::new(bot_token),
@@ -200,6 +206,8 @@ impl SlackTransport {
                 reader_stops: stop_reader,
             }),
             socket: None,
+            look: None,
+            mark_flush: None,
             identity: TransportIdentity::default(),
             team_id: None,
             seen: SeenIds::new(DEDUP_CAPACITY),
@@ -265,6 +273,15 @@ impl SlackTransport {
             }
         };
         self.socket = Some(socket);
+        let opened = (SystemTime::now(), tokio::time::Instant::now());
+        let team = self.team_id.as_deref().ok_or(TransportError::Response)?;
+        let saved = self.replier.marks.snapshot_for_look(team, opened);
+        self.look = Some(missed::Look::open(
+            self.look.take(),
+            saved,
+            opened,
+            &self.name,
+        ));
         Ok(())
     }
 
@@ -273,6 +290,24 @@ impl SlackTransport {
         let socket = self.socket.as_mut().ok_or(TransportError::Closed)?;
         let frame = tokio::select! {
             biased;
+            released = async {
+                match &mut self.look {
+                    Some(look) => look.next(&self.replier).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                self.release_look(released).await?;
+                return Ok(());
+            }
+            () = self.replier.marks.changes(), if self.mark_flush.is_none() => {
+                let slack = Arc::clone(&self.replier);
+                self.mark_flush = Some(Box::pin(async move { slack.checkpoint_marks().await }));
+                return Ok(());
+            }
+            Some(()) = futures_util::future::OptionFuture::from(self.mark_flush.as_mut()) => {
+                self.mark_flush = None;
+                return Ok(());
+            }
             Some(stop) = self.reader_stops.recv() => {
                 let request = self.reader_stopped(&stop)?;
                 self.pending.push_back(TransportEvent::CancelRequested(request));
@@ -466,6 +501,7 @@ impl SlackTransport {
         let observation = Observation {
             received_at: tokio::time::Instant::now(),
             invitations,
+            catchup: None,
         };
         self.receipts.insert(
             key,
@@ -488,6 +524,7 @@ impl SlackTransport {
                 .map_or_else(Arc::default, |table| {
                     table.active_invitations(SystemTime::now())
                 }),
+            catchup: None,
         });
         self.accept_observed(frame, received, observed).await
     }
@@ -502,6 +539,7 @@ impl SlackTransport {
         let observed = Some(Observation {
             received_at: tokio::time::Instant::now(),
             invitations: Arc::default(),
+            catchup: None,
         });
         self.routable_observed(team, event, received, observed)
             .await
@@ -553,12 +591,65 @@ impl SlackTransport {
                     {
                         received.record("message.id", message.message_id.to_string().as_str());
                         self.remember_for_late_forward(&team, event, &message);
-                        self.pending
-                            .push_back(TransportEvent::Message(Box::new(message)));
+                        let result = match &mut self.look {
+                            Some(look) => look.hold(message),
+                            None => Err(Box::new(message)),
+                        };
+                        if let Err(message) = result {
+                            self.pending.push_back(TransportEvent::Message(message));
+                        }
                     }
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn release_look(&mut self, released: missed::Released) -> Result<(), TransportError> {
+        let team = self.team_id.clone().ok_or(TransportError::Response)?;
+        let missed::Released {
+            chat,
+            kind,
+            rows,
+            mut live,
+            opened,
+        } = released;
+        for mut row in rows {
+            row["channel"] = json!(chat.channel);
+            row["channel_type"] = json!(kind.channel_type());
+            let received = receive_span(ChatTransportKind::Slack);
+            let observed = Some(Observation {
+                received_at: opened.1,
+                invitations: Arc::default(),
+                catchup: Some(opened.0),
+            });
+            match self
+                .routable_observed(&team, &row, &received, observed)
+                .instrument(received.clone())
+                .await
+            {
+                Ok(Some(message)) => {
+                    received.record("message.id", message.message_id.native_id());
+                    live.push(message);
+                }
+                Ok(None) => {}
+                Err(error) => dekopon_core::warn_event!(
+                    event: "gateway_slack_catchup_row_ignored",
+                    class: error.category(),
+                    error: &error,
+                    transport = %self.name,
+                    channel = %chat.channel,
+                ),
+            }
+        }
+
+        live.sort_by(|a, b| a.message_id.native_id().cmp(&b.message_id.native_id()));
+        self.pending.push_back(TransportEvent::SlackCatchup {
+            transport: self.name.clone(),
+            chat,
+            opened: opened.1,
+            lines: live,
+        });
         Ok(())
     }
 
@@ -705,6 +796,9 @@ impl SlackTransport {
         // the authoritative app_mention event arrives.
         let explicitly_addressed = event["type"].as_str() == Some("app_mention")
             || self.identity.is_addressed(&bound_inbound(top_text));
+        if self.replier.marks.covered(channel, &root_ts, ts) {
+            return Ok(None);
+        }
         let mention_ts = explicitly_addressed.then_some(ts);
         let Some(posted_in) = self
             .channel_kind(team, channel, event, received, mention_ts)
@@ -753,8 +847,10 @@ impl SlackTransport {
         });
         let projection = project_message(event, top_text);
         // Use the original receipt so a redelivered stop cannot cancel newer work.
-        let received_at = follow_route
-            .and(observed.as_ref())
+        let catchup = observed.as_ref().and_then(|first| first.catchup);
+        let received_at = observed
+            .as_ref()
+            .filter(|_| follow_route.is_some() || catchup.is_some())
             .map_or_else(tokio::time::Instant::now, |first| first.received_at);
         let mut addressed = explicitly_addressed;
         let bot = self.identity.user_id.as_deref();
@@ -822,6 +918,13 @@ impl SlackTransport {
         // The conversation key is minted once and carried rather than re-derived, since a Stop
         // button spelling it a second way would name no session at all.
         let conversation_id = conversation.key();
+        let tracking = crate::message_status::Tracking::default();
+        if let Some(opened) = catchup {
+            tracking.missed_at(opened);
+        }
+        if let Some(line) = self.replier.marks.line(channel, posted_in, &root_ts, ts) {
+            tracking.slack_line(line);
+        }
         Ok(Some(InboundMessage {
             trigger_instructions: trigger_instructions.map(SlackTrigger::Message),
             transport: self.name.clone(),
@@ -860,7 +963,7 @@ impl SlackTransport {
             receive_span: received.clone(),
             received_at,
             arrival: observed.and_then(|first| arrival(ts, first.received_at)),
-            tracking: Default::default(),
+            tracking,
             asset_overflow: projection.asset_overflow,
             input_refusal: None,
         }))
@@ -959,9 +1062,16 @@ impl SlackTransport {
         });
         match queued {
             Some(message) => message.absorb(late),
-            None => self
-                .pending
-                .push_back(TransportEvent::LateForward(Box::new(late))),
+            None => {
+                let late = match &mut self.look {
+                    Some(look) => match look.enrich(late) {
+                        Ok(()) => return,
+                        Err(late) => late,
+                    },
+                    None => Box::new(late),
+                };
+                self.pending.push_back(TransportEvent::LateForward(late));
+            }
         }
     }
 
@@ -995,7 +1105,7 @@ impl SlackTransport {
     }
 
     async fn lookup_channel_kind(
-        &self,
+        &mut self,
         channel: &str,
     ) -> Result<SlackChannelKind, ChannelKindLookupError> {
         if channel.is_empty() || !channel.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
@@ -1165,7 +1275,7 @@ impl ChannelKindLookupError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 enum SlackChannelKind {
     Im,
     Mpim,
@@ -1174,6 +1284,15 @@ enum SlackChannelKind {
 }
 
 impl SlackChannelKind {
+    fn channel_type(self) -> &'static str {
+        match self {
+            Self::Im => "im",
+            Self::Mpim => "mpim",
+            Self::Channel => "channel",
+            Self::PrivateChannel => "group",
+        }
+    }
+
     fn of_channel_type(value: &str) -> Option<Self> {
         match value {
             "im" => Some(Self::Im),
@@ -1304,6 +1423,7 @@ impl ChatTransport for SlackTransport {
 }
 
 pub(crate) struct SlackReplier {
+    marks: Arc<marks::Marks>,
     name: String,
     endpoint: String,
     bot_token: Redacted<String>,
@@ -1866,6 +1986,29 @@ fn delimiter_columns(line: &str) -> Option<Vec<Align>> {
         });
     }
     Some(columns)
+}
+
+impl SlackReplier {
+    pub(crate) async fn restore_marks(
+        &self,
+        store: Arc<crate::store::DurableStore>,
+    ) -> Result<(), crate::store::StoreFailed> {
+        self.marks.restore(store).await
+    }
+
+    pub(crate) fn holds_live_for_catchup(&self) -> bool {
+        self.marks.holds_live()
+    }
+
+    pub(crate) fn open_caught_up_chat(&self, chat: &marks::ChatKey, opened: tokio::time::Instant) {
+        self.marks.open_chat(chat, opened);
+    }
+
+    pub(crate) async fn checkpoint_marks(&self) {
+        match self.marks.checkpoint().await {
+            Ok(()) | Err(crate::store::StoreFailed) => {}
+        }
+    }
 }
 
 #[async_trait]
@@ -4686,6 +4829,7 @@ mod driver_tests {
 
     fn replier_with(endpoint: &str, experience: SlackExperience) -> SlackReplier {
         SlackReplier {
+            marks: Arc::new(super::marks::Marks::new("slack")),
             name: "scientist-slack".to_owned(),
             endpoint: endpoint.to_owned(),
             bot_token: Redacted::new("xoxb-test-bot-token".to_owned()),

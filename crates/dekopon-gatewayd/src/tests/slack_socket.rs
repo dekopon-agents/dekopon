@@ -374,6 +374,11 @@ async fn a_disconnected_or_silent_slack_socket_is_replaced_by_a_fresh_one() {
         let mut transport =
             crate::transport::recovery::RecoveringTransport::new(Box::new(transport));
         transport.connect().await.expect("slack transport connects");
+        let connection = tokio::time::timeout(Duration::from_secs(10), transport.next())
+            .await
+            .expect("Slack reconnects")
+            .expect("Slack announces the connection");
+        assert!(matches!(connection, TransportEvent::Connected { .. }));
 
         let message = expect_message(
             tokio::time::timeout(Duration::from_secs(10), transport.next())

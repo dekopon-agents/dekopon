@@ -154,7 +154,7 @@ impl<'a> Reaction<'a> {
 }
 
 impl SlackTransport {
-    pub(super) async fn human_reactor(&self, user: &str) -> bool {
+    pub(super) async fn human_reactor(&mut self, user: &str) -> bool {
         let reactor = match self.replier.lookup("users.info", &[("user", user)]).await {
             Ok(body) => body,
             Err(error) => {

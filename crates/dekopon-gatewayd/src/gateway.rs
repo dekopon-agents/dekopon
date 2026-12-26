@@ -503,6 +503,18 @@ fn unrouted(message: InboundMessage, addressed: bool) {
     message.tracking.finished(MessageOutcome::Unrouted);
 }
 
+fn catchup_stop(message: &InboundMessage) -> CancelRequest {
+    let mut request = CancelRequest::of(message);
+    if message.opens_slack_thread() && message.conversation.kind == ConversationKind::DirectMessage
+    {
+        request.place = StopPlace::DirectMessages {
+            container: message.conversation.container.clone(),
+            id: message.conversation.id.clone(),
+        };
+    }
+    request
+}
+
 impl Gateway {
     #[cfg(test)]
     pub(crate) fn new(
@@ -822,6 +834,10 @@ impl Gateway {
                                 self.dispatch(&mut sessions, *message);
                             });
                         }
+                        TransportEvent::SlackCatchup { transport, chat, opened, lines } => {
+                            self.dispatch_catchup(&mut sessions, lines);
+                            self.open_caught_up_chat(&mut sessions, &transport, &chat, opened);
+                        }
                         TransportEvent::LateForward(late) => {
                             if let Err(late) = self.runner.gate.enrich(late) {
                                 late.unheld();
@@ -861,17 +877,18 @@ impl Gateway {
                 // Last, so whatever has already arrived starts its turn before the quiet can end.
                 () = async {
                     match quiet.as_mut() {
-                        Some(quiet) => quiet.reached(&self.runner).await,
+                        Some(quiet) => quiet.reached(&self.runner, || !self.holds_slack_live()).await,
                         None => std::future::pending().await,
                     }
-                }, if sessions.is_empty() && choices.is_empty() && !self.runner.gate.holds_untagged() => {},
+                }, if sessions.is_empty() && choices.is_empty() && !self.runner.gate.holds_untagged()
+                    && !self.holds_slack_live() => {},
             }
         }
 
+        self.runner.gate.close_line();
         if let Some(store) = self.runner.offers() {
             store.stop_checks();
         }
-        self.runner.gate.close_line();
         drop(wake_query);
         let deadline = tokio::time::Instant::now() + grace;
         let reply_budget = (grace / 5).min(Duration::from_secs(5));
@@ -943,16 +960,107 @@ impl Gateway {
         {
             dekopon_core::warn_event!(event: "gateway_left_work_cancel_abandoned", class: "timeout");
         }
+        for slack in self.drivers.values().filter_map(|driver| driver.slack()) {
+            slack.checkpoint_marks().await;
+        }
         outcome
     }
 
-    pub(crate) fn dispatch(&self, sessions: &mut JoinSet<()>, mut message: InboundMessage) {
+    fn holds_slack_live(&self) -> bool {
+        self.drivers
+            .values()
+            .filter_map(|driver| driver.slack())
+            .any(transport::slack::SlackReplier::holds_live_for_catchup)
+    }
+
+    fn open_caught_up_chat(
+        &self,
+        sessions: &mut JoinSet<()>,
+        transport: &str,
+        chat: &transport::slack::marks::ChatKey,
+        opened: tokio::time::Instant,
+    ) {
+        let Some(driver) = self.drivers.get(transport) else {
+            return;
+        };
+        let Some(slack) = driver.slack() else { return };
+        slack.open_caught_up_chat(chat, opened);
+        let now = tokio::time::Instant::now();
+        for key in self.runner.gate.ready_after_catchup(transport, chat) {
+            sessions.spawn(session::run_ready(
+                Arc::clone(&self.runner),
+                (key, now),
+                Arc::clone(driver),
+                self.resolver(),
+            ));
+        }
+    }
+
+    fn dispatch_catchup(&self, sessions: &mut JoinSet<()>, lines: Vec<InboundMessage>) {
+        let generation = self.active.load();
+        let stops: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| {
+                self.stop_word(&generation, message)?;
+                Some((index, catchup_stop(message)))
+            })
+            .collect();
+        for message in &lines {
+            if let Some(line) = message.tracking.line() {
+                line.arrive(
+                    message.addressed == Some(true)
+                        || message.conversation.kind == ConversationKind::DirectMessage
+                        || message
+                            .thread_continuation
+                            .as_ref()
+                            .is_some_and(|thread| thread.inherited),
+                );
+            }
+        }
+        let mut withdrawn = BTreeSet::new();
+        for (index, message) in lines.iter().enumerate() {
+            for (stop_at, stop) in &stops {
+                if *stop_at > index && stop.is_from(message.subject.name(), &message.conversation) {
+                    withdrawn.insert(*stop_at);
+                }
+            }
+        }
+        for (index, message) in lines.into_iter().enumerate() {
+            let stopped = stops.iter().any(|(stop_at, stop)| {
+                *stop_at > index && stop.is_from(message.subject.name(), &message.conversation)
+            });
+            if stopped && self.stop_word(&generation, &message).is_none() {
+                collection::disposition(&message.receive_span, "stopped");
+                message.tracking.taken();
+            } else {
+                let received = message.receive_span.clone();
+                received
+                    .in_scope(|| self.dispatch_line(sessions, message, withdrawn.contains(&index)));
+            }
+        }
+    }
+
+    pub(crate) fn dispatch(&self, sessions: &mut JoinSet<()>, message: InboundMessage) {
+        self.dispatch_line(sessions, message, false);
+    }
+
+    fn dispatch_line(
+        &self,
+        sessions: &mut JoinSet<()>,
+        mut message: InboundMessage,
+        withdrew: bool,
+    ) {
         // Checked before the route lookup and the addressed filter: a reload can unroute a conversation
         // whose person still owns jobs, and a channel stop word like the bot mention plus stop would
         // otherwise be dropped as unaddressed; only this sender's running or pending work may be stopped.
         let generation = self.active.load();
         let route = generation.routes.route_index(&message);
         let stop = self.stop_word(&generation, &message);
+        let missed = message.tracking.missed().is_some();
+        if let Some(line) = message.tracking.line() {
+            line.arrive(false);
+        }
         let followable = route
             .map(|(_, route)| route)
             .filter(|route| route.supports_follow(&message.conversation));
@@ -989,7 +1097,7 @@ impl Gateway {
             }
             let scope = if room_stop {
                 transport::OwnerStop::ExplicitThrough(message.received_at.into_std())
-            } else if followable.is_some() {
+            } else if followable.is_some() || missed {
                 transport::OwnerStop::Through(message.received_at.into_std())
             } else {
                 transport::OwnerStop::All
@@ -998,6 +1106,11 @@ impl Gateway {
             let edits = std::mem::take(&mut stopped.edits);
             if let Some(route) = followable.filter(|_| !room_stop) {
                 for_chat = self.stop_follow(sessions, route, &message, cause);
+            }
+            if missed || withdrew {
+                self.say(sessions, &request.transport, Vec::new(), edits);
+                message.tracking.taken();
+                return;
             }
             if main_box {
                 if let Some((count, quiet)) = stopped.by_thread() {
@@ -1071,6 +1184,9 @@ impl Gateway {
                 }
                 return;
             }
+        }
+        if let Some(line) = message.tracking.line() {
+            line.arrive(true);
         }
         if let Some(refusal) = message.refusal() {
             self.refuse_input(sessions, message, refusal);
@@ -1274,7 +1390,17 @@ impl Gateway {
         else {
             return false;
         };
-        if since <= message.received_at {
+        let from_this_follow = message.tracking.missed().is_none()
+            || self.runner.follow.as_ref().is_some_and(|table| {
+                message
+                    .tracking
+                    .line()
+                    .and_then(|line| line.sent())
+                    .is_some_and(|sent| {
+                        table.invited_at(&route.follow_key(&message.conversation), invitation, sent)
+                    })
+            });
+        if since <= message.received_at && from_this_follow {
             self.stop_group_follow(
                 stops,
                 route,
@@ -1564,7 +1690,7 @@ impl Gateway {
             }
             if let Some(driver) = self.drivers.get(&ready.chat.0).cloned() {
                 let runner = Arc::clone(&self.runner);
-                sessions.spawn(session::run_untagged(
+                sessions.spawn(session::run_ready(
                     runner,
                     (ready.chat, now),
                     driver,
@@ -1899,6 +2025,7 @@ fn reload_reason(problem: &GatewaydError) -> &'static str {
         | GatewaydError::Fauxlack(_)
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
+        | GatewaydError::SlackMarks
         | GatewaydError::Problems { .. } => "preparation",
     }
 }
@@ -1966,6 +2093,7 @@ pub(crate) fn reload_problem(problem: &GatewaydError) -> String {
         | GatewaydError::Fauxlack(_)
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
+        | GatewaydError::SlackMarks
         | GatewaydError::Problems { .. } => error_chain(problem),
     }
 }
@@ -2010,6 +2138,7 @@ fn reload_entries(problem: &GatewaydError) -> Vec<(&'static str, String)> {
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Probe(_)
+        | GatewaydError::SlackMarks
         | GatewaydError::Problems { .. } => vec![(reload_reason(problem), reload_problem(problem))],
     }
 }

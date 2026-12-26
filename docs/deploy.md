@@ -141,6 +141,8 @@ As an administrator:
 
 ## Slack
 
+Keep the durable store across restarts so the gateway can read missed messages in recent Slack chats.
+
 1. Create the app from [`manifest.yaml`](../examples/slack/manifest.yaml). Without Slack's Agent
    features, [`manifest-legacy.yaml`](../examples/slack/manifest-legacy.yaml) with the transport's
    `experience: classic` and `indicators: { mode: native, cancelButton: true }` keeps a Stop
