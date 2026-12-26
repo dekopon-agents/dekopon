@@ -16,9 +16,9 @@ use std::{
     process::ExitCode,
 };
 
-use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
+use clap::{CommandFactory as _, Parser, Subcommand};
 use dekopon_config::{LocalCatalog, load_discovered};
-use dekopon_core::{AgentId, Subject};
+use dekopon_core::{AgentId, RuntimeThreads, Subject, Workers};
 use dekopon_process::ShellThreads;
 use dekopon_tui::{App, ConsoleOptions, OperatorProfile, script, session::connect};
 use serde::Deserialize;
@@ -237,7 +237,9 @@ fn main() -> ExitCode {
         return code;
     }
     let cli = Cli::parse();
-    let builder = runtime_builder(&cli).unwrap_or_else(|error| error.exit());
+    let builder = runtime_threads(&cli)
+        .builder(Cli::command)
+        .unwrap_or_else(|error| error.exit());
     let result = match &cli.command {
         Some(Command::Run(args)) => {
             run_console(&args.session, builder, |runtime| run_script(args, runtime))
@@ -570,69 +572,19 @@ fn read_profiles(path: &Path) -> Result<ProfilesDocument, ConsoleError> {
     Ok(document)
 }
 
-const MAX_RUNTIME_THREADS: usize = 4096;
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "owner: idle and check_access drop it when they finish; run_console uses shutdown_console_runtime; bound: one runtime, configured workers and blocking cap or Tokio defaults"
-)]
-fn runtime_builder(cli: &Cli) -> Result<tokio::runtime::Builder, clap::Error> {
+fn runtime_threads(cli: &Cli) -> RuntimeThreads {
     let session = cli.session();
-    let workers = match session.worker_threads {
-        None if cli.idle => 0,
-        Some(workers) => workers.get(),
-        None => match std::env::var("TOKIO_WORKER_THREADS") {
-            Ok(value) => value
-                .parse::<std::num::NonZeroUsize>()
-                .map_err(|error| {
-                    Cli::command().error(
-                        ErrorKind::ValueValidation,
-                        format!("invalid TOKIO_WORKER_THREADS: {error}"),
-                    )
-                })?
-                .get(),
-            Err(std::env::VarError::NotPresent) => {
-                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
-            }
-            Err(error) => {
-                return Err(Cli::command().error(ErrorKind::ValueValidation, error));
-            }
+    RuntimeThreads {
+        workers: match session.worker_threads {
+            None if cli.idle => Workers::CurrentThread,
+            workers => Workers::Pool(workers),
         },
-    };
-    let blocking = session
-        .blocking_threads
-        .map_or(512, std::num::NonZeroUsize::get);
-    if workers > MAX_RUNTIME_THREADS || blocking > MAX_RUNTIME_THREADS {
-        return Err(Cli::command().error(
-            ErrorKind::ValueValidation,
-            format!("worker and blocking thread counts must each be at most {MAX_RUNTIME_THREADS}"),
-        ));
+        blocking: session
+            .blocking_threads
+            .map_or(512, std::num::NonZeroUsize::get),
+        keep_alive: session.blocking_keep_alive.map(Into::into),
+        name: "con-rt",
     }
-    if workers.checked_add(blocking).is_none() {
-        return Err(Cli::command().error(
-            ErrorKind::ValueValidation,
-            "worker threads plus blocking threads exceed the platform thread-count limit",
-        ));
-    }
-
-    let mut builder = if cli.idle && session.worker_threads.is_none() {
-        tokio::runtime::Builder::new_current_thread()
-    } else {
-        tokio::runtime::Builder::new_multi_thread()
-    };
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    builder.enable_all().thread_name_fn(move || {
-        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100_000_000;
-        format!("con-rt-{index}")
-    });
-    if workers > 0 {
-        builder.worker_threads(workers);
-    }
-    builder.max_blocking_threads(blocking);
-    if let Some(keep_alive) = session.blocking_keep_alive {
-        builder.thread_keep_alive(keep_alive.into());
-    }
-    Ok(builder)
 }
 
 fn check_access(
@@ -689,7 +641,7 @@ fn shutdown_console_runtime(runtime: tokio::runtime::Runtime, grace: std::time::
 #[cfg(all(test, unix))]
 mod runtime_sizing_tests {
     use super::*;
-    use std::{collections::BTreeSet, process::Command, time::Duration};
+    use std::{process::Command, time::Duration};
 
     #[test]
     fn flags_and_environment() {
@@ -700,6 +652,12 @@ mod runtime_sizing_tests {
             "DEKOPON_BLOCKING_KEEP_ALIVE",
             "DEKOPON_SHELL_THREADS",
         ];
+        let sized = |workers, blocking, keep_alive| RuntimeThreads {
+            workers: Workers::Pool(std::num::NonZeroUsize::new(workers)),
+            blocking,
+            keep_alive,
+            name: "con-rt",
+        };
         let mode = std::env::var(CHILD).ok();
         let Some(mode) = mode else {
             for case in ["defaults", "environment", "0", "1", "2", "3"] {
@@ -732,16 +690,12 @@ mod runtime_sizing_tests {
         } else {
             let cli = Cli::try_parse_from(["daemon"]).unwrap();
             if mode == "defaults" {
-                assert_eq!(cli.session.worker_threads, None);
-                assert_eq!(cli.session.blocking_threads, None);
-                assert_eq!(cli.session.blocking_keep_alive, None);
+                assert_eq!(runtime_threads(&cli), sized(0, 512, None));
                 assert_eq!(Some(cli.session.shell_threads.get() as usize), Some(16));
             } else {
-                assert_eq!(cli.session.worker_threads.unwrap().get(), 2);
-                assert_eq!(cli.session.blocking_threads.unwrap().get(), 3);
                 assert_eq!(
-                    Duration::from(cli.session.blocking_keep_alive.unwrap()),
-                    Duration::from_millis(250)
+                    runtime_threads(&cli),
+                    sized(2, 3, Some(Duration::from_millis(250)))
                 );
                 assert_eq!(Some(cli.session.shell_threads.get() as usize), Some(4));
             }
@@ -763,105 +717,13 @@ mod runtime_sizing_tests {
             "--shell-threads=5",
         ])
         .unwrap();
-        assert_eq!(cli.session.worker_threads.unwrap().get(), 3);
-        assert_eq!(cli.session.blocking_threads.unwrap().get(), 4);
         assert_eq!(
-            Duration::from(cli.session.blocking_keep_alive.unwrap()),
-            Duration::from_millis(500)
+            runtime_threads(&cli),
+            sized(3, 4, Some(Duration::from_millis(500)))
         );
         assert_eq!(Some(cli.session.shell_threads.get() as usize), Some(5));
     }
 
-    #[test]
-    fn runtime_thread_limits_are_cli_errors() {
-        const CHILD: &str = "DEKOPON_RUNTIME_LIMIT_TEST";
-        let arguments = ["daemon"];
-        if std::env::var_os(CHILD).is_some() {
-            let cli = Cli::try_parse_from(arguments).unwrap();
-            let error = runtime_builder(&cli).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::ValueValidation);
-            assert_eq!(error.exit_code(), 2);
-            return;
-        }
-        let invalid_counts = [usize::MAX, usize::MAX - 512, MAX_RUNTIME_THREADS + 1];
-        for count in invalid_counts {
-            for flag in ["--worker-threads", "--blocking-threads"] {
-                let cli = Cli::try_parse_from(
-                    arguments
-                        .into_iter()
-                        .map(str::to_owned)
-                        .chain([format!("{flag}={count}")]),
-                )
-                .unwrap();
-                let error = runtime_builder(&cli).unwrap_err();
-                assert_eq!(error.kind(), ErrorKind::ValueValidation);
-                assert_eq!(error.exit_code(), 2);
-            }
-        }
-        let variables = [
-            "DEKOPON_WORKER_THREADS",
-            "DEKOPON_BLOCKING_THREADS",
-            "TOKIO_WORKER_THREADS",
-        ];
-        for count in invalid_counts {
-            for variable in variables {
-                let mut child = Command::new(std::env::current_exe().unwrap());
-                child.args([
-                    "--exact",
-                    "runtime_sizing_tests::runtime_thread_limits_are_cli_errors",
-                ]);
-                for variable in variables {
-                    child.env_remove(variable);
-                }
-                let output = child
-                    .env(CHILD, "1")
-                    .env(variable, count.to_string())
-                    .output()
-                    .unwrap();
-                assert!(
-                    output.status.success(),
-                    "{variable}={count}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn configured_runtime_names_workers_and_blocking_threads() {
-        let cli = Cli::parse_from(["daemon", "--worker-threads=2", "--blocking-threads=1"]);
-        let runtime = runtime_builder(&cli).unwrap().build().unwrap();
-        assert_eq!(runtime.metrics().num_workers(), 2);
-        let workers = runtime.block_on(async {
-            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-            let mut tasks = tokio::task::JoinSet::new();
-            for _ in 0..2 {
-                let barrier = std::sync::Arc::clone(&barrier);
-                tasks.spawn(async move {
-                    let name = std::thread::current().name().unwrap().to_owned();
-                    barrier.wait();
-                    name
-                });
-            }
-            let mut names = BTreeSet::new();
-            while let Some(name) = tasks.join_next().await {
-                names.insert(name.unwrap());
-            }
-            names
-        });
-        assert_eq!(
-            workers,
-            BTreeSet::from(["con-rt-0".to_owned(), "con-rt-1".to_owned()])
-        );
-        let blocking = runtime.block_on(async {
-            tokio::task::spawn_blocking(|| std::thread::current().name().unwrap().to_owned())
-                .await
-                .unwrap()
-        });
-        assert!(blocking.starts_with("con-rt-"));
-        assert!(blocking.len() <= 15);
-        runtime.shutdown_timeout(Duration::from_secs(1));
-    }
     #[test]
     fn idle_keeps_the_current_thread_scheduler_until_workers_are_selected() {
         let blocking = "--blocking-threads=2048";
@@ -880,7 +742,11 @@ mod runtime_sizing_tests {
             ),
         ] {
             let cli = Cli::parse_from(arguments);
-            let runtime = runtime_builder(&cli).unwrap().build().unwrap();
+            let runtime = runtime_threads(&cli)
+                .builder(Cli::command)
+                .unwrap()
+                .build()
+                .unwrap();
             assert_eq!(runtime.handle().runtime_flavor(), flavor);
         }
     }
