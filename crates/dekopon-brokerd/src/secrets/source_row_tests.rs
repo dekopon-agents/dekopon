@@ -863,6 +863,39 @@ async fn control_bindings_require_an_operation_and_take_no_owner_claims() {
 }
 
 #[tokio::test]
+async fn an_operation_on_a_login_the_broker_does_not_sign_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let map = directory.path().join("map.yaml");
+    write(
+        &map,
+        br#"apiVersion: dekopon.dev/secret-map/v1alpha1
+mapRevision: test
+secrets:
+  - drn: drn:secret:test/token
+    source: { kind: secureFile, path: /run/token }
+    destinations: [api.example.test]
+    bindings:
+      - id: read
+        operation: agent.read
+        capabilities: [http-probe.fetch]
+        sink: httpBearer
+        allowedHosts: [api.example.test]
+        allowedMethods: [GET]
+        allowedPaths: [{ match: exact, path: /v1/agent }]
+"#,
+    )
+    .await;
+    let Err(SecretMapError::Validation { problems }) = load(&map, crate::current_uid()).await
+    else {
+        panic!("a login the broker does not sign has no operation");
+    };
+    assert_eq!(
+        problems,
+        ["drn:secret:test/token binding #1 operation requires a control signedJwt"]
+    );
+}
+
+#[tokio::test]
 async fn any_operation_on_an_attested_shape_reaches_the_issuer() {
     let directory = tempfile::tempdir().unwrap();
     let key = directory.path().join("signing-key.pem");
@@ -915,9 +948,7 @@ async fn any_operation_on_an_attested_shape_reaches_the_issuer() {
         else {
             panic!("expected control issuer for {operation}");
         };
-        let SignedLogin::Control(operations) = &issuer.login else {
-            panic!("expected gateway operations for {operation}");
-        };
+        let SignedLogin(operations) = &issuer.login;
         assert_eq!(
             **operations,
             BTreeMap::from([("spawn".to_owned(), Arc::from(operation))]),

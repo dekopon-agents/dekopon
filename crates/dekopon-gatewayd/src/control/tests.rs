@@ -353,7 +353,7 @@ impl SecretResolver for FixtureResolver {
         assert_eq!(secret.as_str(), SECRET);
         Ok(SecretMaterial::signed(
             self.0.clone(),
-            SignedLogin::Control(Arc::new(BTreeMap::from([(
+            SignedLogin(Arc::new(BTreeMap::from([(
                 "control".into(),
                 INSPECT_OPERATION.into(),
             )]))),

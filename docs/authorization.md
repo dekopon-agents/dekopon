@@ -239,10 +239,6 @@ when the request names no valid owner, as in `/repositories/<id>`. GraphQL names
 `variables`, which the query may ignore. A missing or incorrect name can leave an existing permit in
 effect, so deny `/graphql` where the owner must hold.
 
-Fence every mail capability on `context.request.mail.to` ([example](../examples/mail-server/policies.cedar)).
-After a grant is removed, a mail server that allows a minute of clock skew still accepts the last
-signed token for about 75 seconds.
-
 Upstream token scope bounds effects.
 
 ## Example
