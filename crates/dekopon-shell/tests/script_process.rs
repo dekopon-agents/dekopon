@@ -899,6 +899,16 @@ fn an_append_in_a_jobs_own_process_starts_from_the_workspace_files_text() {
 }
 
 #[test]
+fn a_table_reaches_a_jobs_own_process_with_its_keys_in_order() {
+    let (provider, job, tree) = job_of(
+        r#"declare -A m=([z]="it's" ["a b"]='' [c]=3); { m[d]=4; echo "${!m[*]}:${m[z]}"; }"#,
+    );
+    let outcome = job.run(&provider, &tree);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(outcome.output.render(), "z a b c d:it's");
+}
+
+#[test]
 fn an_append_in_a_scripts_own_process_stops_when_its_read_never_ran() {
     let outcome = interpreter(Limits::default()).run(
         "echo new >> busy.md; echo $?; cat busy.md",

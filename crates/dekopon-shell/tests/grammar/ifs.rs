@@ -1,6 +1,6 @@
 // Corpus exclusions:
 // - Bare subshells, here-strings and process substitution: rejected parser syntax; use supported substitutions and input pipes.
-// - ANSI-C quoting, indirect expansion, associative arrays and unsupported parameter operators: outside the accepted language.
+// - ANSI-C quoting, indirect expansion and unsupported parameter operators: outside the accepted language.
 // - printf -v, mapfile, unsupported read flags and unrelated OS commands: absent builtins/options; fixtures use the supported subset.
 // - Input NUL and non-UTF-8 bytes: shell values are UTF-8 text; malformed Bash output remains covered by explicit refusal assertions.
 // - Locales other than the fixed UTF-8 locale used by the oracle.
