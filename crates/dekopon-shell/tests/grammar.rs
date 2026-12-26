@@ -2455,6 +2455,25 @@ fn a_pattern_without_the_e_flag_gives_the_answer_of_gnu_grep_and_sed() {
 }
 
 #[test]
+fn sed_e_matches_a_no_break_space_by_the_character_and_refuses_its_bytes() {
+    for (script, expected, status) in [
+        ("printf 'a\\u00a0b' | sed -E 's/\u{a0}/ /'", "a b", 0),
+        (
+            r"printf 'a\u00a0b' | sed -E 's/\xc2\xa0/ /'",
+            r"sed: `\x` with a code past ASCII (194) is not supported; write the character itself",
+            2,
+        ),
+    ] {
+        let outcome = run(script);
+        assert_eq!(
+            (outcome.output.as_str(), outcome.exit_code.get()),
+            (expected, status),
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn a_malformed_double_bracket_condition_names_what_is_wrong() {
     assert!(run("[[ -n x ").output.contains("expected `]]`"));
     assert!(run("[[ ]]").output.contains("expected a condition"));

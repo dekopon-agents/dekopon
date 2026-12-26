@@ -34,6 +34,7 @@ pub(crate) fn parse_arguments(
             .arg(
                 Arg::new("extended")
                     .short('E')
+                    .short_alias('r')
                     .long("regexp-extended")
                     .action(ArgAction::SetTrue),
             )
@@ -894,7 +895,8 @@ fn field(
 ) -> Result<Option<(String, &str)>, CommandFailure> {
     let (in_pattern, engine_reads_codes) = match kind {
         Field::Pattern(Syntax::Basic) => (true, false),
-        // Under `-E` the engine reads these itself, and there `\d` is a digit.
+        // Under `-E` the engine reads these itself: `\d` is a digit, and `\xc2` would be U+00C2
+        // where GNU reads a byte.
         Field::Pattern(Syntax::Extended) => (true, true),
         Field::Replacement => (false, false),
     };
@@ -937,7 +939,11 @@ fn field(
             Some((_, 'f')) => field.push('\x0c'),
             Some((_, 'v')) => field.push('\x0b'),
             Some((_, 'a')) => field.push('\x07'),
-            Some((_, code @ ('x' | 'o' | 'd' | 'c'))) if !engine_reads_codes => {
+            Some((_, code @ ('x' | 'o' | 'd' | 'c')))
+                if !engine_reads_codes
+                    || character_code(code, delimiter, &mut characters.clone())
+                        .is_some_and(|value| (0x80..=0xff).contains(&value)) =>
+            {
                 match character_code(code, delimiter, &mut characters) {
                     Some(value) => {
                         let decoded = u8::try_from(value)
@@ -1127,6 +1133,8 @@ mod tests {
         (&["s/b*/<&>/g"], b"abc\n", b"<>a<b>c<>\n"),
         (&[r"s/\(a\)\(b\)/\2\1/"], b"xaby\n", b"xbay\n"),
         (&["-E", r"s/(a)(b)/\2\1/"], b"xaby\n", b"xbay\n"),
+        (&["-r", r"s/(a)(b)/\2\1/"], b"xaby\n", b"xbay\n"),
+        (&["-nr", r"s/(a)(b)/\2\1/p"], b"xaby\n", b"xbay\n"),
         (&["-E", r"s/(a)|(b)/<\1\2>/g"], b"abc\n", b"<a><b>c\n"),
         (
             &["-E", r"s/(\w+) (\w+)/\2 \1/;s/ /-/"],
@@ -1411,6 +1419,29 @@ mod tests {
             sed_bytes(&["-E", r"s/\d[\d]\x2b/\x2d/"], b"d12+\n"),
             b"d-\n"
         );
+        for (script, input, expected) in [
+            (r"s/\x41/b/", "A\n", "b\n"),
+            (r"s/[\x41\x7f]/b/g", "A\x7f\n", "bb\n"),
+            (r"s/\x{a0}/ /", "a\u{a0}b\n", "a b\n"),
+            (r"s/\d300/X/", "7300\n", "X\n"),
+            (r"s/\\xc2/X/", "\\xc2\n", "X\n"),
+        ] {
+            assert_eq!(
+                std::str::from_utf8(&sed_bytes(&["-E", script], input.as_bytes())),
+                Ok(expected),
+                "{script}"
+            );
+        }
+        for (script, named) in [
+            (r"s/\xc2\xa0/ /g", r"`\x` with a code past ASCII (194)"),
+            (r"s/[\xc2]/ /", r"`\x` with a code past ASCII (194)"),
+            (r"/\x80/d", r"`\x` with a code past ASCII (128)"),
+            (r"s/\xff/ /", r"`\x` with a code past ASCII (255)"),
+            (r"s/\o302/ /", r"`\o` with a code past ASCII (194)"),
+            (r"s/\d194/ /", r"`\d` with a code past ASCII (194)"),
+        ] {
+            assert_refused(&["-E", script], named);
+        }
         for (script, named) in [
             (r"s/[\d]/X/", r"`\d` starts a character code"),
             (r"s/[\xg]/X/", r"`\x` starts a character code"),
@@ -1440,7 +1471,7 @@ mod tests {
 
     #[test]
     fn unsupported_flags_are_rejected_by_name() {
-        for flag in ["-r", "-s", "-z", "-u", "-l", "-f", "--posix", "--debug"] {
+        for flag in ["-s", "-z", "-u", "-l", "-f", "--posix", "--debug"] {
             assert_refused(&[flag, "p"], &format!("option not yet supported: {flag} "));
         }
     }
