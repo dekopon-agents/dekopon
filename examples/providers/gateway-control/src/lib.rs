@@ -27,7 +27,7 @@ struct Control;
     name = "dekopon",
     version,
     about = Control::DESCRIPTION,
-    after_help = "Examples:\n  dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &  # works on after your reply; its answer starts your next turn here\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once"
+    after_help = "Examples:\n  dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n\nTips:\n  A long task: start the subagent with & and end your script. You can reply right away, people can write to you meanwhile, and its answer starts your next turn here.\n    gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &\n  An answer you need in this reply: leave the & out, or end with wait when there are several."
 )]
 struct Command {
     #[command(subcommand)]
@@ -59,7 +59,7 @@ enum AgentOperation {
     Models,
     /// Run a task on another model with optional text from stdin and print its answer
     #[command(after_help = format!(
-        "A task can take minutes. Start it with & and end your script: it works on after your reply, and its answer starts your next turn here. People can write to you meanwhile, it can ask you a question, and you can message it by its number in jobs.\nA script that waits has the answer in this turn, but can't be asked anything.\nA subagent that runs out of time answers with what it has, and its last line says so.\n\nExample: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\n{MODELS_HINT}"
+        "Example: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  To message it while it runs, start it with & and find its number with jobs.\n  A subagent that runs out of time answers with what it has, and its last line says so.\n\n{MODELS_HINT}"
     ))]
     Spawn(SpawnInput),
     /// Send a message to a running subagent, or to the agent that started you

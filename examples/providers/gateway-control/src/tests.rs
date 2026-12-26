@@ -374,7 +374,7 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
     println!("{stdout}");
     assert!(
         stdout.trim_end().ends_with(
-            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &  # works on after your reply; its answer starts your next turn here\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once"
+            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n\nTips:\n  A long task: start the subagent with & and end your script. You can reply right away, people can write to you meanwhile, and its answer starts your next turn here.\n    gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &\n  An answer you need in this reply: leave the & out, or end with wait when there are several."
         ),
         "{stdout}"
     );
@@ -382,7 +382,7 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
         stdout.contains("\n  dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n"),
         "{stdout}"
     );
-    // The broker cuts a longer page, and the examples come last.
+    // The broker cuts a longer page, and the tips come last.
     assert!(stdout.len() < 2048, "{} bytes", stdout.len());
     let CommandRunOutcome::Rendered {
         stderr, status: 2, ..
@@ -473,11 +473,7 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         (&["--help"], "or the agent that started you"),
         (
             &["agent", "spawn", "--help"],
-            "Start it with & and end your script: it works on after your reply, and its answer starts your next turn here.",
-        ),
-        (
-            &["agent", "spawn", "--help"],
-            "A script that waits has the answer in this turn, but can't be asked anything.",
+            "\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  To message it while it runs, start it with & and find its number with jobs.\n",
         ),
         (
             &["agent", "message", "--help"],

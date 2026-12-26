@@ -3,7 +3,8 @@ use parking_lot::Condvar;
 use std::{io::Read, os::unix::net::UnixStream, sync::Arc, thread::JoinHandle};
 
 const PAGE: &str = include_str!("../../../../examples/providers/gateway-control/src/lib.rs");
-const ONE: &str = "gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &  # works on after your reply; its answer starts your next turn here";
+const LONG_TASK: &str =
+    "gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &";
 const SEVERAL: &str = "dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once";
 
 #[derive(Default)]
@@ -127,10 +128,10 @@ fn the_first_help_pages_example_starts_both_subagents_before_either_ends() {
 }
 
 #[test]
-fn the_first_help_pages_piped_example_ends_the_script_while_its_subagent_works() {
-    assert!(PAGE.contains(ONE));
+fn the_first_help_pages_tip_ends_the_script_while_its_subagent_works() {
+    assert!(PAGE.contains(LONG_TASK));
     let parent = Parent::default();
-    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(ONE, &parent);
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(LONG_TASK, &parent);
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "[1]");
     let job = parent.running.lock().pop().unwrap();
