@@ -227,7 +227,7 @@ impl ProgressNote {
 
     #[must_use]
     pub fn checklist(&self) -> Option<&str> {
-        self.0.strip_prefix("plan: ")
+        self.0.strip_prefix("plan:").map(str::trim_start)
     }
 
     #[must_use]
@@ -414,6 +414,11 @@ pub enum CancelSource {
 // Synchronous so a sink never slows the session: an implementation never blocks, awaits or fails.
 pub trait ProgressSink: Send + Sync {
     fn emit(&self, event: ProgressEvent);
+
+    // Called before the note is emitted, which is what moves the checklist.
+    fn unmoved_checklist(&self, _note: &ProgressNote) -> Option<String> {
+        None
+    }
 
     fn text_overflow(&self, _turn: u32, _delta: &ModelText, _cumulative: &ModelText) {}
 

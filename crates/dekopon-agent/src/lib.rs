@@ -799,9 +799,9 @@ impl BrokerLeg {
         } else {
             let note =
                 (capability == Self::PROGRESS && secret_use.is_none()).then(|| input.clone());
-            let result = self.submit(capability, input, secret_use, streams, tree);
+            let mut result = self.submit(capability, input, secret_use, streams, tree);
             if let Some(input) = note {
-                self.progress_note(capability, &input, &result);
+                self.progress_note(capability, &input, &mut result);
             }
             let outcome = call_outcome(&result);
             let exit = ExitCode::from(&result);
@@ -824,37 +824,42 @@ impl BrokerLeg {
 impl BrokerLeg {
     const PROGRESS: &'static str = "gateway-actions.progress";
 
-    fn progress_note(&self, capability: &str, input: &Value, result: &CapabilityCallResult) {
-        if capability != Self::PROGRESS
-            || !matches!(
-                result,
-                CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
-            )
-        {
+    fn progress_note(&self, capability: &str, input: &Value, result: &mut CapabilityCallResult) {
+        if capability != Self::PROGRESS {
             return;
         }
+        let printed = match result {
+            CapabilityCallResult::Succeeded => "",
+            CapabilityCallResult::SucceededWithStderr(stderr) => stderr.as_str(),
+            CapabilityCallResult::Exited { .. }
+            | CapabilityCallResult::Denied { .. }
+            | CapabilityCallResult::Unanswered { .. }
+            | CapabilityCallResult::Failed { .. }
+            | CapabilityCallResult::NotFound => return,
+        };
         if let Some(text) = input.get("text").and_then(Value::as_str) {
             let eta = input
                 .get("eta")
                 .and_then(Value::as_u64)
                 .filter(|seconds| (1..=3600).contains(seconds))
                 .map(Duration::from_secs);
-            self.emit_note(text, eta);
+            if let Some(unmoved) = self.emit_note(text, eta) {
+                let stderr = [printed.trim_end(), &unmoved].join("\n");
+                *result = CapabilityCallResult::SucceededWithStderr(stderr.trim_start().to_owned());
+            }
         }
     }
 
-    fn emit_note(&self, text: &str, eta: Option<Duration>) {
+    fn emit_note(&self, text: &str, eta: Option<Duration>) -> Option<String> {
         const MAX_NOTES_PER_SCRIPT: u32 = 8;
-        if self.progress.is_none() {
-            return;
-        }
+        let sink = self.progress.as_ref()?;
         let Some(text) = ProgressNote::new(text) else {
             tracing::debug!(
                 event = "agent_progress_note_dropped",
                 reason = "empty",
                 "agent.progress.note.dropped"
             );
-            return;
+            return None;
         };
         if text.checklist().is_none()
             && self
@@ -869,9 +874,11 @@ impl BrokerLeg {
                 reason = "script-cap",
                 "agent.progress.note.dropped"
             );
-            return;
+            return None;
         }
-        self.emit(ProgressEvent::Note { text, eta });
+        let unmoved = sink.unmoved_checklist(&text);
+        sink.emit(ProgressEvent::Note { text, eta });
+        unmoved
     }
 }
 
@@ -4328,6 +4335,67 @@ mod tests {
                 .chain((1..=8).map(|note| format!("note \"note-{note}\" None")))
                 .collect();
             assert_eq!(sink.labels(), expected);
+        }
+
+        struct UnmovedSink;
+
+        impl ProgressSink for UnmovedSink {
+            fn emit(&self, _: ProgressEvent) {}
+
+            fn unmoved_checklist(&self, _: &crate::ProgressNote) -> Option<String> {
+                Some("nothing moved".to_owned())
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_direct_progress_call_prints_the_unmoved_line_after_its_own_stderr() {
+            let guest = |detail| InvocationResult {
+                detail,
+                ..result(InvocationOutcome::Succeeded, None)
+            };
+            let noted = ProviderFailureDetail::new("provider-stderr", "guest note\n");
+            for (answer, expected) in [
+                (
+                    guest(None),
+                    CapabilityCallResult::SucceededWithStderr("nothing moved".to_owned()),
+                ),
+                (
+                    guest(Some(noted)),
+                    CapabilityCallResult::SucceededWithStderr(
+                        "guest note\nnothing moved".to_owned(),
+                    ),
+                ),
+                (
+                    result(InvocationOutcome::Denied, Some("refused")),
+                    CapabilityCallResult::Denied {
+                        reason: "refused".to_owned(),
+                    },
+                ),
+            ] {
+                let directory = private_broker_directory();
+                let response =
+                    ResponseEnvelope::invocation(answer, Vec::new(), Vec::new(), Vec::new());
+                let mut leg = stub_leg(directory.path(), vec![response])
+                    .await
+                    .with_progress(Arc::new(UnmovedSink), dekopon_process::CallBudget::new(4));
+                let described = leg.capabilities[CAPABILITY].clone();
+                leg.capabilities
+                    .insert(BrokerLeg::PROGRESS.to_owned(), described);
+                let told = tokio::task::spawn_blocking(move || {
+                    leg.invoke(
+                        CommandProposal::new(BrokerLeg::PROGRESS, json!({"text": "plan: 3"}), None),
+                        streams().0,
+                        &dekopon_process::TreeContext::new(
+                            dekopon_process::Limits::default(),
+                            dekopon_process::CallBudget::new(4),
+                            dekopon_test_support::shell_threads(),
+                        ),
+                    )
+                })
+                .await
+                .expect("blocking dispatch completes");
+                assert_eq!(told, expected);
+            }
         }
 
         #[tokio::test(flavor = "multi_thread")]

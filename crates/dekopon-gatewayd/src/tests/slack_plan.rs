@@ -485,3 +485,145 @@ async fn the_checklist_is_explained_once_on_its_commands_own_page() {
         assert!(!prompt.iter().any(|(_, text)| text.contains(said)));
     }
 }
+
+async fn told_after_each_note(
+    settings: LivenessSettings,
+    detail: ProgressDetail,
+    notes: &[&str],
+) -> (String, Vec<(String, Value)>) {
+    let directory = temporary();
+    let mut responses = vec![ResponseEnvelope::capabilities(
+        vec![capability("gateway-actions.progress")],
+        vec!["chat-progress".into()],
+        BTreeMap::new(),
+    )];
+    responses.extend(
+        notes
+            .iter()
+            .map(|note| invoked("gateway-actions.progress", json!({"text": note}))),
+    );
+    let (broker, _requests) = stub_broker(directory.path(), responses).await;
+    let script: String = notes
+        .iter()
+        .map(|note| format!("chat-progress '{note}' >/dev/null; echo \"= $?\"\n"))
+        .collect();
+    let model = ModelScript::new([script_call(&script), answer(ANSWER)]);
+    let http = spawn_http_mock(|_, _| json!({"ok":true, "channel":"c0123abc", "ts":POST}));
+    let transport = slack_with(
+        &http.base,
+        SlackExperience::Classic,
+        LivenessConfig::default(),
+    );
+    let mut route = route(model_config());
+    route.limits.max_capability_calls = 32;
+    route.progress_detail = detail;
+    for liveness in route.indicators.values_mut() {
+        *liveness = Arc::new(ResolvedLiveness {
+            settings,
+            ..Default::default()
+        });
+    }
+    run_session(
+        runner(broker, Arc::clone(&model), 4),
+        route,
+        inbound(),
+        transport.driver(),
+    )
+    .await;
+    let printed = tool_message(&model, 1);
+    let (printed, _) = printed
+        .split_once("\n[exit code: 0]")
+        .unwrap_or_else(|| panic!("the script exits 0: {printed}"));
+    (printed.to_owned(), chat_calls(&http))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checklist_note_that_moves_nothing_says_what_shows_and_what_moves_it() {
+    const NONE: &str = "no checklist is showing; start one with 2 or more steps: `chat-progress 'plan: Read | Compare'`";
+    const FIRST: &str =
+        "the checklist still shows step 1 of 3, \"Read\"; send `plan: 2` when it's done";
+    const SECOND: &str =
+        "the checklist still shows step 2 of 3, \"Compare\"; send `plan: 3` when it's done";
+    const THIRD: &str =
+        "the checklist still shows step 3 of 3, \"Write\"; send `plan: done` when it's done";
+    const COMPLETE: &str = "the checklist is complete; nothing more moves it";
+    let cases = [
+        ("Looking", None),
+        ("plan: 2", Some(NONE)),
+        ("plan: done", Some(NONE)),
+        ("plan: Read", Some(NONE)),
+        ("plan: Read | ", Some(NONE)),
+        ("plan:", Some(NONE)),
+        (START, None),
+        ("plan: 3", Some(FIRST)),
+        ("plan: 1", Some(FIRST)),
+        (START, Some(FIRST)),
+        ("plan: Read", Some(FIRST)),
+        ("plan: ", Some(FIRST)),
+        ("Looking", None),
+        ("plan: 2", None),
+        ("plan: 2", Some(SECOND)),
+        ("plan: done", None),
+        ("plan: done", Some(SECOND)),
+        ("plan:3", None),
+        ("plan: 4", Some(THIRD)),
+        ("plan: done", None),
+        ("plan: 2", Some(COMPLETE)),
+        (START, Some(COMPLETE)),
+    ];
+    let notes = cases.map(|(note, _)| note);
+    let expected: Vec<_> = cases
+        .iter()
+        .flat_map(|(_, line)| line.iter().copied().chain(["= 0"]))
+        .collect();
+    for progress in [
+        ProgressSurface::Card,
+        ProgressSurface::Message,
+        ProgressSurface::Auto,
+        ProgressSurface::Off,
+    ] {
+        let settings = LivenessSettings {
+            mode: LivenessMode::Native,
+            progress,
+            ..Default::default()
+        };
+        let (printed, calls) = told_after_each_note(settings, ProgressDetail::Plain, &notes).await;
+        assert_eq!(
+            printed.lines().collect::<Vec<_>>(),
+            expected,
+            "{progress:?}"
+        );
+        assert!(
+            calls.iter().any(|(_, body)| body["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Plan complete")
+                    && body.to_string().contains("Compare"))),
+            "{progress:?}: {calls:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_shows_no_checklist_answers_a_checklist_note_with_nothing() {
+    for (mode, progress, detail) in [
+        (
+            LivenessMode::Off,
+            ProgressSurface::Auto,
+            ProgressDetail::Plain,
+        ),
+        (
+            LivenessMode::Native,
+            ProgressSurface::Card,
+            ProgressDetail::Off,
+        ),
+    ] {
+        let settings = LivenessSettings {
+            mode,
+            progress,
+            ..Default::default()
+        };
+        let (printed, _) =
+            told_after_each_note(settings, detail, &["plan: 2", START, "plan: 3"]).await;
+        assert_eq!(printed, "= 0\n= 0\n= 0", "{mode:?} {progress:?}");
+    }
+}
