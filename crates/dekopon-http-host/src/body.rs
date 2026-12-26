@@ -73,7 +73,7 @@ pub(crate) mod tests {
         let reserved = Arc::new(AtomicUsize::new(0));
         let used = Arc::clone(&reserved);
         let reserve: BodyReserve = Arc::new(move |bytes| {
-            used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 Some(used + bytes).filter(|next| *next <= budget)
             })
             .map(|_| ())

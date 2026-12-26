@@ -37,7 +37,7 @@ impl UsageMeter {
         while let Some(Self(node)) = next {
             node.calls.fetch_add(1, Ordering::Relaxed);
             node.fuel
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |fuel| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |fuel| {
                     Some(fuel.saturating_add(usage.fuel))
                 })
                 .ok();

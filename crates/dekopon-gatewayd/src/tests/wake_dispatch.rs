@@ -900,14 +900,14 @@ impl ChatDriver for Chat {
         let left = |left: usize| left.checked_sub(1);
         if self
             .refusals
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, left)
             .is_ok()
         {
             return Err(TransportError::Closed);
         }
         if self
             .losses
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, left)
             .is_ok()
         {
             return Err(TransportError::Response);

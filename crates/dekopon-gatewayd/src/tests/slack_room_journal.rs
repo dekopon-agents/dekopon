@@ -4109,7 +4109,7 @@ impl crate::transport::ChatHistory for LineageDriver {
         self.resolved.lock().push(marker.at.clone());
         if self
             .unanswered
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_ok()
