@@ -132,6 +132,7 @@ mod local_transport;
 #[path = "tests/lost_task.rs"]
 mod lost_task;
 mod mail;
+mod mail_expiry;
 mod mail_who;
 mod main_box_stop;
 #[path = "tests/memory.rs"]
