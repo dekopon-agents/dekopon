@@ -399,9 +399,6 @@ async fn run_step(
     if let Some(refusal) = refusal {
         return Err(grant(refusal));
     }
-    let mut decision = broker
-        .authorize_invocation(&context, &step.capability)
-        .map_err(grant)?;
     let Argv { word, arguments } = &step.argv;
     let parse = |failure| {
         Refused::Parse(Box::new(ParseRefusal {
@@ -424,8 +421,9 @@ async fn run_step(
         Ok(CommandRunOutcome::Proposed {
             capability,
             secret_use,
+            memory,
             ..
-        }) if capability == step.capability => Ok(secret_use),
+        }) if capability == step.capability => Ok((secret_use, memory)),
         Ok(CommandRunOutcome::Proposed { capability, .. }) => {
             Err(ParseFailure::Proposed { capability })
         }
@@ -440,7 +438,17 @@ async fn run_step(
         Ok(CommandRunOutcome::Failed { error }) => Err(ParseFailure::Failed { code: error.code }),
         Err(error) => Err(ParseFailure::Host(error)),
     };
-    let named = proposed.map_err(parse)?;
+    let memory = proposed
+        .as_ref()
+        .ok()
+        .and_then(|(_, memory)| memory.as_ref());
+    // A refused grant is reported before a command that didn't parse.
+    let authorized = broker.authorize_invocation(&context, &step.capability, memory);
+    let (named, mut decision) = match (proposed, authorized) {
+        (Ok((named, _)), Ok(decision)) => (named, decision),
+        (_, Err(refusal)) => return Err(grant(refusal)),
+        (Err(failure), Ok(_)) => return Err(parse(failure)),
+    };
     if !ready.secrets_unchecked {
         broker
             .check_login(&context, &step.capability, named, &mut decision)

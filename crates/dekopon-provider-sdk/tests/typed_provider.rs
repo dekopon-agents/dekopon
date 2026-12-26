@@ -927,6 +927,7 @@ fn a_command_proposes_the_capability_with_its_typed_input() {
         CommandRunOutcome::Proposed {
             capability: "fixture.upper".parse().expect("valid id"),
             input: json!({"text": "hi"}),
+            memory: None,
             secret_use: None,
         }
     );
@@ -935,6 +936,7 @@ fn a_command_proposes_the_capability_with_its_typed_input() {
         CommandRunOutcome::Proposed {
             capability: "fixture.upper".parse().expect("valid id"),
             input: json!({"text": null}),
+            memory: None,
             secret_use: None,
         }
     );
@@ -947,6 +949,7 @@ fn a_proposal_carries_its_secret_use() {
         CommandRunOutcome::Proposed {
             capability: "fixture.count".parse().expect("valid id"),
             input: json!({"text": "abc", "limit": 8}),
+            memory: None,
             secret_use: Some(SecretUseProposal::HttpBearer {
                 secret: DRN.parse().expect("canonical DRN"),
             }),

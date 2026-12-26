@@ -41,7 +41,7 @@ pub(super) async fn record_refusal(
         participant,
         others: &[],
     };
-    record_message(runner, route, room, &Previews::default(), None).await;
+    record_message(runner, route, room, &Previews::default(), None, None).await;
 }
 
 #[derive(Clone, Copy)]
@@ -97,7 +97,9 @@ impl Previews {
         opening: Vec<(String, String)>,
         cap: usize,
         steers: &mut [TakenSteer],
+        memories: Option<&str>,
     ) {
+        let asked = opening.len();
         let mut opening = opening.into_iter();
         let mut steers = steers.iter_mut();
         captured.original.retain_mut(|item| {
@@ -137,6 +139,19 @@ impl Previews {
             }
             true
         });
+        if let Some(memories) = memories {
+            let after = captured
+                .original
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| matches!(item, Item::User(_) | Item::Steer(_)))
+                .take(asked)
+                .last()
+                .map_or(0, |(index, _)| index + 1);
+            captured
+                .original
+                .insert(after, Item::Steer(Kept::new(memories, cap)));
+        }
     }
 }
 
@@ -150,7 +165,8 @@ pub(super) async fn keep_reply(
 ) {
     if opens_private_room(route, room.message, deferred) && room.participant.is_some() {
         // A follow this turn started makes the thread a room, whose journal never saw this turn.
-        record_message(runner, route, room, previews, reply).await;
+        let memories = deferred.memories.as_deref();
+        record_message(runner, route, room, previews, memories, reply).await;
         return;
     }
     let Some(reply) = reply else {
@@ -178,7 +194,8 @@ pub(super) async fn keep_reply(
                     class: dekopon_core::TaskOutcome::from(error).category()
                 );
             }
-            record_message(runner, route, room, previews, Some(reply)).await;
+            let memories = deferred.memories.as_deref();
+            record_message(runner, route, room, previews, memories, Some(reply)).await;
         }
         None => {}
     }
@@ -198,6 +215,7 @@ async fn record_message(
     route: &BoundRoute,
     room: Room<'_>,
     previews: &Previews,
+    memories: Option<&str>,
     delivered_reply: Option<&str>,
 ) {
     let Room {
@@ -233,6 +251,7 @@ async fn record_message(
     let cap = capture_cap(route);
     let model = route_model_key(&route.model);
     let mut original = vec![Item::User(previews.keep(&source.message_id, text, cap))];
+    original.extend(memories.map(|memories| Item::Steer(Kept::new(memories, cap))));
     original.extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
     enum Failure {
         Recall(journal::RecallFailure),
@@ -641,4 +660,46 @@ fn marker_micros(ts: &str) -> Option<u64> {
         .ok()?
         .checked_mul(1_000_000)?
         .checked_add(micros.parse().ok()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listing_follows_the_message_it_was_shown_with() {
+        let kept = |text: &str| Kept::new(text, 1_024);
+        let mut captured = CapturedTurn {
+            model: dekopon_model::model::ModelKey::new(
+                dekopon_model::model::Backend::Codex,
+                "model",
+            ),
+            original: vec![
+                Item::User(kept("framed")),
+                Item::Steer(kept("framed")),
+                Item::Step,
+                Item::Steer(kept("[notice]")),
+            ],
+        };
+        Previews::default().retain_authored(
+            &mut captured,
+            vec![
+                ("1".to_owned(), "overheard".to_owned()),
+                ("2".to_owned(), "asked".to_owned()),
+            ],
+            1_024,
+            &mut [TakenSteer::Notice],
+            Some("listing"),
+        );
+        assert_eq!(
+            captured.original,
+            [
+                Item::User(kept("overheard")),
+                Item::Steer(kept("asked")),
+                Item::Steer(kept("listing")),
+                Item::Step,
+                Item::Steer(kept("[notice]")),
+            ]
+        );
+    }
 }

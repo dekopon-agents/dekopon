@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 
 use tokio::{
     sync::{oneshot, watch},
@@ -14,7 +14,8 @@ use crate::{
     },
 };
 
-const OPENS_AT_CHARS: usize = 200;
+pub(super) const OPENS_AT_CHARS: NonZeroUsize =
+    NonZeroUsize::new(200).expect("an answer opens at a positive length");
 // Slack allows one app about 100 appends a minute, shared by every chat it is writing in.
 const APPEND_EVERY: Duration = Duration::from_secs(2);
 
@@ -330,7 +331,10 @@ fn next_piece(rest: &str, room: usize) -> Option<&str> {
     {
         Some((at, space)) => at + space.len_utf8(),
         // Some languages write no spaces.
-        None => words.chars().nth(OPENS_AT_CHARS - 1).map(|_| words.len())?,
+        None => words
+            .chars()
+            .nth(OPENS_AT_CHARS.get() - 1)
+            .map(|_| words.len())?,
     };
     let piece = &words[..end];
     (!piece.trim().is_empty() && piece.chars().nth(room).is_none()).then_some(piece)
@@ -358,7 +362,7 @@ async fn gone(leaving: &mut Option<Leaving>) {
 }
 
 fn opens(text: &str) -> bool {
-    text.chars().nth(OPENS_AT_CHARS - 1).is_some()
+    text.chars().nth(OPENS_AT_CHARS.get() - 1).is_some()
 }
 
 fn rendered(outcome: &'static str, category: Option<&'static str>) {

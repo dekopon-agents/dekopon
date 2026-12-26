@@ -712,6 +712,7 @@ mod tests {
             let CommandRunOutcome::Proposed {
                 capability,
                 input,
+                memory: None,
                 secret_use,
             } = provider::command::<HttpProbe>(&argv, false)
             else {

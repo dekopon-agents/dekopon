@@ -153,6 +153,7 @@ permit(principal == Dekopon::Principal::"cpetersen",
                     1,
                 )
                 .expect("valid W3C parent fixture"),
+                memory: None,
                 secret_use: None,
                 input: json!({"text": "hello through broker"}),
             },
