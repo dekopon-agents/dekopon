@@ -60,6 +60,17 @@ pub(super) async fn listen(
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(TransportError::Io)?;
+    serve(listener, router, name, request_timeout, server);
+    Ok(())
+}
+
+pub(super) fn serve(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    name: String,
+    request_timeout: Duration,
+    server: &mut tokio::task::JoinSet<()>,
+) {
     server.spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         let mut refusals = RefusalWindow::default();
@@ -142,7 +153,6 @@ pub(super) async fn listen(
             }
         }
     });
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
