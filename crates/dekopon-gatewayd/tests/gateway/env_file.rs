@@ -219,7 +219,7 @@ fn a_refused_env_file_stops_before_serving() {
         broker.accept().map(|_| ()).map_err(|error| error.kind()),
         Err(std::io::ErrorKind::WouldBlock)
     );
-    assert!(!directory.path().join("dev.sock").exists());
+    assert!(!directory.path().join(SOCKET).exists());
 }
 
 #[test]
@@ -324,7 +324,7 @@ async fn a_model_key_follows_inherited_then_file() {
         ("file.sock", None, "File key answered."),
     ] {
         let socket = directory.join(socket);
-        config["transports"][0]["socketPath"] = json!(socket);
+        config["fauxlack"]["socketPath"] = json!(socket);
         let config_path = directory.join("model-key.json");
         write_owner_only(
             &config_path,
@@ -351,7 +351,7 @@ async fn a_model_key_follows_inherited_then_file() {
         })
         .await
         .expect("the loaded gateway serves");
-        let reply = tokio::task::spawn_blocking(move || ask(&socket, MAPPED_SUBJECT, "which key?"))
+        let reply = tokio::task::spawn_blocking(move || ask(&socket, "which key?"))
             .await
             .expect("ask");
         assert_eq!(reply, expected);

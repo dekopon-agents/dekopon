@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
 """Real daemon fixture; only the OpenAI-compatible model is a loopback stand-in.
 
-Configuration, policy, bash response and local request follow
-crates/dekopon-gatewayd/tests/gateway.rs broker_config/gateway_config/ask/boot_in.
+Configuration, policy and bash response follow
+crates/dekopon-gatewayd/tests/gateway.rs broker_config/gateway_config_with/boot_in.
 """
 import http.server
 import json
 import os
 from pathlib import Path
 import signal
-import socket
 import stat
 import subprocess
 import sys
 import threading
 import time
 
-SUBJECT = "drn:tel:number::16034700182"
+SUBJECT = "drn:fauxlack:user:acme:ualice"
 PAYLOAD = "DEKOPON_OTEL_SMOKE_INPUT_MUST_APPEAR"
 CREDENTIAL = "DEKOPON_OTEL_SMOKE_CREDENTIAL_MUST_NOT_APPEAR"
 ANSWER = "The authorized probe completed."
@@ -46,7 +45,7 @@ def main():
                 calls.append(1)
                 if len(calls) == 1:
                     assert any(m.get("role") == "user" and PAYLOAD in m.get("content", "")
-                               for m in request["messages"]), "missing local request"
+                               for m in request["messages"]), "missing chat message"
                     message = {"role": "assistant", "content": None, "tool_calls": [{
                         "id": "probe-call", "type": "function", "function": {
                             "name": "bash", "arguments": json.dumps({
@@ -141,7 +140,7 @@ permit(principal == Dekopon::Principal::"smoke-user",
             "providers": [str(root / "examples/providers/cli-probe-provider.wasm")],
             "identities": [{"uid": os.geteuid(), "principal": "dekopon-gatewayd",
                 "actor": {"type": "service", "principal": "dekopon-gatewayd"},
-                "attestor": {"namespaces": ["drn:tel:*:*:*"]}}],
+                "attestor": {"namespaces": ["drn:fauxlack:user:acme:*"]}}],
             "principals": {"smoke-user": {"subjects": [SUBJECT]}},
             "capabilities": {"cli-probe": {
                 "constraints": {"timeoutMs": 30000},
@@ -155,8 +154,11 @@ permit(principal == Dekopon::Principal::"smoke-user",
         gateway_config = write("gateway.json", {
             "apiVersion": "dekopon.dev/gatewayd/v1alpha1", "catalogPath": catalog,
             "broker": {"socketPath": str(directory / "broker.sock"), "serverUid": os.geteuid()},
-            "transports": [{"name": "dev", "kind": "local", "allowedSubjects": [SUBJECT],
-                            "socketPath": str(directory / "dev.sock")}],
+            "transports": [{"name": "dev", "kind": "fauxlack", "server": "acme", "bot": "udekopon"}],
+            "fauxlack": {"socketPath": str(directory / "fauxlack.sock"), "servers": [{"id": "acme",
+                "users": [{"id": "ualice", "name": "alice"},
+                          {"id": "udekopon", "name": "dekopon", "bot": True}],
+                "directMessages": [{"id": "dalice", "members": ["ualice", "udekopon"]}]}]},
             # The stub answers one JSON completion and ignores `stream`, which is exactly the
             # endpoint `stream: false` exists for; the default asks for an event stream.
             "models": [{"name": "stub", "kind": "openaiCompatible", "model": "smoke-model",
@@ -167,20 +169,13 @@ permit(principal == Dekopon::Principal::"smoke-user",
                 "limits": {"maxSteps": 4, "maxCapabilityCalls": 4}}],
             "sessions": {"maxConcurrent": 1}, "shutdownGraceMs": 15000, "telemetry": telemetry})
         gateway = start("dekopon-gatewayd", gateway_config, {"SMOKE_MODEL_KEY": CREDENTIAL})
-        path = ready("dev.sock", gateway)
-        with socket.socket(socket.AF_UNIX) as client:
-            client.settimeout(60)
-            client.connect(str(path))
-            client.sendall((json.dumps({"subject": SUBJECT,
-                "conversation": {"kind": "directMessage", "id": "dev"},
-                "text": PAYLOAD}) + "\n").encode())
-            answer = {}
-            with client.makefile("rb") as reader:
-                while not answer.keys() & {"reply", "outcome"}:
-                    line = reader.readline(65537)
-                    assert len(line) <= 65536 and line.endswith(b"\n"), "response line bound"
-                    answer = json.loads(line)
-            assert answer.get("reply") == ANSWER, "unexpected local reply"
+        path = ready("fauxlack.sock", gateway)
+        posted = subprocess.run(
+            [str(root / "target/debug/dekopon-gatewayd"), "fauxlack", "post", "--socket", str(path),
+             "--from", "alice", "--in", "dalice", PAYLOAD],
+            env={"PATH": os.defpath, "HOME": str(directory)}, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=60)
+        assert posted.returncode == 0 and posted.stdout == ANSWER + "\n", "unexpected reply"
         assert len(calls) == 2 and not failures, "model exchange failed"
         stop(gateway)
         stop(broker)
@@ -189,7 +184,7 @@ permit(principal == Dekopon::Principal::"smoke-user",
         assert any(r.get("audit.event") == "broker.execution" and r.get("capability.id") == "cli-probe.upper"
                    and r.get("outcome") == "Succeeded" and r.get("principal") == "smoke-user"
                    for r in records), "authorized probe execution missing from broker audit"
-        print("Real broker + gateway: private local turn, two model calls, authorized probe audit verified")
+        print("Real broker + gateway: one turn in the pretend chat, two model calls, authorized probe audit verified")
     finally:
         signal.alarm(0)
         for process in reversed(processes):

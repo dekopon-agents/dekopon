@@ -14,9 +14,7 @@ SCOPE = ("Same-UID, read-only development only: both daemons run as you, so anyt
          "you can read this setup and rewrite its policy. Give provider secrets or write "
          "capabilities separate daemon UIDs instead.")
 MODEL_KEY_ENV = "OPENROUTER_API_KEY"
-PRINCIPAL = "you"
-SUBJECT = "drn:tel:number::15550000001"
-PRETEND = {name: f"drn:fauxlack:user:acme:u{name}" for name in ("alice", "bob")}
+PEOPLE = {name: f"drn:fauxlack:user:acme:u{name}" for name in ("alice", "bob")}
 AGENT = "starter"
 HELLO = "shout hello"
 REFUSED = "run `probe reverse --text hello` and quote what it prints"
@@ -37,7 +35,7 @@ def q(value):
 
 def broker_yaml(directory, uid):
     people = "".join(f"  {name}:\n    subjects: [{q(subject)}]\n"
-                     for name, subject in {PRINCIPAL: SUBJECT, **PRETEND}.items())
+                     for name, subject in PEOPLE.items())
     return f"""\
 apiVersion: dekopon.dev/brokerd/v1alpha1
 socketPath: {q(directory / "broker.sock")}
@@ -49,7 +47,7 @@ identities:
   - uid: {uid}
     principal: dekopon-gatewayd
     actor: {{type: service, principal: dekopon-gatewayd}}
-    attestor: {{namespaces: ["drn:tel:number:*:*", "drn:fauxlack:user:acme:*"]}}
+    attestor: {{namespaces: ["drn:fauxlack:user:acme:*"]}}
 principals:
 {people}capabilities:
   cli-probe:
@@ -72,9 +70,9 @@ permit(principal == Dekopon::Principal::"{name}",
        resource == Dekopon::Provider::"cli-probe")
 when {{ context has via && context.via == "dekopon-gatewayd"
      && context has agent && context.agent == "{AGENT}" }};
-""" for name in (PRINCIPAL, *PRETEND))
+""" for name in PEOPLE)
 
-def gatewayd_yaml(directory, uid, models=OPENROUTER, allowed_subjects=(SUBJECT,)):
+def gatewayd_yaml(directory, uid, models=OPENROUTER):
     return f"""\
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: catalog.yaml
@@ -82,10 +80,6 @@ broker:
   socketPath: {q(directory / "broker.sock")}
   serverUid: {uid}
 transports:
-  - name: local
-    kind: local
-    allowedSubjects: {json.dumps(allowed_subjects)}
-    socketPath: {q(directory / "local.sock")}
   - {{name: pretend, kind: fauxlack, server: acme, bot: udekopon}}
 # A pretend chat that `dekopon-gatewayd fauxlack` posts to. The broker's policy names alice and bob,
 # and nothing names carol, so the agent refuses that person.
@@ -107,10 +101,6 @@ fauxlack:
         - {{id: dcarol, members: [ucarol, udekopon]}}
 models:
 {models}routes:
-  - transport: local
-    conversation: {{kind: [directMessage]}}
-    agent: {AGENT}
-    memory: {{mode: persistent}}
   - transport: pretend
     conversation: {{kind: [directMessage, groupDirectMessage]}}
     agent: {AGENT}
@@ -158,8 +148,8 @@ def next_steps(directory):
     def path(name):
         return shlex.quote(str(directory / name))
 
-    def message(text):
-        return json.dumps({"subject": SUBJECT, "text": text})
+    def post(text):
+        return f"dekopon-gatewayd fauxlack post --from alice --in dalice {shlex.quote(text)}"
 
     return f"""\
 Rendered {directory}
@@ -167,13 +157,12 @@ Rendered {directory}
 Run each in its own terminal, in order. The second hides your key:
   dekopon-brokerd --config {path("broker.yaml")}
   echo 'OpenRouter key:' && {MODEL_KEY_ENV}="$(read -rs key && printf %s "$key")" dekopon-gatewayd --config {path("gatewayd.yaml")}
-  nc -U {path("local.sock")}
+  {post(HELLO)}
 
-Paste this into nc and leave it open until HELLO comes back:
-  {message(HELLO)}
+The third writes as Alice in a pretend chat, and prints HELLO.
 
 Then this, refused because policies.cedar and broker.yaml grant only upper:
-  {message(REFUSED)}"""
+  {post(REFUSED)}"""
 
 
 def main():

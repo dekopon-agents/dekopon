@@ -1,14 +1,20 @@
-# Local socket, as rendered by examples/native-readonly/render.py; talk to it with `dekopon-gatewayd chat`.
+# A pretend chat on this machine; write in it with `dekopon-gatewayd fauxlack post`.
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: catalog.yaml
 broker:
   socketPath: /home/you/dekopon/broker.sock
   serverUid: 501
 transports:
-  - name: local
-    kind: local
-    allowedSubjects: ["drn:tel:number::15550000001"]
-    socketPath: /home/you/dekopon/local.sock
+  - {name: pretend, kind: fauxlack, server: acme, bot: udekopon}
+fauxlack:
+  socketPath: /home/you/dekopon/fauxlack.sock
+  servers:
+    - id: acme
+      users:
+        - {id: ualice, name: alice}
+        - {id: udekopon, name: dekopon, bot: true}
+      directMessages:
+        - {id: dalice, members: [ualice, udekopon]}
 models:
   - name: openrouter
     kind: openrouter
@@ -17,7 +23,7 @@ models:
     timeoutMs: 120000
     classes: [reasoning]
 routes:
-  - transport: local
+  - transport: pretend
     conversation: {kind: [directMessage]}
     agent: starter
     memory: {mode: persistent}

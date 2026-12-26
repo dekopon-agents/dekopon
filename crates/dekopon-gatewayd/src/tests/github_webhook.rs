@@ -143,7 +143,7 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
     let mut bad = doc.clone();
     bad["routes"][0]["transport"] = json!("dev");
     bad["transports"].as_array_mut().unwrap().push(json!({
-        "name": "dev", "kind": "local", "socketPath": directory.path().join("dev.sock")
+        "name": "dev", "kind": "fauxlack", "server": "acme", "bot": "udekopon"
     }));
     assert!(reports(
         &load(directory.path(), &bad).await.unwrap_err(),

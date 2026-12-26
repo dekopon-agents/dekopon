@@ -159,7 +159,7 @@ of a secret or chat sender.
 
    ```cedar
    @id("starter-fetches")
-   permit(principal == Dekopon::Principal::"you",
+   permit(principal == Dekopon::Principal::"alice",
           action == Dekopon::Action::"http-probe.fetch",
           resource == Dekopon::Provider::"http-probe")
    when { context.via == "dekopon-gatewayd" && context.agent == "starter" };
@@ -169,10 +169,10 @@ of a secret or chat sender.
    starter's allow only `probe upper`.
 
 6. Run `dekopon-brokerd check --materialized broker.yaml`. Restart the broker for the new provider,
-   then paste into the starter's `nc`:
+   then ask:
 
-   ```json
-   {"subject": "drn:tel:number::15550000001", "text": "run `httpprobe fetch --uri https://api.example.com/v1/me` and quote it"}
+   ```sh
+   dekopon-gatewayd fauxlack post --from alice --in dalice 'run `httpprobe fetch --uri https://api.example.com/v1/me` and quote it'
    ```
 
 To change the key, repeat step 3; the next call uses it.

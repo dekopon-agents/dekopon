@@ -6,8 +6,15 @@ pub(crate) fn document(directory: &Path) -> Value {
         "catalogPath": directory.join("dekopon.yaml"),
         "broker": { "socketPath": directory.join("broker.sock"), "serverUid": 501 },
         "transports": [
-            { "name": "dev", "kind": "local", "socketPath": directory.join("dev.sock") }
+            { "name": "dev", "kind": "fauxlack", "server": "acme", "bot": "udekopon" }
         ],
+        "fauxlack": {
+            "socketPath": directory.join("fauxlack.sock"),
+            "servers": [{ "id": "acme", "users": [
+                { "id": "udekopon", "name": "dekopon", "bot": true },
+                { "id": "upeer", "name": "peer", "bot": true }
+            ] }]
+        },
         "models": [
             {
                 "name": "local-qwen",

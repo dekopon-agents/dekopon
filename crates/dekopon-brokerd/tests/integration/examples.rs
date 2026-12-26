@@ -587,10 +587,10 @@ identities:
   - uid: {}
     principal: {GATEWAY}
     actor: {{type: service, principal: {GATEWAY}}}
-    attestor: {{namespaces: ["drn:tel:number:*:*"]}}
+    attestor: {{namespaces: ["drn:fauxlack:user:acme:*"]}}
 principals:
-  you:
-    subjects: ["drn:tel:number::15550000001"]
+  alice:
+    subjects: ["drn:fauxlack:user:acme:ualice"]
 {config}"#,
         dekopon_brokerd::CONFIG_API_VERSION,
         dekopon_brokerd::current_uid(),

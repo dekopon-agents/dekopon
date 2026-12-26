@@ -7,16 +7,8 @@ use super::{
     *,
 };
 
-const SOCKET: &str = "fauxlack.sock";
-
-pub(super) fn configure_gateway(socket: &Path, config: &mut Value) {
-    let team: Value = serde_yaml::from_str(include_str!("team.yaml")).expect("a manifest");
-    config["fauxlack"] = json!({"socketPath": socket, "servers": team["servers"]});
-}
-
 fn timing() -> Timing {
     Timing {
-        fauxlack_socket: Some(SOCKET),
         fauxlack_servers: vec!["acme".into()],
         fauxlack_memory: true,
         ..Timing::default()
@@ -31,7 +23,7 @@ fn command(fixture: &Fixture, arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"));
     command
         .args(["fauxlack", arguments[0], "--socket"])
-        .arg(fixture.directory.path().join(SOCKET))
+        .arg(fixture.socket())
         .args(&arguments[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -770,7 +762,7 @@ async fn a_reload_keeps_the_pretend_chat_and_a_changed_one_waits_for_a_restart()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_example_in_the_help_runs_as_printed_on_the_sample_settings() {
+async fn the_commands_in_the_help_and_the_readme_run_as_printed_on_the_sample_settings() {
     let _audit = Audit::unread().await;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let parent = temporary();
@@ -782,7 +774,14 @@ async fn the_example_in_the_help_runs_as_printed_on_the_sample_settings() {
         .expect("python3 renders the sample");
     assert!(rendered.status.success(), "{}", err(&rendered));
     let model = spawn_model(
-        vec![shout("a", "hello"), final_answer("HELLO")],
+        vec![
+            shout("help", "hello"),
+            final_answer("HELLO"),
+            shout("readme", "hello"),
+            final_answer("HELLO"),
+            bash_tool_call("refused", "probe reverse --text hello"),
+            final_answer("cli-probe.reverse isn't granted in this chat."),
+        ],
         Duration::ZERO,
         None,
         None,
@@ -817,41 +816,69 @@ async fn the_example_in_the_help_runs_as_printed_on_the_sample_settings() {
         Duration::ZERO,
         32,
     ));
-    wait_for_socket(&setup.join(SOCKET), &mut gateway).await;
+    let socket = setup.join("fauxlack.sock");
+    wait_for_socket(&socket, &mut gateway).await;
 
     let binary = Path::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"));
     let help = Command::new(binary)
         .args(["fauxlack", "--help"])
         .output()
         .expect("the help prints");
-    let example = out(&help)
-        .lines()
-        .find_map(|line| line.strip_prefix("  dekopon-gatewayd fauxlack post "))
-        .expect("the help shows an example");
-    let mut shell = Command::new("sh");
-    shell
-        .arg("-c")
-        // The test names its gateway, because the machine may run others.
-        .arg(format!(
-            "'{}' fauxlack post --socket '{}' {example}",
-            binary.display(),
-            setup.join(SOCKET).display()
-        ))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = finish(shell).await;
-    assert_eq!(output.status.code(), Some(0), "{}", err(&output));
-    assert_eq!(out(&output), "HELLO\n");
+    let readme = fs::read_to_string(root.join("README.md")).expect("the README");
+    let posts = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(|line| {
+                line.trim_start()
+                    .strip_prefix("dekopon-gatewayd fauxlack post ")
+            })
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    let (shown, started) = (posts(out(&help)), posts(&readme));
+    let [greeting, refusal] = started.as_slice() else {
+        panic!("the README's first message and its refusal: {started:?}");
+    };
+    for (example, answer, exit) in [
+        (&shown[0], "HELLO\n", "exit 0"),
+        (greeting, "HELLO\n", "exit 0"),
+        (
+            refusal,
+            "cli-probe.reverse isn't granted in this chat.\n",
+            "exit 127",
+        ),
+    ] {
+        let mut shell = Command::new("sh");
+        shell
+            .arg("-c")
+            // The test names its gateway, because the machine may run others.
+            .arg(format!(
+                "'{}' fauxlack post --socket '{}' {example}",
+                binary.display(),
+                socket.display()
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = finish(shell).await;
+        assert_eq!(output.status.code(), Some(0), "{}", err(&output));
+        assert_eq!(out(&output), answer);
+        assert!(
+            err(&output).contains(&format!("udekopon ended [1] {exit}")),
+            "{}",
+            err(&output)
+        );
+    }
+    let prompts = serde_json::to_string(&*model.prompts.lock()).expect("prompts serialize");
     assert!(
-        err(&output).contains("udekopon ended [1] exit 0"),
-        "{}",
-        err(&output)
+        prompts.contains(
+            "cli-probe.reverse isn't granted in this chat. Granted here: cli-probe.upper."
+        ),
+        "{prompts}"
     );
     let mut unnamed = Command::new(binary);
     unnamed
         .args(["fauxlack", "post", "--socket"])
-        .arg(setup.join(SOCKET))
+        .arg(&socket)
         .args(["--from", "carol", "--in", "team", "@dekopon hello"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -864,7 +891,7 @@ async fn the_example_in_the_help_runs_as_printed_on_the_sample_settings() {
         "{}",
         err(&unnamed)
     );
-    assert_eq!(model.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(model.requests.load(Ordering::SeqCst), 6);
     stop_gateway.send(()).expect("the gateway runs");
     gateway
         .await
@@ -904,7 +931,7 @@ async fn a_stopping_gateway_refuses_posts_and_stops_and_still_delivers_the_runni
     .spawn()
     .expect("the command starts");
     read_steps_until(&mut interrupted, "posted m").await;
-    let mut uploading = tokio::net::UnixStream::connect(fixture.directory.path().join(SOCKET))
+    let mut uploading = tokio::net::UnixStream::connect(fixture.socket())
         .await
         .expect("the socket takes an upload");
     let begun = json!({"post": {

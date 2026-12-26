@@ -4061,6 +4061,9 @@ mod tests {
     const PREAMBLE: &str = "apiVersion: dekopon.dev/gatewayd/v1alpha1\n\
          catalogPath: dekopon.yaml\n\
          broker: { socketPath: /run/dekopon/broker.sock, serverUid: 501 }\n\
+         fauxlack:\n\
+         \x20 socketPath: fauxlack.sock\n\
+         \x20 servers: [{ id: acme, users: [{ id: udekopon, name: dekopon, bot: true }] }]\n\
          models:\n\
          \x20 - name: m\n\
          \x20   kind: openaiCompatible\n\
@@ -4102,7 +4105,7 @@ mod tests {
         assert!(
             logged.starts_with(
                 "gateway configuration document is not strict valid YAML/JSON: models: invalid type: \
-                 string [value], expected u64 at line 5 column 3"
+                 string [value], expected u64 at line 8 column 3"
             ),
             "{logged}"
         );
@@ -4210,7 +4213,7 @@ mod tests {
 
     fn stranger_document(sessions: &str, route: &str) -> String {
         format!(
-            "{PREAMBLE}sessions:\n  indicators: {{ {sessions} }}\ntransports:\n  - name: dev\n    kind: local\n    socketPath: dev.sock\nroutes:\n  - transport: dev\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    indicators: {{ {route} }}\n"
+            "{PREAMBLE}sessions:\n  indicators: {{ {sessions} }}\ntransports:\n  - name: dev\n    kind: fauxlack\n    server: acme\n    bot: udekopon\nroutes:\n  - transport: dev\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    indicators: {{ {route} }}\n"
         )
     }
 
@@ -4468,7 +4471,7 @@ routes:
 
     fn output_config(settings: &str, limits: &str) -> Result<super::ResolvedConfig, ConfigError> {
         resolved(&format!(
-            "{settings}\ntransports: [{{name: dev, kind: local, socketPath: dev.sock}}]\nroutes:\n  - transport: dev\n    conversation: {{kind: [directMessage]}}\n    agent: reviewer\n    limits: {{{limits}}}\n"
+            "{settings}\ntransports: [{{name: dev, kind: fauxlack, server: acme, bot: udekopon}}]\nroutes:\n  - transport: dev\n    conversation: {{kind: [directMessage]}}\n    agent: reviewer\n    limits: {{{limits}}}\n"
         ))
     }
 
@@ -4663,8 +4666,9 @@ routes:
   indicators: { mode: off, status: off, reaction: { working: off, seen: on } }
 transports:
   - name: dev
-    kind: local
-    socketPath: dev.sock
+    kind: fauxlack
+    server: acme
+    bot: udekopon
     indicators:
       mode: native
       reaction: { seen: off }
@@ -4691,8 +4695,9 @@ routes:
   indicators: { mode: off, reaction: { seen: on } }
 transports:
   - name: dev
-    kind: local
-    socketPath: dev.sock
+    kind: fauxlack
+    server: acme
+    bot: udekopon
     indicators: { mode: null, reaction: { seen: null } }
 routes:
   - transport: dev
@@ -4743,8 +4748,9 @@ routes:
         use dekopon_broker_protocol::ConversationKind;
         let config = resolved("transports:
   - name: dev
-    kind: local
-    socketPath: dev.sock
+    kind: fauxlack
+    server: acme
+    bot: udekopon
     indicators: { mode: native, progress: message, keepAlive: { atSeconds: [15], everySeconds: 60, max: 10 } }
 routes:
   - transport: dev
@@ -4764,16 +4770,16 @@ routes:
         assert!(super::decode(valid.as_bytes()).is_ok());
         for invalid in [
             valid.replace(
-                "socketPath: dev.sock",
-                "socketPath: dev.sock\n    liveness: {mode: native}",
+                "bot: udekopon",
+                "bot: udekopon\n    liveness: {mode: native}",
             ),
             valid.replace(
-                "socketPath: dev.sock",
-                "socketPath: dev.sock\n    indicators: {classicFallback: reaction}",
+                "bot: udekopon",
+                "bot: udekopon\n    indicators: {classicFallback: reaction}",
             ),
             valid.replace(
-                "socketPath: dev.sock",
-                "socketPath: dev.sock\n    indicators: {reaction: {seen: maybe}}",
+                "bot: udekopon",
+                "bot: udekopon\n    indicators: {reaction: {seen: maybe}}",
             ),
         ] {
             assert!(matches!(
@@ -4789,8 +4795,9 @@ routes:
         let config = resolved(
             "transports:
   - name: dev
-    kind: local
-    socketPath: dev.sock
+    kind: fauxlack
+    server: acme
+    bot: udekopon
 routes:
   - transport: dev
     conversation: { kind: [directMessage] }
@@ -4869,8 +4876,9 @@ routes:
         let error = resolved(
             "transports:
   - name: dev
-    kind: local
-    socketPath: dev.sock
+    kind: fauxlack
+    server: acme
+    bot: udekopon
   - name: slack
     kind: slackSocketMode
     appTokenEnv: A
@@ -5050,8 +5058,9 @@ routes:
         let error = resolved(
             "transports:
   - name: dev
-    kind: local
-    socketPath: dev.sock
+    kind: fauxlack
+    server: acme
+    bot: udekopon
   - name: wa
     kind: whatsappCloudApi
     appSecretEnv: pasted secret
@@ -5093,7 +5102,7 @@ routes:
 
     #[test]
     fn invalid_keep_alive_and_template_are_reported_together() {
-        let error = resolved("transports:\n  - name: dev\n    kind: local\n    socketPath: dev.sock\nroutes:\n  - transport: dev\n    conversation: { kind: [directMessage] }\n    agent: reviewer\n    indicators: { mode: native, keepAlive: { everySeconds: 0 }, templates: { working: '{word}' } }\n").unwrap_err();
+        let error = resolved("transports:\n  - name: dev\n    kind: fauxlack\n    server: acme\n    bot: udekopon\nroutes:\n  - transport: dev\n    conversation: { kind: [directMessage] }\n    agent: reviewer\n    indicators: { mode: native, keepAlive: { everySeconds: 0 }, templates: { working: '{word}' } }\n").unwrap_err();
         let ConfigError::Invalid { problems, .. } = error else {
             panic!("expected semantic refusals")
         };
@@ -5289,16 +5298,16 @@ routes:
         let slack = "    kind: slackSocketMode\n    appTokenEnv: A\n    botTokenEnv: B\n";
         let telegram = "    kind: telegramLongPoll\n    botTokenEnv: A\n";
         let discord = "    kind: discordGateway\n    botTokenEnv: A\n";
-        let local = "    kind: local\n    socketPath: dev.sock\n";
+        let fauxlack = "    kind: fauxlack\n    server: acme\n    bot: udekopon\n";
         let card = "progress: card";
         assert!(refused(slack, card).is_empty());
-        for transport in [telegram, discord, local] {
+        for transport in [telegram, discord, fauxlack] {
             assert_eq!(refused(transport, card), ["progress"], "{transport}");
         }
         let both = "progress: card, statusText: true";
         assert_eq!(refused(slack, both), ["statusText"]);
         assert_eq!(
-            refused(local, both),
+            refused(fauxlack, both),
             ["statusText", "progress", "statusText"]
         );
     }
@@ -5403,7 +5412,7 @@ routes:
             ),
         ] {
             let config = resolved(&format!(
-                "transports:\n  - name: dev\n    kind: local\n    socketPath: dev.sock\n    {block}\nroutes:\n  - transport: dev\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n"
+                "transports:\n  - name: dev\n    kind: fauxlack\n    server: acme\n    bot: udekopon\n    {block}\nroutes:\n  - transport: dev\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n"
             )).expect("defaults and explicit settings resolve");
             let settings = config.routes[0].indicators[&ConversationKind::DirectMessage].settings;
             assert_eq!(settings.mode, mode, "{block}");
@@ -5418,8 +5427,9 @@ routes:
         let config = resolved(
             "transports:
   - name: dev
-    kind: local
-    socketPath: dev.sock
+    kind: fauxlack
+    server: acme
+    bot: udekopon
     indicators: { mode: native, progress: off, cancelButton: true }
 routes:
   - transport: dev
@@ -5472,7 +5482,7 @@ routes:
             ),
         ] {
             let result = resolved(&format!(
-                "transports:\n  - name: dev\n    kind: local\n    socketPath: dev.sock\n    indicators: {{ mode: native, {block} }}\nroutes:\n  - transport: dev\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    progressDetail: {detail}\n"
+                "transports:\n  - name: dev\n    kind: fauxlack\n    server: acme\n    bot: udekopon\n    indicators: {{ mode: native, {block} }}\nroutes:\n  - transport: dev\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    progressDetail: {detail}\n"
             ));
             assert_eq!(result.is_ok(), valid, "{block} / {detail}: {result:?}");
             if let Err(error) = result {
@@ -5483,7 +5493,7 @@ routes:
             }
         }
         let error = resolved(
-            "transports:\n  - name: dev\n    kind: local\n    socketPath: dev.sock\n    indicators: { mode: native, progress: off, cancelButton: true }\nroutes:\n  - transport: dev\n    conversation: { kind: [directMessage] }\n    agent: reviewer\n    progressDetail: off\n"
+            "transports:\n  - name: dev\n    kind: fauxlack\n    server: acme\n    bot: udekopon\n    indicators: { mode: native, progress: off, cancelButton: true }\nroutes:\n  - transport: dev\n    conversation: { kind: [directMessage] }\n    agent: reviewer\n    progressDetail: off\n"
         ).expect_err("both incompatible settings must be reported");
         let rendered = error.to_string();
         assert!(
@@ -5501,8 +5511,9 @@ routes:
         let config = resolved(
             "transports:\n\
              \x20 - name: dev\n\
-             \x20   kind: local\n\
-             \x20   socketPath: dev.sock\n\
+             \x20   kind: fauxlack\n\
+             \x20   server: acme\n\
+             \x20   bot: udekopon\n\
              \x20   indicators: { mode: native, progress: message }\n\
              routes:\n\
              \x20 - transport: dev\n\
@@ -5539,8 +5550,9 @@ routes:
         let config = resolved(
             "transports:\n\
              \x20 - name: dev\n\
-             \x20   kind: local\n\
-             \x20   socketPath: dev.sock\n\
+             \x20   kind: fauxlack\n\
+             \x20   server: acme\n\
+             \x20   bot: udekopon\n\
              stopWords: [\"  STOP \", Basta]\n\
              routes:\n\
              \x20 - transport: dev\n\
@@ -5557,11 +5569,15 @@ routes:
 
     const HEAD: &str = "apiVersion: dekopon.dev/gatewayd/v1alpha1\n\
          catalogPath: dekopon.yaml\n\
-         broker: { socketPath: /run/dekopon/broker.sock, serverUid: 501 }\n";
+         broker: { socketPath: /run/dekopon/broker.sock, serverUid: 501 }\n\
+         fauxlack:\n\
+         \x20 socketPath: fauxlack.sock\n\
+         \x20 servers: [{ id: acme, users: [{ id: udekopon, name: dekopon, bot: true }] }]\n";
     const TAIL: &str = "transports:\n\
          \x20 - name: dev\n\
-         \x20   kind: local\n\
-         \x20   socketPath: dev.sock\n\
+         \x20   kind: fauxlack\n\
+         \x20   server: acme\n\
+         \x20   bot: udekopon\n\
          routes:\n\
          \x20 - transport: dev\n\
          \x20   conversation: { kind: [directMessage] }\n\
@@ -5870,8 +5886,9 @@ routes:
         let config = resolved(
             "transports:\n\
              \x20 - name: dev\n\
-             \x20   kind: local\n\
-             \x20   socketPath: dev.sock\n\
+             \x20   kind: fauxlack\n\
+             \x20   server: acme\n\
+             \x20   bot: udekopon\n\
              routes:\n\
              \x20 - transport: dev\n\
              \x20   conversation: { kind: [directMessage] }\n\
@@ -5895,8 +5912,9 @@ routes:
     fn retired_inspection_points_to_explicit_cedar_authorization() {
         let document = "transports:\n\
              \x20 - name: dev\n\
-             \x20   kind: local\n\
-             \x20   socketPath: dev.sock\n\
+             \x20   kind: fauxlack\n\
+             \x20   server: acme\n\
+             \x20   bot: udekopon\n\
              routes:\n\
              \x20 - transport: dev\n\
              \x20   conversation: { kind: [directMessage] }\n\
@@ -5918,8 +5936,9 @@ routes:
         let error = resolved(
             "transports:\n\
              \x20 - name: dev\n\
-             \x20   kind: local\n\
-             \x20   socketPath: dev.sock\n\
+             \x20   kind: fauxlack\n\
+             \x20   server: acme\n\
+             \x20   bot: udekopon\n\
              routes:\n\
              \x20 - transport: dev\n\
              \x20   conversation: { kind: [directMessage] }\n\
@@ -5950,8 +5969,9 @@ routes:
          \x20 - {name: direct, kind: anthropic, model: claude, apiKeyEnv: ANTHROPIC_API_KEY}\n\
          transports:\n\
          \x20 - name: dev\n\
-         \x20   kind: local\n\
-         \x20   socketPath: dev.sock\n\
+         \x20   kind: fauxlack\n\
+         \x20   server: acme\n\
+         \x20   bot: udekopon\n\
          routes:\n";
 
     fn failover_document(routes: &[&str]) -> String {
