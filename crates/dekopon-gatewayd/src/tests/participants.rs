@@ -1499,7 +1499,7 @@ async fn chat_action_broker(
 
 const EVERY_ACTION: &str = r#"@id("actions") permit(principal, action, resource == Dekopon::Provider::"gateway-actions");"#;
 
-fn command_as(handle: &str, command: &str) -> AssistantTurn {
+pub(super) fn command_as(handle: &str, command: &str) -> AssistantTurn {
     let mut call = script_call(command);
     call.tool_calls[0].function.arguments = json!({"command": command, "as": handle}).to_string();
     call
