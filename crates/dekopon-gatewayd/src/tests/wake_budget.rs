@@ -24,7 +24,7 @@ fn refused(retry: Retry) -> Result<AssistantTurn, InferenceError> {
     Err(InferenceError::OverBudget(refusal(retry)))
 }
 
-fn spent() -> Result<AssistantTurn, InferenceError> {
+pub(super) fn spent() -> Result<AssistantTurn, InferenceError> {
     refused(Retry::After(WAIT))
 }
 
@@ -32,12 +32,14 @@ fn waits(what: &str, then: &str) -> String {
     format!("{what}\n\n{} {then}", refusal(Retry::After(WAIT)))
 }
 
-fn waiting_reminder(note: &str) -> String {
+pub(super) fn waiting_reminder(note: &str) -> String {
     waits(&format!("Reminder: {note}"), "I'll work on it then.")
 }
 
 fn room(broker: ResolvedBroker, directory: tempfile::TempDir, models: &Arc<ModelScript>) -> Room {
-    Room::new(directory, broker, Arc::new(Arc::clone(models)), (4, 16))
+    let mut room = Room::new(directory, broker, Arc::new(Arc::clone(models)), (4, 16));
+    room.remembers();
+    room
 }
 
 fn room_with(
@@ -393,7 +395,6 @@ async fn a_persons_own_message_over_budget_is_answered_with_the_refusal_alone() 
 async fn a_remembered_chat_holds_the_reminder_once_when_its_late_turn_runs() {
     let (mut room, models) = room_with([spent(), spent(), Ok(answer("done"))]);
     room.document["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
-    room.remembers();
     once(&room.store, anchor(), "call mom", Room::past());
     let serving = room.serve().await;
     room.posted_once_and_settled(&[&waiting_reminder("call mom"), "done"])

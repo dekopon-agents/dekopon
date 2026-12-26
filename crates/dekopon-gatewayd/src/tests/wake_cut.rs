@@ -57,7 +57,15 @@ struct Working {
 
 impl Working {
     async fn on(prepare: impl FnOnce(&mut Room), sent: Vec<InboundMessage>) -> Self {
-        let model = InterruptibleModel::at_request([script_call(FILED), answer("unread")], 2);
+        Self::scripted(FILED, prepare, sent).await
+    }
+
+    async fn scripted(
+        script: &str,
+        prepare: impl FnOnce(&mut Room),
+        sent: Vec<InboundMessage>,
+    ) -> Self {
+        let model = InterruptibleModel::at_request([script_call(script), answer("unread")], 2);
         let mut room = open(temporary(), Arc::new(Arc::clone(&model)));
         prepare(&mut room);
         let serving = room.serve().await;
@@ -282,6 +290,52 @@ async fn a_subagents_question_cut_by_a_restart_is_told_only_to_the_person_who_wr
             &text(&models.prompt(0)),
             &["which release?", "filed-ticket-12", NOTE, "go on"],
         );
+        serving.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_cut_reminder_and_its_job_share_one_replay_and_one_answer() {
+    for how in [End::Kill, End::Stop] {
+        let working = Working::scripted(
+            "sleep 600 &",
+            |room| {
+                once(&room.store, anchor(), "check the build", Room::past());
+            },
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(working.room.owed_jobs(), 1);
+        let (directory, _) = working.end(how).await;
+        let wait = match how {
+            End::Kill => None,
+            End::Stop => Some(budget::spent()),
+        };
+        let request = usize::from(wait.is_some());
+        let models = ModelScript::results(
+            wait.into_iter()
+                .chain([Ok(answer("checked")), Ok(answer("twice"))]),
+        );
+        let mut room = open(directory, Arc::new(Arc::clone(&models)));
+        let serving = room.serve().await;
+        let line = budget::waiting_reminder("check the build");
+        let expected = match how {
+            End::Kill => vec!["checked"],
+            End::Stop => vec![line.as_str(), "checked"],
+        };
+        room.posted_once_and_settled(&expected).await;
+        assert_eq!(models.requests(), request + 1);
+        in_order(
+            &text(&models.prompt(request)),
+            &[
+                "check the build",
+                NOTE,
+                "wake 1 is due again",
+                "job 1, cut after",
+            ],
+        );
+        assert!(wakes::stored_wakes(&room.store).is_empty());
+        assert_eq!(room.owed_jobs(), 0);
         serving.stop().await;
     }
 }

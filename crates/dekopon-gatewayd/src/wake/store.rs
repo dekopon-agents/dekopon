@@ -673,6 +673,10 @@ pub(crate) struct Fired {
 }
 
 impl Fired {
+    pub(crate) fn owes_turn(&self) -> bool {
+        self.owed == Owed::Turn
+    }
+
     pub(crate) const fn id(&self) -> WakeId {
         self.id
     }
@@ -1068,15 +1072,16 @@ impl WakeStore {
     }
 
     fn job_notice(&self, job: &EndedJob) -> JobNotice {
+        let mut ticket =
+            DeliveryTicket::issue(job.key.clone(), Delivered::Job(job.id()), self.me.upgrade());
+        if job.owes == Owed::Turn {
+            ticket.files.extend_from_slice(job.report.files());
+        }
         JobNotice {
             report: job.report.clone(),
             due: job.due,
             owed: job.owes.clone(),
-            ticket: DeliveryTicket::issue(
-                job.key.clone(),
-                Delivered::Job(job.id()),
-                self.me.upgrade(),
-            ),
+            ticket,
         }
     }
 
@@ -1099,17 +1104,23 @@ impl WakeStore {
         notice
     }
 
-    pub(super) fn told(&self, id: JobId, turn: &crate::session::TurnFile) {
-        if let Some(job) = self.state.lock().jobs.iter().find(|job| job.id() == id) {
-            turn.told_jobs(job.report.files());
-        }
-    }
-
     pub(crate) fn collected_job(&self, id: JobId) -> Result<(), StoreFailed> {
-        self.withdraw_jobs(|job| job.id() == id);
-        self.retire_jobs(&mut self.state.lock(), |job| {
-            job.id() == id && job.withdrawn()
-        })
+        let mut state = self.state.lock();
+        let Some(job) = state.jobs.iter_mut().find(|job| match job.report.files() {
+            [] => job.id() == id,
+            files => files.iter().any(|file| file.id == id),
+        }) else {
+            return Ok(());
+        };
+        if let JobReport::Finished(report) = &mut job.report
+            && report.files().len() > 1
+        {
+            report.collect(id);
+            return Ok(());
+        }
+        let report = job.id();
+        job.report.withdrawal().withdraw();
+        self.retire_jobs(&mut state, |job| job.id() == report)
     }
 
     pub(crate) fn withdraw_jobs(&self, withdrawn: impl Fn(&JobReport) -> bool) -> Vec<JobReport> {
@@ -1557,6 +1568,10 @@ impl WakeStore {
             let mut due = Vec::new();
             for job in &mut state.jobs {
                 if job.offer.due(now) {
+                    // A ticket already in flight still settles under the old number.
+                    if let JobReport::Finished(report) = &mut job.report {
+                        report.next_report();
+                    }
                     job.offer = Offer::InFlight;
                     due.push(self.job_notice(job));
                 }
@@ -1660,11 +1675,23 @@ impl WakeStore {
                     format!("I removed {what} {id}, because {reason}.")
                 }))
             }
-            Delivered::Job(id) => self
-                .retire_jobs(&mut self.state.lock(), |job| {
-                    job.id() == id && job.key == conversation
-                })
-                .map(|()| None),
+            Delivered::Job(id) => {
+                let mut state = self.state.lock();
+                let matches = |job: &EndedJob| job.id() == id && job.key == conversation;
+                let files = state
+                    .jobs
+                    .iter()
+                    .find(|job| matches(job))
+                    .filter(|job| lost.is_some() || job.owes != Owed::Turn)
+                    .map(|job| job.report.files().to_vec())
+                    .unwrap_or_default();
+                self.retire_jobs(&mut state, matches)?;
+                drop(state);
+                for file in files {
+                    file.remove();
+                }
+                Ok(None)
+            }
         }
     }
 

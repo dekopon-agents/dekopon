@@ -1916,7 +1916,23 @@ impl SessionGate {
     }
 }
 
+fn job_reports<'a>(
+    receipts: &'a Dispositions,
+    cut_wake: Option<&'a running::CutWake>,
+) -> impl Iterator<Item = &'a crate::wake::DeliveryTicket> {
+    receipts
+        .deliveries
+        .iter()
+        .chain(
+            cut_wake
+                .and_then(|wake| wake.jobs.as_ref())
+                .map(|(_, ticket)| ticket),
+        )
+        .filter(|ticket| ticket.reports_jobs())
+}
+
 struct TurnStart<'a> {
+    cut_wake: Option<&'a running::CutWake>,
     receipts: &'a mut Dispositions,
     timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
@@ -3370,6 +3386,10 @@ async fn run_admitted(
     );
     let arriving = std::mem::take(&mut message.assets);
     let timing = crate::progress::TurnTiming::start(admission.admitted_at, message.arrival);
+    let cut_wake = message
+        .message_id
+        .wake_id()
+        .and_then(|id| runner.running.take_cut_wake(id));
     let Ended {
         outcome,
         failure,
@@ -3383,6 +3403,7 @@ async fn run_admitted(
         &mut message,
         driver,
         TurnStart {
+            cut_wake: cut_wake.as_ref(),
             receipts: &mut receipts,
             cancellation,
             timing,
@@ -3413,23 +3434,33 @@ async fn run_admitted(
     if !outcome.is_answer() {
         questions.tell_unanswered();
     }
-    if let MessageId::Job { id, .. } = &message.message_id {
-        match delivery {
-            DeliveryDisposition::Rejected
-            | DeliveryDisposition::Unposted(_)
-            | DeliveryDisposition::OverBudget { .. } => {
+    let delivery = if delivery == DeliveryDisposition::Handled
+        && deferred.record.is_none()
+        && !turn.began()
+        && job_reports(&receipts, cut_wake.as_ref()).next().is_some()
+    {
+        DeliveryDisposition::Rejected
+    } else {
+        delivery
+    };
+    if let Some(wake) = cut_wake
+        && let Some(id) = message.message_id.wake_id()
+    {
+        runner.running.settle_cut_wake(id, wake, &delivery).await;
+    }
+    let handled = match delivery {
+        DeliveryDisposition::Handled => true,
+        DeliveryDisposition::Unposted(_) if message.message_id.wake_id().is_some() => true,
+        DeliveryDisposition::Unposted(_)
+        | DeliveryDisposition::OverBudget { .. }
+        | DeliveryDisposition::Rejected => {
+            if let MessageId::Job { id, .. } = &message.message_id {
                 runner.jobs.report_refused(*id);
             }
-            DeliveryDisposition::Handled
-            | DeliveryDisposition::Orphaned
-            | DeliveryDisposition::Refused => {}
+            false
         }
-    }
-    if delivery == DeliveryDisposition::Handled {
-        for ticket in &receipts.deliveries {
-            ticket.told(&turn);
-        }
-    }
+        DeliveryDisposition::Orphaned | DeliveryDisposition::Refused => false,
+    };
     for removal in receipts.settle(delivery).await {
         if answer(driver, &message, &removal).await {
             reply_delivered(outcome);
@@ -3459,7 +3490,7 @@ async fn run_admitted(
     receipts.finish(outcome);
     let saved = crate::memory::generation::drain(runner, deferred).await;
     running::in_file(move || {
-        if saved {
+        if saved && handled {
             turn.saved();
         }
         turn.close();
@@ -4056,9 +4087,14 @@ async fn session(
         let note = resumed.note(told);
         message.replace_words(note);
     } else if let Some(id) = message.message_id.wake_id()
-        && runner.running.take_cut_wake(id)
-        && let Some(words) = crate::wake::due_again(id, &message.text)
+        && let Some(wake) = start.cut_wake
     {
+        let mut words = crate::wake::due_again(id, &message.text)
+            .unwrap_or_else(|| std::mem::take(&mut message.text));
+        if let Some((note, _)) = &wake.jobs {
+            words.push('\n');
+            words.push_str(note);
+        }
         message.replace_words(words);
     }
     let cancellation = start.cancellation.clone();
@@ -4103,6 +4139,7 @@ async fn session_turn(
     message: &InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     TurnStart {
+        cut_wake,
         receipts,
         timing,
         cancellation,
@@ -4219,6 +4256,7 @@ async fn session_turn(
     } else {
         None
     };
+    let reporting_jobs = job_reports(receipts, cut_wake).next().is_some();
     let leg = match connect(runner, route, message).await {
         Ok(leg) => leg,
         Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::SessionRefused(
@@ -4241,7 +4279,11 @@ async fn session_turn(
                 .message_id
                 .wake_origin()
                 .is_some_and(crate::wake::WakeOrigin::repeats);
-            let quiet = lost_access && (repeats || message.trigger_instructions.is_some());
+            let quiet = if lost_access {
+                repeats || message.trigger_instructions.is_some()
+            } else {
+                reporting_jobs
+            };
             let reply = match refusal {
                 SessionRefusal::UnmappedSubject => {
                     tracing::info!(
@@ -4341,7 +4383,11 @@ async fn session_turn(
                 reason = "attestation-refused",
                 "gateway.session.rejected"
             );
-            if !is_follow && !is_space_wake && answer(driver, message, UNAUTHORIZED_REPLY).await {
+            if !reporting_jobs
+                && !is_follow
+                && !is_space_wake
+                && answer(driver, message, UNAUTHORIZED_REPLY).await
+            {
                 reply_delivered(MessageOutcome::Unauthorized);
             }
             return MessageOutcome::Unauthorized.into();
@@ -4461,7 +4507,10 @@ async fn session_turn(
     // about.
     if shared_room && leg.participant().is_none() {
         slack_history::record_refusal(runner, route, &key, message, None).await;
-        return MessageOutcome::Unauthorized.into();
+        return Ended {
+            delivery: DeliveryDisposition::Refused,
+            ..MessageOutcome::Unauthorized.into()
+        };
     }
     if granted.is_empty() {
         if shared_room {
@@ -4492,7 +4541,10 @@ async fn session_turn(
         if !is_follow && !is_space_wake && answer(driver, message, UNAUTHORIZED_REPLY).await {
             reply_delivered(MessageOutcome::Unauthorized);
         }
-        return MessageOutcome::Unauthorized.into();
+        return Ended {
+            delivery: DeliveryDisposition::Refused,
+            ..MessageOutcome::Unauthorized.into()
+        };
     }
     match message.message_id.owed() {
         Some(Owed::Post(text)) => {
@@ -4625,12 +4677,12 @@ async fn session_turn(
                     if let Some((incoming, authored)) = &mut room_message
                         && recalled.contains_message(incoming)
                     {
-                        // Slack repeats a post it already sent; the store offers a wake again only while its turn is owed.
-                        let Some(ran_again) = &ran_again else {
+                        if let Some(ran_again) = &ran_again {
+                            *authored = ran_again;
+                        } else if !matches!(message.message_id, MessageId::Job { .. }) {
                             tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
                             return MessageOutcome::Declined.into();
-                        };
-                        *authored = ran_again;
+                        }
                     }
                     recalled_notice = recalled.next_notice;
                     recalled_journal = recalled.snapshot;
@@ -4853,6 +4905,9 @@ async fn session_turn(
         && !cancellation.signal().is_cancelled()
     {
         runner.jobs.report_taken(*id);
+    }
+    for ticket in job_reports(receipts, cut_wake) {
+        ticket.told(&turn);
     }
     let speaker = crate::jobs::JobOwner::of(message);
     let job_notices: Vec<_> = stopped_jobs

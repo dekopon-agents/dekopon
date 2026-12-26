@@ -39,8 +39,8 @@ pub(crate) struct GoesOn {
 }
 
 impl GoesOn {
-    pub(crate) fn accepts(&self, anchor: &Anchor) -> bool {
-        self.anchor.same_thread(anchor)
+    pub(crate) const fn anchor(&self) -> &Anchor {
+        &self.anchor
     }
 
     pub(crate) fn include_jobs(&mut self, note: String) {
@@ -83,6 +83,7 @@ struct Cut {
     forgot: bool,
     took: Vec<Took>,
     files: Vec<AssetRow>,
+    jobs: Vec<dekopon_process::JobId>,
     follow: Option<String>,
     leave: Option<String>,
     pins: Vec<(RecordTurn, PinLine)>,
@@ -119,6 +120,7 @@ impl Cut {
             forgot: false,
             took: Vec::new(),
             files: Vec::new(),
+            jobs: Vec::new(),
             follow: None,
             leave: None,
             pins: Vec::new(),
@@ -162,6 +164,7 @@ impl Cut {
             Line::Asked => self.opening.asked = true,
             Line::MayFollow(may) => self.opening.may_follow = may,
             Line::File(file) => self.files.push(file),
+            Line::Jobs(ids) => self.jobs.extend(ids),
             Line::Follow(key) => self.follow = Some(key),
             Line::Leave(key) => self.leave = Some(key),
             Line::Pin(turn, pin) => self.pins.push((turn, pin)),
@@ -408,7 +411,15 @@ impl Start<'_> {
         } else {
             self.save(&mut cut)
         };
-        if cut.over.is_some() {
+        if let Some((delivered, _)) = cut.over {
+            if delivered
+                && let Saved::InItsChat = saved
+                && let Some(dir) = self.folder.directory()
+            {
+                for id in cut.jobs {
+                    crate::jobs::JobFile::retire(dir, id);
+                }
+            }
             return;
         }
         let (kept, carried) = match saved {
@@ -423,7 +434,10 @@ impl Start<'_> {
         }
         let own_row = match &cut.opening.origin {
             Origin::Wake { id } => {
-                self.folder.cut_wakes.lock().insert(*id);
+                self.folder
+                    .cut_wakes
+                    .lock()
+                    .insert(*id, CutWake { jobs: None });
                 true
             }
             Origin::Job { id } => {

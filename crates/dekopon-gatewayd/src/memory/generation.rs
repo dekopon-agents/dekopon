@@ -275,7 +275,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) -> bool {
             written.finish(runner);
             saved
         }
-        Ok(None) => true,
+        Ok(None) => false,
         Err(error) => {
             dekopon_core::warn_event!(
                 event: "gateway_journal_append_failed",

@@ -1031,7 +1031,14 @@ async fn a_restart_returns_both_jobs_to_the_cut_turn_without_running_them_again(
         assert_eq!(two["script"], cut);
         assert_eq!(two["outcome"], "interrupted");
         assert_eq!(two.get("exit"), Some(&Value::Null));
-        assert_eq!(two["output"], "first-22\nsecond-33");
+        let output = two["output"].as_str().unwrap();
+        let printed = match how {
+            End::Kill => output,
+            End::Stop => output
+                .strip_suffix("\ndekopon-shell: script cancelled")
+                .unwrap_or(output),
+        };
+        assert_eq!(printed, "first-22\nsecond-33");
         assert_eq!(world.scripts_here(), 2);
         assert_eq!(
             world.posted(),
@@ -1196,4 +1203,79 @@ async fn a_background_wait_does_not_acknowledge_the_child_before_the_chat_hears(
     );
     second.stop().await;
     assert!(world.running().is_empty());
+}
+
+#[tokio::test]
+async fn a_second_restart_reoffers_the_cut_report_in_a_shared_chat() {
+    for channel in [ROOM, PRIVATE] {
+        for how in [End::Kill, End::Stop] {
+            let world = cut_job_report(channel, how).await;
+            world.script_the_cut();
+            let second = world.begin(how).await;
+            world.asleep(7).await;
+            second.end().await;
+            world.see(|chats| chats.scripted.push_back(answer("read the report")));
+            let third = world.start().await;
+            world.settled().await;
+            assert_eq!(world.asked().len(), 8, "{}", world.logs.events_text());
+            assert_eq!(world.posted().len(), 3);
+            assert_eq!(world.posted().last().unwrap(), "read the report");
+            assert!(world.shown().contains("job 1, ended before that"));
+            assert!(world.running().is_empty());
+            third.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn saving_an_answer_after_a_kill_retires_the_jobs_that_turn_read() {
+    use std::io::Write as _;
+    dekopon_test_support::supply_worker();
+    for finish in ["wait", "sleep 1", "echo started"] {
+        let world = World::new().await;
+        let first = world.begin(End::Kill).await;
+        world.see(|chats| {
+            if finish == "echo started" {
+                chats.scripted.extend([
+                    script_call("sleep 1 && echo arrived-12 &"),
+                    answer("started"),
+                ]);
+            } else {
+                chats
+                    .scripted
+                    .push_back(script_call(&format!("echo arrived-12 & {finish}")));
+            }
+            chats.scripted.push_back(script_call("sleep 60"));
+        });
+        world.say(&said(DIRECT, None, ASKER, "keep the result"));
+        let requests = if finish == "echo started" { 3 } else { 2 };
+        world.asleep(requests).await;
+        assert!(world.shown().contains("arrived-12"));
+        first.end().await;
+        let turn = world
+            .running()
+            .into_iter()
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("turn-")
+            })
+            .unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(turn).unwrap();
+        for line in [
+            json!({"item": {"assistant": {"text": "Done.", "original_bytes": 5}}}),
+            json!({"answer": "Done."}),
+            json!({"over": {"delivered": true, "said": "Done."}}),
+        ] {
+            writeln!(file, "{line}").unwrap();
+        }
+        let posts = world.posted();
+        let second = world.start().await;
+        world.settled().await;
+        assert_eq!(world.asked().len(), requests);
+        assert_eq!(world.posted(), posts);
+        assert!(world.running().is_empty());
+        second.stop().await;
+    }
 }

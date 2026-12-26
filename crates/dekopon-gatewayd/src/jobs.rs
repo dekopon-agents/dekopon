@@ -673,14 +673,7 @@ impl Jobs {
     ) -> Result<Admitted, JobRefusal> {
         let id = self.table.lock().allocate()?;
         let (handle, signal) = CancelSignal::pair();
-        let file = JobFile::start(
-            &self.folder,
-            id,
-            &anchor,
-            (&text, &progress),
-            limit,
-            &signal,
-        )?;
+        let file = JobFile::start(&self.folder, id, &anchor, (&text, &progress), limit)?;
         let mut table = self.table.lock();
         // A stop cancels the starter before it takes this lock, so a job it doesn't find is refused here.
         if let Some(refusal) = Self::refusal(&table, &starter, &owner) {
@@ -852,9 +845,11 @@ impl Jobs {
                 self.announce(FinishedJob {
                     id,
                     anchor: run.anchor.clone(),
-                    body,
+                    announcement: Announcement::Live {
+                        body,
+                        receipt: JobNotice { result, metadata },
+                    },
                     trace: run.completed_trace,
-                    receipt: Some(JobNotice { result, metadata }),
                     ended: std::time::SystemTime::now(),
                     withdrawal: Withdrawal::default(),
                     turn_received_at,
@@ -1031,7 +1026,7 @@ impl Jobs {
                                     Recording::None => file.remove(),
                                 }
                             }
-                            if row.recovered.is_none() && row.report != Report::WithTurn {
+                            if row.report != Report::WithTurn {
                                 collected.push(id);
                                 row.report = Report::NotOwed;
                             }
@@ -1662,12 +1657,17 @@ impl Withdrawal {
 }
 
 #[derive(Clone)]
+enum Announcement {
+    Live { body: String, receipt: JobNotice },
+    Restart(std::time::SystemTime),
+}
+
+#[derive(Clone)]
 pub(crate) struct FinishedJob {
     id: JobId,
     anchor: Anchor,
-    body: String,
+    announcement: Announcement,
     trace: Option<TraceParent>,
-    receipt: Option<JobNotice>,
     ended: std::time::SystemTime,
     withdrawal: Withdrawal,
     turn_received_at: Instant,
@@ -1700,9 +1700,21 @@ impl FinishedJob {
         self.ended
     }
 
+    pub(crate) fn collect(&mut self, id: JobId) {
+        self.files.retain(|file| file.id != id);
+    }
+
+    pub(crate) fn next_report(&mut self) {
+        if let Some(first) = self.files.first() {
+            self.id = first.id;
+        }
+    }
+
     pub(crate) fn message(&self, late: &str) -> InboundMessage {
-        let mut notice = self.receipt.clone();
-        let mut body = self.body.clone();
+        let (mut body, mut notice) = match &self.announcement {
+            Announcement::Live { body, receipt } => (body.clone(), Some(receipt.clone())),
+            Announcement::Restart(at) => (files::notice(*at, &self.files), None),
+        };
         if !late.is_empty() {
             if let Some(notice) = &mut notice {
                 body.truncate(notice.metadata);

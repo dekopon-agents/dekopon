@@ -119,6 +119,7 @@ pub(crate) struct DeliveryTicket {
     conversation: ConversationKey,
     delivered: Delivered,
     store: Option<Arc<WakeStore>>,
+    pub(super) files: Vec<Arc<crate::jobs::JobFile>>,
 }
 
 impl std::fmt::Debug for DeliveryTicket {
@@ -287,13 +288,16 @@ impl DeliveryTicket {
             conversation,
             delivered,
             store,
+            files: Vec::new(),
         }
     }
 
+    pub(crate) fn reports_jobs(&self) -> bool {
+        !self.files.is_empty()
+    }
+
     pub(crate) fn told(&self, turn: &crate::session::TurnFile) {
-        if let (Delivered::Job(id), Some(store)) = (self.delivered, &self.store) {
-            store.told(id, turn);
-        }
+        turn.told_jobs(&self.files);
     }
 
     pub(super) fn settled(mut self) -> (ConversationKey, Delivered) {

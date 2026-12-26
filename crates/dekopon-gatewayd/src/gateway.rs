@@ -742,31 +742,36 @@ impl Gateway {
         }
         let routes = Arc::clone(&self.active.load().routes);
         let mut reports = self.runner.jobs.recover(routes).await;
+        let mut matching = |anchor: &wake::Anchor| {
+            let index = reports.iter().position(|notice| {
+                notice.owed == wake::Owed::Turn
+                    && notice
+                        .report
+                        .anchor()
+                        .is_some_and(|job| anchor.same_thread(job))
+            })?;
+            let notice = reports.remove(index);
+            let late = wake::late_note(Some(notice.due), SystemTime::now());
+            match notice.report {
+                wake::JobReport::Finished(job) => Some((job.message(&late).text, notice.ticket)),
+                wake::JobReport::Restored(_) => None,
+            }
+        };
         for mut turn in cut.going_on {
-            let matching =
-                reports
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, notice)| match &notice.report {
-                        wake::JobReport::Finished(job)
-                            if notice.owed == wake::Owed::Turn && turn.accepts(job.anchor()) =>
-                        {
-                            let late = wake::late_note(Some(notice.due), SystemTime::now());
-                            Some((index, job.message(&late).text))
-                        }
-                        wake::JobReport::Restored(_) | wake::JobReport::Finished(_) => None,
-                    });
-            let ticket = matching.map(|(index, note)| {
+            let ticket = matching(turn.anchor()).map(|(note, ticket)| {
                 turn.include_jobs(note);
-                reports.remove(index).ticket
+                ticket
             });
             self.start_notice(&mut sessions, turn.inbound(), ticket);
         }
-        for notice in reports {
-            self.start_job_notice(&mut sessions, notice);
-        }
         if let Some(replay) = self.replay.take() {
             for delivery in replay.wakes {
+                let fired = &delivery.fired;
+                if fired.owes_turn() {
+                    self.runner
+                        .running
+                        .include_jobs(fired.id(), || matching(fired.anchor()));
+                }
                 self.start_wake(&mut sessions, delivery);
             }
             for notice in replay.jobs {
@@ -774,6 +779,9 @@ impl Gateway {
             }
         }
 
+        for notice in reports {
+            self.start_job_notice(&mut sessions, notice);
+        }
         loop {
             tokio::select! {
                 biased;

@@ -47,7 +47,6 @@ enum Line {
 }
 
 struct Writer {
-    signal: CancelSignal,
     file: File,
     record: Record,
     appended: usize,
@@ -56,10 +55,12 @@ struct Writer {
 #[derive(Default)]
 struct State {
     writer: Option<Writer>,
-    waited: Vec<PathBuf>,
+    waited: Vec<JobId>,
 }
 
 pub(crate) struct JobFile {
+    pub(crate) id: JobId,
+    cut_after: Option<Duration>,
     path: PathBuf,
     state: Mutex<State>,
 }
@@ -87,7 +88,6 @@ impl JobFile {
         anchor: &Anchor,
         (text, progress): (&Arc<str>, &JobProgress),
         limit: Duration,
-        signal: &CancelSignal,
     ) -> Result<Option<Arc<Self>>, JobRefusal> {
         let Some(dir) = folder.directory() else {
             return Ok(None);
@@ -124,12 +124,13 @@ impl JobFile {
             JobRefusal::Unserved
         })?;
         Ok(Some(Arc::new(Self {
+            id,
+            cut_after: None,
             path,
             state: Mutex::new(
                 "job.file",
                 State {
                     writer: Some(Writer {
-                        signal: signal.clone(),
                         file,
                         record,
                         appended: 0,
@@ -149,9 +150,6 @@ impl JobFile {
         let Some(writer) = current.writer.as_mut() else {
             return;
         };
-        if writer.signal.is_cancelled() {
-            return;
-        }
         let mut write = || -> io::Result<()> {
             writer.record.add(&line);
             writer.appended += append(&mut writer.file, &line)?;
@@ -211,7 +209,7 @@ impl JobFile {
     pub(super) fn waited_for(&self, child: &Self) {
         let mut state = self.state.lock();
         if state.writer.is_some() {
-            state.waited.push(child.path.clone());
+            state.waited.push(child.id);
             state.waited.append(&mut child.state.lock().waited);
         } else {
             drop(state);
@@ -219,14 +217,25 @@ impl JobFile {
         }
     }
 
+    pub(crate) fn ids(&self, ids: &mut Vec<JobId>) {
+        ids.push(self.id);
+        ids.extend_from_slice(&self.state.lock().waited);
+    }
+
+    pub(crate) fn retire(dir: &std::path::Path, id: JobId) {
+        if let Err(error) = fs::remove_file(dir.join(format!("job-{id}.jsonl")))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            failed("remove", &error);
+        }
+    }
+
     pub(crate) fn remove(&self) {
         let state = std::mem::take(&mut *self.state.lock());
         drop(state.writer);
-        for path in state.waited.iter().chain(std::iter::once(&self.path)) {
-            if let Err(error) = fs::remove_file(path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                failed("remove", &error);
+        if let Some(dir) = self.path.parent() {
+            for id in state.waited.into_iter().chain([self.id]) {
+                Self::retire(dir, id);
             }
         }
     }
@@ -309,10 +318,6 @@ impl Recovered {
                 Line::Step(_) | Line::Printed(_) => record.add(&line),
             }
         }
-        let file = Arc::new(JobFile {
-            path,
-            state: Mutex::new("job.file", State::default()),
-        });
         let interrupted = end.is_none();
         let (after, result) = end.unwrap_or_else(|| {
             let after = now
@@ -327,6 +332,12 @@ impl Recovered {
                 asset_errors: Vec::new(),
             });
             (after, result)
+        });
+        let file = Arc::new(JobFile {
+            id,
+            path,
+            cut_after: (result.outcome == JobOutcome::Interrupted).then_some(after),
+            state: Mutex::new("job.file", State::default()),
         });
         if result.outcome == JobOutcome::Interrupted {
             let at = record
@@ -517,9 +528,8 @@ impl Jobs {
                 let report = FinishedJob {
                     id: first.record.id,
                     anchor,
-                    body: notice(now, &jobs),
+                    announcement: Announcement::Restart(now),
                     trace: None,
-                    receipt: None,
                     ended: due.time(),
                     withdrawal: Withdrawal::default(),
                     turn_received_at: Instant::now(),
@@ -532,11 +542,8 @@ impl Jobs {
     }
 }
 
-fn notice(now: SystemTime, jobs: &[Recovered]) -> String {
-    let cut = jobs
-        .iter()
-        .filter(|job| job.result.outcome == JobOutcome::Interrupted)
-        .count();
+pub(super) fn notice(now: SystemTime, jobs: &[Arc<JobFile>]) -> String {
+    let cut = jobs.iter().filter(|job| job.cut_after.is_some()).count();
     let ended = jobs.len() - cut;
     let was = if cut == 1 { "was" } else { "were" };
     let at = humantime::format_rfc3339_seconds(now);
@@ -544,9 +551,9 @@ fn notice(now: SystemTime, jobs: &[Recovered]) -> String {
         "[gateway: dekopon restarted at {at}. Of the jobs you had started in this chat, {cut} {was} cut and {ended} had ended without your seeing it. Nothing was run again.\n"
     );
     for job in jobs {
-        let id = job.record.id;
-        if job.result.outcome == JobOutcome::Interrupted {
-            text.push_str(&format!("job {id}, cut after {} s: `jobs --result {id}` has its script and what it had printed\n", job.after.as_secs()));
+        let id = job.id;
+        if let Some(after) = job.cut_after {
+            text.push_str(&format!("job {id}, cut after {} s: `jobs --result {id}` has its script and what it had printed\n", after.as_secs()));
         } else {
             text.push_str(&format!(
                 "job {id}, ended before that: `jobs --result {id}`\n"
@@ -560,6 +567,33 @@ fn notice(now: SystemTime, jobs: &[Recovered]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_keeps_prints_drained_after_cancellation() {
+        let directory = crate::tests::temporary();
+        let folder = Folder::beside(&directory.path().join("state.sqlite"));
+        let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(4)).with_folder(folder, None));
+        let (anchor, message) = super::super::tests::asked(crate::children::tests::SUBJECT);
+        let admitted = jobs
+            .admit(
+                (JobOwner::of(&message), Instant::now()),
+                anchor,
+                None,
+                Arc::from("build"),
+                &dekopon_test_support::shell_threads(),
+            )
+            .unwrap();
+        let file = admitted.run.file.clone().unwrap();
+        file.print(JobPrint::bytes(b"first ".to_vec()));
+        jobs.seal();
+        file.print(JobPrint::bytes(b"last".to_vec()));
+        drop(admitted);
+        let job = Recovered::read(file.path.clone(), JobId::new(1), SystemTime::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.result.outcome, JobOutcome::Interrupted);
+        assert_eq!(job.result.output.fit(|_| true).unwrap().0, "first last");
+    }
 
     #[test]
     fn an_exit_already_returned_when_shutdown_seals_the_table_stays_finished() {
@@ -605,7 +639,6 @@ mod tests {
             &anchor,
             (&Arc::from("build"), &JobProgress::default()),
             Duration::from_secs(60),
-            &CancelSignal::never(),
         )
         .unwrap()
         .unwrap();
