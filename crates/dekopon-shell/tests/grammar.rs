@@ -1420,6 +1420,46 @@ fn leading_zero_integers_match_bash_in_arithmetic_and_decimal_tests() {
 }
 
 #[test]
+fn arithmetic_refusals_show_repairs_that_preserve_the_value() {
+    fn example(script: &str, assignment: &str) -> String {
+        let error = run(script);
+        assert_eq!(error.exit_code, ExitCode::SYNTAX, "{error:?}");
+        error
+            .output
+            .split('`')
+            .find(|part| part.starts_with(assignment))
+            .unwrap_or_else(|| panic!("missing {assignment} example in {error:?}"))
+            .to_owned()
+    }
+
+    let pick = example("a=(x y z); i=$((RANDOM % ${#a[@]}))", "n=${#a");
+    let draw = output(&format!("a=(x y z); {pick}; echo $n ${{a[i]}}"));
+    assert!(matches!(draw.as_str(), "3 x" | "3 y" | "3 z"), "{draw}");
+    assert_eq!(
+        output(&format!(
+            "a=(x y z); for RANDOM in 3 4 5; do {pick}; echo ${{a[i]}}; done"
+        )),
+        "x\ny\nz"
+    );
+
+    let table = example("declare -A m=([a]=1 [b]=2); (( ${#m[@]} > 1 ))", "n=${#m");
+    let args = example("(( $# > 1 ))", "n=$#");
+    let status = example("false; (( $? == 0 ))", "status=$?");
+    let substitution = example("(( $(echo 2) > 1 ))", "n=$(");
+    for (script, expected) in [
+        (
+            format!("declare -A m=([a]=1 [b]=2); {table}; echo $n $?"),
+            "2 0",
+        ),
+        (format!("f() {{ {args}; echo $n $?; }}; f x y z"), "3 0"),
+        (format!("false; {status}; echo $status $?"), "1 1"),
+        (format!("{substitution}; echo $n $?"), "2 0"),
+    ] {
+        assert_eq!(output(&script), expected, "{script}");
+    }
+}
+
+#[test]
 fn invalid_octal_integers_name_the_operand_and_explain_decimal_input() {
     let literal = "dekopon-shell: syntax error: line 1";
     let variable = "dekopon-shell: arithmetic: n";
