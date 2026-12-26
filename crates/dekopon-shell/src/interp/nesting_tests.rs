@@ -152,21 +152,24 @@ fn runtime_paths_refuse_two_thousand_levels_on_a_two_mib_stack() {
 
 #[test]
 fn a_saved_file_that_runs_itself_ends_at_the_depth_limit_on_a_two_mib_stack() {
+    // An optimized build parses the deepest `if` there in 600 KiB; an unoptimized one needs more.
+    let ifs = if cfg!(debug_assertions) { 40 } else { 63 };
     let deepest = [
         ("$(", ")", 30),
-        ("if :; then ", "; fi", 63),
+        ("if :; then ", "; fi", ifs),
         ("{ ", "; }", 31),
     ];
     let mut scripts = vec![
-        "echo 'bash f.sh' > f.sh; bash f.sh".to_owned(),
-        "echo '. f.sh' > f.sh; . f.sh".to_owned(),
+        "echo reached; echo 'bash f.sh' > f.sh; bash f.sh".to_owned(),
+        "echo reached; echo '. f.sh' > f.sh; . f.sh".to_owned(),
     ];
-    // The last file is parsed on top of thirty running ones.
+    // Each file runs the next, so the last is parsed on top of thirty running ones.
+    let files = (0..30)
+        .map(|file| format!("echo '. {}.sh' > {file}.sh; ", file + 1))
+        .collect::<String>();
     scripts.extend(deepest.map(|(open, close, levels)| {
         let last = format!("{}echo x{}", open.repeat(levels), close.repeat(levels));
-        format!(
-            "echo '{last}' > last.sh; n=30; echo 'if [ $n -eq 0 ]; then . last.sh; else n=$((n - 1)); . f.sh; fi' > f.sh; . f.sh"
-        )
+        format!("{files}echo 'echo reached; {last}' > 30.sh; . 0.sh")
     }));
     for script in scripts {
         let script = Arc::new(crate::parser::Script::parse(&script).expect("script parses"));
@@ -177,10 +180,12 @@ fn a_saved_file_that_runs_itself_ends_at_the_depth_limit_on_a_two_mib_stack() {
                     scope,
                     dekopon_process::ThreadName::new("sh-nesting-test"),
                     || {
-                        let error = evaluator(&NoCalls, Limits::default())
+                        let mut evaluator = evaluator(&NoCalls, Limits::default());
+                        let error = evaluator
                             .execute_program(&script.program)
                             .expect_err("deep execution refused");
                         assert_recursion_refusal(error);
+                        assert_eq!(evaluator.output.render(), "reached");
                     },
                 )
                 .expect("spawn evaluator thread")

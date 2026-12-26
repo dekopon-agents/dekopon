@@ -1948,18 +1948,16 @@ impl<'a> Evaluator<'a> {
                     outcome
                         .diagnostics
                         .write(&mut self.stderr_capture, &mut self.output);
+                    if index == 0
+                        && let (Some(slot), Some(reader)) =
+                            (self.stdin.last_mut(), outcome.enclosing)
+                    {
+                        *slot = reader;
+                    }
                     match outcome.status {
-                        Ok(status) => {
-                            if index == 0
-                                && let (Some(slot), Some(reader)) =
-                                    (self.stdin.last_mut(), outcome.enclosing)
-                            {
-                                *slot = reader;
-                            }
-                            stages.push(status);
-                        }
+                        Ok(status) => stages.push(status),
                         Err(error) => {
-                            fatal.get_or_insert(error);
+                            fatal = Some(error.after(fatal.take()));
                             stages.push(ExitCode::FAILURE);
                         }
                     }
@@ -1974,7 +1972,10 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        let executed = fatal.map_or(executed, Err);
+        let executed = match executed {
+            Err(last) => Err(last.after(fatal)),
+            Ok(executed) => fatal.map_or(Ok(executed), Err),
+        };
         let collected = deferred.map_or(Ok(()), |ready| {
             self.collect_waited(ready, executed.as_ref().err())
         });

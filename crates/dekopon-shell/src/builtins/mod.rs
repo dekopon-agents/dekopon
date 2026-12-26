@@ -144,6 +144,24 @@ pub(crate) enum FatalError {
     IncompleteCapture { omitted: u64 },
 }
 
+impl FatalError {
+    // The script's own error, which ends the file `bash FILE` runs. Every other ends its caller too.
+    pub(crate) fn is_the_scripts_own(&self) -> bool {
+        match self {
+            Self::Unsupported(_) | Self::Assertion(_) | Self::IncompleteCapture { .. } => true,
+            Self::Asked | Self::Limit(_) | Self::OutOfMemory | Self::Process(_) => false,
+        }
+    }
+
+    // Of a pipeline's errors the first counts, unless a later one ends more than the first.
+    pub(crate) fn after(self, first: Option<Self>) -> Self {
+        match first {
+            Some(first) if !first.is_the_scripts_own() || self.is_the_scripts_own() => first,
+            Some(_) | None => self,
+        }
+    }
+}
+
 pub(crate) struct BuiltinContext<'a> {
     pub invoker: &'a dyn CapabilityInvoker,
     pub budget: &'a mut Budget,
@@ -206,7 +224,7 @@ macro_rules! builtins {
 const BASH_HELP: &str = "run a script you saved: `bash FILE [ARG]...`. `sh` is the same.
 `echo 'echo \"hi $1\"; exit 3' > hi.sh; bash hi.sh Ann; echo $?` prints `hi Ann`, then `3`.
 FILE starts clean: it has its own `$0`, `$1` and `$@`, and none of your variables, functions or `set`
-options. `exit` ends only FILE. It sees your `> NAME` files, and you see those it writes.
+options. `exit` or an error ends only FILE. It sees your `> NAME` files, and you see those it writes.
 Its commands need the same permissions as if you typed them, and share this script's time, output and
 calls. To run it again in a later message, save it to the workspace: `CMD | fs put NAME`.
 There are no flags: put `set -e` in the file. To keep its functions and variables, use `source FILE`.";

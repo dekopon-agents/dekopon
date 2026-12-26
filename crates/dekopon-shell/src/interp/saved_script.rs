@@ -45,12 +45,19 @@ impl Shell {
     }
 }
 
-fn refused_flag(command: &str, flag: &str) -> CommandFailure {
+fn refused_flag(command: &str, flag: &str, rest: &[String]) -> CommandFailure {
     let letters = match flag.strip_prefix("--") {
         Some(_) => "",
         None => flag.trim_start_matches('-'),
     };
-    let options: String = letters.chars().filter(|l| "euo".contains(*l)).collect();
+    let named = match rest.first().map(String::as_str) {
+        Some(name @ ("errexit" | "nounset" | "pipefail")) if letters.contains('o') => Some(name),
+        Some(_) | None => None,
+    };
+    let options: String = letters
+        .chars()
+        .filter(|letter| matches!(letter, 'e' | 'u') || *letter == 'o' && named.is_some())
+        .collect();
     let mut advice = Vec::new();
     if letters.contains('c') {
         advice.push(format!(
@@ -61,11 +68,7 @@ fn refused_flag(command: &str, flag: &str) -> CommandFailure {
             advice.push("there is no trace, so print what you need with `echo`".to_owned());
         }
         if !options.is_empty() {
-            let name = if options.contains('o') {
-                " pipefail"
-            } else {
-                ""
-            };
+            let name = named.map_or_else(String::new, |name| format!(" {name}"));
             advice.push(format!("put `set -{options}{name}` in the file"));
         }
     }
@@ -86,7 +89,7 @@ fn bash_file<'a>(
         None => Err(CommandFailure::usage(format!(
             "{command}: no file is named, and a script can't be piped in; save it first: `CMD > NAME`, or `CMD | fs put NAME` to keep it, then `{command} NAME`"
         ))),
-        Some((flag, _)) if flag.starts_with('-') => Err(refused_flag(command, flag)),
+        Some((flag, rest)) if flag.starts_with('-') => Err(refused_flag(command, flag, rest)),
         Some((file, rest)) => Ok((file, rest)),
     }
 }
@@ -132,9 +135,15 @@ impl Evaluator<'_> {
         let flow = self.run_called(frame, (&script, &script.program), input, stdout_sink);
         shell.exchange(self);
         self.jobs.targets.append(&mut shell.targets);
-        let status = match flow? {
-            Flow::Return(status) | Flow::Exit(status) => status,
-            Flow::Normal | Flow::Break(_) | Flow::Continue(_) => shell.last_status,
+        let status = match flow {
+            Ok(Flow::Return(status) | Flow::Exit(status)) => status,
+            Ok(Flow::Normal | Flow::Break(_) | Flow::Continue(_)) => shell.last_status,
+            // Bash runs the file in a process of its own, so the file's error ends no more than that.
+            Err(error) if error.is_the_scripts_own() => {
+                self.write_line(&fatal_message(&error));
+                telemetry::fatal_exit_code(&error)
+            }
+            Err(error) => return Err(error),
         };
         Ok(Executed::Result(CommandResult::status(status)))
     }
