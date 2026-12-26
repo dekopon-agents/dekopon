@@ -63,7 +63,7 @@ pub enum ProgressEvent {
         id: CallId,
         word: CommandWord,
         outcome: ToolOutcome,
-        // Absent when the call was cancelled before it had a status.
+        // Absent when the call was cancelled, even when its script read a status.
         exit: Option<ExitCode>,
         duration: Duration,
     },

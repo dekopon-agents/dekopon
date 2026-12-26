@@ -184,7 +184,17 @@ impl Evaluator<'_> {
             let (_, returned) = called(&result);
             let status = ExitCode::from(returned);
             span.record("shell.command.exit_code", status.get());
-            span.record("outcome", telemetry::outcome_label(status));
+            let stopped = match &*result {
+                crate::RunResult::Uncertain(_) => self.budget.check_deadline().err(),
+                crate::RunResult::Invoked { .. }
+                | crate::RunResult::Returned(_)
+                | crate::RunResult::NotRun(_) => None,
+            };
+            let label = match stopped {
+                Some(limit) => telemetry::fatal_outcome(&FatalError::Limit(limit)),
+                None => telemetry::outcome_label(status),
+            };
+            span.record("outcome", label);
             self.counters.record_status(status);
             if let CapabilityCallResult::SucceededWithStderr(stderr) = returned {
                 for line in stderr.lines() {
