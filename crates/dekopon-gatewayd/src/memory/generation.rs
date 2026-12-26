@@ -125,7 +125,7 @@ impl Persisted {
     }
 }
 
-fn maintain(
+pub(crate) fn maintain(
     journal: &journal::Journal,
     summaries: Option<&Sender>,
     stem: &str,
