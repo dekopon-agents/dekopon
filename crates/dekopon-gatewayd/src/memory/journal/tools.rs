@@ -41,6 +41,7 @@ pub(crate) struct JournalMemoryTools<'a> {
     stem: String,
     admission: Admission,
     queued: Mutex<Vec<(TurnId, PinLine)>>,
+    turn: Option<&'a crate::session::TurnFile>,
     assets: Option<MemoryAssets<'a>>,
     forget: Option<ForgetGrant<'a>>,
     found: Mutex<BTreeMap<RecordId, Found>>,
@@ -53,6 +54,7 @@ impl<'a> JournalMemoryTools<'a> {
             stem,
             admission,
             queued: Mutex::new("tools.queued", Vec::new()),
+            turn: None,
             assets: None,
             forget: None,
             found: Mutex::new("tools.found", BTreeMap::new()),
@@ -62,6 +64,18 @@ impl<'a> JournalMemoryTools<'a> {
     pub(crate) fn with_assets(mut self, assets: MemoryAssets<'a>) -> Self {
         self.assets = Some(assets);
         self
+    }
+
+    pub(crate) fn kept_in(mut self, turn: &'a crate::session::TurnFile) -> Self {
+        self.turn = Some(turn);
+        self
+    }
+
+    fn queue(&self, pins: Vec<(TurnId, PinLine)>) {
+        if let Some(turn) = self.turn {
+            turn.pins(&pins);
+        }
+        self.queued.lock().extend(pins);
     }
 
     pub(crate) fn with_forgetting(mut self, grant: ForgetGrant<'a>) -> Self {
@@ -496,7 +510,7 @@ impl MemoryTools for JournalMemoryTools<'_> {
     fn set_pin(&self, target: Target, representation_id: &str) -> Result<String, MemoryRefusal> {
         let located = self.lookup(target)?;
         let rung = self.rung(&located, representation_id, Purpose::Pin)?.rung();
-        self.queued.lock().push((
+        self.queue(vec![(
             located.head.header.turn,
             PinLine {
                 at_ms: millis(SystemTime::now()),
@@ -504,7 +518,7 @@ impl MemoryTools for JournalMemoryTools<'_> {
                 subject: located.subject,
                 pin: Some(rung),
             },
-        ));
+        )]);
         Ok(match target {
             Target::Record(id) => format!("pinned record {id} to {rung}"),
             Target::Asset(number) => format!("pinned asset {} to {rung}", number.get()),
@@ -572,7 +586,7 @@ impl MemoryTools for JournalMemoryTools<'_> {
         if pins.is_empty() {
             return Ok("no eligible pin found".into());
         }
-        self.queued.lock().extend(pins);
+        self.queue(pins);
         Ok("pin cleared".into())
     }
 

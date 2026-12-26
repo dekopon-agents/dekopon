@@ -94,10 +94,12 @@ mod overheard;
 pub(crate) use overheard::{Due, Hearing, Invites, join_followed_room, run_overheard};
 mod participants;
 mod places;
+mod running;
 pub(crate) use places::Waiting;
 use places::{
     Floor, Next, Seated, Unserved, record_wait, refused_when_full, takes_a_waiting_place,
 };
+pub(crate) use running::{CutTurns, Folder, PickUp, Resumed, Start, TurnFile, tell};
 mod slack_history;
 mod slack_messages;
 pub(crate) mod thread_assets;
@@ -763,14 +765,12 @@ impl Mailbox {
                     && let Some(by) = turn.introduction(&entry)
                 {
                     rides_with_heard = true;
-                    entry.message.tracking.taken();
                     taken.push(Queued::Untagged(Box::new(overheard::Line { entry, by })));
                 } else {
                     self.line.push_back(entry);
                 }
                 continue;
             }
-            entry.message.tracking.taken();
             let deliveries = std::mem::take(&mut entry.receipts.deliveries);
             entry.receipts.finish(MessageOutcome::Steered);
             if entry.plan.post() {
@@ -809,6 +809,7 @@ impl Attendance {
             | MessageId::Subagent { .. } => Self::Unattended,
             MessageId::Follow(..) => Self::Followed,
             MessageId::Untagged(_) => Self::Undecided,
+            MessageId::Resumed(ref resumed) => resumed.attendance(),
         }
     }
 }
@@ -838,6 +839,7 @@ impl Bid {
             MessageId::Native(_) | MessageId::QuestionAnswer(_) => {
                 Self::Request(message.received_at)
             }
+            MessageId::Resumed(resumed) => Self::again(resumed.may_follow, message.received_at),
             MessageId::Github(_)
             | MessageId::Follow(..)
             | MessageId::Untagged(_)
@@ -902,16 +904,6 @@ impl Queued {
             | Self::Speech(message) => message,
             Self::Untagged(line) => &line.entry.message,
             Self::Mail => panic!("a mail notice is written when it is shown"),
-        }
-    }
-}
-
-impl Queued {
-    fn slack_mark(&self) -> Option<Arc<crate::transport::slack::marks::Line>> {
-        match self {
-            Self::Request(message) => message.tracking.line(),
-            Self::Untagged(line) => line.entry.message.tracking.line(),
-            Self::Notice(..) | Self::Enrichment(..) | Self::Speech(_) | Self::Mail => None,
         }
     }
 }
@@ -1169,17 +1161,6 @@ pub(crate) enum Taken {
     Sealed(Seal),
 }
 
-impl Taken {
-    async fn checkpoint(&self) -> Result<(), crate::store::StoreFailed> {
-        if let Self::Steers(steers) = self
-            && let Some(line) = steers.iter().find_map(Queued::slack_mark)
-        {
-            line.checkpoint().await?;
-        }
-        Ok(())
-    }
-}
-
 pub(crate) struct StopOutcome {
     pub running: CancelOutcome,
     pub cancelled: BTreeSet<String>,
@@ -1276,6 +1257,7 @@ pub(crate) fn record_admission(
         | MessageId::Wake { .. }
         | MessageId::Subagent { .. }
         | MessageId::Job { .. } => None,
+        MessageId::Resumed(resumed) => resumed.origin.batch().map(|batch| batch.deliveries()),
     };
     let emit = || {
         tracing::info!(
@@ -1518,7 +1500,6 @@ impl SessionGate {
             return Admit::Queued;
         };
         plan.open(&mut message);
-        message.tracking.taken();
         let admission = self.start(mailbox, key, admitted_at, running);
         Admit::Admitted(admission, message, receipts)
     }
@@ -1674,12 +1655,7 @@ impl SessionGate {
                 continue;
             };
             for running in &mailbox.active {
-                match running.attendance {
-                    Attendance::Person | Attendance::Followed => {
-                        running.cancellation.cancel(CancelSource::Operator);
-                    }
-                    Attendance::Undecided | Attendance::Unattended => {}
-                }
+                running.cancellation.cancel(CancelSource::Restart);
             }
             let mut ended = false;
             for mut queued in std::mem::take(&mut mailbox.line) {
@@ -1689,6 +1665,13 @@ impl SessionGate {
                     } else {
                         mailbox.line.push_back(queued);
                     }
+                    continue;
+                }
+                if queued.message.message_id.resumed().is_some()
+                    || queued.message.tracking.leave_for_readback()
+                {
+                    ended = true;
+                    queued.receipts.stopped();
                     continue;
                 }
                 let attendance = queued
@@ -1942,6 +1925,7 @@ struct TurnStart<'a> {
     questions: Arc<TurnQuestions>,
     sign: Option<WaitingSign>,
     arriving: Vec<crate::asset::PendingAsset>,
+    turn: Arc<TurnFile>,
 }
 
 pub(crate) struct Serving {
@@ -2191,7 +2175,6 @@ impl SessionGate {
             rider.plan.lands = Lands::RidesWith(running.lead.clone());
         }
         next.plan.open(&mut next.message);
-        next.message.tracking.taken();
         next.route = route;
         let admission = self.start(mailbox, key.clone(), next.admitted_at, running);
         Some(Next::Turn(Box::new(ResolvedFollowUp {
@@ -2613,6 +2596,7 @@ pub(crate) struct SessionRunner {
     pub metering: Arc<dekopon_model_token_governor::Metering>,
     pub shell_threads: ShellThreads,
     pub thread_owner: Arc<crate::threads::Owner>,
+    pub running: Arc<Folder>,
 }
 
 impl SessionRunner {
@@ -3097,8 +3081,14 @@ async fn turn_away(
 ) {
     let mut told = false;
     for (message, mut receipts) in entries {
-        if why == Unserved::Shutdown && message.tracking.leave_for_readback() {
-            continue;
+        if why == Unserved::Shutdown {
+            if let Some(resumed) = message.message_id.resumed() {
+                resumed.file.keep();
+                continue;
+            }
+            if message.tracking.leave_for_readback() {
+                continue;
+            }
         }
         let notice = crate::jobs::Notice::of(&message);
         if let Some(notice) = &notice {
@@ -3117,6 +3107,11 @@ async fn turn_away(
             | MessageId::Subagent { .. }
             | MessageId::Wake { .. } => false,
             MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Job { .. } => true,
+            MessageId::Resumed(_) => Attendance::of(&message) == Attendance::Person,
+        };
+        let sentence = match message.message_id.resumed() {
+            Some(_) => PickUp::WhenTold.line(),
+            None => why.sentence(),
         };
         if !told && can_reply && notice.is_none() && runner.reply_on_busy {
             // A thread that waited was bounded by its waiting place, so it always hears the end.
@@ -3125,7 +3120,7 @@ async fn turn_away(
                 Unserved::TimedOut | Unserved::Shutdown => None,
             };
             if slot.as_ref().is_none_or(Option::is_some) {
-                answer(driver, &message, why.sentence()).await;
+                answer(driver, &message, sentence).await;
                 told = true;
             }
         }
@@ -3339,9 +3334,8 @@ async fn run_admitted(
     mut receipts: Dispositions,
     (admission, serving, sign): (SessionAdmission, &Serving, Option<WaitingSign>),
 ) -> SessionAdmission {
-    if let Err(crate::store::StoreFailed) = message.tracking.checkpoint().await {
-        return admission;
-    }
+    let turn = runner.running.turn(&message);
+    let _closing = running::Closing(Arc::clone(&turn));
     if matches!(message.message_id, MessageId::Github(_))
         || message.trigger_instructions.is_some()
         || crate::wake::space_wake(&message)
@@ -3391,10 +3385,25 @@ async fn run_admitted(
             questions: Arc::clone(&questions),
             sign,
             arriving,
+            turn: Arc::clone(&turn),
         },
     )
     .instrument(session_span)
     .await;
+    if stopped_by == Some(CancelSource::Restart) {
+        // The next start saves the turn and settles nothing before it has: every notice it had comes again.
+        if !turn.began() {
+            message.tracking.leave_for_readback();
+        }
+        message.tracking.finished(TurnEnd {
+            outcome,
+            failure,
+            stopped_by,
+        });
+        tracing::Span::current().record("outcome", outcome.label());
+        receipts.finish(outcome);
+        return admission;
+    }
     if !outcome.is_answer() {
         questions.tell_unanswered();
     }
@@ -3438,6 +3447,7 @@ async fn run_admitted(
     }
     receipts.finish(outcome);
     crate::memory::generation::drain(runner, deferred).await;
+    running::in_file(move || turn.close()).await;
     if let Some(table) = &runner.follow {
         for (line, why) in runner.gate.decide(&admission.lease.key, table) {
             if let Some(permit) = refuse_input(&runner.gate, &line, why) {
@@ -3544,6 +3554,8 @@ impl Turn {
     }
 }
 
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum TakenSteer {
     Person {
         by: Subject,
@@ -3612,6 +3624,7 @@ struct SessionSteers {
     questions: Arc<TurnQuestions>,
     jobs: Arc<crate::jobs::Jobs>,
     listening: overheard::Listening,
+    turn: Arc<TurnFile>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -3700,6 +3713,7 @@ impl SessionSteers {
         steers: impl IntoIterator<Item = participants::Authorized>,
     ) -> Vec<Shown> {
         let mut shown = Vec::new();
+        let before = self.raw_texts.lock().len();
         for entry in steers {
             let missed = match &entry {
                 participants::Authorized::Request { message, .. } => message.tracking.missed(),
@@ -3792,7 +3806,50 @@ impl SessionSteers {
                 }
             }
         }
+        self.keep(before, &shown);
         shown
+    }
+
+    fn observer(self: &Arc<Self>) -> dekopon_agent::memory::TurnObserver {
+        let steers = Arc::clone(self);
+        Arc::new(move |line| {
+            let began = matches!(line, dekopon_agent::memory::TurnLine::Began { .. });
+            let files = steers.store.inventory(&steers.access);
+            steers.turn.observe(line, &files);
+            if began {
+                steers.mark_taken();
+            }
+            steers
+                .turn
+                .may_follow(steers.gate.may_follow(&steers.key, &steers.cancellation));
+        })
+    }
+
+    // A line that joined is in the turn's file before the chat's mark moves past it.
+    fn keep(&self, before: usize, shown: &[Shown]) {
+        let took: Vec<_> = self
+            .raw_texts
+            .lock()
+            .iter()
+            .skip(before)
+            .zip(shown)
+            .map(|(steer, shown)| running::Took {
+                steer: steer.clone(),
+                shown: shown.text().to_owned(),
+            })
+            .collect();
+        if took.is_empty() {
+            return;
+        }
+        self.turn.took(took, self.tracking.posts());
+        self.mark_taken();
+    }
+
+    fn mark_taken(&self) {
+        self.tracking.taken();
+        if let Err(crate::store::StoreFailed) = self.runtime.block_on(self.tracking.checkpoint()) {
+            self.cancellation.cancel(CancelSource::Operator);
+        }
     }
 
     fn stage_request(
@@ -3813,8 +3870,12 @@ impl SessionSteers {
             | MessageId::Subagent { .. }
             | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
-            | MessageId::Wake { .. } => String::new(),
+            | MessageId::Wake { .. }
+            | MessageId::Resumed(_) => String::new(),
         };
+        if Attendance::of(&steer) == Attendance::Person {
+            self.turn.person_wrote();
+        }
         let optional = answer_is_optional(&steer);
         let words = steer.tracking.time_line(steer.text.clone());
         self.tracking.absorb(steer.tracking);
@@ -3972,6 +4033,16 @@ async fn session(
         }
         message.text = words.text;
     }
+    if let Some(resumed) = message.message_id.resumed() {
+        let told = resumed.tell(driver, &message.reply).await;
+        let note = resumed.note(told);
+        message.replace_words(note);
+    } else if let Some(id) = message.message_id.wake_id()
+        && runner.running.take_cut_wake(id)
+        && let Some(words) = crate::wake::due_again(id, &message.text)
+    {
+        message.replace_words(words);
+    }
     let cancellation = start.cancellation.clone();
     runner.assets.finish_publications().await;
     let mut publication = None;
@@ -4022,6 +4093,7 @@ async fn session_turn(
         questions,
         sign,
         arriving,
+        turn,
     }: TurnStart<'_>,
     publication: &mut Option<asset::Publication>,
 ) -> Ended {
@@ -4051,7 +4123,7 @@ async fn session_turn(
         key = key.slack_room_participant(message.subject.name());
     }
     let room_key = key.slack_room(route.session_thread(&message.conversation));
-    let is_follow = matches!(message.message_id, MessageId::Follow(..));
+    let is_follow = message.message_id.is_followed_line();
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
     let subagent_asked = matches!(message.message_id, MessageId::Subagent { .. });
@@ -4090,6 +4162,7 @@ async fn session_turn(
             | MessageId::Follow(..)
             | MessageId::Untagged(_)
             | MessageId::Subagent { .. }
+            | MessageId::Resumed(_)
     ) && let Some(table) = follow
     {
         table
@@ -4107,7 +4180,8 @@ async fn session_turn(
         | MessageId::QuestionAnswer(_)
         | MessageId::Untagged(_)
         | MessageId::Github(_)
-        | MessageId::Wake { .. } => message
+        | MessageId::Wake { .. }
+        | MessageId::Resumed(_) => message
             .message_id
             .job_invitation()
             .map(|(key, id)| (key.to_owned(), id)),
@@ -4913,6 +4987,7 @@ async fn session_turn(
     .requested_by(principal.cloned())
     .stopped_by(cancellation.signal());
     assets.inventory = Arc::clone(&inventory);
+    assets.turn = Some(Arc::clone(&turn));
     let assets = Arc::new(assets);
     let listening = overheard::Listening {
         broker: runner.broker.clone(),
@@ -4958,6 +5033,7 @@ async fn session_turn(
     earlier.extend(asker_join);
     let steers = Arc::new(SessionSteers {
         listening,
+        turn: Arc::clone(&turn),
         runtime: tokio::runtime::Handle::current(),
         questions,
         jobs: Arc::clone(&runner.jobs),
@@ -5106,6 +5182,7 @@ async fn session_turn(
             | ReplyTarget::Local { .. } => AnswerPlace::Progress,
         },
         sign,
+        turn: Arc::clone(&turn),
     });
     if let Some(note) = reminder {
         progress.remind(note);
@@ -5388,14 +5465,19 @@ async fn session_turn(
         if matches!(
             message.message_id,
             MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Follow(..)
-        ) {
+        ) || message
+            .message_id
+            .resumed()
+            .is_some_and(Resumed::may_ask_to_follow)
+        {
             follow_ticket
         } else {
             None
         },
     )
     .with_admission(invitation.as_ref().map(|invitation| invitation.id))
-    .in_turn(runner.gate.invites(message, &cancellation));
+    .in_turn(runner.gate.invites(message, &cancellation))
+    .kept_in(Arc::clone(&turn));
     let leave_request = invoker.leave_request();
     let pending_follows = invoker.pending_follows();
     let knobs = route.memory_knobs.clone();
@@ -5462,8 +5544,58 @@ async fn session_turn(
             let shown = shown_notice.as_deref().unwrap_or(authored);
             attributed_prompt(participant.as_ref(), shown)
         };
-        (source, text, before)
+        let line = |room: overheard::RoomText| (room.id, room.text);
+        let posts = before
+            .into_iter()
+            .flatten()
+            .map(line)
+            .chain([(source.message_id.clone(), text)])
+            .map(Some);
+        let opening: Vec<_> = missed.map(|_| None).into_iter().chain(posts).collect();
+        (source, opening)
     });
+    // GitHub's routes keep no history, and nobody could send an event again.
+    let keeps_steps =
+        memory_journal.is_some() || matches!(message.message_id, MessageId::Github(_));
+    let kept = keeps_steps.then(|| running::History {
+        stem: memory_stem.clone(),
+        granted: granted.clone(),
+        cap: capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
+        preceding,
+        relaxed: match &audience {
+            Audience::Relaxed => true,
+            Audience::Grant(_) | Audience::SlackRoom(_) => false,
+        },
+        arrived: registered.arrived.clone(),
+        memories: deferred.memories.clone(),
+        shared: room_record
+            .as_ref()
+            .map(|(source, opening)| running::Shared {
+                message: RoomMessage {
+                    others: steers.others(),
+                    ..source.clone()
+                },
+                opening: opening.clone(),
+            }),
+        opens: slack_history::opening_post(route, message, participant.as_ref()).map(
+            |(message, text)| running::Opens {
+                stem: room_key.journal_stem(),
+                message,
+                text,
+            },
+        ),
+    });
+    let may_follow = runner
+        .gate
+        .may_follow(&admission_key(message), &cancellation);
+    if let Some(opening) = running::Opening::of(route, message, may_follow, kept) {
+        turn.opens_with(opening);
+    }
+    let carried = message
+        .message_id
+        .resumed()
+        .map(running::Resumed::carried)
+        .unwrap_or_default();
     let run = move || {
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = blocking_span.enter();
@@ -5521,6 +5653,9 @@ async fn session_turn(
                             now_ms,
                         )
                         .map(|choice| (record.header.turn, choice));
+                        if let Some((turn, line)) = &choice {
+                            session_steers.turn.chose(*turn, line);
+                        }
                     }
                     match crate::memory::project::project_with_strategy(
                         &crate::memory::project::ProjectionInput {
@@ -5648,7 +5783,12 @@ async fn session_turn(
                         .turns()
                         .iter()
                         .any(ConversationTurn::includes_thread_root);
-                    (history.replay(), None, ReplaySource::Conversation)
+                    let replayed = if carried.is_empty() {
+                        history.replay()
+                    } else {
+                        carried
+                    };
+                    (replayed, None, ReplaySource::Conversation)
                 }
             };
             if reply_to.is_some() && !remembers_root {
@@ -5739,6 +5879,7 @@ async fn session_turn(
                 .with_reply_assets(&session_attachments)
                 .with_cancellation(&prompt_cancellation)
                 .with_steering(session_steers.as_ref())
+                .with_observer(Some(SessionSteers::observer(&session_steers)))
                 .with_progress(Arc::clone(&progress_sink));
             if shows_card && detail == crate::progress::ProgressDetail::Plain {
                 inputs = inputs.with_step_words();
@@ -5755,7 +5896,8 @@ async fn session_turn(
                             )
                         })),
                     },
-                );
+                )
+                .kept_in(&session_steers.turn);
                 let tools = match forgetting {
                     dekopon_agent::memory_tools::Forgetting::Off => tools,
                     dekopon_agent::memory_tools::Forgetting::On => {
@@ -5911,6 +6053,9 @@ async fn session_turn(
                     let by =
                         deliver_stop(runner, &stop_keys, message, &mut progress, &cancellation)
                             .await;
+                    if by == CancelSource::Restart {
+                        return cut(&turn, shown_part(&progress)).await;
+                    }
                     return stopped(
                         runner,
                         route,
@@ -5998,6 +6143,9 @@ async fn session_turn(
         progress.seal();
         None
     };
+    if stopped_by == Some(CancelSource::Restart) {
+        return cut(&turn, shown_part(&progress)).await;
+    }
     let refused = match &outcome {
         Err(SessionError::Prompt(PromptError::Model(InferenceError::OverBudget(refusal))))
             if !cancelled =>
@@ -6075,16 +6223,8 @@ async fn session_turn(
                 && runner.journal.is_some()
             {
                 let mut captured = captured;
-                let source = room_record.map(|(source, text, before)| {
+                let source = room_record.map(|(source, opening)| {
                     let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
-                    let line = |room: overheard::RoomText| (room.id, room.text);
-                    let posts = before
-                        .into_iter()
-                        .flatten()
-                        .map(line)
-                        .chain([(source.message_id.clone(), text)])
-                        .map(Some);
-                    let opening = missed.map(|_| None).into_iter().chain(posts).collect();
                     previews.retain_authored(
                         &mut captured,
                         opening,
@@ -6105,14 +6245,15 @@ async fn session_turn(
                         ..source
                     }
                 });
-                if let Some((id, text)) =
-                    slack_history::opening_post(route, message, participant.as_ref(), deferred)
+                if slack_history::opens_private_room(route, message, deferred)
+                    && let Some((source, text)) =
+                        slack_history::opening_post(route, message, participant.as_ref())
                 {
                     let mut turn = captured.clone();
                     // What preceded this post is a fact about its speaker's grants, not a post.
                     let opening = std::iter::repeat_with(|| None)
                         .take(preceding)
-                        .chain([Some((id, text))])
+                        .chain([Some((source.message_id, text))])
                         .collect();
                     previews.retain_authored(
                         &mut turn,
@@ -6203,6 +6344,8 @@ async fn session_turn(
             Terminal::Silent,
         )
         .await;
+        let file = Arc::clone(&turn);
+        running::in_file(move || file.over(true, None)).await;
         commit_turn(&mut deferred, captured, None);
         return Ended {
             deferred,
@@ -6482,7 +6625,30 @@ async fn session_turn(
             None
         }
     };
+    if answered && let Ok(outcome) = &outcome {
+        let (file, answer) = (Arc::clone(&turn), outcome.answer.clone());
+        running::in_file(move || file.answers(answer)).await;
+    }
     let delivery = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
+    if cancellation.source() == Some(CancelSource::Restart) && !delivery.accepted() {
+        let shown = match &delivery {
+            Delivery::Undelivered { answer, .. } if answer.fate == PostFate::Unconfirmed => {
+                running::Shown::Unknown
+            }
+            Delivery::Undelivered { .. }
+            | Delivery::Stopped { .. }
+            | Delivery::NotDelivered
+            | Delivery::Delivered
+            | Delivery::MissingAttachments(_)
+            | Delivery::UnconfirmedAttachments => shown_part(&progress),
+        };
+        return cut(&turn, shown).await;
+    }
+    {
+        let (file, delivered) = (Arc::clone(&turn), delivery.accepted());
+        let said = progress.accepted_text();
+        running::in_file(move || file.over(delivered, said)).await;
+    }
     settle_refused(runner, driver, joined, refused.as_ref()).await;
     // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
     let notice = match &delivery {
@@ -6516,14 +6682,18 @@ async fn session_turn(
         && leave_request.is_none()
         && let Some((table, follow, home, index)) = follows_answer
     {
-        deferred.follows.extend(runner.gate.follow_answer(
-            &admission_key(message),
-            &cancellation,
-            |tagged_at| {
-                let by = crate::follow::Inviter::Answer { tagged_at };
-                table.invite(&follow, home, index, by).ok()
-            },
-        ));
+        let followed =
+            runner
+                .gate
+                .follow_answer(&admission_key(message), &cancellation, |tagged_at| {
+                    let by = crate::follow::Inviter::Answer { tagged_at };
+                    table.invite(&follow, home, index, by).ok()
+                });
+        if followed.is_some() {
+            let (file, key) = (Arc::clone(&turn), route.follow_key(&message.conversation));
+            running::in_file(move || file.follows(&key)).await;
+        }
+        deferred.follows.extend(followed);
     }
     let accepted = progress.accepted_text();
     // The conversation keeps only the answer text the transport confirmed.
@@ -6828,7 +6998,12 @@ async fn deliver_stop(
         "gateway.session.cancelled"
     );
     let by = cancellation.source().unwrap_or(CancelSource::Operator);
-    let terminal = remember_stop(runner, keys, StopCause::Cancelled(by));
+    let terminal = match by {
+        CancelSource::Restart => progress.restarted(),
+        CancelSource::User { .. } | CancelSource::Operator | CancelSource::Budget { .. } => {
+            remember_stop(runner, keys, StopCause::Cancelled(by))
+        }
+    };
     if end_reply(runner, message, progress, cancellation, terminal)
         .await
         .accepted()
@@ -6836,6 +7011,30 @@ async fn deliver_stop(
         reply_delivered(MessageOutcome::Cancelled);
     }
     by
+}
+
+fn shown_part(progress: &ProgressPolicy) -> running::Shown {
+    let shown = progress.shown_answer().unwrap_or_default();
+    let shown = progress
+        .restart_line()
+        .map_or(shown.as_str(), |line| {
+            shown.strip_suffix(line.line()).unwrap_or(&shown)
+        })
+        .trim_end();
+    if shown.is_empty() {
+        running::Shown::Nothing
+    } else {
+        running::Shown::Part(shown.to_owned())
+    }
+}
+
+async fn cut(turn: &Arc<TurnFile>, shown: running::Shown) -> Ended {
+    let turn = Arc::clone(turn);
+    running::in_file(move || turn.cut(shown)).await;
+    Ended {
+        stopped_by: Some(CancelSource::Restart),
+        ..MessageOutcome::Cancelled.into()
+    }
 }
 
 struct StoppedTurn<'a> {
@@ -6998,7 +7197,8 @@ async fn personal_settings(
             | MessageId::QuestionAnswer(_)
             | MessageId::Job { .. }
             | MessageId::Subagent { .. }
-            | MessageId::Wake { .. } => true,
+            | MessageId::Wake { .. }
+            | MessageId::Resumed(_) => true,
             MessageId::Follow(..) | MessageId::Untagged(_) | MessageId::Github(_) => false,
         };
     let native = message.message_id.native_id();
@@ -7245,10 +7445,12 @@ fn chat_claim_for(
                 | MessageId::QuestionAnswer(id)
                 | MessageId::Follow(id, _)
                 | MessageId::Untagged(id) => Some(DeliveryIdentity::new(id)),
+                MessageId::Resumed(resumed) => resumed.origin.delivery().map(DeliveryIdentity::new),
                 MessageId::Subagent { .. } | MessageId::Wake { .. } | MessageId::Job { .. } => None,
             },
             github: match &message.message_id {
                 MessageId::Github(batch) => Some((**batch).clone()),
+                MessageId::Resumed(resumed) => resumed.origin.batch().cloned(),
                 MessageId::Native(_)
                 | MessageId::Subagent { .. }
                 | MessageId::QuestionAnswer(_)

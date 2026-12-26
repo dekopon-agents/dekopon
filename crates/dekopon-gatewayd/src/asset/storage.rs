@@ -94,13 +94,13 @@ struct StoredKey {
     grant: String,
 }
 
-struct Sought {
+pub(super) struct Sought {
     key: StoredKey,
     continuity: ContinuityPolicy,
 }
 
 impl Sought {
-    fn of(key: &AssetStateKey, asset: &AssetRef) -> Self {
+    pub(super) fn of(key: &AssetStateKey, asset: &AssetRef) -> Self {
         Self {
             key: StoredKey {
                 file: ChatFile::new(
@@ -741,16 +741,34 @@ impl Retention {
         self.persist()
     }
 
-    pub(super) fn mark_sent(&mut self, key: &AssetStateKey, asset: &AssetRef) {
-        let sought = Sought::of(key, asset);
-        if let Some(binding) = self
-            .index
-            .bindings
-            .iter_mut()
-            .find(|binding| sought.finds(&binding.key))
-        {
-            binding.sent = true;
+    pub(super) fn persist_sent(&mut self, files: &[Sought]) -> Result<(), BlobError> {
+        let mut changed = Vec::with_capacity(files.len());
+        for file in files {
+            let index = self
+                .index
+                .bindings
+                .iter()
+                .position(|binding| file.finds(&binding.key))
+                .ok_or(BlobError::Reclaimed)?;
+            if !self.index.bindings[index].sent {
+                changed.push(index);
+            }
         }
+        for &index in &changed {
+            self.index.bindings[index].sent = true;
+        }
+        if let Err(error) = self.persist() {
+            for index in changed {
+                self.index.bindings[index].sent = false;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_sent(&mut self, key: &AssetStateKey, asset: &AssetRef) {
+        self.persist_sent(&[Sought::of(key, asset)]).unwrap();
     }
 
     pub(super) fn unbind(

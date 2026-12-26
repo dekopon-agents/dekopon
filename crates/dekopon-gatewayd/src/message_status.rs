@@ -47,6 +47,7 @@ struct Watchers {
     turn: Option<TurnWatch>,
     owed: Vec<Owed>,
     slack: Option<Arc<crate::transport::slack::marks::Line>>,
+    joined: Vec<Arc<crate::transport::slack::marks::Line>>,
     missed: Option<SystemTime>,
 }
 
@@ -99,17 +100,35 @@ impl Tracking {
     }
 
     pub(crate) fn leave_for_readback(&self) -> bool {
+        for line in &self.0.lock().joined {
+            line.leave_for_readback();
+        }
         self.line().is_some_and(|line| line.leave_for_readback())
     }
 
     pub(crate) fn taken(&self) {
-        if let Some(line) = self.line() {
+        for line in self.lines() {
             line.taken();
         }
     }
 
+    fn lines(&self) -> Vec<Arc<crate::transport::slack::marks::Line>> {
+        let watchers = self.0.lock();
+        watchers
+            .slack
+            .iter()
+            .chain(&watchers.joined)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn posts(&self) -> Vec<crate::transport::slack::marks::Post> {
+        self.lines().iter().map(|line| line.post()).collect()
+    }
+
     pub(crate) async fn checkpoint(&self) -> Result<(), crate::store::StoreFailed> {
-        if let Some(line) = self.line() {
+        // One write saves every mark.
+        if let Some(line) = self.lines().first() {
             line.checkpoint().await?;
         }
         Ok(())
@@ -134,6 +153,8 @@ impl Tracking {
         let incoming = std::mem::take(&mut *other.0.lock());
         let mut watchers = self.0.lock();
         watchers.owed.extend(incoming.owed);
+        watchers.joined.extend(incoming.slack);
+        watchers.joined.extend(incoming.joined);
         let joined = if watchers.turn.is_none() {
             watchers.turn = incoming.turn;
             None

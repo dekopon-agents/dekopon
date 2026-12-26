@@ -408,6 +408,7 @@ pub enum BudgetLimit {
 pub enum CancelSource {
     User { via: CancelVia },
     Operator,
+    Restart,
     Budget { limit: BudgetLimit },
 }
 

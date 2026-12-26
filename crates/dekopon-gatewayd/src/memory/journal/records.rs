@@ -116,6 +116,25 @@ pub(crate) enum NamedTool {
     Rejected,
 }
 
+impl From<&Tool> for NamedTool {
+    fn from(tool: &Tool) -> Self {
+        match tool {
+            Tool::Bash => Self::Bash,
+            Tool::ReadSkill => Self::ReadSkill,
+            Tool::FetchChatAsset => Self::FetchChatAsset,
+            Tool::ReadMemoryRecord => Self::ReadMemoryRecord,
+            Tool::SetMemoryPin => Self::SetMemoryPin,
+            Tool::ClearMemoryPin => Self::ClearMemoryPin,
+            Tool::FindMemoryRecords => Self::FindMemoryRecords,
+            Tool::ForgetMemoryRecords => Self::ForgetMemoryRecords,
+            Tool::InspectAgentConfig => Self::InspectAgentConfig,
+            Tool::SuggestImprovement => Self::SuggestImprovement,
+            Tool::Wake => Self::Wake,
+            Tool::Rejected(_) => Self::Rejected,
+        }
+    }
+}
+
 impl NamedTool {
     pub(crate) const fn name(self) -> &'static str {
         match self {
@@ -432,26 +451,12 @@ impl<W: Write> BodyWriter<W> {
                 self.write_all(b"{\"exchange\":{\"call\":{\"id\":")?;
                 self.text(index, Field::CallId, exchange.call.id.as_str())?;
                 self.write_all(b",\"tool\":")?;
-                let tool = match &exchange.call.tool {
-                    Tool::Bash => NamedTool::Bash,
-                    Tool::ReadSkill => NamedTool::ReadSkill,
-                    Tool::FetchChatAsset => NamedTool::FetchChatAsset,
-                    Tool::ReadMemoryRecord => NamedTool::ReadMemoryRecord,
-                    Tool::SetMemoryPin => NamedTool::SetMemoryPin,
-                    Tool::ClearMemoryPin => NamedTool::ClearMemoryPin,
-                    Tool::FindMemoryRecords => NamedTool::FindMemoryRecords,
-                    Tool::ForgetMemoryRecords => NamedTool::ForgetMemoryRecords,
-                    Tool::InspectAgentConfig => NamedTool::InspectAgentConfig,
-                    Tool::SuggestImprovement => NamedTool::SuggestImprovement,
-                    Tool::Wake => NamedTool::Wake,
-                    Tool::Rejected(name) => {
-                        self.write_all(b"{\"Rejected\":")?;
-                        self.kept(index, Field::RejectedTool, name)?;
-                        self.write_all(b"}")?;
-                        NamedTool::Rejected
-                    }
-                };
-                if !matches!(tool, NamedTool::Rejected) {
+                let tool = NamedTool::from(&exchange.call.tool);
+                if let Tool::Rejected(name) = &exchange.call.tool {
+                    self.write_all(b"{\"Rejected\":")?;
+                    self.kept(index, Field::RejectedTool, name)?;
+                    self.write_all(b"}")?;
+                } else {
                     self.json(&exchange.call.tool)?;
                 }
                 self.write_all(b",\"arguments\":")?;

@@ -285,6 +285,16 @@ fn cause(route: &BoundRoute, message: &InboundMessage) -> Cause {
             key: route.follow_key(&message.conversation),
             invitation: *invitation,
         },
+        MessageId::Resumed(resumed) => {
+            match (resumed.origin.batch(), resumed.origin.invitation()) {
+                (Some(batch), _) => Cause::Webhook(batch.lead().actor.id),
+                (None, Some((key, invitation))) => Cause::Following {
+                    key: key.to_owned(),
+                    invitation,
+                },
+                (None, None) => Cause::Asked,
+            }
+        }
         MessageId::Job {
             origin: JobOrigin::Live { cause, .. },
             ..
@@ -351,6 +361,14 @@ impl Plan {
                     | (JobOrigin::Restored, _) => {
                         Self::of(Separate { who, text }, &mut message.text)
                     }
+                }
+            }
+            MessageId::Resumed(resumed) => {
+                who.agent = resumed.agent.clone();
+                message.text = text;
+                Self {
+                    lands: Lands::NextTurn(who),
+                    voice: Voice::Fact,
                 }
             }
             MessageId::Subagent { agent, asker, .. } => {
@@ -482,7 +500,8 @@ pub(super) fn merge(tail: &mut FollowUp, message: &InboundMessage) -> bool {
             | MessageId::QuestionAnswer(_)
             | MessageId::Wake { .. }
             | MessageId::Subagent { .. }
-            | MessageId::Job { .. } => false,
+            | MessageId::Job { .. }
+            | MessageId::Resumed(_) => false,
         },
         MessageId::Native(_)
         | MessageId::Follow(..)
@@ -490,7 +509,8 @@ pub(super) fn merge(tail: &mut FollowUp, message: &InboundMessage) -> bool {
         | MessageId::QuestionAnswer(_)
         | MessageId::Wake { .. }
         | MessageId::Subagent { .. }
-        | MessageId::Job { .. } => false,
+        | MessageId::Job { .. }
+        | MessageId::Resumed(_) => false,
     }
 }
 
@@ -498,6 +518,7 @@ pub(super) fn resolves(queued: &FollowUp, route: &BoundRoute) -> bool {
     match &queued.message.message_id {
         MessageId::QuestionAnswer(_) | MessageId::Wake { .. } => route.agent == queued.route.agent,
         MessageId::Job { agent, .. } | MessageId::Subagent { agent, .. } => route.agent == *agent,
+        MessageId::Resumed(resumed) => route.agent == resumed.agent,
         MessageId::Native(_)
         | MessageId::Github(_)
         | MessageId::Follow(..)

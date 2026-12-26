@@ -10,23 +10,23 @@ pub(super) fn opens_private_room(
     message: &InboundMessage,
     deferred: &Deferred,
 ) -> bool {
-    !deferred.follows.is_empty()
-        && !message.is_slack_room()
-        && message.slack_room_text.is_some()
-        && route.stores_memory()
+    !deferred.follows.is_empty() && can_open_private_room(route, message)
+}
+
+fn can_open_private_room(route: &BoundRoute, message: &InboundMessage) -> bool {
+    !message.is_slack_room() && message.slack_room_text.is_some() && route.stores_memory()
 }
 
 pub(super) fn opening_post(
     route: &BoundRoute,
     message: &InboundMessage,
     participant: Option<&SessionParticipant>,
-    deferred: &Deferred,
-) -> Option<(String, String)> {
-    if !opens_private_room(route, message, deferred) {
+) -> Option<(RoomMessage, String)> {
+    if !can_open_private_room(route, message) {
         return None;
     }
     let text = attributed_prompt(Some(participant?), message.slack_authored()?);
-    Some((source(message)?.message_id, text))
+    Some((source(message)?, text))
 }
 
 pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {

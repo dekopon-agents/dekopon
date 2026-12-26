@@ -28,9 +28,9 @@ An argument to keep or add code on any of these grounds is rejected.
 
 - **Idempotency, exactly-once, duplicate-effect defense, automatic command retries.** A failed command
   goes back to the model, which decides whether to try again. The client may retry a model call
-  whose output nobody saw. A wake's turn that a restart cuts starts again from its note, and may
-  repeat what it had done.
-- **Crash durability, reconciliation, quarantine, tamper detection.** A failure fails fast, leaves
+  whose output nobody saw. A turn cut by a stop or a crash leaves its record. The agent is told and
+  decides; the gateway repeats nothing.
+- **Reconciliation, quarantine, tamper detection.** A failure fails fast, leaves
   one trace record and has a reset path. Detection that can't fix anything isn't built.
 - **An authorized endpoint that transforms what it received.** The broker refuses a response that
   carries the raw credential. An endpoint that re-encodes it is trusted by your choice of endpoint.

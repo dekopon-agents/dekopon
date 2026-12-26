@@ -264,6 +264,38 @@ async fn run_with_service(
         }
     }
 
+    let running = match &config.durable {
+        Some(durable) => session::Folder::beside(&durable.path),
+        None => session::Folder::new(None),
+    };
+    // Before a chat is read, so what is read finds the marks past a cut turn's own messages, and
+    // before the assets are attached, which deletes every file that no saved turn names.
+    let mut cut = {
+        let (running, journal) = (Arc::clone(&running), journal.clone());
+        let (follow, serving) = (follow.clone(), generation.load());
+        offload(move || {
+            session::Start {
+                folder: &running,
+                journal: journal.as_deref(),
+                follow: follow.as_ref(),
+                routes: &serving.routes,
+                now: SystemTime::now(),
+            }
+            .recover()
+        })
+        .await
+        .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))?
+    };
+    cut.report();
+    for (transport, post) in &cut.posts {
+        if let Some(slack) = drivers
+            .get(transport.as_str())
+            .and_then(|driver| driver.slack())
+        {
+            slack.hold_cut(vec![post.clone()]);
+        }
+    }
+
     for transport in transports {
         readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
     }
@@ -280,11 +312,12 @@ async fn run_with_service(
             memory::generation::report_policy(route);
         }
     }
-    let (offers, replay) = wake::WakeStore::restored(
+    let (offers, replay) = wake::WakeStore::restored_with_job_rooms(
         durable.as_ref(),
         restored.wakes,
         restored.reserved,
         restored.jobs,
+        std::mem::take(&mut cut.job_rooms),
         config
             .wakes
             .as_ref()
@@ -385,6 +418,7 @@ async fn run_with_service(
         metering: Arc::clone(&metering),
         shell_threads: ShellThreads::new(shell_threads, tokio::runtime::Handle::current()),
         thread_owner: Arc::clone(&thread_owner),
+        running,
     });
     let mut owned_tasks = JoinSet::new();
     let boot_proxy = boot_proxy(config, &candidate.routes, &configured, &metering)?;
@@ -429,6 +463,7 @@ async fn run_with_service(
         Arc::new(drivers),
     )
     .with_durable(durable, store_fatal, Some(replay))
+    .with_cut_turns(cut)
     .with_live_calls(Arc::clone(&live_calls))
     .with_quiet_watch(quiet)
     .with_reload_owners(

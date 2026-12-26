@@ -621,6 +621,7 @@ fn inputs(
     max_duration: Option<Duration>,
 ) -> ProgressInputs {
     ProgressInputs {
+        turn: std::sync::Arc::default(),
         driver,
         target: Some(LivenessTarget::Local { connection: 1 }),
         reply: ReplyTarget::Local {

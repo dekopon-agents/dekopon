@@ -492,6 +492,10 @@ impl Shown {
         }
     }
 
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     pub fn expecting_reply(text: String) -> Self {
         Self {
             expects: Expects::Reply,

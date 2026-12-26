@@ -1739,7 +1739,8 @@ impl Notice {
             | MessageId::Follow(..)
             | MessageId::Untagged(_)
             | MessageId::Subagent { .. }
-            | MessageId::Wake { .. } => None,
+            | MessageId::Wake { .. }
+            | MessageId::Resumed(_) => None,
         }
     }
 

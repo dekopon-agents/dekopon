@@ -56,6 +56,7 @@ pub(crate) struct Gateway {
     durable: Option<Arc<crate::store::DurableStore>>,
     store_fatal: Option<crate::store::FatalWatch>,
     replay: Option<wake::Replay>,
+    cut: session::CutTurns,
     calls: Option<Arc<LiveCalls>>,
     quiet: Option<quiet::QuietWatch>,
 }
@@ -538,6 +539,7 @@ impl Gateway {
             durable: None,
             store_fatal: None,
             replay: None,
+            cut: session::CutTurns::default(),
             calls: None,
             quiet: None,
         }
@@ -562,6 +564,11 @@ impl Gateway {
         self.durable = durable;
         self.store_fatal = store_fatal;
         self.replay = replay;
+        self
+    }
+
+    pub(crate) fn with_cut_turns(mut self, cut: session::CutTurns) -> Self {
+        self.cut = cut;
         self
     }
 
@@ -726,6 +733,15 @@ impl Gateway {
                 offload(move || store.first_served(SystemTime::now())).await
         {
             dekopon_core::error_event!(event: "gateway_store_failed", class: "first-served");
+        }
+        let cut = std::mem::take(&mut self.cut);
+        for telling in cut.told {
+            if let Some(driver) = self.drivers.get(telling.transport.as_str()) {
+                sessions.spawn(session::tell(Arc::clone(driver), telling));
+            }
+        }
+        for turn in cut.going_on {
+            self.start_notice(&mut sessions, turn.inbound(), None);
         }
         if let Some(replay) = self.replay.take() {
             for delivery in replay.wakes {
@@ -905,6 +921,7 @@ impl Gateway {
         .await
         .is_err()
         {
+            self.runner.running.leave_files();
             for queued in self.runner.gate.stop_for_shutdown() {
                 let receipt = queued.message.receive_span.clone();
                 if let Some(driver) = self.drivers.get(&queued.message.transport) {
@@ -1536,7 +1553,8 @@ impl Gateway {
             | MessageId::Untagged(_)
             | MessageId::Wake { .. }
             | MessageId::Subagent { .. }
-            | MessageId::Job { .. } => Some("not-listed"),
+            | MessageId::Job { .. }
+            | MessageId::Resumed(_) => Some("not-listed"),
         };
         if let (Some(store), Some(report)) = (&self.runner.wakes, report)
             && store.follows(&report, SystemTime::now())
@@ -1813,7 +1831,7 @@ impl Gateway {
             wake::JobReport::Restored(job) => job,
         };
         let row = &job.row;
-        let Some(anchor) = &job.anchor else {
+        let Some(anchor) = job.anchor else {
             sessions.spawn(async move {
                 drop(offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await);
             });
@@ -1947,6 +1965,7 @@ fn current_route<'a>(
 fn answers(generation: &ServingGeneration, message: &InboundMessage) -> bool {
     let agent = match &message.message_id {
         MessageId::Job { agent, .. } | MessageId::Subagent { agent, .. } => agent,
+        MessageId::Resumed(resumed) => &resumed.agent,
         MessageId::Native(_)
         | MessageId::QuestionAnswer(_)
         | MessageId::Github(_)

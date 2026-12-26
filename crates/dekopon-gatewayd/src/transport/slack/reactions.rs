@@ -12,7 +12,8 @@ use crate::transport::{
     bound_inbound, record_conversation,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) enum SlackTrigger {
     Message(String),
     ThumbsUp(AgentId),

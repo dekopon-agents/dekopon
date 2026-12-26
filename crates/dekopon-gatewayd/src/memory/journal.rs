@@ -161,6 +161,29 @@ pub(crate) struct Entry<'a> {
     pub next_asset_id: u64,
 }
 
+impl AssetRow {
+    pub(crate) fn of(asset: &AssetRef) -> Self {
+        Self {
+            id: asset.id,
+            at_ms: millis(asset.arrived),
+            name: asset.name.clone(),
+            mime: asset.mime.clone(),
+            size: asset.size,
+            source: asset.source.clone(),
+        }
+    }
+
+    pub(crate) fn registered(self) -> AssetRef {
+        PendingAsset {
+            name: self.name,
+            mime: self.mime,
+            size: self.size,
+            source: self.source,
+        }
+        .registered(self.id, UNIX_EPOCH + Duration::from_millis(self.at_ms))
+    }
+}
+
 impl Entry<'_> {
     fn record(&self, id: RecordId) -> Result<(TurnRecord, Vec<ArrivedAsset>), JournalError> {
         let plan = self.plan.clone();
@@ -210,18 +233,7 @@ impl Entry<'_> {
                 record.original.push(Item::Asset(number));
             }
         }
-        record.assets = self
-            .inventory
-            .iter()
-            .map(|asset| AssetRow {
-                id: asset.id,
-                at_ms: millis(asset.arrived),
-                name: asset.name.clone(),
-                mime: asset.mime.clone(),
-                size: asset.size,
-                source: asset.source.clone(),
-            })
-            .collect();
+        record.assets = self.inventory.iter().map(AssetRow::of).collect();
         record.next_asset_id = self.next_asset_id;
         let mut arrived = Vec::new();
         for (item, original) in record.original.iter().enumerate() {
@@ -628,20 +640,13 @@ impl Journal {
                 .iter()
                 .filter(|asset| asset.at_ms >= horizon_ms)
                 .map(|asset| {
-                    PendingAsset {
-                        name: asset.name.clone(),
-                        mime: asset.mime.clone(),
-                        size: asset.size,
-                        source: match &asset.source {
-                            Some(AssetSourceRef::WhatsApp { .. })
-                                if asset.at_ms < media_horizon_ms =>
-                            {
-                                None
-                            }
-                            source => source.clone(),
-                        },
+                    let mut asset = asset.clone();
+                    if let Some(AssetSourceRef::WhatsApp { .. }) = &asset.source
+                        && asset.at_ms < media_horizon_ms
+                    {
+                        asset.source = None;
                     }
-                    .registered(asset.id, UNIX_EPOCH + Duration::from_millis(asset.at_ms))
+                    asset.registered()
                 })
                 .collect();
             (assets, newest.header.next_asset_id())

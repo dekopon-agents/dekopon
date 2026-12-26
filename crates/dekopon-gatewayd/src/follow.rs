@@ -707,6 +707,7 @@ pub(crate) struct FollowInvoker<I> {
     leave: Arc<Mutex<Option<LeaveTarget>>>,
     pending: PendingFollows,
     role: FollowRole,
+    file: Option<Arc<crate::session::TurnFile>>,
 }
 
 impl<I> FollowInvoker<I> {
@@ -721,7 +722,13 @@ impl<I> FollowInvoker<I> {
             leave: Arc::new(Mutex::new("follow.leave", None)),
             pending: Arc::new(Mutex::new("follow.pending", Vec::new())),
             role: FollowRole::Asker(None),
+            file: None,
         }
+    }
+
+    pub(crate) fn kept_in(mut self, file: Arc<crate::session::TurnFile>) -> Self {
+        self.file = Some(file);
+        self
     }
 
     pub(crate) fn in_turn(mut self, turn: Invites) -> Self {
@@ -737,6 +744,7 @@ impl<I> FollowInvoker<I> {
             leave: self.leave_request(),
             pending: self.pending_follows(),
             role: FollowRole::Joined,
+            file: self.file.clone(),
         }
     }
 
@@ -910,9 +918,12 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
                 result,
                 CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
             )
-            && self.ticket.is_some()
+            && let Some((_, key, _, _)) = &self.ticket
         {
             *self.leave.lock() = Some(target);
+            if let Some(file) = &self.file {
+                file.leaves(key);
+            }
         }
         if stay
             && matches!(
@@ -932,7 +943,12 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
                 FollowRole::Joined => return result,
             };
             match invited {
-                Ok(pending) => self.pending.lock().push(pending),
+                Ok(pending) => {
+                    self.pending.lock().push(pending);
+                    if let Some(file) = &self.file {
+                        file.follows(key);
+                    }
+                }
                 Err(error) => {
                     let error = match error {
                         FollowError::Stopped => {

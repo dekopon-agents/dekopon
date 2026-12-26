@@ -143,6 +143,7 @@ pub(crate) fn journaled_runner(
         metering: unmetered(),
         shell_threads: serving_threads(),
         thread_owner,
+        running: crate::session::Folder::new(None),
     })
 }
 

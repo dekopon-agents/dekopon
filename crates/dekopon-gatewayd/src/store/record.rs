@@ -361,14 +361,14 @@ pub(crate) enum Change {
     JobEnded(JobId),
 }
 
-mod wake_id {
+pub(crate) mod wake_id {
     use super::{Deserialize, Deserializer, Serializer, WakeId};
 
-    pub(super) fn serialize<S: Serializer>(id: &WakeId, serializer: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(id: &WakeId, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_u32(id.0)
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<WakeId, D::Error> {
         u32::deserialize(deserializer).map(WakeId)

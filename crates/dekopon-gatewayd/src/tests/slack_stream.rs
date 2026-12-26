@@ -55,6 +55,7 @@ impl Turn {
         let cancellation = SessionCancellation::new();
         let driver = slack_with(&slack.base, experience, LivenessConfig::default()).driver();
         let (policy, sink) = ProgressPolicy::start(ProgressInputs {
+            turn: std::sync::Arc::default(),
             driver,
             target: Some(target(CHANNEL)),
             reply: ReplyTarget::Slack {

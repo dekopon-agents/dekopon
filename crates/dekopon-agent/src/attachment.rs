@@ -206,6 +206,9 @@ pub trait GeneratedAssetStore: Send + Sync {
     ) -> Result<u64, BlobError>;
     fn remove(&self, id: u64) -> Result<(), BlobError>;
     fn send(&self, id: u64) -> Result<Option<GeneratedImage>, BlobError>;
+    fn leaving_queue(&self, _ids: &[u64]) -> Result<(), BlobError> {
+        Ok(())
+    }
     fn delivery_failed(&self, files: UndeliveredFiles);
 }
 
@@ -472,6 +475,10 @@ impl ReplyAttachments {
         if batch.images.is_empty() && text.trim().is_empty() {
             return PostError::Empty.into();
         }
+        if let Err(error) = self.prepare_upload(&batch.images) {
+            self.record(&batch.files, AssetDeliveryDisposition::Failed);
+            return error.into();
+        }
         let report = (post.send)(text, batch.images, tree);
         let disposition = match &report.outcome {
             Ok(()) => AssetDeliveryDisposition::Delivered,
@@ -511,7 +518,22 @@ impl ReplyAttachments {
         !self.queued.lock().images.is_empty()
     }
     pub fn take(&self) -> Vec<GeneratedImage> {
-        std::mem::take(&mut self.queued.lock().images)
+        let images = std::mem::take(&mut self.queued.lock().images);
+        if self.prepare_upload(&images).is_err() {
+            self.finish(AssetDeliveryDisposition::Failed);
+            return Vec::new();
+        }
+        images
+    }
+    fn prepare_upload(&self, images: &[GeneratedImage]) -> Result<(), PostError> {
+        if images.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<_> = images.iter().filter_map(|image| image.chat_asset).collect();
+        self.registrar.leaving_queue(&ids).map_err(|error| {
+            dekopon_core::warn_event!(target: "dekopon_agent::audit", { audit.event = "agent.asset.upload_stopped", transport = self.transport, error = %error }, "agent.asset.upload_stopped");
+            PostError::Stopped
+        })
     }
     fn admit(&self, id: u64) -> Result<SendOutcome, SendRefusal> {
         // Concurrent commands must not see the store's sent flag before this reply records the ID.

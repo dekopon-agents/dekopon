@@ -139,8 +139,16 @@ impl InboundMessage {
             | MessageId::Github(_)
             | MessageId::Follow(..)
             | MessageId::Untagged(_)
-            | MessageId::Wake { .. } => self.received_at,
+            | MessageId::Wake { .. }
+            | MessageId::Resumed(_) => self.received_at,
         }
+    }
+
+    pub(crate) fn replace_words(&mut self, text: String) {
+        if let Some(room_text) = &mut self.slack_room_text {
+            *room_text = SlackRoomText::Authored(text.clone());
+        }
+        self.text = text;
     }
 
     pub(crate) fn slack_authored(&self) -> Option<&str> {
@@ -279,6 +287,7 @@ pub(crate) enum MessageId {
         ended: dekopon_process::CancelSignal,
         receipt: Option<ReadReceipt>,
     },
+    Resumed(Box<crate::session::Resumed>),
 }
 
 // A moved room's journal is sorted by this id, among Slack's `seconds.micros` ones.
@@ -297,7 +306,36 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
-            | Self::Untagged(_) => false,
+            | Self::Untagged(_)
+            | Self::Resumed(_) => false,
+        }
+    }
+
+    pub(crate) fn resumed(&self) -> Option<&crate::session::Resumed> {
+        match self {
+            Self::Resumed(resumed) => Some(resumed),
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Untagged(_)
+            | Self::Wake { .. }
+            | Self::Job { .. }
+            | Self::Subagent { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_followed_line(&self) -> bool {
+        match self {
+            Self::Follow(..) => true,
+            Self::Resumed(resumed) => resumed.is_followed_line(),
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Untagged(_)
+            | Self::Wake { .. }
+            | Self::Job { .. }
+            | Self::Subagent { .. } => false,
         }
     }
 
@@ -310,7 +348,8 @@ impl MessageId {
             | Self::Follow(..)
             | Self::Untagged(_)
             | Self::Job { .. }
-            | Self::Subagent { .. } => !self.withdrawn(),
+            | Self::Subagent { .. }
+            | Self::Resumed(_) => !self.withdrawn(),
         }
     }
 
@@ -323,13 +362,15 @@ impl MessageId {
             | Self::Follow(..)
             | Self::Untagged(_)
             | Self::Wake { .. }
-            | Self::Job { .. } => None,
+            | Self::Job { .. }
+            | Self::Resumed(_) => None,
         }
     }
 
+    // Nobody posted the words of these, so an answer has no message of its own to go under.
     pub(crate) const fn is_from_job(&self) -> bool {
         match self {
-            Self::Job { .. } | Self::Subagent { .. } => true,
+            Self::Job { .. } | Self::Subagent { .. } | Self::Resumed(_) => true,
             Self::Native(_)
             | Self::QuestionAnswer(_)
             | Self::Github(_)
@@ -350,6 +391,7 @@ impl MessageId {
                 origin: JobOrigin::Live { cause, .. },
                 ..
             } => cause.invitation(),
+            Self::Resumed(resumed) => resumed.origin.invitation(),
             Self::Job {
                 origin: JobOrigin::Restored,
                 ..
@@ -379,6 +421,7 @@ impl MessageId {
             )),
             Self::Job { id, ended, .. } => Some(unposted_room_id(*ended, format_args!("job-{id}"))),
             Self::Wake { id, due, .. } => Some(unposted_room_id(*due, format_args!("wake-{id}"))),
+            Self::Resumed(resumed) => Some(unposted_room_id(resumed.at, format_args!("resumed"))),
             Self::Github(_) => None,
         }
     }
@@ -389,7 +432,11 @@ impl MessageId {
             | Self::QuestionAnswer(id)
             | Self::Follow(id, _)
             | Self::Untagged(id) => Some(id),
-            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } | Self::Subagent { .. } => None,
+            Self::Github(_)
+            | Self::Wake { .. }
+            | Self::Job { .. }
+            | Self::Subagent { .. }
+            | Self::Resumed(_) => None,
         }
     }
 
@@ -414,7 +461,8 @@ impl MessageId {
             | Self::Follow(..)
             | Self::Untagged(_)
             | Self::Subagent { .. }
-            | Self::Job { .. } => None,
+            | Self::Job { .. }
+            | Self::Resumed(_) => None,
         }
     }
 
@@ -426,7 +474,8 @@ impl MessageId {
             | Self::Github(_)
             | Self::Follow(..)
             | Self::Untagged(_)
-            | Self::Subagent { .. } => false,
+            | Self::Subagent { .. }
+            | Self::Resumed(_) => false,
         }
     }
 
@@ -438,7 +487,8 @@ impl MessageId {
             | Self::Github(_)
             | Self::Follow(..)
             | Self::Untagged(_)
-            | Self::Subagent { .. } => None,
+            | Self::Subagent { .. }
+            | Self::Resumed(_) => None,
         }
     }
 
@@ -451,7 +501,8 @@ impl MessageId {
             | Self::Follow(..)
             | Self::Untagged(_)
             | Self::Subagent { .. }
-            | Self::Job { .. } => None,
+            | Self::Job { .. }
+            | Self::Resumed(_) => None,
         }
     }
 
@@ -464,7 +515,8 @@ impl MessageId {
             | Self::Follow(..)
             | Self::Untagged(_)
             | Self::Subagent { .. }
-            | Self::Job { .. } => None,
+            | Self::Job { .. }
+            | Self::Resumed(_) => None,
         }
     }
 
@@ -474,7 +526,8 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Follow(..)
             | Self::Untagged(_)
-            | Self::Github(_) => Trigger::Message,
+            | Self::Github(_)
+            | Self::Resumed(_) => Trigger::Message,
             Self::Wake {
                 origin: WakeOrigin::Digest(_),
                 ..
@@ -499,6 +552,10 @@ impl fmt::Display for MessageId {
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),
             Self::Subagent { asker, .. } => write!(formatter, "job-{asker}-question"),
+            Self::Resumed(resumed) => match resumed.origin.delivery() {
+                Some(id) => write!(formatter, "resumed-{id}"),
+                None => formatter.write_str("resumed"),
+            },
         }
     }
 }
@@ -748,7 +805,8 @@ pub(crate) struct ThreadContinuation {
     pub inherited: bool,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(crate) enum LivenessTarget {
     Fauxlack {
         server: String,

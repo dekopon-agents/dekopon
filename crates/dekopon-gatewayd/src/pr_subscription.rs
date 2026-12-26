@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 const REMEMBERED_RUNS: usize = 256;
 const LISTED_NEWS: usize = 32;
+pub(crate) const NEWS: &str = "[gateway: there is news of ";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct RunAttempt {
@@ -160,7 +161,7 @@ impl Subscription {
         };
         Words {
             text: format!(
-                "[gateway: there is news of {}, which you follow. Your note from then:]\n{note}\n[gateway: what GitHub reported:]{lines}\n[gateway: {after}]",
+                "{NEWS}{}, which you follow. Your note from then:]\n{note}\n[gateway: what GitHub reported:]{lines}\n[gateway: {after}]",
                 self.target
             ),
             notice: format!("{note}\n\n{}:{lines}", self.target),

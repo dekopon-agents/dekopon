@@ -34,7 +34,7 @@ use crate::{
 mod history;
 mod limit;
 mod notice;
-use crate::memory::{Outcome as RecordedOutcome, RecordBuilder};
+use crate::memory::{Outcome as RecordedOutcome, RecordBuilder, TurnObserver};
 pub use dekopon_shell::Question;
 use dekopon_shell::Questions;
 use limit::{AtLimit, Closing};
@@ -604,6 +604,7 @@ pub struct SessionInputs<'a> {
     progress_notes: bool,
     step_words: bool,
     capture_cap: usize,
+    observer: Option<TurnObserver>,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     memory_notice: Option<&'a MemoryNotice>,
     turn_notice: Option<MemoryNotice>,
@@ -645,6 +646,7 @@ impl<'a> SessionInputs<'a> {
             progress_notes: false,
             step_words: false,
             capture_cap: dekopon_process::DEFAULT_MAX_OUTPUT_BYTES,
+            observer: None,
             memory_tools: None,
             memory_notice: None,
             turn_notice: None,
@@ -682,6 +684,12 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_capture_cap(mut self, max_item_bytes: usize) -> Self {
         self.capture_cap = max_item_bytes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_observer(mut self, observer: Option<TurnObserver>) -> Self {
+        self.observer = observer;
         self
     }
 
@@ -923,6 +931,7 @@ where
         progress_notes,
         step_words,
         capture_cap,
+        observer,
         memory_tools,
         memory_notice,
         turn_notice,
@@ -1007,6 +1016,9 @@ where
     );
     for text in opening {
         record.steer(text);
+    }
+    if let Some(observer) = observer {
+        record.observed_by(observer);
     }
     record.tool_output = runtime.tool_output();
     let result = run_session(
@@ -1765,6 +1777,7 @@ where
                             command: StepCommand::of(&script),
                         },
                     );
+                    record.script_starts(call);
                     let outcome = runtime.run_script(&script, arguments.participant.as_deref());
                     tracing::info!(
                         target: "dekopon_agent::audit",
@@ -1807,6 +1820,9 @@ where
                     record.exchange(call, &text, exit);
                     text
                 };
+                if stopped.is_err() {
+                    record.script_interrupted();
+                }
                 stopped?;
                 messages.push(ModelMessage::tool(call.id.clone(), text));
                 continue;

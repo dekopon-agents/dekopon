@@ -689,7 +689,7 @@ fn unread_native_group_steers_keep_their_own_messages_and_files_after_sealing() 
 }
 
 #[test]
-fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alone() {
+fn shutdown_takes_unread_requests_before_requeue_and_cuts_a_job_notices_turn() {
     let gate = SessionGate::new(1);
     let mut route = route(model_config());
     route.steering = Steering::Boundary;
@@ -712,14 +712,17 @@ fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alo
     let stopped = gate.stop_for_shutdown();
     assert_eq!(
         active.cancellation().source(),
-        Some(dekopon_agent::CancelSource::Operator)
+        Some(dekopon_agent::CancelSource::Restart)
     );
     assert_eq!(stopped.len(), 1);
     assert_eq!(stopped[0].message.text, "waiting");
     let (notice, queued) = active.next_or_release().unwrap();
     assert_eq!(queued.message.text, "finished");
     assert!(gate.stop_for_shutdown().is_empty());
-    assert_eq!(notice.cancellation().source(), None);
+    assert_eq!(
+        notice.cancellation().source(),
+        Some(dekopon_agent::CancelSource::Restart)
+    );
     assert!(notice.next_or_release().is_none());
 }
 
