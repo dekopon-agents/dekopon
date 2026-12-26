@@ -8,7 +8,7 @@ use dekopon_core::{
 use dekopon_test_support::LoopbackServer;
 use serde_json::{Value, json};
 
-use super::{RefreshError, chatgpt::ChatGptSubscription, load_with_bytes, tests::write};
+use super::{RefreshError, chatgpt::ChatGptSubscription, load_with_bytes, test_support::write};
 
 const DRN: &str = "drn:secret:vm/codex";
 
