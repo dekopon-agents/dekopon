@@ -3376,7 +3376,7 @@ struct SessionSteers {
     inventory: Arc<Mutex<asset::InventoryUsage>>,
     raw_texts: Mutex<Vec<TakenSteer>>,
     previews: Mutex<slack_history::Previews>,
-    room_posts: Mutex<Vec<(String, String)>>,
+    room_posts: Mutex<slack_history::Posts>,
     questions: Arc<TurnQuestions>,
     jobs: Arc<crate::jobs::Jobs>,
     listening: overheard::Listening,
@@ -3384,13 +3384,12 @@ struct SessionSteers {
 }
 
 impl SessionSteers {
-    fn posts(&self) -> Vec<(String, String)> {
+    fn posts(&self) -> slack_history::Posts {
         self.room_posts.lock().clone()
     }
 
     fn others(&self) -> Vec<String> {
-        let posts = self.room_posts.lock();
-        posts.iter().map(|(id, _)| id.clone()).collect()
+        self.room_posts.lock().ids()
     }
 
     fn drain(&self, mode: participants::DrainMode) -> Taken {
@@ -3486,6 +3485,7 @@ impl SessionSteers {
                                 }
                                 self.room_posts
                                     .lock()
+                                    .after_the_lead
                                     .push((room.id.clone(), room.text.clone()));
                                 TakenSteer::Untagged(room)
                             }
@@ -3595,7 +3595,7 @@ impl SessionSteers {
                     id.to_owned(),
                     attributed_prompt(participant, room.authored()),
                 );
-                self.room_posts.lock().push(post.clone());
+                self.room_posts.lock().after_the_lead.push(post.clone());
                 post
             });
         self.raw_texts.lock().push(TakenSteer::Person {
@@ -4679,11 +4679,14 @@ async fn session_turn(
         .into_iter()
         .map(|heard| (heard.text, heard.room))
         .unzip();
-    let room_posts = before
-        .iter()
-        .flatten()
-        .map(|room| (room.id.clone(), room.text.clone()))
-        .collect();
+    let room_posts = slack_history::Posts {
+        before_the_lead: before
+            .iter()
+            .flatten()
+            .map(|room| (room.id.clone(), room.text.clone()))
+            .collect(),
+        after_the_lead: Vec::new(),
+    };
     for room in before.iter().flatten() {
         if room.with_preview {
             opening_previews.stage(&room.id);
@@ -6666,7 +6669,7 @@ async fn deliver_stop(
 struct StoppedTurn<'a> {
     by: CancelSource,
     participant: Option<&'a SessionParticipant>,
-    posts: Vec<(String, String)>,
+    posts: slack_history::Posts,
     seal_key: &'a ConversationKey,
     deferred: Deferred,
     delivery: DeliveryDisposition,

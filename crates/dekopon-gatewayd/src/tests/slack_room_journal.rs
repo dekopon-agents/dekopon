@@ -1702,6 +1702,39 @@ async fn a_room_turn_refused_at_the_thread_budget_keeps_its_notice_once() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rooms_job_notice_that_got_no_thread_still_has_its_turn_when_offered_again() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![mapped("alice", "cli-probe.upper"); 2],
+    )
+    .await;
+    let models = ModelScript::new([answer("The job is done.")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let route = room_route();
+    let notice = job_notice(ROOT, &route);
+    let driver = Arc::new(RoomDriver::default());
+    let offer = || {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            notice.clone(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+    };
+    let held: Vec<_> =
+        std::iter::from_fn(|| runner.thread_owner.reserve(&runner.shell_threads).ok()).collect();
+    offer().await;
+    drop(held);
+    assert_eq!(models.requests(), 0);
+    assert!(driver.0.lock().is_empty());
+    offer().await;
+    assert_eq!(models.requests(), 1);
+    assert_eq!(driver.0.lock()[0].1, "The job is done.");
+}
+
 struct CancelledBuild(Mutex<Option<std::sync::mpsc::Sender<()>>>);
 
 impl ModelFactory for CancelledBuild {

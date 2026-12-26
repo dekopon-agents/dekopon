@@ -1936,37 +1936,73 @@ impl ModelFactory for FailsToBind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NeverRan {
+    NoModel,
+    NoThread,
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_room_turn_that_never_reached_a_model_keeps_what_it_had_heard() {
-    let place = Place::Group;
-    let directory = temporary();
-    let models = ModelScript::new([answer("409."), answer("As Carol said.")]);
-    let mut room = Room::open(
-        directory.path(),
-        vec![
-            place.tag(ALICE, ASKED),
-            place.reply(CAROL, SECOND, "it was on the upload"),
-            place.reply(BOB, THIRD, "so which one?"),
-            place.reply(ALICE, FOURTH, "anybody?"),
-        ],
-        stays(5),
-        FailsToBind {
-            models: Arc::clone(&models),
-            at: AtomicUsize::new(1),
-        },
-    )
-    .await;
-    room.turn().await;
-    let taken = room.take_every_place();
-    room.hear().await;
-    room.hear().await;
-    drop(taken);
-    room.after_the_quiet_time().await;
-    assert_eq!(models.requests(), 1, "the second turn failed first");
-    room.turn().await;
-    let prompt = models.prompt(1);
-    for text in ["on the upload", "so which one?", "anybody?"] {
-        said_once(&prompt, text, "group");
+async fn a_private_rooms_silent_turn_that_never_ran_keeps_what_it_had_heard() {
+    a_turn_that_never_ran_keeps_its_posts_in_order(Place::Private).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_groups_turn_that_never_ran_keeps_a_correction_after_what_it_corrects() {
+    a_turn_that_never_ran_keeps_its_posts_in_order(Place::Group).await;
+}
+
+async fn a_turn_that_never_ran_keeps_its_posts_in_order(place: Place) {
+    for why in [NeverRan::NoModel, NeverRan::NoThread] {
+        let case = format!("{place:?} {why:?}");
+        let directory = temporary();
+        let models = ModelScript::new([answer("409."), answer("As Bob said.")]);
+        let mut room = Room::open(
+            directory.path(),
+            vec![
+                place.tag(ALICE, ASKED),
+                place.reply(CAROL, SECOND, "use 409"),
+                place.reply(BOB, THIRD, "correction, use 412"),
+                place.reply(ALICE, FOURTH, "anybody?"),
+            ],
+            stays(5),
+            FailsToBind {
+                models: Arc::clone(&models),
+                at: AtomicUsize::new(match why {
+                    NeverRan::NoModel => 1,
+                    NeverRan::NoThread => usize::MAX,
+                }),
+            },
+        )
+        .await;
+        room.turn().await;
+        let taken = room.take_every_place();
+        room.hear().await;
+        room.hear().await;
+        drop(taken);
+        let runner = Arc::clone(&room.runner);
+        let threads: Vec<_> = std::iter::from_fn(|| {
+            (why == NeverRan::NoThread)
+                .then(|| runner.thread_owner.reserve(&runner.shell_threads).ok())
+                .flatten()
+        })
+        .collect();
+        room.after_the_quiet_time().await;
+        drop(threads);
+        assert_eq!(models.requests(), 1, "{case}: the second turn failed first");
+        assert_eq!(room.waiting(), 0, "{case}: its lines are spent");
+        room.turn().await;
+        assert_eq!(room.replies().last().unwrap(), "As Bob said.", "{case}");
+        let prompt = models.prompt(1);
+        let said = ["use 409", "correction, use 412", "anybody?"];
+        for text in said {
+            said_once(&prompt, text, &case);
+        }
+        let whole: String = prompt.iter().map(|(_, said)| said.as_str()).collect();
+        assert!(
+            said.map(|text| whole.find(text)).is_sorted(),
+            "{case}: {prompt:?}"
+        );
     }
 }
 

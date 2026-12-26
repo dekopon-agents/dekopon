@@ -52,7 +52,7 @@ pub(super) async fn record_refusal(
         key,
         message,
         participant,
-        posts: &[],
+        posts: &Posts::default(),
     };
     let said = Said::Posts { memories: None };
     record_message(runner, route, room, &Previews::default(), said, None).await;
@@ -63,7 +63,45 @@ pub(super) struct Room<'a> {
     pub(super) key: &'a ConversationKey,
     pub(super) message: &'a InboundMessage,
     pub(super) participant: Option<&'a SessionParticipant>,
-    pub(super) posts: &'a [(String, String)],
+    pub(super) posts: &'a Posts,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Posts {
+    pub(super) before_the_lead: Vec<(String, String)>,
+    pub(super) after_the_lead: Vec<(String, String)>,
+}
+
+impl Posts {
+    pub(super) fn ids(&self) -> Vec<String> {
+        self.before_the_lead
+            .iter()
+            .chain(&self.after_the_lead)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn around(
+        &self,
+        (lead, text): (&str, String),
+        memories: Option<&str>,
+        previews: &Previews,
+        cap: usize,
+    ) -> Vec<Item> {
+        let keep = |(id, text): &(String, String)| previews.keep(id, text.clone(), cap);
+        let mut said = self
+            .before_the_lead
+            .iter()
+            .map(keep)
+            .chain([previews.keep(lead, text, cap)])
+            .chain(memories.map(|memories| Kept::new(memories, cap)))
+            .chain(self.after_the_lead.iter().map(keep));
+        said.next()
+            .map(Item::User)
+            .into_iter()
+            .chain(said.map(Item::Steer))
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -199,9 +237,10 @@ pub(super) async fn keep_reply(
         record_message(runner, route, room, previews, said, reply).await;
         return;
     }
-    let Some(reply) = reply else {
+    // A notice that is offered again would be taken for a duplicate of its own record.
+    if reply.is_none() && room.message.message_id.is_reoffered() {
         return;
-    };
+    }
     match deferred.record.as_mut() {
         Some(PostReply {
             room_message: Some(_),
@@ -210,7 +249,7 @@ pub(super) async fn keep_reply(
         }) => {
             captured
                 .original
-                .push(Item::Assistant(Kept::new(reply, capture_cap(route))));
+                .extend(reply.map(|reply| Item::Assistant(Kept::new(reply, capture_cap(route)))));
         }
         Some(_) => {}
         None if enabled(route, room.message) && room.participant.is_some() => {
@@ -227,7 +266,7 @@ pub(super) async fn keep_reply(
             let said = Said::Posts {
                 memories: deferred.memories.as_deref(),
             };
-            record_message(runner, route, room, previews, said, Some(reply)).await;
+            record_message(runner, route, room, previews, said, reply).await;
         }
         None => {}
     }
@@ -269,7 +308,7 @@ async fn record_message(
         return;
     };
     let source = RoomMessage {
-        others: posts.iter().map(|(id, _)| id.clone()).collect(),
+        others: posts.ids(),
         ..source
     };
     let text = match participant {
@@ -290,14 +329,7 @@ async fn record_message(
         Said::Turn(turn) => turn,
         Said::Posts { memories } => CapturedTurn {
             model: route_model_key(&route.model),
-            original: std::iter::once(Item::User(previews.keep(&source.message_id, text, cap)))
-                .chain(memories.map(|memories| Item::Steer(Kept::new(memories, cap))))
-                .chain(
-                    posts
-                        .iter()
-                        .map(|(id, text)| Item::Steer(previews.keep(id, text.clone(), cap))),
-                )
-                .collect(),
+            original: posts.around((&source.message_id, text), memories, previews, cap),
         },
     };
     captured
@@ -715,6 +747,32 @@ fn marker_micros(ts: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posts_are_kept_in_the_order_they_were_heard_around_the_lead() {
+        let kept = |text: &str| Kept::new(text, 1_024);
+        let post = |text: &str| (text.to_owned(), text.to_owned());
+        let posts = Posts {
+            before_the_lead: vec![post("1"), post("2")],
+            after_the_lead: vec![post("4")],
+        };
+        assert_eq!(
+            posts.around(
+                ("3", "3".to_owned()),
+                Some("listing"),
+                &Previews::default(),
+                1_024
+            ),
+            [
+                Item::User(kept("1")),
+                Item::Steer(kept("2")),
+                Item::Steer(kept("3")),
+                Item::Steer(kept("listing")),
+                Item::Steer(kept("4")),
+            ]
+        );
+        assert_eq!(posts.ids(), ["1", "2", "4"]);
+    }
 
     #[test]
     fn a_listing_follows_the_message_it_was_shown_with() {
