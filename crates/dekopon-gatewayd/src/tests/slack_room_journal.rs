@@ -3521,11 +3521,13 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
 }
 
 #[tokio::test(start_paused = true)]
-async fn another_group_speaker_recalls_nothing_from_before_a_room_timeout() {
+async fn another_group_speaker_recalls_the_chat_from_before_a_room_timeout() {
     let root = "1700000000.000001";
-    for (level, bob_root) in [
-        (MemoryLevel::Thread, root),
-        (MemoryLevel::Channel, "1700000000.000009"),
+    for (level, bob_root, restart) in [
+        (MemoryLevel::Thread, root, false),
+        (MemoryLevel::Thread, root, true),
+        (MemoryLevel::Channel, "1700000000.000009", false),
+        (MemoryLevel::Channel, "1700000000.000009", true),
     ] {
         let directory = temporary();
         let journal = temporary();
@@ -3539,7 +3541,7 @@ async fn another_group_speaker_recalls_nothing_from_before_a_room_timeout() {
         )
         .await;
         let mut runner = journaled_runner(
-            broker,
+            broker.clone(),
             Arc::new(ModelScript::new([answer("FIRST-ANSWER")])),
             journal.path(),
         );
@@ -3562,8 +3564,13 @@ async fn another_group_speaker_recalls_nothing_from_before_a_room_timeout() {
         .await;
         finish_wall_clock_turn(&model, session).await;
         let next = ModelScript::new([answer("fresh")]);
-        Arc::get_mut(&mut runner).unwrap().models =
-            Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
+        if restart {
+            drop(runner);
+            runner = journaled_runner(broker, Arc::new(Arc::clone(&next)), journal.path());
+        } else {
+            Arc::get_mut(&mut runner).unwrap().models =
+                Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
+        }
         run_session(
             runner,
             route,
@@ -3572,13 +3579,18 @@ async fn another_group_speaker_recalls_nothing_from_before_a_room_timeout() {
         )
         .await;
         let prompt = joined(&next.prompt(0));
-        assert!(prompt.contains("BOB-QUESTION"), "{level:?}: {prompt}");
-        assert!(
-            ["FIRST-QUESTION", "FIRST-ANSWER", "LONG-QUESTION"]
-                .iter()
-                .all(|text| !prompt.contains(text)),
-            "{level:?}: {prompt}"
-        );
+        for kept in [
+            "FIRST-QUESTION",
+            "FIRST-ANSWER",
+            "LONG-QUESTION",
+            crate::session::CHAT_WALL_CLOCK_REPLY,
+            "BOB-QUESTION",
+        ] {
+            assert!(
+                prompt.contains(kept),
+                "{level:?}, restart {restart}, {kept}: {prompt}"
+            );
+        }
     }
 }
 
@@ -6091,8 +6103,27 @@ async fn a_record_forgotten_in_one_thread_no_longer_replays_in_a_sibling_thread(
 mod reasoning;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_group_keeps_authored_messages_without_the_withheld_reply_or_notice() {
-    for step in [answer("Unsent draft."), script_call("ask Decide Yes No")] {
+async fn a_group_keeps_authored_messages_and_the_reply_as_delivered_without_the_notice() {
+    for (steps, note, delivered) in [
+        (
+            vec![answer("Finished first.")],
+            steering_e2e::KEPT,
+            "Finished first.\n\nDelivered.",
+        ),
+        (
+            vec![
+                answer("Finished first."),
+                tool_call("drop", "drop_unsent_reply", json!({})),
+            ],
+            steering_e2e::KEPT,
+            "Delivered.",
+        ),
+        (
+            vec![script_call("ask Decide Yes No")],
+            steering_e2e::WITHHELD,
+            "Delivered.",
+        ),
+    ] {
         let directory = temporary();
         let journal = temporary();
         let (broker, _) = host_action_responses(
@@ -6101,7 +6132,7 @@ async fn a_group_keeps_authored_messages_without_the_withheld_reply_or_notice() 
             &["gateway-actions.ask"],
         )
         .await;
-        let models = InterruptibleModel::new([step, answer("Delivered.")]);
+        let models = InterruptibleModel::new(steps.into_iter().chain([answer("Delivered.")]));
         let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
         let mut route = room_route();
         route.steering = crate::config::Steering::Boundary;
@@ -6139,10 +6170,7 @@ async fn a_group_keeps_authored_messages_without_the_withheld_reply_or_notice() 
         assert_eq!(yes_role, "user");
         assert!(yes.ends_with("Yes."), "{yes}");
         assert_eq!(today_role, "user");
-        assert!(
-            today.ends_with(&format!("Today.\n\n{}", steering_e2e::WITHHELD)),
-            "{today}"
-        );
+        assert!(today.ends_with(&format!("Today.\n\n{note}")), "{today}");
         assert!(
             http.calls()
                 .iter()
@@ -6165,7 +6193,7 @@ async fn a_group_keeps_authored_messages_without_the_withheld_reply_or_notice() 
                 "[gateway: authenticated participant: alice]\nToday."
             ]
         );
-        assert_eq!(texts("assistant"), ["Delivered."]);
+        assert_eq!(texts("assistant"), [delivered]);
     }
 }
 

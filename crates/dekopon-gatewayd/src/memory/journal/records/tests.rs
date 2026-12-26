@@ -1234,7 +1234,7 @@ fn room_row(record: u64, ts: &str, at_ms: u64) -> TurnRecord {
 
 #[test]
 fn relaxed_admission_still_checks_room_membership_expiry_and_seals() {
-    let audience = Audience::Relaxed(GrantDigest([1; 8]));
+    let audience = Audience::Relaxed;
     let header = encode_record(&mut std::io::sink(), &fixture(), vec![]).unwrap();
     assert!(audience.admits(&header, 0, None));
     assert!(!audience.admits(&header, 2, None));

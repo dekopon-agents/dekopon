@@ -36,6 +36,12 @@ pub(super) struct ScriptedSlack {
 impl ScriptedSlack {
     // `script` answers the nth call of a method, counted from one.
     pub(super) fn start(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
+        Self::reading(move |method, nth, _| script(method, nth))
+    }
+
+    pub(super) fn reading(
+        script: impl Fn(&str, usize, &Value) -> Reply + Send + Sync + 'static,
+    ) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock endpoint binds");
         listener
             .set_nonblocking(true)
@@ -68,7 +74,7 @@ impl ScriptedSlack {
                         calls.push((method.clone(), body.clone()));
                         calls.iter().filter(|(called, _)| *called == method).count()
                     };
-                    let (head, answer) = match script(&method, nth) {
+                    let (head, answer) = match script(&method, nth, &body) {
                         Reply::Taken => {
                             let second = if method == "chat.startStream" { 1 } else { 0 };
                             let ts = format!("170000000{second}.{:06}", 99 + nth);
@@ -197,6 +203,7 @@ fn begin(
             thread_ts: Some(ROOT.to_owned()),
         },
         transport: "scientist-slack".to_owned(),
+        conversation: dekopon_broker_protocol::ConversationKind::Channel,
         detail: ProgressDetail::Plain,
         settings: liveness.settings,
         keep_alive: liveness.keep_alive.clone(),

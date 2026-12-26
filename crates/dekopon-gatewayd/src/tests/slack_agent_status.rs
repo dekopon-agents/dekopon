@@ -6,11 +6,9 @@ fn start_native_follow(
     broker: ResolvedBroker,
     model: Arc<InterruptibleModel>,
     http: &HttpMock,
-    mail_notices: crate::config::MailNotices,
 ) -> tokio::task::JoinHandle<()> {
     let mut runner = runner_with(broker, Arc::new(model), 4);
     let mut route = route(model_config());
-    route.mail_notices = mail_notices;
     route.follow = true;
     route.indicators.insert(
         kind,
@@ -79,47 +77,7 @@ async fn quick_broker_help_followed_by_decline_keeps_native_slack_quiet() {
     let model =
         InterruptibleModel::at_request([script_call("probe upper --help"), decline_reply()], 2);
     let http = spawn_http_mock(|_, _| json!({"ok":true}));
-    let session = start_native_follow(
-        ConversationKind::Thread,
-        broker,
-        Arc::clone(&model),
-        &http,
-        crate::config::MailNotices::Gateway,
-    );
-    model.wait_until_entered().await;
-    model.release();
-    session.await.unwrap();
-    assert!(matches!(
-        observed.try_recv().unwrap().request,
-        BrokerRequest::Capabilities { .. }
-    ));
-    assert!(matches!(
-        observed.try_recv().unwrap().request,
-        BrokerRequest::Run { .. }
-    ));
-    assert!(http.calls().is_empty(), "{:?}", http.calls());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn counting_mail_before_a_declined_follow_keeps_native_slack_quiet() {
-    let directory = temporary();
-    let (broker, mut observed) = stub_broker(
-        directory.path(),
-        vec![
-            super::mail_count::mail_listing(&["mail.list"]),
-            super::mail_count::listed(record_success()),
-        ],
-    )
-    .await;
-    let model = InterruptibleModel::new([decline_reply()]);
-    let http = spawn_http_mock(|_, _| json!({"ok":true}));
-    let session = start_native_follow(
-        ConversationKind::Thread,
-        broker,
-        Arc::clone(&model),
-        &http,
-        crate::config::MailNotices::Command,
-    );
+    let session = start_native_follow(ConversationKind::Thread, broker, Arc::clone(&model), &http);
     model.wait_until_entered().await;
     model.release();
     session.await.unwrap();
@@ -157,13 +115,7 @@ async fn listing_memories_before_a_declined_follow_keeps_native_slack_quiet() {
     .await;
     let model = InterruptibleModel::new([decline_reply()]);
     let http = spawn_http_mock(|_, _| json!({"ok":true}));
-    let session = start_native_follow(
-        ConversationKind::Thread,
-        broker,
-        Arc::clone(&model),
-        &http,
-        crate::config::MailNotices::Gateway,
-    );
+    let session = start_native_follow(ConversationKind::Thread, broker, Arc::clone(&model), &http);
     model.wait_until_entered().await;
     model.release();
     session.await.unwrap();
@@ -204,13 +156,7 @@ async fn slack_agent_follows_open_native_stop_on_capability_work_without_a_progr
             }
             json!({"ok":true, "channel":"DEV", "ts":"1700000000.000002"})
         });
-        let session = start_native_follow(
-            kind,
-            broker,
-            Arc::clone(&model),
-            &http,
-            crate::config::MailNotices::Gateway,
-        );
+        let session = start_native_follow(kind, broker, Arc::clone(&model), &http);
         tokio::time::timeout(Duration::from_secs(10), reached.notified())
             .await
             .expect("the first command reached the broker");
@@ -280,6 +226,7 @@ async fn slack_agent_keeps_native_stop_through_retry_and_every_answer_part() {
                 thread_ts: Some(root.into()),
             },
             transport: "slack".into(),
+            conversation: dekopon_broker_protocol::ConversationKind::Channel,
             detail: ProgressDetail::Plain,
             settings: LivenessSettings {
                 mode: LivenessMode::Native,
@@ -383,6 +330,7 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             target: message.liveness,
             reply: message.reply,
             transport: "slack".to_owned(),
+            conversation: dekopon_broker_protocol::ConversationKind::Channel,
             detail: ProgressDetail::Plain,
             settings: settings.settings(),
             keep_alive,

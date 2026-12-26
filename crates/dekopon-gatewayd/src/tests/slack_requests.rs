@@ -19,7 +19,7 @@ pub(super) fn exporting() -> (
     (provider, exported, guard)
 }
 
-fn field(attributes: &[opentelemetry::KeyValue], name: &str) -> Option<String> {
+pub(super) fn field(attributes: &[opentelemetry::KeyValue], name: &str) -> Option<String> {
     attributes
         .iter()
         .find(|attribute| attribute.key.as_str() == name)

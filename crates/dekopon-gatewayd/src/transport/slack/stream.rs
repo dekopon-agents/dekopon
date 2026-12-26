@@ -9,12 +9,14 @@ use tokio::{
 };
 
 use super::{
-    DEFAULT_PROGRESS_COOLDOWN, PROGRESS_MAX_CHARS, SlackReplier, Tables, TextPosts, answer_blocks,
+    DEFAULT_PROGRESS_COOLDOWN, PostFailure, SlackReplier, Tables, TextPosts, answer_blocks,
     call::{Call, Failed, Retry},
-    footer_uuid,
+    footer_uuid, notification_text,
     removal::{Mark, StreamRemoval},
 };
-use crate::transport::{LivenessTarget, MessageRef, OutboundReply, ReplyTarget, TransportError};
+use crate::transport::{
+    LivenessTarget, MessageRef, OutboundReply, PostFate, ReplyTarget, TransportError,
+};
 
 // Slack counts every start, append and stop of one stream toward this.
 pub(crate) const STREAM_MAX_CHARS: usize = super::MARKDOWN_MAX_CHARS;
@@ -156,17 +158,45 @@ impl SlackReplier {
         message: &MessageRef,
         reply: &OutboundReply,
     ) -> Result<(), StreamFailure> {
-        let mut body = message_body(message).map_err(StreamFailure::Refused)?;
-        let shown: String = reply.text.chars().take(PROGRESS_MAX_CHARS).collect();
-        body["text"] = json!(shown);
-        body["blocks"] = answer_blocks(
+        let blocks = answer_blocks(
             &reply.text,
             reply.footer.as_ref(),
             Tables::Wrapped,
             footer_uuid,
         )
         .map_err(StreamFailure::Refused)?;
+        let body = update_body(message, &reply.text, blocks).map_err(StreamFailure::Refused)?;
         self.end_call("chat.update", &body).await.map(|_| ())
+    }
+
+    // Nothing when Slack refuses the edit, so that the caller posts the text as a new message.
+    pub(super) async fn replace_kept(
+        &self,
+        message: &MessageRef,
+        text: &str,
+        blocks: &Value,
+        stop: &CancelSignal,
+    ) -> Result<Option<String>, PostFailure> {
+        const METHOD: &str = "chat.update";
+        let refused = |error| PostFailure::Lost(PostFate::Refused, error);
+        let body = update_body(message, text, blocks.clone()).map_err(refused)?;
+        let request = self.json_request(METHOD, &body).map_err(refused)?;
+        let call = Call::waiting(METHOD, stop, Retry::Throttled);
+        match self.pauses.send(call, || request.try_clone()).await {
+            Ok(_) => Ok(Some(message.id.clone())),
+            Err(Failed::Stopped) => Err(PostFailure::Stopped),
+            Err(Failed::Unclear(error)) => Err(PostFailure::Lost(PostFate::Unconfirmed, error)),
+            Err(failed @ (Failed::Paused | Failed::Refused { .. })) => {
+                let error = TransportError::from(failed);
+                tracing::debug!(
+                    event = "gateway_slack_kept_message_not_replaced",
+                    category = error.category(),
+                    error = %error,
+                    "gateway.slack.kept_message.not_replaced"
+                );
+                Ok(None)
+            }
+        }
     }
 
     pub(crate) fn remember_streamed(&self, message: &MessageRef, reply: &OutboundReply) {
@@ -274,6 +304,13 @@ fn message_body(message: &MessageRef) -> Result<Value, TransportError> {
         return Err(TransportError::Response);
     };
     Ok(json!({ "channel": channel_id, "ts": message.id }))
+}
+
+fn update_body(message: &MessageRef, text: &str, blocks: Value) -> Result<Value, TransportError> {
+    let mut body = message_body(message)?;
+    body["text"] = json!(notification_text(text));
+    body["blocks"] = blocks;
+    Ok(body)
 }
 
 // The key the agent status is kept under.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::session::{Admit, MAILBOX_CAPACITY, RESTARTING_REPLY, STOPPED_REPLY, WALL_CLOCK_REPLY};
+use crate::session::{Admit, MAILBOX_CAPACITY, RESTARTING_REPLY, STOPPED_REPLY};
 use dekopon_agent::{BudgetLimit, CancelSource};
 use tracing::instrument::WithSubscriber as _;
 
@@ -270,7 +270,6 @@ async fn a_turns_time_limit_starts_when_it_gets_its_place() {
     tokio::time::resume();
     drop(held);
     finished(session).await;
-    assert_ne!(driver.replies(), [WALL_CLOCK_REPLY]);
     assert_eq!(driver.replies(), ["in time"]);
 }
 

@@ -489,6 +489,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_message_during_the_last_answer_returns_that_answer_and_the_next() {
+        struct Answering {
+            scene: Corrected,
+            answers: Mutex<Vec<&'static str>>,
+        }
+        impl ChatModel for Answering {
+            fn complete(
+                &self,
+                messages: &[ModelMessage],
+                _: &[ModelTool],
+                _: &CompletionOptions,
+                _: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+            ) -> Result<AssistantTurn, InferenceError> {
+                if messages.len() == 1 {
+                    self.scene.correct();
+                }
+                Ok(crate::tests::answer(self.answers.lock().remove(0)))
+            }
+        }
+        let budget = Duration::from_secs(265);
+        let running = Subagent::start("reviewer", Instant::now() + budget, budget);
+        let model = Answering {
+            scene: Corrected {
+                child: Arc::clone(&running.child),
+                arrives: Arrives::DuringAModelCall,
+                out_of_time: AtomicBool::new(false),
+                requests: Mutex::new("test.requests", Vec::new()),
+            },
+            answers: Mutex::new("test.answers", vec!["a.txt is fine", "b.txt is not"]),
+        };
+        let limits = PromptLimits {
+            max_steps: 8,
+            max_capability_calls: 8,
+        };
+        let inputs = SessionInputs::new("review", limits)
+            .with_steering(running.child.as_ref())
+            .with_cancellation(running.child.as_ref());
+        let outcome = run_prompt_session(&model, &model.scene, inputs, &[]).0;
+        assert_eq!(
+            super::super::reported(outcome.unwrap()),
+            "a.txt is fine\n\nb.txt is not"
+        );
+    }
+
     fn sent(to: &str) -> Sent {
         let send = tracing::info_span!(
             "agent.message.send",

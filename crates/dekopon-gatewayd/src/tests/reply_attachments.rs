@@ -668,16 +668,151 @@ async fn a_text_failure_after_every_photo_still_records_each_photo_dispatched() 
     assert!(dispatched(&capture, "false").is_empty());
 }
 
+fn answer_text(request: &str) -> Option<String> {
+    let start = request.find('{')?;
+    let mut json = serde_json::Deserializer::from_str(&request[start..]).into_iter::<Value>();
+    let body = json.next()?.ok()?;
+    [
+        &body["text"],
+        &body["text"]["body"],
+        &body["embeds"][0]["description"],
+    ]
+    .into_iter()
+    .find_map(|text| text.as_str().map(str::to_owned))
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_long_telegram_answer_with_photos_keeps_the_gateway_bound() {
-    let (_, http) = run_three_images_on_telegram(3, &"é".repeat(4_500)).await;
-    let calls = http.calls();
-    assert!(
-        calls
+async fn a_kept_answer_and_the_next_one_arrive_whole_beside_one_file_on_every_other_service() {
+    let http = || {
+        spawn_http_mock(|path, body| {
+            if path.contains("sendPhoto") {
+                json!({"ok": true, "result": {
+                    "message_id": 12, "chat": {"id": 42}, "photo": [{"file_id": "photo"}]
+                }})
+            } else if path.contains("sendMessage") {
+                json!({"ok": true, "result": {"message_id": 13, "chat": {"id": 42}}})
+            } else if path.contains("/channels/") {
+                let attachments = if body.contains("name=\"files[0]\"") {
+                    json!([{"id": "555555555555555555", "filename": "asset-1.png"}])
+                } else {
+                    json!([])
+                };
+                json!({
+                    "id": "444444444444444444",
+                    "channel_id": DISCORD_CHANNEL,
+                    "attachments": attachments,
+                })
+            } else if path.ends_with("/media") {
+                json!({"id": "1234567890"})
+            } else {
+                json!({"messaging_product": "whatsapp", "messages": [{"id": "wamid.sent"}]})
+            }
+        })
+    };
+    let (telegram_http, discord_http, whatsapp_http) = (http(), http(), http());
+    let services: [(&HttpMock, &str, ReplyTarget, Arc<dyn ChatDriver>); 3] = [
+        (
+            &telegram_http,
+            "sendPhoto",
+            telegram_inbound().reply,
+            telegram(&telegram_http.base).driver(),
+        ),
+        (
+            &discord_http,
+            "name=\"files[0]\"",
+            ReplyTarget::Discord {
+                channel_id: DISCORD_CHANNEL.to_owned(),
+                reply_to: None,
+            },
+            discord(&discord_http.base).driver(),
+        ),
+        (
+            &whatsapp_http,
+            "/media",
+            ReplyTarget::WhatsApp {
+                recipient: "1603".to_owned(),
+            },
+            whatsapp_transport(
+                "wa",
+                "127.0.0.1:0".parse().unwrap(),
+                &whatsapp_http.base,
+                "secret",
+                LivenessSettings::default(),
+            )
+            .driver(),
+        ),
+    ];
+    for (http, file, reply, driver) in services {
+        let sent = kept_answer_with_a_file(reply, driver).await;
+        let calls = http.calls();
+        let files = calls
             .iter()
-            .any(|(_, body)| body.contains("truncated by the gateway")),
-        "{calls:?}"
+            .filter(|(path, body)| path.contains(file) || body.contains(file));
+        assert_eq!(files.count(), 1, "{file}");
+        let arrived: String = calls
+            .iter()
+            .filter_map(|(_, body)| answer_text(body))
+            .collect();
+        assert!(arrived.starts_with(&sent), "{file}: {arrived}");
+    }
+    let recorded = Arc::new(RecordingDriver::default());
+    let sent = kept_answer_with_a_file(
+        message("draw").reply,
+        Arc::<RecordingDriver>::clone(&recorded),
+    )
+    .await;
+    assert_eq!(recorded.replies(), [sent]);
+    assert_eq!(recorded.image_bytes()[0].len(), 1);
+}
+
+async fn kept_answer_with_a_file(reply: ReplyTarget, driver: Arc<dyn ChatDriver>) -> String {
+    let [report, aside] =
+        ["report", "aside"].map(|word| format!("{}end.", format!("{word} ").repeat(5_000 / 6)));
+    assert!(
+        [&report, &aside]
+            .map(String::len)
+            .iter()
+            .all(|len| *len < MAX_OUTBOUND_TEXT_BYTES)
     );
+    let directory = temporary();
+    let (broker, _observed) = stub_broker_assets(
+        directory.path(),
+        vec![
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("create")),
+            asset_response(b"\x89PNG\r\n\x1a\nkitten", "image/png"),
+            plain_response(upper_proposal("send")),
+            queued_response(1),
+        ],
+    )
+    .await;
+    let models = InterruptibleModel::at_request(
+        [
+            script_call("probe upper --text create"),
+            script_call("probe upper --text send"),
+            answer(&report),
+            answer(&aside),
+        ],
+        3,
+    );
+    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let mut route = route(model_config());
+    route.steering = crate::config::Steering::Boundary;
+    let mut first = message("draw a kitten and report");
+    first.reply = reply;
+    let mut next = first.clone();
+    next.message_id = MessageId::Native("next".into());
+    let held = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        first,
+        Arc::clone(&driver),
+    ));
+    models.wait_until_entered().await;
+    run_session(runner, route, next, driver).await;
+    models.release();
+    held.await.expect("the turn ends");
+    format!("{report}\n\n{aside}")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2247,8 +2382,8 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
             Between::Restart,
             &[DID_NOT],
         ),
-        (Lost::DiscordFile, Between::Nothing, &[DID_NOT]),
-        (Lost::DiscordFile, Between::Restart, &[]),
+        (Lost::DiscordFile, Between::Nothing, &[MAY, WORDS]),
+        (Lost::DiscordFile, Between::Restart, &[WORDS]),
     ] {
         let directory = temporary();
         let journal = temporary();

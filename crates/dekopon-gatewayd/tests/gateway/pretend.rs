@@ -556,7 +556,7 @@ async fn a_second_post_into_a_running_turn_joins_it_and_the_first_command_prints
     assert!(err(&joined).contains("Joined the turn"), "{}", err(&joined));
     let answered = wait(first).await;
     assert_eq!(answered.status.code(), Some(0), "{}", err(&answered));
-    assert_eq!(out(&answered), "Both read.\n");
+    assert_eq!(out(&answered), "a draft\n\nBoth read.\n");
     fixture.shutdown().await;
 }
 

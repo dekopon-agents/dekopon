@@ -612,10 +612,6 @@ pub enum ConfigurationError {
     },
     #[error("bound credential is invalid: {reason}")]
     InvalidCredential { reason: &'static str },
-    #[error(
-        "a mail login takes sink httpBearer, allowedMethods GET and POST, allowedPaths exact /jmap/session and exact /jmap, no allowQuery, and a maxInjections of at most {MAX_MAIL_INJECTIONS}"
-    )]
-    MailBinding,
 }
 
 #[allow(
@@ -677,110 +673,25 @@ struct HttpAssertion {
     issue: AssertionIssuer,
 }
 
-pub type MailCheck = Arc<dyn Fn(Option<&str>, &[u8]) -> Result<(), MailRefusal> + Send + Sync>;
-
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
-pub enum MailRefusal {
-    #[error("this login writes only as {own}, so the mail's From can't be {from}: put {own} there")]
-    From { own: String, from: String },
-    #[error(
-        "this login writes only as {own}, so the envelope's mailFrom can't be {mail_from}: put {own} there"
-    )]
-    Envelope { own: String, mail_from: String },
-    #[error(
-        "this login signs only lookups, marking mail read, and one plain-text mail to one address; this request reads as none of them ({reason})"
-    )]
-    Opaque { reason: &'static str },
-}
-
-impl MailRefusal {
-    const fn console_message(&self) -> &'static str {
-        match self {
-            Self::From { .. } | Self::Envelope { .. } => {
-                "the mail names a sender other than this login's own address"
-            }
-            Self::Opaque { .. } => "the mail login can't read this request",
-        }
-    }
-}
-
-const MAIL_REQUESTS: [(&str, &str); 2] = [("GET", "/jmap/session"), ("POST", "/jmap")];
-const MAX_MAIL_INJECTIONS: u32 = 3;
-
-#[derive(Clone)]
-pub enum AssertionScope {
-    Control { method: Method, path: HttpPathRule },
-    Mail(MailCheck),
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssertionScope {
+    method: Method,
+    path: HttpPathRule,
 }
 
 impl AssertionScope {
-    pub fn mail(grant: &SecretUseGrant, check: MailCheck) -> Result<Self, ConfigurationError> {
-        check_mail_grant(grant)?;
-        Ok(Self::Mail(check))
-    }
-
-    fn carries_body(&self, method: &Method) -> bool {
-        match self {
-            Self::Control { method: bound, .. } => bound != Method::GET,
-            Self::Mail(_) => method != Method::GET,
-        }
-    }
-
-    fn may_resend(&self) -> bool {
-        match self {
-            Self::Control { method, .. } => method == Method::GET,
-            Self::Mail(_) => false,
-        }
+    fn carries_body(&self) -> bool {
+        self.method != Method::GET
     }
 
     fn permits(&self, request: &PreparedRequest, streamed: bool) -> bool {
-        let path = request.url.path();
-        let named = match self {
-            Self::Control {
-                method,
-                path: allowed,
-            } => request.method == *method && allowed.matches(path),
-            Self::Mail(_) => MAIL_REQUESTS.contains(&(request.method.as_str(), path)),
-        };
-        named
+        request.method == self.method
             && request.url.scheme() == "https"
+            && self.path.matches(request.url.path())
             && request.url.query().is_none()
             && !streamed
-            && (self.carries_body(&request.method) || request.body.is_empty())
+            && (self.carries_body() || request.body.is_empty())
     }
-
-    fn check_mail(&self, request: &PreparedRequest) -> Result<(), HttpError> {
-        match self {
-            Self::Mail(check) if self.carries_body(&request.method) => {
-                check(single_content_type(&request.headers), &request.body).map_err(|refusal| {
-                    destination_denied(refusal.to_string(), refusal.console_message())
-                })
-            }
-            Self::Mail(_) | Self::Control { .. } => Ok(()),
-        }
-    }
-}
-
-pub fn check_mail_grant(grant: &SecretUseGrant) -> Result<(), ConfigurationError> {
-    let exact = MAIL_REQUESTS.map(|(_, path)| HttpPathRule::Exact {
-        path: path.to_owned(),
-    });
-    if grant.sink == SecretSinkKind::HttpBearer
-        && !grant.allow_query
-        && grant.max_injections <= MAX_MAIL_INJECTIONS
-        && grant.allowed_methods.len() == MAIL_REQUESTS.len()
-        && MAIL_REQUESTS.iter().all(|(method, _)| {
-            grant
-                .allowed_methods
-                .iter()
-                .any(|allowed| allowed == method)
-        })
-        && grant.allowed_paths.len() == exact.len()
-        && exact.iter().all(|path| grant.allowed_paths.contains(path))
-    {
-        return Ok(());
-    }
-    Err(ConfigurationError::MailBinding)
 }
 
 impl TryFrom<&SecretUseGrant> for AssertionScope {
@@ -798,7 +709,7 @@ impl TryFrom<&SecretUseGrant> for AssertionScope {
                 reason: "an attested bearer requires an httpBearer sink without a query",
             });
         }
-        Ok(Self::Control {
+        Ok(Self {
             method,
             path: path.clone(),
         })
@@ -936,7 +847,7 @@ impl BoundCredential {
             .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
         let body_sha256 = assertion
             .scope
-            .carries_body(&request.method)
+            .carries_body()
             .then(|| Sha256::digest(&request.body).into());
         let token = (assertion.issue)(
             &request.url.origin().ascii_serialization(),
@@ -1556,9 +1467,6 @@ impl BufferedHttpClient {
             "dekopon.http.byte_limit.key" = tracing::field::Empty,
             "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
             "url.full" = tracing::field::Empty,
-            "agent.message.route" = tracing::field::Empty,
-            "agent.message.to" = tracing::field::Empty,
-            "agent.message.bytes" = tracing::field::Empty,
             outcome = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
@@ -2116,7 +2024,7 @@ impl BufferedHttpClient {
             .resolve_to_addrs(host, addresses);
         if self
             .assertion_scope()
-            .is_some_and(|scope| !scope.may_resend())
+            .is_some_and(AssertionScope::carries_body)
         {
             builder = builder.retry(reqwest::retry::never());
         }
@@ -2398,7 +2306,6 @@ impl RequestRules<'_> {
         let content_type = single_content_type(&headers);
         login::check_attested_body(
             self.assertion,
-            &method,
             streamed.is_some(),
             content_type,
             &request.body,
@@ -5338,79 +5245,6 @@ mod tests {
             assert_eq!(error.code, ErrorCode::Denied, "{path}");
         }
         assert_eq!(signed.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn a_mail_login_signs_only_its_two_requests_for_an_origin_with_its_port() {
-        use std::sync::{Arc, Mutex};
-
-        let authority = "mail.example.test:8443";
-        let secret = SecretUseGrant {
-            allowed_methods: vec!["GET".to_owned(), "POST".to_owned()],
-            allowed_paths: ["/jmap/session", "/jmap"]
-                .map(|path| HttpPathRule::Exact {
-                    path: path.to_owned(),
-                })
-                .to_vec(),
-            max_injections: 3,
-            ..secret_grant(authority, SecretSinkKind::HttpBearer, None, "/")
-        };
-        for (method, target, body, signs) in [
-            ("GET", "/jmap/session", "", true),
-            ("POST", "/jmap", "{}", true),
-            ("GET", "/jmap/session?a=1", "", false),
-            ("GET", "/jmap/session?", "", false),
-            ("POST", "/jmap?a=1", "{}", false),
-            ("GET", "/jmap", "", false),
-            ("POST", "/jmap/session", "{}", false),
-            ("POST", "/jmap/", "{}", false),
-            ("POST", "/jmap/upload/a", "{}", false),
-            ("GET", "/jmap/session/", "", false),
-            ("GET", "/", "", false),
-            ("GET", "/jmap/session", "{}", false),
-            ("POST", "/jmap", "not json", false),
-            ("POST", "/jmap", "[]", false),
-        ] {
-            let origins = Arc::new(Mutex::new(Vec::new()));
-            let seen = Arc::clone(&origins);
-            let scope = super::AssertionScope::mail(&secret, Arc::new(|_, _| Ok(()))).unwrap();
-            let credential = BoundCredential::attested_bearer(
-                &secret,
-                scope,
-                Arc::new(move |origin, _, _| {
-                    seen.lock().unwrap().push(origin.to_owned());
-                    None
-                }),
-            );
-            let mut client = BufferedHttpClient::authorized_with_secret_credential(
-                HttpConstraints {
-                    allowed_methods: secret.allowed_methods.clone(),
-                    max_requests: 3,
-                    ..grant(authority.to_owned(), "GET")
-                },
-                secret.clone(),
-                credential,
-                HttpHostCeilings::default(),
-                Duration::from_secs(5),
-            )
-            .unwrap();
-            client.resolver_answer = Some(vec![address("93.184.216.34", 8443)]);
-            let error = client
-                .send(json_request(
-                    method,
-                    &format!("https://{authority}{target}"),
-                    body.as_bytes(),
-                ))
-                .await
-                .unwrap_err();
-            assert_eq!(error.code, ErrorCode::Denied, "{method} {target}: {error}");
-            let signed: &[String] = if signs {
-                &["https://mail.example.test:8443".to_owned()]
-            } else {
-                &[]
-            };
-            assert_eq!(*origins.lock().unwrap(), signed, "{method} {target} {body}");
-        }
     }
 
     #[tokio::test]

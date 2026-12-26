@@ -4,7 +4,6 @@ use dekopon_process::{JobId, SubagentId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    num::NonZeroU32,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -348,9 +347,6 @@ pub enum Opening {
     },
     Memory(crate::prompt::MemoryNotice),
     Reply(&'static str),
-    MailWaiting {
-        unread: NonZeroU32,
-    },
 }
 
 impl Arrival for Opening {
@@ -423,9 +419,6 @@ impl Opening {
             }
             Self::Memory(notice) => notice.into_text(),
             Self::Reply(instruction) => instruction.to_owned(),
-            Self::MailWaiting { unread } => {
-                format!("[gateway: {unread} unread mail; see `mail list`]")
-            }
         }
     }
 }
@@ -471,8 +464,9 @@ pub fn companion(input: impl Arrival) -> Option<String> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Expects {
+    #[default]
     Nothing,
     // Ends a turn's silence only where a subagent's question allowed it.
     Reply,

@@ -65,7 +65,12 @@ async fn chat_reminder_and_job_turns_offer_the_same_base_tools() {
         .await;
         assert_eq!(
             models.tool_names(0),
-            ["bash", IMPROVEMENT_TOOL_NAME, "fetch_chat_asset"]
+            [
+                "bash",
+                IMPROVEMENT_TOOL_NAME,
+                "drop_unsent_reply",
+                "fetch_chat_asset"
+            ]
         );
         let tools = models.tools.lock();
         let line = tools[0][0]

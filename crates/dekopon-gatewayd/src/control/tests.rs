@@ -353,7 +353,7 @@ impl SecretResolver for FixtureResolver {
         assert_eq!(secret.as_str(), SECRET);
         Ok(SecretMaterial::signed(
             self.0.clone(),
-            SignedLogin::Control(Arc::new(BTreeMap::from([(
+            SignedLogin(Arc::new(BTreeMap::from([(
                 "control".into(),
                 INSPECT_OPERATION.into(),
             )]))),
@@ -1760,7 +1760,7 @@ async fn a_message_racing_the_final_reply_is_read_or_refused() {
         });
     match status {
         200 => {
-            assert_eq!(reply, (200, "child answer".into()));
+            assert_eq!(reply, (200, "first\n\nchild answer".into()));
             assert!(script.prompts.lock()[1].contains(r"[message from your parent agent]\nrace"));
         }
         409 => {
@@ -1811,7 +1811,7 @@ async fn a_job_fans_out_and_reports_a_full_subagent_without_losing_the_other_del
             second
         }
     );
-    assert_eq!(first, (200, "child answer".into()));
+    assert_eq!(first, (200, "first\n\nchild answer".into()));
     assert_eq!(second, first);
     {
         let prompts = script.prompts.lock();

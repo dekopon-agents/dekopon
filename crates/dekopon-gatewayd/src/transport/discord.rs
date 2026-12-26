@@ -25,7 +25,7 @@ use crate::{
         ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit,
         TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
         bound_inbound, credential_client, floor_boundary, jitter_below, receive_span,
-        record_conversation, reserve_for_chunk, retry_after_from_body, split_message,
+        record_conversation, reserve_for_chunk, retry_after_from_body, split_answer, split_message,
     },
 };
 
@@ -1391,7 +1391,7 @@ impl ChatDriver for DiscordDriver {
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
         super::hydration::validate_file_types(&reply.images)?;
-        let bodies = answer_bodies(&reply);
+        let posts = answer_posts(&reply);
         let mut images = super::hydration::ImageQueue::new(reply.images);
         let ReplyTarget::Discord {
             channel_id,
@@ -1403,8 +1403,8 @@ impl ChatDriver for DiscordDriver {
         if !is_snowflake(channel_id) || reply_to.as_deref().is_some_and(|id| !is_snowflake(id)) {
             return Err(TransportError::Response);
         }
-        let mut accepted = false;
-        for (index, mut body) in bodies.into_iter().enumerate() {
+        let mut arrived = None;
+        for (index, Post { mut body, confirms }) in posts.into_iter().enumerate() {
             if index == 0
                 && let Some(message_id) = reply_to
             {
@@ -1419,18 +1419,19 @@ impl ChatDriver for DiscordDriver {
                 self.create_message_with_images(channel_id, &body, std::mem::take(&mut images))
                     .await
             };
-            match result {
-                Ok(()) => accepted = true,
-                Err(error) if accepted => {
+            match (result, arrived) {
+                (Ok(()), _) => arrived = Some(confirms),
+                (Err(error), Some(confirmed)) => {
                     return Err(TransportError::PartialDelivery {
+                        confirmed,
                         source: Box::new(error),
                         failed_attachments: Vec::new(),
                     });
                 }
-                Err(error) => return Err(error),
+                (Err(error), None) => return Err(error),
             }
         }
-        accepted.then_some(()).ok_or(TransportError::Response)
+        arrived.map(drop).ok_or(TransportError::Response)
     }
 
     fn typing(&self) -> Option<&dyn TypingLease> {
@@ -1900,9 +1901,9 @@ impl DiscordDriver {
                 code: "answer-has-attachments".into(),
             });
         }
-        let mut bodies = answer_bodies(reply).into_iter();
-        let mut body = bodies.next().ok_or(TransportError::Response)?;
-        if bodies.next().is_some() {
+        let mut posts = answer_posts(reply).into_iter();
+        let mut body = posts.next().ok_or(TransportError::Response)?.body;
+        if posts.next().is_some() {
             return Err(TransportError::Service {
                 code: "answer-too-long".into(),
             });
@@ -2026,8 +2027,8 @@ impl DiscordDriver {
         if status.is_success() {
             return decode(response).await.map(Some);
         }
-        let bytes = response.bytes().await.map_err(super::request_failed)?;
-        let body = super::reply_body(status, &bytes)?;
+        let read = response.bytes().await.map_err(super::request_failed);
+        let body = super::reply_body(status, read)?;
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS
             && let Some(wait) = self.record_rate_limit(route, &body)
             && wait <= MAX_RATE_LIMIT_WAIT
@@ -2412,7 +2413,12 @@ fn live_body(text: &StreamedText) -> Value {
     })
 }
 
-fn answer_bodies(reply: &OutboundReply) -> Vec<Value> {
+struct Post {
+    body: Value,
+    confirms: usize,
+}
+
+fn answer_posts(reply: &OutboundReply) -> Vec<Post> {
     let footer = reply.footer.as_ref();
     if reply.steps.is_none() && reply.text.encode_utf16().count() <= MAX_MESSAGE_CHARS {
         let suffix = footer.map(crate::progress::Footer::discord_suffix);
@@ -2422,22 +2428,26 @@ fn answer_bodies(reply: &OutboundReply) -> Vec<Value> {
             MAX_MESSAGE_CHARS,
             TextUnit::Utf16,
         );
-        if let [content] = chunks.as_slice() {
-            return vec![text_body(content)];
+        if let [chunk] = chunks.as_slice() {
+            return vec![Post {
+                body: text_body(&chunk.text),
+                confirms: chunk.confirms,
+            }];
         }
     }
-    let mut bodies = split_message(&reply.text, MAX_DESCRIPTION, TextUnit::Utf16)
+    let mut posts = split_answer(&reply.text, MAX_DESCRIPTION, TextUnit::Utf16)
         .into_iter()
-        .map(|chunk| {
-            json!({
+        .map(|chunk| Post {
+            body: json!({
                 "content": "",
-                "embeds": [{"color": ANSWER_COLOR, "description": chunk}],
+                "embeds": [{"color": ANSWER_COLOR, "description": chunk.text}],
                 "allowed_mentions": allowed_mentions_none(),
-            })
+            }),
+            confirms: chunk.confirms,
         })
         .collect::<Vec<_>>();
-    if let Some(last) = bodies.last_mut() {
-        let embed = &mut last["embeds"][0];
+    if let Some(last) = posts.last_mut() {
+        let embed = &mut last.body["embeds"][0];
         if let Some(steps) = &reply.steps {
             embed["fields"] = json!([{"name": "Steps", "value": steps}]);
         }
@@ -2445,7 +2455,7 @@ fn answer_bodies(reply: &OutboundReply) -> Vec<Value> {
             embed["footer"] = json!({"text": footer.line()});
         }
     }
-    bodies
+    posts
 }
 
 fn allowed_mentions_none() -> Value {
@@ -3011,6 +3021,7 @@ mod unit_tests {
                 reply_to: Some("200".into()),
             },
             transport: "dev".into(),
+            conversation: dekopon_broker_protocol::ConversationKind::Channel,
             detail: ProgressDetail::Plain,
             liveness: Arc::new(ResolvedLiveness {
                 settings,

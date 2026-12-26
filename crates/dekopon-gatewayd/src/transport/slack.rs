@@ -72,6 +72,8 @@ const LIVENESS_DEADLINE: Duration = Duration::from_secs(90);
 const LIVENESS_REACTION: &str = "tangerine";
 const MARKDOWN_MAX_CHARS: usize = 12_000;
 pub(crate) const PROGRESS_MAX_CHARS: usize = 4_000;
+// Below the 4,000 that `chat.update` takes, since Slack rewrites more than `slack_length` knows of.
+const NOTIFICATION_MAX_LENGTH: usize = 3_000;
 const PROGRESS_MIN_EDIT_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_READER_STOPS: usize = 64;
 const MAX_PROGRESS_COOLDOWN: Duration = Duration::from_secs(60);
@@ -1585,6 +1587,35 @@ fn fits_update(text: &str) -> bool {
     text.chars().nth(PROGRESS_MAX_CHARS).is_none()
 }
 
+fn notification_text(text: &str) -> &str {
+    let mut length = 0;
+    let cut = text.char_indices().find_map(|(offset, character)| {
+        length += slack_length(character);
+        (length > NOTIFICATION_MAX_LENGTH).then_some(offset)
+    });
+    &text[..cut.unwrap_or(text.len())]
+}
+
+// Slack counts `&` as `&amp;` and an emoji as its name, and 60 allows for a long one.
+const fn slack_length(character: char) -> usize {
+    match character {
+        '&' => 5,
+        '<' | '>' => 4,
+        '\u{a9}'
+        | '\u{ae}'
+        | '\u{203c}'
+        | '\u{2049}'
+        | '\u{20e3}'
+        | '\u{2100}'..='\u{2bff}'
+        | '\u{3030}'
+        | '\u{303d}'
+        | '\u{3297}'
+        | '\u{3299}'
+        | '\u{1f000}'..='\u{1faff}' => 60,
+        _ => 1,
+    }
+}
+
 fn tables_fit(text: &str) -> bool {
     Table::scan(text).iter().all(|table| table.fits)
 }
@@ -2281,7 +2312,7 @@ impl ProgressMessage for SlackReplier {
         let body = json!({
             "channel": channel_id,
             "ts": message.id,
-            "text": reply.text,
+            "text": notification_text(&reply.text),
             "blocks": answer_blocks(
                 &reply.text,
                 reply.footer.as_ref(),
@@ -2338,7 +2369,18 @@ impl TextPosts<'_> {
         if let Some(thread_ts) = thread_ts {
             body["thread_ts"] = Value::String(thread_ts.to_owned());
         }
-        let timestamp = self.driver.post_message(channel, &body, stop).await?;
+        let replaced = match (&self.reply.replaces, formatting) {
+            (Some(kept), Formatting::Blocks(..)) if sent.messages.is_empty() => {
+                self.driver
+                    .replace_kept(kept, text, &body["blocks"], stop)
+                    .await?
+            }
+            (Some(_) | None, Formatting::Blocks(..) | Formatting::Plain) => None,
+        };
+        let timestamp = match replaced {
+            Some(timestamp) => timestamp,
+            None => self.driver.post_message(channel, &body, stop).await?,
+        };
         self.driver
             .remember_answer(channel, &timestamp, text, self.reply.slack_turn.as_ref());
         self.driver
@@ -2557,7 +2599,8 @@ impl SlackReplier {
             driver: self,
             reply: &reply,
         };
-        if posts.fits_a_share() {
+        // A share is a new message, so only text sent on its own can replace the kept one.
+        if posts.fits_a_share() && reply.replaces.is_none() {
             if !stop.may_share() {
                 return Err(TransportError::AnswerStopped { confirmed: 0 });
             }
@@ -3039,12 +3082,13 @@ impl SlackReplier {
                 }],
             }));
         }
+        let shown = notification_text(text.as_str());
         Ok(json!({
             "channel": channel_id,
             "text": match text {
                 // Slack reads markup here, and a command may hold a mention; block titles are plain.
-                ProgressText::Card { title, .. } => encode_slack_text(title),
-                ProgressText::Line(_) | ProgressText::Plan { .. } => text.as_str().to_owned(),
+                ProgressText::Card { .. } => encode_slack_text(shown),
+                ProgressText::Line(_) | ProgressText::Plan { .. } => shown.to_owned(),
             },
             "unfurl_links": false,
             "unfurl_media": false,
@@ -3674,6 +3718,7 @@ impl PermanentReactionError {
             | TransportError::SessionStartLimit { .. }
             | TransportError::RestCooldown
             | TransportError::ProgressCooldown
+            | TransportError::MediaUpload(_)
             | TransportError::PartialDelivery { .. }
             | TransportError::AttachmentsMissing { .. }
             | TransportError::AttachmentsUnconfirmed
@@ -5170,6 +5215,7 @@ mod driver_tests {
                 thread_ts: Some(message_ts.to_owned()),
             },
             transport: transport.name.clone(),
+            conversation: dekopon_broker_protocol::ConversationKind::Channel,
             detail: ProgressDetail::Plain,
             settings: liveness.settings,
             keep_alive: liveness.keep_alive.clone(),

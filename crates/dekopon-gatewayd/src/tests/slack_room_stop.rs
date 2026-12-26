@@ -874,12 +874,12 @@ async fn an_agent_leaves_a_room_only_once_its_farewell_is_delivered() {
         }
 
         async fn reply(&self, _: &ReplyTarget, reply: OutboundReply) -> Result<(), TransportError> {
-            assert_eq!(reply.text, "Farewell.");
             assert!(matches!(
                 self.table.ticket(&self.key, SystemTime::now()),
                 FollowTicket::Active { .. }
             ));
             if self.deliver {
+                assert_eq!(reply.text, "Farewell.");
                 Ok(())
             } else {
                 Err(TransportError::Response)

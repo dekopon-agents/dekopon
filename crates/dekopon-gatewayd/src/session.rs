@@ -44,8 +44,8 @@ use crate::{
     calls::TurnCalls,
     collection::Dispositions,
     config::{
-        MailNotices, MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, ResolvedBroker,
-        SeenReaction, Steering, StrangerReply, memory::JournalProjection,
+        MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, ResolvedBroker, SeenReaction,
+        Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past,
@@ -64,7 +64,8 @@ use crate::{
     metering::{ChatProviderGovernor, Reports},
     progress::{
         AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ShownSign, StopCause,
-        Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, stopped_partway,
+        Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, UnsentFiles, Visibility, WaitingSign,
+        stopped_partway,
     },
     routes::{BoundRoute, RoutingTable},
     settings::{Overrides, Owner, PrivateThread, ThreadTurn},
@@ -112,6 +113,7 @@ pub(crate) const UNREPORTED_WORK_REPLY: &str = "I did some real work but lost tr
 pub(crate) const STOPPED_REPLY: &str = "Stopped. Anything I already did was not undone.";
 pub(crate) const NOTHING_RUNNING_REPLY: &str = "Nothing of yours is running here.";
 pub(crate) const WALL_CLOCK_REPLY: &str = "Stopped: this hit its time limit. Start a new conversation with a smaller ask. Anything I already did was not undone.";
+pub(crate) const CHAT_WALL_CLOCK_REPLY: &str = "Stopped: this hit its time limit. Ask me to carry on, or for a smaller piece. Anything I already did was not undone.";
 pub(crate) const MODEL_PROVIDER_REPLY: &str = "Stopped: the model provider is having trouble and I couldn't get an answer out of it. That's on their side, not yours. Try again in a few minutes. Anything I already did was not undone.";
 pub(crate) const MODEL_DEADLINE_REPLY: &str = "Stopped: the model took too long to answer. That's on the provider's side. Try again, or ask for a smaller piece. Anything I already did was not undone.";
 pub(crate) const MODEL_RATE_LIMITED_REPLY: &str = "Stopped: the model provider is rate-limiting me. That's not something you did. Try again in a few minutes. Anything I already did was not undone.";
@@ -4250,7 +4252,7 @@ async fn session_turn(
     let audience = match &room {
         Some(_) => Audience::SlackRoom(grant),
         None => match leg.continuity_policy() {
-            ContinuityPolicy::Relaxed => Audience::Relaxed(grant),
+            ContinuityPolicy::Relaxed => Audience::Relaxed,
             ContinuityPolicy::Paranoid => Audience::Grant(grant),
         },
     };
@@ -4304,6 +4306,7 @@ async fn session_turn(
                 &key,
                 room.as_ref(),
                 &granted,
+                leg.continuity_policy(),
                 window,
                 if runner.journal.is_some() {
                     Seed::Journal
@@ -4352,7 +4355,7 @@ async fn session_turn(
             Window::Owned(History::default()),
             runner.conversations.route_cache_key(route),
             None,
-            AssetAccess::one_shot(key.clone(), crate::memory::journal::grant_digest(&granted)),
+            AssetAccess::one_shot(key.clone(), GrantDigest::of(&granted).hex()),
         ),
     };
     let span = tracing::Span::current();
@@ -4609,19 +4612,13 @@ async fn session_turn(
     }
     // Replay can reach a speaker whose grant doesn't cover the workspace, so its note is never stored.
     let live_note = (!live_notes.is_empty()).then(|| live_notes.join("\n"));
-    let mail = match route.mail_notices {
-        MailNotices::Gateway => {
-            let mailbox = mail::TurnMail::of(runner, route, &leg);
-            if let Some(mail) = &mailbox
-                && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
-            {
-                text.push_str("\n\n");
-                text.push_str(&notice);
-            }
-            mailbox
-        }
-        MailNotices::Command => None,
-    };
+    let mail = mail::TurnMail::of(runner, route, &leg);
+    if let Some(mail) = &mail
+        && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
+    {
+        text.push_str("\n\n");
+        text.push_str(&notice);
+    }
     let as_sent = (!shared_room || registered.inventory.is_empty())
         && journaled
         && room_message
@@ -4820,6 +4817,7 @@ async fn session_turn(
         target: message.liveness.clone(),
         reply: message.reply.clone(),
         transport: message.transport.clone(),
+        conversation: message.conversation.kind,
         detail,
         liveness: Arc::clone(&liveness),
         settings,
@@ -5039,35 +5037,25 @@ async fn session_turn(
         max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
         ..shell
     };
-    let counts_mail = match route.mail_notices {
-        MailNotices::Gateway => false,
-        MailNotices::Command => mail::may_count(&leg),
-    };
     let mut memories = None;
     // Progress joins the leg after these commands, or a followed thread would show work for a message the agent declines.
-    let leg = if counts_mail || !leg.memories().is_empty() {
+    let leg = if leg.memories().is_empty() {
+        leg
+    } else {
         let leg = Arc::new(leg);
-        let runtime = || ShellRuntime {
+        let runtime = ShellRuntime {
             invoker: Arc::clone(&leg),
             limits: opening_limits,
             calls: calls.clone(),
             threads: runner.shell_threads.clone(),
         };
-        if counts_mail && let Some(notice) = mail::count(runner, runtime()).await {
-            text.push_str("\n\n");
-            text.push_str(&notice);
-        }
-        if !leg.memories().is_empty() {
-            let who = arrivals::runs_as(route, message);
-            memories = memories::listing(runner, runtime(), who).await;
-            deferred.memories = memories.as_deref().map(memories::recorded);
-        }
+        let who = arrivals::runs_as(route, message);
+        memories = memories::listing(runner, runtime, who).await;
+        deferred.memories = memories.as_deref().map(memories::recorded);
         // Only a gateway that is shutting down leaves a command holding the leg.
         let Some(leg) = Arc::into_inner(leg) else {
             return Ended::failed("opening-task");
         };
-        leg
-    } else {
         leg
     };
     let leg = Arc::new(
@@ -5859,11 +5847,10 @@ async fn session_turn(
                             .get(&key)
                             .map(|notice| notice.told_to(&journal_access));
                         answer.or_else(|| {
-                            // Only Slack says which files may have arrived; a file another service
-                            // took without answering is still called failed.
-                            let files = slack_turn
-                                .then(|| runner.assets.undelivered_files(&journal_access))?;
-                            files.map(PreviousTurn::UndeliveredFiles)
+                            runner
+                                .assets
+                                .undelivered_files(&journal_access)
+                                .map(PreviousTurn::UndeliveredFiles)
                         })
                     },
                     access: journal_access,
@@ -5958,18 +5945,7 @@ async fn session_turn(
                     Some(line) => line_under(&outcome.answer, line),
                     None => outcome.answer.clone(),
                 };
-                if !images.is_empty() {
-                    match message.reply {
-                        ReplyTarget::Slack { .. } => text,
-                        ReplyTarget::Fauxlack { .. }
-                        | ReplyTarget::Discord { .. }
-                        | ReplyTarget::Telegram { .. }
-                        | ReplyTarget::WhatsApp { .. }
-                        | ReplyTarget::GithubTrace
-                        | ReplyTarget::Check
-                        | ReplyTarget::Local { .. } => bound_outbound(&text),
-                    }
-                } else if text.is_empty() {
+                if images.is_empty() && text.is_empty() {
                     EMPTY_REPLY.to_owned()
                 } else {
                     text
@@ -6135,6 +6111,7 @@ async fn session_turn(
                     | PromptError::ArgumentsNotObject { .. }
                     | PromptError::AgentConfigArgumentsNotEmpty { .. }
                     | PromptError::DeclineReplyArgumentsNotEmpty { .. }
+                    | PromptError::DropReplyArgumentsNotEmpty { .. }
                     | PromptError::InvalidBash(_)
                     | PromptError::UnknownSkill
                     | PromptError::UnknownSkillResource
@@ -6190,18 +6167,21 @@ async fn session_turn(
     };
     let delivery = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
     // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
-    if (answered || asked.is_some())
-        && let Delivery::Undelivered { answer, .. } = &delivery
-    {
-        let notice = match asked {
-            Some(question) => PendingNotice::question(answer, &question, asked_in),
-            None => PendingNotice::of(answer.notice()),
-        };
-        runner.pending_notices.lock().insert(key.clone(), notice);
-    }
-    if answered && let Delivery::Stopped { confirmed } = &delivery {
-        let by = cancellation.source().unwrap_or(CancelSource::Operator);
-        let notice = PendingNotice::of(stopped_partway(by, *confirmed));
+    let notice = match &delivery {
+        Delivery::Undelivered { answer, .. } => match asked {
+            Some(question) => Some(PendingNotice::question(answer, &question, asked_in)),
+            None => answered.then(|| PendingNotice::of(answer.notice())),
+        },
+        Delivery::Stopped { confirmed } => answered.then(|| {
+            let by = cancellation.source().unwrap_or(CancelSource::Operator);
+            PendingNotice::of(stopped_partway(by, *confirmed))
+        }),
+        Delivery::Delivered
+        | Delivery::MissingAttachments(_)
+        | Delivery::UnconfirmedAttachments
+        | Delivery::NotDelivered => None,
+    };
+    if let Some(notice) = notice {
         runner.pending_notices.lock().insert(key.clone(), notice);
     }
     let delivered = delivery.accepted();
@@ -6225,7 +6205,8 @@ async fn session_turn(
         ));
     }
     let accepted = progress.accepted_text();
-    let interrupted = only_confirmed_text(&delivery, answered, text_answer);
+    // The conversation keeps only the answer text the transport confirmed.
+    let interrupted = !delivered && (answered || text_answer);
     let posts = progress.posted_text();
     let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
     let captured = if interrupted {
@@ -6260,8 +6241,8 @@ async fn session_turn(
         (Ok(_), Delivery::MissingAttachments(failed))
         | (
             Ok(_),
-            Delivery::Partial {
-                failed_attachments: failed,
+            Delivery::Undelivered {
+                files: UnsentFiles::Only(failed),
                 ..
             },
         ) => AssetDeliveryDisposition::Partial { failed },
@@ -6269,7 +6250,7 @@ async fn session_turn(
             Ok(_),
             Delivery::UnconfirmedAttachments
             | Delivery::Undelivered {
-                files: PostFate::Unconfirmed,
+                files: UnsentFiles::All(PostFate::Unconfirmed),
                 ..
             },
         ) => AssetDeliveryDisposition::Unconfirmed,
@@ -6277,10 +6258,9 @@ async fn session_turn(
             Ok(_),
             Delivery::Stopped { .. }
             | Delivery::Undelivered {
-                files: PostFate::Refused,
+                files: UnsentFiles::All(PostFate::Refused),
                 ..
             }
-            | Delivery::Failed { .. }
             | Delivery::NotDelivered,
         ) => AssetDeliveryDisposition::Failed,
         (Err(_), _) => AssetDeliveryDisposition::Abandoned,
@@ -6552,18 +6532,6 @@ fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause
     Terminal::Stopped(cause)
 }
 
-// Whether the conversation keeps only the answer text the transport confirmed: a text answer that
-// didn't all land, or an answer with images that was stopped or whose text didn't land.
-fn only_confirmed_text(delivery: &Delivery, answered: bool, text_answer: bool) -> bool {
-    !delivery.accepted()
-        && (text_answer
-            || (answered
-                && matches!(
-                    delivery,
-                    Delivery::Undelivered { .. } | Delivery::Stopped { .. }
-                )))
-}
-
 fn stopped_record(
     mut captured: dekopon_agent::prompt::CapturedTurn,
     reply: Option<&str>,
@@ -6633,12 +6601,23 @@ fn route_model_key(model: &ModelConfig) -> dekopon_model::model::ModelKey {
     ModelKey::new(backend, model.vendor_model())
 }
 
-const fn seals(by: CancelSource) -> bool {
-    match by {
-        CancelSource::Budget {
-            limit: BudgetLimit::WallClock,
-        } => true,
-        CancelSource::User { .. } | CancelSource::Operator => false,
+pub(crate) const fn seals(by: CancelSource, kind: ConversationKind) -> bool {
+    match (by, kind) {
+        (
+            CancelSource::Budget {
+                limit: BudgetLimit::WallClock,
+            },
+            ConversationKind::Thread,
+        ) => true,
+        (
+            CancelSource::Budget {
+                limit: BudgetLimit::WallClock,
+            },
+            ConversationKind::DirectMessage
+            | ConversationKind::GroupDirectMessage
+            | ConversationKind::Channel,
+        )
+        | (CancelSource::User { .. } | CancelSource::Operator, _) => false,
     }
 }
 
@@ -6668,11 +6647,12 @@ async fn deliver_stop(
         "gateway.session.cancelled"
     );
     let by = cancellation.source().unwrap_or(CancelSource::Operator);
-    let terminal = if seals(by) && message.conversation.kind == ConversationKind::Thread {
+    let cause = StopCause::cancelled(by, message.conversation.kind);
+    let terminal = if seals(by, message.conversation.kind) {
         revoke_thread_ownership(runner, message).await;
-        Terminal::Stopped(StopCause::Cancelled(by))
+        Terminal::Stopped(cause)
     } else {
-        remember_stop(runner, key, StopCause::Cancelled(by))
+        remember_stop(runner, key, cause)
     };
     if end_reply(runner, message, progress, cancellation, terminal)
         .await
@@ -6729,9 +6709,9 @@ async fn stopped(
     )
     .await;
     crate::memory::generation::drain(runner, deferred).await;
-    if seals(by) {
+    if seals(by, message.conversation.kind) {
         if !seal_conversation(runner, route, message, seal_key).await {
-            remember_stop(runner, key, StopCause::Cancelled(by));
+            remember_stop(runner, key, StopCause::SealedThread);
         }
         runner.conversations.remove(key, EvictionReason::Sealed);
     }
@@ -7072,7 +7052,7 @@ async fn post(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str
     let result = driver
         .reply(&message.reply, OutboundReply::text(bound_outbound(text)))
         .await;
-    Delivery::of(result)
+    Delivery::of(result, message.reply.service())
 }
 
 async fn post_failure(
@@ -7162,37 +7142,6 @@ impl SessionError {
             | Self::ModelCredential(_)
             | Self::Prompt(_) => Default::default(),
         }
-    }
-}
-
-#[cfg(test)]
-mod answer_record_tests {
-    use super::only_confirmed_text;
-    use crate::{
-        progress::{Delivery, UndeliveredAnswer},
-        transport::PostFate,
-    };
-
-    #[test]
-    fn an_image_answer_whose_text_may_not_have_landed_keeps_only_confirmed_text() {
-        let lost = Delivery::Undelivered {
-            confirmed: 0,
-            cause: "deadline",
-            answer: UndeliveredAnswer {
-                fate: PostFate::Unconfirmed,
-                rest: false,
-                said: "deadline".to_owned(),
-            },
-            files: PostFate::Refused,
-        };
-        assert!(only_confirmed_text(&lost, true, false));
-        assert!(only_confirmed_text(&lost, true, true));
-        assert!(
-            !only_confirmed_text(&lost, false, false),
-            "a failure line is no answer"
-        );
-        assert!(!only_confirmed_text(&Delivery::Delivered, true, false));
-        assert!(!only_confirmed_text(&Delivery::Delivered, true, true));
     }
 }
 

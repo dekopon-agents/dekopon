@@ -827,7 +827,7 @@ impl WhatsappDriver {
                 .and_then(Value::as_str)
                 .is_some_and(canonical_whatsapp_message_id)
         {
-            return Err(media::failure("message-acceptance"));
+            return Err(media::unreadable("message-acceptance"));
         }
         Ok(())
     }
@@ -846,11 +846,7 @@ impl WhatsappDriver {
                 .map_err(media::request_failed)?;
             let status = response.status();
             let header = super::retry_after_header(&response);
-            let body = if status.is_success() {
-                media::json_response(response).await?
-            } else {
-                super::reply_body(status, &bounded_response(response).await?)?
-            };
+            let body = super::reply_body(status, bounded_response(response).await)?;
             let error = &body["error"];
             if status.is_success() && error.is_null() {
                 return Ok(body);
@@ -1008,18 +1004,24 @@ impl ChatDriver for WhatsappDriver {
         let caption_text = caption.as_deref().unwrap_or(&text);
         let total = images.len();
         let mut accepted = 0_usize;
+        let mut confirmed = 0_usize;
         for upload in media {
             let read = images.next().await.ok_or(TransportError::Response)?;
             let (index, image) = match read {
                 Ok(read) => read,
-                Err(error) => return Err(self.reply_failure(error, accepted, accepted..total)),
+                Err(error) => {
+                    return Err(self.reply_failure(error, accepted, confirmed, accepted..total));
+                }
             };
             let caption =
                 (caption_fits && index == 0 && !caption_text.is_empty()).then_some(caption_text);
             if let Err(error) = self.send_media(recipient, caption, image, upload).await {
-                return Err(self.reply_failure(error, accepted, accepted..total));
+                return Err(self.reply_failure(error, accepted, confirmed, accepted..total));
             }
             accepted += 1;
+            if caption_fits {
+                confirmed = text.len();
+            }
         }
         if caption_fits && (footer.is_none() || caption.is_some()) {
             return Ok(());
@@ -1030,10 +1032,11 @@ impl ChatDriver for WhatsappDriver {
             MAX_WHATSAPP_TEXT_CHARS,
             TextUnit::Scalar,
         ) {
-            match self.send_text(recipient, &chunk).await {
-                Ok(()) => accepted += 1,
-                Err(error) => return Err(self.reply_failure(error, accepted, total..total)),
+            if let Err(error) = self.send_text(recipient, &chunk.text).await {
+                return Err(self.reply_failure(error, accepted, confirmed, total..total));
             }
+            accepted += 1;
+            confirmed = chunk.confirms;
         }
         (accepted > 0).then_some(()).ok_or(TransportError::Response)
     }
@@ -1658,6 +1661,7 @@ mod tests {
             target: message.liveness,
             reply: message.reply,
             transport: message.transport,
+            conversation: message.conversation.kind,
             detail: ProgressDetail::Plain,
             settings,
             keep_alive: liveness.keep_alive.clone(),

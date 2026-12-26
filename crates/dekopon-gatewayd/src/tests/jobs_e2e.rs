@@ -683,7 +683,12 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
             models.interrupted.load(std::sync::atomic::Ordering::SeqCst),
             0
         );
-        assert_eq!(driver.replies(), ["finished"]);
+        let sent = if restart {
+            "finished"
+        } else {
+            "draft\n\nfinished"
+        };
+        assert_eq!(driver.replies(), [sent]);
         assert_eq!(capability_listings(&mut observed), 2);
         let saved = only_saved_turn(journal.path(), &route);
         assert!(saved.contains("person said this"), "{saved}");
@@ -700,7 +705,7 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
         } else {
             assert_eq!(role, "assistant");
             assert_eq!(previous, "draft");
-            let shown = format!("{text}\n\n{}", steering_e2e::WITHHELD);
+            let shown = format!("{text}\n\n{}", steering_e2e::KEPT);
             assert_eq!(live.last().unwrap(), &("user".into(), shown));
             runner
         };
@@ -2670,36 +2675,37 @@ async fn a_job_started_after_shutdown_runs_in_the_turn_or_probe() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jobs_only_stop_reply_takes_a_refusal_permit_or_sends_nothing() {
-    let directory = temporary();
-    let (runner, routes) = halting_routing_loop(directory.path()).await;
-    let inbound = message("stop");
-    let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
-    let (run, signal) = runner
-        .jobs
-        .admit(
-            (JobOwner::of(&inbound), inbound.received_at.into_std()),
-            anchor,
-            None,
-            Arc::from("sleep 5"),
-            &runner.shell_threads,
-        )
-        .map(|admitted| (admitted.run, admitted.signal))
-        .unwrap();
-    let held = std::iter::from_fn(|| runner.gate.refusal()).collect::<Vec<_>>();
-    assert!(!held.is_empty());
-    let driver = Arc::new(RecordingDriver::default());
-    let drivers = BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(drivers);
-    for _ in 0..3 {
-        dispatcher.dispatch(&["stop".to_owned()], inbound.clone());
+    for full in [true, false] {
+        let directory = temporary();
+        let (runner, routes) = halting_routing_loop(directory.path()).await;
+        let inbound = message("stop");
+        let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
+        let (run, signal) = runner
+            .jobs
+            .admit(
+                (JobOwner::of(&inbound), inbound.received_at.into_std()),
+                anchor,
+                None,
+                Arc::from("sleep 5"),
+                &runner.shell_threads,
+            )
+            .map(|admitted| (admitted.run, admitted.signal))
+            .unwrap();
+        let held = std::iter::from_fn(|| full.then(|| runner.gate.refusal()).flatten())
+            .collect::<Vec<_>>();
+        assert_eq!(held.is_empty(), !full);
+        let driver = Arc::new(RecordingDriver::default());
+        let drivers =
+            BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
+        let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(drivers);
+        dispatcher.dispatch(&["stop".to_owned()], inbound);
+        assert!(signal.is_cancelled());
+        assert_eq!(dispatcher.sessions.is_empty(), full);
+        dispatcher.finish_sessions().await;
+        let said: &[&str] = if full { &[] } else { &[HALTED] };
+        assert_eq!(driver.replies(), said);
+        drop(run);
     }
-    assert!(signal.is_cancelled());
-    assert!(dispatcher.sessions.is_empty());
-    drop(held);
-    dispatcher.dispatch(&["stop".to_owned()], inbound);
-    while dispatcher.sessions.join_next().await.is_some() {}
-    assert_eq!(driver.replies(), [HALTED]);
-    drop(run);
 }
 
 #[test]

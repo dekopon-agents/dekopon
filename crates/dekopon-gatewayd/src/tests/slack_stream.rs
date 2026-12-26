@@ -3,6 +3,7 @@ use super::{
     jobs_e2e::{finished, job_route, job_routes, runner_with_jobs, settled},
     reply_attachments::{post_listing, post_proposal},
     slack_removals::{PAUSE, Reply, ScriptedSlack, pass, settle, target},
+    slack_requests::{exporting, field, requests},
     *,
 };
 use crate::{
@@ -61,6 +62,7 @@ impl Turn {
                 thread_ts: thread.map(str::to_owned),
             },
             transport: "scientist-slack".to_owned(),
+            conversation: dekopon_broker_protocol::ConversationKind::Channel,
             detail: ProgressDetail::Plain,
             settings: LivenessSettings {
                 mode: LivenessMode::Native,
@@ -178,6 +180,27 @@ fn taken() -> ScriptedSlack {
     ScriptedSlack::start(|_, _| Reply::Taken)
 }
 
+fn slack_taking_files(
+    script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static,
+) -> ScriptedSlack {
+    let base = Arc::new(Mutex::new(String::new()));
+    let uploads = Arc::clone(&base);
+    let slack = ScriptedSlack::start(move |method, nth| match method {
+        "files.getUploadURLExternal" => Reply::Says(json!({
+            "ok": true, "file_id": "f1", "upload_url": format!("{}/upload", uploads.lock()),
+        })),
+        "files.completeUploadExternal" => {
+            Reply::Says(json!({ "ok": true, "files": [{ "id": "f1" }] }))
+        }
+        "files.info" => Reply::Says(json!({ "ok": true, "file": { "shares": { "public": {
+            CHANNEL: [{ "ts": "1700000002.000001", "thread_ts": ROOT }]
+        } } } })),
+        _ => script(method, nth),
+    });
+    base.lock().clone_from(&slack.base);
+    slack
+}
+
 fn blocks(message: &Value) -> Value {
     let mut blocks = message["blocks"].clone();
     for block in blocks.as_array_mut().expect("the message has blocks") {
@@ -246,18 +269,129 @@ async fn an_answer_appears_as_it_is_written_and_ends_as_the_same_answer_sent_who
     assert_whole_and_once(&slack, &answer).await;
 }
 
+fn length_as_slack_counts(text: &str) -> usize {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('✅', ":white_check_mark:")
+        .replace(
+            '🤭',
+            ":smiling_face_with_smiling_eyes_and_hand_covering_mouth:",
+        )
+        .chars()
+        .count()
+}
+
+fn limiting_edited_text() -> ScriptedSlack {
+    ScriptedSlack::reading(|method, _, body| {
+        let text = body["text"].as_str().unwrap_or_default();
+        if method == "chat.update" && length_as_slack_counts(text) > 4_000 {
+            Reply::Refused("msg_too_long")
+        } else {
+            Reply::Taken
+        }
+    })
+}
+
+fn repeated(text: &str, chars: usize) -> String {
+    text.chars().cycle().take(chars).collect()
+}
+
 #[tokio::test]
-async fn an_answer_past_a_messages_plain_text_limit_still_ends_in_place() {
-    let slack = taken();
+async fn an_answer_past_an_edits_text_limit_as_slack_counts_it_still_ends_in_place() {
+    for answer in [
+        pieces(3, 2_000).concat(),
+        format!("> `a > b` & more ✅\n\n{}", words("w", 1_000)),
+        repeated("a < b & c > d ✅ ", 5_000),
+        repeated("🤭", 5_000),
+    ] {
+        let slack = limiting_edited_text();
+        let turn = Turn::start(&slack);
+        turn.write(1, &answer);
+        slack.reached("chat.startStream", 1).await;
+        turn.answer(&answer).await;
+        assert_whole_and_once(&slack, &answer).await;
+        assert!(slack.of("chat.delete").is_empty());
+        assert!(slack.of("chat.postMessage").is_empty());
+        let end = slack.of("chat.update").remove(0);
+        let shown = end["text"].as_str().unwrap();
+        assert!(!shown.is_empty() && answer.starts_with(shown), "{shown:?}");
+    }
+}
+
+#[tokio::test]
+async fn every_edit_that_fits_a_message_keeps_its_text_within_slacks_count() {
+    let slack = limiting_edited_text();
+    let driver = slack_with(
+        &slack.base,
+        SlackExperience::Classic,
+        LivenessConfig::default(),
+    )
+    .driver();
+    let thread = ReplyTarget::Slack {
+        channel: CHANNEL.to_owned(),
+        thread_ts: Some(ROOT.to_owned()),
+    };
+    driver
+        .reply(&thread, OutboundReply::text("hello"))
+        .await
+        .expect("the post is taken");
+    let posted = crate::transport::MessageRef {
+        target: target(CHANNEL),
+        id: "1700000000.000100".to_owned(),
+    };
+    let text = repeated("a < b & c > d ✅ ", 4_000);
+    let progress = driver.progress().expect("Slack edits its progress");
+    let line = crate::progress::ProgressText::for_test(&text);
+    progress
+        .edit(&posted, &line, false)
+        .await
+        .expect("the live line is taken");
+    progress
+        .finalize(&posted, &OutboundReply::text(&text))
+        .await
+        .expect("the answer is taken");
+    driver
+        .slack()
+        .expect("a Slack driver")
+        .act_on_message(
+            &thread,
+            dekopon_agent::attachment::MessageAction::Edit {
+                ts: &posted.id,
+                text: &text,
+            },
+        )
+        .await
+        .expect("the agent's own edit is taken");
+    let edits = slack.of("chat.update");
+    assert_eq!(edits.len(), 3);
+    for edit in edits {
+        assert_eq!(edit["blocks"][0]["text"], text);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_last_edit_leaves_slacks_code_in_the_trace_and_the_answer_is_posted() {
+    let (provider, exported, _guard) = exporting();
+    let slack = ScriptedSlack::start(|method, _| match method {
+        "chat.update" => Reply::Refused("cant_update_message"),
+        _ => Reply::Taken,
+    });
     let turn = Turn::start(&slack);
-    let pieces = pieces(3, 2_000);
-    let answer = pieces.concat();
-    turn.write_all(&slack, 1, &pieces).await;
+    let answer = words("w", 90);
+    turn.write(1, &answer);
+    slack.reached("chat.startStream", 1).await;
     turn.answer(&answer).await;
-    assert!(slack.of("chat.postMessage").is_empty());
-    let end = slack.of("chat.update").remove(0);
-    assert_eq!(end["text"].as_str().unwrap().chars().count(), 4_000);
-    assert_whole_and_once(&slack, &answer).await;
+    assert_eq!(slack.of("chat.delete").len(), 1);
+    assert_eq!(slack.of("chat.postMessage").len(), 1);
+    provider.force_flush().unwrap();
+    let refused: Vec<_> = requests(&exported)
+        .iter()
+        .filter(|span| field(&span.attributes, "slack.method").as_deref() == Some("chat.update"))
+        .map(|span| field(&span.attributes, "slack.error"))
+        .collect();
+    assert_eq!(refused, [Some("cant_update_message".to_owned())]);
+    provider.shutdown().unwrap();
 }
 
 #[tokio::test]
@@ -566,7 +700,8 @@ async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showi
         let thread = slack.thread();
         assert_eq!(thread.len(), 1, "{case}: {thread:?}");
         let stopped = crate::session::STOPPED_REPLY;
-        assert_eq!(thread[0]["text"], format!("{shown}\n\n{stopped}"), "{case}");
+        let whole = format!("{shown}\n\n{stopped}");
+        assert_eq!(thread[0]["blocks"][0]["text"], whole, "{case}");
         match progress == message {
             true => assert_eq!(slack.of("chat.postMessage").len(), 1, "{case}: edited"),
             false => assert_eq!(thread[0]["thread_ts"], ROOT, "{case}"),
@@ -639,7 +774,7 @@ async fn a_stop_is_refused_once_the_whole_answer_is_on_its_way_into_the_chat() {
 #[derive(Clone)]
 struct PostsThenStreams {
     script: Arc<ModelScript>,
-    written: String,
+    written: BTreeMap<usize, String>,
     showing: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
@@ -662,8 +797,8 @@ impl ChatModel for PostsThenStreams {
         options: &CompletionOptions,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
-        if self.script.requests() == 1 {
-            assert!(on_event(delta(&self.written)).is_continue());
+        if let Some(written) = self.written.get(&self.script.requests()) {
+            assert!(on_event(delta(written)).is_continue());
             self.showing
                 .lock()
                 .recv_timeout(Duration::from_secs(10))
@@ -700,7 +835,7 @@ async fn text_put_back_after_a_stop_shows_below_the_turns_own_post_and_the_next_
     let (show, showing) = std::sync::mpsc::channel();
     let model = PostsThenStreams {
         script: Arc::clone(&script),
-        written: written.clone(),
+        written: BTreeMap::from([(1, written.clone())]),
         showing: Arc::new(Mutex::new(showing)),
     };
     let journal = temporary();
@@ -752,6 +887,182 @@ async fn text_put_back_after_a_stop_shows_below_the_turns_own_post_and_the_next_
     assert!(
         opening.contains("The person saw only the part kept above."),
         "{opening}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_answer_a_message_held_back_ends_above_the_next_one_with_one_copy_of_each() {
+    for (removal, streams) in [
+        (Reply::Taken, 2),
+        (Reply::Refused("cant_delete_message"), 1),
+    ] {
+        assert_one_copy_of_each(removal, streams).await;
+    }
+}
+
+async fn assert_one_copy_of_each(removal: Reply, streams: usize) {
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let report = words("report", 80);
+    let aside = words("aside", 80);
+    let (show, showing) = std::sync::mpsc::channel();
+    let model = PostsThenStreams {
+        script: ModelScript::new([answer(&report), answer(&aside)]),
+        written: BTreeMap::from([(0, report.clone()), (1, aside.clone())]),
+        showing: Arc::new(Mutex::new(showing)),
+    };
+    let runner = runner_with(broker, Arc::new(model), 4);
+    let slack = ScriptedSlack::start(move |method, nth| match (method, nth) {
+        ("chat.delete", 1) => removal.clone(),
+        _ => Reply::Taken,
+    });
+    let driver = slack_with(
+        &slack.base,
+        SlackExperience::Classic,
+        LivenessConfig::default(),
+    )
+    .driver();
+    let mut route = streaming_route();
+    route.steering = crate::config::Steering::Boundary;
+    let inbound = asked_in_a_thread();
+    let mut next = inbound.clone();
+    next.message_id = MessageId::Native("next".into());
+    let session = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        inbound,
+        Arc::clone(&driver),
+    ));
+    slack.reached("chat.startStream", 1).await;
+    run_session(runner, route, next, driver).await;
+    show.send(()).expect("the first answer waits");
+    slack.reached("chat.delete", 1).await;
+    slack.reached("chat.startStream", streams).await;
+    show.send(()).expect("the second answer waits");
+    session.await.unwrap();
+    settle().await;
+    let thread = slack.thread();
+    assert_eq!(thread.len(), 1, "{thread:?}");
+    assert_eq!(
+        thread[0]["blocks"][0]["text"],
+        format!("{report}\n\n{aside}")
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_message_slack_will_not_delete_becomes_the_start_of_the_reply() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        OneMessage,
+        BesideProgress,
+        SeveralMessages,
+        WithAFile,
+        SameAnswer,
+        EditRefused,
+    }
+    for case in [
+        Case::OneMessage,
+        Case::BesideProgress,
+        Case::SeveralMessages,
+        Case::WithAFile,
+        Case::SameAnswer,
+        Case::EditRefused,
+    ] {
+        let slack = slack_taking_files(move |method, nth| match (method, nth) {
+            ("chat.delete", 1) => Reply::Refused("cant_delete_message"),
+            ("chat.stopStream", _) if case == Case::SameAnswer => Reply::Refused("internal_error"),
+            ("chat.update", _) if case == Case::EditRefused => {
+                Reply::Refused("cant_update_message")
+            }
+            _ => Reply::Taken,
+        });
+        let progress = if case == Case::BesideProgress {
+            ProgressSurface::Message
+        } else {
+            ProgressSurface::Off
+        };
+        let turn = Turn::with(&slack, progress, true);
+        let report = if case == Case::SeveralMessages {
+            pieces(5, 3_000)
+        } else {
+            pieces(1, 300)
+        };
+        turn.write_all(&slack, 1, &report[..1]).await;
+        let mut text = report.concat();
+        if case != Case::SameAnswer {
+            turn.sink.emit(ProgressEvent::Steered { turn: 2 });
+            slack.reached("chat.delete", 1).await;
+            settle().await;
+            let aside = words("aside", 80);
+            turn.write(2, &aside);
+            pass(Duration::from_secs(3)).await;
+            settle().await;
+            text = format!("{text}\n\n{aside}");
+        }
+        let mut reply = signed(&text);
+        if case == Case::WithAFile {
+            reply.images = generated_images(1);
+        }
+        let delivery = turn.end(Terminal::Answered(reply)).await;
+        assert!(
+            matches!(delivery, crate::progress::Delivery::Delivered),
+            "{case:?}"
+        );
+        settle().await;
+        assert_eq!(slack.of("chat.startStream").len(), 1, "{case:?}");
+        assert_eq!(
+            slack.of("files.completeUploadExternal").len(),
+            usize::from(case == Case::WithAFile)
+        );
+        let whole = taken();
+        Turn::with(&whole, ProgressSurface::Off, false)
+            .answer(&text)
+            .await;
+        let mut shown = slack.thread();
+        if case == Case::EditRefused {
+            let left = shown.remove(0);
+            assert!(text.starts_with(left["text"].as_str().unwrap()));
+        }
+        let parts = |thread: Vec<Value>| thread.iter().map(blocks).collect::<Vec<_>>();
+        assert_eq!(parts(shown), parts(whole.thread()), "{case:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_edit_of_a_kept_message_that_may_have_landed_is_not_followed_by_a_second_copy() {
+    let slack = ScriptedSlack::start(|method, nth| match (method, nth) {
+        ("chat.delete", 1) => Reply::Refused("cant_delete_message"),
+        ("chat.update", _) => Reply::Refused("internal_error"),
+        _ => Reply::Taken,
+    });
+    let turn = Turn::start(&slack);
+    let report = pieces(1, 300).remove(0);
+    turn.write_all(&slack, 1, std::slice::from_ref(&report))
+        .await;
+    turn.sink.emit(ProgressEvent::Steered { turn: 2 });
+    slack.reached("chat.delete", 1).await;
+    settle().await;
+    let reply = signed(&format!("{report}\n\nAside."));
+    let delivery = turn.end(Terminal::Answered(reply)).await;
+    assert!(
+        matches!(
+            delivery,
+            crate::progress::Delivery::Undelivered {
+                answer: crate::progress::UndeliveredAnswer {
+                    fate: crate::transport::PostFate::Unconfirmed,
+                    ..
+                },
+                ..
+            }
+        ),
+        "{delivery:?}"
+    );
+    assert_eq!(slack.of("chat.update").len(), 1);
+    assert!(
+        !slack
+            .of("chat.postMessage")
+            .iter()
+            .any(|post| post["text"].as_str().unwrap().contains(&report))
     );
 }
 
@@ -1218,21 +1529,7 @@ async fn a_progress_message_goes_when_the_streamed_answer_is_done() {
 #[tokio::test]
 async fn files_follow_the_streamed_answer_and_a_question_or_a_quiet_ending_removes_it() {
     let answer = words("w", 100);
-    let base = Arc::new(Mutex::new(String::new()));
-    let uploads = Arc::clone(&base);
-    let slack = ScriptedSlack::start(move |method, _| match method {
-        "files.getUploadURLExternal" => Reply::Says(json!({
-            "ok": true, "file_id": "f1", "upload_url": format!("{}/upload", uploads.lock()),
-        })),
-        "files.completeUploadExternal" => {
-            Reply::Says(json!({ "ok": true, "files": [{ "id": "f1" }] }))
-        }
-        "files.info" => Reply::Says(json!({ "ok": true, "file": { "shares": { "public": {
-            CHANNEL: [{ "ts": "1700000002.000001", "thread_ts": ROOT }]
-        } } } })),
-        _ => Reply::Taken,
-    });
-    base.lock().clone_from(&slack.base);
+    let slack = slack_taking_files(|_, _| Reply::Taken);
     let turn = Turn::start(&slack);
     turn.write_all(&slack, 1, std::slice::from_ref(&answer))
         .await;
