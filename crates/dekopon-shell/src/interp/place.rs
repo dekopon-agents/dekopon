@@ -64,7 +64,7 @@ impl Evaluator<'_> {
                 Some((operator, self.arithmetic_value(name, &text, None)?))
             }
         };
-        let value = self.evaluate_arithmetic(value)?;
+        let value = self.arithmetic_node(value, None)?;
         let (before, after) = match before {
             Some((operator, before)) => (before, arithmetic(operator, before, value)?),
             None => (value, value),

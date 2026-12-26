@@ -290,6 +290,7 @@ pub enum Pattern {
 pub struct ArithExpr {
     node: ArithNode,
     height: Height,
+    indexes: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -303,21 +304,25 @@ impl ArithExpr {
         Self {
             node: ArithNode::Integer(value),
             height: Height(0),
+            indexes: false,
         }
     }
     pub(crate) fn float(value: f64) -> Self {
         Self {
             node: ArithNode::Float(value),
             height: Height(0),
+            indexes: false,
         }
     }
     pub(crate) fn variable(value: String) -> Self {
         Self {
             node: ArithNode::Variable(value),
             height: Height(0),
+            indexes: false,
         }
     }
     pub(crate) fn place(place: Place) -> Self {
+        let indexes = place.subscript.is_some();
         Self {
             node: match place.subscript {
                 Some(subscript) => ArithNode::Item {
@@ -327,6 +332,7 @@ impl ArithExpr {
                 None => ArithNode::Variable(place.name),
             },
             height: Height(0),
+            indexes,
         }
     }
     pub(crate) fn assign(
@@ -336,6 +342,7 @@ impl ArithExpr {
         yields: Yields,
     ) -> Result<Self, ArithTooDeep> {
         let height = value.height.next()?;
+        let indexes = place.subscript.is_some() || value.indexes;
         Ok(Self {
             node: ArithNode::Assign {
                 place,
@@ -344,21 +351,29 @@ impl ArithExpr {
                 yields,
             },
             height,
+            indexes,
         })
     }
     pub(crate) fn unary(op: ArithUnaryOp, operand: Self) -> Result<Self, ArithTooDeep> {
         let height = operand.height.next()?;
+        let indexes = operand.indexes;
         Ok(Self {
             node: ArithNode::Unary(op, Box::new(operand)),
             height,
+            indexes,
         })
     }
     pub(crate) fn binary(op: ArithBinaryOp, left: Self, right: Self) -> Result<Self, ArithTooDeep> {
         let height = Height(left.height.0.max(right.height.0)).next()?;
+        let indexes = left.indexes || right.indexes;
         Ok(Self {
             node: ArithNode::Binary(op, Box::new(left), Box::new(right)),
             height,
+            indexes,
         })
+    }
+    pub(crate) fn operators_around_indexes(&self) -> u32 {
+        if self.indexes { self.height.0 } else { 0 }
     }
     pub(crate) fn node(&self) -> &ArithNode {
         &self.node

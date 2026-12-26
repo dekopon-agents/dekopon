@@ -1169,7 +1169,7 @@ pub(crate) fn fatal_message(fatal: &FatalError) -> String {
             "dekopon-shell: step budget exhausted after {maximum} steps; the script is doing too much work or looping without progress"
         ),
         FatalError::Limit(LimitExceeded::RecursionDepth { maximum }) => format!(
-            "dekopon-shell: function calls, `$( )` substitutions, `${{ }}` expansions and compound commands (`if`, `for`, `while`, `case`, `{{ }}`, `[[ ]]`) nested deeper than {maximum} levels while running; replace recursion with a loop, or move inner results into variables first"
+            "dekopon-shell: function calls, `$( )` substitutions, `${{ }}` expansions, `$(( ))` sums and compound commands (`if`, `for`, `while`, `case`, `{{ }}`, `[[ ]]`) nested deeper than {maximum} levels while running; replace recursion with a loop, or move inner results into variables first"
         ),
         FatalError::Limit(LimitExceeded::Deadline { timeout_ms }) => {
             format!("dekopon-shell: script exceeded its {timeout_ms}ms deadline")
@@ -4958,7 +4958,7 @@ impl<'a> Evaluator<'a> {
         clippy::wildcard_enum_match_arm,
         reason = "reshaped by the unit that next rewrites this"
     )]
-    fn evaluate_arithmetic_with(
+    fn arithmetic_node(
         &mut self,
         expression: &ArithExpr,
         text_index: Option<TextIndex<'_>>,
@@ -4986,7 +4986,7 @@ impl<'a> Evaluator<'a> {
                 yields,
             } => self.arithmetic_assign(place, *operator, value, *yields)?,
             crate::ast::ArithNode::Unary(operator, operand) => {
-                let operand = self.evaluate_arithmetic_with(operand, text_index)?;
+                let operand = self.arithmetic_node(operand, text_index)?;
                 match operator {
                     ArithUnaryOp::Negate => match operand {
                         Number::Integer(value) => Number::Integer(value.wrapping_neg()),
@@ -4998,26 +4998,26 @@ impl<'a> Evaluator<'a> {
             crate::ast::ArithNode::Binary(operator, left, right) => {
                 match operator {
                     ArithBinaryOp::And => {
-                        let left = self.evaluate_arithmetic_with(left, text_index)?;
+                        let left = self.arithmetic_node(left, text_index)?;
                         if !left.is_truthy() {
                             return Ok(Number::Integer(0));
                         }
-                        let right = self.evaluate_arithmetic_with(right, text_index)?;
+                        let right = self.arithmetic_node(right, text_index)?;
                         return Ok(Number::Integer(i64::from(right.is_truthy())));
                     }
                     ArithBinaryOp::Or => {
-                        let left = self.evaluate_arithmetic_with(left, text_index)?;
+                        let left = self.arithmetic_node(left, text_index)?;
                         if left.is_truthy() {
                             return Ok(Number::Integer(1));
                         }
-                        let right = self.evaluate_arithmetic_with(right, text_index)?;
+                        let right = self.arithmetic_node(right, text_index)?;
                         return Ok(Number::Integer(i64::from(right.is_truthy())));
                     }
                     _ => {}
                 }
 
-                let left = self.evaluate_arithmetic_with(left, text_index)?;
-                let right = self.evaluate_arithmetic_with(right, text_index)?;
+                let left = self.arithmetic_node(left, text_index)?;
+                let right = self.arithmetic_node(right, text_index)?;
                 arithmetic(*operator, left, right)?
             }
         })

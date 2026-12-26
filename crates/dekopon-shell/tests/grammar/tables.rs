@@ -307,38 +307,60 @@ fn what_a_refusal_says_to_write_runs() {
 
 #[test]
 fn items_nested_too_deep_are_refused_and_never_overflow_the_stack() {
-    let nested = |depth: usize, inner: &str| {
-        (0..depth).fold(inner.to_owned(), |inner, _| format!("a[{inner}]"))
-    };
-    // Long sums at every level make each one's evaluation as deep as the parser lets it be.
-    let summed = |depth: usize| {
-        (0..depth).fold("0".to_owned(), |inner, _| {
-            format!("a[{inner}{}]", "+0".repeat(60))
+    let nested = |depth: usize, operators: usize, inner: &str| {
+        (0..depth).fold(inner.to_owned(), |inner, _| {
+            format!("a[{inner}{}]", "+0".repeat(operators))
         })
     };
-    for (depth, runs) in [(8, true), (200, false), (20_000, false)] {
+    // Each item is a level, and so is every fourth operator of a sum around it.
+    for (depth, operators, runs) in [
+        (8, 0, true),
+        (8, 7, true),
+        (2, 60, true),
+        (4, 60, false),
+        (200, 0, false),
+        (200, 3, false),
+        (200, 7, false),
+        (200, 60, false),
+        (20_000, 0, false),
+        (20_000, 60, false),
+    ] {
+        let item = nested(depth, operators, "0");
         for script in [
-            format!("(({}++)); echo ran", nested(depth, "0")),
-            format!("a[{}]=1; echo ran", nested(depth, "0")),
-            format!("a=(1); k='{}'; ((a[$k]++)); echo ran", nested(depth, "0")),
-            format!(
-                "a=(1); k='{}'; [[ -v a[$k] ]]; echo ran",
-                nested(depth, "0")
-            ),
-            format!("a=(1); k='{}'; echo ${{a[$k]}} ran", summed(depth)),
-            format!("echo $(({})) ran", summed(depth)),
+            format!("(({item}++)); echo ran"),
+            format!("a[{item}]=1; echo ran"),
+            format!("echo $(({item}{})) ran", "+0".repeat(operators)),
+            format!("a=(1); k='{item}'; ((a[$k]++)); echo ran"),
+            format!("a=(1); k='{item}'; [[ -v a[$k] ]]; echo ran"),
+            format!("a=(1); k='{item}'; echo ${{a[$k]}} ran"),
         ] {
-            let outcome = run(&script);
-            let shown = &script[..script.len().min(60)];
-            assert_eq!(
-                outcome.output.ends_with("ran"),
-                runs,
-                "{depth} {shown}: {:?}",
-                outcome.output.chars().take(400).collect::<String>()
+            let output = run(&script).output;
+            let expected = if runs {
+                output.ends_with("ran")
+            } else {
+                output.contains("nested deeper than 32 levels while running")
+            };
+            assert!(
+                expected,
+                "{depth} {operators} {}: {}",
+                script.chars().take(60).collect::<String>(),
+                output.chars().take(400).collect::<String>()
             );
         }
+    }
+    let sums = "+0".repeat(60);
+    let keyed = (0..5).fold("0".to_owned(), |inner, _| format!("$((a[{inner}]{sums}))"));
+    let refused = run(&format!("echo {keyed}")).output;
+    assert!(
+        refused.contains("nested deeper than 32 levels while running"),
+        "{refused}"
+    );
+    for depth in [8, 200, 20_000] {
         // Text too deep to be read as a word is a key that isn't there.
-        let removal = format!("declare -A a; unset 'a[{}]'; echo ran", nested(depth, "$0"));
+        let removal = format!(
+            "declare -A a; unset 'a[{}]'; echo ran",
+            nested(depth, 0, "$0")
+        );
         assert_eq!(output(&removal), "ran", "{depth}");
     }
 }
