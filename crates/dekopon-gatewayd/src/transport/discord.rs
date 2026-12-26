@@ -3702,6 +3702,29 @@ mod unit_tests {
     }
 
     #[tokio::test]
+    async fn a_text_bounded_to_one_message_is_one_post() {
+        let target = ReplyTarget::Discord {
+            channel_id: "100".to_owned(),
+            reply_to: None,
+        };
+        let whole = "x".repeat(super::MAX_DESCRIPTION);
+        assert_eq!(target.bound_to_one_message(&whole), whole);
+        for long in [format!("up:\n\n{whole}"), "😀".repeat(2_049)] {
+            let text = target.bound_to_one_message(&long);
+            assert!(text.contains("truncated by the gateway"), "{text}");
+            // The stand-in answers one request, so a second post would fail.
+            let (endpoint, server) =
+                loopback(vec![(200, r#"{"id":"300","channel_id":"100"}"#.to_owned())]);
+            driver(&endpoint)
+                .reply(&target, OutboundReply::text(text.clone()))
+                .await
+                .unwrap();
+            let posted = server.await.unwrap();
+            assert_eq!(posted[0].body["embeds"][0]["description"], text);
+        }
+    }
+
+    #[tokio::test]
     async fn an_answer_finalizes_in_place_or_says_why_it_cannot() {
         let (endpoint, server) = loopback(vec![(200, "{}".to_owned())]);
         let driver = driver(&endpoint);

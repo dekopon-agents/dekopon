@@ -430,23 +430,10 @@ impl MessageId {
         }
     }
 
-    pub(crate) fn owed_post(&self) -> Option<&str> {
+    pub(crate) const fn owed(&self) -> Option<&Owed> {
         match self {
-            Self::Wake {
-                owed: Owed::Post(text),
-                ..
-            }
-            | Self::Job {
-                owed: Owed::Post(text),
-                ..
-            } => Some(text),
-            Self::Wake {
-                owed: Owed::Turn, ..
-            }
-            | Self::Job {
-                owed: Owed::Turn, ..
-            }
-            | Self::Native(_)
+            Self::Wake { owed, .. } | Self::Job { owed, .. } => Some(owed),
+            Self::Native(_)
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
@@ -896,6 +883,20 @@ impl ReplyTarget {
             Self::Check => "the check",
             Self::Local { .. } => "the terminal",
         }
+    }
+
+    // A post in several messages can land in part, and what is missing is never sent again.
+    pub(crate) fn bound_to_one_message(&self, text: &str) -> String {
+        let (max_units, unit) = match self {
+            Self::Slack { .. } => (slack::ONE_MESSAGE_MAX_CHARS, TextUnit::Scalar),
+            Self::Discord { .. } => (limits::discord::MAX_DESCRIPTION, TextUnit::Utf16),
+            Self::Telegram { .. } => (limits::telegram::MAX_MESSAGE_CHARS, TextUnit::Utf16),
+            Self::WhatsApp { .. } => (limits::whatsapp::MAX_WHATSAPP_TEXT_CHARS, TextUnit::Scalar),
+            Self::Fauxlack { .. } | Self::GithubTrace | Self::Check | Self::Local { .. } => {
+                return bound_outbound(text);
+            }
+        };
+        bound_outbound_to(text, max_units, unit)
     }
 
     pub(crate) fn owe(&self) -> Option<local::Owed> {
@@ -1629,14 +1630,34 @@ pub(crate) fn bound_inbound(text: &str) -> String {
 }
 
 pub(crate) fn bound_outbound(text: &str) -> String {
-    if text.len() <= MAX_OUTBOUND_TEXT_BYTES {
+    bound_outbound_to(text, usize::MAX, TextUnit::Scalar)
+}
+
+fn bound_outbound_to(text: &str, max_units: usize, unit: TextUnit) -> String {
+    if text.len() <= MAX_OUTBOUND_TEXT_BYTES && units(text, unit) <= max_units {
         return text.to_owned();
     }
     const MARKER: &str = "\n\n[...truncated by the gateway...]\n\n";
-    let budget = MAX_OUTBOUND_TEXT_BYTES.saturating_sub(MARKER.len());
-    let head = floor_boundary(text, budget / 2);
-    let tail = ceil_boundary(text, text.len() - (budget - budget / 2));
-    format!("{}{MARKER}{}", &text[..head], &text[tail..])
+    let bytes = MAX_OUTBOUND_TEXT_BYTES.saturating_sub(MARKER.len());
+    let max_units = max_units.saturating_sub(MARKER.len());
+    let fitting = |characters: &mut dyn Iterator<Item = char>, bytes: usize, max_units: usize| {
+        let (mut taken, mut used) = (0, 0);
+        for character in characters {
+            used += unit.weight(character);
+            if taken + character.len_utf8() > bytes || used > max_units {
+                break;
+            }
+            taken += character.len_utf8();
+        }
+        taken
+    };
+    let head = fitting(&mut text.chars(), bytes / 2, max_units / 2);
+    let tail = fitting(
+        &mut text.chars().rev(),
+        bytes - bytes / 2,
+        max_units - max_units / 2,
+    );
+    format!("{}{MARKER}{}", &text[..head], &text[text.len() - tail..])
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

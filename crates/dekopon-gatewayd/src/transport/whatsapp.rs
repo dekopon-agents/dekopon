@@ -1604,6 +1604,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_text_bounded_to_one_message_is_one_post() {
+        let target = ReplyTarget::WhatsApp {
+            recipient: "1603".to_owned(),
+        };
+        let whole = "é".repeat(MAX_WHATSAPP_TEXT_CHARS);
+        assert_eq!(target.bound_to_one_message(&whole), whole);
+        let text = target.bound_to_one_message(&format!("up:\n\n{whole}"));
+        assert!(text.contains("truncated by the gateway"), "{text}");
+        // The stand-in answers one request, so a second post would fail.
+        let (endpoint, server) = graph_mock(
+            1,
+            200,
+            r#"{"messaging_product":"whatsapp","messages":[{"id":"wamid.sent"}]}"#,
+        );
+        driver(endpoint)
+            .reply(&target, OutboundReply::text(text.clone()))
+            .await
+            .unwrap();
+        assert_eq!(body(&server.await.unwrap()[0])["text"]["body"], text);
+    }
+
+    #[tokio::test]
     async fn steering_ack_sends_eyes_and_accepts_extra_response_fields() {
         let (endpoint, server) = graph_mock(
             1,

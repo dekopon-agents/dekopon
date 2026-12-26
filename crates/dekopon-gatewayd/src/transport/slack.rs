@@ -1574,17 +1574,14 @@ impl TextPosts<'_> {
         sent: &mut Sent,
     ) -> Result<(), PostFailure> {
         let content_end = part.text.trim_end().len();
-        // The last post keeps room for the dropped-formatting line, so that line can't fail alone
-        // after the text landed.
-        let dropped = FORMATTING_DROPPED.chars().count() + 2;
         let mut posts: Vec<_> = super::message_parts(
             &part.text,
             PLAIN_MAX_CHARS,
             super::TextUnit::Scalar,
             |post: &super::MessagePart| {
                 (post.source.end >= content_end
-                    && post.text.chars().count() + dropped > PLAIN_MAX_CHARS)
-                    .then_some(PLAIN_MAX_CHARS - dropped)
+                    && post.text.chars().count() > ONE_MESSAGE_MAX_CHARS)
+                    .then_some(ONE_MESSAGE_MAX_CHARS)
             },
         )
         .take_while(|post| post.source.start < content_end)
@@ -1695,6 +1692,9 @@ const BLOCK_REFUSALS: [&str; 3] = [
     "msg_blocks_too_long",
 ];
 const FORMATTING_DROPPED: &str = "(Slack couldn't show this formatted, so it went as plain text.)";
+// Even a plain post keeps room for the dropped-formatting line, so that line can't fail alone after
+// the text landed.
+pub(super) const ONE_MESSAGE_MAX_CHARS: usize = PLAIN_MAX_CHARS - FORMATTING_DROPPED.len() - 2;
 // The table block's limits; Slack documents none of its own for a markdown block's tables.
 const TABLE_MAX_CELL_CHARS: usize = 10_000;
 const TABLE_MAX_ROWS: usize = 100;
@@ -7929,6 +7929,33 @@ mod driver_tests {
         );
         assert_eq!(chosen.len(), 1);
         assert_eq!(chosen[0].field("error.type"), Some("table-limits"));
+    }
+
+    #[tokio::test]
+    async fn a_text_bounded_to_one_message_is_one_post_even_as_plain_text() {
+        for (long, refused) in [
+            (table(101, 30), false),
+            ("x".repeat(8_000), true),
+            ("x".repeat(8_000), false),
+        ] {
+            let mock = spawn_slack_mock(move |path, body| {
+                if refused && body.get("blocks").is_some() {
+                    (200, json!({"ok": false, "error": "invalid_blocks"}))
+                } else {
+                    accepting(path, body)
+                }
+            });
+            let text = answer_target().bound_to_one_message(&long);
+            assert!(text.contains("truncated by the gateway"), "{text}");
+            let reply = OutboundReply::text(text.clone());
+            send_answer(&mock.base, &reply, &CancelSignal::never())
+                .await
+                .unwrap();
+            let posts = answer_posts(&mock);
+            assert_eq!(posts.len(), 1 + usize::from(refused));
+            let landed = posts.last().unwrap()["text"].as_str().unwrap();
+            assert!(landed.starts_with(&text), "{landed}");
+        }
     }
 
     #[tokio::test]

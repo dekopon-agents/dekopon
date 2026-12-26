@@ -8,6 +8,8 @@ use tokio::{sync::oneshot, task::JoinHandle};
 mod agent_change;
 #[path = "wake_budget.rs"]
 mod budget;
+#[path = "wake_posts.rs"]
+mod posts;
 
 const GRACE: Duration = Duration::from_secs(5);
 

@@ -347,7 +347,8 @@ impl Plan {
                     (JobOrigin::Live { .. }, Owed::Turn) => {
                         Self::of(JobFinished { who, text }, &mut message.text)
                     }
-                    (JobOrigin::Live { .. }, Owed::Post(_)) | (JobOrigin::Restored, _) => {
+                    (JobOrigin::Live { .. }, Owed::Post(_) | Owed::Finding(_))
+                    | (JobOrigin::Restored, _) => {
                         Self::of(Separate { who, text }, &mut message.text)
                     }
                 }

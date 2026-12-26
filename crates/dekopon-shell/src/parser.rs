@@ -14,10 +14,11 @@ use crate::{
     ast::{
         AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assigned, Assignment, Background,
         CaseClause, CaseStatement, Command, Conditional, ConditionalTest, ForLoop,
-        FunctionDefinition, HereDocument, IfStatement, ListItem, Pattern, Pipeline, Program,
+        FunctionDefinition, HereDocument, IfStatement, ListItem, Pattern, Pipeline, Place, Program,
         Redirect, RedirectTarget, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
+        Yields,
     },
-    lexer::{Lexer, Position, Token, TokenKind},
+    lexer::{Lexer, Position, Subscript, Token, TokenKind},
 };
 
 const MAX_NESTING_DEPTH: u32 = 64;
@@ -226,6 +227,7 @@ impl<'a> Parser<'a> {
             | TokenKind::Assignment(_)
             | TokenKind::CompoundAssignment { .. }
             | TokenKind::KeyedItem(_)
+            | TokenKind::Arithmetic(_)
             | TokenKind::Pipe
             | TokenKind::Semicolon
             | TokenKind::DoubleSemicolon
@@ -465,7 +467,7 @@ impl<'a> Parser<'a> {
         let Some(name) = word.as_literal().map(str::to_owned) else {
             return Ok(None);
         };
-        self.lex_position = Position::Argument;
+        self.lex_position = after_command_word(&name);
         if !matches!(
             self.token_at(self.position + 1).map(|token| &token.kind),
             Some(TokenKind::LeftParen)
@@ -686,7 +688,14 @@ impl<'a> Parser<'a> {
             None if matches!(self.peek_kind(), Some(TokenKind::LeftBrace)) => Some(
                 Statement::Group(self.nest(Construct::Group)?.parse_group()?),
             ),
-            None => None,
+            None => match self.peek_kind() {
+                Some(TokenKind::Arithmetic(expression)) => {
+                    let expression = expression.clone();
+                    self.position += 1;
+                    Some(Statement::Arithmetic(expression))
+                }
+                _ => None,
+            },
         };
         let Some(statement) = compound else {
             return Ok(Command::Simple(self.parse_simple_command()?));
@@ -876,7 +885,6 @@ impl<'a> Parser<'a> {
                 Some(TokenKind::Newline) => {}
                 Some(TokenKind::RightParen) => {
                     self.position += 1;
-                    self.lex_position = Position::Prefix;
                     return Ok(items);
                 }
                 found => {
@@ -895,7 +903,8 @@ impl<'a> Parser<'a> {
 
     fn parse_simple_command(&mut self) -> Result<SimpleCommand, ParseError> {
         let mut assignments = Vec::new();
-        let mut words = Vec::new();
+        let mut words: Vec<Word> = Vec::new();
+        let mut declared = Vec::new();
         let mut redirects: Vec<Redirect> = Vec::new();
         let mut here_doc: Option<HereDocument> = None;
         let mut array_line = None;
@@ -905,7 +914,11 @@ impl<'a> Parser<'a> {
                 Some(TokenKind::Word(word)) => {
                     self.refuse_braces(&word)?;
                     self.position += 1;
-                    self.lex_position = Position::Argument;
+                    if words.is_empty() {
+                        self.lex_position = word
+                            .as_literal()
+                            .map_or(Position::Argument, after_command_word);
+                    }
                     words.push(word);
                 }
                 Some(TokenKind::Assignment(assignment)) => {
@@ -921,24 +934,33 @@ impl<'a> Parser<'a> {
                     assignments.push(assignment);
                 }
                 Some(TokenKind::CompoundAssignment { name, append }) => {
-                    array_line.get_or_insert(self.line());
+                    let line = self.line();
+                    let after = self.lex_position;
                     self.position += 1;
-                    let items = self.parse_list_items(&name)?;
-                    assignments.push(Assignment {
+                    let value = Assigned::List(self.parse_list_items(&name)?);
+                    let assignment = Assignment {
                         name,
-                        value: Assigned::List(items),
+                        value,
                         append,
-                    });
+                    };
+                    if words.is_empty() {
+                        self.lex_position = Position::Prefix;
+                        array_line.get_or_insert(line);
+                        assignments.push(assignment);
+                    } else {
+                        self.lex_position = after;
+                        declared.push(assignment);
+                    }
                 }
                 Some(TokenKind::Redirect { .. } | TokenKind::Duplicate { .. }) => {
                     redirects.extend(self.parse_redirects()?);
                 }
                 Some(TokenKind::LeftParen) => {
                     let line = self.line();
-                    if matches!(
-                        self.token_at(self.position + 1).map(|token| &token.kind),
-                        Some(TokenKind::LeftParen)
-                    ) {
+                    let end = self.peek().map(|token| token.end);
+                    if self.token_at(self.position + 1).is_some_and(|token| {
+                        token.kind == TokenKind::LeftParen && Some(token.offset) == end
+                    }) {
                         return Err(ParseError::refused(line, Refusal::ArithmeticCommand));
                     }
                     return Err(ParseError::refused(line, Refusal::Subshell));
@@ -993,9 +1015,17 @@ impl<'a> Parser<'a> {
         Ok(SimpleCommand {
             assignments,
             words,
+            declared,
             redirects,
             here_doc,
         })
+    }
+}
+
+fn after_command_word(command: &str) -> Position {
+    match command {
+        "declare" | "local" => Position::Declaration,
+        _ => Position::Argument,
     }
 }
 
@@ -1067,7 +1097,8 @@ pub(crate) fn parameter_pattern(word: Word, line: usize) -> Result<Pattern, Pars
 enum ArithToken {
     Integer(i64),
     Float(f64),
-    Name(String),
+    Place(Place),
+    Value(String),
     Symbol(&'static str),
 }
 
@@ -1076,30 +1107,27 @@ enum ArithSymbol {
     Rejected(Refusal),
 }
 
+const ASSIGNMENTS: &[(&str, Option<ArithBinaryOp>)] = &[
+    ("=", None),
+    ("+=", Some(ArithBinaryOp::Add)),
+    ("-=", Some(ArithBinaryOp::Subtract)),
+    ("*=", Some(ArithBinaryOp::Multiply)),
+    ("/=", Some(ArithBinaryOp::Divide)),
+    ("%=", Some(ArithBinaryOp::Remainder)),
+];
+
+const STEPS: &[(&str, ArithBinaryOp)] =
+    &[("++", ArithBinaryOp::Add), ("--", ArithBinaryOp::Subtract)];
+
 const ARITH_SYMBOLS: &[(&str, ArithSymbol)] = &[
     ("**", ArithSymbol::Rejected(Refusal::ArithmeticPower)),
-    ("++", ArithSymbol::Rejected(Refusal::ArithmeticIncrement)),
-    ("--", ArithSymbol::Rejected(Refusal::ArithmeticDecrement)),
-    (
-        "+=",
-        ArithSymbol::Rejected(Refusal::ArithmeticCompoundAssignment),
-    ),
-    (
-        "-=",
-        ArithSymbol::Rejected(Refusal::ArithmeticCompoundAssignment),
-    ),
-    (
-        "*=",
-        ArithSymbol::Rejected(Refusal::ArithmeticCompoundAssignment),
-    ),
-    (
-        "/=",
-        ArithSymbol::Rejected(Refusal::ArithmeticCompoundAssignment),
-    ),
-    (
-        "%=",
-        ArithSymbol::Rejected(Refusal::ArithmeticCompoundAssignment),
-    ),
+    ("++", ArithSymbol::Kept),
+    ("--", ArithSymbol::Kept),
+    ("+=", ArithSymbol::Kept),
+    ("-=", ArithSymbol::Kept),
+    ("*=", ArithSymbol::Kept),
+    ("/=", ArithSymbol::Kept),
+    ("%=", ArithSymbol::Kept),
     ("<<", ArithSymbol::Rejected(Refusal::ArithmeticBitwise)),
     (">>", ArithSymbol::Rejected(Refusal::ArithmeticBitwise)),
     ("&&", ArithSymbol::Kept),
@@ -1118,7 +1146,7 @@ const ARITH_SYMBOLS: &[(&str, ArithSymbol)] = &[
     ("<", ArithSymbol::Kept),
     (">", ArithSymbol::Kept),
     ("!", ArithSymbol::Kept),
-    ("=", ArithSymbol::Rejected(Refusal::ArithmeticAssignment)),
+    ("=", ArithSymbol::Kept),
     ("?", ArithSymbol::Rejected(Refusal::ArithmeticTernary)),
     (":", ArithSymbol::Rejected(Refusal::ArithmeticTernary)),
     ("&", ArithSymbol::Rejected(Refusal::ArithmeticBitwise)),
@@ -1137,6 +1165,7 @@ const ARITH_SYMBOLS: &[(&str, ArithSymbol)] = &[
 fn tokenize_arithmetic(
     source: &str,
     mut line: usize,
+    mut subscript: impl FnMut(usize) -> Option<(usize, Word)>,
 ) -> Result<Vec<(ArithToken, usize)>, ParseError> {
     let mut tokens = Vec::new();
     let bytes = source.as_bytes();
@@ -1205,7 +1234,23 @@ fn tokenize_arithmetic(
                 };
                 return Err(ParseError::refused(line, refusal));
             }
-            tokens.push((ArithToken::Name(source[start..index].to_owned()), line));
+            let name = source[start..index].to_owned();
+            if character == '$' {
+                tokens.push((ArithToken::Value(name), line));
+                continue;
+            }
+            let at = line;
+            let subscript = if bytes.get(index) == Some(&b'[') {
+                let (end, word) = subscript(index).ok_or_else(|| {
+                    ParseError::refused(line, Refusal::ArithmeticCharacter { character: '[' })
+                })?;
+                line += source[index..end].matches('\n').count();
+                index = end;
+                Some(word)
+            } else {
+                None
+            };
+            tokens.push((ArithToken::Place(Place { name, subscript }), at));
             continue;
         }
         let (matched, symbol) = ARITH_SYMBOLS
@@ -1215,6 +1260,22 @@ fn tokenize_arithmetic(
         match symbol {
             ArithSymbol::Kept => {}
             ArithSymbol::Rejected(reason) => return Err(ParseError::refused(line, reason.clone())),
+        }
+        // As in Bash, `++` away from a name is two signs: `1 - --5` is -4.
+        let mut matched = *matched;
+        if STEPS.iter().any(|(step, _)| *step == matched) {
+            let after = source[index + matched.len()..].trim_start();
+            let beside = match tokens.last() {
+                Some((ArithToken::Place(_), _)) => true,
+                Some((ArithToken::Value(_), _)) if after.is_empty() || after.starts_with(')') => {
+                    let refusal = Refusal::ArithmeticTarget { symbol: matched };
+                    return Err(ParseError::refused(line, refusal));
+                }
+                _ => after.starts_with(is_name_start),
+            };
+            if !beside {
+                matched = &matched[1..];
+            }
         }
         index += matched.len();
         tokens.push((ArithToken::Symbol(matched), line));
@@ -1230,15 +1291,54 @@ struct ArithParser<'d> {
 }
 
 pub(crate) fn parse_subscript(source: &str) -> Result<ArithExpr, ParseError> {
-    parse_arithmetic(source, 1, Depth::top(&RefCell::default()))
+    let tokens = tokenize_arithmetic(source, 1, |open| text_subscript(source, open))?;
+    parse_arithmetic_tokens(tokens, 1, Depth::top(&RefCell::default()))
+}
+
+// `None` when a `]` inside the text closes the subscript early.
+pub(crate) fn parse_key(text: &str) -> Result<Option<Word>, ParseError> {
+    let source = format!("{text}]");
+    let definitions = RefCell::default();
+    Lexer::new(&source, Depth::top(&definitions), 1).read_key()
+}
+
+// This text is already expanded, so a subscript in it stands for itself.
+fn text_subscript(source: &str, open: usize) -> Option<(usize, Word)> {
+    let mut depth = 0_usize;
+    for (offset, byte) in source.bytes().enumerate().skip(open) {
+        match byte {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            let text = source[open + 1..offset].to_owned();
+            let parts = vec![WordPart::SingleQuoted(text)];
+            return Some((offset + 1, Word { parts }));
+        }
+    }
+    None
 }
 
 pub(crate) fn parse_arithmetic(
     source: &str,
     line: usize,
     depth: Depth<'_>,
+    subscripts: Vec<Subscript>,
 ) -> Result<ArithExpr, ParseError> {
-    let tokens = tokenize_arithmetic(source, line)?;
+    let mut subscripts = subscripts.into_iter();
+    let tokens = tokenize_arithmetic(source, line, |open| {
+        let read = subscripts.find(|subscript| subscript.open == open)?;
+        Some((read.end, read.word))
+    })?;
+    parse_arithmetic_tokens(tokens, line, depth)
+}
+
+fn parse_arithmetic_tokens(
+    tokens: Vec<(ArithToken, usize)>,
+    line: usize,
+    depth: Depth<'_>,
+) -> Result<ArithExpr, ParseError> {
     if tokens.is_empty() {
         return Err(ParseError::refused(line, Refusal::EmptyArithmetic));
     }
@@ -1248,7 +1348,7 @@ pub(crate) fn parse_arithmetic(
         line,
         depth,
     };
-    let expression = parser.parse_or()?;
+    let expression = parser.parse_assignment()?;
     if parser.position != parser.tokens.len() {
         return Err(ParseError::refused(
             parser.tokens[parser.position].1,
@@ -1298,6 +1398,64 @@ impl ArithParser<'_> {
                 .map_err(|error| self.arithmetic_too_deep(error))?;
         }
         Ok(left)
+    }
+
+    fn eat_row<T: Copy>(&mut self, rows: &[(&'static str, T)]) -> Option<(&'static str, T)> {
+        let symbol = self.peek_symbol()?;
+        let row = rows.iter().find(|(text, _)| *text == symbol)?;
+        self.position += 1;
+        Some(*row)
+    }
+
+    fn eat_place(&mut self) -> Option<Place> {
+        let Some((ArithToken::Place(place), _)) = self.tokens.get(self.position) else {
+            return None;
+        };
+        let place = place.clone();
+        self.position += 1;
+        Some(place)
+    }
+
+    fn target(&self, symbol: &'static str) -> ParseError {
+        let line = self
+            .tokens
+            .get(self.position)
+            .map_or(self.line, |(_, line)| *line);
+        ParseError::refused(line, Refusal::ArithmeticTarget { symbol })
+    }
+
+    fn parse_assignment(&mut self) -> Result<ArithExpr, ParseError> {
+        let mut targets = Vec::new();
+        loop {
+            let start = self.position;
+            if let Some(place) = self.eat_place()
+                && let Some((_, operator)) = self.eat_row(ASSIGNMENTS)
+            {
+                targets.push((place, operator));
+            } else {
+                self.position = start;
+                break;
+            }
+        }
+        let mut value = self.parse_or()?;
+        if let Some((symbol, _)) = self.eat_row(ASSIGNMENTS) {
+            return Err(self.target(symbol));
+        }
+        for (place, operator) in targets.into_iter().rev() {
+            value = ArithExpr::assign(place, operator, value, Yields::After)
+                .map_err(|error| self.arithmetic_too_deep(error))?;
+        }
+        Ok(value)
+    }
+
+    fn step(
+        &self,
+        place: Place,
+        operator: ArithBinaryOp,
+        yields: Yields,
+    ) -> Result<ArithExpr, ParseError> {
+        ArithExpr::assign(place, Some(operator), ArithExpr::integer(1), yields)
+            .map_err(|error| self.arithmetic_too_deep(error))
     }
 
     fn parse_or(&mut self) -> Result<ArithExpr, ParseError> {
@@ -1359,7 +1517,13 @@ impl ArithParser<'_> {
                 break;
             }
         }
-        let mut operand = self.parse_primary()?;
+        let mut operand = match self.eat_row(STEPS) {
+            Some((symbol, operator)) => {
+                let place = self.eat_place().ok_or_else(|| self.target(symbol))?;
+                self.step(place, operator, Yields::After)?
+            }
+            None => self.parse_primary()?,
+        };
         for operator in operators.into_iter().rev() {
             operand = ArithExpr::unary(operator, operand)
                 .map_err(|error| self.arithmetic_too_deep(error))?;
@@ -1387,13 +1551,20 @@ impl ArithParser<'_> {
                 self.position += 1;
                 Ok(ArithExpr::float(value))
             }
-            Some(ArithToken::Name(name)) => {
+            Some(ArithToken::Value(name)) => {
                 self.position += 1;
                 Ok(ArithExpr::variable(name))
             }
+            Some(ArithToken::Place(place)) => {
+                self.position += 1;
+                match self.eat_row(STEPS) {
+                    Some((_, operator)) => self.step(place, operator, Yields::Before),
+                    None => Ok(ArithExpr::place(place)),
+                }
+            }
             Some(ArithToken::Symbol("(")) => {
                 self.position += 1;
-                let inner = self.group()?.parse_or()?;
+                let inner = self.group()?.parse_assignment()?;
                 if !self.eat_symbol(")") {
                     return Err(ParseError::refused(line, Refusal::UnbalancedArithmetic));
                 }
@@ -1830,8 +2001,14 @@ mod tests {
             ("1 & 2", Refusal::ArithmeticBitwise),
             ("1 ** 2", Refusal::ArithmeticPower),
             ("1 ? 2 : 3", Refusal::ArithmeticTernary),
-            ("x += 1", Refusal::ArithmeticCompoundAssignment),
-            ("x = 1", Refusal::ArithmeticAssignment),
+            ("$x += 1", Refusal::ArithmeticTarget { symbol: "+=" }),
+            ("x + y = 1", Refusal::ArithmeticTarget { symbol: "=" }),
+            ("(x) = 1", Refusal::ArithmeticTarget { symbol: "=" }),
+            ("$x++", Refusal::ArithmeticTarget { symbol: "++" }),
+            ("x++ = 1", Refusal::ArithmeticTarget { symbol: "=" }),
+            ("$a[1]", Refusal::ArithmeticCharacter { character: '[' }),
+            ("a[1][2]", Refusal::ArithmeticCharacter { character: '[' }),
+            ("5++", Refusal::ArithmeticEnded),
             ("1,2", Refusal::ArithmeticComma),
             (
                 "9223372036854775808",

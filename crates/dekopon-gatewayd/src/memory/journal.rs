@@ -667,6 +667,7 @@ impl Journal {
         dekopon_core::warn_event!(event: "gateway_journal_reset", class: "corrupt");
     }
 
+    #[cfg(test)]
     pub fn append(
         &self,
         stem: &str,
