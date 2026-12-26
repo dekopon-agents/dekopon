@@ -268,16 +268,3 @@ fn a_bound_or_skipped_name_in_a_subscript_passes_nounset_as_in_bash() {
         compare(script);
     }
 }
-
-#[test]
-fn the_declare_refusal_recommends_forms_that_run() {
-    for script in ["declare -A m", "declare -a a"] {
-        let refusal = output(script);
-        let quoted: Vec<_> = refusal.split('`').skip(1).step_by(2).collect();
-        let [_, array, read] = quoted.as_slice() else {
-            panic!("{refusal}");
-        };
-        assert_eq!(output(&format!("{array}; echo \"${{a[1]}}\"")), "y");
-        assert_eq!(output(&format!("m='{{\"key\":\"v\"}}'; {read}")), "v");
-    }
-}

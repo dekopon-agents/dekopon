@@ -14,6 +14,7 @@ pub enum Statement {
     Case(CaseStatement),
     Group(Program),
     Conditional(Conditional),
+    Arithmetic(ArithExpr),
     Function(FunctionDefinition),
     Background(Background),
 }
@@ -55,6 +56,7 @@ pub enum Command {
 pub struct SimpleCommand {
     pub assignments: Vec<Assignment>,
     pub words: Vec<Word>,
+    pub declared: Vec<Assignment>,
     pub redirects: Vec<Redirect>,
     pub here_doc: Option<HereDocument>,
 }
@@ -232,6 +234,8 @@ pub enum Index {
     At(Word),
     All,
     AllJoined,
+    Keys,
+    KeysJoined,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -313,6 +317,35 @@ impl ArithExpr {
             height: Height(0),
         }
     }
+    pub(crate) fn place(place: Place) -> Self {
+        Self {
+            node: match place.subscript {
+                Some(subscript) => ArithNode::Item {
+                    name: place.name,
+                    subscript,
+                },
+                None => ArithNode::Variable(place.name),
+            },
+            height: Height(0),
+        }
+    }
+    pub(crate) fn assign(
+        place: Place,
+        operator: Option<ArithBinaryOp>,
+        value: Self,
+        yields: Yields,
+    ) -> Result<Self, ArithTooDeep> {
+        let height = value.height.next()?;
+        Ok(Self {
+            node: ArithNode::Assign {
+                place,
+                operator,
+                value: Box::new(value),
+                yields,
+            },
+            height,
+        })
+    }
     pub(crate) fn unary(op: ArithUnaryOp, operand: Self) -> Result<Self, ArithTooDeep> {
         let height = operand.height.next()?;
         Ok(Self {
@@ -346,11 +379,33 @@ pub(crate) enum ArithNode {
     Integer(i64),
     Float(f64),
     Variable(String),
+    Item {
+        name: String,
+        subscript: Word,
+    },
+    Assign {
+        place: Place,
+        operator: Option<ArithBinaryOp>,
+        value: Box<ArithExpr>,
+        yields: Yields,
+    },
     Unary(ArithUnaryOp, Box<ArithExpr>),
     Binary(ArithBinaryOp, Box<ArithExpr>, Box<ArithExpr>),
 }
 
 impl Eq for ArithExpr {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Place {
+    pub(crate) name: String,
+    pub(crate) subscript: Option<Word>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Yields {
+    Before,
+    After,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArithUnaryOp {
