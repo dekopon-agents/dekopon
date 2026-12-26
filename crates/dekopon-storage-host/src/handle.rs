@@ -421,10 +421,6 @@ impl StorageHandle {
                         .entries
                         .checked_add(1)
                         .ok_or(StorageHostError::Arithmetic)?;
-                    usage.files = usage
-                        .files
-                        .checked_add(1)
-                        .ok_or(StorageHostError::Arithmetic)?;
                     usage.bytes = usage
                         .bytes
                         .checked_add(ENTRY_CHARGE)
@@ -434,10 +430,6 @@ impl StorageHandle {
                 (Some(length), None) => {
                     usage.entries = usage
                         .entries
-                        .checked_sub(1)
-                        .ok_or(StorageHostError::Arithmetic)?;
-                    usage.files = usage
-                        .files
                         .checked_sub(1)
                         .ok_or(StorageHostError::Arithmetic)?;
                     usage.bytes = usage

@@ -686,11 +686,6 @@ impl StorageHost {
         }
         Ok(())
     }
-
-    #[must_use]
-    pub fn limits(&self) -> &StorageLimits {
-        &self.inner.limits
-    }
 }
 
 pub fn resolve_storage_root_path(path: &Path) -> Result<PathBuf, StorageHostError> {
