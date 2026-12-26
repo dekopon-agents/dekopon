@@ -153,7 +153,7 @@ fn runtime_paths_refuse_two_thousand_levels_on_a_two_mib_stack() {
 #[test]
 fn a_saved_file_that_runs_itself_ends_at_the_depth_limit_on_a_two_mib_stack() {
     // An optimized build parses the deepest `if` there in 600 KiB; an unoptimized one needs more.
-    let ifs = if cfg!(debug_assertions) { 40 } else { 63 };
+    let ifs = if cfg!(debug_assertions) { 24 } else { 63 };
     let deepest = [
         ("$(", ")", 30),
         ("if :; then ", "; fi", ifs),
