@@ -1410,7 +1410,7 @@ pub enum TransportError {
     SessionStartLimit { resets_in: Duration },
     #[error("Discord REST rate limit is still active")]
     RestCooldown,
-    #[error("Slack asked for a pause that is still running, so the call was not sent")]
+    #[error("The chat service asked for a pause that is still running, so the call was not sent")]
     ProgressCooldown,
     #[error("chat service refused a reply (HTTP {status}, service code {service_code:?})")]
     ReplyRefused {

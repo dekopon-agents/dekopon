@@ -1467,12 +1467,8 @@ impl TypingLease for DiscordDriver {
 
     async fn renew(&self, target: &LivenessTarget) -> Result<(), TransportError> {
         let (channel_id, _, _) = discord_coordinates(target)?;
-        let route = Route::new(Call::Typing, channel_id);
-        if self.rest_cooldown(&route).is_some() {
-            return Ok(());
-        }
         self.liveness_empty(
-            &route,
+            &Route::new(Call::Typing, channel_id),
             self.http.post(format!(
                 "{}/api/v{API_VERSION}/channels/{channel_id}/typing",
                 self.endpoint
@@ -1781,9 +1777,7 @@ impl DiscordDriver {
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, TransportError> {
         if self.rest_cooldown(route).is_some() {
-            return Err(TransportError::Service {
-                code: "liveness-cooldown".into(),
-            });
+            return Err(TransportError::ProgressCooldown);
         }
         let response = request
             .header("authorization", format!("Bot {}", self.token.expose()))
@@ -2645,7 +2639,9 @@ mod unit_tests {
         percent_encoded, split_message,
     };
     use crate::{
-        config::{IndicatorSurface, LivenessMode, LivenessSettings, ResolvedLiveness},
+        config::{
+            IndicatorSurface, LivenessMode, LivenessSettings, ResolvedLiveness, WorkingReaction,
+        },
         progress::{
             Footer, KeepAlive, ProgressDetail, ProgressInputs, ProgressPolicy, ProgressText,
             Templates, Terminal, Visibility,
@@ -3013,6 +3009,14 @@ mod unit_tests {
             cancel_button: true,
             ..LivenessSettings::default()
         };
+        start_progress(driver, cancellation, settings)
+    }
+
+    fn start_progress(
+        driver: Arc<DiscordDriver>,
+        cancellation: SessionCancellation,
+        settings: LivenessSettings,
+    ) -> (ProgressPolicy, Arc<crate::progress::ProgressAdapter>) {
         let (policy, sink) = ProgressPolicy::start(ProgressInputs {
             driver,
             target: Some(target()),
@@ -3041,6 +3045,131 @@ mod unit_tests {
             max_steps: 8,
         });
         (policy, sink)
+    }
+
+    fn message_only() -> LivenessSettings {
+        LivenessSettings {
+            mode: LivenessMode::Native,
+            typing: IndicatorSurface::Off,
+            working: WorkingReaction::Off,
+            stream: false,
+            ..LivenessSettings::default()
+        }
+    }
+
+    async fn tool_started(word: &str) -> ProgressEvent {
+        crate::progress::producer_events("checking", None, Some(word))
+            .await
+            .into_iter()
+            .find(|event| matches!(event, ProgressEvent::ToolStarted { .. }))
+            .expect("the call starts")
+    }
+
+    #[tokio::test]
+    async fn updates_held_back_by_a_rate_limit_are_skipped_and_the_next_one_is_sent() {
+        let (held, newest) = (tool_started("probe").await, tool_started("search").await);
+        let capture = CaptureLayer::workspace();
+        let _subscriber = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        let posted = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&posted);
+        let (endpoint, server) = loopback_observed(
+            vec![
+                (429, json!({"retry_after":1}).to_string()),
+                (200, json!({"id":"555","channel_id":"100"}).to_string()),
+                (200, "{}".into()),
+            ],
+            move |request| {
+                if request.body["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("search"))
+                {
+                    notify.notify_one();
+                }
+            },
+        );
+        let driver = Arc::new(driver(&endpoint));
+        let turn = tracing::info_span!("turn", progress.cooldown_skips = tracing::field::Empty);
+        let (mut policy, sink) = turn.in_scope(|| {
+            start_progress(
+                Arc::clone(&driver),
+                SessionCancellation::new(),
+                message_only(),
+            )
+        });
+        for _ in 0..4 {
+            sink.emit(held.clone());
+        }
+        let post = Route::new(Call::Post, "100");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while driver.rest_cooldown(&post).is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            while let Some(wait) = driver.rest_cooldown(&post) {
+                tokio::time::sleep(wait).await;
+            }
+            sink.emit(newest);
+            posted.notified().await;
+        })
+        .await
+        .expect("the update after the wait is sent");
+        let answer = Terminal::Answered(OutboundReply::text("answer"));
+        assert!(policy.terminal(answer).await.accepted());
+        let requests = server.await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| &*request.method)
+                .collect::<Vec<_>>(),
+            ["POST", "POST", "PATCH"]
+        );
+        assert_eq!(requests[2].body["content"], "answer");
+        let skips: Vec<_> = capture
+            .records()
+            .iter()
+            .filter_map(|record| record.field("progress.cooldown_skips").map(str::to_owned))
+            .collect();
+        assert_eq!(skips, ["3"]);
+    }
+
+    #[tokio::test]
+    async fn two_refusals_end_the_progress_of_the_turn() {
+        let started = tool_started("probe").await;
+        let refused = json!({"code":50013}).to_string();
+        let (asked, mut asks) = tokio::sync::mpsc::unbounded_channel();
+        let (endpoint, server) = loopback_observed(
+            vec![
+                (403, refused.clone()),
+                (403, refused),
+                (200, json!({"id":"555","channel_id":"100"}).to_string()),
+            ],
+            move |_| asked.send(()).unwrap(),
+        );
+        let (mut policy, sink) = start_progress(
+            Arc::new(driver(&endpoint)),
+            SessionCancellation::new(),
+            message_only(),
+        );
+        for _ in 0..3 {
+            sink.emit(started.clone());
+        }
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(5), asks.recv())
+                .await
+                .unwrap();
+        }
+        let third = tokio::time::timeout(Duration::from_millis(200), asks.recv()).await;
+        assert!(third.is_err(), "progress has ended, so nothing is sent");
+        let answer = Terminal::Answered(OutboundReply::text("answer"));
+        assert!(policy.terminal(answer).await.accepted());
+        let requests = server.await.unwrap();
+        assert!(
+            requests[..2]
+                .iter()
+                .all(|request| request.body["content"].as_str().unwrap().contains("probe"))
+        );
+        assert_eq!(requests[2].body["content"], "answer");
     }
 
     fn model_text(fragment: &str) -> dekopon_model::ModelText {
@@ -3370,7 +3499,8 @@ mod unit_tests {
             .finalize(&progress_message(), &OutboundReply::text("answer"))
             .await;
         assert!(
-            matches!(edit, Err(TransportError::Service { code }) if code == "liveness-cooldown")
+            matches!(edit, Err(TransportError::ProgressCooldown)),
+            "{edit:?}"
         );
         let lookup = driver.channel_shape("500", "dev");
         let held = tokio::time::timeout(Duration::from_millis(100), lookup).await;
@@ -3432,21 +3562,33 @@ mod unit_tests {
             let progress = driver.progress().unwrap();
             assert!(lookup(Call::FetchChannel, "channels/100").await.is_err());
             assert!(lookup(Call::FetchRoles, "guilds/100/roles").await.is_err());
-            assert!(driver.set(&target, true).await.is_err());
-            assert!(driver.set(&target, false).await.is_err());
-            assert!(progress.finalize(&message, &text).await.is_err());
-            assert!(progress.delete(&message).await.is_err());
             assert!(driver.create_message("100", &json!({})).await.is_err());
-            driver.renew(&target).await
+            [
+                driver.set(&target, true).await,
+                driver.set(&target, false).await,
+                progress.finalize(&message, &text).await,
+                progress.delete(&message).await,
+                driver.renew(&target).await,
+            ]
         };
-        assert!(round().await.is_err());
+        for limited in round().await {
+            assert!(
+                matches!(&limited, Err(TransportError::Service { code }) if code == "http-429"),
+                "{limited:?}"
+            );
+        }
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 8);
-        assert!(round().await.is_ok(), "a held typing mark is skipped");
-        assert!(driver.seen(&target).await.is_err());
         let live = driver
             .post_liveness_message(&target, json!({}), false, LinkPreviews::Default)
-            .await;
-        assert!(live.is_err());
+            .await
+            .map(|_| ());
+        let held = round().await;
+        for held in held.into_iter().chain([driver.seen(&target).await, live]) {
+            assert!(
+                matches!(held, Err(TransportError::ProgressCooldown)),
+                "{held:?}"
+            );
+        }
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 8);
         server.abort();
     }
