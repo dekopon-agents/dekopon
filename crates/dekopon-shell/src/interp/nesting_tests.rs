@@ -120,7 +120,7 @@ fn runtime_paths_preserve_their_measured_ceilings() {
         );
         assert_eq!(
             evaluator.output.render(),
-            "dekopon-shell: function calls, `$( )` substitutions, `${ }` expansions and compound commands (`if`, `for`, `while`, `case`, `{ }`, `[[ ]]`) nested deeper than 32 levels while running; replace recursion with a loop, or move inner results into variables first"
+            "dekopon-shell: function calls, `$( )` substitutions, `${ }` expansions, `$(( ))` sums and compound commands (`if`, `for`, `while`, `case`, `{ }`, `[[ ]]`) nested deeper than 32 levels while running; replace recursion with a loop, or move inner results into variables first"
         );
     }
 }

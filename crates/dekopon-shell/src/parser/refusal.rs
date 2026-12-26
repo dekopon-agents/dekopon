@@ -173,12 +173,11 @@ pub(crate) enum Refusal {
     ExpectedCaseClauseEnd,
     ExpectedTestGroupClose,
     ArithmeticPower,
-    ArithmeticIncrement,
-    ArithmeticDecrement,
-    ArithmeticCompoundAssignment,
     ArithmeticBitwise,
     ArithmeticTernary,
-    ArithmeticAssignment,
+    ArithmeticTarget {
+        symbol: &'static str,
+    },
     ArithmeticComma,
 }
 
@@ -217,7 +216,7 @@ impl std::fmt::Display for Refusal {
             Self::ListToElement => formatter.write_str("cannot assign list to array member: `name[index]=( ... )` puts a list in one element; assign the list to the array, as in `name=( ... )`, or one word to the element"),
             Self::ArrayBeforeCommand => formatter.write_str("array assignments `name=( ... )` and `name[index]=value` cannot come before a command; assign the array on its own line first"),
             Self::UnclosedList { name, found } => write!(formatter, "expected `)` to close the array list `{name}=( ... )`, found {found}; a list holds only words and `[subscript]=value` items"),
-            Self::ArithmeticCommand => formatter.write_str("the arithmetic command `(( ... ))` is not supported; use the arithmetic expansion `x=$(( ... ))`, or `[ ... ]` to test a value"),
+            Self::ArithmeticCommand => formatter.write_str("`(( ... ))` is a command of its own: put it where a command starts, as in `(( n++ ))`; for its value inside a command write `$(( ... ))`"),
             Self::Subshell => formatter.write_str("subshells `( ... )` are not supported: this shell forks no processes; use a function instead"),
             Self::MultipleHereDocuments => formatter.write_str("a command accepts at most one here-document"),
             Self::ProcessSubstitution => formatter.write_str("process substitution `<( ... )` is not supported: this shell forks no processes and has no file descriptors"),
@@ -230,7 +229,7 @@ impl std::fmt::Display for Refusal {
             Self::InvalidArithmeticLiteral { literal } => write!(formatter, "invalid arithmetic literal {literal:?}"),
             Self::ArithmeticLiteralOutOfRange { literal } => write!(formatter, "arithmetic literal {literal:?} is out of range"),
             Self::ExpectedArithmeticVariable => formatter.write_str("expected a variable name after `$` in an arithmetic expansion"),
-            Self::BracedArithmeticVariable => formatter.write_str("`${name}` is not supported inside an arithmetic expansion; write `$name` or `name`"),
+            Self::BracedArithmeticVariable => formatter.write_str("`${name}` is not supported inside an arithmetic expansion; write `name`, or `n[key]` for one item. One that isn't there counts as 0"),
             Self::ArithmeticCharacter { character } => write!(formatter, "unsupported character {character:?} in an arithmetic expansion"),
             Self::EmptyArithmetic => formatter.write_str("empty arithmetic expansion"),
             Self::TrailingArithmeticTokens => formatter.write_str("trailing tokens in an arithmetic expansion"),
@@ -243,12 +242,9 @@ impl std::fmt::Display for Refusal {
             Self::ExpectedCaseClauseEnd => formatter.write_str("expected `;;` to end a `case` clause"),
             Self::ExpectedTestGroupClose => formatter.write_str("expected `)` to close a group inside `[[ ... ]]`"),
             Self::ArithmeticPower => formatter.write_str("`**` is not supported; multiply repeatedly, or use `jq pow`"),
-            Self::ArithmeticIncrement => formatter.write_str("`++` is not supported; write `i=$(( i + 1 ))`"),
-            Self::ArithmeticDecrement => formatter.write_str("`--` is not supported; write `i=$(( i - 1 ))`"),
-            Self::ArithmeticCompoundAssignment => formatter.write_str("compound assignment is not supported inside `$(( ... ))`; write `name=$(( name + 1 ))`"),
             Self::ArithmeticBitwise => formatter.write_str("bitwise operators are not supported; this arithmetic is numeric only, so use `jq` for bit manipulation"),
             Self::ArithmeticTernary => formatter.write_str("the ternary `? :` is not supported; use `if`/`else`"),
-            Self::ArithmeticAssignment => formatter.write_str("assignment inside `$(( ... ))` is not supported; assign the expansion instead, as `name=$(( ... ))`"),
+            Self::ArithmeticTarget { symbol } => write!(formatter, "`{symbol}` changes a variable, so it goes beside a name without `$`: write `x{symbol}{}` or `n[key]{symbol}{}`", if symbol.ends_with('=') { "1" } else { "" }, if symbol.ends_with('=') { "1" } else { "" }),
             Self::ArithmeticComma => formatter.write_str("the comma operator is not supported; write one expansion per value"),
         }
     }

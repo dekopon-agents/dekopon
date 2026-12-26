@@ -675,7 +675,7 @@ mod tests {
         );
         assert_eq!(
             run("[ --help").output,
-            "[: ! -z -n = == != < > -eq -ne -lt -le -gt -ge"
+            "[: ! -z -n -v = == != < > -eq -ne -lt -le -gt -ge"
         );
     }
 
@@ -751,7 +751,6 @@ pub(crate) enum RejectedCommand {
     Trap,
     Fg,
     Bg,
-    Declare,
     Export,
 }
 impl RejectedCommand {
@@ -764,7 +763,6 @@ impl RejectedCommand {
             "trap" => Some(Self::Trap),
             "fg" => Some(Self::Fg),
             "bg" => Some(Self::Bg),
-            "declare" => Some(Self::Declare),
             "export" => Some(Self::Export),
             _ => None,
         }
@@ -779,7 +777,6 @@ impl RejectedCommand {
             Self::Trap => "trap",
             Self::Fg => "fg",
             Self::Bg => "bg",
-            Self::Declare => "declare",
             Self::Export => "export",
         }
     }
@@ -798,9 +795,6 @@ impl RejectedCommand {
             Self::Bg => {
                 "`bg` is excluded: jobs run detached and report when they finish; use `wait %N`"
             }
-            Self::Declare => {
-                "`declare` is excluded: make an array with `a=(x y)`; there are no maps, so keep JSON text in a variable and read a field with `echo \"$m\" | jq -r .key`"
-            }
             Self::Export => "`export` is excluded: there is no process environment to export into",
         }
     }
@@ -813,7 +807,6 @@ impl RejectedCommand {
         Self::Trap,
         Self::Fg,
         Self::Bg,
-        Self::Declare,
         Self::Export,
     ];
 }
@@ -861,6 +854,7 @@ mod resolution_tests;
 pub(crate) enum ControlWord {
     Break,
     Continue,
+    Declare,
     Exit,
     Local,
     Read,
@@ -875,6 +869,7 @@ impl ControlWord {
         match word {
             "break" => Some(Self::Break),
             "continue" => Some(Self::Continue),
+            "declare" => Some(Self::Declare),
             "exit" => Some(Self::Exit),
             "local" => Some(Self::Local),
             "read" => Some(Self::Read),
@@ -890,6 +885,7 @@ impl ControlWord {
         match self {
             Self::Break => "break",
             Self::Continue => "continue",
+            Self::Declare => "declare",
             Self::Exit => "exit",
             Self::Local => "local",
             Self::Read => "read",
@@ -904,6 +900,7 @@ impl ControlWord {
     pub(crate) const ALL: &[Self] = &[
         Self::Break,
         Self::Continue,
+        Self::Declare,
         Self::Exit,
         Self::Local,
         Self::Read,
