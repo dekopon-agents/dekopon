@@ -712,6 +712,16 @@ fn github_stand_in(head: &'static str) -> LoopbackServer {
             serde_json::json!({ "total_count": 0, "workflow_runs": [] })
         } else if target.ends_with("/reviews") {
             serde_json::json!({ "id": 1, "state": "COMMENTED", "commit_id": head })
+        } else if target.contains("/files") {
+            let patch = "+".repeat(4_000);
+            (0..100)
+                .map(|index| {
+                    serde_json::json!({
+                        "filename": format!("src/{index}.rs"), "status": "modified",
+                        "additions": 1, "deletions": 0, "patch": patch,
+                    })
+                })
+                .collect()
         } else {
             serde_json::json!({
                 "number": 7, "title": "Add a flag", "body": "", "state": "open", "draft": false,
@@ -779,7 +789,7 @@ async fn the_chart_sample_works_in_its_own_organization_and_is_refused_in_anothe
     let read = format!("repo read-file README.md --ref {HEAD}");
     let comment = format!("pr review 7 --comment --body Summary --match-head-commit {HEAD}");
     let checks: [&str; 4] = [PULL, &check_runs, &statuses, &runs];
-    let commands: [(&str, &str, &[&str]); 5] = [
+    let commands: [(&str, &str, &[&str]); 6] = [
         (
             "gh.pull-request.comment",
             &comment,
@@ -787,6 +797,11 @@ async fn the_chart_sample_works_in_its_own_organization_and_is_refused_in_anothe
         ),
         ("gh.content.read", &read, &[&file]),
         ("gh.pull-request.read", "pr view 7", &[PULL]),
+        (
+            "gh.pull-request.read",
+            "pr view 7 --json title,files",
+            &[PULL, "GET pulls/7/files?per_page=100"],
+        ),
         ("gh.pull-request.diff", "pr diff 7", &[PULL]),
         ("gh.pull-request.status", "pr checks 7", &checks),
     ];
