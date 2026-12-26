@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use crate::{
     asset::{AssetSourceRef, PendingAsset, UNNAMED_FILE},
     journal::FollowMarker,
+    session::Invites,
     store::{Change, ConversationKey, DurableStore, FollowRow, StoreFailed},
     transport::{InboundMessage, MessageId},
 };
@@ -142,6 +143,7 @@ pub(crate) enum FollowError {
     Leaving,
     Absent,
     Clock,
+    Stopped,
 }
 
 impl FollowError {
@@ -152,6 +154,7 @@ impl FollowError {
             Self::Leaving => "leaving",
             Self::Absent => "absent",
             Self::Clock => "clock",
+            Self::Stopped => "stopped",
         }
     }
 }
@@ -186,9 +189,13 @@ pub(crate) struct FollowTable {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Inviter {
-    Agent { expected: Option<u64> },
-    // A stop ends the follow unless it came before the tag.
-    Answer { tagged_at: tokio::time::Instant },
+    Agent {
+        expected: Option<u64>,
+        asked_at: Option<tokio::time::Instant>,
+    },
+    Answer {
+        tagged_at: tokio::time::Instant,
+    },
 }
 
 impl Inviter {
@@ -197,6 +204,25 @@ impl Inviter {
             Self::Agent { .. } => None,
             Self::Answer { .. } => Some("answer"),
         }
+    }
+
+    // A stop ends the follow unless it came before this.
+    const fn since(self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Agent { asked_at, .. } => asked_at,
+            Self::Answer { tagged_at } => Some(tagged_at),
+        }
+    }
+
+    pub(crate) fn refused(self, route: usize, error: FollowError) {
+        dekopon_core::warn_event!(
+            audit.event = "gateway.follow",
+            operation = "refused",
+            cause = self.cause(),
+            route,
+            reason = error.label(),
+            "gateway.follow"
+        );
     }
 }
 
@@ -424,14 +450,7 @@ impl FollowTable {
                 route,
                 "gateway.follow"
             ),
-            Err(error) => dekopon_core::warn_event!(
-                audit.event = "gateway.follow",
-                operation = "refused",
-                cause = by.cause(),
-                route,
-                reason = error.label(),
-                "gateway.follow"
-            ),
+            Err(error) => by.refused(route, *error),
         }
         invited
     }
@@ -446,7 +465,7 @@ impl FollowTable {
     ) -> Result<PendingFollow, FollowError> {
         let mut marked = self.mark(now, home)?;
         let expected = match by {
-            Inviter::Agent { expected } => expected,
+            Inviter::Agent { expected, .. } => expected,
             Inviter::Answer { .. } => None,
         };
         let leaving = self.leaving.lock();
@@ -482,9 +501,8 @@ impl FollowTable {
         if let Some(active) = resident.get(key) {
             marked.continues(active);
         }
-        match by {
-            Inviter::Agent { .. } => {}
-            Inviter::Answer { tagged_at } => marked.since = marked.since.min(tagged_at),
+        if let Some(since) = by.since() {
+            marked.since = marked.since.min(since);
         }
         resident.insert(key.to_owned(), marked.clone());
         Ok(PendingFollow {
@@ -674,6 +692,7 @@ pub(crate) struct FollowInvoker<I> {
     admission: Option<u64>,
     leave: Arc<Mutex<Option<LeaveTarget>>>,
     pending: PendingFollows,
+    turn: Option<Invites>,
 }
 
 impl<I> FollowInvoker<I> {
@@ -687,7 +706,13 @@ impl<I> FollowInvoker<I> {
             admission: None,
             leave: Arc::new(Mutex::new("follow.leave", None)),
             pending: Arc::new(Mutex::new("follow.pending", Vec::new())),
+            turn: None,
         }
+    }
+
+    pub(crate) fn in_turn(mut self, turn: Invites) -> Self {
+        self.turn = Some(turn);
+        self
     }
 
     pub(crate) fn with_admission(mut self, invitation: Option<u64>) -> Self {
@@ -862,14 +887,32 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
             )
             && let Some((table, key, home, route)) = &self.ticket
         {
-            let by = Inviter::Agent {
-                expected: target.invitation().or(self.admission),
+            let expected = target.invitation().or(self.admission);
+            let invite = |asked_at| {
+                let by = Inviter::Agent { expected, asked_at };
+                table.invite(key, home.clone(), *route, by)
             };
-            match table.invite(key, home.clone(), *route, by) {
+            let invited = match &self.turn {
+                Some(turn) => turn.stay(*route, invite),
+                None => invite(None),
+            };
+            match invited {
                 Ok(pending) => self.pending.lock().push(pending),
-                Err(_) => {
+                Err(error) => {
+                    let error = match error {
+                        FollowError::Stopped => {
+                            "not following this chat: after this request somebody here said stop \
+                             or mute, or gave a thumbs-down. The next message that mentions you \
+                             can start a follow again."
+                        }
+                        FollowError::Store
+                        | FollowError::Full
+                        | FollowError::Leaving
+                        | FollowError::Absent
+                        | FollowError::Clock => "follow marker was not persisted",
+                    };
                     return CapabilityCallResult::Failed {
-                        error: "follow marker was not persisted".to_owned(),
+                        error: error.to_owned(),
                         detail: None,
                     };
                 }
@@ -887,8 +930,17 @@ impl FollowTable {
         home: FollowHome,
         now: SystemTime,
     ) -> Result<(), FollowError> {
-        self.stay(key, home, now, 0, Inviter::Agent { expected: None })?
-            .write();
+        self.stay(
+            key,
+            home,
+            now,
+            0,
+            Inviter::Agent {
+                expected: None,
+                asked_at: None,
+            },
+        )?
+        .write();
         Ok(())
     }
 
@@ -1701,7 +1753,16 @@ mod tests {
         let fresh = "f".repeat(64);
         let (capture, _guard) = crate::tests::capture_spans();
         let pending = table
-            .stay(&fresh, home(), now, 0, Inviter::Agent { expected: None })
+            .stay(
+                &fresh,
+                home(),
+                now,
+                0,
+                Inviter::Agent {
+                    expected: None,
+                    asked_at: None,
+                },
+            )
             .unwrap();
         let swept = capture.events_where(
             "dekopon_gatewayd",
@@ -1734,11 +1795,23 @@ mod tests {
                 home(),
                 now,
                 0,
-                Inviter::Agent { expected: None },
+                Inviter::Agent {
+                    expected: None,
+                    asked_at: None,
+                },
             )
             .unwrap();
         let second = table
-            .stay(&key, home(), now, 1, Inviter::Agent { expected: None })
+            .stay(
+                &key,
+                home(),
+                now,
+                1,
+                Inviter::Agent {
+                    expected: None,
+                    asked_at: None,
+                },
+            )
             .unwrap();
         second.write();
         first.write();
@@ -1777,7 +1850,10 @@ mod tests {
                     home(),
                     now,
                     0,
-                    Inviter::Agent { expected: None },
+                    Inviter::Agent {
+                        expected: None,
+                        asked_at: None,
+                    },
                 ))
                 .unwrap()
             });

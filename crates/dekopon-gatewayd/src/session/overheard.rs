@@ -2,7 +2,9 @@ use dekopon_agent::arrival::companion;
 use participants::DrainMode;
 
 use super::*;
-use crate::follow::{FollowTable, Overheard, PendingFollow, beside_its_files};
+use crate::follow::{
+    FollowError, FollowTable, Inviter, Overheard, PendingFollow, beside_its_files,
+};
 use crate::transport::InputRefusal;
 
 const QUIET: Duration = Duration::from_secs(30);
@@ -15,6 +17,14 @@ pub(crate) enum Due {
 }
 
 impl Due {
+    // Only where a line starts a turn at once is its sender told that it was too much.
+    fn refusal(self, message: &InboundMessage) -> Option<InputRefusal> {
+        match self {
+            Self::AtOnce => message.refusal(),
+            Self::WhenQuiet => None,
+        }
+    }
+
     fn of(message: &InboundMessage) -> Self {
         if message.is_slack_group_dm() || message.slack_room_text.is_some() {
             Self::AtOnce
@@ -143,8 +153,8 @@ impl FollowUp {
         self.receipts.finish(outcome);
     }
 
-    fn dropped(self, reason: &'static str) {
-        if self.undecided() {
+    fn dropped(self, reason: &'static str, undecided: bool) {
+        if undecided {
             self.message.receive_span.in_scope(|| {
                 tracing::debug!(
                     event = "gateway_message_ignored",
@@ -163,6 +173,17 @@ impl FollowUp {
             );
         });
         self.finish(MessageOutcome::Busy);
+    }
+}
+
+// A late preview is as quiet as the post it was withdrawn with.
+fn drop_lines(lines: Vec<FollowUp>, reason: &'static str) {
+    let mut undecided = false;
+    for line in lines {
+        if line.scope != JoinScope::WithPost {
+            undecided = line.undecided();
+        }
+        line.dropped(reason, undecided);
     }
 }
 
@@ -237,21 +258,40 @@ impl Mailbox {
 
     pub(super) fn drop_undecided(&mut self) {
         if !self.awaited() {
-            for line in self.withdraw(|_, entry| entry.undecided()) {
-                line.dropped("not-addressed");
-            }
+            drop_lines(self.withdraw(|_, entry| entry.undecided()), "not-addressed");
         }
     }
 
-    fn decide(&mut self, table: &FollowTable) {
+    fn decide(&mut self, table: &FollowTable) -> Vec<(InboundMessage, InputRefusal)> {
         let now = SystemTime::now();
+        let followed = |line: &FollowUp| {
+            let follow = line.route.follow_key(&line.message.conversation);
+            table.ticket(&follow, now).invitation()
+        };
+        let refused = self
+            .withdraw(|_, line| {
+                line.undecided()
+                    && Due::of(&line.message).refusal(&line.message).is_some()
+                    && followed(line).is_some()
+            })
+            .into_iter()
+            .filter(|line| line.scope != JoinScope::WithPost)
+            .filter_map(|line| {
+                let mut message = line.message;
+                let why = message.refusal()?;
+                if let MessageId::Untagged(id) = &mut message.message_id {
+                    message.message_id = MessageId::Native(std::mem::take(id));
+                }
+                Some((message, why))
+            })
+            .collect();
         let depth = self.requests().count() + 1;
         for line in self.line.iter_mut().filter(|queued| queued.undecided()) {
-            let follow = line.route.follow_key(&line.message.conversation);
-            if let Some(invitation) = table.ticket(&follow, now).invitation() {
+            if let Some(invitation) = followed(line) {
                 line.listen(invitation, depth);
             }
         }
+        refused
     }
 
     pub(super) fn quiet_until(
@@ -304,9 +344,7 @@ impl Mailbox {
             excess -= usize::from(goes);
             goes
         });
-        for line in oldest {
-            line.dropped("too-many");
-        }
+        drop_lines(oldest, "too-many");
     }
 
     pub(super) fn next_untagged_lead(
@@ -410,13 +448,6 @@ enum Step {
 }
 
 impl Floor {
-    fn decide(&mut self, key: &AdmissionKey, table: &FollowTable) {
-        if let Some(Holder::Session(mailbox)) = self.holders.get_mut(key) {
-            mailbox.decide(table);
-            self.line.changed.notify_one();
-        }
-    }
-
     pub(super) fn end_follow(&mut self, key: &str, invitation: u64) {
         for holder in self.holders.values_mut() {
             let Holder::Session(mailbox) = holder else {
@@ -535,10 +566,20 @@ impl SessionGate {
             .invitation()
             .filter(|_| !written_before)
         {
-            floor.decide(&key, table);
-            if let (Due::AtOnce, Some(why)) = (due, message.refusal()) {
+            if let Some(why) = due.refusal(&message) {
                 message.message_id = MessageId::Native(id);
                 return Hearing::Refused(Box::new(message), why);
+            }
+            // After a `follow stay` in mid-turn, what was said before it still waits for the turn's
+            // end, and a later line mustn't overtake it.
+            if let Some(Holder::Session(mailbox)) = floor.holders.get_mut(&key)
+                && mailbox
+                    .untagged_in(&message.conversation)
+                    .any(FollowUp::undecided)
+            {
+                message.message_id = MessageId::Untagged(id);
+                mailbox.keep_undecided(route, message, due);
+                return Hearing::Undecided;
             }
             listen(&mut message, id, invitation);
             let receipts = Dispositions::new(vec![message.receive_span.clone()]);
@@ -561,8 +602,30 @@ impl SessionGate {
         Hearing::Ignored
     }
 
-    pub(super) fn decide(&self, key: &AdmissionKey, table: &FollowTable) {
-        self.in_flight.lock().decide(key, table);
+    pub(super) fn decide(
+        &self,
+        key: &AdmissionKey,
+        table: &FollowTable,
+    ) -> Vec<(InboundMessage, InputRefusal)> {
+        let mut floor = self.in_flight.lock();
+        let Some(Holder::Session(mailbox)) = floor.holders.get_mut(key) else {
+            return Vec::new();
+        };
+        let refused = mailbox.decide(table);
+        floor.line.changed.notify_one();
+        refused
+    }
+
+    pub(crate) fn invites(
+        &self,
+        message: &InboundMessage,
+        cancellation: &SessionCancellation,
+    ) -> Invites {
+        Invites {
+            gate: self.clone(),
+            key: admission_key(message),
+            cancellation: cancellation.clone(),
+        }
     }
 
     // The stop takes this from the turns and the requests before it ends the follow, and the follow
@@ -598,7 +661,7 @@ impl SessionGate {
         };
         match mailbox.turn(cancellation)?.bid {
             Bid::Tag(tagged_at) => follow(tagged_at),
-            Bid::Request | Bid::Nothing => None,
+            Bid::Request(_) | Bid::Stopped | Bid::Nothing => None,
         }
     }
 
@@ -675,9 +738,10 @@ impl SessionGate {
                         && mailbox.gives_up_at(line) <= now
                 })
                 .collect();
-            for line in mailbox.withdraw(|index, _| gone.get(index) == Some(&true)) {
-                line.dropped("timed-out");
-            }
+            drop_lines(
+                mailbox.withdraw(|index, _| gone.get(index) == Some(&true)),
+                "timed-out",
+            );
         }
         if !late.is_empty() {
             floor.sweep();
@@ -694,6 +758,39 @@ impl SessionGate {
     ) -> Vec<Next<T>> {
         let mut floor = self.in_flight.lock();
         self.start_ready(&mut floor, (key, now), (None, None), resolve, withheld)
+    }
+}
+
+pub(crate) struct Invites {
+    gate: SessionGate,
+    key: AdmissionKey,
+    cancellation: SessionCancellation,
+}
+
+impl Invites {
+    // It holds the same lock as an answer's follow does, so a stop finds the right or the follow.
+    pub(crate) fn stay(
+        &self,
+        route: usize,
+        invite: impl FnOnce(Option<tokio::time::Instant>) -> Result<PendingFollow, FollowError>,
+    ) -> Result<PendingFollow, FollowError> {
+        let mut floor = self.gate.in_flight.lock();
+        let turn = match floor.holders.get_mut(&self.key) {
+            Some(Holder::Session(mailbox)) => mailbox.turn(&self.cancellation),
+            Some(Holder::Probe) | None => None,
+        };
+        let refusal = match turn.map(|turn| turn.bid) {
+            Some(Bid::Tag(asked_at) | Bid::Request(asked_at)) => return invite(Some(asked_at)),
+            Some(Bid::Nothing) => return invite(None),
+            Some(Bid::Stopped) => FollowError::Stopped,
+            None => FollowError::Absent,
+        };
+        let by = Inviter::Agent {
+            expected: None,
+            asked_at: None,
+        };
+        by.refused(route, refusal);
+        Err(refusal)
     }
 }
 

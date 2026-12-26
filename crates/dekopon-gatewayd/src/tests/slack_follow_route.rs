@@ -419,7 +419,8 @@ async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a
             result.expect("owned continuation session completes");
         }
         assert_eq!(models.requests(), usize::from(inherited));
-        assert_eq!(driver.replies().len(), usize::from(inherited));
+        let edited: &[&str] = if inherited { &["Edited."] } else { &[] };
+        assert_eq!(driver.replies(), edited, "{experience:?}");
     }
 }
 

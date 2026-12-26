@@ -86,7 +86,7 @@ mod learned;
 mod mail;
 pub(crate) use mail::MailRoom;
 mod overheard;
-pub(crate) use overheard::{Due, Hearing, join_followed_room, run_overheard};
+pub(crate) use overheard::{Due, Hearing, Invites, join_followed_room, run_overheard};
 mod participants;
 mod places;
 pub(crate) use places::Waiting;
@@ -795,27 +795,31 @@ impl Attendance {
     }
 }
 
-// A person's request keeps its chat's undecided lines waiting, and only the answer to a tag
-// starts a follow. A stop takes that from every tag before it.
+// A turn keeps the greatest of its requests' bids, so after a stop only a later tag gives it back
+// the right to start a follow.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Bid {
     Nothing,
-    Request,
+    Request(tokio::time::Instant),
+    Stopped,
     Tag(tokio::time::Instant),
 }
 
 impl Bid {
     fn of(message: &InboundMessage, stop: Option<crate::follow::LeaveCause>) -> Self {
+        if message.transport_kind != ChatTransportKind::Slack {
+            return Self::Nothing;
+        }
         match &message.message_id {
+            MessageId::Native(_) | MessageId::QuestionAnswer(_) if stop.is_some() => Self::Stopped,
             MessageId::Native(_)
-                if message.transport_kind == ChatTransportKind::Slack
-                    && message.addressed == Some(true)
-                    && message.trigger_instructions.is_none()
-                    && stop.is_none() =>
+                if message.addressed == Some(true) && message.trigger_instructions.is_none() =>
             {
                 Self::Tag(message.received_at)
             }
-            MessageId::Native(_) | MessageId::QuestionAnswer(_) => Self::Request,
+            MessageId::Native(_) | MessageId::QuestionAnswer(_) => {
+                Self::Request(message.received_at)
+            }
             MessageId::Github(_)
             | MessageId::Follow(..)
             | MessageId::Untagged(_)
@@ -827,8 +831,8 @@ impl Bid {
 
     fn stopped(&mut self, at: tokio::time::Instant) {
         *self = match *self {
-            Self::Tag(tagged) if tagged <= at => Self::Request,
-            Self::Tag(_) | Self::Request | Self::Nothing => *self,
+            Self::Tag(asked) | Self::Request(asked) if asked <= at => Self::Stopped,
+            Self::Tag(_) | Self::Request(_) | Self::Stopped | Self::Nothing => *self,
         };
     }
 }
@@ -3231,9 +3235,38 @@ async fn run_admitted(
     receipts.finish(outcome);
     crate::memory::generation::drain(runner, deferred).await;
     if let Some(table) = &runner.follow {
-        runner.gate.decide(&admission.lease.key, table);
+        for (line, why) in runner.gate.decide(&admission.lease.key, table) {
+            if let Some(permit) = refuse_input(&runner.gate, &line, why) {
+                answer_refused(driver, line, why, permit).await;
+            }
+        }
     }
     admission
+}
+
+pub(crate) fn refuse_input(
+    gate: &SessionGate,
+    message: &InboundMessage,
+    why: crate::transport::InputRefusal,
+) -> Option<Permit> {
+    message
+        .receive_span
+        .in_scope(|| crate::collection::record_received(message));
+    crate::collection::disposition(&message.receive_span, why.reason());
+    gate.refusal()
+}
+
+pub(crate) async fn answer_refused(
+    driver: &Arc<dyn ChatDriver>,
+    message: InboundMessage,
+    why: crate::transport::InputRefusal,
+    permit: Permit,
+) {
+    let _permit = permit;
+    let receipt = message.receive_span.clone();
+    answer_outside_session(driver, &message, why.reply())
+        .instrument(receipt)
+        .await;
 }
 
 struct Ended {
@@ -3315,6 +3348,7 @@ enum TakenSteer {
         arrived: Vec<u64>,
     },
     Untagged(overheard::RoomText),
+    Joined,
     Notice,
 }
 
@@ -3339,7 +3373,7 @@ struct SessionSteers {
     inventory: Arc<Mutex<asset::InventoryUsage>>,
     raw_texts: Mutex<Vec<TakenSteer>>,
     previews: Mutex<slack_history::Previews>,
-    room_posts: Mutex<Vec<String>>,
+    room_posts: Mutex<Vec<(String, String)>>,
     questions: Arc<TurnQuestions>,
     jobs: Arc<crate::jobs::Jobs>,
     listening: overheard::Listening,
@@ -3347,8 +3381,13 @@ struct SessionSteers {
 }
 
 impl SessionSteers {
-    fn others(&self) -> Vec<String> {
+    fn posts(&self) -> Vec<(String, String)> {
         self.room_posts.lock().clone()
+    }
+
+    fn others(&self) -> Vec<String> {
+        let posts = self.room_posts.lock();
+        posts.iter().map(|(id, _)| id.clone()).collect()
     }
 
     fn drain(&self, mode: participants::DrainMode) -> Taken {
@@ -3429,7 +3468,7 @@ impl SessionSteers {
                     handle,
                 } => {
                     if let Some(fact) = join {
-                        self.raw_texts.lock().push(TakenSteer::Notice);
+                        self.raw_texts.lock().push(TakenSteer::Joined);
                         shown.push(Shown::new(fact));
                     }
                     shown.push(self.stage_request(message, participant.as_ref(), handle));
@@ -3442,7 +3481,9 @@ impl SessionSteers {
                                 if room.with_preview {
                                     self.previews.lock().stage(&room.id);
                                 }
-                                self.room_posts.lock().push(room.id.clone());
+                                self.room_posts
+                                    .lock()
+                                    .push((room.id.clone(), room.text.clone()));
                                 TakenSteer::Untagged(room)
                             }
                             None => TakenSteer::Notice,
@@ -3547,11 +3588,12 @@ impl SessionSteers {
                 if room.preview_visible(&prompt) {
                     self.previews.lock().stage(id);
                 }
-                self.room_posts.lock().push(id.to_owned());
-                (
+                let post = (
                     id.to_owned(),
                     attributed_prompt(participant, room.authored()),
-                )
+                );
+                self.room_posts.lock().push(post.clone());
+                post
             });
         self.raw_texts.lock().push(TakenSteer::Person {
             by: steer.subject.name().clone(),
@@ -3574,7 +3616,7 @@ impl SessionSteers {
                     text.push_str("\n\n");
                     text.push_str(raw);
                 }
-                TakenSteer::Untagged(_) | TakenSteer::Notice => {}
+                TakenSteer::Untagged(_) | TakenSteer::Joined | TakenSteer::Notice => {}
             }
         }
         text
@@ -3586,7 +3628,7 @@ impl SessionSteers {
             .iter()
             .filter_map(|steer| match steer {
                 TakenSteer::Person { by, text, .. } => (by == person).then_some(text.as_str()),
-                TakenSteer::Untagged(_) | TakenSteer::Notice => None,
+                TakenSteer::Untagged(_) | TakenSteer::Joined | TakenSteer::Notice => None,
             })
             .collect::<Vec<_>>()
             .join("\n\n")
@@ -4642,7 +4684,7 @@ async fn session_turn(
     let room_posts = before
         .iter()
         .flatten()
-        .map(|room| room.id.clone())
+        .map(|room| (room.id.clone(), room.text.clone()))
         .collect();
     for room in before.iter().flatten() {
         if room.with_preview {
@@ -5095,7 +5137,8 @@ async fn session_turn(
             None
         },
     )
-    .with_admission(invitation.as_ref().map(|invitation| invitation.id));
+    .with_admission(invitation.as_ref().map(|invitation| invitation.id))
+    .in_turn(runner.gate.invites(message, &cancellation));
     let leave_request = invoker.leave_request();
     let pending_follows = invoker.pending_follows();
     let knobs = route.memory_knobs.clone();
@@ -5608,7 +5651,7 @@ async fn session_turn(
                         StoppedTurn {
                             by,
                             participant: participant.as_ref(),
-                            others: steers.others(),
+                            posts: steers.posts(),
                             seal_key: &seal_key,
                             deferred,
                             delivery: unposted_reminder(&progress),
@@ -5647,7 +5690,7 @@ async fn session_turn(
                     key: &key,
                     message,
                     participant: participant.as_ref(),
-                    others: &steers.others(),
+                    posts: &steers.posts(),
                 },
                 &mut deferred,
                 &slack_history::Previews::default(),
@@ -5756,6 +5799,7 @@ async fn session_turn(
                         .flatten()
                         .map(line)
                         .chain([(source.message_id.clone(), text)])
+                        .map(Some)
                         .collect();
                     previews.retain_authored(
                         &mut captured,
@@ -5776,6 +5820,24 @@ async fn session_turn(
                         ..source
                     }
                 });
+                if let Some((id, text)) =
+                    slack_history::opening_post(route, message, participant.as_ref(), deferred)
+                {
+                    let mut turn = captured.clone();
+                    // What preceded this post is a fact about its speaker's grants, not a post.
+                    let opening = std::iter::repeat_with(|| None)
+                        .take(preceding)
+                        .chain([Some((id, text))])
+                        .collect();
+                    previews.retain_authored(
+                        &mut turn,
+                        opening,
+                        capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
+                        &mut steers.raw_texts.lock(),
+                    );
+                    retain_completed_work(&mut turn, ToolReasoning::Drop);
+                    deferred.opening = Some(turn);
+                }
                 deferred.record = Some(PostReply {
                     key: journal_key.clone(),
                     granted,
@@ -5804,7 +5866,9 @@ async fn session_turn(
                         .chain([registered.arrived])
                         .chain(steers.raw_texts.lock().iter_mut().map(|steer| match steer {
                             TakenSteer::Person { arrived, .. } => std::mem::take(arrived),
-                            TakenSteer::Untagged(_) | TakenSteer::Notice => Vec::new(),
+                            TakenSteer::Untagged(_) | TakenSteer::Joined | TakenSteer::Notice => {
+                                Vec::new()
+                            }
                         }))
                         .collect(),
                     attachments: route
@@ -5831,7 +5895,7 @@ async fn session_turn(
             StoppedTurn {
                 by,
                 participant: participant.as_ref(),
-                others: steers.others(),
+                posts: steers.posts(),
                 seal_key: &seal_key,
                 deferred,
                 delivery: unposted_reminder(&progress),
@@ -6222,7 +6286,7 @@ async fn session_turn(
             key: &key,
             message,
             participant: participant.as_ref(),
-            others: &steers.others(),
+            posts: &steers.posts(),
         },
         &mut deferred,
         &previews,
@@ -6615,7 +6679,7 @@ async fn deliver_stop(
 struct StoppedTurn<'a> {
     by: CancelSource,
     participant: Option<&'a SessionParticipant>,
-    others: Vec<String>,
+    posts: Vec<(String, String)>,
     seal_key: &'a ConversationKey,
     deferred: Deferred,
     delivery: DeliveryDisposition,
@@ -6638,7 +6702,7 @@ async fn stopped(
     let StoppedTurn {
         by,
         participant,
-        others,
+        posts,
         seal_key,
         mut deferred,
         delivery,
@@ -6650,7 +6714,7 @@ async fn stopped(
             key,
             message,
             participant,
-            others: &others,
+            posts: &posts,
         },
         &mut deferred,
         &slack_history::Previews::default(),

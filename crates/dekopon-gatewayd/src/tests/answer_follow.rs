@@ -86,6 +86,13 @@ fn stays(turns: usize) -> Vec<ResponseEnvelope> {
     (0..turns).map(|_| listing(&[STAY])).collect()
 }
 
+fn stay_ran() -> [ResponseEnvelope; 2] {
+    [
+        invoked(STAY, json!({})),
+        ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+    ]
+}
+
 fn leaves() -> [ResponseEnvelope; 3] {
     [
         listing(&[STAY, LEAVE]),
@@ -110,6 +117,7 @@ struct Hold {
 struct RoomDriver {
     recording: RecordingDriver,
     hold: Mutex<Option<Hold>>,
+    refuses: std::sync::atomic::AtomicBool,
 }
 
 impl RoomDriver {
@@ -154,6 +162,9 @@ impl ChatDriver for RoomDriver {
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
         self.reach(Step::Reply).await;
+        if self.refuses.load(Ordering::SeqCst) {
+            return Err(TransportError::Response);
+        }
         ChatDriver::reply(&self.recording, target, reply).await
     }
 
@@ -560,10 +571,7 @@ async fn a_reply_posted_while_the_first_answer_is_written_is_heard_once_after_it
         let mut responses = stays(1);
         if stays_itself {
             script.insert(0, script_call("follow stay"));
-            responses.extend([
-                invoked(STAY, json!({})),
-                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
-            ]);
+            responses.extend(stay_ran());
         }
         // Carol's grant is looked up when the room's history needs to say who spoke.
         responses.extend(stays(2));
@@ -1085,12 +1093,8 @@ async fn a_full_table_lets_the_answer_out_follows_nothing_and_logs_why() {
 async fn a_later_tag_renews_the_gateways_follow_which_is_logged_apart_from_the_agents_own() {
     let place = Place::Private;
     let directory = temporary();
-    let mut responses = stays(1);
-    responses.extend([
-        listing(&[STAY]),
-        invoked(STAY, json!({})),
-        ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
-    ]);
+    let mut responses = stays(2);
+    responses.extend(stay_ran());
     let mut room = Room::open(
         directory.path(),
         vec![
@@ -1449,12 +1453,9 @@ async fn a_line_that_nobody_listens_to_is_not_logged_above_debug() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_preview_that_slack_adds_late_reaches_an_untagged_line_that_still_waits() {
-    let place = Place::Private;
-    let directory = temporary();
-    let models = InterruptibleModel::new([answer("409."), answer("As quoted.")]);
-    let mut unfurled = channel_message(BOB, SECOND, Some(ASKED), "see this");
+// Slack adds it to Bob's second post.
+fn late_preview(place: Place, text: &str) -> Value {
+    let mut unfurled = channel_message(BOB, SECOND, Some(ASKED), text);
     unfurled["attachments"] = json!([{
         "is_msg_unfurl": true,
         "from_url": "https://example.slack.com/archives/CORIGINAL/p1700000000000100",
@@ -1462,14 +1463,55 @@ async fn a_preview_that_slack_adds_late_reaches_an_untagged_line_that_still_wait
         "text": "QUOTED-412",
     }]);
     let (channel, kind) = place.channel();
-    let late = json!({"type": "message", "subtype": "message_changed", "channel": channel,
-        "channel_type": kind, "ts": THIRD, "message": unfurled});
+    events_envelope(
+        "late",
+        json!({"type": "message", "subtype": "message_changed", "channel": channel,
+            "channel_type": kind, "ts": THIRD, "message": unfurled}),
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_late_preview_goes_as_quietly_as_the_line_it_belongs_to() {
+    let place = Place::Private;
+    let directory = temporary();
     let mut room = Room::open(
         directory.path(),
         vec![
             place.tag(ALICE, ASKED),
             place.reply(BOB, SECOND, "see this"),
-            events_envelope("late", late),
+            late_preview(place, "see this"),
+        ],
+        stays(1),
+        ModelScript::scripted([None]),
+    )
+    .await;
+    let (failing, release) = room.driver.hold(Step::Reply);
+    room.hear().await;
+    reached(failing).await;
+    room.hear().await;
+    let TransportEvent::LateForward(late) = room.event().await else {
+        panic!("Slack added the preview");
+    };
+    assert!(room.runner.gate.enrich(late).is_ok());
+    let (capture, _guard) = capture_spans();
+    release.send(()).unwrap();
+    room.settle().await;
+    let named = |event| capture.events_where("dekopon_gatewayd", &[("event", event)]);
+    assert_eq!(named("gateway_message_ignored").len(), 2);
+    assert_eq!(named("gateway_untagged_line_dropped").len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_that_slack_adds_late_reaches_an_untagged_line_that_still_waits() {
+    let place = Place::Private;
+    let directory = temporary();
+    let models = InterruptibleModel::new([answer("409."), answer("As quoted.")]);
+    let mut room = Room::open(
+        directory.path(),
+        vec![
+            place.tag(ALICE, ASKED),
+            place.reply(BOB, SECOND, "see this"),
+            late_preview(place, "see this"),
         ],
         stays(2),
         Arc::clone(&models),
@@ -1491,4 +1533,498 @@ async fn a_preview_that_slack_adds_late_reaches_an_untagged_line_that_still_wait
         prompt.iter().any(|(_, said)| said.contains("QUOTED-412")),
         "{prompt:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_keeps_the_agent_of_the_running_turn_from_following_by_itself() {
+    for (place, said) in stops() {
+        let case = format!("{place:?} {said:?}");
+        let directory = temporary();
+        let mut responses = stays(1);
+        responses.extend(stay_ran());
+        responses.extend(stays(1));
+        let models =
+            InterruptibleModel::new([script_call("follow stay"), answer("409."), answer("410.")]);
+        let mut room = Room::open(
+            directory.path(),
+            vec![
+                place.tag(ALICE, ASKED),
+                said.in_chat(place, CAROL, SECOND),
+                place.reply(CAROL, THIRD, "lunch?"),
+                place.reply(BOB, FOURTH, "<@u0botbot> and 410?"),
+            ],
+            responses,
+            Arc::clone(&models),
+        )
+        .await;
+        let tag = room.hear().await;
+        models.wait_until_entered().await;
+        room.hear_a_stop().await;
+        models.release();
+        room.settle().await;
+        assert_eq!(room.replies(), ["409."], "{case}");
+        assert_eq!(room.ticket(&tag), FollowTicket::Absent, "{case}");
+        said_once(&models.prompt(1), "not following this chat", &case);
+        room.turn().await;
+        room.after_the_quiet_time().await;
+        assert_eq!(room.replies(), ["409."], "{case}: nobody listens");
+        room.turn().await;
+        assert!(room.follows(&tag), "{case}: a later tag invites again");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_keeps_the_agent_of_a_waiting_request_from_following_until_a_later_tag() {
+    for (place, said) in stops() {
+        let case = format!("{place:?} {said:?}");
+        let directory = temporary();
+        let mut responses = stays(2);
+        responses.extend(stay_ran());
+        responses.extend(stays(1));
+        responses.extend(stay_ran());
+        let models = ModelScript::new([
+            answer("409."),
+            script_call("follow stay"),
+            answer("412."),
+            script_call("follow stay"),
+            answer("410."),
+        ]);
+        let mut room = Room::open(
+            directory.path(),
+            vec![
+                place.tag(ALICE, ASKED),
+                place.reply(BOB, SECOND, "<@u0botbot> and 412?"),
+                said.in_chat(place, CAROL, THIRD),
+                place.reply(BOB, FOURTH, "<@u0botbot> and 410?"),
+            ],
+            responses,
+            Arc::clone(&models),
+        )
+        .await;
+        let (replying, release) = room.driver.hold(Step::Reply);
+        let tag = room.hear().await;
+        reached(replying).await;
+        room.hear().await;
+        room.hear_a_stop().await;
+        release.send(()).unwrap();
+        room.settle().await;
+        assert_eq!(room.replies(), ["409.", "412."], "{case}");
+        assert_eq!(room.ticket(&tag), FollowTicket::Absent, "{case}");
+        said_once(&models.prompt(2), "not following this chat", &case);
+        room.turn().await;
+        assert!(room.follows(&tag), "{case}");
+        let after = models.prompt(4);
+        assert!(
+            !after.last().unwrap().1.contains("not following this chat"),
+            "{case}: {after:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_was_said_before_the_agent_followed_ends_that_follow() {
+    for (place, said) in stops() {
+        let case = format!("{place:?} {said:?}");
+        let directory = temporary();
+        let mut responses = stays(1);
+        responses.extend(stay_ran());
+        let models = InterruptibleModel::new([script_call("follow stay"), answer("409.")]);
+        let mut room = Room::open(
+            directory.path(),
+            vec![place.tag(ALICE, ASKED), said.in_chat(place, CAROL, SECOND)],
+            responses,
+            Arc::clone(&models),
+        )
+        .await;
+        let (replying, release) = room.driver.hold(Step::Reply);
+        let tag = room.hear().await;
+        models.wait_until_entered().await;
+        let stop = room.event().await;
+        models.release();
+        reached(replying).await;
+        assert!(room.follows(&tag), "{case}: the agent followed");
+        room.deliver(stop);
+        assert!(!room.follows(&tag), "{case}");
+        release.send(()).unwrap();
+        room.settle().await;
+        assert_eq!(room.ticket(&tag), FollowTicket::Absent, "{case}");
+    }
+}
+
+struct StopsWhileItRuns(SessionGate, InboundMessage);
+
+impl dekopon_shell::CapabilityInvoker for StopsWhileItRuns {
+    fn granted(&self) -> Vec<String> {
+        vec![STAY.to_owned()]
+    }
+
+    fn invoke(
+        &self,
+        _: dekopon_shell::CommandProposal,
+        _: dekopon_shell::Streams,
+        _: &dekopon_process::TreeContext,
+    ) -> dekopon_shell::CapabilityCallResult {
+        let Self(gate, message) = self;
+        gate.stop_bids(
+            (&message.transport, message.transport_kind),
+            &message.conversation,
+            tokio::time::Instant::now(),
+        );
+        dekopon_shell::CapabilityCallResult::Succeeded
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_lands_while_follow_stay_runs_wins() {
+    use dekopon_shell::CapabilityInvoker as _;
+    let gate = SessionGate::new(1);
+    let tag = owned_slack_message("<@u0botbot> 409 or 412?", false);
+    let route = route(model_config());
+    let receipts = crate::collection::Dispositions::new(Vec::new());
+    let crate::session::Admit::Admitted(admission, tag, _receipts) =
+        gate.admit(&route, tag, receipts)
+    else {
+        panic!("the only place is free");
+    };
+    let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+    let key = route.follow_key(&tag.conversation);
+    let turn = gate.invites(&tag, &admission.cancellation());
+    let invoker = crate::follow::FollowInvoker::new(
+        StopsWhileItRuns(gate.clone(), tag),
+        Some((Arc::clone(&table), key.clone(), FollowHome::Memory, 0)),
+    )
+    .in_turn(turn);
+    let result = tokio::task::spawn_blocking(move || {
+        let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        invoker.invoke(
+            dekopon_shell::CommandProposal::new(STAY, json!({}), None),
+            dekopon_shell::Streams {
+                stdin: None,
+                stdout: std::os::fd::OwnedFd::from(stdout),
+            },
+            &dekopon_process::TreeContext::new(
+                dekopon_process::Limits::default(),
+                dekopon_process::CallBudget::new(2),
+                dekopon_test_support::shell_threads(),
+            ),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        dekopon_shell::CapabilityCallResult::Failed { .. }
+    ));
+    assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_said_before_the_agent_followed_stays_out_of_the_turn_it_waits_for() {
+    for place in PLACES {
+        let case = format!("{place:?}");
+        let directory = temporary();
+        let mut responses = stays(1);
+        responses.extend(stay_ran());
+        // The speakers' grants are looked up when the room's history needs to say who spoke.
+        responses.extend(stays(3));
+        let models = InterruptibleModel::at_request(
+            [
+                script_call("follow stay"),
+                answer("409."),
+                answer("409, with a body."),
+                answer("When a precondition failed."),
+            ],
+            2,
+        );
+        let mut room = Room::open(
+            directory.path(),
+            vec![
+                place.tag(ALICE, ASKED),
+                place.reply(CAROL, SECOND, "it was on the upload"),
+                place.reply(BOB, THIRD, "and when would you pick 412 instead?"),
+                place.reply(ALICE, FOURTH, "<@u0botbot> with a body?"),
+            ],
+            responses,
+            Arc::clone(&models),
+        )
+        .await;
+        let taken = room.take_every_place();
+        let tag = room.hear().await;
+        room.hear().await;
+        drop(taken);
+        models.wait_until_entered().await;
+        assert!(room.follows(&tag), "{case}: the agent followed");
+        room.hear().await;
+        assert_eq!(room.waiting(), 0, "{case}: they wait for the turn's end");
+        room.hear().await;
+        if models.interrupted.load(Ordering::SeqCst) == 0 {
+            models.release();
+        }
+        room.settle().await;
+        room.after_the_quiet_time().await;
+        // A request in a private thread that was just followed belongs to the room, so it waits for
+        // the next turn, and that turn hears the lines before it.
+        let last = match place {
+            Place::Public | Place::Group => "When a precondition failed.",
+            Place::Private => "409, with a body.",
+        };
+        assert_eq!(room.replies().last().unwrap(), last, "{case}");
+        let requests = models.requests();
+        for request in 0..requests - 1 {
+            let first = models.prompt(request);
+            assert!(
+                !first
+                    .iter()
+                    .any(|(_, said)| said.contains("the upload") || said.contains("pick 412")),
+                "{case}: {first:?}"
+            );
+        }
+        let next = models.prompt(requests - 1);
+        said_once(&next, "with a body?", &case);
+        let at = |text: &str| next.iter().position(|(_, said)| said.contains(text));
+        assert!(at("the upload").is_some(), "{case}: {next:?}");
+        assert!(at("the upload") < at("pick 412"), "{case}: {next:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_post_beside_the_asked_thread_starts_no_turn_before_the_answer_is_out() {
+    let place = Place::Group;
+    let directory = temporary();
+    let mut responses = stays(1);
+    responses.extend(stay_ran());
+    responses.extend(stays(3));
+    let models = InterruptibleModel::at_request(
+        [
+            script_call("follow stay"),
+            answer("409."),
+            answer("Noon."),
+            answer("Then 412."),
+        ],
+        2,
+    );
+    let mut room = Room::open(
+        directory.path(),
+        vec![
+            place.tag(ALICE, ASKED),
+            place.post(BOB, SECOND, None, "when is the release?"),
+            place.reply(CAROL, THIRD, "it was on the upload"),
+        ],
+        responses,
+        Arc::clone(&models),
+    )
+    .await;
+    room.runner.gate.resize(1);
+    let taken = room.take_every_place();
+    let tag = room.hear().await;
+    room.hear().await;
+    drop(taken);
+    models.wait_until_entered().await;
+    room.runner.gate.resize(4);
+    assert!(room.follows(&tag), "the agent followed");
+    room.hear().await;
+    let now = tokio::time::Instant::now();
+    assert!(
+        room.runner.gate.ready_untagged(now).is_empty(),
+        "the post waits for the answer"
+    );
+    models.release();
+    room.settle().await;
+    room.after_the_quiet_time().await;
+    let replies = room.replies();
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies[0], "409.");
+}
+
+fn in_space(listing: ResponseEnvelope) -> ResponseEnvelope {
+    listing.with_space(Some(vec![STAY.parse().unwrap()]))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_threads_history_opens_with_all_that_was_said_and_done_in_its_first_turn() {
+    for (corrector, stays_itself) in [(ALICE, false), (ALICE, true), (BOB, false), (BOB, true)] {
+        let case = format!("{corrector} corrects, the agent runs follow stay: {stays_itself}");
+        let place = Place::Private;
+        let directory = temporary();
+        let mut script = vec![
+            answer("Not yet."),
+            script_call("echo LOOKED-UP-$((400 + 10))"),
+            answer("410."),
+            answer("Because it is gone."),
+        ];
+        let mut responses = vec![in_space(listing(&[STAY]))];
+        if corrector != ALICE {
+            responses.push(in_space(listing(&[STAY])));
+        }
+        if stays_itself {
+            script.insert(2, script_call("follow stay"));
+            responses.extend(stay_ran());
+        }
+        responses.extend(stays(1));
+        let models = InterruptibleModel::new(script);
+        let mut room = Room::open(
+            directory.path(),
+            vec![
+                place.tag(ALICE, ASKED),
+                place.reply(corrector, SECOND, "<@u0botbot> CORRECTION I meant 410"),
+                place.reply(CAROL, THIRD, "why that one?"),
+            ],
+            responses,
+            Arc::clone(&models),
+        )
+        .await;
+        room.hear().await;
+        models.wait_until_entered().await;
+        room.hear().await;
+        if models.interrupted.load(Ordering::SeqCst) == 0 {
+            models.release();
+        }
+        room.settle().await;
+        assert_eq!(room.replies(), ["410."], "{case}");
+        room.turn().await;
+        assert_eq!(room.replies(), ["410.", "Because it is gone."], "{case}");
+        let prompt = models.prompt(models.requests() - 1);
+        for text in [
+            "409 or 412 here?",
+            "CORRECTION I meant 410",
+            "LOOKED-UP-410",
+            "why that one?",
+        ] {
+            said_once(&prompt, text, &case);
+        }
+        assert!(
+            !prompt
+                .iter()
+                .any(|(_, said)| said.contains("participant joined")),
+            "{case}: {prompt:?}"
+        );
+        assert_eq!(
+            shared_history(directory.path()),
+            [
+                (ASKED.to_owned(), vec![SECOND.to_owned()]),
+                (THIRD.to_owned(), Vec::new()),
+            ],
+            "{case}"
+        );
+    }
+}
+
+struct FailsToBind {
+    models: Arc<ModelScript>,
+    at: AtomicUsize,
+}
+
+impl ModelFactory for FailsToBind {
+    fn build_bound(
+        &self,
+        model: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SharedModel, SessionError> {
+        if self.at.fetch_sub(1, Ordering::SeqCst) == 0 {
+            return Err(SessionError::Model(InferenceError::Cancelled));
+        }
+        self.models.build_bound(model, runtime, cancel)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_turn_that_never_reached_a_model_keeps_what_it_had_heard() {
+    let place = Place::Group;
+    let directory = temporary();
+    let models = ModelScript::new([answer("409."), answer("As Carol said.")]);
+    let mut room = Room::open(
+        directory.path(),
+        vec![
+            place.tag(ALICE, ASKED),
+            place.reply(CAROL, SECOND, "it was on the upload"),
+            place.reply(BOB, THIRD, "so which one?"),
+            place.reply(ALICE, FOURTH, "anybody?"),
+        ],
+        stays(5),
+        FailsToBind {
+            models: Arc::clone(&models),
+            at: AtomicUsize::new(1),
+        },
+    )
+    .await;
+    room.turn().await;
+    let taken = room.take_every_place();
+    room.hear().await;
+    room.hear().await;
+    drop(taken);
+    room.after_the_quiet_time().await;
+    assert_eq!(models.requests(), 1, "the second turn failed first");
+    room.turn().await;
+    let prompt = models.prompt(1);
+    for text in ["on the upload", "so which one?", "anybody?"] {
+        said_once(&prompt, text, "group");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_slack_refuses_starts_no_follow_and_drops_what_waited() {
+    for place in PLACES {
+        let directory = temporary();
+        let models = InterruptibleModel::new([answer("409.")]);
+        let mut room = Room::open(
+            directory.path(),
+            vec![
+                place.tag(ALICE, ASKED),
+                place.reply(BOB, SECOND, "and 412?"),
+            ],
+            stays(1),
+            Arc::clone(&models),
+        )
+        .await;
+        room.driver.refuses.store(true, Ordering::SeqCst);
+        let tag = room.hear().await;
+        models.wait_until_entered().await;
+        room.hear().await;
+        models.release();
+        room.settle().await;
+        room.after_the_quiet_time().await;
+        assert_eq!(room.ticket(&tag), FollowTicket::Absent, "{place:?}");
+        assert_eq!(models.requests(), 1, "{place:?}");
+        assert!(!room.runner.gate.has_session(&tag), "{place:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_with_too_many_files_that_waited_is_refused_and_not_answered_from_a_part() {
+    for place in [Place::Private, Place::Group] {
+        let directory = temporary();
+        let models = InterruptibleModel::new([answer("409.")]);
+        let files: Vec<_> = (0..11)
+            .map(|index| {
+                json!({"id": format!("F{index}"), "name": format!("{index}.png"),
+                    "mimetype": "image/png", "size": 12,
+                    "url_private_download": format!("https://files.slack.com/f/F{index}/i.png")})
+            })
+            .collect();
+        let mut burst = place.reply(BOB, SECOND, "which of these?");
+        burst["payload"]["event"]["subtype"] = json!("file_share");
+        burst["payload"]["event"]["files"] = json!(files);
+        let mut room = Room::open(
+            directory.path(),
+            vec![place.tag(ALICE, ASKED), burst],
+            stays(1),
+            Arc::clone(&models),
+        )
+        .await;
+        room.hear().await;
+        models.wait_until_entered().await;
+        room.hear().await;
+        models.release();
+        room.settle().await;
+        room.after_the_quiet_time().await;
+        let replies = room.replies();
+        assert_eq!(replies.len(), 2, "{place:?}: {replies:?}");
+        assert_eq!(replies[0], "409.", "{place:?}");
+        assert!(
+            replies[1].contains("too many files"),
+            "{place:?}: {replies:?}"
+        );
+        assert_eq!(models.requests(), 1, "{place:?}");
+    }
 }

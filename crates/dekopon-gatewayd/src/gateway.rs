@@ -1116,21 +1116,13 @@ impl Gateway {
         message: InboundMessage,
         refusal: transport::InputRefusal,
     ) {
-        message
-            .receive_span
-            .in_scope(|| collection::record_received(&message));
-        collection::disposition(&message.receive_span, refusal.reason());
+        let permit = session::refuse_input(&self.runner.gate, &message, refusal);
         if let Some(driver) = self.drivers.get(&message.transport).cloned()
-            && let Some(permit) = self.runner.gate.refusal()
+            && let Some(permit) = permit
         {
-            let receipt = message.receive_span.clone();
-            sessions.spawn(
-                async move {
-                    let _permit = permit;
-                    session::answer_outside_session(&driver, &message, refusal.reply()).await;
-                }
-                .instrument(receipt),
-            );
+            sessions.spawn(async move {
+                session::answer_refused(&driver, message, refusal, permit).await;
+            });
         }
     }
 

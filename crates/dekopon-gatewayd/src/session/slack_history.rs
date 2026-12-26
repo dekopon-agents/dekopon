@@ -12,6 +12,19 @@ fn opens_private_room(route: &BoundRoute, message: &InboundMessage, deferred: &D
         && route.stores_memory()
 }
 
+pub(super) fn opening_post(
+    route: &BoundRoute,
+    message: &InboundMessage,
+    participant: Option<&SessionParticipant>,
+    deferred: &Deferred,
+) -> Option<(String, String)> {
+    if !opens_private_room(route, message, deferred) {
+        return None;
+    }
+    let text = attributed_prompt(Some(participant?), message.slack_authored()?);
+    Some((source(message)?.message_id, text))
+}
+
 pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
     let message_id = message.message_id.room_id()?;
     Some(RoomMessage {
@@ -39,9 +52,9 @@ pub(super) async fn record_refusal(
         key,
         message,
         participant,
-        others: &[],
+        posts: &[],
     };
-    record_message(runner, route, room, &Previews::default(), None).await;
+    record_message(runner, route, room, &Previews::default(), (None, None)).await;
 }
 
 #[derive(Clone, Copy)]
@@ -49,7 +62,7 @@ pub(super) struct Room<'a> {
     pub(super) key: &'a ConversationKey,
     pub(super) message: &'a InboundMessage,
     pub(super) participant: Option<&'a SessionParticipant>,
-    pub(super) others: &'a [String],
+    pub(super) posts: &'a [(String, String)],
 }
 
 #[derive(Default)]
@@ -94,23 +107,34 @@ impl Previews {
     pub(super) fn retain_authored(
         &self,
         captured: &mut CapturedTurn,
-        opening: Vec<(String, String)>,
+        opening: Vec<Option<(String, String)>>,
         cap: usize,
         steers: &mut [TakenSteer],
     ) {
         let mut opening = opening.into_iter();
         let mut steers = steers.iter_mut();
+        let mut led = false;
         captured.original.retain_mut(|item| {
             match item {
                 Item::User(_) => {
-                    let Some((id, text)) = opening.next() else {
+                    let Some(Some((id, text))) = opening.next() else {
                         return false;
                     };
                     *item = Item::User(self.keep(&id, text, cap));
+                    led = true;
                 }
                 Item::Steer(_) => {
-                    if let Some((id, text)) = opening.next() {
-                        *item = Item::Steer(self.keep(&id, text, cap));
+                    if let Some(lead) = opening.next() {
+                        let Some((id, text)) = lead else {
+                            return false;
+                        };
+                        let kept = self.keep(&id, text, cap);
+                        *item = if led {
+                            Item::Steer(kept)
+                        } else {
+                            Item::User(kept)
+                        };
+                        led = true;
                         return true;
                     }
                     let (id, text) = match steers.next() {
@@ -124,7 +148,7 @@ impl Previews {
                             };
                             kept
                         }
-                        None => return false,
+                        Some(TakenSteer::Joined) | None => return false,
                     };
                     *item = Item::Steer(self.keep(&id, text, cap));
                 }
@@ -150,7 +174,8 @@ pub(super) async fn keep_reply(
 ) {
     if opens_private_room(route, room.message, deferred) && room.participant.is_some() {
         // A follow this turn started makes the thread a room, whose journal never saw this turn.
-        record_message(runner, route, room, previews, reply).await;
+        let turn = deferred.opening.take();
+        record_message(runner, route, room, previews, (turn, reply)).await;
         return;
     }
     let Some(reply) = reply else {
@@ -178,7 +203,7 @@ pub(super) async fn keep_reply(
                     class: dekopon_core::TaskOutcome::from(error).category()
                 );
             }
-            record_message(runner, route, room, previews, Some(reply)).await;
+            record_message(runner, route, room, previews, (None, Some(reply))).await;
         }
         None => {}
     }
@@ -198,13 +223,13 @@ async fn record_message(
     route: &BoundRoute,
     room: Room<'_>,
     previews: &Previews,
-    delivered_reply: Option<&str>,
+    (turn, delivered_reply): (Option<CapturedTurn>, Option<&str>),
 ) {
     let Room {
         key,
         message,
         participant,
-        others,
+        posts,
     } = room;
     let (Some(journal), Some(window), Some(source)) = (
         runner.journal.clone(),
@@ -214,7 +239,7 @@ async fn record_message(
         return;
     };
     let source = RoomMessage {
-        others: others.to_vec(),
+        others: posts.iter().map(|(id, _)| id.clone()).collect(),
         ..source
     };
     let text = match participant {
@@ -231,9 +256,19 @@ async fn record_message(
         .slack_room(route.session_thread(&message.conversation))
         .journal_stem();
     let cap = capture_cap(route);
-    let model = route_model_key(&route.model);
-    let mut original = vec![Item::User(previews.keep(&source.message_id, text, cap))];
-    original.extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
+    let mut captured = turn.unwrap_or_else(|| CapturedTurn {
+        model: route_model_key(&route.model),
+        original: std::iter::once(Item::User(previews.keep(&source.message_id, text, cap)))
+            .chain(
+                posts
+                    .iter()
+                    .map(|(id, text)| Item::Steer(previews.keep(id, text.clone(), cap))),
+            )
+            .collect(),
+    });
+    captured
+        .original
+        .extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
     enum Failure {
         Recall(journal::RecallFailure),
         Append(journal::AppendError),
@@ -254,7 +289,7 @@ async fn record_message(
                 &journal::Entry {
                     at,
                     grant: &GrantDigest::of(&[]),
-                    captured: &CapturedTurn { model, original },
+                    captured: &captured,
                     room_message: Some(source),
                     plan: None,
                     attachments: Default::default(),
