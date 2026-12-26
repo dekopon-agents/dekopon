@@ -3,6 +3,7 @@ use super::{
     jobs_e2e::{finished, job_route, job_routes, runner_with_jobs, settled},
     reply_attachments::{post_listing, post_proposal},
     slack_removals::{PAUSE, Reply, ScriptedSlack, pass, settle, target},
+    slack_requests::{exporting, field, requests},
     *,
 };
 use crate::{
@@ -246,18 +247,129 @@ async fn an_answer_appears_as_it_is_written_and_ends_as_the_same_answer_sent_who
     assert_whole_and_once(&slack, &answer).await;
 }
 
+fn length_as_slack_counts(text: &str) -> usize {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('✅', ":white_check_mark:")
+        .replace(
+            '🤭',
+            ":smiling_face_with_smiling_eyes_and_hand_covering_mouth:",
+        )
+        .chars()
+        .count()
+}
+
+fn limiting_edited_text() -> ScriptedSlack {
+    ScriptedSlack::reading(|method, _, body| {
+        let text = body["text"].as_str().unwrap_or_default();
+        if method == "chat.update" && length_as_slack_counts(text) > 4_000 {
+            Reply::Refused("msg_too_long")
+        } else {
+            Reply::Taken
+        }
+    })
+}
+
+fn repeated(text: &str, chars: usize) -> String {
+    text.chars().cycle().take(chars).collect()
+}
+
 #[tokio::test]
-async fn an_answer_past_a_messages_plain_text_limit_still_ends_in_place() {
-    let slack = taken();
+async fn an_answer_past_an_edits_text_limit_as_slack_counts_it_still_ends_in_place() {
+    for answer in [
+        pieces(3, 2_000).concat(),
+        format!("> `a > b` & more ✅\n\n{}", words("w", 1_000)),
+        repeated("a < b & c > d ✅ ", 5_000),
+        repeated("🤭", 5_000),
+    ] {
+        let slack = limiting_edited_text();
+        let turn = Turn::start(&slack);
+        turn.write(1, &answer);
+        slack.reached("chat.startStream", 1).await;
+        turn.answer(&answer).await;
+        assert_whole_and_once(&slack, &answer).await;
+        assert!(slack.of("chat.delete").is_empty());
+        assert!(slack.of("chat.postMessage").is_empty());
+        let end = slack.of("chat.update").remove(0);
+        let shown = end["text"].as_str().unwrap();
+        assert!(!shown.is_empty() && answer.starts_with(shown), "{shown:?}");
+    }
+}
+
+#[tokio::test]
+async fn every_edit_that_fits_a_message_keeps_its_text_within_slacks_count() {
+    let slack = limiting_edited_text();
+    let driver = slack_with(
+        &slack.base,
+        SlackExperience::Classic,
+        LivenessConfig::default(),
+    )
+    .driver();
+    let thread = ReplyTarget::Slack {
+        channel: CHANNEL.to_owned(),
+        thread_ts: Some(ROOT.to_owned()),
+    };
+    driver
+        .reply(&thread, OutboundReply::text("hello"))
+        .await
+        .expect("the post is taken");
+    let posted = crate::transport::MessageRef {
+        target: target(CHANNEL),
+        id: "1700000000.000100".to_owned(),
+    };
+    let text = repeated("a < b & c > d ✅ ", 4_000);
+    let progress = driver.progress().expect("Slack edits its progress");
+    let line = crate::progress::ProgressText::for_test(&text);
+    progress
+        .edit(&posted, &line, false)
+        .await
+        .expect("the live line is taken");
+    progress
+        .finalize(&posted, &OutboundReply::text(&text))
+        .await
+        .expect("the answer is taken");
+    driver
+        .slack()
+        .expect("a Slack driver")
+        .act_on_message(
+            &thread,
+            dekopon_agent::attachment::MessageAction::Edit {
+                ts: &posted.id,
+                text: &text,
+            },
+        )
+        .await
+        .expect("the agent's own edit is taken");
+    let edits = slack.of("chat.update");
+    assert_eq!(edits.len(), 3);
+    for edit in edits {
+        assert_eq!(edit["blocks"][0]["text"], text);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_last_edit_leaves_slacks_code_in_the_trace_and_the_answer_is_posted() {
+    let (provider, exported, _guard) = exporting();
+    let slack = ScriptedSlack::start(|method, _| match method {
+        "chat.update" => Reply::Refused("cant_update_message"),
+        _ => Reply::Taken,
+    });
     let turn = Turn::start(&slack);
-    let pieces = pieces(3, 2_000);
-    let answer = pieces.concat();
-    turn.write_all(&slack, 1, &pieces).await;
+    let answer = words("w", 90);
+    turn.write(1, &answer);
+    slack.reached("chat.startStream", 1).await;
     turn.answer(&answer).await;
-    assert!(slack.of("chat.postMessage").is_empty());
-    let end = slack.of("chat.update").remove(0);
-    assert_eq!(end["text"].as_str().unwrap().chars().count(), 4_000);
-    assert_whole_and_once(&slack, &answer).await;
+    assert_eq!(slack.of("chat.delete").len(), 1);
+    assert_eq!(slack.of("chat.postMessage").len(), 1);
+    provider.force_flush().unwrap();
+    let refused: Vec<_> = requests(&exported)
+        .iter()
+        .filter(|span| field(&span.attributes, "slack.method").as_deref() == Some("chat.update"))
+        .map(|span| field(&span.attributes, "slack.error"))
+        .collect();
+    assert_eq!(refused, [Some("cant_update_message".to_owned())]);
+    provider.shutdown().unwrap();
 }
 
 #[tokio::test]
@@ -566,7 +678,8 @@ async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showi
         let thread = slack.thread();
         assert_eq!(thread.len(), 1, "{case}: {thread:?}");
         let stopped = crate::session::STOPPED_REPLY;
-        assert_eq!(thread[0]["text"], format!("{shown}\n\n{stopped}"), "{case}");
+        let whole = format!("{shown}\n\n{stopped}");
+        assert_eq!(thread[0]["blocks"][0]["text"], whole, "{case}");
         match progress == message {
             true => assert_eq!(slack.of("chat.postMessage").len(), 1, "{case}: edited"),
             false => assert_eq!(thread[0]["thread_ts"], ROOT, "{case}"),

@@ -9,9 +9,9 @@ use tokio::{
 };
 
 use super::{
-    DEFAULT_PROGRESS_COOLDOWN, PROGRESS_MAX_CHARS, SlackReplier, Tables, TextPosts, answer_blocks,
+    DEFAULT_PROGRESS_COOLDOWN, SlackReplier, Tables, TextPosts, answer_blocks,
     call::{Call, Failed, Retry},
-    footer_uuid,
+    footer_uuid, notification_text,
     removal::{Mark, StreamRemoval},
 };
 use crate::transport::{LivenessTarget, MessageRef, OutboundReply, ReplyTarget, TransportError};
@@ -157,8 +157,7 @@ impl SlackReplier {
         reply: &OutboundReply,
     ) -> Result<(), StreamFailure> {
         let mut body = message_body(message).map_err(StreamFailure::Refused)?;
-        let shown: String = reply.text.chars().take(PROGRESS_MAX_CHARS).collect();
-        body["text"] = json!(shown);
+        body["text"] = json!(notification_text(&reply.text));
         body["blocks"] = answer_blocks(
             &reply.text,
             reply.footer.as_ref(),
