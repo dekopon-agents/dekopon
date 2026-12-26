@@ -188,6 +188,9 @@ fn eligible(
             &values[1]
         }
         StorageScope::Space if values.len() == 3 && values[0] == "space-v1" => &values[1],
+        StorageScope::Memory if values.len() == 2 && values[0] == crate::MEMORY_SCOPE_VERSION => {
+            return Ok(false);
+        }
         _ => return Err(base.corrupt("identity", "storage-resource-identity")),
     };
     let provider = provider.parse::<ProviderId>().map_err(|error| {

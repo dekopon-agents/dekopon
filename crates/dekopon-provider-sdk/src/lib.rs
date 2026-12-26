@@ -10,7 +10,7 @@
 )]
 pub use dekopon_capability::EffectKind;
 pub use dekopon_core::{
-    CapabilityId, IdentifierError, ProviderId, RiskLevel, SecretDrn, SecretUseProposal,
+    CapabilityId, IdentifierError, MemoryName, ProviderId, RiskLevel, SecretDrn, SecretUseProposal,
     VmPrecondition,
 };
 use serde::{Deserialize, Serialize};
@@ -227,6 +227,8 @@ pub enum CommandRunOutcome {
         input: Value,
         #[serde(rename = "secretUse", default, skip_serializing_if = "Option::is_none")]
         secret_use: Option<SecretUseProposal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemoryName>,
     },
     Rendered {
         stdout: String,
@@ -302,6 +304,7 @@ mod tests {
         let with = CommandRunOutcome::Proposed {
             capability: upper(),
             input: json!({"text": "hello"}),
+            memory: None,
             secret_use: Some(SecretUseProposal::HttpBasic {
                 secret: DRN.parse().expect("canonical DRN fixture"),
                 username: "user-a".to_owned(),
@@ -320,6 +323,7 @@ mod tests {
         let without = CommandRunOutcome::Proposed {
             capability: upper(),
             input: json!({"text": "hello"}),
+            memory: None,
             secret_use: None,
         };
         let encoded = serde_json::to_string(&without).expect("a proposal serializes");
@@ -330,6 +334,25 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<CommandRunOutcome>(&encoded).expect("the proposal decodes"),
             without
+        );
+    }
+
+    #[test]
+    fn a_proposal_names_its_memory_beside_its_input() {
+        let outcome = CommandRunOutcome::Proposed {
+            capability: upper(),
+            input: json!({}),
+            memory: Some("house".parse().unwrap()),
+            secret_use: None,
+        };
+        let encoded = serde_json::to_string(&outcome).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"outcome":"proposed","capability":"cli-probe.upper","input":{},"memory":"house"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<CommandRunOutcome>(&encoded).unwrap(),
+            outcome
         );
     }
 

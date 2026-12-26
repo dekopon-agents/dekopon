@@ -1,6 +1,6 @@
 ---
 name: succinct-docs
-description: Write or edit Dekopon documentation (Markdown under docs/, crates/, examples/, the root README) so the text that survives the cut is clear. First apply AGENTS.md "When to document" to decide whether text should exist, then these clarity rules from NASA TM-105419 to decide how it reads. Use for any doc or README change, and when reviewing one.
+description: "Write, edit or review Dekopon's public documentation."
 ---
 
 # Succinct docs

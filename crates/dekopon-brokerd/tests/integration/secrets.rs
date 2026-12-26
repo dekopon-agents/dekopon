@@ -329,6 +329,7 @@ permit(principal == Dekopon::Principal::"alice",
                     id: Self::name(drn).parse().unwrap(),
                     capability: "http-probe.fetch".parse().unwrap(),
                     trace_parent: TraceParent::new([1; 16], [1; 8], 1).unwrap(),
+                    memory: None,
                     secret_use: Some(SecretUseProposal::HttpBearer {
                         secret: drn.parse().unwrap(),
                     }),

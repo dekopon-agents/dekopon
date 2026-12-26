@@ -9,10 +9,9 @@ use tokio::{
 };
 
 use super::{
-    DEFAULT_PROGRESS_COOLDOWN, PROGRESS_MAX_CHARS, PostFailure, SlackReplier, Tables, TextPosts,
-    answer_blocks,
+    DEFAULT_PROGRESS_COOLDOWN, PostFailure, SlackReplier, Tables, TextPosts, answer_blocks,
     call::{Call, Failed, Retry},
-    footer_uuid,
+    footer_uuid, notification_text,
     removal::{Mark, StreamRemoval},
 };
 use crate::transport::{
@@ -309,7 +308,7 @@ fn message_body(message: &MessageRef) -> Result<Value, TransportError> {
 
 fn update_body(message: &MessageRef, text: &str, blocks: Value) -> Result<Value, TransportError> {
     let mut body = message_body(message)?;
-    body["text"] = Value::String(text.chars().take(PROGRESS_MAX_CHARS).collect());
+    body["text"] = json!(notification_text(text));
     body["blocks"] = blocks;
     Ok(body)
 }

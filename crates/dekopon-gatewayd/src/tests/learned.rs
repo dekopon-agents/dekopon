@@ -11,7 +11,10 @@ fn learned_skills() -> Arc<[dekopon_config::Skill]> {
         .into()
 }
 
-fn rows(database: &Connection, sql: &str) -> rusqlite::Result<Vec<Vec<serde_json::Value>>> {
+pub(super) fn rows(
+    database: &Connection,
+    sql: &str,
+) -> rusqlite::Result<Vec<Vec<serde_json::Value>>> {
     let mut statement = database.prepare(sql)?;
     let columns = statement.column_count();
     let mut rows = statement.query([])?;
@@ -34,7 +37,7 @@ fn rows(database: &Connection, sql: &str) -> rusqlite::Result<Vec<Vec<serde_json
     Ok(read)
 }
 
-fn envelope(sql: &str, rows: Vec<Vec<serde_json::Value>>) -> String {
+pub(super) fn envelope(sql: &str, rows: Vec<Vec<serde_json::Value>>) -> String {
     json!({
         "results": [{"sql": sql, "rows": rows}],
         "storage": {"host_calls": 3, "files_opened": 1, "bytes_read": 8192},
@@ -163,7 +166,7 @@ fn read_command(prompt: &str) -> &str {
         .0
 }
 
-fn endpoint(broker: &BrokerFixture) -> ResolvedBroker {
+pub(super) fn endpoint(broker: &BrokerFixture) -> ResolvedBroker {
     ResolvedBroker {
         socket_path: broker.socket().to_owned(),
         server_uid: crate::current_uid(),
@@ -633,6 +636,31 @@ async fn a_stop_while_reading_notes_prevents_inference() {
         hold.release.notify_one();
         assert_eq!(models.requests(), 0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_is_asked_while_slow_notes_have_still_not_answered() {
+    let dir = temporary();
+    let (broker, reached, answer_notes) = parked_broker(
+        dir.path(),
+        vec![listing("alice", &["turso.team-exec"])],
+        ResponseEnvelope::error("failed", "too late"),
+    )
+    .await;
+    let models = InterruptibleModel::new([answer("ready")]);
+    let driver = Arc::new(RecordingDriver::default());
+    let running = tokio::spawn(run_session(
+        runner_with(broker, Arc::new(Arc::clone(&models)), 1),
+        timed_route(model_config(), Duration::from_secs(4)),
+        message("hello"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    ));
+    reached.notified().await;
+    models.wait_until_entered().await;
+    models.release();
+    running.await.unwrap();
+    answer_notes.notify_one();
+    assert_eq!(driver.replies(), ["ready"]);
 }
 
 const TEAM: &str = "CREATE TABLE agent_fact(key TEXT PRIMARY KEY, value TEXT, source TEXT, updated TEXT);

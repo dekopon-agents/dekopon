@@ -63,7 +63,7 @@ impl SecretResolver for SettingsSigner {
         };
         Ok(SecretMaterial::signed(
             self.0.clone(),
-            SignedLogin::Control(Arc::new(BTreeMap::from([(id.into(), operation.into())]))),
+            SignedLogin(Arc::new(BTreeMap::from([(id.into(), operation.into())]))),
         ))
     }
 }
@@ -359,6 +359,7 @@ async fn invoke(
     let CommandRunOutcome::Proposed {
         capability,
         input,
+        memory: None,
         secret_use,
     } = outcome
     else {
@@ -387,6 +388,7 @@ async fn invoke(
                     .unwrap(),
                 capability,
                 input,
+                memory: None,
                 secret_use,
             },
             AssetInputs {

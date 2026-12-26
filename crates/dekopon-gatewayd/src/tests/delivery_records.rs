@@ -2,7 +2,8 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_once() {
-    const NOTICE: &str = "[gateway: a previous asset send did not complete: asset-1.txt (chat-asset:1). Sent flags remain set; no automatic retry was made.]";
+    const NOTICE: &str = "[gateway: a previous asset send may not have arrived: asset-1.txt (chat-asset:1). The person may already have it; ask before making or sending it again.]";
+    const ANSWER: &str = "[gateway: Your previous answer may not have been delivered (response). The person may have seen it.]";
     const OTHER_SUBJECT: &str = "drn:tel:number::16035550100";
     for (kind, stored) in [ConversationKind::DirectMessage, ConversationKind::Channel]
         .into_iter()
@@ -90,7 +91,7 @@ async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_
                 .sum::<usize>(),
             1
         );
-        let expected_head = format!("[gateway: unmapped participant]\n{NOTICE}\n");
+        let expected_head = format!("[gateway: unmapped participant]\n{NOTICE}\n{ANSWER}\n");
         assert!(
             current.starts_with(&expected_head),
             "authoritative attribution, complete notice, then untrusted text"
@@ -108,7 +109,12 @@ async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_
         )
         .await;
         let following = models.prompt(5);
-        assert!(following.iter().any(|(_, text)| text == current));
+        let replayed = format!("[gateway: unmapped participant]\n{NOTICE}\n");
+        assert!(
+            following
+                .iter()
+                .any(|(_, text)| text.starts_with(&replayed) && text.contains('🟣'))
+        );
         assert!(
             !following.last().unwrap().1.contains(NOTICE),
             "no fresh notice after consumption"

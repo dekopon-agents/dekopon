@@ -160,6 +160,7 @@ async fn a_watch_probe_is_neither_shown_nor_granted_a_write() {
                 capability: "storage-probe.run".parse().expect("capability"),
                 trace_parent: TRACE_PARENT.parse().expect("traceparent"),
                 input: json!({"mode": "quota-denial"}),
+                memory: None,
                 secret_use: None,
             },
             Default::default(),

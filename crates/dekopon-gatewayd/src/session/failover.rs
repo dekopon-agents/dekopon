@@ -121,18 +121,20 @@ impl ChatModel for Model<'_> {
     ) -> Result<AssistantTurn, InferenceError> {
         let mut active = self.current.lock().clone();
         loop {
-            let mut received_text = false;
+            let mut sent_chars = 0;
             let result = active
                 .client
                 .complete(messages, tools, options, &mut |event| {
-                    if let TurnEvent::TextDelta(_) = &event {
-                        received_text = true;
+                    match &event {
+                        TurnEvent::TextDelta(text) => sent_chars += text.as_str().chars().count(),
+                        TurnEvent::Retrying { .. } => sent_chars = 0,
+                        TurnEvent::RetryAnswered => {}
                     }
                     on_event(event)
                 });
             let error = match result {
                 Err(error)
-                    if !(received_text && options.shows_live_text()) && error.allows_failover() =>
+                    if !options.text_can_have_been_seen(sent_chars) && error.allows_failover() =>
                 {
                     error
                 }
@@ -154,7 +156,7 @@ impl ChatModel for Model<'_> {
                 model.upstream_code = upstream.code,
                 provider.code = upstream.router_code,
                 provider.error_type = upstream.error_type,
-                output.partial = received_text
+                output.partial = sent_chars > 0
             );
             if *self.cancel.borrow() || on_event(TurnEvent::RetryAnswered).is_break() {
                 return Err(InferenceError::Cancelled);

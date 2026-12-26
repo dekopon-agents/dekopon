@@ -1,15 +1,9 @@
-use std::num::NonZeroU32;
-
-use dekopon_agent::{
-    arrival::{Fact, UnreadMail, Words},
-    prompt::ScriptRuntime as _,
-};
+use dekopon_agent::arrival::{Fact, UnreadMail, Words};
 
 use super::*;
 use crate::store::{Delivery, MailAddress, MailStore, MailText, StoreFailed};
 
 const READ: &str = "mail.read";
-const LIST: &str = "mail.list";
 
 pub(super) struct Landed {
     who: RunsAs,
@@ -81,61 +75,6 @@ impl TurnMail {
 
 fn notice(unread: UnreadMail) -> Option<String> {
     Words::Fact(Fact::Unread(unread)).at_arrival()
-}
-
-pub(super) fn may_count(leg: &BrokerLeg) -> bool {
-    leg.is_granted(LIST) && leg.has_command_word("mail")
-}
-
-pub(super) async fn count(
-    runner: &SessionRunner,
-    runtime: ShellRuntime<Arc<BrokerLeg>>,
-) -> Option<String> {
-    let span = tracing::Span::current();
-    let counted = runner
-        .thread_owner
-        .run(
-            &runner.shell_threads,
-            crate::threads::Work::Turn,
-            move || span.in_scope(|| unread_count(&runtime)),
-        )
-        .await;
-    match counted {
-        Ok(unread) => companion(Opening::MailWaiting { unread: unread? }),
-        Err(error) => {
-            dekopon_core::warn_event!(
-                event: "gateway_mail_count_task_failed",
-                class: error.category(),
-                error: &error
-            );
-            None
-        }
-    }
-}
-
-fn unread_count(runtime: &ShellRuntime<Arc<BrokerLeg>>) -> Option<NonZeroU32> {
-    let result = runtime.run_script("mail list --count", None);
-    if result.exit_code != dekopon_process::ExitCode::SUCCESS || result.truncated {
-        tracing::info!(
-            event = "gateway_mail_count_failed",
-            exit_code = result.exit_code.get(),
-            truncated = result.truncated,
-            "gateway.mail.count.failed"
-        );
-        return None;
-    }
-    match result.output.trim().parse() {
-        Ok(unread) => NonZeroU32::new(unread),
-        Err(error) => {
-            tracing::info!(
-                event = "gateway_mail_count_failed",
-                exit_code = result.exit_code.get(),
-                error = %error,
-                "gateway.mail.count.failed"
-            );
-            None
-        }
-    }
 }
 
 #[derive(Clone)]

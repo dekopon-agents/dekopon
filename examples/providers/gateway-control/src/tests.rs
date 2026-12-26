@@ -32,6 +32,7 @@ fn only_spawn_accepts_piped_text_and_proposes_a_write_without_a_secret() {
             CommandRunOutcome::Proposed {
                 capability: capability.id.clone(),
                 input: json!({"model": "review-1.2_a", "task": "check this"}),
+                memory: None,
                 secret_use: None,
             }
         );
@@ -320,7 +321,7 @@ fn inspect_selects_output_without_changing_the_capability_or_plain_input() {
         (&["agent", "inspect", "--config"], json!({"config":true})),
     ] {
         assert!(matches!(propose(args, false), CommandRunOutcome::Proposed {
-            capability, input, secret_use: None
+            capability, input, memory: None, secret_use: None
         } if capability.as_str() == "gateway-control.agent.inspect" && input == expected));
     }
     let CommandRunOutcome::Rendered {
@@ -405,6 +406,7 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
         CommandRunOutcome::Proposed {
             capability: capability.id,
             input: json!({}),
+            memory: None,
             secret_use: None,
         }
     );
@@ -514,6 +516,7 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         let CommandRunOutcome::Proposed {
             capability,
             input,
+            memory: None,
             secret_use,
         } = propose(&args, false)
         else {

@@ -126,52 +126,216 @@ async fn a_sealed_thread_relinquishes_its_claim_and_answers_only_addressed_messa
     );
 }
 
-async fn fresh_after_wall_clock(kind: ConversationKind) {
+#[derive(Clone, Copy, Debug)]
+enum Kept {
+    InMemory,
+    Journaled,
+    Restarted,
+}
+
+const TIMED_OUT: &str = "[gateway: the previous turn stopped before answering: it reached its time limit. Capability calls already made were not undone.]";
+
+#[tokio::test]
+async fn a_chat_keeps_its_history_and_the_cut_request_after_a_wall_clock_stop() {
+    for kind in [
+        ConversationKind::DirectMessage,
+        ConversationKind::GroupDirectMessage,
+        ConversationKind::Channel,
+    ] {
+        for kept in [Kept::InMemory, Kept::Journaled, Kept::Restarted] {
+            let directory = temporary();
+            let journal = temporary();
+            let (broker, _) =
+                stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
+            let model = InterruptibleModel::at_request(
+                [
+                    answer("old answer"),
+                    script_call("printf %s%s kum quat"),
+                    answer("carried on"),
+                    answer("again"),
+                ],
+                3,
+            );
+            let start = || -> Arc<SessionRunner> {
+                let models = Arc::new(Arc::clone(&model));
+                match kept {
+                    Kept::InMemory => runner_with(broker.clone(), models, 4),
+                    Kept::Journaled | Kept::Restarted => {
+                        journaled_runner(broker.clone(), models, journal.path())
+                    }
+                }
+            };
+            let mut runner = start();
+            let mut route = persistent_route(model_config(), window());
+            route.max_duration = Some(Duration::from_secs(5));
+            let driver = Arc::new(RecordingDriver::default());
+            let ask = |runner: &Arc<SessionRunner>, text: &str| {
+                let mut inbound = message(text);
+                inbound.conversation.kind = kind;
+                run_session(
+                    Arc::clone(runner),
+                    route.clone(),
+                    inbound,
+                    Arc::clone(&driver) as Arc<dyn ChatDriver>,
+                )
+            };
+            ask(&runner, "old question").await;
+            let cut = tokio::spawn(ask(&runner, "long question"));
+            model.wait_until_entered().await;
+            tokio::time::pause();
+            cut.await.unwrap();
+            tokio::time::resume();
+            match kept {
+                Kept::InMemory | Kept::Journaled => {}
+                Kept::Restarted => {
+                    drop(runner);
+                    runner = start();
+                }
+            }
+            ask(&runner, "carry on").await;
+            ask(&runner, "one more").await;
+
+            assert_eq!(
+                driver.replies(),
+                [
+                    "old answer",
+                    crate::session::CHAT_WALL_CLOCK_REPLY,
+                    "carried on",
+                    "again"
+                ],
+                "{kind:?} {kept:?}"
+            );
+            let prompt = model.prompt(3);
+            let finished_step = match kept {
+                Kept::InMemory => None,
+                Kept::Journaled | Kept::Restarted => Some(("tool", "kumquat")),
+            };
+            let told = format!("{TIMED_OUT}\ncarry on");
+            let mut rest = prompt.iter();
+            for (role, text) in [
+                ("user", "old question"),
+                ("assistant", "old answer"),
+                ("user", "long question"),
+            ]
+            .into_iter()
+            .chain(finished_step)
+            .chain([
+                ("assistant", crate::session::CHAT_WALL_CLOCK_REPLY),
+                ("user", told.as_str()),
+            ]) {
+                assert!(
+                    rest.any(|(seen, said)| seen == role && said.contains(text)),
+                    "{kind:?} {kept:?} {text}: {prompt:?}"
+                );
+            }
+            assert!(
+                !model.prompt(4).last().unwrap().1.contains(TIMED_OUT),
+                "{kind:?} {kept:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_followed_chat_stays_followed_after_a_wall_clock_stop() {
+    for kind in [
+        ConversationKind::GroupDirectMessage,
+        ConversationKind::Channel,
+    ] {
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let mut runner = runner(broker, ModelScript::forbidden(), 4);
+        let table = Arc::new(crate::follow::FollowTable::restored(
+            None,
+            Vec::new(),
+            SystemTime::now(),
+        ));
+        Arc::get_mut(&mut runner).unwrap().follow = Some(Arc::clone(&table));
+        let mut route = persistent_route(model_config(), window());
+        route.follow = true;
+        route.max_duration = Some(Duration::from_secs(30));
+        let mut inbound = message("long question");
+        inbound.conversation.kind = kind;
+        let key = route.follow_key(&inbound.conversation);
+        table
+            .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+            .unwrap();
+        let (model, session) = begin_parked_turn(
+            &mut runner,
+            route,
+            inbound,
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        finish_wall_clock_turn(&model, session).await;
+        assert!(
+            matches!(
+                table.ticket(&key, SystemTime::now()),
+                crate::follow::FollowTicket::Active { .. }
+            ),
+            "{kind:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watchs_check_that_runs_out_of_time_hides_nothing_said_before_it() {
     let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
-    let mut runner = runner(broker, ModelScript::new([answer("old answer")]), 4);
+    let journal = temporary();
+    let listing = || slack_room_journal::mapped("alice", "cli-probe.upper");
+    let (broker, _) =
+        jobs_e2e::host_stub_broker(directory.path(), vec![listing(), listing(), listing()]).await;
+    let mut runner = journaled_runner(
+        broker,
+        Arc::new(ModelScript::new([answer("old answer")])),
+        journal.path(),
+    );
     let mut route = persistent_route(model_config(), window());
     route.max_duration = Some(Duration::from_secs(30));
-    let mut inbound = message("old question");
-    inbound.conversation.kind = kind;
     let driver = Arc::new(RecordingDriver::default());
     run_session(
         Arc::clone(&runner),
         route.clone(),
-        inbound.clone(),
+        message("old question"),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
-    inbound.text = "long question".to_owned();
+    let mut check = message("check the build");
+    check.message_id = MessageId::Wake {
+        id: dekopon_agent::wake::WakeId(1),
+        notice: String::new(),
+        origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
+        owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
+    };
     let (model, session) = begin_parked_turn(
         &mut runner,
         route.clone(),
-        inbound.clone(),
+        check,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
     finish_wall_clock_turn(&model, session).await;
-    let next = ModelScript::new([answer("fresh answer")]);
+    let next = ModelScript::new([answer("carried on")]);
     Arc::get_mut(&mut runner).unwrap().models =
         Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
-    inbound.text = "new question".to_owned();
     run_session(
         runner,
         route,
-        inbound,
+        message("new question"),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
-    assert_eq!(driver.replies().last().unwrap(), "fresh answer");
+    assert_eq!(driver.replies(), ["old answer", "carried on"]);
     let prompt = next.prompt(0);
-    assert_eq!(prompt.len(), 2);
-    assert_eq!(prompt[1], ("user".to_owned(), "[gateway: unmapped participant]\n[gateway: the previous turn stopped before answering: it reached its time limit. Capability calls already made were not undone.]\nnew question".to_owned()));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_dm_after_a_wall_clock_stop_starts_fresh_with_a_notice() {
-    fresh_after_wall_clock(ConversationKind::DirectMessage).await;
+    for (role, text) in [("user", "old question"), ("assistant", "old answer")] {
+        assert!(
+            prompt
+                .iter()
+                .any(|(seen, said)| seen == role && said.contains(text)),
+            "{prompt:?}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -217,90 +381,51 @@ async fn a_failed_seal_leaves_the_stop_notice_for_the_next_turn() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_seal_keeps_threads_closed_and_carries_only_the_timeout_into_a_fresh_chat() {
-    for (kind, restart) in [
-        (ConversationKind::Thread, true),
-        (ConversationKind::DirectMessage, false),
-        (ConversationKind::DirectMessage, true),
-        (ConversationKind::Channel, false),
-        (ConversationKind::Channel, true),
-    ] {
-        let directory = temporary();
-        let journal = temporary();
-        let (broker, _observed) =
-            stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
-        let first = ModelScript::new([answer("old answer")]);
-        let mut runner = journaled_runner(broker.clone(), Arc::new(first), journal.path());
-        let mut route = persistent_route(model_config(), window());
-        route.max_duration = Some(Duration::from_secs(30));
-        let mut inbound = message("old question");
-        inbound.conversation.kind = kind;
-        let driver = Arc::new(RecordingDriver::default());
-        run_session(
-            Arc::clone(&runner),
-            route.clone(),
-            inbound.clone(),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
-        inbound.text = "long question".to_owned();
-        let (model, session) = begin_parked_turn(
-            &mut runner,
-            route.clone(),
-            inbound.clone(),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
-        finish_wall_clock_turn(&model, session).await;
-        let next = match kind {
-            ConversationKind::Thread => ModelScript::forbidden(),
-            ConversationKind::DirectMessage | ConversationKind::Channel => {
-                ModelScript::new([answer("fresh answer"), answer("again")])
-            }
-            ConversationKind::GroupDirectMessage => unreachable!(),
-        };
-        if restart {
-            drop(runner);
-            runner = journaled_runner(broker, Arc::new(Arc::clone(&next)), journal.path());
-        } else {
-            Arc::get_mut(&mut runner).unwrap().models =
-                Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
-        }
-        inbound.text = "after restart".to_owned();
-        run_session(
-            Arc::clone(&runner),
-            route.clone(),
-            inbound.clone(),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
-        match kind {
-            ConversationKind::Thread => {
-                assert_eq!(
-                    driver.replies().last().unwrap(),
-                    crate::session::SEALED_THREAD_REPLY
-                );
-                assert_eq!(next.requests(), 0);
-            }
-            ConversationKind::DirectMessage | ConversationKind::Channel => {
-                assert_eq!(next.prompt(0).len(), 3);
-                assert_eq!(
-                    next.prompt(0)[2],
-                    (
-                        "user".to_owned(),
-                        "[gateway: unmapped participant]\n[gateway: the previous turn stopped before answering: it reached its time limit. Capability calls already made were not undone.]\nafter restart".to_owned()
-                    )
-                );
-                inbound.text = "one more".into();
-                run_session(runner, route, inbound, driver).await;
-                let prompt = next.prompt(1);
-                assert_eq!(prompt[2], next.prompt(0)[2]);
-                assert_eq!(
-                    prompt.last().unwrap().1,
-                    "[gateway: unmapped participant]\none more"
-                );
-            }
-            ConversationKind::GroupDirectMessage => unreachable!(),
-        }
-    }
+async fn a_sealed_thread_stays_closed_after_a_restart() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let first = ModelScript::new([answer("old answer")]);
+    let mut runner = journaled_runner(broker.clone(), Arc::new(first), journal.path());
+    let mut route = persistent_route(model_config(), window());
+    route.max_duration = Some(Duration::from_secs(30));
+    let mut inbound = message("old question");
+    inbound.conversation.kind = ConversationKind::Thread;
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        inbound.clone(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    inbound.text = "long question".to_owned();
+    let (model, session) = begin_parked_turn(
+        &mut runner,
+        route.clone(),
+        inbound.clone(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    finish_wall_clock_turn(&model, session).await;
+    drop(runner);
+    let next = ModelScript::forbidden();
+    inbound.text = "after restart".to_owned();
+    run_session(
+        journaled_runner(broker, Arc::new(Arc::clone(&next)), journal.path()),
+        route,
+        inbound,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(
+        driver.replies(),
+        [
+            "old answer",
+            crate::session::WALL_CLOCK_REPLY,
+            crate::session::SEALED_THREAD_REPLY
+        ]
+    );
+    assert_eq!(next.requests(), 0);
 }

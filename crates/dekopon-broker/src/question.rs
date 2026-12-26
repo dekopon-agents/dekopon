@@ -145,7 +145,7 @@ impl Broker {
         secret_use: &SecretUse,
     ) -> Result<Sender, &'static str> {
         let mut decision = self
-            .authorize_invocation(context, capability)
+            .authorize_invocation(context, capability, None)
             .map_err(|refusal| refusal.reason)?;
         self.bind_secret_use(
             context,
@@ -160,7 +160,7 @@ impl Broker {
         {
             return Err(egress.denial());
         }
-        let policy = self.request_policy(context, capability, &decision.set);
+        let policy = self.request_policy(context, decision.set.policy_target(capability, None));
         let constraints = decision.set.constraints;
         let (Some(http), Some(secret)) = (constraints.http, constraints.secret_use) else {
             return Err("no-http");
@@ -170,8 +170,8 @@ impl Broker {
             .resolver
             .signed_login(&secret_use.secret)
             .map(|login| {
-                self.attested_caller(context, invocation, capability, &secret, login)?
-                    .requests(&secret)
+                self.attested_caller(context, invocation, capability, &secret, login)
+                    .map(|caller| caller.requests)
             })
             .transpose()
             .map_err(|failure| credential_failure(failure, invocation).code)?;
