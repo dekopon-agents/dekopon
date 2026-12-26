@@ -4,7 +4,9 @@ async fn partial_reply_event(
     driver: Arc<dyn ChatDriver>,
     reply: ReplyTarget,
 ) -> dekopon_test_support::Record {
-    use crate::progress::{Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility};
+    use crate::progress::{
+        Delivery, ProgressInputs, ProgressPolicy, Terminal, UnsentFiles, Visibility,
+    };
 
     let (capture, _guard) = capture_spans();
     let (mut policy, _sink) = ProgressPolicy::start(ProgressInputs {
@@ -12,6 +14,7 @@ async fn partial_reply_event(
         target: None,
         reply,
         transport: "chat".into(),
+        conversation: dekopon_broker_protocol::ConversationKind::DirectMessage,
         detail: ProgressDetail::Plain,
         settings: LivenessSettings::default(),
         keep_alive: KeepAlive::default(),
@@ -25,7 +28,7 @@ async fn partial_reply_event(
     let answer = OutboundReply::text("private-answer".repeat(300));
     let delivery = policy.terminal(Terminal::Answered(answer)).await;
     assert!(
-        matches!(&delivery, Delivery::Partial { failed_attachments, .. } if failed_attachments.is_empty()),
+        matches!(&delivery, Delivery::Undelivered { confirmed: 1.., files: UnsentFiles::Only(failed), .. } if failed.is_empty()),
         "{delivery:?}"
     );
     let mut failures = capture.events_where(
@@ -61,7 +64,7 @@ async fn discord_partial_delivery_logs_the_second_posts_service_code() {
     for (status, code) in [(403, 50013), (429, 20028), (400, 0)] {
         let calls = AtomicUsize::new(0);
         let http = spawn_raw_http_mock(move |_| {
-            let (status, body) = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let (status, body) = if calls.fetch_add(1, Ordering::SeqCst) != 1 {
                 (
                     200,
                     json!({"id": DISCORD_MESSAGE, "channel_id": DISCORD_CHANNEL}),
@@ -82,7 +85,8 @@ async fn discord_partial_delivery_logs_the_second_posts_service_code() {
             },
         )
         .await;
-        assert_eq!(http.calls().len(), 2);
+        // The rate limit holds the line back too.
+        assert_eq!(http.calls().len(), if status == 429 { 2 } else { 3 });
         assert_eq!(event.field("cause"), Some("service"));
         assert_eq!(event.field("service_code"), Some(code.to_string().as_str()));
         assert_eq!(
@@ -125,7 +129,7 @@ async fn discord_partial_delivery_logs_a_dropped_request_without_its_url() {
 async fn telegram_logs_the_last_refusal_even_after_partial_delivery() {
     let calls = AtomicUsize::new(0);
     let http = spawn_http_mock(move |_, body| match calls.fetch_add(1, Ordering::SeqCst) {
-        0 => json!({"ok":true,"result":{"message_id":7,"chat":{"id":-1001}}}),
+        0 | 3 => json!({"ok":true,"result":{"message_id":7,"chat":{"id":-1001}}}),
         1 => json!({"ok":false,"parameters":{"retry_after":0}}),
         _ => {
             json!({"ok":false,"error_code":429,
@@ -141,7 +145,7 @@ async fn telegram_logs_the_last_refusal_even_after_partial_delivery() {
         },
     )
     .await;
-    assert_eq!(http.calls().len(), 3);
+    assert_eq!(http.calls().len(), 4);
     assert_eq!(event.field("cause"), Some("service"));
     assert_eq!(event.field("service_code"), Some("429"));
     assert_eq!(event.field("reason"), None);

@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::SystemTime};
 
 use dekopon_agent::arrival::{Correspondent, Envelope, MailId, UnreadMail};
 use dekopon_concurrency::Mutex;
@@ -7,11 +7,13 @@ use rusqlite::{Connection, OptionalExtension as _, Row, TransactionBehavior, par
 use thiserror::Error;
 
 use super::{
-    DurableStore, StoreError, StoreFailed,
+    DurableStore, StoreError, StoreFailed, millis,
     schema::{STEPS, SchemaVersion},
 };
 
 const HELD: i64 = 100;
+const KEPT_WHILE_ABSENT_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+const ABSENT_SINCE: &str = "mail-absent-since";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MailAddress {
@@ -94,6 +96,11 @@ pub(crate) struct Message {
     from: String,
     sent: String,
     text: String,
+}
+
+struct Expired {
+    mailbox: MailAddress,
+    mails: usize,
 }
 
 pub(crate) enum MailStore {
@@ -197,6 +204,66 @@ impl MailStore {
     ) -> Result<Delivery, StoreFailed> {
         self.run(|connection| put(connection, from, to, text))
     }
+}
+
+impl DurableStore {
+    pub(crate) fn expire_absent_mail(
+        &self,
+        now: SystemTime,
+        is_good: impl Fn(&MailAddress) -> bool,
+    ) -> Result<(), StoreFailed> {
+        let expired = self.serving(|connection| expire_absent_mail(connection, now, is_good))?;
+        for Expired { mailbox, mails } in expired {
+            tracing::info!(
+                event = "gateway_mail_expired",
+                mail.to = %mailbox,
+                mail.count = mails,
+                "gateway.mail.expired"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn expire_absent_mail(
+    connection: &mut Connection,
+    now: SystemTime,
+    is_good: impl Fn(&MailAddress) -> bool,
+) -> Result<Vec<Expired>, StoreError> {
+    let now = i64::try_from(millis(now)).unwrap_or(i64::MAX);
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mailboxes = transaction
+        .prepare("SELECT DISTINCT agent, principal FROM agent_mail")?
+        .query_map([], |row| address(row, 0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut expired = Vec::new();
+    for mailbox in mailboxes {
+        let mark = format!("{ABSENT_SINCE}-{mailbox}");
+        let forget = "DELETE FROM meta WHERE name = ?1";
+        if is_good(&mailbox) {
+            transaction.execute(forget, [&mark])?;
+            continue;
+        }
+        transaction.execute(
+            "INSERT OR IGNORE INTO meta (name, value) VALUES (?1, ?2)",
+            params![mark, now.to_string()],
+        )?;
+        let since: i64 = transaction.query_row(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE name = ?1",
+            [&mark],
+            |row| row.get(0),
+        )?;
+        if now.saturating_sub(since) >= KEPT_WHILE_ABSENT_MS {
+            let mails = transaction.execute(
+                "DELETE FROM agent_mail WHERE agent = ?1 AND principal = ?2",
+                params![mailbox.agent.as_str(), mailbox.principal.as_str()],
+            )?;
+            transaction.execute(forget, [&mark])?;
+            expired.push(Expired { mailbox, mails });
+        }
+    }
+    transaction.commit()?;
+    Ok(expired)
 }
 
 fn put(

@@ -244,6 +244,7 @@ impl Rig {
                         .parse()
                         .unwrap(),
                     input: request,
+                    memory: None,
                     secret_use: None,
                 },
                 AssetInputs {

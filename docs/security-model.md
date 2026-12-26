@@ -72,8 +72,8 @@ probe can only read.
   history. Agent storage spans people and sessions. Instance storage spans one person's transports
   and sessions with that agent.
 - **Audience.** The [replay audience](memory.md#who-the-history-replays-to) can read earlier
-  tool arguments and results. Fresh calls use the current speaker’s authority. Shared Slack
-  rooms and relaxed channels share live files. Workspace files can follow a group DM move.
+  tool arguments, results and files. Fresh calls use the current speaker’s authority.
+  Workspace files can follow a group DM move.
 - **Revocation.** Shared Slack rooms and relaxed journals retain history and files across grant
   changes. Grant-scoped replay compares capability names, so tighter constraints alone preserve
   earlier results. Transcripts and telemetry keep their own copies.

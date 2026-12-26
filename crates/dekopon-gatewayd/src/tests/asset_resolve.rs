@@ -1932,7 +1932,7 @@ async fn a_command_file_gives_up_its_wait_for_a_place_after_sixty_seconds() {
 
 #[tokio::test(start_paused = true)]
 async fn one_requests_files_share_a_minute_of_waiting_and_a_minute_of_downloading() {
-    for (takes, downloading_for, second_waits, pins) in [(20, 20, 10, 1), (3600, 60, 0, 0)] {
+    for (takes, downloading_for, second_waits, pins) in [(20, 20, 30, 1), (3600, 60, 0, 0)] {
         let store = store(1024);
         let permits = Arc::clone(&store.downloads.permits);
         let _held = permits.acquire().await.unwrap();
@@ -1949,7 +1949,7 @@ async fn one_requests_files_share_a_minute_of_waiting_and_a_minute_of_downloadin
         let prepare =
             tokio::task::spawn_blocking(move || session.prepare_request(&mut messages, 0));
         until_downloading(&store, 1).await;
-        tokio::time::advance(Duration::from_secs(50)).await;
+        tokio::time::advance(Duration::from_secs(30)).await;
         drop(ahead);
         slow.entered.notified().await;
         let mut behind = std::pin::pin!(permits.acquire());
@@ -1963,7 +1963,7 @@ async fn one_requests_files_share_a_minute_of_waiting_and_a_minute_of_downloadin
         assert_eq!(prepare.await.unwrap().pins.len(), pins);
         assert_eq!(
             start.elapsed(),
-            Duration::from_secs(50 + downloading_for + second_waits)
+            Duration::from_secs(30 + downloading_for + second_waits)
         );
     }
 }

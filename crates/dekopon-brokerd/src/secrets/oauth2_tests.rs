@@ -830,6 +830,7 @@ async fn two_invocations_of_one_record_share_one_refresh() {
                     .parse()
                     .unwrap(),
                 input: json!({"uri":format!("http://{authority}/api/v1/thing"),"method":"GET"}),
+                memory: None,
                 secret_use: Some(dekopon_core::SecretUseProposal::HttpBearer { secret }),
             };
             let context = AuthenticatedContext::new(

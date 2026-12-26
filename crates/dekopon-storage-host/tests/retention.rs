@@ -16,7 +16,9 @@ mod common;
 
 use common::{save, size};
 use dekopon_capability::{StorageAccess, StorageInterface, StorageRetention, StorageScope};
-use dekopon_storage_host::{RetentionPolicies, StorageGrantRequest, StorageHost, StorageLimits};
+use dekopon_storage_host::{
+    RetentionPolicies, StorageGrantRequest, StorageHost, StorageHostError, StorageLimits,
+};
 use dekopon_test_support::{CaptureLayer, Record, snapshot_tree};
 use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -155,6 +157,46 @@ fn an_instance_survives_transport_changes_and_is_private_to_its_agent_and_princi
     )]);
     assert_eq!(host.sweep(&policies).unwrap().deleted, 1);
     assert!(!base(&root, &namespace).exists());
+}
+
+#[test]
+fn a_named_memory_is_one_folder_for_every_agent_and_is_never_swept() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap().join("storage");
+    let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
+    let named = |agent, provider, name: &str| {
+        request(StorageScope::Memory, agent, provider, "thread-1")
+            .with_memory(Some(name.parse().unwrap()))
+    };
+    let token = |request| host.prepare_grant(request).unwrap().namespace().to_owned();
+    let house = token(named("reviewer", "storage-probe", "house"));
+    assert_eq!(house, token(named("other", "other-probe", "house")));
+    assert_ne!(house, token(named("reviewer", "storage-probe", "team")));
+    assert!(matches!(
+        host.prepare_grant(request(
+            StorageScope::Memory,
+            "reviewer",
+            "storage-probe",
+            "thread-1"
+        )),
+        Err(StorageHostError::InvalidArgument)
+    ));
+    let mut writer = host
+        .begin(
+            host.grant(named("reviewer", "storage-probe", "house"))
+                .unwrap(),
+        )
+        .unwrap();
+    save(&mut writer, "kept.db", 0, b"kept").unwrap();
+    writer.commit().unwrap();
+    old_marker(&base(&root, &house).join("last-used"));
+    let swept = host
+        .sweep(&policies(StorageRetention::IdleTtl(Duration::from_secs(
+            30,
+        ))))
+        .unwrap();
+    assert_eq!((swept.deleted, swept.errors), (0, 0));
+    assert!(base(&root, &house).exists());
 }
 
 #[test]

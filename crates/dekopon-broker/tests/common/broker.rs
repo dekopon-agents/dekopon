@@ -65,6 +65,7 @@ pub(crate) fn request(index: usize, capability_id: &str) -> InvocationRequest {
         capability: capability(capability_id),
         trace_parent: TRACE_PARENT.parse().expect("valid traceparent fixture"),
         input: json!({"text": "decision table"}),
+        memory: None,
         secret_use: None,
     }
 }

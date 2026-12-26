@@ -33,7 +33,7 @@ use crate::{
     routes::RoutingTable,
     session::{self, CancelOutcome, MessageOutcome, SessionRunner},
     spawn_tick,
-    store::MailAddress,
+    store::{MailAddress, MailStore, StoreFailed},
     transport::{
         self, CancelRequest, ChatDriver, InboundMessage, MessageId, StopPlace, TransportEvent,
         TransportIdentity,
@@ -64,6 +64,7 @@ struct Stopped {
     cancelled: BTreeSet<String>,
     dropped: Vec<InboundMessage>,
     jobs: Vec<jobs::StoppedJob>,
+    still_ending: bool,
     questions: usize,
     edits: Vec<serde_json::Value>,
 }
@@ -94,7 +95,7 @@ impl Stopped {
         }
         let answers = self.cancelled.len() + quiet.len();
         let mut jobs = 0;
-        for job in self.jobs.into_iter().filter(|job| !job.was_ending) {
+        for job in self.jobs {
             jobs += 1;
             let message = job.into_message();
             let thread = message.conversation.key();
@@ -331,6 +332,7 @@ struct ReloadState {
     gateway_digest: String,
     credentials: Arc<session::ConfiguredModels>,
     metering: Arc<Metering>,
+    mail: Arc<MailStore>,
     gate: session::SessionGate,
     unsettled: Option<config::RawCandidate>,
     rejected: Option<config::RawCandidate>,
@@ -600,6 +602,7 @@ impl Gateway {
             gateway_digest,
             credentials: owners.credentials,
             metering: Arc::clone(&self.runner.metering),
+            mail: Arc::clone(&self.runner.mail),
             gate: self.runner.gate.clone(),
             unsettled: None,
             rejected: None,
@@ -681,6 +684,7 @@ impl Gateway {
         let mut choices = JoinSet::new();
         let mut reloading = std::mem::take(&mut self.reloading);
         if let Some(reload) = self.reload.take() {
+            reload.expire_absent_mail().await;
             reloading.spawn(async move { match reload.run().await {} });
         }
         let mut ticks = JoinSet::new();
@@ -1015,14 +1019,15 @@ impl Gateway {
                     return;
                 }
                 self.say(sessions, &request.transport, Vec::new(), edits);
-                match stopped.running {
+                let had_work = match stopped.running {
                     CancelOutcome::Cancelled
                     | CancelOutcome::AlreadyCancelled
-                    | CancelOutcome::Completing => {
-                        message.tracking.finished(MessageOutcome::Cancelled);
-                        return;
-                    }
-                    CancelOutcome::NoSession | CancelOutcome::OtherSubject => {}
+                    | CancelOutcome::Completing => true,
+                    CancelOutcome::NoSession | CancelOutcome::OtherSubject => stopped.still_ending,
+                };
+                if had_work {
+                    message.tracking.finished(MessageOutcome::Cancelled);
+                    return;
                 }
             }
             if for_chat
@@ -1175,6 +1180,7 @@ impl Gateway {
         let dropped = dropped.into_iter().map(|queued| queued.message).collect();
         let (jobs, untold) = self.runner.jobs.cancel_owner_work(request, scope);
         self.runner.jobs.keep_untold_stops(untold);
+        let (ending, jobs): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| job.was_ending);
         let (questions, edits) = self
             .drivers
             .get(&request.transport)
@@ -1201,6 +1207,7 @@ impl Gateway {
             cancelled,
             dropped,
             jobs,
+            still_ending: !ending.is_empty(),
             questions,
             edits,
         }
@@ -2121,8 +2128,31 @@ impl ReloadState {
         let Ok(digest) = serving_digest(&candidate, &observed.digest) else {
             return Ok(());
         };
+        let changed = digest != self.gateway_digest;
         self.settle(candidate, observed, digest, refreshed_proxy);
+        if changed {
+            self.expire_absent_mail().await;
+        }
         Ok(())
+    }
+
+    async fn expire_absent_mail(&self) {
+        let store = match &*self.mail {
+            MailStore::Durable(store) => Arc::clone(store),
+            MailStore::Memory(_) => return,
+        };
+        let serving = self.active.load_full();
+        let expiring = offload(move || {
+            store.expire_absent_mail(SystemTime::now(), |address| serving.has_mailbox(address))
+        });
+        match expiring.await {
+            // The store reports its own failure.
+            Ok(Ok(()) | Err(StoreFailed)) => {}
+            Err(error) => dekopon_core::warn_event!(
+                event: "gateway_mail_expiry_task_failed",
+                class: dekopon_core::TaskOutcome::from(error).category()
+            ),
+        }
     }
 
     fn settle(

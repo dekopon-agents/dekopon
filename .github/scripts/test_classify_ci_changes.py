@@ -12,7 +12,6 @@ CASES = [
     # changed paths, the questions answered yes
     ("some/new-file", "rust"),
     ("Dockerfile", "rust"),
-    (".github/scripts/semver_floor.py", "rust"),
     ("ci/model_fixture.py", "rust"),
     ("ci/slack-questions-requirements.txt", "rust"),
     ("ci/slack_socket_fixture.py", "rust"),

@@ -537,6 +537,7 @@ async fn every_operation_instantiates_the_component_exactly_once() {
     assert_eq!(
         outcome,
         CommandRunOutcome::Proposed {
+            memory: None,
             secret_use: None,
             capability: capability.clone(),
             input: json!({"text": "", "piped": true}),

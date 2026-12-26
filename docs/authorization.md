@@ -18,10 +18,10 @@ It cannot add hosts, raise limits or bind credentials.
 A capability without a constraint set is denied before Cedar runs. Checks, digests and
 their jobs may only read because they run unattended. Storage needs a chat scope. Space storage
 requires a mapped channel. Agent and instance storage are unavailable in mapped channels and their
-wakes.
+wakes, except as a named memory. What a turn reads there stays in the room's history.
 
-The broker rejects undeclared principals, groups and secrets. The gateway owns the catalog,
-so a misspelled agent loads and matches nothing.
+The broker rejects undeclared principals, groups, secrets and memories. The gateway owns the
+catalog, so a misspelled agent loads and matches nothing.
 
 ## Subjects, attestation and principals
 

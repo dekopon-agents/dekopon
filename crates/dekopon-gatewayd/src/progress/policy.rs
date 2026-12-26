@@ -11,7 +11,8 @@ use dekopon_agent::{
     attachment::{AttachmentReference, PostError, PostReport, ReplyAttachments},
     progress::FOLLOW_ACTIVITY_DELAY,
 };
-use dekopon_model::ModelText;
+use dekopon_broker_protocol::ConversationKind;
+use dekopon_model::{ModelText, model::LiveText};
 use futures_util::future::BoxFuture;
 use tokio::{
     sync::{Notify, oneshot, watch},
@@ -24,11 +25,11 @@ use crate::{
         WorkingReaction,
     },
     progress::{
-        KeepAlive, StopCause, UNDELIVERED_REPLY, UndeliveredAnswer,
+        KeepAlive, StopCause, UndeliveredAnswer,
         adapter::{CallLines, EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
         cancel_label,
         card::{Cards, Surface},
-        live_answer::{Drawn, Finished, LiveAnswer},
+        live_answer::{Drawn, Finished, LiveAnswer, OPENS_AT_CHARS},
         text::{LiveNote, ProgressDetail, ProgressText, RenderState, Templates},
     },
     session::SessionCancellation,
@@ -342,7 +343,7 @@ impl Coordination {
                     text
                 })
             }
-            Delivery::Partial { .. } | Delivery::Failed { .. } | Delivery::NotDelivered => None,
+            Delivery::NotDelivered => None,
         };
     }
 
@@ -366,6 +367,7 @@ pub(crate) struct ProgressInputs {
     pub target: Option<LivenessTarget>,
     pub reply: ReplyTarget,
     pub transport: String,
+    pub conversation: ConversationKind,
     pub detail: ProgressDetail,
     pub liveness: Arc<ResolvedLiveness>,
     pub settings: LivenessSettings,
@@ -402,14 +404,19 @@ fn writes_live_answer(
         && target.is_some_and(|target| SlackReplier::streams_to(target, reply))
 }
 
-pub(crate) fn shows_live_text(
+pub(crate) fn live_text(
     driver: &dyn ChatDriver,
     settings: LivenessSettings,
     target: Option<&LivenessTarget>,
     reply: &ReplyTarget,
-) -> bool {
-    active_stream(driver, settings, target).is_some()
-        || writes_live_answer(driver, settings, target, reply)
+) -> LiveText {
+    if active_stream(driver, settings, target).is_some() {
+        LiveText::default()
+    } else if writes_live_answer(driver, settings, target, reply) {
+        LiveText::FromChars(OPENS_AT_CHARS)
+    } else {
+        LiveText::Hidden
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -586,9 +593,7 @@ impl ProgressPolicy {
             );
             // A worker that died without sending is why nothing was delivered.
             if delivered == Delivery::NotDelivered {
-                delivered = Delivery::Failed {
-                    cause: "progress-worker",
-                };
+                delivered = Delivery::unconfirmed("progress-worker", "progress-worker".to_owned());
             }
         }
         delivered
@@ -846,11 +851,15 @@ struct Pending {
 }
 
 #[derive(Debug, Eq, PartialEq)]
+pub(crate) enum UnsentFiles {
+    All(PostFate),
+    // Part of the reply arrived, all but these files included.
+    Only(Vec<usize>),
+}
+
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Delivery {
     NotDelivered,
-    Failed {
-        cause: &'static str,
-    },
     Stopped {
         confirmed: usize,
     },
@@ -858,46 +867,40 @@ pub(crate) enum Delivery {
         confirmed: usize,
         cause: &'static str,
         answer: UndeliveredAnswer,
-        files: PostFate,
+        files: UnsentFiles,
     },
     Delivered,
     MissingAttachments(Vec<usize>),
     UnconfirmedAttachments,
-    Partial {
-        failed_attachments: Vec<usize>,
-        cause: &'static str,
-    },
 }
 
 impl Delivery {
     pub(crate) fn accepted(&self) -> bool {
         match self {
             Self::Delivered | Self::MissingAttachments(_) | Self::UnconfirmedAttachments => true,
-            Self::Partial { .. }
-            | Self::Stopped { .. }
-            | Self::Undelivered { .. }
-            | Self::Failed { .. }
-            | Self::NotDelivered => false,
+            Self::Stopped { .. } | Self::Undelivered { .. } | Self::NotDelivered => false,
         }
     }
 
     pub(crate) fn may_have_landed(&self) -> bool {
         match self {
-            Self::Delivered
-            | Self::MissingAttachments(_)
-            | Self::UnconfirmedAttachments
-            | Self::Partial { .. } => true,
+            Self::Delivered | Self::MissingAttachments(_) | Self::UnconfirmedAttachments => true,
             Self::Stopped { confirmed } => *confirmed > 0,
             Self::Undelivered {
-                confirmed, answer, ..
+                confirmed,
+                answer,
+                files,
+                ..
             } => {
                 *confirmed > 0
-                    || match answer.fate {
-                        PostFate::Unconfirmed => true,
-                        PostFate::Refused => false,
+                    || match (answer.fate, files) {
+                        (PostFate::Unconfirmed, _) | (PostFate::Refused, UnsentFiles::Only(_)) => {
+                            true
+                        }
+                        (PostFate::Refused, UnsentFiles::All(_)) => false,
                     }
             }
-            Self::Failed { .. } | Self::NotDelivered => false,
+            Self::NotDelivered => false,
         }
     }
 
@@ -910,15 +913,13 @@ impl Delivery {
                 rest: false,
                 said,
             },
-            files: PostFate::Refused,
+            files: UnsentFiles::All(PostFate::Refused),
         }
     }
 
     pub(crate) fn failure(&self) -> Option<&'static str> {
         match self {
-            Self::Failed { cause }
-            | Self::Undelivered { cause, .. }
-            | Self::Partial { cause, .. } => Some(cause),
+            Self::Undelivered { cause, .. } => Some(cause),
             Self::NotDelivered
             | Self::Stopped { .. }
             | Self::Delivered
@@ -927,11 +928,22 @@ impl Delivery {
         }
     }
 
-    pub(crate) fn of(result: Result<(), TransportError>) -> Self {
+    pub(crate) fn of(result: Result<(), TransportError>, service: &str) -> Self {
         match result {
             Ok(()) => Self::Delivered,
             Err(error) => {
                 let category = error.category();
+                let fate = error.fate();
+                let lost = |confirmed, source: &TransportError, files| Self::Undelivered {
+                    confirmed,
+                    cause: source.category(),
+                    answer: UndeliveredAnswer {
+                        fate,
+                        rest: confirmed > 0,
+                        said: UndeliveredAnswer::said(source, service),
+                    },
+                    files,
+                };
                 let causes = dekopon_core::cause_chain(&error);
                 let mut cause = None;
                 let mut service_code = None;
@@ -942,33 +954,23 @@ impl Delivery {
                     }
                     TransportError::Undelivered {
                         confirmed,
-                        fate,
                         files,
                         source,
+                        ..
                     } => {
-                        let reason = source.category();
-                        cause = Some(reason);
-                        Self::Undelivered {
-                            confirmed,
-                            cause: reason,
-                            answer: UndeliveredAnswer {
-                                fate,
-                                rest: confirmed > 0,
-                                said: UndeliveredAnswer::said(&source),
-                            },
-                            files,
-                        }
+                        cause = Some(source.category());
+                        lost(confirmed, &source, UnsentFiles::All(files))
                     }
                     TransportError::AttachmentsMissing { failed } => {
                         Self::MissingAttachments(failed)
                     }
                     TransportError::AttachmentsUnconfirmed => Self::UnconfirmedAttachments,
                     TransportError::PartialDelivery {
+                        confirmed,
                         failed_attachments,
                         source,
                     } => {
-                        let reason = source.category();
-                        cause = Some(reason);
+                        cause = Some(source.category());
                         if let TransportError::ReplyRefused {
                             status: http,
                             service_code: code,
@@ -977,10 +979,7 @@ impl Delivery {
                             status = Some(http);
                             service_code = code;
                         }
-                        Self::Partial {
-                            failed_attachments,
-                            cause: reason,
-                        }
+                        lost(confirmed, &source, UnsentFiles::Only(failed_attachments))
                     }
                     TransportError::Attachment(_)
                     | TransportError::AttachmentTask { .. }
@@ -990,6 +989,7 @@ impl Delivery {
                     | TransportError::EmptyCredential { .. }
                     | TransportError::NonUtf8Credential { .. }
                     | TransportError::Request(_)
+                    | TransportError::MediaUpload(_)
                     | TransportError::Service { .. }
                     | TransportError::ReplyRefused { .. }
                     | TransportError::SessionStartLimit { .. }
@@ -1007,7 +1007,7 @@ impl Delivery {
                     | TransportError::Io(_)
                     | TransportError::InsecureSocket { .. }
                     | TransportError::Subject(_)
-                    | TransportError::Entropy(_) => Self::Failed { cause: category },
+                    | TransportError::Entropy(_) => lost(0, &error, UnsentFiles::All(fate)),
                 };
                 dekopon_core::error_event!(
                     event: "gateway_reply_failed",
@@ -1061,6 +1061,7 @@ struct Live {
     target: Option<LivenessTarget>,
     reply: ReplyTarget,
     transport: String,
+    conversation: ConversationKind,
     detail: ProgressDetail,
     liveness: Arc<ResolvedLiveness>,
     settings: LivenessSettings,
@@ -1117,6 +1118,7 @@ impl Live {
             target: inputs.target,
             reply: inputs.reply,
             transport: inputs.transport,
+            conversation: inputs.conversation,
             detail: inputs.detail,
             liveness: inputs.liveness,
             settings: inputs.settings,
@@ -1776,7 +1778,7 @@ impl Live {
             Terminal::Failed(_) | Terminal::Stopped(_) if let Some(text) = &reminder => {
                 Terminal::Failed(text.clone())
             }
-            Terminal::Stopped(StopCause::Cancelled(_))
+            Terminal::Stopped(StopCause::Cancelled(_) | StopCause::SealedThread)
                 if self.visibility.defers_activity()
                     && self.message.is_none()
                     && !self.indicator_active
@@ -1960,12 +1962,7 @@ impl Live {
             self.coordination.accept(&delivery, self.sent.take());
             // Only an answer or question is reported here: a stop or failure line that couldn't be
             // posted keeps the cause it already has.
-            if replying
-                && matches!(
-                    delivery,
-                    Delivery::Undelivered { .. } | Delivery::Stopped { .. }
-                )
-            {
+            if replying {
                 return self.report_undelivered(delivery, generation).await;
             }
             delivery
@@ -1998,19 +1995,20 @@ impl Live {
         delivery
     }
 
+    fn stopped(&self) -> Terminal {
+        let by = self.cancellation.source().unwrap_or(CancelSource::Operator);
+        Terminal::Stopped(StopCause::cancelled(by, self.conversation))
+    }
+
     fn notice(&self, delivery: &Delivery) -> Option<Terminal> {
         match delivery {
-            Delivery::Delivered
+            Delivery::NotDelivered
+            | Delivery::Delivered
             | Delivery::MissingAttachments(_)
             | Delivery::UnconfirmedAttachments => None,
-            Delivery::Stopped { .. } => Some(Terminal::Stopped(StopCause::Cancelled(
-                self.cancellation.source().unwrap_or(CancelSource::Operator),
-            ))),
+            Delivery::Stopped { .. } => Some(self.stopped()),
             Delivery::Undelivered { answer, .. } => {
                 Some(Terminal::Failed(answer.line().to_owned()))
-            }
-            Delivery::NotDelivered | Delivery::Failed { .. } | Delivery::Partial { .. } => {
-                Some(Terminal::Failed(UNDELIVERED_REPLY.to_owned()))
             }
         }
     }
@@ -2023,6 +2021,7 @@ impl Live {
                 CancelVia::MainBox => false,
             },
             StopCause::Cancelled(CancelSource::Operator | CancelSource::Budget { .. })
+            | StopCause::SealedThread
             | StopCause::Model(..)
             | StopCause::EmptyAnswer
             | StopCause::MaxSteps
@@ -2055,7 +2054,7 @@ impl Live {
                     return Delivery::NotDelivered;
                 };
                 self.sent = Some(task.question.text());
-                Delivery::of(slack.ask(target, task).await)
+                Delivery::of(slack.ask(target, task).await, self.reply.service())
             }
             Terminal::Failed(line) if self.visibility.defers_activity() => {
                 self.finalize(OutboundReply::text(line), generation, Finalizing::Line)
@@ -2081,7 +2080,7 @@ impl Live {
             Terminal::Stopped(cause) => {
                 let stopped = cause.line(&self.liveness.templates);
                 match (cause, streamed) {
-                    (StopCause::Cancelled(_), Some(partial)) => {
+                    (StopCause::Cancelled(_) | StopCause::SealedThread, Some(partial)) => {
                         self.finalize(
                             OutboundReply::text(ended(partial.as_str(), &stopped)),
                             generation,
@@ -2089,7 +2088,7 @@ impl Live {
                         )
                         .await
                     }
-                    (StopCause::Cancelled(_), None) => {
+                    (StopCause::Cancelled(_) | StopCause::SealedThread, None) => {
                         self.finalize(OutboundReply::text(stopped), generation, Finalizing::Line)
                             .await
                     }
@@ -2262,7 +2261,7 @@ impl Live {
             Finished::MayHaveLanded(source) => {
                 return Ok(Delivery::unconfirmed(
                     source.category(),
-                    UndeliveredAnswer::said(&source),
+                    UndeliveredAnswer::said(&source, self.reply.service()),
                 ));
             }
             Finished::Whole { showed } => {
@@ -2378,7 +2377,7 @@ impl Live {
                             self.message = None;
                             return Delivery::unconfirmed(
                                 source.category(),
-                                UndeliveredAnswer::said(&source),
+                                UndeliveredAnswer::said(&source, self.reply.service()),
                             );
                         }
                         (EditFailure::Late, Finalizing::Answer) if slack => {
@@ -2450,11 +2449,7 @@ impl Live {
                     confirmed: self.sent.as_ref().map_or(0, String::len),
                 }
             }
-            Delivery::MissingAttachments(failed)
-            | Delivery::Partial {
-                failed_attachments: failed,
-                ..
-            } => Delivery::MissingAttachments(failed),
+            Delivery::MissingAttachments(failed) => Delivery::MissingAttachments(failed),
             Delivery::Undelivered {
                 answer:
                     UndeliveredAnswer {
@@ -2465,13 +2460,23 @@ impl Live {
                 ..
             } => {
                 let line = may_not_have_attached(&names.join(", "));
-                Delivery::of(self.driver.reply(thread, OutboundReply::text(line)).await);
+                Delivery::of(
+                    self.driver.reply(thread, OutboundReply::text(line)).await,
+                    thread.service(),
+                );
                 match files {
-                    PostFate::Unconfirmed => Delivery::UnconfirmedAttachments,
-                    PostFate::Refused => Delivery::MissingAttachments((0..names.len()).collect()),
+                    UnsentFiles::All(PostFate::Unconfirmed) => Delivery::UnconfirmedAttachments,
+                    UnsentFiles::All(PostFate::Refused) => {
+                        Delivery::MissingAttachments((0..names.len()).collect())
+                    }
+                    UnsentFiles::Only(failed) => Delivery::MissingAttachments(failed),
                 }
             }
-            Delivery::NotDelivered | Delivery::Failed { .. } | Delivery::Undelivered { .. } => {
+            Delivery::Undelivered {
+                files: UnsentFiles::Only(failed),
+                ..
+            } => Delivery::MissingAttachments(failed),
+            Delivery::NotDelivered | Delivery::Undelivered { .. } => {
                 Delivery::MissingAttachments((0..names.len()).collect())
             }
         }
@@ -2499,7 +2504,7 @@ impl Live {
     async fn deliver(&mut self, reply: OutboundReply) -> Delivery {
         let driver = Arc::clone(&self.driver);
         self.sent = Some(reply.text.clone());
-        Delivery::of(driver.reply(&self.reply, reply).await)
+        Delivery::of(driver.reply(&self.reply, reply).await, self.reply.service())
     }
 
     // An answer goes the way a direct one does, so a stop still ends it.
@@ -2701,12 +2706,12 @@ async fn send_answer(
     reply: OutboundReply,
 ) -> Delivery {
     let Some(slack) = driver.slack() else {
-        return Delivery::of(driver.reply(target, reply).await);
+        return Delivery::of(driver.reply(target, reply).await, target.service());
     };
     cancellation.start_delivery();
     let result = slack.answer(target, reply, cancellation).await;
     cancellation.finish_delivery();
-    Delivery::of(result)
+    Delivery::of(result, target.service())
 }
 
 fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32, keep_alives: u32) {
@@ -2716,13 +2721,16 @@ fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32,
             audit.event = "gateway.progress",
             kind = match terminal {
                 Terminal::Answered(_) | Terminal::Question(_) => "terminal_answered",
-                Terminal::Stopped(StopCause::Cancelled(_)) => "terminal_cancelled",
+                Terminal::Stopped(StopCause::Cancelled(_) | StopCause::SealedThread) => "terminal_cancelled",
                 Terminal::Stopped(StopCause::Model(..) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
                 | Terminal::Failed(_) => "terminal_failed",
                 Terminal::Silent => "terminal_silent",
             },
             by = match terminal {
                 Terminal::Stopped(StopCause::Cancelled(by)) => Some(cancel_label(*by)),
+                Terminal::Stopped(StopCause::SealedThread) => Some(cancel_label(CancelSource::Budget {
+                    limit: BudgetLimit::WallClock,
+                })),
                 Terminal::Stopped(StopCause::Model(..) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
                 | Terminal::Answered(_) | Terminal::Question(_) | Terminal::Failed(_) | Terminal::Silent => None,
             },
@@ -2790,8 +2798,9 @@ async fn run(
                 return;
             }
             () = cancellation.cancelled() => {
-                let by = cancellation.source().unwrap_or(CancelSource::Operator);
-                let delivered = pending.ready(text).terminal(Terminal::Stopped(StopCause::Cancelled(by))).await;
+                let live = pending.ready(text);
+                let stopped = live.stopped();
+                let delivered = live.terminal(stopped).await;
                 if delivered.accepted() {
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
                 }
@@ -2869,9 +2878,9 @@ async fn run_live(
                 return;
             }
             () = cancellation.cancelled() => {
-                let by = cancellation.source().unwrap_or(CancelSource::Operator);
                 surface.drain_plan(&mut events);
-                let delivered = surface.terminal(Terminal::Stopped(StopCause::Cancelled(by))).await;
+                let stopped = surface.stopped();
+                let delivered = surface.terminal(stopped).await;
                 if delivered.accepted() {
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
                 }

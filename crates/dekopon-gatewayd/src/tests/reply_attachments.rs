@@ -2247,8 +2247,8 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
             Between::Restart,
             &[DID_NOT],
         ),
-        (Lost::DiscordFile, Between::Nothing, &[DID_NOT]),
-        (Lost::DiscordFile, Between::Restart, &[]),
+        (Lost::DiscordFile, Between::Nothing, &[MAY, WORDS]),
+        (Lost::DiscordFile, Between::Restart, &[WORDS]),
     ] {
         let directory = temporary();
         let journal = temporary();

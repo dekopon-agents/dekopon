@@ -197,6 +197,7 @@ fn begin(
             thread_ts: Some(ROOT.to_owned()),
         },
         transport: "scientist-slack".to_owned(),
+        conversation: dekopon_broker_protocol::ConversationKind::Channel,
         detail: ProgressDetail::Plain,
         settings: liveness.settings,
         keep_alive: liveness.keep_alive.clone(),

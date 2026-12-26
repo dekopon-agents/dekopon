@@ -665,6 +665,7 @@ async fn work_names_the_login_it_started_with_even_when_nobody_named_it_and_neve
             trace_parent: ids.trace_parent(),
             capability: "farm.start".parse().unwrap(),
             input: json!({"job":"j1"}),
+            memory: None,
             secret_use,
         };
         let request = RequestEnvelope::invoke(
