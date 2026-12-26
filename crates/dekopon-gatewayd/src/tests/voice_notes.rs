@@ -585,6 +585,38 @@ async fn a_failed_listening_call_is_the_tools_error_and_the_turn_goes_on() {
     }
 }
 
+#[tokio::test]
+async fn a_listening_answer_that_drops_partway_is_asked_for_again() {
+    use super::failover::{answer_events, dropped_after, streamed};
+    let ear = Ear::voice().await;
+    let (agent, asked) = model_server(vec![listen_call(json!({"id": 1})), answer("A cat.")]);
+    let calls = AtomicUsize::new(0);
+    let listener = serve_http(move |_, _, _| match calls.fetch_add(1, Ordering::Relaxed) {
+        0 => dropped_after(&answer_events("half")),
+        _ => streamed(&answer_events("a cat meows")),
+    });
+    let mut route = listening_route(&agent, &listener);
+    let model = Arc::make_mut(route.listen_model.as_mut().unwrap());
+    let config::ModelConfig::OpenaiCompatible { stream, .. } = model else {
+        panic!("{model:?}")
+    };
+    *stream = true;
+    let journal = temporary();
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        ear.runner(journal.path(), 1_000_000),
+        route,
+        ear.note.clone(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), ["A cat."]);
+    let heard = tool_results(&asked.lock()[1]).concat();
+    assert!(heard.contains("a cat meows"), "{heard}");
+    assert!(!heard.contains("half"), "{heard}");
+    ear.peer.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spent_budget_refuses_the_listening_call_before_it_is_sent() {
     const LIMIT: u64 = 20_000;
