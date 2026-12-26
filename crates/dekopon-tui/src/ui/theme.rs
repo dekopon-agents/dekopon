@@ -1,3 +1,4 @@
+use dekopon_broker_protocol::EffectKind;
 use ratatui::style::Color;
 
 #[derive(Clone, Copy, Debug)]
@@ -11,11 +12,11 @@ impl Theme {
     pub const FORGOTTEN: Color = Color::DarkGray;
 
     #[must_use]
-    pub const fn effect(effect: &str) -> Color {
-        match effect.as_bytes() {
-            b"external-write" => Self::EXTERNAL_WRITE,
-            b"local-write" => Self::LOCAL_WRITE,
-            _ => Self::READ_ONLY,
+    pub const fn effect(effect: EffectKind) -> Color {
+        match effect {
+            EffectKind::ExternalWrite => Self::EXTERNAL_WRITE,
+            EffectKind::LocalWrite => Self::LOCAL_WRITE,
+            EffectKind::ReadOnly => Self::READ_ONLY,
         }
     }
 }
