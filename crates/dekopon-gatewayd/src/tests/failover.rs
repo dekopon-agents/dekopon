@@ -421,14 +421,14 @@ async fn failover_retries_only_unframed_truncation_before_output() {
     }
 }
 
-pub(super) fn answer_events(text: &str) -> String {
+pub(crate) fn answer_events(text: &str) -> String {
     format!(
         "data: {}\n\n",
         json!({"choices":[{"delta":{"content":text}}]})
     )
 }
 
-pub(super) fn dropped_after(sent: &str) -> Vec<u8> {
+pub(crate) fn dropped_after(sent: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sent}",
         sent.len() + 1
@@ -437,9 +437,12 @@ pub(super) fn dropped_after(sent: &str) -> Vec<u8> {
 }
 
 fn streamed_done() -> Vec<u8> {
+    streamed(&answer_events("done"))
+}
+
+pub(crate) fn streamed(events: &str) -> Vec<u8> {
     format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}data: {}\n\ndata: [DONE]\n\n",
-        answer_events("done"),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{events}data: {}\n\ndata: [DONE]\n\n",
         json!({"choices":[{"delta":{},"finish_reason":"stop"}]})
     )
     .into_bytes()

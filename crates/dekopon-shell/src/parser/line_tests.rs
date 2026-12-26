@@ -613,7 +613,8 @@ fn a_subscript_reads_each_character_a_bounded_number_of_times() {
 
 #[test]
 fn a_subscripts_nested_expansions_keep_their_own_quotes_newlines_and_substitutions() {
-    assert_lexical("a[${i[0\n+0]}]=x", LexError::MultipleIndexExpressions);
+    parse("a[${i[0\n+0]}]=x").expect("a newline inside an index");
+    assert_lexical("a[${i[ \n]}]=x", LexError::EmptyIndex);
     for script in [
         "a[$(( $(echo 0 # )\n) + 1 ))]=x",
         "a[\"$(( $(echo 0 # )\n) + 1 ))\"]+=x",

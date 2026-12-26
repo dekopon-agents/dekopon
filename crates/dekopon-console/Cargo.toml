@@ -19,7 +19,7 @@ humantime.workspace = true
 dekopon-broker.workspace = true
 dekopon-brokerd.workspace = true
 dekopon-config.workspace = true
-dekopon-core.workspace = true
+dekopon-core = { workspace = true, features = ["cli", "tokio-task"] }
 dekopon-gatewayd.workspace = true
 dekopon-process.workspace = true
 dekopon-shell.workspace = true

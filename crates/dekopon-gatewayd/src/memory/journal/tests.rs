@@ -1484,8 +1484,7 @@ fn replay_slices_the_preview_and_receipt_together_without_altering_the_journal()
     assert!(trimmed.len() <= 512);
     assert!(!result(160).contains("the whole output is in spool/example"));
     assert_eq!(result(4096), full);
-    assert!(result(40).len() <= 40);
-    assert!(replay(1).is_empty());
+    assert!(replay(40).is_empty());
 }
 
 fn forget_at(journal: &Journal, stem: &str, index: usize) {

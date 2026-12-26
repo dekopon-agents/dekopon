@@ -2,11 +2,7 @@ use dekopon_broker_protocol::{Conversation, ConversationKind};
 use dekopon_core::Subject;
 use serde::{Deserialize, Serialize};
 
-use crate::transport::MAX_INBOUND_TEXT_BYTES;
-
 pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024;
-// The gateway writes the sender and the file list into the same prompt allowance.
-pub(crate) const MAX_TEXT_BYTES: usize = MAX_INBOUND_TEXT_BYTES - 1024;
 // A multiple of three encodes without padding and leaves room for the JSON around it.
 pub(crate) const FILE_CHUNK_BYTES: usize = 45 * 1024;
 

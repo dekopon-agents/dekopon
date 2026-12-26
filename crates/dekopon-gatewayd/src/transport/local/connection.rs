@@ -17,14 +17,16 @@ use tracing::Instrument as _;
 use super::{
     LocalDriver, LocalTransport, Place,
     upload::{Upload, UploadError},
-    wire::{FileChunk, MAX_LINE_BYTES, MAX_TEXT_BYTES, Outcome, Request},
+    wire::{FileChunk, MAX_LINE_BYTES, Outcome, Request},
 };
 use crate::{
-    asset::{MAX_ASSETS_PER_MESSAGE, PendingAsset},
+    asset::PendingAsset,
     message_status::{Tracking, TurnWatch},
     transport::{
         AckToken, CancelButton as _, CancelPress, CancelRequest, InboundMessage, LivenessTarget,
-        MessageId, ReplyTarget, StopPlace, TransportEvent, receive_span, record_conversation,
+        MessageId, ReplyTarget, StopPlace, TransportEvent,
+        limits::{local_and_fauxlack::MAX_TEXT_BYTES, shared::MAX_ASSETS_PER_MESSAGE},
+        receive_span, record_conversation,
     },
 };
 

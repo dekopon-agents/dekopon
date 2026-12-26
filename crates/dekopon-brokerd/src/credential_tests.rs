@@ -602,7 +602,8 @@ permit(principal == Dekopon::Principal::"alice",
                 access.warnings.as_slice(),
                 [CredentialWarning::Unbound { secret, .. }] if secret.as_str() == PENDING
             ),
-            "{access}"
+            "{:?}",
+            access.warnings
         );
         let refused = fetch(&candidate, "127.0.0.1:9", "pending", Some(PENDING)).await;
         assert_eq!(refused.result.outcome, InvocationOutcome::Denied);

@@ -224,6 +224,8 @@ While a job is running, --result shows output so far with outcome running and ex
 Example: `sleep 5 & jobs --result \"$!\"; wait`
 Reading leaves the output for `wait` and does not cancel the completion notice.
 Start one with `command &`. `$!` is its number, and `wait` prints what it wrote.
+In a pipeline, a stage waits for the jobs that write into its pipe, so
+`for u in a b; do fetch $u & done | sort` sorts all of it.
 Worth it for commands that take many seconds and don't need each other: a clone, a subagent, a long
 python run. Together they take as long as the slowest.
 Little gained on quick reads. Putting `a; b` in one script saves more than running them side by side,
@@ -237,13 +239,15 @@ that are left. Its output starts another turn for you.
 In a watch's script or a digest, jobs can only read, and any still running when it ends are stopped.";
     Wait => "wait", "wait for every job this script started, or only the numbers given, and print what each wrote.
 The exit status is the last one's. Files a job wrote with `> NAME` can be read after its wait.
+In a pipeline, a stage waits for the jobs that write into its pipe, so
+`for u in a b; do fetch $u & done | sort` sorts all of it.
 If the script's time runs out first, a background job keeps going and reports back later.";
     Kill => "kill", "stop jobs by number, and any it started. What a job already did stays done.";
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
     Tail => "tail", "-n N --lines N -N -n +N -c N -c +N --bytes N";
     Grep => "grep", "-v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N";
-    Sed => "sed", "-n -e -E";
+    Sed => "sed", "-n -e -E -r";
     Cut => "cut", "-d -f -c";
     Uniq => "uniq", "-c -d -u";
     Wc => "wc", "-l -w -c";
@@ -657,7 +661,7 @@ mod tests {
         );
         assert_eq!(
             run("sed --help").output,
-            "sed: -n -e -E\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`.\nThe commands are `p`, `d`, `q` and `s/PATTERN/TEXT/FLAGS`, separated by `;`, a newline or another `-e`. An address before a command picks its lines: `2`, `$`, `/PATTERN/` or a range such as `2,/PATTERN/`; `!` after it picks the others. In TEXT `&` is the match and `\\1` a group. FLAGS are `g`, `i`, `p` and a number. `sed '/BEGIN/,/END/!d;/^#/d' notes.txt` prints the lines from BEGIN to END without the comments.\nWithout `-E` a pattern is a basic one and works as in GNU: `\\|`, `\\+`, `\\?`, `\\(` and `\\{` are operators, and the bare characters are text. Where alternatives overlap, the first one written wins: `echo ab | sed -E 's/a|ab/X/'` prints `Xb`."
+            "sed: -n -e -E -r\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`.\nThe commands are `p`, `d`, `q` and `s/PATTERN/TEXT/FLAGS`, separated by `;`, a newline or another `-e`. An address before a command picks its lines: `2`, `$`, `/PATTERN/` or a range such as `2,/PATTERN/`; `!` after it picks the others. In TEXT `&` is the match and `\\1` a group. FLAGS are `g`, `i`, `p` and a number. `sed '/BEGIN/,/END/!d;/^#/d' notes.txt` prints the lines from BEGIN to END without the comments.\nWithout `-E` a pattern is a basic one and works as in GNU: `\\|`, `\\+`, `\\?`, `\\(` and `\\{` are operators, and the bare characters are text. Where alternatives overlap, the first one written wins: `echo ab | sed -E 's/a|ab/X/'` prints `Xb`."
         );
         assert_eq!(run("true --help").output, "true: no flags");
         assert_eq!(

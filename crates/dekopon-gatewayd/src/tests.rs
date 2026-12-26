@@ -101,7 +101,7 @@ mod discord;
 #[path = "tests/durable_store.rs"]
 mod durable_store;
 #[path = "tests/failover.rs"]
-mod failover;
+pub(crate) mod failover;
 mod failure_replies;
 mod follow_dispatch;
 mod follow_leave;

@@ -240,7 +240,6 @@ pub(crate) enum LexError {
     },
     UnterminatedIndex,
     EmptyIndex,
-    MultipleIndexExpressions,
     UnterminatedArithmetic,
     ArithmeticClosingText,
     DuplicationTarget,
@@ -287,7 +286,6 @@ impl std::fmt::Display for LexError {
             Self::OperatorInParameter { operator, character } => write!(formatter, "`{}` is not allowed inside a ${{}} parameter expansion", operator.as_ref().map_or_else(|| character.to_string(), ToString::to_string)),
             Self::UnterminatedIndex => formatter.write_str("unterminated ${NAME[index]} reference"),
             Self::EmptyIndex => formatter.write_str("empty ${NAME[index]} reference"),
-            Self::MultipleIndexExpressions => formatter.write_str("${NAME[index]} accepts exactly one index expression"),
             Self::UnterminatedArithmetic => formatter.write_str("unterminated $(( ... ))"),
             Self::ArithmeticClosingText => formatter.write_str("unexpected text between the closing parentheses of $(( ... ))"),
             Self::DuplicationTarget => formatter.write_str("a duplication must name a stream: write `>&1` or `>&2`; to write a buffer use `> name`, `2> name`, or `&> name`"),
@@ -1731,9 +1729,8 @@ impl<'a> Lexer<'a> {
             };
             match character {
                 ']' if brackets == 0 => break index,
-                ' ' | '\t' | '\r' => self.finish_word(),
                 '\n' => {
-                    self.finish_word();
+                    self.push_literal(character);
                     self.line += 1;
                 }
                 '\\' => self.read_escape()?,
@@ -1761,19 +1758,18 @@ impl<'a> Lexer<'a> {
             "*" => return Ok(Index::AllJoined),
             _ => {}
         }
-        let mut words =
-            std::mem::take(&mut self.tokens)
-                .into_iter()
-                .filter_map(|token| match token.kind {
-                    TokenKind::Word(word) => Some(word),
-                    _ => None,
-                });
-        let refusal = match (words.next(), words.next()) {
-            (Some(word), None) => return Ok(Index::At(word)),
-            (None, _) => LexError::EmptyIndex,
-            (Some(_), Some(_)) => LexError::MultipleIndexExpressions,
-        };
-        self.refused(ParseError::lexical(line, refusal), Index::All)
+        let word = std::mem::take(&mut self.tokens)
+            .into_iter()
+            .find_map(|token| match token.kind {
+                TokenKind::Word(word) => Some(word),
+                _ => None,
+            });
+        match word {
+            Some(word) if !self.source[start..end].trim().is_empty() => Ok(Index::At(word)),
+            Some(_) | None => {
+                self.refused(ParseError::lexical(line, LexError::EmptyIndex), Index::All)
+            }
+        }
     }
 
     fn read_balanced(&mut self, dollar_index: usize) -> Result<String, ParseError> {

@@ -14,7 +14,7 @@ use super::{Host, worker::Control};
 use crate::{
     CapabilityInvoker, FINISHED_JOBS, JobCompletion, JobControl, JobProgress, JobRead, JobRefusal,
     JobResult, JobRoom, JobSeed, JobWait, Kept, WholeOutput,
-    job::{JobPart, LocalJobs, ReturnedFiles, Stored},
+    job::{JobPart, LocalJobs, ReturnedFiles, Stored, cut_off},
 };
 
 #[derive(Deserialize, Serialize)]
@@ -70,6 +70,7 @@ fn oversized(bytes: u64) -> Option<String> {
 }
 
 struct Started {
+    text: Arc<str>,
     completion: JobCompletion,
     files: Arc<ReturnedFiles>,
 }
@@ -154,6 +155,13 @@ impl<'a> Desk<'a> {
             Ask::List => Stored::of(&control.list()),
             Ask::Wait(ids) => {
                 let answers = control.wait(&ids, &|| host.tree.check_active().is_ok());
+                for (&id, answer) in ids.iter().zip(&answers) {
+                    if let Ok(JobWait::Interrupted) = answer {
+                        let started = self.started.lock();
+                        let text = started.get(&id).map(|job| &*job.text);
+                        host.stopped_calls.lock().push(cut_off(id, text));
+                    }
+                }
                 let settled = ids.into_iter().zip(answers);
                 Stored::of(
                     &settled
@@ -186,16 +194,19 @@ impl<'a> Desk<'a> {
         let id = control.start(JobSeed {
             completion: completion.clone(),
             progress: JobProgress::for_job(host.tree, &host.limits),
-            text,
+            text: Arc::clone(&text),
             script: self.script.into(),
             part,
             variables,
             files: Arc::downgrade(&files),
             tree: host.tree.clone(),
         })?;
-        self.started
-            .lock()
-            .insert(id, Started { completion, files });
+        let started = Started {
+            text,
+            completion,
+            files,
+        };
+        self.started.lock().insert(id, started);
         Ok(id)
     }
 

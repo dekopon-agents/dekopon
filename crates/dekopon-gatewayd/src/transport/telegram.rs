@@ -18,15 +18,15 @@ use crate::{
         MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry, ReplyTarget,
         SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit, TransportError,
         TransportEvent, TransportIdentity, TypingLease, asset_buffer, bound_inbound,
-        credential_client, floor_boundary, receive_span, record_conversation, reserve_for_chunk,
-        retry_after_from_body, split_message,
+        credential_client, floor_boundary,
+        limits::telegram::{
+            ATTACHMENTS_PER_REPLY, MAX_MEDIA_CAPTION_CHARS, MAX_MESSAGE_CHARS, MAX_STREAM_CHARS,
+        },
+        receive_span, record_conversation, reserve_for_chunk, retry_after_from_body, split_message,
     },
 };
 
 const MAX_ATTACHMENT_NAME_BYTES: usize = 128;
-const MAX_MESSAGE_CHARS: usize = 4_096;
-const MAX_STREAM_CHARS: usize = 4_000;
-const MAX_MEDIA_CAPTION_CHARS: usize = 1_024;
 
 const POLL_SECONDS: u64 = 50;
 const POLL_TIMEOUT: Duration = Duration::from_secs(POLL_SECONDS + 20);
@@ -957,9 +957,8 @@ impl TelegramMedia {
 #[async_trait]
 impl ChatDriver for TelegramDriver {
     fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
-        // Each attachment is its own message, so the count bounds how many messages one reply posts.
         dekopon_agent::attachment::AttachmentLimit::new(
-            4,
+            ATTACHMENTS_PER_REPLY,
             dekopon_agent::attachment::Holding::OneAtATime,
         )
     }

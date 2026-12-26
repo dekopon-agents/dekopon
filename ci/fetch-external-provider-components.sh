@@ -5,7 +5,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 DESTINATION [jsonplaceholder|gh|follow|gateway-actions|gateway-control ...]" >&2
+  echo "usage: $0 DESTINATION [gh|follow|gateway-actions|gateway-control ...]" >&2
   exit 2
 fi
 
@@ -14,8 +14,6 @@ shift
 providers=("$@")
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 tracked=$(git -C "$root" ls-files -- \
-  examples/providers/jsonplaceholder examples/providers/jsonplaceholder-provider.wasm \
-  examples/providers/jsonplaceholder-provider.wasm.sha256 \
   examples/providers/gh examples/providers/gh-provider.wasm \
   examples/providers/gh-provider.wasm.sha256 \
   examples/providers/follow-provider.wasm examples/providers/follow-provider.wasm.sha256 \
@@ -26,7 +24,7 @@ tracked=$(git -C "$root" ls-files -- \
   exit 1
 }
 if [[ ${#providers[@]} -eq 0 ]]; then
-  providers=(jsonplaceholder gh follow gateway-actions gateway-control)
+  providers=(gh follow gateway-actions gateway-control)
 fi
 
 seen=' '
@@ -34,7 +32,7 @@ released=()
 built=()
 for provider in "${providers[@]}"; do
   case "$provider" in
-    jsonplaceholder|gh|follow) released+=("$provider") ;;
+    gh|follow) released+=("$provider") ;;
     gateway-actions|gateway-control) built+=("$provider") ;;
     *)
       echo "error: unknown external provider: $provider" >&2
@@ -99,16 +97,6 @@ fetch_provider() {
       source_ref=refs/tags/v0.1.0
       source_digest=c42d15c9b7779f5e86f83748842f5fff20bee76d
       ;;
-    jsonplaceholder)
-      repository=dekopon-agents/dekopon-provider-jsonplaceholder
-      asset=jsonplaceholder-provider.wasm
-      release=v0.3.0
-      expected_sha=b20e20c675bfaa357623bfe443c2c4793938548e4cd1addc90dc23e9fe3c65c1
-      expected_size=470999
-      signer="$repository/.github/workflows/release.yml"
-      source_ref=refs/tags/v0.3.0
-      source_digest=2deb4e8931c025055ec2f7ba96ca124d894093f5
-      ;;
     gh)
       repository=dekopon-agents/dekopon-provider-gh
       asset=gh-provider.wasm
@@ -166,7 +154,6 @@ publish_provider() {
   local provider=$1
   local asset
   case "$provider" in
-    jsonplaceholder) asset=jsonplaceholder-provider.wasm ;;
     gh) asset=gh-provider.wasm ;;
     follow) asset=follow-provider.wasm ;;
   esac

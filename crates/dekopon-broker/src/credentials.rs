@@ -389,9 +389,6 @@ impl fmt::Display for CredentialAccess {
         for row in &self.uncredentialed {
             write!(formatter, "\n{row}")?;
         }
-        for warning in &self.warnings {
-            write!(formatter, "\n{warning}")?;
-        }
         Ok(())
     }
 }

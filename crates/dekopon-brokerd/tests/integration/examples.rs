@@ -712,6 +712,16 @@ fn github_stand_in(head: &'static str) -> LoopbackServer {
             serde_json::json!({ "total_count": 0, "workflow_runs": [] })
         } else if target.ends_with("/reviews") {
             serde_json::json!({ "id": 1, "state": "COMMENTED", "commit_id": head })
+        } else if target.contains("/files") {
+            let patch = "+".repeat(4_000);
+            (0..100)
+                .map(|index| {
+                    serde_json::json!({
+                        "filename": format!("src/{index}.rs"), "status": "modified",
+                        "additions": 1, "deletions": 0, "patch": patch,
+                    })
+                })
+                .collect()
         } else {
             serde_json::json!({
                 "number": 7, "title": "Add a flag", "body": "", "state": "open", "draft": false,
@@ -779,7 +789,7 @@ async fn the_chart_sample_works_in_its_own_organization_and_is_refused_in_anothe
     let read = format!("repo read-file README.md --ref {HEAD}");
     let comment = format!("pr review 7 --comment --body Summary --match-head-commit {HEAD}");
     let checks: [&str; 4] = [PULL, &check_runs, &statuses, &runs];
-    let commands: [(&str, &str, &[&str]); 5] = [
+    let commands: [(&str, &str, &[&str]); 6] = [
         (
             "gh.pull-request.comment",
             &comment,
@@ -787,6 +797,11 @@ async fn the_chart_sample_works_in_its_own_organization_and_is_refused_in_anothe
         ),
         ("gh.content.read", &read, &[&file]),
         ("gh.pull-request.read", "pr view 7", &[PULL]),
+        (
+            "gh.pull-request.read",
+            "pr view 7 --json title,files",
+            &[PULL, "GET pulls/7/files?per_page=100"],
+        ),
         ("gh.pull-request.diff", "pr diff 7", &[PULL]),
         ("gh.pull-request.status", "pr checks 7", &checks),
     ];
@@ -1495,6 +1510,37 @@ fn broker_diff_refuses_unparseable_policy_in_either_input() {
         assert!(diagnostic.contains(policy_path.to_str().expect("policy path")));
         assert!(diagnostic.contains("could not be parsed (byte offsets "));
         assert!(!diagnostic.contains(marker));
+    }
+}
+
+#[test]
+fn broker_diff_says_why_the_broker_refuses_either_input() {
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let previous = copy_broker_diff_example(&temporary.path().join("previous"));
+    let invalid = copy_broker_diff_example(&temporary.path().join("invalid"));
+    write_broker_fixture(
+        &invalid.with_file_name("policies.cedar"),
+        &read("policies.cedar").replace("http-probe.fetch", "http-probe.purge"),
+    );
+    let cause = "broker policy could not start: policy permits capability http-probe.purge, \
+                 which has no constraint set";
+
+    let check = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+        .arg("check")
+        .arg(&invalid)
+        .output()
+        .expect("run broker check");
+    let report = String::from_utf8(check.stdout).expect("check report");
+    assert!(report.contains(&format!("problem\t{cause}\n")), "{report}");
+
+    for (proposed, baseline) in [(&invalid, &previous), (&previous, &invalid)] {
+        let output = broker_diff(proposed, baseline, &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).expect("diff refusal"),
+            format!("dekopon-brokerd: {cause}\n")
+        );
     }
 }
 

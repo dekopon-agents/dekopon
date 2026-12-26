@@ -128,18 +128,18 @@ impl Evaluator<'_> {
         let index = self.subscript(name, &word, Some(TextAccess::Remove))?;
         match self.binding(name) {
             None => Ok(true),
-            Some(Binding::Scalar(_)) if index == 0 => {
+            Some(Binding::Scalar(_) | Binding::Live(_)) if index == 0 => {
                 self.unset_variable(name);
                 Ok(true)
             }
-            Some(Binding::Scalar(_)) => Ok(false),
+            Some(Binding::Scalar(_) | Binding::Live(_)) => Ok(false),
             Some(Binding::Indexed(array)) => {
                 let index = array::resolve(name, index, array.items.len())?;
                 self.budget.charge_step()?;
                 self.with_binding::<LimitExceeded>(name, |_, slot| {
                     match slot {
                         Some(Binding::Indexed(array)) => array.clear(index),
-                        Some(Binding::Scalar(_)) | None => {}
+                        Some(Binding::Scalar(_) | Binding::Live(_)) | None => {}
                     }
                     Ok(())
                 })?;

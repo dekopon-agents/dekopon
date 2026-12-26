@@ -5,15 +5,17 @@ use dekopon_agent::attachment::{
 };
 use tracing::Instrument as _;
 
-use crate::transport::{asset_buffer, floor_boundary, hydration::HydratedImage, reserve_for_chunk};
+use crate::transport::{
+    asset_buffer, floor_boundary,
+    hydration::HydratedImage,
+    limits::whatsapp::{MAX_IMAGE_BYTES, MAX_MEDIA_BYTES},
+    reserve_for_chunk,
+};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 use super::*;
 
-pub(crate) const MAX_IMAGE_BYTES: usize = 5_000_000;
-const MAX_MEDIA_BYTES: usize = 16_000_000;
-pub(super) const MAX_CAPTION_CHARS: usize = 1024;
 const MAX_DOCUMENT_NAME_BYTES: usize = 128;
 const PNG: &str = "image/png";
 const JPEG: &str = "image/jpeg";

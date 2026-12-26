@@ -103,18 +103,7 @@ pub(crate) fn jobs(
             if ids_only {
                 return row.id.to_string();
             }
-            let end = row
-                .text
-                .char_indices()
-                .map(|(index, _)| index)
-                .take_while(|index| *index <= 200)
-                .last()
-                .unwrap_or(0);
-            let text = if row.text.len() <= 200 {
-                &row.text
-            } else {
-                &row.text[..end]
-            };
+            let text = crate::job::head(&row.text);
             match row.state {
                 JobState::Running { elapsed } => {
                     let mut line = format!("[{}] running {}s", row.id, elapsed.as_secs());
@@ -162,7 +151,6 @@ pub(crate) fn wait(
     } else {
         ids
     };
-    let mut interrupted = false;
     let mut status = ExitCode::SUCCESS;
     let mut refusal = None;
     let answers = control.wait(&ids, &|| {
@@ -174,7 +162,7 @@ pub(crate) fn wait(
                 status = result.exit;
                 context.jobs.ready.push((id, Collection::Exited(result)));
             }
-            Ok(JobWait::Interrupted) => interrupted = true,
+            Ok(JobWait::Interrupted) => context.jobs.cut_off.push(id),
             Err(error) => {
                 if error == crate::JobRefusal::NotYours(id)
                     && context.jobs.targets.contains_key(&id)
@@ -185,7 +173,7 @@ pub(crate) fn wait(
             }
         }
     }
-    if interrupted {
+    if !context.jobs.cut_off.is_empty() {
         context.budget.charge_step()?;
     }
     if let Some(error) = refusal {

@@ -7,6 +7,7 @@ use dekopon_agent::{
     memory_tools::Rung,
     prompt::{MemoryNotice, ThreadReader},
 };
+use dekopon_core::tool_output::{Form, Strategy};
 use dekopon_model::{
     body::OpaqueSource,
     model::{Backend, ModelKey, ModelMessage},
@@ -40,6 +41,8 @@ pub(crate) struct PriorRecord {
     pub rung: Option<Rung>,
     pub pin: Option<Rung>,
     pub hot: bool,
+    // What `trim_results` was asked to save, not what it saved: only the same request cuts to the same bytes.
+    pub cut: u64,
     pub assets: Vec<PriorAsset>,
 }
 
@@ -140,6 +143,7 @@ impl Projected {
 }
 
 const EARLIER: &str = "[gateway: earlier conversation]";
+const RESULT_CUT: &str = "[gateway: result cut to save room; read it again if needed]";
 
 fn ladder(head: &Head) -> Vec<Rung> {
     let mut rungs = vec![Rung::Native];
@@ -242,14 +246,60 @@ struct Native {
     bytes: u64,
     opaque_dropped: u32,
     positions: Vec<(u32, usize)>,
+    cut: u64,
+}
+
+fn marks_cuts(strategy: &Strategy) -> bool {
+    match &strategy.text.elision {
+        None => false,
+        Some(
+            Form::Always(text)
+            | Form::Conditional {
+                otherwise: text, ..
+            },
+        ) => !text.is_empty(),
+    }
+}
+
+fn cut_result(strategy: &Strategy, original: &str, room: usize) -> String {
+    let shown = dekopon_shell::context_slice(strategy, original, room);
+    if original.len() <= room || (marks_cuts(strategy) && !original.contains(&shown)) {
+        return shown;
+    }
+    let room = room.saturating_sub(RESULT_CUT.len() + 1);
+    let mut shown = dekopon_shell::context_slice(strategy, original, room);
+    if !shown.is_empty() {
+        shown.push('\n');
+    }
+    shown.push_str(RESULT_CUT);
+    shown
 }
 
 impl Native {
-    fn trim_results(
-        &mut self,
-        mut excess: u64,
-        strategy: &dekopon_core::tool_output::Strategy,
-    ) -> Result<(), JournalError> {
+    // Never more than `trim_results` can save, or a repack keeps turns that cannot fit.
+    fn trimmable(&self) -> u64 {
+        self.messages
+            .iter()
+            .filter_map(|message| {
+                let ModelMessage::Journal {
+                    message:
+                        ReplayMessage::Tool {
+                            text: Text::File { offset, len, .. },
+                            ..
+                        },
+                } = message
+                else {
+                    return None;
+                };
+                let suffix = self.receipts.get(offset).map_or(0, String::len) as u64;
+                Some((len + suffix).saturating_sub(RESULT_CUT.len() as u64))
+            })
+            .sum()
+    }
+
+    fn trim_results(&mut self, mut excess: u64, strategy: &Strategy) -> Result<u64, JournalError> {
+        let before = self.bytes;
+        self.cut = excess;
         for message in self.messages.iter_mut() {
             if excess == 0 {
                 break;
@@ -270,10 +320,13 @@ impl Native {
             };
             let suffix = self.receipts.get(&offset).map_or("", String::as_str);
             let cost = len.saturating_add(suffix.len() as u64);
-            let room = cost.saturating_sub(excess);
+            if cost <= RESULT_CUT.len() as u64 {
+                continue;
+            }
+            let room = cost.saturating_sub(excess).max(RESULT_CUT.len() as u64);
             let mut original = whole(file, offset, len)?;
             original.push_str(suffix);
-            let shown = dekopon_shell::context_slice(
+            let shown = cut_result(
                 strategy,
                 &original,
                 usize::try_from(room).unwrap_or(usize::MAX),
@@ -284,7 +337,7 @@ impl Native {
             self.bytes -= saved;
             excess = excess.saturating_sub(saved);
         }
-        Ok(())
+        Ok(before - self.bytes)
     }
 }
 
@@ -563,6 +616,7 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
         bytes,
         opaque_dropped,
         positions,
+        cut: 0,
     })
 }
 
@@ -607,7 +661,7 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
 
 pub(crate) fn project_with_strategy(
     input: &ProjectionInput<'_>,
-    strategy: &dekopon_core::tool_output::Strategy,
+    strategy: &Strategy,
 ) -> Result<Projected, JournalError> {
     let records = input.records;
     let hot_from = input.hot_from();
@@ -657,7 +711,13 @@ pub(crate) fn project_with_strategy(
         .iter()
         .map(|head| native(input, head))
         .collect::<Result<_, _>>()?;
-    let total = |rungs: &[Option<Rung>], rows: &[Vec<assets::Row>]| -> u64 {
+    for (i, head) in records.iter().enumerate() {
+        let cut = prior_of(head.header.turn).map_or(0, |prior| prior.cut);
+        if cut > 0 && rungs[i] == Some(Rung::Native) {
+            natives[i].trim_results(cut, strategy)?;
+        }
+    }
+    let total = |rungs: &[Option<Rung>], rows: &[Vec<assets::Row>], natives: &[Native]| -> u64 {
         records
             .iter()
             .enumerate()
@@ -668,11 +728,16 @@ pub(crate) fn project_with_strategy(
     let budget = input.max_bytes as u64;
     let shown = rungs.iter().filter(|rung| rung.is_some()).count();
     let mut repacked = false;
-    if total(&rungs, &rows) > budget
+    if total(&rungs, &rows, &natives) > budget
         || shown > input.max_turns.saturating_mul(2)
         || (prior.is_empty() && records.len() >= input.max_turns.saturating_mul(2))
     {
         repacked = true;
+        for (i, head) in records.iter().enumerate() {
+            if natives[i].cut > 0 {
+                natives[i] = native(input, head)?;
+            }
+        }
         rungs = records
             .iter()
             .enumerate()
@@ -691,9 +756,9 @@ pub(crate) fn project_with_strategy(
             *rung = None;
         }
         fit_native_assets(&rungs, &mut rows);
-        let mut bytes = total(&rungs, &rows);
+        let mut bytes = total(&rungs, &rows, &natives);
+        let target = budget.saturating_mul(3) / 4;
         if bytes > budget {
-            let target = budget.saturating_mul(3) / 4;
             while bytes > target {
                 if !visible_assets(&rungs, &mut rows).any(assets::Row::step) {
                     let Some(i) = (0..hot_from).find(|i| rungs[*i].is_some()) else {
@@ -701,21 +766,42 @@ pub(crate) fn project_with_strategy(
                     };
                     rungs[i] = step_down(&records[i], rungs[i]);
                 }
-                bytes = total(&rungs, &rows);
+                bytes = total(&rungs, &rows, &natives);
+            }
+        }
+        let newest = records.len().saturating_sub(1);
+        let mut trimmable: u64 = (hot_from..newest)
+            .filter(|i| rungs[*i].is_some())
+            .map(|i| natives[i].trimmable())
+            .sum();
+        if let Some(native) = natives.last() {
+            let alone = projected_cost(&records[newest], rungs[newest], native, &rows[newest]);
+            if alone > budget {
+                trimmable += (alone - target).min(native.trimmable());
             }
         }
         for i in hot_from..records.len() {
-            if bytes <= budget {
+            if i == newest {
+                trimmable = natives[i].trimmable();
+            }
+            if bytes.saturating_sub(trimmable) <= budget {
                 break;
             }
-            if i + 1 == records.len() {
-                natives[i].trim_results(bytes - budget, strategy)?;
-                if projected_cost(&records[i], rungs[i], &natives[i], &rows[i]) <= budget {
+            if rungs[i].is_some() {
+                bytes -= projected_cost(&records[i], rungs[i], &natives[i], &rows[i]);
+                trimmable -= natives[i].trimmable();
+                rungs[i] = None;
+            }
+        }
+        if bytes > budget {
+            for i in hot_from..records.len() {
+                if bytes <= if i == newest { budget } else { target } {
                     break;
                 }
+                if rungs[i].is_some() {
+                    bytes -= natives[i].trim_results(bytes - target, strategy)?;
+                }
             }
-            bytes -= projected_cost(&records[i], rungs[i], &natives[i], &rows[i]);
-            rungs[i] = None;
         }
     }
     assemble(input, rungs, rows, natives, repacked)
@@ -777,6 +863,7 @@ fn assemble(
             rung: *rung,
             pin: head.header.pin,
             hot: i >= hot_from,
+            cut: native.cut,
             assets: rows[i]
                 .iter()
                 .map(|asset| PriorAsset {
