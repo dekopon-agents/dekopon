@@ -413,7 +413,7 @@ impl Chat {
             };
             match &read.kind {
                 ReadKind::History => {
-                    let top = self.marks.top.as_deref().or_else(|| self.marks.newest());
+                    let top = self.marks.for_unmarked_thread();
                     if row["thread_ts"].as_str().is_some_and(|root| root != ts) {
                         continue;
                     }

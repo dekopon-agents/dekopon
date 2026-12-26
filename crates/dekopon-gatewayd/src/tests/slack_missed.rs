@@ -784,6 +784,14 @@ enum Loss {
 
 impl World {
     async fn lose_connection(&self, loss: Loss, meanwhile: &[Value]) {
+        self.disconnect(loss).await;
+        for message in meanwhile {
+            self.post(message);
+        }
+        self.see(|chats| chats.parked.remove(&("apps.connections.open", "")));
+    }
+
+    async fn disconnect(&self, loss: Loss) {
         let opens = |world: &World| {
             world.see(|chats| {
                 let opens = |(method, _): &&(String, _)| method == "apps.connections.open";
@@ -806,10 +814,6 @@ impl World {
             opens(world) > opened
         })
         .await;
-        for message in meanwhile {
-            self.post(message);
-        }
-        self.see(|chats| chats.parked.remove(&("apps.connections.open", "")));
     }
 }
 
@@ -1605,6 +1609,184 @@ async fn an_old_group_stop_does_not_end_a_follow_that_started_after_it() {
         ],
     );
     second.stop().await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Gap {
+    LostConnection,
+    Restart,
+}
+
+impl World {
+    async fn follow_ends_by_a_stop_missed_during_a_turn(gap: Gap, renewed: bool) {
+        let world = Self::new().await;
+        let first = world.boot_waiting_for(Duration::from_millis(50));
+        world.connected(1).await;
+        let root = if renewed {
+            world.followed(ROOM).await
+        } else {
+            let root = said_at(ROOM, None, COLLEAGUE, "the release", &ago(3000));
+            world.post(&root);
+            ts(&root).to_owned()
+        };
+        let (asked, posts) = world.see(|chats| (chats.asked.len(), chats.posts.len()));
+        world.see(|chats| chats.parked.insert(("model", "")));
+        if renewed {
+            // A missed line rides the follow at once; a live one waits out thirty quiet seconds.
+            let untagged = said(ROOM, Some(&root), ASKER, "take your time");
+            world.lose_connection(Loss::Dropped, &[untagged]).await;
+        } else {
+            let tag = said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> take your time");
+            world.post(&tag);
+            world.deliver(&tag);
+        }
+        world
+            .until("the turn is running", |world| {
+                world.asked().len() == asked + 1
+            })
+            .await;
+        let looks = world.events("gateway_slack_catchup");
+        let stop_then_answer = async || {
+            world.settled().await;
+            world.post(&said(ROOM, Some(&root), ASKER, "stop"));
+            world.settled().await;
+            world.see(|chats| chats.parked.remove(&("model", "")));
+            world.answers(posts + 1).await;
+            let operation = if renewed { "refreshed" } else { "invited" };
+            assert!(
+                !world
+                    .logs
+                    .events_where("dekopon_gatewayd", &[("operation", operation)])
+                    .is_empty()
+            );
+        };
+        let running = match gap {
+            Gap::LostConnection => {
+                world.disconnect(Loss::Dropped).await;
+                stop_then_answer().await;
+                world.see(|chats| chats.parked.clear());
+                first
+            }
+            Gap::Restart => {
+                first.stop.send(()).unwrap();
+                world
+                    .until("gateway begins draining", |world| {
+                        world.events("gateway_stop_begun") == 1
+                    })
+                    .await;
+                stop_then_answer().await;
+                stopped(first.task).await;
+                world.start().await
+            }
+        };
+        world.caught_up(looks + 1).await;
+        running.stop().await;
+        let store = durable_store(world.directory.path());
+        assert!(
+            store.restore(SystemTime::now()).unwrap().follows.is_empty(),
+            "{gap:?}, renewed: {renewed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stop_missed_over_a_lost_connection_ends_the_follow_the_answer_began_or_renewed() {
+    for renewed in [false, true] {
+        World::follow_ends_by_a_stop_missed_during_a_turn(Gap::LostConnection, renewed).await;
+    }
+}
+
+#[tokio::test]
+async fn a_stop_missed_over_a_restart_ends_the_follow_the_answer_began_or_renewed() {
+    for renewed in [false, true] {
+        World::follow_ends_by_a_stop_missed_during_a_turn(Gap::Restart, renewed).await;
+    }
+}
+
+#[tokio::test]
+async fn an_older_stop_read_late_does_not_end_a_newer_follow() {
+    let world = World::new().await;
+    let first = world.start().await;
+    let root = world.followed(ROOM).await;
+    first.stop().await;
+    world.post(&said(ROOM, Some(&root), ASKER, "stop"));
+    world.see(|chats| {
+        chats.refused.insert(
+            ("conversations.history", ROOM),
+            Refusal::Error("internal_error"),
+        )
+    });
+    let second = world.start().await;
+    world.caught_up(2).await;
+    assert_eq!(world.incomplete(ROOM), 1);
+    let other = world.followed(ROOM).await;
+    let ended = said(ROOM, Some(&other), ASKER, "stop");
+    world.post(&ended);
+    world.deliver(&ended);
+    world
+        .until("the first follow ends", |world| {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd",
+                    &[("audit.event", "gateway.follow"), ("cause", "stop-word")],
+                )
+                .is_empty()
+        })
+        .await;
+    world.settled().await;
+    world.followed(ROOM).await;
+    world.see(|chats| chats.refused.clear());
+    world.lose_connection(Loss::Dropped, &[]).await;
+    world.caught_up(3).await;
+    assert!(world.see(|chats| {
+        chats.calls.iter().any(|(method, query)| {
+            method == "conversations.replies" && query["channel"] == ROOM && query["ts"] == root
+        })
+    }));
+    second.stop().await;
+    let store = durable_store(world.directory.path());
+    assert_eq!(
+        store.restore(SystemTime::now()).unwrap().follows.len(),
+        1,
+        "{}",
+        world.logs.events_text()
+    );
+}
+
+#[tokio::test]
+async fn a_live_reply_held_in_an_old_direct_thread_survives_a_shutdown() {
+    let world = World::new().await;
+    let first = world.start().await;
+    world.seed_direct().await;
+    first.stop().await;
+    let old = said_at(DIRECT, None, ASKER, "last week's subject", &ago(90_000));
+    world.post(&old);
+    let unread = said(DIRECT, Some(ts(&old)), ASKER, "missed in the old thread");
+    world.post(&unread);
+    world.see(|chats| chats.parked.insert(("conversations.history", DIRECT)));
+    let second = world.start().await;
+    let held = said(DIRECT, Some(ts(&old)), ASKER, "held behind the look");
+    world.post(&held);
+    world.deliver(&held);
+    world.acknowledged(&held).await;
+    world.settled().await;
+    second.stop().await;
+    assert_eq!(world.asked().len(), 1);
+    world.see(|chats| chats.parked.clear());
+    let third = world.start().await;
+    world.answers(2).await;
+    let turns = world.turns_since(1);
+    assert_eq!(turns.len(), 1, "{turns:#?}");
+    in_order(
+        &turns[0],
+        &[
+            "Slack couldn't reach me until",
+            "missed in the old thread",
+            "held behind the look",
+        ],
+    );
+    third.stop().await;
 }
 
 #[tokio::test]

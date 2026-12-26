@@ -32,6 +32,10 @@ impl ChatMarks {
             .max()
             .map(String::as_str)
     }
+
+    pub(super) fn for_unmarked_thread(&self) -> Option<&str> {
+        self.top.as_deref().or_else(|| self.newest())
+    }
 }
 
 pub(super) struct LookMark {
@@ -314,14 +318,7 @@ impl Line {
         {
             return;
         }
-        let chat = state
-            .saved
-            .entry(self.chat.channel.clone())
-            .or_insert_with(|| ChatMarks {
-                kind: self.kind,
-                top: None,
-                threads: BTreeMap::new(),
-            });
+        let chat = self.saved_chat(&mut state);
         chat.kind = self.kind;
         if self.ts == self.root
             && matches!(self.kind, SlackChannelKind::Im | SlackChannelKind::Mpim)
@@ -329,11 +326,9 @@ impl Line {
         {
             chat.top = Some(self.ts.clone());
         }
-        chat.threads.entry(self.root.clone()).or_insert_with(|| {
-            super::slack_instant(&self.ts)
-                .and_then(|at| at.checked_sub(Duration::from_micros(1)))
-                .map_or_else(|| self.ts.clone(), slack_timestamp)
-        });
+        chat.threads
+            .entry(self.root.clone())
+            .or_insert_with(|| self.just_before());
         state
             .rooms
             .entry((self.chat.channel.clone(), self.root.clone()))
@@ -344,8 +339,35 @@ impl Line {
         self.marks.changed(&mut state);
     }
 
+    // Slack won't send an acknowledged line again, so its thread needs a mark before a stop can drop the look.
     pub(super) fn held_for_look(&self) {
-        self.marks.state.lock().held.insert(self.chat.clone());
+        let mut state = self.marks.state.lock();
+        state.held.insert(self.chat.clone());
+        let before = self.just_before();
+        let chat = self.saved_chat(&mut state);
+        let mark = match chat.for_unmarked_thread() {
+            Some(mark) if mark < before.as_str() => mark.to_owned(),
+            Some(_) | None => before,
+        };
+        chat.threads.entry(self.root.clone()).or_insert(mark);
+        self.marks.changed(&mut state);
+    }
+
+    fn saved_chat<'a>(&self, state: &'a mut State) -> &'a mut ChatMarks {
+        state
+            .saved
+            .entry(self.chat.channel.clone())
+            .or_insert_with(|| ChatMarks {
+                kind: self.kind,
+                top: None,
+                threads: BTreeMap::new(),
+            })
+    }
+
+    fn just_before(&self) -> String {
+        super::slack_instant(&self.ts)
+            .and_then(|at| at.checked_sub(Duration::from_micros(1)))
+            .map_or_else(|| self.ts.clone(), slack_timestamp)
     }
 
     pub(super) fn chat(&self) -> &ChatKey {
