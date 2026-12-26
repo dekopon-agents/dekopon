@@ -1649,9 +1649,12 @@ impl Cooldowns {
         }
     }
 
+    fn until(&self, route: &Route) -> Option<Instant> {
+        self.global.max(self.routes.get(route).copied())
+    }
+
     fn remaining(&self, route: &Route) -> Option<Duration> {
-        self.global
-            .max(self.routes.get(route).copied())?
+        self.until(route)?
             .checked_duration_since(Instant::now())
             .filter(|wait| !wait.is_zero())
     }

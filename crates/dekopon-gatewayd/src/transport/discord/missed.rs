@@ -6,8 +6,8 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use super::{
-    API_VERSION, BotRole, Call, DiscordDriver, LookupFailure, Lookups, MAX_RATE_LIMIT_WAIT,
-    RateLimitRetry, Route, Routed, decode, snowflake, snowflake_time,
+    API_VERSION, BotRole, Call, DiscordDriver, LookupFailure, Lookups, RateLimitRetry, Route,
+    Routed, decode, snowflake, snowflake_time,
 };
 use crate::transport::{
     TransportError,
@@ -26,9 +26,8 @@ enum Cursor {
 
 enum Roles {
     Unneeded,
-    Needed,
-    Reading {
-        deadline: Instant,
+    Pending {
+        after: Option<Instant>,
         retry: RateLimitRetry,
     },
     Finished,
@@ -82,12 +81,22 @@ impl Readback for Chat {
         }
     }
 
+    fn cooldown_until(&mut self, driver: &DiscordDriver) -> Option<Instant> {
+        let Roles::Pending { after, .. } = &mut self.roles else {
+            return None;
+        };
+        if after.is_none() {
+            *after = role_cooldown(driver, &self.conversation);
+        }
+        *after
+    }
+
     fn finished(&self, cache: &Self::Cache) -> bool {
         match self.cursor {
             Cursor::Latest | Cursor::Before(_) => false,
             Cursor::Done => match self.roles {
                 Roles::Unneeded | Roles::Finished => true,
-                Roles::Needed | Roles::Reading { .. } => self
+                Roles::Pending { .. } => self
                     .conversation
                     .container
                     .as_ref()
@@ -103,16 +112,10 @@ impl Readback for Chat {
         now: Instant,
     ) -> Option<Instant> {
         if let Cursor::Done = self.cursor {
-            let Roles::Reading { deadline, .. } = self.roles else {
-                return None;
+            return match self.roles {
+                Roles::Pending { after, .. } => Some(after.unwrap_or(now)),
+                Roles::Unneeded | Roles::Finished => None,
             };
-            let guild = self.conversation.container.as_deref()?;
-            let route = Route::new(Call::FetchRoles, guild);
-            return Some(
-                driver
-                    .rest_cooldown(&route)
-                    .map_or(now, |pause| (now + pause).min(deadline)),
-            );
         }
         let route = Route::new(Call::FetchHistory, &chat.channel);
         let ready = self.retry_at.unwrap_or(now);
@@ -135,15 +138,9 @@ impl Readback for Chat {
             Cursor::Latest => None,
             Cursor::Before(id) => Some(id),
             Cursor::Done => {
-                let Roles::Reading { deadline, .. } = self.roles else {
-                    return None;
-                };
                 let guild = self.conversation.container.clone()?;
                 let transport = transport.to_owned();
                 return Some(Box::pin(async move {
-                    if Instant::now() >= deadline {
-                        return Err(TransportError::RestCooldown);
-                    }
                     driver
                         .guild_roles(&guild, &transport)
                         .await
@@ -164,17 +161,17 @@ impl Readback for Chat {
 
     fn page(
         &mut self,
-        _: &DiscordDriver,
+        driver: &DiscordDriver,
         (chat, transport, opened): (&marks::ChatKey, &str, Opened),
         cache: &mut Self::Cache,
         result: Result<Value, TransportError>,
     ) {
         if let Cursor::Done = self.cursor {
-            if let Roles::Reading { deadline, retry } = &mut self.roles
+            if let Roles::Pending { after, retry } = &mut self.roles
                 && let Err(TransportError::RestCooldown) = &result
-                && Instant::now() < *deadline
                 && retry.take()
             {
+                *after = role_cooldown(driver, &self.conversation);
                 return;
             }
             match result {
@@ -208,7 +205,6 @@ impl Readback for Chat {
                 self.rows.clear();
             }
         }
-        self.start_roles();
     }
 
     fn abandoned(transport: &str, chat: &marks::ChatKey) {
@@ -228,15 +224,8 @@ impl Chat {
         if let Roles::Unneeded = self.roles
             && self.conversation.container.is_some()
         {
-            self.roles = Roles::Needed;
-            self.start_roles();
-        }
-    }
-
-    fn start_roles(&mut self) {
-        if let (Cursor::Done, Roles::Needed) = (self.cursor, &self.roles) {
-            self.roles = Roles::Reading {
-                deadline: Instant::now() + MAX_RATE_LIMIT_WAIT,
+            self.roles = Roles::Pending {
+                after: None,
                 retry: RateLimitRetry::Once,
             };
         }
@@ -302,6 +291,15 @@ impl Chat {
         };
         Ok(())
     }
+}
+
+fn role_cooldown(driver: &DiscordDriver, conversation: &Conversation) -> Option<Instant> {
+    let guild = conversation.container.as_deref()?;
+    driver
+        .rest_cooldowns
+        .lock()
+        .until(&Route::new(Call::FetchRoles, guild))
+        .filter(|until| *until > Instant::now())
 }
 
 impl DiscordDriver {

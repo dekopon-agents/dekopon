@@ -16,7 +16,7 @@ const FOLLOWED: &str = "200000000000000003";
 const THREAD: &str = "200000000000000004";
 const OTHER_USER: &str = "200000000000000005";
 const MANAGED_ROLE: &str = "200000000000000006";
-const ROLE_PAUSE: Duration = Duration::from_millis(1500);
+const ROLE_PAUSE: Duration = Duration::from_secs(60);
 
 fn current_snowflake() -> u64 {
     snowflake_ago(Duration::ZERO)
@@ -417,6 +417,12 @@ impl World {
     fn prompts(&self) -> Vec<String> {
         self.discord.chats.lock().prompts.clone()
     }
+}
+
+async fn elapse_role_pause(elapsed: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(elapsed).await;
+    tokio::time::resume();
 }
 
 #[tokio::test]
@@ -1038,7 +1044,7 @@ async fn discord_resolves_replayed_role_tags_and_stops_before_deduplicating_hist
 }
 
 #[tokio::test]
-async fn discord_applies_managed_role_stops_and_requests_after_a_replayed_role_lookup_is_limited() {
+async fn discord_holds_replayed_managed_role_stops_and_requests_through_a_long_rate_limit() {
     let id = snowflake_ago(Duration::from_secs(1));
     let withdrawn = row(id + 1, TAGGED, "request withdrawn during the pause", true);
     let stop = role_row(id + 2, "stop");
@@ -1069,11 +1075,16 @@ async fn discord_applies_managed_role_stops_and_requests_after_a_replayed_role_l
             !world.discord.chats.lock().reads.is_empty()
         })
         .await;
+    let elapsed = Duration::from_secs(40);
+    elapse_role_pause(elapsed).await;
     world.push(json!({"op":1,"d":null}));
     world
         .socket_payload(|frame| frame["op"] == 1 && frame["d"] == snowflake(&ordinary))
         .await;
     let heartbeat = tokio::time::Instant::now();
+    assert_eq!(world.discord.chats.lock().role_reads.len(), 1);
+    assert_eq!(world.prompts().len(), 1);
+    elapse_role_pause(ROLE_PAUSE - elapsed).await;
     world.answers(3).await;
     gateway.stop().await;
     let chats = world.discord.chats.lock();
@@ -1087,16 +1098,30 @@ async fn discord_applies_managed_role_stops_and_requests_after_a_replayed_role_l
 }
 
 #[tokio::test]
-async fn discord_retries_a_rate_limited_role_lookup_for_history_after_restart() {
+async fn discord_retries_a_long_rate_limited_role_lookup_for_history_after_restart() {
     let mut world = World::new(vec![vec![], vec![]]).await;
     let first = world.start().await;
     world.seed(TAGGED).await;
     first.stop().await;
     let id = current_snowflake().max(world.next_id + 1);
-    world.store(&role_row(id, "managed-role request from history"));
-    world.store(&row(id + 1, TAGGED, "ordinary tag from history", true));
+    world.store(&row(id, TAGGED, "request withdrawn from history", true));
+    world.store(&role_row(id + 1, "stop"));
+    world.store(&role_row(id + 2, "managed-role request from history"));
+    world.store(&row(id + 3, TAGGED, "ordinary tag from history", true));
     world.discord.chats.lock().role_failures = [429].into();
     let second = world.start().await;
+    world
+        .until("Discord records the role rate limit", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd",
+                    &[("event", "gateway_role_unresolved"), ("status", "429")],
+                )
+                .is_empty()
+        })
+        .await;
+    elapse_role_pause(ROLE_PAUSE).await;
     world.answers(3).await;
     second.stop().await;
     let chats = world.discord.chats.lock();

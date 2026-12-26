@@ -30,6 +30,9 @@ pub(super) trait Readback: Sized {
     fn open(marks: marks::ChatMarks, opened: Opened, owner: &str) -> Option<Self>;
     fn newest(&self) -> Option<&str>;
     fn held(&mut self, _: &Self::Live) {}
+    fn cooldown_until(&mut self, _: &Self::Driver) -> Option<Instant> {
+        None
+    }
     fn finished(&self, cache: &Self::Cache) -> bool;
     fn ready_at(
         &self,
@@ -141,11 +144,8 @@ impl<R: Readback> Look<R> {
         if let Some(read) = &mut chat.read {
             read.held(&message);
         }
-        let first = *chat.deadline.get_or_insert_with(|| Instant::now() + WAIT);
+        chat.deadline.get_or_insert_with(|| Instant::now() + WAIT);
         chat.live.push(message);
-        if chat.live.len() >= LIVE_LIMIT {
-            chat.deadline = Some(first.min(Instant::now()));
-        }
         Ok(())
     }
 
@@ -156,8 +156,21 @@ impl<R: Readback> Look<R> {
     ) -> Released<R::Place, R::Live> {
         loop {
             let now = Instant::now();
-            let ready = self.chats.iter().find_map(|(key, chat)| {
-                let timed_out = chat.deadline.is_some_and(|deadline| deadline <= now);
+            let mut wake: Option<Instant> = None;
+            let ready = self.chats.iter_mut().find_map(|(key, chat)| {
+                if let Some(until) = chat
+                    .read
+                    .as_mut()
+                    .and_then(|read| read.cooldown_until(driver))
+                    && let Some(deadline) = &mut chat.deadline
+                {
+                    *deadline = (*deadline).max(until + WAIT);
+                }
+                if let Some(deadline) = chat.deadline {
+                    wake = Some(wake.map_or(deadline, |prior| deadline.min(prior)));
+                }
+                let timed_out = chat.live.len() >= LIVE_LIMIT
+                    || chat.deadline.is_some_and(|deadline| deadline <= now);
                 (timed_out || chat.read.as_ref().is_none_or(|read| read.finished(cache)))
                     .then(|| (key.clone(), timed_out))
             });
@@ -187,7 +200,6 @@ impl<R: Readback> Look<R> {
                     opened: self.opened,
                 };
             }
-            let mut wake = self.chats.values().filter_map(|chat| chat.deadline).min();
             if self.request.is_none() {
                 let mut selected = None;
                 for (key, chat) in &self.chats {
