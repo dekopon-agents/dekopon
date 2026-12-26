@@ -209,20 +209,9 @@ impl InferenceError {
     }
 
     pub fn upstream(&self) -> UpstreamFields<'_> {
-        match self {
-            Self::Provider(failure)
-            | Self::Authentication(AuthError::Provider(failure))
-            | Self::RateLimited(RateLimitError(failure)) => failure.upstream_fields(),
-            Self::Authentication(AuthError::Aws(_) | AuthError::Credential(_))
-            | Self::Transport(_)
-            | Self::InvalidRequest(_)
-            | Self::Protocol(_)
-            | Self::Attachment(_)
-            | Self::DeadlineExceeded
-            | Self::Cancelled
-            | Self::OverBudget(_)
-            | Self::Unsaved(_) => UpstreamFields::default(),
-        }
+        self.provider_failure()
+            .map(ProviderFailure::upstream_fields)
+            .unwrap_or_default()
     }
 
     pub fn kind(&self) -> InferenceErrorKind {
