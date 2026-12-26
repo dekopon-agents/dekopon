@@ -458,6 +458,8 @@ async fn a_throttled_post_is_tried_again_but_one_that_may_have_landed_is_not() {
         (Reply::Refused("internal_error"), 2),
         (Reply::Refused("invalid_blocks"), 3),
     ] {
+        let (capture, _guard) = capture_spans();
+        let answered = !matches!(reply, Reply::Never);
         let slack = ScriptedSlack::start(move |method, nth| match (method, nth) {
             ("chat.postMessage", 1) => reply.clone(),
             _ => Reply::Taken,
@@ -465,8 +467,17 @@ async fn a_throttled_post_is_tried_again_but_one_that_may_have_landed_is_not() {
         let job = Job::start(&slack);
         job.quick_step(1);
         slack.reached("chat.postMessage", 1).await;
+        let failed = [
+            ("event", "gateway_progress_rendered"),
+            ("primitive", "card"),
+            ("outcome", "error"),
+        ];
+        // The clock's step is past a call's deadline, which would end a post still being answered.
+        if answered {
+            wait_for_events(&capture, &failed, 1).await;
+        }
         pass(Duration::from_secs(3)).await;
-        settle().await;
+        wait_for_events(&capture, &failed, 1).await;
         job.quick_step(2);
         settle().await;
         assert_eq!(slack.of("chat.postMessage").len(), 1);
