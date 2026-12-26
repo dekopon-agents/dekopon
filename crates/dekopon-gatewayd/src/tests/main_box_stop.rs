@@ -3,6 +3,7 @@ use super::reply_attachments::{post_listing, post_proposal};
 use super::*;
 use crate::jobs::JobOwner;
 use crate::session::{Admit, NOTHING_RUNNING_REPLY, STOPPED_REPLY};
+use crate::transport::CancelRequest;
 use dekopon_broker_protocol::ChatTransportKind;
 use dekopon_process::{JobOutcome, JobState};
 
@@ -462,14 +463,10 @@ async fn a_choice_pressed_while_a_turn_runs_does_not_start_after_the_stop() {
     );
 }
 
-#[tokio::test]
-async fn a_job_already_ending_is_not_counted_or_told_again() {
-    let directory = temporary();
-    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
-    let runner = runner(broker, ModelScript::forbidden(), 1);
-    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+// Nothing runs the job, so once stopped it stays ending for as long as the test holds it.
+fn held_job(runner: &SessionRunner) -> crate::jobs::Admitted {
     let started = direct(ALICE, FIRST, FIRST, "start a job");
-    let job = runner
+    runner
         .jobs
         .admit(
             (JobOwner::of(&started), started.received_at.into_std()),
@@ -478,7 +475,94 @@ async fn a_job_already_ending_is_not_counted_or_told_again() {
             Arc::from("sleep 3600"),
             &runner.shell_threads,
         )
-        .expect("a free slot");
+        .expect("a free slot")
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StopBy {
+    Button,
+    Word,
+}
+
+impl StopBy {
+    fn stop(self, desk: &mut Desk<'_>, ts: &str) {
+        let word = direct(ALICE, ts, FIRST, "stop");
+        match self {
+            Self::Button => desk.dispatcher.press_stop(&CancelRequest {
+                via: CancelVia::Button,
+                ..CancelRequest::of(&word)
+            }),
+            Self::Word => desk.hear(word),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_second_stop_is_quiet_while_the_job_is_still_ending() {
+    for (first, second) in [
+        (StopBy::Button, StopBy::Button),
+        (StopBy::Button, StopBy::Word),
+        (StopBy::Word, StopBy::Button),
+        (StopBy::Word, StopBy::Word),
+    ] {
+        let case = format!("{first:?} then {second:?}");
+        let directory = temporary();
+        let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+        let runner = runner(broker, ModelScript::forbidden(), 1);
+        let routes = slack_routes(directory.path(), &["directMessage"]).await;
+        let job = held_job(&runner);
+        let mut desk = Desk::new(&runner, &routes);
+        first.stop(&mut desk, STOP);
+        desk.end(1).await;
+        assert!(job.signal.is_cancelled(), "{case}");
+        let once = [line(ALICE.1, FIRST, STOPPED_REPLY)];
+        assert_eq!(desk.driver.said(), once, "{case}");
+
+        second.stop(&mut desk, "1700000000.000010");
+        desk.dispatcher.finish_sessions().await;
+        assert_eq!(desk.driver.said(), once, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_second_stop_still_answers_for_a_message_it_drops_while_the_job_is_ending() {
+    for second in [StopBy::Button, StopBy::Word] {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+        let runner = runner(broker, ModelScript::forbidden(), 1);
+        let routes = slack_routes(directory.path(), &["directMessage"]).await;
+        let _job = held_job(&runner);
+        let mut desk = Desk::new(&runner, &routes);
+        StopBy::Button.stop(&mut desk, STOP);
+        desk.end(1).await;
+
+        let admit = |ts, text| {
+            let receipts = crate::collection::Dispositions::new(Vec::new());
+            let message = direct(ALICE, ts, FIRST, text);
+            runner.gate.admit(&route(model_config()), message, receipts)
+        };
+        let Admit::Admitted(delivering, ..) = admit(SECOND, "one more thing") else {
+            panic!("the turn is admitted");
+        };
+        assert!(matches!(
+            admit(THIRD, "and another"),
+            Admit::Queued | Admit::Steered
+        ));
+        assert!(delivering.cancellation().complete());
+        second.stop(&mut desk, "1700000000.000010");
+        desk.end(1).await;
+        let told = line(ALICE.1, FIRST, STOPPED_REPLY);
+        assert_eq!(desk.driver.said(), [told.clone(), told], "{second:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_job_already_ending_is_not_counted_or_told_again() {
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+    let runner = runner(broker, ModelScript::forbidden(), 1);
+    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let job = held_job(&runner);
     let mut desk = Desk::new(&runner, &routes);
     for ts in [STOP, "1700000000.000010"] {
         desk.hear(direct(ALICE, ts, ts, "stop"));

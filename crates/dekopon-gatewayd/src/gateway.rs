@@ -64,6 +64,7 @@ struct Stopped {
     cancelled: BTreeSet<String>,
     dropped: Vec<InboundMessage>,
     jobs: Vec<jobs::StoppedJob>,
+    still_ending: bool,
     questions: usize,
     edits: Vec<serde_json::Value>,
 }
@@ -94,7 +95,7 @@ impl Stopped {
         }
         let answers = self.cancelled.len() + quiet.len();
         let mut jobs = 0;
-        for job in self.jobs.into_iter().filter(|job| !job.was_ending) {
+        for job in self.jobs {
             jobs += 1;
             let message = job.into_message();
             let thread = message.conversation.key();
@@ -1018,14 +1019,15 @@ impl Gateway {
                     return;
                 }
                 self.say(sessions, &request.transport, Vec::new(), edits);
-                match stopped.running {
+                let had_work = match stopped.running {
                     CancelOutcome::Cancelled
                     | CancelOutcome::AlreadyCancelled
-                    | CancelOutcome::Completing => {
-                        message.tracking.finished(MessageOutcome::Cancelled);
-                        return;
-                    }
-                    CancelOutcome::NoSession | CancelOutcome::OtherSubject => {}
+                    | CancelOutcome::Completing => true,
+                    CancelOutcome::NoSession | CancelOutcome::OtherSubject => stopped.still_ending,
+                };
+                if had_work {
+                    message.tracking.finished(MessageOutcome::Cancelled);
+                    return;
                 }
             }
             if for_chat
@@ -1178,6 +1180,7 @@ impl Gateway {
         let dropped = dropped.into_iter().map(|queued| queued.message).collect();
         let (jobs, untold) = self.runner.jobs.cancel_owner_work(request, scope);
         self.runner.jobs.keep_untold_stops(untold);
+        let (ending, jobs): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| job.was_ending);
         let (questions, edits) = self
             .drivers
             .get(&request.transport)
@@ -1204,6 +1207,7 @@ impl Gateway {
             cancelled,
             dropped,
             jobs,
+            still_ending: !ending.is_empty(),
             questions,
             edits,
         }
