@@ -2733,6 +2733,31 @@ fn a_turn_whose_dialogue_alone_does_not_fit_is_dropped_and_the_rest_is_cut_only_
 }
 
 #[test]
+fn the_newest_turn_that_fits_alone_stays_whole_while_older_turns_are_cut_then_dropped() {
+    let diff = "x".repeat(2048);
+    for strategy in dekopon_core::tool_output::builtins().into_keys() {
+        for projection in PROJECTIONS {
+            let (_dir, journal) = crate::memory::journal::records::tests::journal();
+            let mut prior = Vec::new();
+            let mut ids = Vec::new();
+            for turn in 1..=6_usize {
+                let question = format!("{turn}{}", "q".repeat(700));
+                ids.push(append_review(&journal, &question, &diff));
+                let projected = project_reviews(&journal, projection, &prior, 8, 4000, strategy);
+                assert_eq!(projected.omitted, ids[..turn.saturating_sub(2)]);
+                let shown = shown(&projected);
+                let results: Vec<_> = shown.iter().filter(|row| row.0 == "tool").collect();
+                let (newest, older) = results.split_last().unwrap();
+                assert_eq!(newest.1, diff, "{strategy} turn {turn}");
+                assert_eq!(older.len(), turn.min(2) - 1);
+                assert!(older.iter().all(|row| row.1.len() < diff.len()));
+                prior = projected.prior;
+            }
+        }
+    }
+}
+
+#[test]
 fn an_oversized_latest_review_keeps_dialogue_and_ordered_call_pairs() {
     use dekopon_agent::memory::Tool;
     use dekopon_model::replay::ReplayMessage;

@@ -769,11 +769,15 @@ pub(crate) fn project_with_strategy(
                 bytes = total(&rungs, &rows, &natives);
             }
         }
-        let mut trimmable: u64 = (hot_from..records.len())
+        let newest = records.len().saturating_sub(1);
+        let mut trimmable: u64 = (hot_from..newest)
             .filter(|i| rungs[*i].is_some())
             .map(|i| natives[i].trimmable())
             .sum();
         for i in hot_from..records.len() {
+            if i == newest {
+                trimmable = natives[i].trimmable();
+            }
             if bytes.saturating_sub(trimmable) <= budget {
                 break;
             }
@@ -785,8 +789,7 @@ pub(crate) fn project_with_strategy(
         }
         if bytes > budget {
             for i in hot_from..records.len() {
-                let newest = i + 1 == records.len();
-                if bytes <= if newest { budget } else { target } {
+                if bytes <= if i == newest { budget } else { target } {
                     break;
                 }
                 if rungs[i].is_some() {

@@ -29,9 +29,9 @@ hot, so none becomes a summary.
 
 A repack starts with the newest `maxTurns` records. If they exceed their shared byte budget,
 the gateway steps down attachments, then older records, aiming to leave a quarter free.
-Hot records can use the full budget. Over it, the gateway cuts tool results, oldest record first,
-to leave a quarter free. It cuts the newest record only if the others are not enough, and drops
-records whole, oldest first, only if cuts cannot fit them.
+Hot records can use the full budget. Over it, the gateway cuts the older ones' tool results, oldest
+first, to leave a quarter free, then drops them whole if cuts cannot fit them. It cuts the newest
+record only if that alone is too large.
 
 Between repacks, older records stay byte-identical for caching, except that removing a later record
 renumbers them, and the number is in their text. Late summaries wait.
