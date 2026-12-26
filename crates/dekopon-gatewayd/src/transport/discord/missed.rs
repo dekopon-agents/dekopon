@@ -11,7 +11,7 @@ use super::{
 };
 use crate::transport::{
     TransportError,
-    catchup::{Opened, PAGES, RETRY, Readback, Request},
+    catchup::{Look, Opened, PAGES, RETRY, Readback, Request},
     marks,
 };
 
@@ -43,6 +43,15 @@ pub(super) struct Chat {
     retry_at: Option<Instant>,
     rows: Vec<Value>,
     roles: Roles,
+}
+
+impl Look<Chat> {
+    pub(super) fn guild_conversation(&self, guild: &str, channel: &str) -> Option<&Conversation> {
+        let conversation = &self
+            .reading(&marks::ChatKey::discord(channel))?
+            .conversation;
+        (conversation.container.as_deref() == Some(guild)).then_some(conversation)
+    }
 }
 
 impl Readback for Chat {

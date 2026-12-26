@@ -1106,11 +1106,18 @@ impl DiscordTransport {
                 thread: None,
             },
             (false, Some(guild)) => {
-                let Some(shape) = self.channels.get(channel_id) else {
+                if let Some(shape) = self.channels.get(channel_id) {
+                    shape.conversation(guild.to_owned(), channel_id)
+                } else if let Some(conversation) = self
+                    .look
+                    .as_ref()
+                    .and_then(|look| look.guild_conversation(guild, channel_id))
+                {
+                    conversation.clone()
+                } else {
                     self.defer(guild, incoming);
                     return Ok(None);
-                };
-                shape.conversation(guild.to_owned(), channel_id)
+                }
             }
             (false, None) => {
                 self.dropped(received, DropReason::ConversationUnresolved, origin);

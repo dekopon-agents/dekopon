@@ -122,6 +122,13 @@ pub(crate) struct ChatKey {
 }
 
 impl ChatKey {
+    pub(super) fn discord(channel: &str) -> Self {
+        Self {
+            channel: channel.to_owned(),
+            thread: None,
+        }
+    }
+
     fn slack(channel: &str, kind: SlackChannelKind, thread: &str) -> Self {
         let thread = match kind {
             SlackChannelKind::Im | SlackChannelKind::Mpim => None,
@@ -364,12 +371,9 @@ impl Marks {
     ) -> Arc<Line> {
         Arc::new(Line {
             marks: Arc::clone(self),
-            chat: ChatKey {
-                channel: conversation
-                    .api_channel(dekopon_broker_protocol::ChatTransportKind::Discord)
-                    .to_owned(),
-                thread: None,
-            },
+            chat: ChatKey::discord(
+                conversation.api_channel(dekopon_broker_protocol::ChatTransportKind::Discord),
+            ),
             kind: Kind::Discord(conversation.clone()),
             root: String::new(),
             // The same ordered pending set holds Slack timestamps and Discord snowflakes.

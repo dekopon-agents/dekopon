@@ -68,6 +68,7 @@ struct Chats {
     prompts: Vec<String>,
     park_model: bool,
     role_failures: VecDeque<u16>,
+    role_rate_limit_global: bool,
     role_reads: Vec<tokio::time::Instant>,
 }
 
@@ -129,7 +130,7 @@ async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> 
             Some(429) => {
                 return json_response(
                     429,
-                    json!({"retry_after": ROLE_PAUSE.as_secs_f64(), "global": false}),
+                    json!({"retry_after": ROLE_PAUSE.as_secs_f64(), "global": chats.role_rate_limit_global}),
                 );
             }
             Some(status) => return json_response(status, json!({"message":"roles unavailable"})),
@@ -1131,4 +1132,58 @@ async fn discord_retries_a_long_rate_limited_role_lookup_for_history_after_resta
     assert!(chats.prompts[1].contains("managed-role request from history"));
     assert!(chats.prompts[1].contains("Discord couldn't reach me"));
     assert!(chats.prompts[2].contains("ordinary tag from history"));
+}
+
+#[tokio::test]
+async fn discord_holds_live_stop_and_tag_during_a_global_role_pause_after_restart() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    world.seed(TAGGED).await;
+    first.stop().await;
+    world.next_id = current_snowflake().max(world.next_id + 1);
+    world.store(&role_row(
+        world.next_id,
+        "managed-role request withdrawn by a live stop",
+    ));
+    {
+        let mut chats = world.discord.chats.lock();
+        chats.role_failures = [429].into();
+        chats.role_rate_limit_global = true;
+    }
+
+    let second = world.start().await;
+    world
+        .until("Discord records the global role rate limit", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd",
+                    &[("event", "gateway_role_unresolved"), ("status", "429")],
+                )
+                .is_empty()
+        })
+        .await;
+    let stop = world.post(TAGGED, "stop", false);
+    let kept = world.post(TAGGED, "live tag after the stop", true);
+    world.deliver(&stop);
+    world.deliver(&kept);
+    world.push(json!({"op":1,"d":null}));
+    world
+        .socket_payload(|frame| frame["op"] == 1 && frame["d"] == snowflake(&kept))
+        .await;
+    let elapsed = Duration::from_secs(20);
+    elapse_role_pause(elapsed).await;
+    assert_eq!(world.discord.chats.lock().role_reads.len(), 1);
+    assert_eq!(world.prompts().len(), 1);
+    elapse_role_pause(ROLE_PAUSE - elapsed).await;
+    world.answers(2).await;
+    second.stop().await;
+
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.role_reads.len(), 2);
+    assert!(chats.role_reads[1] - chats.role_reads[0] >= ROLE_PAUSE);
+    assert_eq!(chats.posts.len(), 2);
+    assert_eq!(chats.prompts.len(), 2);
+    assert!(chats.prompts[1].contains("live tag after the stop"));
+    assert!(!chats.prompts[1].contains("managed-role request withdrawn by a live stop"));
 }

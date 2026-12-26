@@ -132,6 +132,10 @@ impl<R: Readback> Look<R> {
         look
     }
 
+    pub(super) fn reading(&self, chat: &marks::ChatKey) -> Option<&R> {
+        self.chats.get(chat)?.read.as_ref()
+    }
+
     pub(super) fn hold_line(
         &mut self,
         line: &marks::Line,
