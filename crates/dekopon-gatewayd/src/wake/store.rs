@@ -958,11 +958,23 @@ impl WakeStore {
         Self::restored(None, Vec::new(), None, Vec::new(), bounds).0
     }
 
+    #[cfg(test)]
     pub(crate) fn restored(
         durable: Option<&Arc<DurableStore>>,
         rows: Vec<WakeRow>,
         reserved: Option<WakeId>,
         jobs: Vec<(ConversationKey, JobRow)>,
+        bounds: WakeBounds,
+    ) -> (Arc<Self>, Replay) {
+        Self::restored_with_job_rooms(durable, rows, reserved, jobs, BTreeMap::new(), bounds)
+    }
+
+    pub(crate) fn restored_with_job_rooms(
+        durable: Option<&Arc<DurableStore>>,
+        rows: Vec<WakeRow>,
+        reserved: Option<WakeId>,
+        jobs: Vec<(ConversationKey, JobRow)>,
+        mut rooms: BTreeMap<JobId, super::SlackRoom>,
         bounds: WakeBounds,
     ) -> (Arc<Self>, Replay) {
         let mut wakes = Vec::new();
@@ -1000,7 +1012,7 @@ impl WakeStore {
                     },
                 }),
                 owes: row.owed.clone(),
-                report: JobReport::Restored(Box::new(row.into())),
+                report: JobReport::restored(rooms.remove(&row.id), row),
                 offer: Offer::InFlight,
                 _owed: None,
             })

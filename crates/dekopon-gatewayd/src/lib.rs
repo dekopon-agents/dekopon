@@ -270,7 +270,7 @@ async fn run_with_service(
     };
     // Before a chat is read, so what is read finds the marks past a cut turn's own messages, and
     // before the assets are attached, which deletes every file that no saved turn names.
-    let cut = {
+    let mut cut = {
         let (running, journal) = (Arc::clone(&running), journal.clone());
         let (follow, serving) = (follow.clone(), generation.load());
         offload(move || {
@@ -312,11 +312,12 @@ async fn run_with_service(
             memory::generation::report_policy(route);
         }
     }
-    let (offers, replay) = wake::WakeStore::restored(
+    let (offers, replay) = wake::WakeStore::restored_with_job_rooms(
         durable.as_ref(),
         restored.wakes,
         restored.reserved,
         restored.jobs,
+        std::mem::take(&mut cut.job_rooms),
         config
             .wakes
             .as_ref()

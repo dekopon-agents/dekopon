@@ -894,6 +894,34 @@ async fn a_cut_job_report_finds_its_first_steps_in_the_shared_chat() {
 }
 
 #[tokio::test]
+async fn a_cut_job_report_keeps_its_shared_history_while_waiting_for_budget() {
+    for channel in [ROOM, PRIVATE] {
+        for how in [End::Kill, End::Stop] {
+            let mut world = cut_job_report(channel, how).await;
+            world.config["metering"]["budgets"]["reviewer"]["meters"] = json!([{
+                "kind": "credit", "capacity": 720_000, "refill": 720_000,
+                "per": "1m", "initial": 0
+            }]);
+            let second = world.start().await;
+            world.answers(4).await;
+            second.stop().await;
+            assert_eq!(world.asked().len(), 6);
+            in_order(
+                &world.shown(),
+                &[
+                    "build the release",
+                    "built-23",
+                    "first-step-42",
+                    CUT,
+                    NOTE,
+                    "It waited because your token budget was spent.",
+                ],
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_different_jobs_cut_report_does_not_restore_the_room() {
     let world = cut_job_report(PRIVATE, End::Kill).await;
     let [path] = &world.running()[..] else {

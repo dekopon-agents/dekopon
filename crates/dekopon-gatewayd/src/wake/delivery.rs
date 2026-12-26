@@ -158,17 +158,19 @@ pub(crate) struct RestoredJob {
     pub(crate) withdrawal: Withdrawal,
 }
 
-impl From<JobRow> for RestoredJob {
-    fn from(row: JobRow) -> Self {
-        Self {
-            anchor: Anchor::restored(row.anchor.clone()),
+impl JobReport {
+    pub(super) fn restored(room: Option<super::SlackRoom>, row: JobRow) -> Self {
+        let mut anchor = Anchor::restored(row.anchor.clone());
+        if let Some(room) = room {
+            anchor = anchor.map(|anchor| anchor.in_room(room, None));
+        }
+        Self::Restored(Box::new(RestoredJob {
+            anchor,
             row,
             withdrawal: Withdrawal::default(),
-        }
+        }))
     }
-}
 
-impl JobReport {
     pub(crate) fn id(&self) -> JobId {
         match self {
             Self::Restored(job) => job.row.id,

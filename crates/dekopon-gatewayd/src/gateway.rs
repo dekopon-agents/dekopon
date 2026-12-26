@@ -747,10 +747,8 @@ impl Gateway {
             for delivery in replay.wakes {
                 self.start_wake(&mut sessions, delivery);
             }
-            let mut rooms = cut.job_rooms;
             for notice in replay.jobs {
-                let room = rooms.remove(&notice.report.id());
-                self.start_job_notice(&mut sessions, notice, room);
+                self.start_job_notice(&mut sessions, notice);
             }
         }
 
@@ -809,7 +807,7 @@ impl Gateway {
                         self.start_wake(&mut sessions, delivery);
                     }
                     for notice in due.jobs {
-                        self.start_job_notice(&mut sessions, notice, None);
+                        self.start_job_notice(&mut sessions, notice);
                     }
                     for tick in due.ticks {
                         drop(spawn_tick(&self.runner, &self.active.load().routes, self.calls.as_ref(), &store, &mut ticks, tick));
@@ -1810,12 +1808,7 @@ impl Gateway {
         );
     }
 
-    fn start_job_notice(
-        &self,
-        sessions: &mut JoinSet<()>,
-        notice: wake::JobNotice,
-        room: Option<wake::SlackRoom>,
-    ) {
+    fn start_job_notice(&self, sessions: &mut JoinSet<()>, notice: wake::JobNotice) {
         let wake::JobNotice {
             report,
             due,
@@ -1832,15 +1825,12 @@ impl Gateway {
             wake::JobReport::Restored(job) => job,
         };
         let row = &job.row;
-        let Some(mut anchor) = job.anchor else {
+        let Some(anchor) = job.anchor else {
             sessions.spawn(async move {
                 drop(offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await);
             });
             return;
         };
-        if let Some(room) = room {
-            anchor = anchor.in_room(room, None);
-        }
         let headline = match row.phase {
             crate::store::JobPhase::Running => {
                 let deadline = humantime::format_rfc3339_seconds(
