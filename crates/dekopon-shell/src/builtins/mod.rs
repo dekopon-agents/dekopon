@@ -224,6 +224,8 @@ While a job is running, --result shows output so far with outcome running and ex
 Example: `sleep 5 & jobs --result \"$!\"; wait`
 Reading leaves the output for `wait` and does not cancel the completion notice.
 Start one with `command &`. `$!` is its number, and `wait` prints what it wrote.
+In a pipeline, a stage waits for the jobs that write into its pipe, so
+`for u in a b; do fetch $u & done | sort` sorts all of it.
 Worth it for commands that take many seconds and don't need each other: a clone, a subagent, a long
 python run. Together they take as long as the slowest.
 Little gained on quick reads. Putting `a; b` in one script saves more than running them side by side,
@@ -237,6 +239,8 @@ that are left. Its output starts another turn for you.
 In a watch's script or a digest, jobs can only read, and any still running when it ends are stopped.";
     Wait => "wait", "wait for every job this script started, or only the numbers given, and print what each wrote.
 The exit status is the last one's. Files a job wrote with `> NAME` can be read after its wait.
+In a pipeline, a stage waits for the jobs that write into its pipe, so
+`for u in a b; do fetch $u & done | sort` sorts all of it.
 If the script's time runs out first, a background job keeps going and reports back later.";
     Kill => "kill", "stop jobs by number, and any it started. What a job already did stays done.";
     Cap => "cap", cap::USAGE;

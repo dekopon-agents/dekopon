@@ -24,6 +24,7 @@ use std::{
     borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
     io::Write,
     os::{fd::OwnedFd, unix::net::UnixStream},
     sync::{
@@ -344,10 +345,8 @@ impl Builtin {
                 return Ok(Executed::Result(result));
             }
             Self::Wait => {
-                let executed = evaluator.run_simple_builtin(builtins::jobs::wait, arguments, input);
-                let ready = std::mem::take(&mut evaluator.jobs.ready);
-                evaluator.collect_waited(ready, executed.as_ref().err())?;
-                return executed;
+                drop(input);
+                return evaluator.wait_for_jobs(arguments);
             }
             Self::Kill => {
                 return evaluator.run_simple_builtin(builtins::jobs::kill, arguments, input);
@@ -1940,7 +1939,7 @@ impl<'a> Evaluator<'a> {
         for (index, outcome) in outcomes.into_iter().enumerate() {
             match outcome {
                 Ok(outcome) => {
-                    self.jobs.targets.extend(outcome.targets);
+                    self.adopt_jobs(outcome.targets);
                     outcome
                         .diagnostics
                         .write(&mut self.stderr_capture, &mut self.output);
@@ -2047,6 +2046,12 @@ impl<'a> Evaluator<'a> {
             permit,
         } = setup;
         let mut stage = self.snapshot(writer);
+        for capture in &mut stage.stderr_capture {
+            // Inside the stage, `Pipe` is its own pipe, not the one its stderr was sent to outside.
+            if capture.destination == Destination::Pipe {
+                capture.destination = Destination::Diagnostics;
+            }
+        }
         stage.script_stdin =
             matches!(input, StageInput::Inherited) && self.provider_reads_script_stdin();
         let enclosing = match input {
@@ -2087,6 +2092,7 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                 })();
+                let status = status.and_then(|status| stage.wait_for_writers().map(|()| status));
                 let mut targets = std::mem::take(&mut stage.jobs.targets);
                 if let Err(FatalError::Limit(_)) = &status {
                     stage.collect_finished_jobs(
@@ -2253,10 +2259,11 @@ impl<'a> Evaluator<'a> {
         Ok(match started {
             Ok((id, limit)) => {
                 self.write_line(&format!("[{id}]"));
-                let output = Destination::for_job(self, &Sink::Value);
+                let output = self.job_destination(&background.statement);
                 self.jobs.targets.insert(
                     id,
                     Started {
+                        text: Arc::clone(&background.text),
                         completion,
                         output: Some(output),
                         files,
@@ -2327,6 +2334,65 @@ impl<'a> Evaluator<'a> {
         completion.publish(&result);
         let id = control.file(Arc::clone(&background.text), started, result)?;
         Ok((id, limit))
+    }
+
+    fn wait_for_jobs(&mut self, arguments: &[String]) -> Result<Executed, FatalError> {
+        let executed =
+            self.run_simple_builtin(builtins::jobs::wait, arguments, StageInput::Inherited);
+        let cut_off = std::mem::take(&mut self.jobs.cut_off);
+        if executed.is_err() {
+            for id in cut_off {
+                let text = self.jobs.targets.get(&id).map(|job| &*job.text);
+                self.stopped_calls.push(crate::job::cut_off(id, text));
+            }
+        }
+        let ready = std::mem::take(&mut self.jobs.ready);
+        self.collect_waited(ready, executed.as_ref().err())?;
+        executed
+    }
+
+    fn adopt_jobs(&mut self, jobs: BTreeMap<JobId, Started>) {
+        for (id, mut job) in jobs {
+            if job.output == Some(Destination::Diagnostics) {
+                job.output = Some(Destination::for_job(self, &Sink::Diagnostics));
+            }
+            self.jobs.targets.insert(id, job);
+        }
+    }
+
+    fn job_destination(&self, statement: &Statement) -> Destination {
+        let stdout = Destination::for_job(self, &Sink::Value);
+        let stderr = Destination::for_job(self, &Sink::Diagnostics);
+        if !stdout.reaches_a_pipe() && !stderr.reaches_a_pipe() {
+            return stdout;
+        }
+        let held = held_streams(statement);
+        if held.contains(&Sink::Value) {
+            return stdout;
+        }
+        if held.contains(&Sink::Diagnostics) {
+            return stderr;
+        }
+        // The job holds no pipe, so all it can still print, a redirect's own error, goes to the script.
+        if stderr.reaches_a_pipe() {
+            Destination::Terminal
+        } else {
+            stderr
+        }
+    }
+
+    fn wait_for_writers(&mut self) -> Result<(), FatalError> {
+        let writers: Vec<_> = self
+            .jobs
+            .targets
+            .iter()
+            .filter(|(_, job)| job.output == Some(Destination::Pipe))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        if !writers.is_empty() {
+            self.wait_for_jobs(&writers)?;
+        }
+        Ok(())
     }
 
     fn collect_finished_jobs(&mut self, targets: impl IntoIterator<Item = (JobId, Started)>) {
@@ -2826,43 +2892,15 @@ impl<'a> Evaluator<'a> {
         &mut self,
         redirects: &[Redirect],
     ) -> Result<(Sink, Sink), CommandFailure> {
-        let mut stdout = Sink::Value;
-        let mut stderr = Sink::Diagnostics;
-        for redirect in redirects {
-            let sink = match &redirect.target {
-                RedirectTarget::Stream(Stream::Stdout) => stdout.clone(),
-                RedirectTarget::Stream(Stream::Stderr) => stderr.clone(),
-                RedirectTarget::Stream(Stream::Both) => {
-                    unreachable!("the lexer never produces `&` as a duplication target")
-                }
-                RedirectTarget::Buffer { append, target } => {
-                    let expanded = self.expand_word(target)?;
-                    let [name] = expanded.as_slice() else {
-                        return Err(CommandFailure::usage(
-                            "dekopon-shell: a redirection target must expand to exactly one buffer name",
-                        ));
-                    };
-                    match name.as_str() {
-                        DEV_NULL => Sink::Discard,
-                        "/dev/stdout" | "/dev/fd/1" => stdout.clone(),
-                        "/dev/stderr" | "/dev/fd/2" => stderr.clone(),
-                        _ => Sink::Buffer {
-                            name: name.clone(),
-                            append: *append,
-                        },
-                    }
-                }
+        follow_redirects(redirects, Sink::Value, |target| {
+            let expanded = self.expand_word(target)?;
+            let [name] = expanded.as_slice() else {
+                return Err(CommandFailure::usage(
+                    "dekopon-shell: a redirection target must expand to exactly one buffer name",
+                ));
             };
-            match redirect.source {
-                Stream::Stdout => stdout = sink,
-                Stream::Stderr => stderr = sink,
-                Stream::Both => {
-                    stdout = sink.clone();
-                    stderr = sink;
-                }
-            }
-        }
-        Ok((stdout, stderr))
+            Ok(name.clone())
+        })
     }
 
     fn route_flow_diagnostics(
@@ -5026,6 +5064,87 @@ fn unbound(name: &str) -> CommandFailure {
     CommandFailure::Fatal(FatalError::Assertion(format!(
         "{name}: unbound variable, and `set -u` is on"
     )))
+}
+
+fn follow_redirects<E>(
+    redirects: &[Redirect],
+    mut stdout: Sink,
+    mut name: impl FnMut(&Word) -> Result<String, E>,
+) -> Result<(Sink, Sink), E> {
+    let mut stderr = Sink::Diagnostics;
+    for redirect in redirects {
+        let sink = match &redirect.target {
+            RedirectTarget::Stream(Stream::Stdout) => stdout.clone(),
+            RedirectTarget::Stream(Stream::Stderr) => stderr.clone(),
+            RedirectTarget::Stream(Stream::Both) => {
+                unreachable!("the lexer never produces `&` as a duplication target")
+            }
+            RedirectTarget::Buffer { append, target } => {
+                let name = name(target)?;
+                match name.as_str() {
+                    DEV_NULL => Sink::Discard,
+                    "/dev/stdout" | "/dev/fd/1" => stdout.clone(),
+                    "/dev/stderr" | "/dev/fd/2" => stderr.clone(),
+                    _ => Sink::Buffer {
+                        name,
+                        append: *append,
+                    },
+                }
+            }
+        };
+        match redirect.source {
+            Stream::Stdout => stdout = sink,
+            Stream::Stderr => stderr = sink,
+            Stream::Both => {
+                stdout = sink.clone();
+                stderr = sink;
+            }
+        }
+    }
+    Ok((stdout, stderr))
+}
+
+// Bash's rule: in `{ slow > f & }` the job lets go of the stdout around it, and in
+// `{ { slow > f; } & }` or `{ true && slow > f & }` a shell around `slow` still holds it.
+fn held_streams(statement: &Statement) -> Vec<Sink> {
+    let commands = match statement {
+        Statement::List(AndOrList { first, rest }) if rest.is_empty() => &first.commands,
+        Statement::List(_)
+        | Statement::If(_)
+        | Statement::For(_)
+        | Statement::While(_)
+        | Statement::Case(_)
+        | Statement::Group(_)
+        | Statement::Conditional(_)
+        | Statement::Function(_)
+        | Statement::Background(_) => return vec![Sink::Value, Sink::Diagnostics],
+    };
+    let mut held = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        let redirects = match command {
+            Command::Simple(command) => &command.redirects,
+            Command::Compound { redirects, .. } => redirects,
+        };
+        let stdout = if index + 1 == commands.len() {
+            Sink::Value
+        } else {
+            Sink::Discard
+        };
+        let Ok((stdout, stderr)) = follow_redirects(redirects, stdout, |target| {
+            // A name that needs expanding is the job's to expand, and is taken for a file.
+            Ok::<_, Infallible>(literal_text(&target.parts).unwrap_or_default().to_owned())
+        });
+        held.extend([stdout, stderr]);
+    }
+    held
+}
+
+fn literal_text(parts: &[WordPart]) -> Option<&str> {
+    match parts {
+        [WordPart::Literal(text) | WordPart::SingleQuoted(text)] => Some(text),
+        [WordPart::DoubleQuoted(parts)] => literal_text(parts),
+        _ => None,
+    }
 }
 
 fn merge_diagnostics(result: &mut CommandResult, diagnostics: CapturedBytes) {

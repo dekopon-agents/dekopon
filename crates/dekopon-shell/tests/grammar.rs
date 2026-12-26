@@ -3666,11 +3666,15 @@ struct StubJobs {
     run_at_wait: Option<Mutex<BTreeMap<JobId, JobSeed>>>,
     outputs: Mutex<Vec<dekopon_shell::JobOutput>>,
     waited: Mutex<Vec<JobId>>,
+    evicted: Mutex<Vec<JobId>>,
     killed: Mutex<Vec<JobId>>,
 }
 
 impl StubJobs {
     fn finished(&self, id: JobId) -> Result<std::sync::Arc<dekopon_shell::JobResult>, JobRefusal> {
+        if self.evicted.lock().contains(&id) {
+            return Err(JobRefusal::NotYours(id));
+        }
         let output = self
             .outputs
             .lock()
@@ -4221,6 +4225,194 @@ fn a_last_stage_wait_collects_the_producers_files_at_join() {
         assert_eq!(outcome.output, "[1]\nfirst", "{script}");
         assert_eq!(*invoker.jobs.waited.lock(), vec![JobId::new(1); count]);
     }
+}
+
+#[test]
+fn a_jobs_error_lines_reach_the_pipe_its_stderr_points_to() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    let failing = "{ echo out; echo error >&2; }";
+    for (script, expected) in [
+        (
+            format!("{{ {failing} > f 2>&1 & echo ready; }} 2>&1 | sed 's/^/pipe: /'; wait; cat f"),
+            "pipe: ready\npipe: [1]\nout\nerror",
+        ),
+        (
+            format!(
+                "{{ {{ {failing} > f & }} | sed 's/^/in: /'; }} 2>&1 | sed 's/^/out: /'; cat f"
+            ),
+            "out: [1]\nout: error\nout",
+        ),
+        (
+            format!(
+                "{{ {{ {failing} > f & wait 2>/dev/null; }} | sed 's/^/in: /'; }} 2>&1 | sed 's/^/out: /'"
+            ),
+            "out: [1]\nout: error",
+        ),
+        (
+            "{ echo a > $none 2>&1 & echo ready; } 2>&1 | sed 's/^/pipe: /'; wait".to_owned(),
+            "pipe: ready\npipe: [1]\ndekopon-shell: a redirection target must expand to exactly one buffer name",
+        ),
+    ] {
+        for invoker in [WithJobs::default(), late_jobs()] {
+            let outcome = shell.run(&script, &invoker);
+            let output = outcome.output.trim_start_matches("[1]\n");
+            assert_eq!(output, expected, "{script}: {outcome:?}");
+        }
+    }
+}
+
+fn late_jobs() -> WithJobs {
+    let mut invoker = WithJobs::default();
+    invoker.jobs.run_at_wait = Some(Mutex::default());
+    invoker
+}
+
+fn without_job_lines(outcome: &ScriptOutcome) -> String {
+    let lines = outcome.output.lines();
+    lines
+        .filter(|line| !line.starts_with('[') && !line.starts_with("no background slots"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_stage_waits_for_the_jobs_that_write_into_its_pipe() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for (script, expected) in [
+        ("for n in 3 1 2; do echo $n & done | sort", "1\n2\n3"),
+        ("{ echo a & echo b & echo c; } | cat", "c\na\nb"),
+        (
+            "n=0; while [ $n -lt 2 ]; do n=$((n+1)); echo $n & done | cat",
+            "1\n2",
+        ),
+        ("if true; then echo a & fi | cat", "a"),
+        ("f() { echo a & return 3; }; f | cat", "a"),
+        ("{ echo a & exit 3; } | cat", "a"),
+        ("echo b | { cat; echo a & } | sort", "a\nb"),
+        ("{ { echo a & } | cat; echo b & } | cat", "a\nb"),
+        ("{ true | { echo a & }; } | cat", "a"),
+        ("{ echo a | cat & } | cat", "a"),
+        ("{ { echo b & echo a & } | sort & } | cat", "a\nb"),
+        ("x=$({ echo b & echo a & } | sort); echo $x", "a b"),
+        ("x=$({ echo a & } | cat | cat); echo $x", "a"),
+        (
+            "{ awk 'BEGIN { for (i = 0; i < 9000; i++) print \"a long line of output\" }' & } | wc -l",
+            "9000",
+        ),
+    ] {
+        for invoker in [WithJobs::default(), late_jobs()] {
+            let outcome = shell.run(script, &invoker);
+            assert_eq!(
+                without_job_lines(&outcome),
+                expected,
+                "{script}: {outcome:?}"
+            );
+        }
+        let outcome = run(script);
+        assert_eq!(without_job_lines(&outcome), expected, "no slots: {script}");
+    }
+}
+
+#[test]
+fn a_stage_prints_its_jobs_in_one_order_and_a_later_wait_prints_nothing_again() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..25 {
+                    let invoker = late_jobs();
+                    let script = "{ echo a & echo b & echo c; } | cat; wait; echo end";
+                    let outcome = shell.run(script, &invoker);
+                    assert_eq!(outcome.output, "c\na\nb\n[1]\n[2]\nend");
+                    assert_eq!(*invoker.jobs.waited.lock(), [1, 2].map(JobId::new));
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_stage_waits_only_for_jobs_whose_output_is_the_pipe() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for (stage, waits) in [
+        ("{ echo a > f & }", false),
+        ("{ { echo a; } > f & }", false),
+        ("{ echo a &> f & }", false),
+        ("{ echo a >&2 & }", false),
+        ("{ echo a > /dev/stderr & }", false),
+        ("{ echo a > /dev/null & }", false),
+        ("{ echo a | cat > f & }", false),
+        ("{ echo a & } > f", false),
+        ("{ echo a & } >&2", false),
+        ("{ x=$(echo a &); }", false),
+        ("{ echo a > /dev/stdout & }", true),
+        ("{ echo a 2> f & }", true),
+        ("{ { echo a > f; } & }", true),
+        ("{ true && echo a > f & }", true),
+        ("{ echo a > f & } 2>&1", true),
+        ("{ echo a 2> /dev/stdout > f & }", true),
+        ("{ echo a > f 2>&1 & }", false),
+        ("{ echo a 2> /dev/stdout > f & } 2>&1", true),
+        ("{ echo a > f 2>&1 & } 2>&1", false),
+        ("{ echo a &> f & } 2>&1", false),
+        ("{ echo a > f 2> /dev/null & } 2>&1", false),
+        ("{ for n in a; do echo $n; done > f 2>&1 & } 2>&1", false),
+        ("{ { true && echo a; } > f 2>&1 & } 2>&1", false),
+        ("{ true && echo a > f 2>&1 & } 2>&1", true),
+        ("{ echo a 2> /dev/stdout > f 2>&1 & }", false),
+        ("{ echo a > /dev/stderr 2> f & }", false),
+        ("{ echo a > /dev/stderr 2> f & } 2>&1", true),
+        ("{ echo a > \"/dev/stdout\" & }", true),
+        ("{ echo a | cat > f 2>&1 & } 2>&1", true),
+        ("{ echo a 2>&1 | cat > f 2>&1 & } 2>&1", false),
+        ("{ echo a > g & } 2> /dev/stdout > f", true),
+        ("{ echo a > g 2>&1 & } 2> /dev/stdout > f", false),
+        ("{ { echo a > f 2>&1 & } | cat; } 2>&1", false),
+        ("{ { echo a > f 2>&1 & } >&2 | cat; } 2>&1", false),
+        ("{ { echo a & } >&2 | cat; } 2>&1", true),
+    ] {
+        let invoker = late_jobs();
+        let outcome = shell.run(&format!("{stage} | cat"), &invoker);
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{stage}: {outcome:?}");
+        let waited = invoker.jobs.waited.lock().len();
+        assert_eq!(waited, usize::from(waits), "{stage}: {outcome:?}");
+    }
+}
+
+#[test]
+fn a_job_that_fails_in_a_stage_leaves_the_pipelines_status_to_the_stage() {
+    for (script, expected) in [
+        ("{ false & } | cat; echo $?; wait 1; echo $?", "0\n1"),
+        (
+            "set -o pipefail; { false & } | cat; echo $?; wait $!; echo $?",
+            "0\n0",
+        ),
+        ("{ echo a & exit 3; } | cat; echo $?", "a\n0"),
+        (
+            "set -o pipefail; { echo a & exit 3; } | cat; echo $?",
+            "a\n3",
+        ),
+        ("{ false & wait $!; echo $?; } | cat", "1"),
+    ] {
+        let outcome = run(script);
+        assert_eq!(
+            without_job_lines(&outcome),
+            expected,
+            "{script}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stage_says_which_jobs_output_is_gone() {
+    let invoker = WithJobs::default();
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    invoker.jobs.evicted.lock().push(JobId::new(1));
+    let outcome = shell.run("{ echo a & echo b & } | cat", &invoker);
+    assert_eq!(
+        outcome.output,
+        "b\n[1]\n[2]\nno job 1 of yours in this chat. `jobs` lists them."
+    );
 }
 
 #[test]

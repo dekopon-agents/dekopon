@@ -2479,7 +2479,7 @@ async fn wait_prints_finished_jobs_on_both_sides_of_an_interrupted_job() {
     assert!(started.elapsed() < Duration::from_secs(5), "{output}");
     assert_eq!(
         output,
-        "[1]\n[2]\n[3]\nfirst\nlast\ndekopon-shell: script exceeded its 1000ms deadline\n[exit code: 124]"
+        "[1]\n[2]\n[3]\nfirst\nlast\njob 2 (sleep 30): still running when this script ended; see `jobs --result 2`\ndekopon-shell: script exceeded its 1000ms deadline\n[exit code: 124]"
     );
     assert!(running(
         &runner.jobs.list(&JobOwner::of(&message("deadline")))
@@ -2512,7 +2512,7 @@ async fn an_interrupted_wait_shows_a_finished_job_and_then_its_deadline() {
     assert!(
         outcome
             .output
-            .ends_with("[3]\nvisible\ndekopon-shell: script exceeded its 250ms deadline"),
+            .ends_with("[3]\nvisible\njob 1: still running when this script ended; see `jobs --result 1`\ndekopon-shell: script exceeded its 250ms deadline"),
         "{outcome:?}"
     );
 }
