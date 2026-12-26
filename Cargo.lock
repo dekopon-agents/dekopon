@@ -1860,6 +1860,7 @@ dependencies = [
  "dekopon-test-support",
  "getrandom 0.4.4",
  "humantime",
+ "indexmap 2.15.0",
  "jaq-core",
  "jaq-json",
  "jaq-std",

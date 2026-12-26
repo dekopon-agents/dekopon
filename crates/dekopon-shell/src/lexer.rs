@@ -2,8 +2,8 @@ use std::{collections::VecDeque, fmt, iter::Peekable};
 
 use crate::{
     ast::{
-        Assigned, Assignment, HereDocument, Index, ListItem, Modifier, Parameter, Program, Stream,
-        Word, WordPart,
+        ArithExpr, Assigned, Assignment, HereDocument, Index, ListItem, Modifier, Parameter,
+        Program, Stream, Word, WordPart,
     },
     parser::{self, ParseError, Refusal},
 };
@@ -55,22 +55,31 @@ pub(crate) enum Position {
     Pattern,
     Conditional,
     List,
+    Declaration,
 }
 
 impl Position {
     fn assigns(self) -> bool {
         match self {
             Self::Command | Self::Prefix => true,
-            Self::Argument | Self::Keyword | Self::Pattern | Self::Conditional | Self::List => {
-                false
-            }
+            Self::Argument
+            | Self::Keyword
+            | Self::Pattern
+            | Self::Conditional
+            | Self::List
+            | Self::Declaration => false,
         }
     }
 
     pub(crate) fn after_redirect(self) -> Self {
         match self {
             Self::Command | Self::Prefix => Self::Prefix,
-            Self::Argument | Self::Keyword | Self::Pattern | Self::Conditional | Self::List => self,
+            Self::Argument
+            | Self::Keyword
+            | Self::Pattern
+            | Self::Conditional
+            | Self::List
+            | Self::Declaration => self,
         }
     }
 
@@ -91,7 +100,7 @@ impl Position {
             Self::Keyword => reserved(),
             Self::Pattern => (text == "esac").then_some(TokenKind::Reserved("esac")),
             Self::Conditional => (text == "]]").then_some(TokenKind::Reserved("]]")),
-            Self::Prefix | Self::Argument | Self::List => None,
+            Self::Prefix | Self::Argument | Self::List | Self::Declaration => None,
         }
     }
 
@@ -118,6 +127,7 @@ pub enum TokenKind {
     Assignment(Assignment),
     CompoundAssignment { name: String, append: bool },
     KeyedItem(ListItem),
+    Arithmetic(ArithExpr),
     Pipe,
     Semicolon,
     DoubleSemicolon,
@@ -149,6 +159,7 @@ impl fmt::Display for TokenKind {
                 return write!(formatter, "array assignment to {name}");
             }
             Self::KeyedItem(_) => "array element `[subscript]=value`",
+            Self::Arithmetic(_) => "arithmetic command `(( ... ))`",
             Self::HereDoc(_) => "here-document",
             Self::Pipe => "|",
             Self::Semicolon => ";",
@@ -262,7 +273,7 @@ impl std::fmt::Display for LexError {
             Self::UnterminatedHereDocument { delimiter } => write!(formatter, "unterminated here-document: the script ended before a line containing exactly {:?}", delimiter),
             Self::TrailingBackslash => formatter.write_str("script ends with a trailing backslash"),
             Self::UnterminatedSingleQuoted => formatter.write_str("unterminated single-quoted string"),
-            Self::IndirectExpansion => formatter.write_str("indirect expansion `${!name}` is not supported; there is no way to name a variable through another, so use the name directly"),
+            Self::IndirectExpansion => formatter.write_str("indirect expansion `${!name}` is not supported; there is no way to name a variable through another, so use the name directly. `${!name[@]}` lists the keys of a list or table"),
             Self::HereString => formatter.write_str("the here-string `<<<` is not supported; pipe the value instead, as in `echo \"$x\" | cmd`, or use a here-document `<<EOF ... EOF`"),
             Self::UnterminatedHereDelimiter => formatter.write_str("unterminated quoted here-document delimiter"),
             Self::SplitHereDelimiter => formatter.write_str("a here-document delimiter cannot be split across lines; write it on the same line as `<<`"),
@@ -286,8 +297,8 @@ impl std::fmt::Display for LexError {
             Self::OperatorInParameter { operator, character } => write!(formatter, "`{}` is not allowed inside a ${{}} parameter expansion", operator.as_ref().map_or_else(|| character.to_string(), ToString::to_string)),
             Self::UnterminatedIndex => formatter.write_str("unterminated ${NAME[index]} reference"),
             Self::EmptyIndex => formatter.write_str("empty ${NAME[index]} reference"),
-            Self::UnterminatedArithmetic => formatter.write_str("unterminated $(( ... ))"),
-            Self::ArithmeticClosingText => formatter.write_str("unexpected text between the closing parentheses of $(( ... ))"),
+            Self::UnterminatedArithmetic => formatter.write_str("unterminated `(( ... ))`"),
+            Self::ArithmeticClosingText => formatter.write_str("unexpected text between the closing parentheses of `(( ... ))`"),
             Self::DuplicationTarget => formatter.write_str("a duplication must name a stream: write `>&1` or `>&2`; to write a buffer use `> name`, `2> name`, or `&> name`"),
             Self::UnknownDescriptor => formatter.write_str("only descriptors 1 (the value stream) and 2 (the diagnostic stream) exist in this shell; there is nothing else to redirect"),
             Self::InputDuplication => formatter.write_str("input duplication (`<&`) is not supported: there is no input descriptor to duplicate; pipe a value or `cat` a named buffer instead"),
@@ -321,6 +332,30 @@ impl Enclosure {
         match self {
             Self::Bare | Self::DoubleQuoted => Self::DoubleQuoted,
             Self::HereDocument => Self::HereDocument,
+        }
+    }
+}
+
+pub(crate) struct Subscript {
+    pub(crate) open: usize,
+    pub(crate) end: usize,
+    pub(crate) word: Word,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Before {
+    Name,
+    Dollar,
+    Other,
+}
+
+impl Before {
+    fn next(self, character: char) -> Self {
+        match self {
+            Self::Name | Self::Dollar if parser::is_name_character(character) => self,
+            Self::Other if parser::is_name_start(character) => Self::Name,
+            Self::Name | Self::Dollar | Self::Other if character == '$' => Self::Dollar,
+            Self::Name | Self::Dollar | Self::Other => Self::Other,
         }
     }
 }
@@ -478,6 +513,14 @@ impl<'a> Lexer<'a> {
                 // Backticks are rejected by name rather than falling through as literal text, since
                 // silently treating them as text would make a script look like its command had run.
                 '`' => self.read_backtick()?,
+                '(' if self.position == Position::Command
+                    && !self.word_started
+                    && self.chars.peek().is_some_and(|(_, next)| *next == '(') =>
+                {
+                    self.chars.next();
+                    let expression = self.read_arithmetic(index + "((".len())?;
+                    self.push(TokenKind::Arithmetic(expression));
+                }
                 '|' | '&' | ';' | '<' | '>' | '(' | ')' => {
                     self.read_operator(character, Grammar::Command)?;
                 }
@@ -595,6 +638,18 @@ impl<'a> Lexer<'a> {
         {
             return self.read_subscript();
         }
+        if self.position == Position::Declaration
+            && self.parts.is_empty()
+            && !self.literal.is_empty()
+            && self.literal_is_name
+        {
+            let append = character == '+';
+            if (append && self.eat_joined("=(")) || (character == '=' && self.eat_joined("(")) {
+                let name = std::mem::take(&mut self.literal);
+                self.end_word(TokenKind::CompoundAssignment { name, append });
+                return Ok(());
+            }
+        }
         if names {
             match character {
                 '[' => return self.read_subscript(),
@@ -666,6 +721,20 @@ impl<'a> Lexer<'a> {
         if self.eat_joined("(") {
             return Err(ParseError::refused(self.word_line, Refusal::ListToElement));
         }
+        let (name, subscript) = self.take_bracketed(name_length);
+        self.assignment = Some(if name.is_empty() {
+            PendingAssignment::Keyed { subscript, append }
+        } else {
+            PendingAssignment::Name {
+                name,
+                subscript: Some(subscript),
+                append,
+            }
+        });
+        Ok(())
+    }
+
+    fn take_bracketed(&mut self, name_length: usize) -> (String, Word) {
         self.flush_literal();
         let mut parts = std::mem::take(&mut self.parts);
         let mut name = String::new();
@@ -677,17 +746,23 @@ impl<'a> Lexer<'a> {
             text.pop();
         }
         parts.retain(|part| !matches!(part, WordPart::Literal(text) if text.is_empty()));
-        let subscript = Word { parts };
-        self.assignment = Some(if name.is_empty() {
-            PendingAssignment::Keyed { subscript, append }
-        } else {
-            PendingAssignment::Name {
-                name,
-                subscript: Some(subscript),
-                append,
-            }
-        });
-        Ok(())
+        (name, Word { parts })
+    }
+
+    // The text after a name's `[`, up to and with its `]`.
+    fn read_item_subscript(&mut self) -> Result<Word, ParseError> {
+        let line = self.line;
+        self.in_parameter_lexer(line, |lexer| {
+            lexer.arithmetic = true;
+            lexer.push_literal('[');
+            lexer.read_bracketed(LexError::UnterminatedSubscript)?;
+            Ok(lexer.take_bracketed(0).1)
+        })
+    }
+
+    pub(crate) fn read_key(&mut self) -> Result<Option<Word>, ParseError> {
+        let word = self.read_item_subscript()?;
+        Ok(self.chars.peek().is_none().then_some(word))
     }
 
     fn refused<T>(&mut self, error: ParseError, placeholder: T) -> Result<T, ParseError> {
@@ -1122,12 +1197,8 @@ impl<'a> Lexer<'a> {
                 self.chars.next();
                 if self.chars.peek().map(|(_, character)| *character) == Some('(') {
                     self.chars.next();
-                    let line = self.line;
-                    let body = self.read_balanced(dollar_index)?;
-                    return match parser::parse_arithmetic(&body, line, self.depth) {
-                        Ok(expression) => Ok(Some(WordPart::Arithmetic(expression))),
-                        Err(error) => self.refused(error, Some(WordPart::Literal(String::new()))),
-                    };
+                    let expression = self.read_arithmetic(dollar_index + "$((".len())?;
+                    return Ok(Some(WordPart::Arithmetic(expression)));
                 }
                 Ok(Some(WordPart::CommandSubstitution(
                     self.read_substitution()?,
@@ -1244,6 +1315,9 @@ impl<'a> Lexer<'a> {
                 return Ok(WordPart::Parameter(Parameter::AllPositionalJoined));
             }
             Some('!') => {
+                if let Some(keys) = self.read_keys() {
+                    return Ok(WordPart::Parameter(keys));
+                }
                 return self.refused_rest(
                     ParseError::lexical(line, LexError::IndirectExpansion),
                     line,
@@ -1299,6 +1373,29 @@ impl<'a> Lexer<'a> {
         }
 
         self.read_named_parameter(line, false, enclosure)
+    }
+
+    fn read_keys(&mut self) -> Option<Parameter> {
+        let (offset, _) = *self.chars.peek()?;
+        let rest = self.source.get(offset..)?.strip_prefix('!')?;
+        let end = rest.find(|character| !parser::is_name_character(character))?;
+        let (name, rest) = rest.split_at(end);
+        let (index, close) = [(Index::Keys, "[@]}"), (Index::KeysJoined, "[*]}")]
+            .into_iter()
+            .find(|(_, close)| rest.starts_with(close))?;
+        if !parser::is_valid_name(name) {
+            return None;
+        }
+        self.resume(
+            offset + '!'.len_utf8() + name.len() + close.len(),
+            self.line,
+        );
+        Some(Parameter::Named {
+            name: name.to_owned(),
+            index: Some(index),
+            modifier: Modifier::None,
+            length: false,
+        })
     }
 
     fn read_digits(&mut self) -> String {
@@ -1772,11 +1869,23 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn read_balanced(&mut self, dollar_index: usize) -> Result<String, ParseError> {
+    fn read_arithmetic(&mut self, start: usize) -> Result<ArithExpr, ParseError> {
+        let line = self.line;
+        let (body, subscripts) = self.read_balanced(start)?;
+        match parser::parse_arithmetic(body, line, self.depth, subscripts) {
+            Ok(expression) => Ok(expression),
+            Err(error) => self.refused(error, ArithExpr::integer(0)),
+        }
+    }
+
+    // Each subscript is read once, here: reading it again from the body would double the work at
+    // every level of nesting.
+    fn read_balanced(&mut self, start: usize) -> Result<(&'a str, Vec<Subscript>), ParseError> {
         let opened = self.line;
-        let start = dollar_index + "$((".len();
         let mut depth = 2_usize;
         let mut body_end = None;
+        let mut subscripts = Vec::new();
+        let mut before = Before::Other;
         loop {
             let Some((index, character)) = self.chars.next() else {
                 return Err(ParseError::lexical(
@@ -1784,7 +1893,17 @@ impl<'a> Lexer<'a> {
                     LexError::UnterminatedArithmetic,
                 ));
             };
+            let named = before == Before::Name;
+            before = before.next(character);
             match character {
+                '[' if named => {
+                    let word = self.read_item_subscript()?;
+                    subscripts.push(Subscript {
+                        open: index - start,
+                        end: self.offset() - start,
+                        word,
+                    });
+                }
                 '\n' => self.line += 1,
                 '\\' => self.skip_escaped(),
                 '\'' => {
@@ -1830,7 +1949,7 @@ impl<'a> Lexer<'a> {
                                 LexError::ArithmeticClosingText,
                             ))?;
                         }
-                        return Ok(self.source[start..end].to_owned());
+                        return Ok((&self.source[start..end], subscripts));
                     }
                 }
                 _ => {}

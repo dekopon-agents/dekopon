@@ -256,15 +256,15 @@ fn unset_refuses_what_it_cannot_remove_and_removes_nothing() {
         ),
         (
             "a 1a",
-            "unset: \"1a\" is not a valid name; write `unset NAME` or `unset 'NAME[INDEX]'`",
+            "unset: \"1a\" is not a valid name; write `unset NAME` or `unset 'NAME[INDEX or KEY]'`",
         ),
         (
             "a ''",
-            "unset: \"\" is not a valid name; write `unset NAME` or `unset 'NAME[INDEX]'`",
+            "unset: \"\" is not a valid name; write `unset NAME` or `unset 'NAME[INDEX or KEY]'`",
         ),
         (
             "a 'a[1'",
-            "unset: \"a[1\" is not a valid name; write `unset NAME` or `unset 'NAME[INDEX]'`",
+            "unset: \"a[1\" is not a valid name; write `unset NAME` or `unset 'NAME[INDEX or KEY]'`",
         ),
         ("-f 'a[1]'", "unset: \"a[1]\" is not a valid function name"),
         (

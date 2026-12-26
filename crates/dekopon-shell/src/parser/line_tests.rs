@@ -565,6 +565,8 @@ fn each_substitution_in_nested_subscripts_is_parsed_once() {
         (wrap("a[${x:-{}[}]$(X)]", &payload, 16), 16),
         (wrap(deep[0], &payload, 11), 11),
         (wrap(deep[1], &payload, 11), 11),
+        (wrap("a[$((b[$(X)]))]", ":", 10), 10),
+        (wrap("((b[$( X)]++))", &payload, 10), 10),
     ] {
         parse(&script).unwrap_or_else(|error| panic!("{script:?}: {error}"));
         assert_eq!(SUBSTITUTION_PARSES.get(), parses, "{script:?}");
@@ -594,6 +596,10 @@ fn a_subscript_reads_each_character_a_bounded_number_of_times() {
         format!("a[{}]=x", "<\\\n".repeat(2_000)),
         format!("a[${{x:-{}}}]=x", "<\\\n".repeat(2_000)),
         format!("a[${{x:-{less}{more}}}]=x"),
+        wrap("((a[$( X\n)]++))", &"true; ".repeat(2_000), 10),
+        format!("(({}))", vec!["a[b[c]]"; 60].join("+")),
+        format!("((a[{}]))", "x[1]".repeat(2_000)),
+        format!("(({}1))", "a[1]=".repeat(20)),
     ] {
         if let Err(error) = parse(&script) {
             assert!(

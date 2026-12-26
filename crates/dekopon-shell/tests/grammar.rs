@@ -48,6 +48,9 @@ mod pipe_files;
 #[path = "grammar/subagents.rs"]
 mod subagents;
 
+#[path = "grammar/tables.rs"]
+mod tables;
+
 const PROBE: &str = "probe";
 
 const PROBE_HELP: &str = "Usage: probe <COMMAND>\n\nCommands:\n  upper  Uppercase text\n";
@@ -1761,7 +1764,6 @@ fn ambient_authority_commands_are_rejected_by_name() {
         ("source other.sh", "source"),
         (". other.sh", "source"),
         ("trap x INT", "trap"),
-        ("declare -A m", "declare"),
         ("export X=1", "export"),
     ] {
         let outcome = run(script);
@@ -2656,12 +2658,14 @@ fn shell_shapes_this_interpreter_cannot_honor_are_rejected_by_their_own_name() {
             "set -o noclobber\necho after",
             "-o noclobber is not supported",
         ),
-        ("i=0; ((i++))", "arithmetic command"),
+        ("echo ((i++))", "a command of its own"),
         ("for ((i=0; i<3; i++)); do echo $i; done", "C-style"),
         ("(echo hi)", "subshells"),
         ("echo $((2 ** 3))", "`**` is not supported"),
-        ("echo $((i++))", "`++` is not supported"),
-        ("echo $((i += 2))", "compound assignment"),
+        ("i=0; echo $(($i++))", "beside a name without `$`"),
+        ("echo $((i + 1 = 2))", "beside a name without `$`"),
+        ("echo $((i = 1, 2))", "the comma operator"),
+        ("(( i <<= 2 ))", "bitwise"),
         ("echo $(( 1 > 0 ? 5 : 6 ))", "ternary"),
         ("echo $(( 1 & 2 ))", "bitwise"),
         ("echo $(( 1 ) x)", "between the closing parentheses"),

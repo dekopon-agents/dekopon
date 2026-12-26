@@ -277,7 +277,7 @@ fn format_pass(format: &str, values: &[String]) -> Result<(String, usize), Comma
     Ok((output.finish(Escapes::Format)?, values.len() - next.len()))
 }
 
-pub(super) const TEST_HELP: &str = "! -z -n = == != < > -eq -ne -lt -le -gt -ge";
+pub(super) const TEST_HELP: &str = "! -z -n -v = == != < > -eq -ne -lt -le -gt -ge";
 
 pub(crate) fn test(
     context: &mut BuiltinContext<'_>,

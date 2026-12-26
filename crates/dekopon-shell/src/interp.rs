@@ -4,8 +4,9 @@ use dekopon_process::{
     ExitCode, JobId, JobOutcome, LimitExceeded, Limits, ThreadName, ThreadPermit,
 };
 mod array;
-use array::{Binding, TextAccess, TextIndex};
+use array::{Binding, Spot, SubscriptText, TextAccess, TextIndex};
 mod case_pattern;
+mod declare;
 mod ifs;
 use case_pattern::PatternChar;
 mod file_operand;
@@ -13,6 +14,7 @@ pub(crate) use file_operand::reads_workspace;
 mod live;
 use live::Live;
 mod nesting;
+mod place;
 mod several_files;
 pub(crate) mod stage_out;
 mod unset;
@@ -294,9 +296,18 @@ impl Builtin {
                 return evaluator.completed(result);
             }
             Self::Test => {
+                if let Some(executed) = evaluator.run_variable_test(arguments)? {
+                    return Ok(executed);
+                }
                 return evaluator.run_simple_builtin(builtins::misc::test, arguments, input);
             }
             Self::TestBracket => {
+                if let Some((last, operands)) = arguments.split_last()
+                    && last == "]"
+                    && let Some(executed) = evaluator.run_variable_test(operands)?
+                {
+                    return Ok(executed);
+                }
                 return evaluator.run_simple_builtin(
                     builtins::misc::test_bracket,
                     arguments,
@@ -1157,7 +1168,7 @@ pub(crate) fn fatal_message(fatal: &FatalError) -> String {
             "dekopon-shell: step budget exhausted after {maximum} steps; the script is doing too much work or looping without progress"
         ),
         FatalError::Limit(LimitExceeded::RecursionDepth { maximum }) => format!(
-            "dekopon-shell: function calls, `$( )` substitutions, `${{ }}` expansions and compound commands (`if`, `for`, `while`, `case`, `{{ }}`, `[[ ]]`) nested deeper than {maximum} levels while running; replace recursion with a loop, or move inner results into variables first"
+            "dekopon-shell: function calls, `$( )` substitutions, `${{ }}` expansions, `$(( ))` sums and compound commands (`if`, `for`, `while`, `case`, `{{ }}`, `[[ ]]`) nested deeper than {maximum} levels while running; replace recursion with a loop, or move inner results into variables first"
         ),
         FatalError::Limit(LimitExceeded::Deadline { timeout_ms }) => {
             format!("dekopon-shell: script exceeded its {timeout_ms}ms deadline")
@@ -1272,15 +1283,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn assign(&mut self, name: &str, text: String) -> Result<(), LimitExceeded> {
-        self.with_binding(name, |budget, slot| {
-            match slot {
-                Some(Binding::Indexed(array)) => array.put(budget, 0, text, false)?,
-                Some(Binding::Scalar(_) | Binding::Live(_)) | None => {
-                    *slot = Some(Binding::Scalar(text));
-                }
-            }
-            Ok(())
-        })
+        self.with_binding(name, |budget, slot| set_bare(budget, slot, text))
     }
 
     fn assignment(&mut self, assignment: &Assignment) -> Result<(), CommandFailure> {
@@ -1313,13 +1316,7 @@ impl<'a> Evaluator<'a> {
         if let Some(slot) = local {
             return change(budget, slot);
         }
-        let globals = Arc::make_mut(&mut self.globals);
-        let mut slot = globals.remove(name);
-        let changed = change(budget, &mut slot);
-        if let Some(binding) = slot {
-            globals.insert(name.to_owned(), binding);
-        }
-        changed
+        self.with_global(name, change)
     }
 
     fn prefix_assignment(
@@ -1345,17 +1342,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn append(&mut self, name: &str, text: String) -> Result<(), CommandFailure> {
-        self.with_binding(name, |budget, slot| {
-            match slot {
-                Some(Binding::Indexed(array)) => array.put(budget, 0, text, true)?,
-                Some(Binding::Scalar(current)) => current.push_str(&text),
-                Some(Binding::Live(live)) => {
-                    *slot = Some(Binding::Scalar(live.read()? + &text));
-                }
-                None => *slot = Some(Binding::Scalar(text)),
-            }
-            Ok(())
-        })
+        self.with_binding(name, |budget, slot| append_bare(budget, slot, text))
     }
 
     fn assign_prefix(
@@ -1375,29 +1362,6 @@ impl<'a> Evaluator<'a> {
             frame.locals.insert(name.to_owned(), None);
         }
         self.assign(name, value)
-    }
-
-    fn declare_local(&mut self, name: &str, value: Option<String>) {
-        let Some(index) = self
-            .frames
-            .iter()
-            .rposition(|frame| frame.kind == FrameKind::Function)
-        else {
-            return;
-        };
-        let prefix = self
-            .frames
-            .iter()
-            .rev()
-            .find(|frame| frame.locals.contains_key(name))
-            .filter(|frame| frame.kind == FrameKind::Prefix);
-        if value.is_none() && prefix.is_none() && self.frames[index].locals.contains_key(name) {
-            return;
-        }
-        let value = value
-            .map(Binding::Scalar)
-            .or_else(|| prefix.and_then(|frame| frame.locals.get(name).cloned().flatten()));
-        self.frames[index].locals.insert(name.to_owned(), value);
     }
 
     fn positional(&self) -> &[Value] {
@@ -1444,6 +1408,14 @@ impl<'a> Evaluator<'a> {
                     Err(failure) => self.absorb(failure)?,
                 };
                 self.last_status = status;
+                Ok(Flow::Normal)
+            }
+            Statement::Arithmetic(expression) => {
+                self.last_status = match self.evaluate_arithmetic(expression) {
+                    Ok(value) if value.is_truthy() => ExitCode::SUCCESS,
+                    Ok(_) => ExitCode::FAILURE,
+                    Err(failure) => self.absorb(failure)?,
+                };
                 Ok(Flow::Normal)
             }
             Statement::Function(definition) => {
@@ -2716,17 +2688,17 @@ impl<'a> Evaluator<'a> {
     }
 
     fn expand_command_argv(&mut self, words: &[Word]) -> Result<Vec<crate::Arg>, CommandFailure> {
-        let local_assignment = matches!(
-            words.first(),
-            Some(Word { parts }) if matches!(parts.as_slice(), [WordPart::Literal(name)] if name == "local")
-        );
+        let declares = words
+            .first()
+            .and_then(Word::as_literal)
+            .is_some_and(|name| matches!(name, "local" | "declare"));
         let mut argv = Vec::new();
         for (index, word) in words.iter().enumerate() {
-            let assignment = local_assignment
+            let assignment = declares
                 && index > 0
                 && matches!(
                     word.parts.first(),
-                    Some(WordPart::Literal(text)) if text.split_once('=').is_some_and(|(name, _)| is_variable_name(name))
+                    Some(WordPart::Literal(text)) if text.split_once('=').is_some_and(|(name, _)| is_variable_name(name.strip_suffix('+').unwrap_or(name)))
                 );
             let expanded = if assignment {
                 vec![self.expanded_assignment(word)?]
@@ -2752,6 +2724,15 @@ impl<'a> Evaluator<'a> {
         self.last_substitution_status = ExitCode::SUCCESS;
         let mut argv = match self.expand_command_argv(&command.words) {
             Ok(argv) => argv,
+            Err(failure) => {
+                return self.failed(failure);
+            }
+        };
+
+        let declared = command.declared.iter().map(|list| list.name.clone());
+        argv.extend(declared.map(crate::Arg::Text));
+        let lists = match self.expand_declared(&argv, &command.declared) {
+            Ok(lists) => lists,
             Err(failure) => {
                 return self.failed(failure);
             }
@@ -2849,6 +2830,9 @@ impl<'a> Evaluator<'a> {
             self.route_diagnostics(diagnostics, &stderr);
         }
 
+        if let Err(failure) = self.write_declared(lists) {
+            return self.failed(failure);
+        }
         self.redirect_result(result, &stdout)
     }
 
@@ -3560,25 +3544,18 @@ impl<'a> Evaluator<'a> {
                 Err(failure) => self.failed(failure)?,
             },
             ControlWord::Local => {
-                if !self
-                    .frames
-                    .iter()
-                    .any(|frame| frame.kind == FrameKind::Function)
-                {
+                if !self.in_function() {
                     self.write_line("dekopon-shell: local: only valid inside a function");
                     return Ok(Some(Executed::Result(CommandResult::status(
                         ExitCode::SYNTAX,
                     ))));
                 }
-                for argument in arguments {
-                    match argument.split_once('=') {
-                        Some((name, text)) => {
-                            self.declare_local(name, Some(text.to_owned()));
-                        }
-                        None => self.declare_local(argument, None),
-                    }
-                }
-                Executed::Result(CommandResult::status(ExitCode::SUCCESS))
+                let result = self.run_declare(command, arguments);
+                self.completed(result)?
+            }
+            ControlWord::Declare => {
+                let result = self.run_declare(command, arguments);
+                self.completed(result)?
             }
             ControlWord::Shift => {
                 let Some(frame) = self
@@ -4654,7 +4631,7 @@ impl<'a> Evaluator<'a> {
                 selection
             },
         )?;
-        if self.options.nounset && !bound && *modifier == Modifier::None {
+        if self.options.nounset && value == Value::Null && *modifier == Modifier::None {
             return Err(unbound(name));
         }
         let absent = |this: &Self, colon: bool| {
@@ -4687,7 +4664,7 @@ impl<'a> Evaluator<'a> {
                 }
                 if index.is_some() {
                     return Err(CommandFailure::usage(format!(
-                        "${{{name}[...]:=word}} cannot assign through an index; assign to {name} itself"
+                        "${{{name}[...]:=word}} cannot assign through an index; write `[[ -v {name}[...] ]] || {name}[...]=word` first"
                     )));
                 }
                 let text = assigned_text(self.expand_selected_word(word, None, output)?);
@@ -4773,22 +4750,22 @@ impl<'a> Evaluator<'a> {
         index: Option<&Index>,
         output: ExpansionOutput,
     ) -> Result<(Value, bool), CommandFailure> {
-        if let (Some(Binding::Indexed(array)), Some(all @ (Index::All | Index::AllJoined))) =
-            (self.binding(name), index)
-        {
-            let values: Vec<_> = array
-                .items
-                .iter()
-                .flatten()
-                .cloned()
-                .map(Value::String)
-                .collect();
-            if let Index::AllJoined = all
-                && output.joins()
-            {
-                return Ok((Value::String(self.ifs_join(&values)), true));
-            }
-            return Ok((Value::Array(values), true));
+        let binding = self.binding(name);
+        let (values, joined) = match index {
+            Some(Index::All) => (binding.and_then(Binding::items), false),
+            Some(Index::AllJoined) => (binding.and_then(Binding::items), true),
+            Some(Index::Keys) => (Some(binding.map_or_else(Vec::new, Binding::keys)), false),
+            Some(Index::KeysJoined) => (Some(binding.map_or_else(Vec::new, Binding::keys)), true),
+            Some(Index::At(_)) | None => (None, false),
+        };
+        if let Some(values) = values {
+            let bound = !values.is_empty();
+            let value = if joined && output.joins() {
+                Value::String(self.ifs_join(&values))
+            } else {
+                Value::Array(values)
+            };
+            return Ok((value, bound));
         }
         let selected = self.selected(name, index)?;
         let bound = selected.is_some();
@@ -4800,7 +4777,9 @@ impl<'a> Evaluator<'a> {
 
     fn named_length(&mut self, name: &str, index: Option<&Index>) -> Result<Value, CommandFailure> {
         let elements = match index {
-            Some(Index::All | Index::AllJoined) => self.binding(name).map(Binding::count),
+            Some(Index::All | Index::AllJoined | Index::Keys | Index::KeysJoined) => {
+                self.binding(name).map(Binding::count)
+            }
             Some(Index::At(_)) | None => None,
         };
         if let Some(count) = elements {
@@ -4818,19 +4797,18 @@ impl<'a> Evaluator<'a> {
         name: &str,
         index: Option<&Index>,
     ) -> Result<Option<Cow<'_, str>>, CommandFailure> {
-        let position = match index {
-            Some(Index::At(word)) => {
-                let length = match self.binding(name) {
-                    Some(Binding::Indexed(array)) => array.items.len(),
-                    Some(Binding::Scalar(_) | Binding::Live(_)) | None => 0,
-                };
-                let position = self.subscript(name, word, Some(TextAccess::Read))?;
-                array::resolve(name, position, length)?
-            }
-            Some(Index::All | Index::AllJoined) | None => 0,
+        let Some(Index::At(word)) = index else {
+            return self
+                .binding(name)
+                .map_or(Ok(None), |binding| binding.element(0));
         };
-        self.binding(name)
-            .map_or(Ok(None), |binding| binding.element(position))
+        let spot = self.locate(name, word, TextAccess::Read)?;
+        if let Spot::Key(key) = &spot
+            && key.is_empty()
+        {
+            self.write_line(&format!("dekopon-shell: {name}[]: bad array subscript"));
+        }
+        self.item(name, &spot)
     }
 
     fn literal_pattern(
@@ -4902,7 +4880,41 @@ impl<'a> Evaluator<'a> {
         {
             return Err(CommandFailure::usage(expanded_pattern(character)));
         }
+        let subscript = match test.words.last().and_then(|word| word.parts.first()) {
+            Some(WordPart::Literal(text)) if text.contains('[') => SubscriptText::Expanded,
+            Some(_) | None => SubscriptText::Quoted,
+        };
+        if let Some(status) = self.test_variable(&operands, subscript)? {
+            return Ok(status);
+        }
         Ok(builtins::misc::evaluate_test("[[", &operands, self.invoker)?.status)
+    }
+
+    fn run_variable_test(&mut self, operands: &[String]) -> Result<Option<Executed>, FatalError> {
+        match self.test_variable(operands, SubscriptText::Quoted) {
+            Ok(status) => Ok(status.map(|status| Executed::Result(CommandResult::status(status)))),
+            Err(failure) => self.failed(failure).map(Some),
+        }
+    }
+
+    fn test_variable(
+        &mut self,
+        operands: &[String],
+        subscript: SubscriptText,
+    ) -> Result<Option<ExitCode>, CommandFailure> {
+        let negations = operands.iter().take_while(|word| *word == "!").count();
+        let [flag, name] = &operands[negations..] else {
+            return Ok(None);
+        };
+        if flag != "-v" {
+            return Ok(None);
+        }
+        let set = self.is_set(name, subscript)? != (negations % 2 == 1);
+        Ok(Some(if set {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }))
     }
 
     fn run_substitution(&mut self, program: &Program) -> Result<String, CommandFailure> {
@@ -4952,6 +4964,30 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn arithmetic_value(
+        &self,
+        name: &str,
+        text: &str,
+        text_index: Option<TextIndex<'_>>,
+    ) -> Result<Number, CommandFailure> {
+        let mut operand = to_number(name, text)?;
+        let mut hops = 0;
+        loop {
+            match operand {
+                Operand::Number(number) => return Ok(number),
+                Operand::Name(next) => {
+                    hops += 1;
+                    if hops > ARITHMETIC_NAME_HOPS {
+                        return Err(CommandFailure::failed(format!(
+                            "dekopon-shell: arithmetic: {name}: expression recursion level exceeded"
+                        )));
+                    }
+                    operand = to_number(&next, &self.arithmetic_name(&next, text_index)?)?;
+                }
+            }
+        }
+    }
+
     fn evaluate_arithmetic(&mut self, expression: &ArithExpr) -> Result<Number, CommandFailure> {
         self.evaluate_arithmetic_with(expression, None)
     }
@@ -4960,7 +4996,7 @@ impl<'a> Evaluator<'a> {
         clippy::wildcard_enum_match_arm,
         reason = "reshaped by the unit that next rewrites this"
     )]
-    fn evaluate_arithmetic_with(
+    fn arithmetic_node(
         &mut self,
         expression: &ArithExpr,
         text_index: Option<TextIndex<'_>>,
@@ -4970,31 +5006,25 @@ impl<'a> Evaluator<'a> {
             crate::ast::ArithNode::Integer(value) => Number::Integer(*value),
             crate::ast::ArithNode::Float(value) => Number::Float(*value),
             crate::ast::ArithNode::Variable(name) => {
-                let mut operand = match name.parse::<usize>() {
+                let text = match name.parse::<usize>() {
                     Ok(position) => {
-                        let value = self.parameter_value(&Parameter::Positional(position))?;
-                        to_number(name, &into_text(value))?
+                        into_text(self.parameter_value(&Parameter::Positional(position))?)
                     }
-                    Err(_) => to_number(name, &self.arithmetic_name(name, text_index)?)?,
+                    Err(_) => self.arithmetic_name(name, text_index)?.into_owned(),
                 };
-                let mut hops = 0;
-                loop {
-                    match operand {
-                        Operand::Number(number) => break number,
-                        Operand::Name(next) => {
-                            hops += 1;
-                            if hops > ARITHMETIC_NAME_HOPS {
-                                return Err(CommandFailure::failed(format!(
-                                    "dekopon-shell: arithmetic: {name}: expression recursion level exceeded"
-                                )));
-                            }
-                            operand = to_number(&next, &self.arithmetic_name(&next, text_index)?)?;
-                        }
-                    }
-                }
+                self.arithmetic_value(name, &text, text_index)?
             }
+            crate::ast::ArithNode::Item { name, subscript } => {
+                self.arithmetic_item(name, subscript, text_index)?
+            }
+            crate::ast::ArithNode::Assign {
+                place,
+                operator,
+                value,
+                yields,
+            } => self.arithmetic_assign(place, *operator, value, *yields)?,
             crate::ast::ArithNode::Unary(operator, operand) => {
-                let operand = self.evaluate_arithmetic_with(operand, text_index)?;
+                let operand = self.arithmetic_node(operand, text_index)?;
                 match operator {
                     ArithUnaryOp::Negate => match operand {
                         Number::Integer(value) => Number::Integer(value.wrapping_neg()),
@@ -5006,26 +5036,26 @@ impl<'a> Evaluator<'a> {
             crate::ast::ArithNode::Binary(operator, left, right) => {
                 match operator {
                     ArithBinaryOp::And => {
-                        let left = self.evaluate_arithmetic_with(left, text_index)?;
+                        let left = self.arithmetic_node(left, text_index)?;
                         if !left.is_truthy() {
                             return Ok(Number::Integer(0));
                         }
-                        let right = self.evaluate_arithmetic_with(right, text_index)?;
+                        let right = self.arithmetic_node(right, text_index)?;
                         return Ok(Number::Integer(i64::from(right.is_truthy())));
                     }
                     ArithBinaryOp::Or => {
-                        let left = self.evaluate_arithmetic_with(left, text_index)?;
+                        let left = self.arithmetic_node(left, text_index)?;
                         if left.is_truthy() {
                             return Ok(Number::Integer(1));
                         }
-                        let right = self.evaluate_arithmetic_with(right, text_index)?;
+                        let right = self.arithmetic_node(right, text_index)?;
                         return Ok(Number::Integer(i64::from(right.is_truthy())));
                     }
                     _ => {}
                 }
 
-                let left = self.evaluate_arithmetic_with(left, text_index)?;
-                let right = self.evaluate_arithmetic_with(right, text_index)?;
+                let left = self.arithmetic_node(left, text_index)?;
+                let right = self.arithmetic_node(right, text_index)?;
                 arithmetic(*operator, left, right)?
             }
         })
@@ -5039,9 +5069,43 @@ impl<'a> Evaluator<'a> {
 fn splits_inside_quotes(parameter: &Parameter) -> bool {
     match parameter {
         Parameter::AllPositional => true,
-        Parameter::Named { index, length, .. } => !*length && matches!(index, Some(Index::All)),
+        Parameter::Named { index, length, .. } => {
+            !*length && matches!(index, Some(Index::All | Index::Keys))
+        }
         _ => false,
     }
+}
+
+fn set_bare(
+    budget: &mut Budget,
+    slot: &mut Option<Binding>,
+    text: String,
+) -> Result<(), LimitExceeded> {
+    match slot {
+        Some(Binding::Indexed(array)) => array.put(budget, 0, text, false)?,
+        Some(Binding::Table(table)) => table.put_bare(budget, text, false)?,
+        Some(Binding::Scalar(_) | Binding::Live(_)) | None => {
+            *slot = Some(Binding::Scalar(text));
+        }
+    }
+    Ok(())
+}
+
+fn append_bare(
+    budget: &mut Budget,
+    slot: &mut Option<Binding>,
+    text: String,
+) -> Result<(), CommandFailure> {
+    match slot {
+        Some(Binding::Indexed(array)) => array.put(budget, 0, text, true)?,
+        Some(Binding::Table(table)) => table.put_bare(budget, text, true)?,
+        Some(Binding::Scalar(current)) => current.push_str(&text),
+        Some(Binding::Live(live)) => {
+            *slot = Some(Binding::Scalar(live.read()? + &text));
+        }
+        None => *slot = Some(Binding::Scalar(text)),
+    }
+    Ok(())
 }
 
 fn is_variable_name(name: &str) -> bool {
