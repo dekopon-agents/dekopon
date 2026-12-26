@@ -577,6 +577,7 @@ fn a_wake_a_job_and_a_followed_line_take_no_waiting_place() {
         .unwrap();
     let mut wake = message_in("wake", "");
     wake.message_id = MessageId::Wake {
+        due: std::time::SystemTime::now(),
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
         owed: crate::wake::Owed::Turn,

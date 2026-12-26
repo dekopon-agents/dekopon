@@ -162,6 +162,24 @@ impl SlackRoom {
             Self::Outside
         }
     }
+
+    fn stored(row: &crate::store::AnchorRow) -> Self {
+        let group = row.kind == ChatTransportKind::Slack
+            && row.conversation.kind
+                == dekopon_broker_protocol::ConversationKind::GroupDirectMessage;
+        if group || row.private_channel {
+            Self::Recorded
+        } else {
+            Self::Outside
+        }
+    }
+
+    const fn is_recorded(self) -> bool {
+        match self {
+            Self::Outside => false,
+            Self::Recorded | Self::Followed => true,
+        }
+    }
 }
 
 impl Anchor {
@@ -360,23 +378,34 @@ impl Anchor {
 
     pub(crate) fn inbound(
         &self,
-        id: WakeId,
+        (id, due): (WakeId, SystemTime),
         text: String,
         (notice, owed): (String, Owed),
         origin: WakeOrigin,
         turn: WakeTurn,
     ) -> InboundMessage {
-        self.inbound_message(
+        let room_text = (!origin.is_digest()).then(|| text.clone());
+        let message = self.inbound_message(
             MessageId::Wake {
                 id,
                 notice,
                 origin,
                 owed,
                 turn,
+                due,
             },
             text,
             self.scheduled_in,
-        )
+        );
+        let Some(room_text) = room_text else {
+            return message;
+        };
+        // Admission asks whether the thread is followed now; it may not have been when this was set.
+        InboundMessage {
+            slack_private_follow: false,
+            liveness: None,
+            ..self.in_its_chat(message, room_text)
+        }
     }
 
     fn inbound_message(
@@ -1038,14 +1067,16 @@ pub(crate) fn reminder_text(note: &str, reason: &str) -> String {
 }
 
 pub(crate) fn late_note(due: Option<CameDue>, now: SystemTime) -> String {
-    let Some(CameDue {
-        at_ms,
-        waited: Some(WaitLine::Owed | WaitLine::Said),
-    }) = due
+    let Some(
+        due @ CameDue {
+            waited: Some(WaitLine::Owed | WaitLine::Said),
+            ..
+        },
+    ) = due
     else {
         return String::new();
     };
-    let due = SystemTime::UNIX_EPOCH + Duration::from_millis(at_ms);
+    let due = due.time();
     let late = now.duration_since(due).unwrap_or_default();
     format!(
         "[gateway: this was due at {} and starts {} late. It waited because your token budget was spent.]\n",

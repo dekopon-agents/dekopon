@@ -2447,6 +2447,7 @@ pub(crate) mod tests {
             agent: "writer".parse().unwrap(),
             scheduled_in: None,
             level: None,
+            private_channel: false,
         })
         .unwrap();
         let mut message = anchor.job_inbound(JobId::new(1), "probe &".to_owned(), None);

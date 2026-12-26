@@ -218,6 +218,7 @@ mod undelivered_answers;
 mod untagged_lines;
 mod voice_notes;
 mod waiting_line;
+mod wake_rooms;
 #[path = "tests/wakes.rs"]
 mod wakes;
 mod wall_clock_stop;

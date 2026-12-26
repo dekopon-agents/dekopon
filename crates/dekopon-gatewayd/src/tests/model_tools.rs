@@ -31,6 +31,7 @@ async fn chat_reminder_and_job_turns_offer_the_same_base_tools() {
     for message_id in [
         message("chat").message_id,
         MessageId::Wake {
+            due: std::time::SystemTime::now(),
             id: dekopon_agent::wake::WakeId(42),
             notice: "scheduled".into(),
             origin: crate::wake::WakeOrigin::Scheduled,

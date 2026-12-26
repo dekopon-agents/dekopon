@@ -1390,6 +1390,7 @@ pub(crate) mod tests {
             agent: "writer".parse().unwrap(),
             scheduled_in: None,
             level: None,
+            private_channel: false,
         })
         .unwrap();
         let message = anchor.job_inbound(dekopon_process::JobId::new(1), "sleep".to_owned(), None);
