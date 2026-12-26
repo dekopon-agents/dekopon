@@ -2261,7 +2261,11 @@ async fn waiting_for_one_recovered_job_withdraws_only_its_part_of_the_report() {
     );
     let config = resolved(room.directory.path(), &room.document).await;
     let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
-    let reports = room.runner.jobs.recover(Arc::new(routes)).await;
+    let reports = room
+        .runner
+        .jobs
+        .recover(Arc::new(routes), BTreeMap::new())
+        .await;
     assert_eq!(reports.len(), 1);
     drop(reports);
     let owner = crate::jobs::JobOwner::of(&inbound);

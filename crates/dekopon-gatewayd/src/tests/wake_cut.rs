@@ -339,3 +339,244 @@ async fn a_cut_reminder_and_its_job_share_one_replay_and_one_answer() {
         serving.stop().await;
     }
 }
+
+const BUILD: &str = "{ echo built-$((20 + 3)); sleep 600; }";
+const CHECK: &str = "check the build";
+
+#[derive(Clone, Copy)]
+enum ReportIn {
+    Alone,
+    Continued,
+    Reminder,
+}
+
+async fn cut_build(in_turn: ReportIn, script: &str) -> tempfile::TempDir {
+    let sent = match in_turn {
+        ReportIn::Reminder => Vec::new(),
+        ReportIn::Alone | ReportIn::Continued => vec![wakes::slack_message("build")],
+    };
+    let working = Working::scripted(
+        script,
+        |room| {
+            if let ReportIn::Reminder = in_turn {
+                once(&room.store, anchor(), CHECK, Room::past());
+            }
+        },
+        sent,
+    )
+    .await;
+    working
+        .room
+        .until(|| {
+            running(working.room.directory.path())
+                .iter()
+                .any(|file| file.contains("built-23"))
+        })
+        .await;
+    if let ReportIn::Alone = in_turn {
+        working.model.release();
+        working.room.posted_once_and_settled(&["unread"]).await;
+        working.serving.stop_past_its_grace().await;
+        return working.room.into_directory();
+    }
+    working.end(End::Kill).await.0
+}
+
+struct KillAfterPost {
+    from: PathBuf,
+    to: PathBuf,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for KillAfterPost {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "dekopon_gatewayd::audit"
+            && event.metadata().fields().field("outcome").is_some()
+            && !self.to.join("running").exists()
+            && running(&self.from)
+                .iter()
+                .any(|file| file.contains(r#""over":{"delivered":true"#))
+        {
+            copy(&self.from, &self.to);
+        }
+    }
+}
+
+async fn unread_report(in_turn: ReportIn, how: End) {
+    use crate::session::{
+        MODEL_AUTHENTICATION_REPLY, MODEL_DEADLINE_REPLY, MODEL_PROVIDER_REPLY,
+        MODEL_RATE_LIMITED_REPLY,
+    };
+    use dekopon_model::error::{AuthError, ProviderFailure, RateLimitError};
+    use tracing_subscriber::prelude::*;
+
+    let directory = cut_build(in_turn, &format!("{BUILD} &")).await;
+    let (failure, line) = match (in_turn, how) {
+        (ReportIn::Alone, End::Kill) => (
+            InferenceError::RateLimited(RateLimitError(ProviderFailure::new(429, "busy"))),
+            MODEL_RATE_LIMITED_REPLY,
+        ),
+        (ReportIn::Alone, End::Stop) => (InferenceError::DeadlineExceeded, MODEL_DEADLINE_REPLY),
+        (ReportIn::Continued, _) => (
+            InferenceError::Authentication(AuthError::Provider(ProviderFailure::new(401, "login"))),
+            MODEL_AUTHENTICATION_REPLY,
+        ),
+        (ReportIn::Reminder, _) => (
+            InferenceError::Provider(ProviderFailure::new(503, "down")),
+            MODEL_PROVIDER_REPLY,
+        ),
+    };
+    let models = ModelScript::results([Err(failure)]);
+    let mut room = open(directory, Arc::new(Arc::clone(&models)));
+    let killed = temporary();
+    let snapshot = KillAfterPost {
+        from: room.directory.path().to_owned(),
+        to: killed.path().to_owned(),
+    };
+    let guard = matches!(how, End::Kill)
+        .then(|| tracing::subscriber::set_default(tracing_subscriber::registry().with(snapshot)));
+    let serving = room.serve().await;
+    room.until(|| room.chat.posted().iter().any(|post| post.contains(line)))
+        .await;
+    let prompt = text(&models.prompt(0));
+    assert!(prompt.contains("job 1, cut after"), "{prompt}");
+    match in_turn {
+        ReportIn::Alone => {}
+        ReportIn::Continued => assert!(prompt.contains("go on with the request above"), "{prompt}"),
+        ReportIn::Reminder => assert!(prompt.contains("is due again"), "{prompt}"),
+    }
+    match how {
+        End::Kill => room.until(|| killed.path().join("running").exists()).await,
+        End::Stop => {
+            room.until(|| room.owed_jobs() == 0 || models.requests() >= 3)
+                .await
+        }
+    }
+    serving.stop().await;
+    drop(guard);
+    let posts = room.chat.posted();
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|post| post.contains("Stopped:"))
+            .count(),
+        1,
+        "{posts:?}"
+    );
+    let directory = match how {
+        End::Kill => killed,
+        End::Stop => room.into_directory(),
+    };
+    assert!(directory.path().join("running/job-1.jsonl").exists());
+    let (last, post) = match how {
+        End::Kill => (Err(InferenceError::DeadlineExceeded), MODEL_DEADLINE_REPLY),
+        End::Stop => (Ok(answer("checked")), "checked"),
+    };
+    let models = ModelScript::results([
+        Err(InferenceError::DeadlineExceeded),
+        Ok(script_call("jobs --result 1")),
+        last,
+    ]);
+    let mut room = open(directory, Arc::new(Arc::clone(&models)));
+    let serving = room.serve().await;
+    room.posted_once_and_settled(&[post]).await;
+    assert_eq!(models.requests(), 3);
+    let offered = models.prompt(1).pop().unwrap().1;
+    assert!(offered.contains("job 1, cut after"), "{offered}");
+    let result = tool_message(&models, 2);
+    let result: Value = serde_json::from_str(result.lines().next().unwrap()).unwrap();
+    assert_eq!(result["script"], BUILD);
+    assert!(result["output"].as_str().unwrap().starts_with("built-23"));
+    assert_eq!(room.owed_jobs(), 0);
+    serving.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_first_request_keeps_the_job_report() {
+    for turn in [ReportIn::Alone, ReportIn::Continued, ReportIn::Reminder] {
+        unread_report(turn, End::Stop).await;
+    }
+}
+
+#[tokio::test]
+async fn a_kill_after_posting_the_failure_keeps_the_job_report() {
+    for turn in [ReportIn::Alone, ReportIn::Continued, ReportIn::Reminder] {
+        unread_report(turn, End::Kill).await;
+    }
+}
+
+async fn waiting_build(script: &str) -> (Room, Serving, Arc<ModelScript>) {
+    let directory = cut_build(ReportIn::Reminder, script).await;
+    let models =
+        ModelScript::results([budget::spent(), Ok(answer("checked")), Ok(answer("twice"))]);
+    let mut room = open(directory, Arc::new(Arc::clone(&models)));
+    let serving = room.serve().await;
+    room.until(|| {
+        room.store
+            .next_at()
+            .is_some_and(|at| at > SystemTime::now())
+    })
+    .await;
+    assert_eq!(room.chat.posted(), [budget::waiting_reminder(CHECK)]);
+    assert!(text(&models.prompt(0)).contains("job 1, cut after"));
+    (room, serving, models)
+}
+
+#[tokio::test]
+async fn a_restart_during_the_budget_wait_keeps_the_cut_reminder_and_job_together() {
+    let (room, serving, models) = waiting_build(&format!("{BUILD} &")).await;
+    serving.stop().await;
+    assert_eq!(models.requests(), 1);
+    let mut room = open(room.into_directory(), Arc::new(Arc::clone(&models)));
+    let serving = room.serve().await;
+    room.posted_once_and_settled(&["checked"]).await;
+    assert_eq!(models.requests(), 2);
+    in_order(
+        &text(&models.prompt(1)),
+        &["is due again", CHECK, "job 1, cut after"],
+    );
+    assert_eq!(room.owed_jobs(), 0);
+    serving.stop().await;
+}
+
+#[tokio::test]
+async fn stop_during_the_budget_wait_leaves_the_cut_reminder_alone() {
+    let (room, serving, models) = waiting_build(&format!("{BUILD} &")).await;
+    serving.stop_work_of(&wakes::slack_message("stop")).await;
+    room.until(|| room.owed_jobs() == 0).await;
+    room.posted_once_and_settled(&[&budget::waiting_reminder(CHECK), HALTED, "checked"])
+        .await;
+    let prompt = models.prompt(1).pop().unwrap().1;
+    assert!(
+        prompt.contains("is due again") && !prompt.contains("job 1"),
+        "{prompt}"
+    );
+    assert_eq!(models.requests(), 2);
+    serving.stop().await;
+}
+
+#[tokio::test]
+async fn the_cut_reminder_omits_each_job_collected_during_the_budget_wait() {
+    for count in [1, 2] {
+        let (room, serving, models) = waiting_build(&format!("{BUILD} & sleep 600 &")).await;
+        assert!(text(&models.prompt(0)).contains("job 2, cut after"));
+        let owner = crate::jobs::JobOwner::of(&wakes::slack_message("build"));
+        for id in 1..=count {
+            let waited = room
+                .runner
+                .jobs
+                .wait(&owner, &[dekopon_process::JobId::new(id)], &|| true);
+            assert!(waited[0].is_ok());
+        }
+        room.posted_once_and_settled(&[&budget::waiting_reminder(CHECK), "checked"])
+            .await;
+        assert_eq!(models.requests(), 2);
+        let prompt = models.prompt(1).pop().unwrap().1;
+        assert!(
+            prompt.contains("is due again") && !prompt.contains("job 1"),
+            "{prompt}"
+        );
+        assert_eq!(prompt.contains("job 2, cut after"), count == 1, "{prompt}");
+        assert_eq!(room.owed_jobs(), 0);
+        serving.stop().await;
+    }
+}

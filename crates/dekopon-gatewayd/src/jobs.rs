@@ -2771,7 +2771,7 @@ pub(crate) mod tests {
             .with_ended_jobs(crate::wake::WakeStore::in_memory(
                 crate::config::WakeBounds::default(),
             ));
-        let reports = jobs.read_files(&routes, std::time::SystemTime::now());
+        let reports = jobs.read_files(&routes, std::time::SystemTime::now(), &BTreeMap::new());
         assert_eq!(reports.len(), 1);
         let id = JobId::new(1);
         let JobRead::Recovered { result, .. } = jobs.result(&job.owner, id, None).unwrap() else {

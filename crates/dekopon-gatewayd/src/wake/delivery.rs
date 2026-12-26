@@ -146,6 +146,16 @@ pub(crate) struct JobNotice {
     pub(crate) ticket: DeliveryTicket,
 }
 
+impl JobNotice {
+    pub(crate) fn into_note(self) -> Option<(String, DeliveryTicket)> {
+        let late = super::late_note(Some(self.due), SystemTime::now());
+        match self.report {
+            JobReport::Finished(job) => Some((job.message(&late).text, self.ticket)),
+            JobReport::Restored(_) => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum JobReport {
     Restored(Box<RestoredJob>),
@@ -209,6 +219,7 @@ impl JobReport {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DeliveryDisposition {
     Handled,
+    Unread,
     Orphaned,
     Refused,
     Rejected,
@@ -296,8 +307,12 @@ impl DeliveryTicket {
         !self.files.is_empty()
     }
 
-    pub(crate) fn told(&self, turn: &crate::session::TurnFile) {
-        turn.told_jobs(&self.files);
+    pub(crate) fn files(&self) -> &[Arc<crate::jobs::JobFile>] {
+        &self.files
+    }
+
+    pub(crate) fn park(mut self) {
+        self.store = None;
     }
 
     pub(super) fn settled(mut self) -> (ConversationKey, Delivered) {

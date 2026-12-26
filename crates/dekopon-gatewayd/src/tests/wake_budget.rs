@@ -486,6 +486,30 @@ fn due_jobs(store: &WakeStore) -> Vec<Offered> {
         .collect()
 }
 
+#[tokio::test]
+async fn a_job_joining_a_failed_request_is_offered_again_without_reposting_the_failure() {
+    let (room, models) = room_with([
+        Err(InferenceError::DeadlineExceeded),
+        Err(InferenceError::DeadlineExceeded),
+        Ok(answer("built")),
+    ]);
+    let mut offered = end_jobs(&room, &["make build"]).await;
+    offered.insert(0, (wakes::slack_message("hello"), None));
+    run_together(&room, offered).await;
+    assert!(request(&models, 0).contains("make build"));
+    for next in 1..=2 {
+        assert_eq!(room.owed_jobs(), 1);
+        tokio::time::sleep(SOON * 2).await;
+        run_together(&room, due_jobs(&room.store)).await;
+        assert!(request(&models, next).contains("make build"));
+    }
+    assert_eq!(
+        room.chat.posted(),
+        [crate::session::MODEL_DEADLINE_REPLY, "built"]
+    );
+    assert_eq!(room.owed_jobs(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_jobs_refused_in_one_turn_both_keep_waiting_through_a_second_refusal() {
     let now = || refused(Retry::After(Duration::ZERO));

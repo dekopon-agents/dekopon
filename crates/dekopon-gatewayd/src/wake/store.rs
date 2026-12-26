@@ -101,6 +101,7 @@ impl Pending {
     fn new(due: SystemTime, id: WakeId, note: &str, reason: &str, output: Option<&str>) -> Self {
         Self {
             delivery: PendingDelivery {
+                cut: None,
                 text: fired_text(id, note, reason, output),
                 notice: match output {
                     Some(output) => format!("{note}\n\n{output}"),
@@ -232,6 +233,7 @@ impl Wake {
             None => {
                 self.pending = Some(Pending {
                     delivery: PendingDelivery {
+                        cut: None,
                         text: words.text,
                         notice: words.notice,
                         digest_check: CheckState::Ready,
@@ -593,6 +595,7 @@ impl WakeRow {
         };
         self.kind = WakeRowKind::Once;
         self.pending = Some(PendingDelivery {
+            cut: None,
             text: post.clone(),
             notice,
             digest_check: CheckState::Ready,
@@ -657,6 +660,37 @@ impl Anchor {
 
     pub(crate) fn key(&self) -> ConversationKey {
         ConversationKey::of(&self.transport, &self.conversation)
+    }
+}
+
+pub(crate) struct CutWake {
+    pub(crate) jobs: Option<(String, DeliveryTicket)>,
+}
+
+impl CutWake {
+    pub(crate) async fn settle(self, delivery: &DeliveryDisposition) {
+        let Some((_, ticket)) = self.jobs else { return };
+        let disposition = match delivery {
+            DeliveryDisposition::Rejected | DeliveryDisposition::OverBudget { .. } => {
+                ticket.park();
+                return;
+            }
+            DeliveryDisposition::Unposted(_) | DeliveryDisposition::Handled => {
+                DeliveryDisposition::Handled
+            }
+            DeliveryDisposition::Unread
+            | DeliveryDisposition::Orphaned
+            | DeliveryDisposition::Refused => delivery.clone(),
+        };
+        match dekopon_concurrency::offload(move || ticket.settle(disposition)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(StoreFailed)) => {
+                dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed")
+            }
+            Err(error) => {
+                dekopon_core::warn_event!(event: "gateway_job_record_failed", class: dekopon_core::TaskOutcome::from(error).category())
+            }
+        }
     }
 }
 
@@ -1083,6 +1117,69 @@ impl WakeStore {
             owed: job.owes.clone(),
             ticket,
         }
+    }
+
+    pub(crate) fn pair_cut_wake(
+        &self,
+        id: WakeId,
+        jobs: Option<DeliveryTicket>,
+    ) -> Result<(), StoreFailed> {
+        let ids = jobs.map_or_else(Vec::new, |ticket| {
+            let ids = ticket.files().iter().map(|file| file.id).collect();
+            ticket.park();
+            ids
+        });
+        self.amend(
+            Delivered::Wake(id),
+            |pending| pending.cut = Some(ids),
+            |_| {},
+        )
+    }
+
+    pub(crate) fn paired_jobs(&self) -> BTreeMap<JobId, WakeId> {
+        let state = self.state.lock();
+        state
+            .wakes
+            .iter()
+            .filter_map(|wake| {
+                let pending = &wake.pending.as_ref()?.delivery;
+                if pending.owed != Owed::Turn {
+                    return None;
+                }
+                Some((wake.id, pending.cut.as_ref()?))
+            })
+            .flat_map(|(wake, ids)| ids.iter().map(move |id| (*id, wake)))
+            .collect()
+    }
+
+    pub(crate) fn cut_wake(&self, id: WakeId) -> Option<CutWake> {
+        let mut state = self.state.lock();
+        let State { jobs, wakes, .. } = &mut *state;
+        let wake = wakes.iter().find(|wake| wake.id == id)?;
+        let pending = &wake.pending.as_ref()?.delivery;
+        if pending.owed != Owed::Turn {
+            return None;
+        }
+        let ids = pending.cut.as_ref()?;
+        let job = jobs.iter_mut().find(|job| {
+            !job.withdrawn()
+                && job.owes == Owed::Turn
+                && job
+                    .report
+                    .anchor()
+                    .is_some_and(|anchor| wake.anchor.same_thread(anchor))
+                && job.report.files().iter().any(|file| ids.contains(&file.id))
+        });
+        let notice = job.map(|job| {
+            if let JobReport::Finished(report) = &mut job.report {
+                report.next_report();
+            }
+            self.job_notice(job)
+        });
+        drop(state);
+        Some(CutWake {
+            jobs: notice.and_then(JobNotice::into_note),
+        })
     }
 
     pub(crate) fn hold_job(&self, job: FinishedJob) -> DeliveryTicket {
@@ -1563,7 +1660,7 @@ impl WakeStore {
         let jobs = {
             let mut state = self.state.lock();
             self.retire_jobs(&mut state, |job| {
-                job.withdrawn() && job.offer.at().is_some()
+                job.withdrawn() && (job.offer.at().is_some() || !job.report.files().is_empty())
             })?;
             let mut due = Vec::new();
             for job in &mut state.jobs {
@@ -1620,6 +1717,13 @@ impl WakeStore {
         let now = SystemTime::now();
         let lost = match disposition {
             DeliveryDisposition::Handled => None,
+            DeliveryDisposition::Unread => match delivered {
+                Delivered::Wake(_) => None,
+                Delivered::Job(_) => {
+                    self.reoffer(delivered, now);
+                    return Ok(None);
+                }
+            },
             DeliveryDisposition::Orphaned => Some("its agent no longer answers here"),
             DeliveryDisposition::Refused => {
                 Some("the person or channel it ran for no longer has access here")

@@ -1918,7 +1918,7 @@ impl SessionGate {
 
 fn job_reports<'a>(
     receipts: &'a Dispositions,
-    cut_wake: Option<&'a running::CutWake>,
+    cut_wake: Option<&'a crate::wake::store::CutWake>,
 ) -> impl Iterator<Item = &'a crate::wake::DeliveryTicket> {
     receipts
         .deliveries
@@ -1932,7 +1932,7 @@ fn job_reports<'a>(
 }
 
 struct TurnStart<'a> {
-    cut_wake: Option<&'a running::CutWake>,
+    cut_wake: Option<&'a crate::wake::store::CutWake>,
     receipts: &'a mut Dispositions,
     timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
@@ -3389,7 +3389,7 @@ async fn run_admitted(
     let cut_wake = message
         .message_id
         .wake_id()
-        .and_then(|id| runner.running.take_cut_wake(id));
+        .and_then(|id| runner.offers()?.cut_wake(id));
     let Ended {
         outcome,
         failure,
@@ -3443,15 +3443,14 @@ async fn run_admitted(
     } else {
         delivery
     };
-    if let Some(wake) = cut_wake
-        && let Some(id) = message.message_id.wake_id()
-    {
-        runner.running.settle_cut_wake(id, wake, &delivery).await;
+    if let Some(wake) = cut_wake {
+        wake.settle(&delivery).await;
     }
     let handled = match delivery {
         DeliveryDisposition::Handled => true,
         DeliveryDisposition::Unposted(_) if message.message_id.wake_id().is_some() => true,
         DeliveryDisposition::Unposted(_)
+        | DeliveryDisposition::Unread
         | DeliveryDisposition::OverBudget { .. }
         | DeliveryDisposition::Rejected => {
             if let MessageId::Job { id, .. } = &message.message_id {
@@ -3622,28 +3621,10 @@ struct JoinedEnding {
     ticket: crate::wake::DeliveryTicket,
 }
 
-// Until a model has answered, the budget can still refuse this turn and every job's ending in it.
-enum Endings {
-    Unread(Vec<JoinedEnding>),
-    Read,
-}
-
-impl Endings {
-    fn read(&mut self) -> Vec<JoinedEnding> {
-        match std::mem::replace(self, Self::Read) {
-            Self::Unread(joined) => joined,
-            Self::Read => Vec::new(),
-        }
-    }
-}
-
-fn settle_read(turn: &TurnFile, joined: impl IntoIterator<Item = JoinedEnding>) {
-    for ending in joined {
-        ending.ticket.told(turn);
-        if let Err(crate::store::StoreFailed) = ending.ticket.settle(DeliveryDisposition::Handled) {
-            dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
-        }
-    }
+#[derive(Default)]
+struct Endings {
+    opening: Vec<Arc<crate::jobs::JobFile>>,
+    joined: Vec<JoinedEnding>,
 }
 
 struct SessionSteers {
@@ -3693,8 +3674,16 @@ impl SessionSteers {
 
 impl ModelUsageObserver for SessionSteers {
     fn observe(&self, _usage: Option<dekopon_model_token_governor::ModelUsage>) {
-        let joined = self.endings.lock().read();
-        settle_read(&self.turn, joined);
+        let Endings { opening, joined } = std::mem::take(&mut *self.endings.lock());
+        self.turn.told_jobs(&opening);
+        for ending in joined {
+            self.turn.told_jobs(ending.ticket.files());
+            if let Err(crate::store::StoreFailed) =
+                ending.ticket.settle(DeliveryDisposition::Handled)
+            {
+                dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
+            }
+        }
     }
 }
 
@@ -3827,14 +3816,7 @@ impl SessionSteers {
                             reply: notice.reply.clone(),
                             ticket,
                         });
-                        let read = match &mut *self.endings.lock() {
-                            Endings::Unread(joined) => {
-                                joined.extend(ended);
-                                None
-                            }
-                            Endings::Read => Some(ended),
-                        };
-                        settle_read(&self.turn, read.into_iter().flatten());
+                        self.endings.lock().joined.extend(ended);
                     }
                     self.tracking.absorb(notice.tracking);
                     self.raw_texts.lock().push(TakenSteer::Notice);
@@ -4906,9 +4888,6 @@ async fn session_turn(
     {
         runner.jobs.report_taken(*id);
     }
-    for ticket in job_reports(receipts, cut_wake) {
-        ticket.told(&turn);
-    }
     let speaker = crate::jobs::JobOwner::of(message);
     let job_notices: Vec<_> = stopped_jobs
         .iter()
@@ -5129,7 +5108,15 @@ async fn session_turn(
         mail,
         received_at: message.received_at,
         raw_texts: Mutex::new("session.raw_texts", Vec::new()),
-        endings: Mutex::new("session.endings", Endings::Unread(Vec::new())),
+        endings: Mutex::new(
+            "session.endings",
+            Endings {
+                opening: job_reports(receipts, cut_wake)
+                    .flat_map(|ticket| ticket.files().iter().cloned())
+                    .collect(),
+                joined: Vec::new(),
+            },
+        ),
         opening: message.message_id.native_id().map(str::to_owned),
         previews: Mutex::new("session.previews", opening_previews),
         room_posts: Mutex::new("session.room_posts", room_posts),
@@ -6234,12 +6221,7 @@ async fn session_turn(
         }
         Ok(_) | Err(_) => None,
     };
-    let mut joined = steers.endings.lock().read();
-    if refused.is_none() && !joined.is_empty() {
-        let read = std::mem::take(&mut joined);
-        let file = Arc::clone(&turn);
-        drop(offload(move || settle_read(&file, read)).await);
-    }
+    let Endings { opening, joined } = std::mem::take(&mut *steers.endings.lock());
     if !cancelled && let Some(chain) = &route.failover {
         match &outcome {
             Ok(_) if step != 0 => chain.remember(journal_key.journal_stem(), step),
@@ -6435,6 +6417,8 @@ async fn session_turn(
         (Some(ticket), Some(refused)) => postponed(ticket, refused).await,
         (None, _) | (_, None) => None,
     };
+    let unread = !opening.is_empty() && postponed.is_none();
+    let repeated_failure = unread && opening.iter().all(|file| file.failure_posted());
     let text_answer = images.is_empty() && outcome.is_ok();
     let (terminal, completed_outcome, failure) = match &outcome {
         Ok(outcome) => {
@@ -6583,6 +6567,13 @@ async fn session_turn(
                 provider.error_type = upstream.error_type
             );
             let terminal = match error {
+                SessionError::Model(_)
+                | SessionError::Prompt(_)
+                | SessionError::ModelCredential(_)
+                    if repeated_failure =>
+                {
+                    Terminal::Silent
+                }
                 SessionError::Model(InferenceError::OverBudget(_)) => {
                     Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY)))
                 }
@@ -6725,7 +6716,26 @@ async fn session_turn(
     {
         let (file, delivered) = (Arc::clone(&turn), delivery.accepted());
         let said = progress.accepted_text();
-        running::in_file(move || file.over(delivered, said)).await;
+        let mut missed = opening;
+        if delivered && refused.is_none() {
+            missed.extend(
+                joined
+                    .iter()
+                    .flat_map(|job| job.ticket.files().iter().cloned()),
+            );
+        }
+        let terminal_refusal = matches!(postponed, Some(Postponed::Ends(_)));
+        running::in_file(move || {
+            if delivered && terminal_refusal {
+                file.told_jobs(&missed);
+            } else if delivered {
+                for job in missed {
+                    job.mark_failure_posted();
+                }
+            }
+            file.over(delivered, said);
+        })
+        .await;
     }
     settle_refused(runner, driver, joined, refused.as_ref()).await;
     // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
@@ -6834,7 +6844,11 @@ async fn session_turn(
         ) => AssetDeliveryDisposition::Failed,
         (Err(_), _) => AssetDeliveryDisposition::Abandoned,
     });
-    let disposition = if delivered {
+    let disposition = if unread && (delivered || repeated_failure) {
+        DeliveryDisposition::Unread
+    } else if unread {
+        DeliveryDisposition::Rejected
+    } else if delivered {
         DeliveryDisposition::Handled
     } else {
         match reminder {
@@ -6848,7 +6862,7 @@ async fn session_turn(
         }
     };
     // Every offer of a wake that reached neither its model nor its chat would add the note again.
-    if !shared_room || disposition != DeliveryDisposition::Rejected {
+    if !unread && (!shared_room || disposition != DeliveryDisposition::Rejected) {
         commit_turn(&mut deferred, captured, answer);
     }
     slack_history::keep_reply(
@@ -7164,8 +7178,9 @@ async fn settle_refused(
     joined: Vec<JoinedEnding>,
     refused: Option<&Refused<'_>>,
 ) {
-    let Some(refused) = refused else { return };
     for JoinedEnding { id, reply, ticket } in joined {
+        runner.jobs.report_refused(id);
+        let Some(refused) = refused else { continue };
         let delivery = match postponed(&ticket, refused).await {
             Some(Postponed::Waits { until, line }) => {
                 let said = match &line {
@@ -7180,7 +7195,6 @@ async fn settle_refused(
             // The whole turn was too big; alone, this ending may fit.
             Some(Postponed::Ends(_)) | None => DeliveryDisposition::Rejected,
         };
-        runner.jobs.report_refused(id);
         if let Ok(Err(crate::store::StoreFailed)) = offload(move || ticket.settle(delivery)).await {
             dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
         }

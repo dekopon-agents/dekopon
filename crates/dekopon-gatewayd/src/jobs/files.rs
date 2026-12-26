@@ -33,6 +33,7 @@ struct Record {
 
 #[derive(Serialize, Deserialize)]
 enum Line {
+    FailurePosted,
     Printed(JobPrint),
     Step(JobPrint),
     End {
@@ -56,6 +57,7 @@ struct Writer {
 struct State {
     writer: Option<Writer>,
     waited: Vec<JobId>,
+    failure_posted: bool,
 }
 
 pub(crate) struct JobFile {
@@ -135,7 +137,7 @@ impl JobFile {
                         record,
                         appended: 0,
                     }),
-                    waited: Vec::new(),
+                    ..State::default()
                 },
             ),
         })))
@@ -187,23 +189,33 @@ impl JobFile {
         }
     }
 
-    pub(crate) fn pending(&self, report: JobId, due: CameDue, owed: &Owed) {
+    pub(crate) fn failure_posted(&self) -> bool {
+        self.state.lock().failure_posted
+    }
+
+    pub(crate) fn mark_failure_posted(&self) {
+        if std::mem::replace(&mut self.state.lock().failure_posted, true) {
+            return;
+        }
+        self.append(&Line::FailurePosted);
+    }
+
+    fn append(&self, line: &Line) {
         if let Err(error) = OpenOptions::new()
             .append(true)
             .open(&self.path)
-            .and_then(|mut file| {
-                append(
-                    &mut file,
-                    &Line::Pending {
-                        report,
-                        due,
-                        owed: owed.clone(),
-                    },
-                )
-            })
+            .and_then(|mut file| append(&mut file, line))
         {
             failed("delivery", &error);
         }
+    }
+
+    pub(crate) fn pending(&self, report: JobId, due: CameDue, owed: &Owed) {
+        self.append(&Line::Pending {
+            report,
+            due,
+            owed: owed.clone(),
+        });
     }
 
     pub(super) fn waited_for(&self, child: &Self) {
@@ -249,7 +261,7 @@ impl Record {
                 self.output.push(print);
             }
             Line::Printed(print) => self.output.push(print),
-            Line::End { .. } | Line::Pending { .. } => {}
+            Line::End { .. } | Line::Pending { .. } | Line::FailurePosted => {}
         }
     }
 }
@@ -279,6 +291,7 @@ impl Recovered {
         let mut due = CameDue::at(now);
         let mut owed = Owed::Turn;
         let mut post = None;
+        let mut failure_posted = false;
         let mut complete = bytes.ends_with(b"\n");
         loop {
             bytes.clear();
@@ -294,6 +307,7 @@ impl Recovered {
                 }
             };
             match line {
+                Line::FailurePosted => failure_posted = true,
                 Line::End { after, result } => {
                     due.at_ms = millis(
                         record
@@ -337,7 +351,13 @@ impl Recovered {
             id,
             path,
             cut_after: (result.outcome == JobOutcome::Interrupted).then_some(after),
-            state: Mutex::new("job.file", State::default()),
+            state: Mutex::new(
+                "job.file",
+                State {
+                    failure_posted,
+                    ..State::default()
+                },
+            ),
         });
         if result.outcome == JobOutcome::Interrupted {
             let at = record
@@ -411,13 +431,16 @@ impl Jobs {
     pub(crate) async fn recover(
         self: &Arc<Self>,
         routes: Arc<crate::routes::RoutingTable>,
+        paired: BTreeMap<JobId, dekopon_agent::wake::WakeId>,
     ) -> Vec<crate::wake::JobNotice> {
         if self.folder.directory().is_none() {
             return Vec::new();
         }
         let jobs = Arc::clone(self);
-        match dekopon_concurrency::offload(move || jobs.read_files(&routes, SystemTime::now()))
-            .await
+        match dekopon_concurrency::offload(move || {
+            jobs.read_files(&routes, SystemTime::now(), &paired)
+        })
+        .await
         {
             Ok(reports) => reports,
             Err(error) => {
@@ -431,6 +454,7 @@ impl Jobs {
         &self,
         routes: &crate::routes::RoutingTable,
         now: SystemTime,
+        paired: &BTreeMap<JobId, dekopon_agent::wake::WakeId>,
     ) -> Vec<crate::wake::JobNotice> {
         let (Some(dir), Some(store)) = (self.folder.directory(), &self.ended_jobs) else {
             return Vec::new();
@@ -511,14 +535,20 @@ impl Jobs {
             row.file = Some(Arc::clone(&job.file));
             drop(table);
             groups
-                .entry((owner.transport, owner.conversation, owner.subject, job.post))
+                .entry((
+                    owner.transport,
+                    owner.conversation,
+                    owner.subject,
+                    job.post,
+                    paired.get(&id).copied(),
+                ))
                 .or_insert_with(|| (anchor, Vec::new()))
                 .1
                 .push(job);
         }
         groups
-            .into_values()
-            .filter_map(|(anchor, jobs)| {
+            .into_iter()
+            .filter_map(|((.., wake), (anchor, jobs))| {
                 let first = jobs.first()?;
                 let due = jobs
                     .iter()
@@ -536,7 +566,13 @@ impl Jobs {
                     invitation: None,
                     files: jobs.iter().map(|job| Arc::clone(&job.file)).collect(),
                 };
-                Some(store.hold_report(report, due, first.owed.clone()))
+                let notice = store.hold_report(report, due, first.owed.clone());
+                if wake.is_some() {
+                    notice.ticket.park();
+                    None
+                } else {
+                    Some(notice)
+                }
             })
             .collect()
     }

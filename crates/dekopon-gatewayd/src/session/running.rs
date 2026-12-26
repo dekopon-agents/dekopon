@@ -315,15 +315,9 @@ impl Line {
 }
 
 #[derive(Debug)]
-pub(super) struct CutWake {
-    pub(super) jobs: Option<(String, crate::wake::DeliveryTicket)>,
-}
-
-#[derive(Debug)]
 pub(crate) struct Folder {
     dir: Option<PathBuf>,
     leaving: AtomicBool,
-    cut_wakes: Mutex<BTreeMap<WakeId, CutWake>>,
 }
 
 impl Folder {
@@ -331,7 +325,6 @@ impl Folder {
         Arc::new(Self {
             dir,
             leaving: AtomicBool::new(false),
-            cut_wakes: Mutex::new("running.cut_wakes", BTreeMap::new()),
         })
     }
 
@@ -356,46 +349,6 @@ impl Folder {
 
     pub(crate) fn leave_files(&self) {
         self.leaving.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn include_jobs(
-        &self,
-        id: WakeId,
-        jobs: impl FnOnce() -> Option<(String, crate::wake::DeliveryTicket)>,
-    ) {
-        if let Some(wake) = self.cut_wakes.lock().get_mut(&id) {
-            wake.jobs = jobs();
-        }
-    }
-
-    pub(super) fn take_cut_wake(&self, id: WakeId) -> Option<CutWake> {
-        self.cut_wakes.lock().remove(&id)
-    }
-
-    pub(super) async fn settle_cut_wake(
-        &self,
-        id: WakeId,
-        wake: CutWake,
-        delivery: &DeliveryDisposition,
-    ) {
-        let disposition = match delivery {
-            DeliveryDisposition::Rejected | DeliveryDisposition::OverBudget { .. } => {
-                self.cut_wakes.lock().insert(id, wake);
-                return;
-            }
-            // Only the reminder owes the chat a post after the model has read both.
-            DeliveryDisposition::Unposted(_) | DeliveryDisposition::Handled => {
-                DeliveryDisposition::Handled
-            }
-            DeliveryDisposition::Orphaned | DeliveryDisposition::Refused => delivery.clone(),
-        };
-        if let Some((_, ticket)) = wake.jobs {
-            in_file(move || {
-                if let Err(crate::store::StoreFailed) = ticket.settle(disposition) {
-                    dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
-                }
-            }).await;
-        }
     }
 
     pub(crate) fn directory(&self) -> Option<&Path> {

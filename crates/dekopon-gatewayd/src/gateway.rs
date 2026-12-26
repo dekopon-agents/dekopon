@@ -741,7 +741,12 @@ impl Gateway {
             }
         }
         let routes = Arc::clone(&self.active.load().routes);
-        let mut reports = self.runner.jobs.recover(routes).await;
+        let mut paired = self
+            .runner
+            .offers()
+            .map_or_else(BTreeMap::new, |store| store.paired_jobs());
+        paired.retain(|_, wake| !cut.delivered.contains(wake) && !cut.wakes.contains(wake));
+        let mut reports = self.runner.jobs.recover(routes, paired).await;
         let mut matching = |anchor: &wake::Anchor| {
             let index = reports.iter().position(|notice| {
                 notice.owed == wake::Owed::Turn
@@ -750,27 +755,37 @@ impl Gateway {
                         .anchor()
                         .is_some_and(|job| anchor.same_thread(job))
             })?;
-            let notice = reports.remove(index);
-            let late = wake::late_note(Some(notice.due), SystemTime::now());
-            match notice.report {
-                wake::JobReport::Finished(job) => Some((job.message(&late).text, notice.ticket)),
-                wake::JobReport::Restored(_) => None,
-            }
+            Some(reports.remove(index))
         };
         for mut turn in cut.going_on {
-            let ticket = matching(turn.anchor()).map(|(note, ticket)| {
-                turn.include_jobs(note);
-                ticket
-            });
+            let ticket = matching(turn.anchor())
+                .and_then(wake::JobNotice::into_note)
+                .map(|(note, ticket)| {
+                    turn.include_jobs(note);
+                    ticket
+                });
             self.start_notice(&mut sessions, turn.inbound(), ticket);
         }
         if let Some(replay) = self.replay.take() {
             for delivery in replay.wakes {
                 let fired = &delivery.fired;
-                if fired.owes_turn() {
-                    self.runner
-                        .running
-                        .include_jobs(fired.id(), || matching(fired.anchor()));
+                let id = fired.id();
+                if fired.owes_turn() && cut.delivered.contains(&id) {
+                    record_wake(move || {
+                        delivery
+                            .ticket
+                            .settle(wake::DeliveryDisposition::Handled)
+                            .map(drop)
+                    })
+                    .await;
+                    continue;
+                }
+                if fired.owes_turn()
+                    && cut.wakes.contains(&id)
+                    && let Some(store) = self.runner.offers().cloned()
+                {
+                    let jobs = matching(fired.anchor()).map(|notice| notice.ticket);
+                    record_wake(move || store.pair_cut_wake(id, jobs)).await;
                 }
                 self.start_wake(&mut sessions, delivery);
             }
@@ -1913,6 +1928,18 @@ impl Gateway {
             sessions.spawn(async move {
                 drop(offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await);
             });
+        }
+    }
+}
+
+async fn record_wake(work: impl FnOnce() -> Result<(), StoreFailed> + Send + 'static) {
+    match offload(work).await {
+        Ok(Ok(())) => {}
+        Ok(Err(StoreFailed)) => {
+            dekopon_core::warn_event!(event: "gateway_wake_record_failed", class: "store-failed")
+        }
+        Err(error) => {
+            dekopon_core::warn_event!(event: "gateway_wake_record_failed", class: dekopon_core::TaskOutcome::from(error).category())
         }
     }
 }

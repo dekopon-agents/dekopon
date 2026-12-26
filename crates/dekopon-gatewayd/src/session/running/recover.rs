@@ -10,6 +10,8 @@ const KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Default)]
 pub(crate) struct CutTurns {
+    pub(crate) wakes: BTreeSet<WakeId>,
+    pub(crate) delivered: BTreeSet<WakeId>,
     pub(crate) going_on: Vec<GoesOn>,
     pub(crate) job_rooms: BTreeMap<dekopon_process::JobId, SlackRoom>,
     pub(crate) told: Vec<Telling>,
@@ -412,6 +414,9 @@ impl Start<'_> {
             self.save(&mut cut)
         };
         if let Some((delivered, _)) = cut.over {
+            if delivered && let Origin::Wake { id } = cut.opening.origin {
+                turns.delivered.insert(id);
+            }
             if delivered
                 && let Saved::InItsChat = saved
                 && let Some(dir) = self.folder.directory()
@@ -434,10 +439,7 @@ impl Start<'_> {
         }
         let own_row = match &cut.opening.origin {
             Origin::Wake { id } => {
-                self.folder
-                    .cut_wakes
-                    .lock()
-                    .insert(*id, CutWake { jobs: None });
+                turns.wakes.insert(*id);
                 true
             }
             Origin::Job { id } => {
