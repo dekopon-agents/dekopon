@@ -2786,8 +2786,8 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
         "#,
         json!({
             "providers": [
-                dekopon_test_support::provider_fixture("cli-probe-provider.wasm"),
-                dekopon_test_support::provider_fixture("gateway-actions-provider.wasm"),
+                private_provider(directory.path(), "cli-probe-provider.wasm"),
+                private_provider(directory.path(), "gateway-actions-provider.wasm"),
             ],
             "principals": {"alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
             "capabilities": {

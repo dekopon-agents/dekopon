@@ -17,7 +17,7 @@ use dekopon_broker_protocol::gateway_control::{
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_model_token_governor::{Cost, ModelUsage, Tokens};
-use dekopon_test_support::{CaptureLayer, provider_fixture, shutdown_on};
+use dekopon_test_support::{CaptureLayer, shutdown_on};
 use tracing_subscriber::prelude::*;
 
 mod repeats;
@@ -687,12 +687,7 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
         "gateway-control-provider.wasm",
         "gateway-actions-provider.wasm",
     ]
-    .map(|name| {
-        let path = root.join(name);
-        fs::copy(provider_fixture(name), &path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        path
-    });
+    .map(|name| private_provider(root, name));
     json!({
         "providers": providers,
         "providerSettings": {"gateway-control": {"origin": audience}},

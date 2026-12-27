@@ -569,11 +569,6 @@ impl World {
     async fn granted(grant: Grant) -> Self {
         let (logs, guard) = capture_spans();
         let directory = catalog_root();
-        fs::set_permissions(
-            directory.path().join("dekopon.yaml"),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
         let sockets = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", http.local_addr().unwrap());

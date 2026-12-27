@@ -4020,6 +4020,7 @@ mod tests {
         ProgressSurface, SeenReaction, resolve,
     };
     use crate::progress::{DEFAULT_KEEP_ALIVE_MAX, KeepAlive};
+    use crate::tests::{create_source_dir, write_source};
 
     const PREAMBLE: &str = "apiVersion: dekopon.dev/gatewayd/v1alpha1\n\
          catalogPath: dekopon.yaml\n\
@@ -4140,7 +4141,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("gateway.yaml");
         let directory = root.path().join("fragments");
-        std::fs::create_dir(&directory).unwrap();
+        create_source_dir(&directory);
         let absent = root.path().join("missing.pem");
         for path in [config, directory] {
             let file = if path.is_dir() {
@@ -4152,11 +4153,10 @@ mod tests {
                 (absent.as_path(), true),
                 (std::path::Path::new("relative.pem"), false),
             ] {
-                std::fs::write(
+                write_source(
                     &file,
                     format!("{PREAMBLE}{TAIL}extraCABundles: [{}]\n", bundle.display()),
-                )
-                .unwrap();
+                );
                 let (resolved, errors) =
                     super::load_reporting(&path, crate::current_uid(), LoadMode::Check).await;
                 if accepted {
@@ -4186,9 +4186,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("gateway.yaml");
         let directory = root.path().join("fragments");
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::write(&file, document).unwrap();
-        std::fs::write(directory.join("gateway.yaml"), document).unwrap();
+        create_source_dir(&directory);
+        write_source(&file, document);
+        write_source(directory.join("gateway.yaml"), document);
         [
             super::load_reporting(&file, crate::current_uid(), LoadMode::Check).await,
             super::load_reporting(&directory, crate::current_uid(), LoadMode::Check).await,

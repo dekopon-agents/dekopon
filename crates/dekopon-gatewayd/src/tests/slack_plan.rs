@@ -433,7 +433,7 @@ async fn the_checklist_is_explained_once_on_its_commands_own_page() {
     let directory = temporary();
     let root = directory.path().canonicalize().unwrap();
     let config = json!({
-        "providers": [dekopon_test_support::provider_fixture("gateway-actions-provider.wasm")],
+        "providers": [private_provider(&root, "gateway-actions-provider.wasm")],
         "principals": {"alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
         "capabilities": {"gateway-actions": {"constraints": {"timeoutMs": 30000},
             "capabilities": {"gateway-actions.progress": {}}}}

@@ -1,4 +1,38 @@
 use crate::tests::*;
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+pub(crate) fn create_source_dir(path: impl AsRef<Path>) {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .expect("create source directory");
+}
+
+fn source_file(path: impl AsRef<Path>) -> fs::File {
+    fs::File::options()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .expect("open fixture source")
+}
+
+pub(crate) fn private_provider(root: &Path, name: &str) -> PathBuf {
+    let path = root.join(name);
+    let mut provider = fs::File::open(dekopon_test_support::provider_fixture(name))
+        .expect("open provider fixture");
+    std::io::copy(&mut provider, &mut source_file(&path)).expect("copy provider fixture");
+    path
+}
+
+pub(crate) fn write_source(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
+    source_file(path)
+        .write_all(contents.as_ref())
+        .expect("write fixture source");
+}
 
 pub(crate) fn document(directory: &Path) -> Value {
     json!({
@@ -37,12 +71,10 @@ pub(crate) fn document(directory: &Path) -> Value {
 
 pub(crate) fn write_config(directory: &Path, document: &Value) -> PathBuf {
     let path = directory.join("dekopon-gatewayd.json");
-    fs::write(
+    write_source(
         &path,
         serde_json::to_vec(document).expect("config serializes"),
-    )
-    .expect("write config fixture");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure config fixture");
+    );
     path
 }
 
@@ -91,13 +123,11 @@ pub(crate) async fn resolved(directory: &Path, document: &Value) -> crate::Resol
 
 pub(crate) fn check_fixture(root: &Path, agent: &str, fragments: &[(&str, Value)]) -> PathBuf {
     let directory = root.join("gatewayd.d");
-    fs::create_dir(&directory).expect("create gatewayd.d");
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).expect("private gatewayd.d");
-    fs::write(
+    create_source_dir(&directory);
+    write_source(
         root.join("dekopon.yaml"),
         catalog_text(true, Some("reasoning")),
-    )
-    .expect("write catalog fixture");
+    );
     let whole = document(root);
     let mut chat = json!({
         "apiVersion": config::CONFIG_API_VERSION,
@@ -122,13 +152,10 @@ pub(crate) fn check_fixture(root: &Path, agent: &str, fragments: &[(&str, Value)
                 .map(|(name, fragment)| (*name, fragment.clone())),
         )
     {
-        let path = directory.join(name);
-        fs::write(
-            &path,
+        write_source(
+            directory.join(name),
             serde_json::to_vec(&fragment).expect("fragment serializes"),
-        )
-        .expect("write fragment");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure fragment");
+        );
     }
     directory
 }

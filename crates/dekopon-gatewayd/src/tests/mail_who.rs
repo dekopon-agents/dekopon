@@ -24,7 +24,7 @@ use dekopon_broker_protocol::gateway_control::{
     MAIL_WHO_OPERATION, MAIL_WHO_PATH,
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
-use dekopon_test_support::{provider_fixture, shutdown_on};
+use dekopon_test_support::shutdown_on;
 use std::collections::BTreeSet;
 
 const FETCH: &str = "http-probe.fetch";
@@ -132,7 +132,7 @@ fn config(root: &Path, gateway: &str, server: &str, defaults: &[&str]) -> Value 
         "identities": [{"uid": crate::current_uid(), "principal": "dekopon-gatewayd",
             "actor": {"type": "service", "principal": "dekopon-gatewayd"},
             "attestor": {"namespaces": ["drn:slack:*:*:*"]}}],
-        "providers": [provider_fixture("http-probe-provider.wasm"), provider_fixture("gateway-actions-provider.wasm")],
+        "providers": [private_provider(root, "http-probe-provider.wasm"), private_provider(root, "gateway-actions-provider.wasm")],
         "secretMapPath": write(root, "secrets.json", &serde_json::to_vec(&secrets).unwrap()),
         "principals": {
             "alice": {"subjects": [SUBJECT]},
