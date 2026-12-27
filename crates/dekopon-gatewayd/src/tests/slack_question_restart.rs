@@ -178,6 +178,7 @@ fn pending(chat: Chat, question: Question) -> Box<Pending> {
 
 fn which_format() -> Question {
     Question {
+        kind: dekopon_shell::QuestionKind::Ask,
         question: "Which format?".into(),
         choices: vec!["Text".into(), "JSON".into()],
         snippet: None,
@@ -304,6 +305,7 @@ async fn a_restart_changes_nothing_a_question_showed_and_its_first_press_is_the_
     let (asker, message) = asked(
         Chat::Group,
         Question {
+            kind: dekopon_shell::QuestionKind::Ask,
             question: "Keep <b> & \"x\"?".into(),
             choices: vec!["Keep <b>".into(), "Drop & go".into()],
             snippet: Some("if a < b && c {\n  go();\n}".into()),
@@ -808,3 +810,5 @@ async fn a_stop_under_way_as_slack_shows_the_choice_still_cancels_it() {
     let message = turn.message.lock().clone();
     assert_eq!(message["blocks"][0]["text"]["text"], "Question cancelled.");
 }
+
+mod repeating_wakes;

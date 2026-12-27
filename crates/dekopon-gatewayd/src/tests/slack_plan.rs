@@ -195,6 +195,7 @@ async fn an_early_done_completes_the_slack_plan_once_the_turn_answers_or_asks() 
     let message = inbound();
     let question = Terminal::Question(Box::new(crate::transport::slack::question::Pending {
         question: dekopon_agent::prompt::Question {
+            kind: dekopon_shell::QuestionKind::Ask,
             question: ANSWER.into(),
             choices: vec!["Text".into(), "JSON".into()],
             snippet: None,

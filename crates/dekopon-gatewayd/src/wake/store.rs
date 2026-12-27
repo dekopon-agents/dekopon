@@ -1380,6 +1380,19 @@ impl WakeStore {
         self.bounds
     }
 
+    pub(super) fn repeat_policy(
+        &self,
+        principal: &dekopon_core::PrincipalId,
+        agent: &dekopon_core::AgentId,
+    ) -> Result<crate::settings::RepeatPolicy, WakeRefusal> {
+        self.durable
+            .as_ref()
+            .ok_or(WakeRefusal::NoButtons)?
+            .settings(principal, agent)
+            .map(|saved| saved.repeating_wakes(SystemTime::now()))
+            .map_err(|crate::store::StoreFailed| WakeRefusal::Store)
+    }
+
     pub(super) fn check_repeat(
         &self,
         anchor: &Anchor,

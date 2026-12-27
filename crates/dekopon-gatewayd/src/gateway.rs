@@ -916,10 +916,11 @@ impl Gateway {
                             let Some(slack) = driver.slack() else { continue };
                             let received = press.received.clone();
                             let generation = self.active.load_full();
-                            let Some(Resolution { key, edit, message }) = slack.answer_question(*press, &generation.routes) else { continue };
+                            let Some(Resolution { key, edit, message, choice }) = slack.answer_question(*press, &generation.routes) else { continue };
                             if let Some(message) = message {
+                                let runner = Arc::clone(&self.runner);
                                 choices.spawn(async move {
-                                    let shown = driver.slack()?.show_answer(key, edit, message).await;
+                                    let shown = driver.slack()?.show_answer(key, edit, message, choice, &runner).await;
                                     Some(ShownChoice { driver, generation, shown })
                                 }.instrument(received));
                             } else {

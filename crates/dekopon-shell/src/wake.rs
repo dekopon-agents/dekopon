@@ -44,6 +44,9 @@ pub(crate) const HELP: &str = concat!("wake COMMAND
   subscriptions                       Show the pull requests followed here and their IDs. A direct message shows all of the person's.
   subscriptions cancel ID             Stop following one.
 
+Use --asked on every or pr only when this person asked for it in this conversation, e.g. wake every 1d 'Review open pull requests.' --asked
+Otherwise the gateway uses their choice or asks with buttons, ending this turn. Each reminder or finished run can cost a turn.
+
 WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:00-05:00. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts are read-only. $PREV holds the previous output.
 
 The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm. A repeat keeps its time in UTC, so it moves an hour when the person's clocks change. Times missed while the gateway was down come once, late, and then it's back on time.
@@ -119,6 +122,8 @@ impl When {
 pub enum WakeRequest {
     #[command(name = "every")]
     Repeat {
+        #[arg(long)]
+        asked: bool,
         #[arg(value_name = "T", value_parser = repeat_interval)]
         every_seconds: NonZeroU32,
         note: String,
@@ -222,6 +227,16 @@ pub enum CancelledWake {
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum WakeRefusal {
+    #[error("waiting for an answer")]
+    Offer(Box<crate::Question>),
+    #[error("no buttons here. Ask in your reply and use --asked in the chat when they agree.")]
+    NoButtons,
+    #[error(
+        "this person chose Never for suggested reminders and pull request watches. Go on without it."
+    )]
+    Never,
+    #[error("this person chose Not for 30 days, until {0}. Go on without it.")]
+    Paused(String),
     #[error("repeating wakes require a chat with durable journal storage")]
     JournalRequired,
     #[error(
@@ -277,6 +292,10 @@ impl WakeRefusal {
     #[must_use]
     pub const fn telemetry_kind(&self) -> &'static str {
         match self {
+            Self::Offer(_) => "offered",
+            Self::NoButtons => "no-buttons",
+            Self::Never => "never",
+            Self::Paused(_) => "paused",
             Self::JournalRequired => "journal-required",
             Self::PostNeedsCheck => "post-needs-check",
             Self::NowhereToPost => "nowhere-to-post",
@@ -300,11 +319,7 @@ impl WakeRefusal {
 }
 
 pub trait WakeRegistrar: Send + Sync {
-    fn subscribe(
-        &self,
-        pull_request: PullRequestRef,
-        note: String,
-    ) -> Result<Subscribed, WakeRefusal>;
+    fn subscribe(&self, request: SubscriptionRequest) -> Result<Subscribed, WakeRefusal>;
 
     fn list_subscriptions(&self) -> Result<Vec<SubscriptionSummary>, WakeRefusal>;
 
@@ -403,11 +418,7 @@ enum WakeCall {
     #[command(flatten)]
     Schedule(WakeRequest),
     #[command(name = "pr")]
-    PullRequest {
-        #[arg(value_name = "OWNER/REPO#42", value_parser = pull_request)]
-        pull_request: PullRequestRef,
-        note: String,
-    },
+    PullRequest(SubscriptionRequest),
     List,
     Cancel {
         id: u32,
@@ -418,25 +429,55 @@ enum WakeCall {
     },
 }
 
+#[derive(clap::Args)]
+pub struct SubscriptionRequest {
+    #[arg(value_name = "OWNER/REPO#42", value_parser = pull_request)]
+    pub pull_request: PullRequestRef,
+    pub note: String,
+    #[arg(long)]
+    pub asked: bool,
+}
+
 #[derive(Subcommand)]
 enum Subscription {
     Cancel { id: u32 },
 }
 
+#[derive(Clone, Copy)]
+enum Recurrence {
+    Other,
+    Requested,
+    Suggested,
+}
+
+impl From<bool> for Recurrence {
+    fn from(asked: bool) -> Self {
+        if asked {
+            Self::Requested
+        } else {
+            Self::Suggested
+        }
+    }
+}
+
 impl WakeCall {
-    fn capability(&self) -> &'static str {
+    fn requirements(&self) -> (&'static str, Recurrence) {
         match self {
             Self::Schedule(request) => match request {
-                WakeRequest::Once { .. } => SCHEDULE_CAPABILITY,
-                WakeRequest::Watch { .. } => WATCH_CAPABILITY,
-                WakeRequest::Repeat { .. } => REPEAT_CAPABILITY,
-                WakeRequest::Digest { .. } => DIGEST_CAPABILITY,
+                WakeRequest::Once { .. } => (SCHEDULE_CAPABILITY, Recurrence::Other),
+                WakeRequest::Watch { .. } => (WATCH_CAPABILITY, Recurrence::Other),
+                WakeRequest::Repeat { asked, .. } => (REPEAT_CAPABILITY, (*asked).into()),
+                WakeRequest::Digest { .. } => (DIGEST_CAPABILITY, Recurrence::Other),
             },
-            Self::PullRequest { .. } => SUBSCRIBE_CAPABILITY,
-            Self::List => LIST_CAPABILITY,
-            Self::Cancel { .. } => CANCEL_CAPABILITY,
-            Self::Subscriptions { action: None } => LIST_SUBSCRIPTIONS_CAPABILITY,
-            Self::Subscriptions { action: Some(_) } => CANCEL_SUBSCRIPTION_CAPABILITY,
+            Self::PullRequest(request) => (SUBSCRIBE_CAPABILITY, request.asked.into()),
+            Self::List => (LIST_CAPABILITY, Recurrence::Other),
+            Self::Cancel { .. } => (CANCEL_CAPABILITY, Recurrence::Other),
+            Self::Subscriptions { action: None } => {
+                (LIST_SUBSCRIPTIONS_CAPABILITY, Recurrence::Other)
+            }
+            Self::Subscriptions { action: Some(_) } => {
+                (CANCEL_SUBSCRIPTION_CAPABILITY, Recurrence::Other)
+            }
         }
     }
 
@@ -454,8 +495,8 @@ impl WakeCall {
                 let summary = registrar.schedule(request, tree)?;
                 Ok(format!("{status}\n{}", render(&summary)))
             }
-            Self::PullRequest { pull_request, note } => {
-                let (summary, before) = match registrar.subscribe(pull_request, note)? {
+            Self::PullRequest(request) => {
+                let (summary, before) = match registrar.subscribe(request)? {
                     Subscribed::New(summary) => (summary, String::new()),
                     Subscribed::Again { now, previous_note } => (
                         now,
@@ -542,11 +583,16 @@ pub(crate) fn wake(
     }
     let action = WakeCall::try_parse_from(arguments)
         .map_err(|error| CommandFailure::usage(format!("wake: {error}See wake --help.")))?;
-    let capability = action.capability();
+    let (capability, recurrence) = action.requirements();
     let registrar = context.invoker.wakes().ok_or_else(|| {
-        CommandFailure::usage(format!(
-            "wake: {capability} is unavailable here. Schedule from a chat with wakes enabled."
-        ))
+        CommandFailure::usage(match recurrence {
+            Recurrence::Suggested | Recurrence::Requested => {
+                format!("wake: {}", WakeRefusal::NoButtons)
+            }
+            Recurrence::Other => format!(
+                "wake: {capability} is unavailable here. Schedule from a chat with wakes enabled."
+            ),
+        })
     })?;
     context.authorize(capability).inspect_err(|failure| {
         let reason = match failure {
@@ -556,7 +602,25 @@ pub(crate) fn wake(
         };
         tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.wake.refused", reason, capability }, "agent.wake.refused");
     })?;
-    let text = match action.run(registrar, context.budget.tree()) {
+    let tree = context.budget.tree();
+    let result = match recurrence {
+        Recurrence::Suggested if context.invoker.questions().is_none() => {
+            Err(WakeRefusal::NoButtons)
+        }
+        Recurrence::Requested | Recurrence::Suggested if tree.job_assets.is_some() => {
+            Err(WakeRefusal::NoButtons)
+        }
+        Recurrence::Other | Recurrence::Requested | Recurrence::Suggested => {
+            action.run(registrar, tree)
+        }
+    };
+    let text = match result {
+        Err(WakeRefusal::Offer(question)) => {
+            let questions = context.invoker.questions().ok_or_else(|| {
+                CommandFailure::usage(format!("wake: {}", WakeRefusal::NoButtons))
+            })?;
+            return questions.offer(*question, context.invoker.participant_handle());
+        }
         Err(WakeRefusal::Interrupted(limit)) => return Err(limit.into()),
         Ok(text) => text,
         Err(ready @ WakeRefusal::AlreadyReady { .. }) => ready.to_string(),
@@ -681,7 +745,7 @@ mod tests {
         assert_eq!(
             forms
                 .iter()
-                .map(|form| WakeCall::try_parse_from(*form).unwrap().capability())
+                .map(|form| WakeCall::try_parse_from(*form).unwrap().requirements().0)
                 .collect::<BTreeSet<_>>(),
             CAPABILITIES.iter().copied().collect::<BTreeSet<_>>()
         );

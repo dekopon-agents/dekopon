@@ -700,10 +700,14 @@ fn with_chat_actions(
         .as_ref()
         .zip(Anchor::from_inbound(message, &inputs.route))
         .map(|(wakes, anchor)| {
-            Arc::new(wakes.for_participant(
-                (anchor, message.received_at.into_std()),
-                leg.space_grants().is_some(),
-            )) as Arc<dyn WakeRegistrar>
+            Arc::new(
+                wakes
+                    .for_participant(
+                        (anchor, message.received_at.into_std()),
+                        leg.space_grants().is_some(),
+                    )
+                    .with_speaker(message, leg.participant().map(|speaker| &speaker.principal)),
+            ) as Arc<dyn WakeRegistrar>
         });
     let questions = joined.and(inputs.questions.clone());
     leg.with_chat_actions(wakes, questions)

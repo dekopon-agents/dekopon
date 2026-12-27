@@ -161,6 +161,8 @@ async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_gran
     for advice in [
         "The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm.",
         "Leave clocks and ages out of what the script prints.",
+        "Use --asked on every or pr only when this person asked for it in this conversation",
+        "Otherwise the gateway uses their choice or asks with buttons, ending this turn.",
     ] {
         assert!(pages[0].contains(advice), "{}", pages[0]);
     }
@@ -1753,7 +1755,7 @@ async fn a_private_repeat_wakes_once_per_finding_across_restarts_and_can_read_qu
     .await;
     let models = ModelScript::new([
         script_call(
-            r#"wake every 1m 'check the build' --script 'if [ -z "$PREV" ]; then echo build-1; exit 1; fi; echo "$PREV"'"#,
+            r#"wake every 1m 'check the build' --asked --script 'if [ -z "$PREV" ]; then echo build-1; exit 1; fi; echo "$PREV"'"#,
         ),
         answer("watching"),
         script_call("probe upper --text details"),
@@ -2181,9 +2183,9 @@ async fn a_repeat_starts_at_its_clock_time_and_one_past_the_horizon_is_refused()
     );
     let models = ModelScript::new([
         script_call("wake at 2999-12-24T09:00-05:00 'too far'"),
-        script_call("wake every 1d 'too far' --from 2999-12-24T09:00-05:00"),
+        script_call("wake every 1d 'too far' --asked --from 2999-12-24T09:00-05:00"),
         script_call(&format!(
-            "wake every 1d 'too late' --from 2020-12-24T09:00-05:00; wake every 1d stretch --from {from}"
+            "wake every 1d 'too late' --asked --from 2020-12-24T09:00-05:00; wake every 1d stretch --asked --from {from}"
         )),
         answer("Set."),
     ]);
@@ -2556,9 +2558,9 @@ async fn a_check_that_posts_says_so_when_it_is_set_and_listed_and_a_post_with_no
     let nowhere = "nothing can be posted from here; leave --post off";
     let down = "'echo still down; exit 1'";
     let watch = format!("wake when {down} --every 5m --for 1h --post 'It is up.'");
-    let repeat = format!("wake every 5m 'It changed.' --script {down} --post");
+    let repeat = format!("wake every 5m 'It changed.' --asked --script {down} --post");
     let no_check = "--post needs a check: wake every T NOTE --script SCRIPT --post.";
-    let bare = "wake every 5m stretch --post".to_owned();
+    let bare = "wake every 5m stretch --asked --post".to_owned();
     let direct = || slack_message("watch");
     for (message, command, told, stored) in [
         (direct(), format!("{watch}; wake list"), POSTS, 1),
@@ -2758,7 +2760,7 @@ async fn first_probes_spend_the_turns_remaining_calls() {
     for command in [
         "wake when 'probe upper --text first' --every 5m --for 1h report",
         "wake digest 'probe upper --text first' --every 1d --for 2d report",
-        "wake every 5m report --script 'probe upper --text first'",
+        "wake every 5m report --asked --script 'probe upper --text first'",
     ] {
         let directory = temporary();
         let (broker, mut observed) = host_stub_broker(
@@ -2812,7 +2814,7 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
         script_call("probe upper --text turn"),
         script_call(
             "wake when 'probe upper --text watch; exit 1' --every 5m --for 1h report; \
-             wake every 5m report --script 'probe upper --text repeat'; \
+             wake every 5m report --asked --script 'probe upper --text repeat'; \
              probe upper --text after",
         ),
         answer("done"),
@@ -3004,6 +3006,74 @@ async fn a_failed_wake_authorization_reports_the_broker_error_without_scheduling
     assert_eq!(
         tool_message(&models, 1),
         "gateway-actions.schedule-wake: failed: provider trapped\nReport this in your reply.\n[exit code: 1]"
+    );
+    assert!(stored_wakes(&store).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buttonless_chats_and_background_jobs_cannot_start_unsolicited_repeats() {
+    let directory = temporary();
+    let (broker, _observed) =
+        host_stub_broker(directory.path(), vec![probe_listing(), probe_listing()]).await;
+    let store = wake_store(directory.path());
+    let models = ModelScript::new([
+        script_call("wake every 1d review; wake pr acme/widget#42 check"),
+        script_call("wake every 1d review & wait"),
+        answer("Done."),
+    ]);
+    run_session(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        journal_route(),
+        slack_message("review"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    for (index, count) in [(1, 2), (2, 1)] {
+        let result = tool_message(&models, index);
+        assert_eq!(
+            result.matches("Ask in your reply and use --asked").count(),
+            count,
+            "{result}"
+        );
+    }
+    assert!(stored_wakes(&store).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_turn_cannot_start_another_repeat_or_follow() {
+    let directory = temporary();
+    let (broker, _) = host_stub_broker(directory.path(), vec![probe_listing()]).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    store
+        .register(
+            anchor(),
+            "check".into(),
+            now,
+            Schedule::Once {
+                after: Duration::ZERO,
+            },
+        )
+        .unwrap();
+    let delivery = store.take_due(now).unwrap().fired.pop().unwrap();
+    let models = ModelScript::new([
+        script_call("wake every 1d review; wake pr acme/widget#42 check --asked"),
+        answer("Done."),
+    ]);
+    crate::session::run_session_resolving(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        journal_route(),
+        delivery.fired.into_inbound(),
+        Arc::new(RecordingDriver::default()),
+        (String::new(), None, Some(delivery.ticket)),
+        |_, queued| Some((queued.clone(), String::new())),
+    )
+    .await;
+    let result = tool_message(&models, 1);
+    assert_eq!(
+        result.matches("Ask in your reply and use --asked").count(),
+        2,
+        "{result}"
     );
     assert!(stored_wakes(&store).is_empty());
 }

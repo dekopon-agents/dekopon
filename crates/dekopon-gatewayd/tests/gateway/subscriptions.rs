@@ -196,7 +196,7 @@ async fn a_finished_run_wakes(conclusion: &str, channel: &str, restarted: bool) 
     let setting_up = vec![
         bash_tool_call(
             "follow",
-            "wake pr Dekopon-Agents/dekopon#780 'Say how the checks went.'",
+            "wake pr Dekopon-Agents/dekopon#780 'Say how the checks went.' --asked",
         ),
         final_answer("I will tell you."),
     ];
@@ -226,7 +226,10 @@ async fn a_finished_run_wakes(conclusion: &str, channel: &str, restarted: bool) 
     let asked = chat
         .server("acme")
         .user("ualice")
-        .post(channel, &format!("{mention}I pushed the importer fix"))
+        .post(
+            channel,
+            &format!("{mention}Follow the checks on the importer fix"),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -261,7 +264,7 @@ async fn a_finished_run_wakes(conclusion: &str, channel: &str, restarted: bool) 
     );
     let request = text_of(&fixture, woken);
     for held in [
-        "I pushed the importer fix",
+        "Follow the checks on the importer fix",
         "Say how the checks went.",
         &format!("ci.yml #1782 finished: {conclusion} on commit {COMMIT}"),
     ] {
@@ -575,7 +578,7 @@ async fn a_turn_a_channels_follow_started_lists_and_cancels_only_that_channels_f
     }
     assert_eq!(
         fixture.tool_result("follow"),
-        "Not done: space wakes require an authorized participant in a mapped channel\nSee wake --help.\n[exit code: 1]"
+        "Not done: no buttons here. Ask in your reply and use --asked in the chat when they agree.\nSee wake --help.\n[exit code: 1]"
     );
     assert_eq!(
         fixture.tool_result("cancel"),

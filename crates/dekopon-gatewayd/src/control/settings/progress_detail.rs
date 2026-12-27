@@ -284,6 +284,8 @@ async fn a_room_refuses_every_personal_setting_by_name_and_saves_nothing() {
         (group, "for everyone in this group"),
     ] {
         for (body, named) in [
+            (json!({"set":{"repeatingWakes":"yes"}}), "repeatingWakes"),
+            (json!({"reset":["repeatingWakes"]}), "repeatingWakes"),
             (json!({"set":{"footer":["steps"]}}), "footer"),
             (json!({"set":{"threadModel":"second-model"}}), "threadModel"),
             (

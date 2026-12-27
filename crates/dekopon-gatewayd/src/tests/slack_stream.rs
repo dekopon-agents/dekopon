@@ -1976,6 +1976,7 @@ async fn files_follow_the_streamed_answer_and_a_question_or_a_quiet_ending_remov
     let asking = owned_slack_message("Export it", false);
     let question = crate::transport::slack::question::Pending {
         question: dekopon_agent::prompt::Question {
+            kind: dekopon_shell::QuestionKind::Ask,
             question: "Which format?".into(),
             choices: vec!["Text".into(), "JSON".into()],
             snippet: None,

@@ -1,4 +1,3 @@
-use dekopon_core::github::PullRequestRef;
 use dekopon_process::{CallBudget, Limits, TreeContext};
 use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, CommandProposal, Questions, Streams};
 use serde_json::json;
@@ -57,7 +56,7 @@ impl CapabilityInvoker for Chat {
 }
 
 impl WakeRegistrar for Chat {
-    fn subscribe(&self, _: PullRequestRef, _: String) -> Result<Subscribed, WakeRefusal> {
+    fn subscribe(&self, _: crate::wake::SubscriptionRequest) -> Result<Subscribed, WakeRefusal> {
         panic!("only a one-shot wake should reach the registrar")
     }
 

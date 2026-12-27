@@ -203,8 +203,42 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     assert_footer_settings(&broker).await;
     assert_footer_template(&broker).await;
     assert_thread_models(&broker).await;
+    assert_repeating_wakes(&broker).await;
     server.abort();
     let _stopped = server.await;
+}
+
+async fn assert_repeating_wakes(broker: &Broker) {
+    let mut pause = None;
+    for (index, (patch, expected)) in [
+        (None, Some("ask")),
+        (Some(r#"{"set":{"repeatingWakes":"never"}}"#), Some("never")),
+        (
+            Some(r#"{"preview":true,"set":{"repeatingWakes":"yes"}}"#),
+            Some("yes"),
+        ),
+        (None, Some("never")),
+        (Some(r#"{"set":{"repeatingWakes":"notFor30Days"}}"#), None),
+        (None, None),
+        (Some(r#"{"set":{"repeatingWakes":"yes"}}"#), Some("yes")),
+        (None, Some("yes")),
+        (Some(r#"{"reset":["repeatingWakes"]}"#), Some("ask")),
+        (None, Some("ask")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (result, bytes) = invoke(broker, patch, index + 400).await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        let choice = &view["effective"]["repeatingWakes"];
+        if let Some(expected) = expected {
+            assert_eq!(choice, expected);
+        } else {
+            let until = humantime::parse_rfc3339(choice["notUntil"].as_str().unwrap()).unwrap();
+            assert_eq!(*pause.get_or_insert(until), until);
+        }
+    }
 }
 
 async fn assert_thread_models(broker: &Broker) {

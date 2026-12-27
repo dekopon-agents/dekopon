@@ -838,7 +838,10 @@ fn broker_back(
     mut scripted: Vec<(&'static str, ResponseEnvelope)>,
 ) -> ResolvedBroker {
     use dekopon_broker_protocol::ERROR_STORAGE_ABSENT;
-    let broker = socket(directory);
+    let broker = ResolvedBroker {
+        connect_window: Duration::from_secs(5),
+        ..socket(directory)
+    };
     let listener = UnixListener::bind(&broker.socket_path).unwrap();
     fs::set_permissions(&broker.socket_path, fs::Permissions::from_mode(0o600)).unwrap();
     tokio::spawn(async move {

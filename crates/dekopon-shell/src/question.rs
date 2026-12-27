@@ -62,17 +62,27 @@ pub(crate) fn ask(
             )
         })?;
     context.authorize(CAPABILITY)?;
-    let mut slot = questions.0.lock();
-    if slot.is_some() {
-        return Err(CommandFailure::usage(
-            "ask: a question is already pending. Wait for the answer.",
-        ));
+    questions.offer(input, context.invoker.participant_handle())
+}
+
+impl Questions {
+    pub(crate) fn offer(
+        &self,
+        input: Question,
+        participant: Option<&str>,
+    ) -> Result<CommandResult, CommandFailure> {
+        let mut slot = self.0.lock();
+        if slot.is_some() {
+            return Err(CommandFailure::usage(
+                "ask: a question is already pending. Wait for the answer.",
+            ));
+        }
+        *slot = Some(Asked {
+            question: input,
+            participant: participant.map(str::to_owned),
+        });
+        Err(CommandFailure::Fatal(FatalError::Asked))
     }
-    *slot = Some(Asked {
-        question: input,
-        participant: context.invoker.participant_handle().map(str::to_owned),
-    });
-    Err(CommandFailure::Fatal(FatalError::Asked))
 }
 
 const MAX_QUESTION: usize = 1000;
@@ -80,9 +90,19 @@ const MAX_LABEL: usize = 75;
 const MAX_SNIPPET: usize = 1500;
 const MAX_LINK: usize = 1000;
 
-#[derive(Debug, Parser)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuestionKind {
+    #[default]
+    Ask,
+    RepeatingWakes,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Parser)]
 #[command(name = "ask", no_binary_name = true, disable_help_flag = true)]
 pub struct Question {
+    #[arg(skip)]
+    pub kind: QuestionKind,
     pub question: String,
     pub choices: Vec<String>,
     #[arg(long)]

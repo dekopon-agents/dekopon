@@ -1063,9 +1063,9 @@ async fn a_channel_repeat_baselines_as_the_space_and_a_reminder_needs_no_script(
         vec![
             bash_tool_call(
                 "check",
-                "wake every 10m 'check builds' --script 'probe upper --text waiting | jq -r .text'",
+                "wake every 10m 'check builds' --asked --script 'probe upper --text waiting | jq -r .text'",
             ),
-            bash_tool_call("reminder", "wake every 15m stretch"),
+            bash_tool_call("reminder", "wake every 15m stretch --asked"),
             bash_tool_call("pending", "wake list"),
             final_answer("Set."),
         ],

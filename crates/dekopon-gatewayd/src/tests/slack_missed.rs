@@ -220,6 +220,15 @@ impl Chats {
                     json!({"ts": ago(0), "thread_ts": self.uploads.last().unwrap()["thread_ts"]});
                 json!({"ok": true, "file": {"shares": {"private": {DIRECT: [share]}}}})
             }
+            "chat.update" => {
+                let edit: Value = serde_json::from_str(body).unwrap();
+                if let Some(message) = self.messages.iter_mut().find(|msg| msg["ts"] == edit["ts"])
+                {
+                    message["text"] = edit["text"].clone();
+                    message["blocks"] = edit["blocks"].clone();
+                }
+                json!({"ok": true, "ts": edit["ts"]})
+            }
             "chat.postMessage" => {
                 let post: Value = serde_json::from_str(body).unwrap();
                 let channel = post["channel"].as_str().unwrap().to_ascii_uppercase();
@@ -230,6 +239,7 @@ impl Chats {
                     post["text"].as_str().unwrap_or_default(),
                 );
                 message["bot_id"] = json!("B0BOTBOT");
+                message["blocks"] = post["blocks"].clone();
                 let answer = json!({"ok": true, "channel": channel, "ts": message["ts"]});
                 self.messages.push(message);
                 self.posts.push(post);
@@ -384,6 +394,7 @@ impl FakeSlack {
 enum Grant {
     Nothing,
     Follow,
+    Repeat,
     Pictures,
 }
 
@@ -407,6 +418,7 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
                         match grant {
                             Grant::Nothing => vec![capability("cli-probe.upper")],
                             Grant::Follow => vec![capability(STAY)],
+                            Grant::Repeat => vec![capability("gateway-actions.repeat")],
                             Grant::Pictures => vec![
                                 capability("gpt-image.edit"),
                                 capability("gpt-image.send"),
@@ -414,7 +426,7 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
                             ],
                         },
                         match grant {
-                            Grant::Nothing => Vec::new(),
+                            Grant::Nothing | Grant::Repeat => Vec::new(),
                             Grant::Follow => vec!["follow".to_owned()],
                             Grant::Pictures => vec!["gpt-image".to_owned(), "chat".to_owned()],
                         },
@@ -436,6 +448,12 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
                 dekopon_broker_protocol::ERROR_STORAGE_ABSENT,
                 "no workspace is stored",
             ),
+            BrokerRequest::Invoke { invocation, .. }
+                if grant == Grant::Repeat
+                    && invocation.capability.as_str() == "gateway-actions.repeat" =>
+            {
+                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new())
+            }
             BrokerRequest::Run { word, .. } if grant == Grant::Pictures && word == "chat" => {
                 super::reply_attachments::post_proposal("bars")
             }

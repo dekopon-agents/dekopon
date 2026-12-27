@@ -411,7 +411,12 @@ async fn asks_to_follow(
         ),
         None,
     )
-    .subscribe(subscription_target("acme/widget", 17), "note".into())
+    .with_speaker(message, None)
+    .subscribe(dekopon_agent::wake::SubscriptionRequest {
+        pull_request: subscription_target("acme/widget", 17),
+        note: "note".into(),
+        asked: true,
+    })
 }
 
 #[tokio::test]

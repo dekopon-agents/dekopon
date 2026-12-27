@@ -533,13 +533,18 @@ pub(crate) mod tests {
                     Vec::new(),
                     usage,
                 ))
-            } else if prompt.contains("[jobs]")
+            } else if (prompt.contains("[jobs]") || prompt.contains("[repeat]"))
                 && let Some(output) = output
             {
                 Ok(AssistantTurn::new(Some(output.clone()), Vec::new(), usage))
-            } else if (prompt.contains("[probe]") || prompt.contains("[jobs]")) && output.is_none()
+            } else if (prompt.contains("[probe]")
+                || prompt.contains("[jobs]")
+                || prompt.contains("[repeat]"))
+                && output.is_none()
             {
-                let command = if prompt.contains("[jobs]") {
+                let command = if prompt.contains("[repeat]") {
+                    "wake every 1d review; wake pr acme/widget#42 check"
+                } else if prompt.contains("[jobs]") {
                     "echo first & echo second & wait"
                 } else {
                     "probe"
@@ -1669,6 +1674,20 @@ pub(crate) mod tests {
             fixture.owner.drain().await;
         }
         assert_eq!(*fixture.script.workspace_notices.lock(), [1, 0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_cannot_repeat_or_follow_and_tells_the_parent_how_to_ask() {
+        let fixture = Fixture::new(false, Vec::new(), 1).await;
+        let result = fixture
+            .writer(Duration::from_secs(60), task("[repeat]"))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.matches("Ask in your reply and use --asked").count(),
+            2,
+            "{result}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

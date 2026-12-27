@@ -5447,6 +5447,7 @@ async fn session_turn(
                 Some((Arc::clone(&runner.jobs), route.job_limits())),
             )
             .with_invitation(invitation.clone())
+            .with_speaker(message, principal)
             .with_space_access(space_access)
             .with_calls(turn_calls.clone().map(|calls| (calls, route.clone())))
         })
