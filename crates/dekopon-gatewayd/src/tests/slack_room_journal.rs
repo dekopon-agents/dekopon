@@ -3363,7 +3363,7 @@ async fn an_unregistered_group_row_lands_and_dedupes_in_its_own_thread_stem() {
         let id = "1700000000.000003";
         let (first, second) = ("1700000000.000001", "1700000000.000002");
         let driver = Arc::new(RoomDriver::default());
-        let quoted = "[gateway: room post from u3, not registered here]\n\"09:20\\n\\\"west\\\"\"";
+        let quoted = "[gateway: room post from u3, not registered here]\n\"09:20\\n\\\"west\\\"\"\n[message truncated by the gateway]";
         route.memory_knobs.as_mut().unwrap().capture_max_item_bytes =
             std::num::NonZeroU32::new(quoted.len().try_into().unwrap()).unwrap();
         for (attempt, root) in [first, first, second].into_iter().enumerate() {
@@ -3372,7 +3372,12 @@ async fn an_unregistered_group_row_lands_and_dedupes_in_its_own_thread_stem() {
                 Arc::new(Arc::clone(&models)),
                 journal.path(),
             );
-            let post = said("u3", id, root, "09:20\n\"west\"🛳extra");
+            let post = said(
+                "u3",
+                id,
+                root,
+                "09:20\n\"west\"🛳extra entries from the rest of the day",
+            );
             let stem = room_stem(&route, &post, route.session_thread(&post.conversation));
             run_session(
                 runner,
