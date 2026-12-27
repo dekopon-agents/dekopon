@@ -168,8 +168,6 @@ impl Code {
     pub const UNKNOWN_CAPABILITY: Self = Self::new("unknown-capability");
     pub const INVALID_INPUT: Self = Self::new("invalid-input").exiting(2);
     pub const INVALID_SETTINGS: Self = Self::new("invalid-settings");
-    #[cfg(not(target_arch = "wasm32"))]
-    pub const NATIVE_PORT_REQUIRED: Self = Self::new("native-port-required");
     pub const COMPONENT_HARNESS_REQUIRED: Self = Self::new("component-harness-required");
     pub const USAGE: Self = Self::new("usage").exiting(2);
     pub const SERIALIZATION_FAILED: Self = Self::new("serialization-failed");
@@ -253,7 +251,7 @@ impl Failure for SdkFailure {
             Self::InvalidInput => Code::INVALID_INPUT,
             Self::InvalidSettings => Code::INVALID_SETTINGS,
             #[cfg(not(target_arch = "wasm32"))]
-            Self::NativePortRequired => Code::NATIVE_PORT_REQUIRED,
+            Self::NativePortRequired => Code::new("native-port-required"),
             Self::ComponentHarnessRequired => Code::COMPONENT_HARNESS_REQUIRED,
             Self::SerializationFailed => Code::SERIALIZATION_FAILED,
         }
