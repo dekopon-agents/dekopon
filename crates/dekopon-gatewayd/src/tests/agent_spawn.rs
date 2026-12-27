@@ -20,6 +20,9 @@ use dekopon_model_token_governor::{Cost, ModelUsage, Tokens};
 use dekopon_test_support::{CaptureLayer, provider_fixture, shutdown_on};
 use tracing_subscriber::prelude::*;
 
+mod repeats;
+
+const SPACE: &str = "drn:slack:channel:t0123abc:c0123abc";
 const INSPECT: &str = "gateway-control.agent.inspect";
 const MESSAGE: &str = "gateway-control.agent.message";
 const MODELS: &str = "gateway-control.agent.models";
@@ -694,12 +697,19 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
         "providers": providers,
         "providerSettings": {"gateway-control": {"origin": audience}},
         "secretMapPath": write(root, "secrets.json", &serde_json::to_vec(&secrets).unwrap()),
-        "principals": {"alice": {"subjects": [SUBJECT]}},
+        "principals": {
+            "alice": {"subjects": [SUBJECT]},
+            "bob": {"subjects": ["drn:slack:user:t0123abc:u8xyz"]},
+            "space": {"subjects": [SPACE]},
+        },
         "agents": {"writer": {"credentials": {"gateway-control": [SECRET]}}},
         "http": {"nonPublicHttps": [authority], "extraCABundles": [cert]},
         "capabilities": {"gateway-actions": {
             "constraints": {"timeoutMs": 2000},
-            "capabilities": {"gateway-actions.ask": {}, "gateway-actions.list-wakes": {}}
+            "capabilities": {
+                "gateway-actions.ask": {}, "gateway-actions.list-wakes": {},
+                "gateway-actions.repeat": {}, "gateway-actions.subscribe": {}
+            }
         }, "gateway-control": {
             "constraints": {"timeoutMs": 30000, "http": {
                 "allowedHosts": [authority], "allowedMethods": ["POST","GET"], "maxRequests": 1,
@@ -1125,7 +1135,28 @@ struct AskingRoom {
 
 impl AskingRoom {
     async fn open(root: &Path, writer: &Arc<Steps>, reviewer: &Arc<Steps>, text: &str) -> Self {
-        let mounted = Mounted::with_policy(root, &asking_policy()).await;
+        let mut inbound = message_from(SUBJECT, text);
+        inbound.conversation = direct("second");
+        Self::open_on(
+            root,
+            writer,
+            reviewer,
+            inbound,
+            routes().await,
+            &asking_policy(),
+        )
+        .await
+    }
+
+    async fn open_on(
+        root: &Path,
+        writer: &Arc<Steps>,
+        reviewer: &Arc<Steps>,
+        inbound: InboundMessage,
+        routes: Arc<RoutingTable>,
+        policy: &str,
+    ) -> Self {
+        let mounted = Mounted::with_policy(root, policy).await;
         let broker = mounted.broker.clone();
         let models = Arc::new(Models {
             writer: Arc::new(Arc::clone(writer)),
@@ -1134,10 +1165,7 @@ impl AskingRoom {
         let runner = journaled_runner(broker.clone(), models, &root.join("journal"));
         let calls = Arc::new(LiveCalls::default());
         let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
-        let routes = routes().await;
         let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
-        let mut inbound = message_from(SUBJECT, text);
-        inbound.conversation = direct("second");
         Self {
             broker,
             runner,
@@ -1164,14 +1192,23 @@ impl AskingRoom {
     }
 
     async fn converse(&self, replies: usize) {
+        let settled = self.settled();
+        self.converse_with(Arc::clone(&self.driver) as Arc<dyn ChatDriver>, move || {
+            settled(replies)
+        })
+        .await;
+    }
+
+    async fn converse_with(
+        &self,
+        driver: Arc<dyn ChatDriver>,
+        done: impl FnOnce() + Send + 'static,
+    ) {
         let gateway = Gateway::serving(
             Arc::clone(&self.runner),
             self.generation.clone(),
             Arc::default(),
-            Arc::new(BTreeMap::from([(
-                "dev".to_owned(),
-                Arc::clone(&self.driver) as Arc<dyn ChatDriver>,
-            )])),
+            Arc::new(BTreeMap::from([(self.inbound.transport.clone(), driver)])),
         )
         .with_live_calls(Arc::clone(&self.calls));
         let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 8);
@@ -1181,10 +1218,7 @@ impl AskingRoom {
         sender
             .try_send(TransportEvent::Message(Box::new(self.inbound.clone())))
             .unwrap();
-        let settled = self.settled();
-        tokio::task::spawn_blocking(move || settled(replies))
-            .await
-            .unwrap();
+        tokio::task::spawn_blocking(done).await.unwrap();
         stop.send(()).unwrap();
         assert!(matches!(
             served.await.unwrap(),

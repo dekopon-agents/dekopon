@@ -1,5 +1,5 @@
 use std::{
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -674,6 +674,7 @@ impl From<ScriptOutcome> for Verdict {
 #[derive(Clone)]
 enum Audience {
     Unattended,
+    SubagentQuestion { opener_wrote: OnceLock<()> },
     Chat(Option<PrincipalId>),
 }
 
@@ -736,27 +737,51 @@ impl SessionWakes {
         message: &InboundMessage,
         principal: Option<&PrincipalId>,
     ) -> Self {
-        let attended = match &message.message_id {
+        self.audience = match &message.message_id {
             MessageId::Native(_)
             | MessageId::QuestionAnswer(_)
             | MessageId::Follow(..)
             | MessageId::Untagged(_)
-            | MessageId::Job { .. } => true,
-            MessageId::Resumed(resumed) => resumed.may_ask_to_follow(),
-            MessageId::Wake { .. } | MessageId::Subagent { .. } | MessageId::Github(_) => false,
-        };
-        self.audience = if attended {
-            Audience::Chat(principal.cloned())
-        } else {
-            Audience::Unattended
+            | MessageId::Job { .. } => Audience::Chat(principal.cloned()),
+            MessageId::Resumed(resumed) if resumed.may_ask_to_follow() => {
+                Audience::Chat(principal.cloned())
+            }
+            MessageId::Subagent { .. } => Audience::SubagentQuestion {
+                opener_wrote: OnceLock::new(),
+            },
+            MessageId::Resumed(_) | MessageId::Wake { .. } | MessageId::Github(_) => {
+                Audience::Unattended
+            }
         };
         self
+    }
+
+    pub(crate) fn person_wrote(&self, subject: &Subject) {
+        if let Audience::SubagentQuestion { opener_wrote } = &self.audience
+            && subject == self.anchor.subject()
+        {
+            opener_wrote.get_or_init(|| ());
+        }
+    }
+
+    fn check_attendance(&self, asked: bool) -> Result<(), WakeRefusal> {
+        match &self.audience {
+            Audience::Chat(_) => Ok(()),
+            Audience::SubagentQuestion { opener_wrote }
+                if asked && opener_wrote.get().is_some() =>
+            {
+                Ok(())
+            }
+            Audience::Unattended | Audience::SubagentQuestion { .. } => Err(WakeRefusal::NoButtons),
+        }
     }
 
     fn consent(&self, proposal: impl FnOnce() -> String) -> Result<(), WakeRefusal> {
         let principal = match &self.audience {
             Audience::Chat(Some(principal)) => principal,
-            Audience::Unattended | Audience::Chat(None) => return Err(WakeRefusal::NoButtons),
+            Audience::Unattended | Audience::SubagentQuestion { .. } | Audience::Chat(None) => {
+                return Err(WakeRefusal::NoButtons);
+            }
         };
         let policy = self.store.repeat_policy(principal, self.anchor.agent())?;
         match policy {
@@ -919,9 +944,7 @@ impl WakeRegistrar for SessionWakes {
             note,
             asked,
         } = request;
-        if let Audience::Unattended = self.audience {
-            return Err(WakeRefusal::NoButtons);
-        }
+        self.check_attendance(asked)?;
         let anchor = self.scheduling_anchor()?;
         self.check(&note, Duration::ZERO)?;
         if !self.routes.hears_runs(&pull_request.repository) {
@@ -956,8 +979,8 @@ impl WakeRegistrar for SessionWakes {
         request: WakeRequest,
         tree: &TreeContext,
     ) -> Result<WakeSummary, WakeRefusal> {
-        if let (WakeRequest::Repeat { .. }, Audience::Unattended) = (&request, &self.audience) {
-            return Err(WakeRefusal::NoButtons);
+        if let WakeRequest::Repeat { asked, .. } = &request {
+            self.check_attendance(*asked)?;
         }
         let anchor = self.scheduling_anchor()?;
         let now = SystemTime::now();
