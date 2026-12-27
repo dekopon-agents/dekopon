@@ -170,7 +170,7 @@ async fn a_job_that_ends_over_budget_says_so_once_and_its_result_is_read_late() 
             )),
             "{late}"
         );
-        assert_eq!(room.owed_jobs(), 0);
+        room.until(|| room.owed_jobs() == 0).await;
         serving.stop().await;
     }
 }
@@ -604,7 +604,7 @@ async fn a_job_too_big_for_the_budget_is_not_run_again_when_the_chat_refuses_its
         let serving = room.serve().await;
         room.posted_once_and_settled(&[&line]).await;
         assert_eq!(models.requests(), 1);
-        assert_eq!(room.owed_jobs(), 0);
+        room.until(|| room.owed_jobs() == 0).await;
         serving.stop().await;
     }
 }

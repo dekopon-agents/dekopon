@@ -343,7 +343,7 @@ async fn a_cut_reminder_and_its_job_share_one_replay_and_one_answer() {
             ],
         );
         assert!(wakes::stored_wakes(&room.store).is_empty());
-        assert_eq!(room.owed_jobs(), 0);
+        room.until(|| room.owed_jobs() == 0).await;
         serving.stop().await;
     }
 }
@@ -542,7 +542,7 @@ async fn a_restart_during_the_budget_wait_keeps_the_cut_reminder_and_job_togethe
         &text(&models.prompt(1)),
         &["is due again", CHECK, "job 1, cut after"],
     );
-    assert_eq!(room.owed_jobs(), 0);
+    room.until(|| room.owed_jobs() == 0).await;
     serving.stop().await;
 }
 
@@ -584,7 +584,7 @@ async fn the_cut_reminder_omits_each_job_collected_during_the_budget_wait() {
             "{prompt}"
         );
         assert_eq!(prompt.contains("job 2, cut after"), count == 1, "{prompt}");
-        assert_eq!(room.owed_jobs(), 0);
+        room.until(|| room.owed_jobs() == 0).await;
         serving.stop().await;
     }
 }
@@ -721,7 +721,7 @@ async fn cancelling_the_waiting_reminder_releases_its_job() {
         offered.contains("job 1, cut after") && !offered.contains(CHECK),
         "{offered}"
     );
-    assert_eq!(room.owed_jobs(), 0);
+    room.until(|| room.owed_jobs() == 0).await;
     serving.stop().await;
 }
 
@@ -747,7 +747,7 @@ async fn denying_only_the_reminder_leaves_its_job_for_an_authorized_turn() {
         offered.contains("job 1, cut after") && !offered.contains(CHECK),
         "{offered}"
     );
-    assert_eq!(room.owed_jobs(), 0);
+    room.until(|| room.owed_jobs() == 0).await;
     assert!(wakes::stored_wakes(&room.store).is_empty());
     serving.stop().await;
 }

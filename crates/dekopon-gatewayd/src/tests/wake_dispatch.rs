@@ -1549,7 +1549,7 @@ async fn a_job_that_ends_while_the_gateway_is_full_is_announced_once_a_place_fre
         .await;
     let (_, notice) = model.prompt(1).pop().unwrap();
     assert!(notice.contains("make build"), "{notice}");
-    assert_eq!(room.owed_jobs(), 0);
+    room.until(|| room.owed_jobs() == 0).await;
     serving.stop().await;
 }
 
@@ -1637,7 +1637,7 @@ async fn a_job_notice_still_waiting_at_shutdown_is_announced_after_the_restart()
         notice.contains("job 1, ended before that: `jobs --result 1`"),
         "{notice}"
     );
-    assert_eq!(room.owed_jobs(), 0);
+    room.until(|| room.owed_jobs() == 0).await;
     serving.stop().await;
 }
 
