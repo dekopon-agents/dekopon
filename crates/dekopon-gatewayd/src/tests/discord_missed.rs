@@ -69,6 +69,7 @@ struct Chats {
     messages: Vec<String>,
     scripted: VecDeque<AssistantTurn>,
     park_model: bool,
+    held_history: Option<String>,
     role_failures: VecDeque<u16>,
     role_rate_limit_global: bool,
     role_reads: Vec<tokio::time::Instant>,
@@ -116,7 +117,11 @@ async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> 
         };
         loop {
             let changed = discord.changed.notified();
-            if !discord.chats.lock().park_model {
+            let parked = {
+                let chats = discord.chats.lock();
+                chats.park_model && chats.scripted.is_empty()
+            };
+            if !parked {
                 break;
             }
             changed.await;
@@ -152,8 +157,11 @@ async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> 
     }
     if let Some(channel) = url.path().strip_prefix("/api/v10/channels/") {
         if let Some(channel) = channel.strip_suffix("/messages") {
-            let mut chats = discord.chats.lock();
             if method == reqwest::Method::GET {
+                while discord.chats.lock().held_history.as_deref() == Some(channel) {
+                    discord.changed.notified().await;
+                }
+                let mut chats = discord.chats.lock();
                 let query: HashMap<_, _> = url.query_pairs().collect();
                 assert_eq!(query.get("limit").map(AsRef::as_ref), Some("100"));
                 assert!(!query.contains_key("after"));
@@ -190,7 +198,7 @@ async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> 
                 return json_response(200, json!(rows));
             }
             let post: Value = serde_json::from_str(&body).unwrap();
-            chats.posts.push((channel.to_owned(), post));
+            discord.chats.lock().posts.push((channel.to_owned(), post));
             return json_response(
                 200,
                 json!({"channel_id": channel, "id": current_snowflake().to_string()}),
@@ -272,7 +280,20 @@ impl World {
                         GenerationOutcome::Active,
                     )),
                 },
-                BrokerRequest::Capabilities { .. } => principal_listing("alice"),
+                BrokerRequest::Capabilities { .. } => ResponseEnvelope::chat_capabilities(
+                    vec![
+                        capability("cli-probe.upper"),
+                        capability(crate::wake::DELIVER_WAKE_CAPABILITY),
+                    ],
+                    Vec::new(),
+                    BTreeMap::new(),
+                    Some("alice".parse().unwrap()),
+                ),
+                BrokerRequest::Invoke { invocation, .. }
+                    if invocation.capability.as_str() == crate::wake::DELIVER_WAKE_CAPABILITY =>
+                {
+                    ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![])
+                }
                 BrokerRequest::Run { .. }
                 | BrokerRequest::Invoke { .. }
                 | BrokerRequest::CarryWorkspace { .. }
@@ -551,6 +572,193 @@ impl World {
         })
         .await;
     }
+}
+
+#[derive(Clone, Copy)]
+enum OtherTurn {
+    PendingReminder,
+    NewReminder,
+    Job,
+}
+
+impl World {
+    async fn interrupt_request(&mut self, channel: &str) -> PathBuf {
+        dekopon_test_support::supply_worker();
+        let first = self.start().await;
+        {
+            let mut chats = self.discord.chats.lock();
+            chats
+                .scripted
+                .push_back(script_call("echo published-$((40+2))"));
+            chats.park_model = true;
+        }
+        let request = self.post(channel, "publish the release notes", channel != DIRECT);
+        self.deliver(&request);
+        self.until("completed command at model", || self.prompts().len() == 2)
+            .await;
+        assert!(self.shown(1).contains("published-42"));
+        first.stop().await;
+        self.discord.chats.lock().park_model = false;
+        self.discord.changed.notify_waiters();
+        let dir = self.directory.path().join("state/running");
+        fs::read_dir(dir).unwrap().next().unwrap().unwrap().path()
+    }
+
+    fn owe_turns(&self, file: &Path, other: OtherTurn) {
+        use crate::wake::{Anchor, WakeStore, store::Schedule};
+
+        let opening = journal_lines(file).remove(0);
+        let row: crate::store::AnchorRow =
+            serde_json::from_value(opening["turn"]["anchor"].clone()).unwrap();
+        let anchor = Anchor::restored(row.clone()).unwrap();
+        let durable = durable_store(self.directory.path());
+        let now = SystemTime::now();
+        let (store, _) =
+            WakeStore::restored(Some(&durable), vec![], None, vec![], Default::default());
+        let once = |anchor, text: &str| {
+            store
+                .register(
+                    anchor,
+                    text.to_owned(),
+                    now,
+                    Schedule::Once {
+                        after: Duration::from_secs(1),
+                    },
+                )
+                .unwrap();
+        };
+        match other {
+            OtherTurn::PendingReminder => {
+                once(anchor, "water the basil");
+                let pending = store.take_due(now + Duration::from_secs(2)).unwrap();
+                assert_eq!(pending.fired.len(), 1);
+            }
+            OtherTurn::NewReminder => once(anchor, "water the basil"),
+            OtherTurn::Job => {
+                let job = durable_store::job(&anchor, 7, crate::store::millis(now));
+                durable
+                    .commit(vec![(anchor.key(), crate::store::Change::JobStarted(job))])
+                    .unwrap();
+            }
+        }
+        let mut elsewhere = row;
+        elsewhere.conversation = Conversation {
+            kind: ConversationKind::Channel,
+            container: Some(DISCORD_GUILD.to_owned()),
+            id: FOLLOWED.to_owned(),
+            thread: None,
+        };
+        elsewhere.reply = ReplyTarget::Discord {
+            channel_id: FOLLOWED.to_owned(),
+            reply_to: None,
+        };
+        once(Anchor::restored(elsewhere).unwrap(), "check the other room");
+    }
+}
+
+async fn discord_recovery(channel: &str, other: OtherTurn) {
+    use std::io::Write as _;
+
+    let mut world = World::new(vec![vec![]; 3]).await;
+    world.config["sessions"]["maxConcurrent"] = json!(1);
+    let path = world.interrupt_request(channel).await;
+    let partial = "The notes are published";
+    let (instruction, notice) = match other {
+        OtherTurn::PendingReminder => {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "{}", json!({"cut":{"part":partial}})).unwrap();
+            ("finish the answer above", "water the basil")
+        }
+        OtherTurn::NewReminder => ("go on with the request above", "water the basil"),
+        OtherTurn::Job => ("go on with the request above", "sleep 600"),
+    };
+    world.owe_turns(&path, other);
+    world.discord.chats.lock().held_history = Some(channel.to_owned());
+    let mut recovering = world.start().await;
+    world.admitted("queued", 1).await;
+    world
+        .until("the other channel releases the only turn slot", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd::audit",
+                    &[("audit.event", "reply.delivered"), ("outcome", "answered")],
+                )
+                .is_empty()
+        })
+        .await;
+    {
+        let chats = world.discord.chats.lock();
+        assert_eq!(chats.prompts.len(), 3, "{:?}", chats.prompts);
+        assert!(chats.prompts[2].contains("check the other room"));
+        assert!(chats.posts.iter().any(|(target, post)| target == FOLLOWED
+            && post["content"].as_str().unwrap().starts_with("answer 3")));
+    }
+    if let OtherTurn::Job = other {
+        recovering.stop().await;
+        recovering = world.start().await;
+        world.admitted("queued", 2).await;
+    }
+    world.discord.chats.lock().held_history = None;
+    world.discord.changed.notify_waiters();
+    world.answers(3).await;
+    recovering.stop().await;
+
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 5, "{prompts:?}");
+    assert!(prompts[3].contains(instruction), "{prompts:?}");
+    assert!(prompts[4].contains(notice), "{prompts:?}");
+    let shown = world.shown(3);
+    let mut rest = shown.as_str();
+    for words in [
+        "publish the release notes",
+        "published-42",
+        "and cut it here",
+        instruction,
+    ] {
+        assert_eq!(shown.matches(words).count(), 1, "{shown}");
+        rest = rest.split_once(words).unwrap().1;
+    }
+    if let OtherTurn::PendingReminder = other {
+        assert!(
+            shown
+                .split_once("and cut it here")
+                .unwrap()
+                .0
+                .contains(partial),
+            "{shown}"
+        );
+    }
+    assert!(!shown.contains(notice), "{shown}");
+    let chats = world.discord.chats.lock();
+    let answers = chats
+        .posts
+        .iter()
+        .filter(|(target, _)| target == channel)
+        .filter_map(|(_, post)| post["content"].as_str()?.lines().next())
+        .filter(|text| text.starts_with("answer "))
+        .collect::<Vec<_>>();
+    assert_eq!(answers, ["answer 4", "answer 5"]);
+    let restored = durable_store(world.directory.path())
+        .restore(SystemTime::now())
+        .unwrap();
+    assert!(restored.wakes.is_empty());
+    assert!(restored.interrupted_jobs.is_empty());
+}
+
+#[tokio::test]
+async fn discord_finishes_the_cut_answer_before_a_pending_reminder() {
+    discord_recovery(TAGGED, OtherTurn::PendingReminder).await;
+}
+
+#[tokio::test]
+async fn discord_resumes_before_a_reminder_due_during_history() {
+    discord_recovery(THREAD, OtherTurn::NewReminder).await;
+}
+
+#[tokio::test]
+async fn discord_resumes_before_a_separate_job_report() {
+    discord_recovery(DIRECT, OtherTurn::Job).await;
 }
 
 #[tokio::test]
