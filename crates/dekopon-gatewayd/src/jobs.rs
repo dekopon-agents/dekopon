@@ -1135,11 +1135,6 @@ impl Jobs {
                 in_scope && report.is_stopped_by(request)
             });
             stopped.extend(withdrawn.into_iter().filter_map(|report| {
-                if let JobReport::Finished(job) = &report {
-                    for file in job.files() {
-                        file.remove();
-                    }
-                }
                 Some(StoppedJob {
                     id: report.id(),
                     was_ending: false,
@@ -1672,6 +1667,12 @@ impl FinishedJob {
 
     pub(crate) const fn withdrawal(&self) -> &Withdrawal {
         &self.withdrawal
+    }
+
+    pub(crate) fn invitation_ended(&self) -> bool {
+        self.invitation
+            .as_ref()
+            .is_some_and(|invitation| invitation.signal.is_cancelled())
     }
 
     pub(crate) const fn anchor(&self) -> &Anchor {
