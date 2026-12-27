@@ -25,6 +25,7 @@ base64.workspace = true
 dekopon-core = { workspace = true, features = ["spawn-lock"] }
 dekopon-concurrency.workspace = true
 getrandom.workspace = true
+hifijson.workspace = true
 humantime.workspace = true
 indexmap.workspace = true
 jaq-core.workspace = true
