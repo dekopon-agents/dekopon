@@ -27,12 +27,20 @@ fn copy(from: &Path, to: &Path) {
 }
 
 fn open(directory: tempfile::TempDir, models: Arc<dyn ModelFactory>) -> Room {
+    open_with(directory, models, Vec::new())
+}
+
+fn open_with(
+    directory: tempfile::TempDir,
+    models: Arc<dyn ModelFactory>,
+    scripted: Vec<(&'static str, ResponseEnvelope)>,
+) -> Room {
     // A socket that a stopped gateway's broker still holds.
     let socket = directory.path().join("broker.sock");
     if socket.exists() {
         fs::remove_file(&socket).unwrap();
     }
-    let broker = broker_back(directory.path(), Vec::new());
+    let broker = broker_back(directory.path(), scripted);
     let mut room = Room::new(directory, broker, models, (4, 16));
     room.document["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
     room.remembers();
@@ -579,4 +587,167 @@ async fn the_cut_reminder_omits_each_job_collected_during_the_budget_wait() {
         assert_eq!(room.owed_jobs(), 0);
         serving.stop().await;
     }
+}
+
+#[tokio::test]
+async fn an_earlier_job_failure_does_not_silence_a_new_request_or_reminder() {
+    use crate::session::MODEL_DEADLINE_REPLY;
+    use std::io::Write as _;
+
+    for turn in [ReportIn::Continued, ReportIn::Reminder] {
+        let directory = cut_build(turn, &format!("{BUILD} &")).await;
+        let mut job = fs::OpenOptions::new()
+            .append(true)
+            .open(directory.path().join("running/job-1.jsonl"))
+            .unwrap();
+        writeln!(job, r#""FailurePosted""#).unwrap();
+        let models = ModelScript::results([
+            Err(InferenceError::DeadlineExceeded),
+            Err(InferenceError::DeadlineExceeded),
+            Ok(answer("checked")),
+        ]);
+        let mut room = open(directory, Arc::new(Arc::clone(&models)));
+        let serving = room.serve().await;
+        room.until(|| room.owed_jobs() == 0 && models.requests() >= 3)
+            .await;
+        serving.stop().await;
+        let prompt = text(&models.prompt(0));
+        assert!(prompt.contains("job 1, cut after"), "{prompt}");
+        let posts = room.chat.posted();
+        assert_eq!(posts.last().unwrap(), "checked");
+        assert_eq!(
+            posts
+                .iter()
+                .filter(|line| line.contains(MODEL_DEADLINE_REPLY))
+                .count(),
+            1,
+            "{posts:?}"
+        );
+        if let ReportIn::Reminder = turn {
+            assert!(posts[0].contains(CHECK));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_parent_leaves_its_job_for_a_smaller_request() {
+    use dekopon_model_token_governor::Retry;
+    use tracing_subscriber::prelude::*;
+
+    for turn in [ReportIn::Continued, ReportIn::Reminder] {
+        let directory = cut_build(turn, &format!("{BUILD} &")).await;
+        let models = ModelScript::results([budget::refused(Retry::Never), Ok(answer("checked"))]);
+        let mut room = open(directory, Arc::new(Arc::clone(&models)));
+        let killed = temporary();
+        let snapshot = KillAfterPost {
+            from: room.directory.path().to_owned(),
+            to: killed.path().to_owned(),
+        };
+        let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(snapshot));
+        let serving = room.serve().await;
+        room.until(|| models.requests() > 0 && room.owed_jobs() == 0)
+            .await;
+        serving.stop().await;
+        drop(guard);
+        assert!(text(&models.prompt(0)).contains("job 1, cut after"));
+        assert_eq!(models.requests(), 2, "{:?}", room.chat.posted());
+        assert_eq!(room.chat.posted().last().unwrap(), "checked");
+        assert!(wakes::stored_wakes(&room.store).is_empty());
+        let again = ModelScript::new([answer("checked")]);
+        let mut room = open(killed, Arc::new(Arc::clone(&again)));
+        let serving = room.serve().await;
+        room.posted_once_and_settled(&["checked"]).await;
+        serving.stop().await;
+        for mut prompt in [models.prompt(1), again.prompt(0)] {
+            let offered = prompt.pop().unwrap().1;
+            assert!(offered.contains("job 1, cut after"), "{offered}");
+            assert!(
+                !offered.contains("is due again") && !offered.contains("go on with the request"),
+                "{offered}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_route_timeout_posts_once_for_an_unread_job_across_restarts() {
+    use crate::session::WALL_CLOCK_REPLY;
+
+    for turn in [ReportIn::Alone, ReportIn::Continued, ReportIn::Reminder] {
+        let mut directory = cut_build(turn, &format!("{BUILD} &")).await;
+        for expected in [1, 0] {
+            let model = InterruptibleModel::new([answer("checked")]);
+            let mut room = open(directory, Arc::new(Arc::clone(&model)));
+            room.document["routes"][0]["limits"] = json!({"maxDurationMs": 2000});
+            let serving = room.serve().await;
+            model.wait_until_entered().await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(3)).await;
+            wait_until(|| model.interrupted.load(Ordering::SeqCst) == 1).await;
+            tokio::time::resume();
+            if expected == 1 {
+                serving.stop().await;
+                assert!(room.directory.path().join("running/job-1.jsonl").exists());
+            } else {
+                room.until(|| !room.chat.posted().is_empty()).await;
+                serving.stop().await;
+                assert_eq!(room.chat.posted(), ["checked"]);
+                assert_eq!(model.requests(), 2);
+            }
+            assert!(text(&model.prompt(0)).contains("job 1, cut after"));
+            let posts = room.chat.posted();
+            assert_eq!(
+                posts
+                    .iter()
+                    .filter(|line| line.contains(WALL_CLOCK_REPLY))
+                    .count(),
+                expected,
+                "{posts:?}"
+            );
+            directory = room.into_directory();
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_the_waiting_reminder_releases_its_job() {
+    let (room, serving, models) = waiting_build(&format!("{BUILD} &")).await;
+    room.store.cancel_for(&anchor(), None, WakeId(1)).unwrap();
+    assert!(room.store.next_at().is_some());
+    room.posted_once_and_settled(&[&budget::waiting_reminder(CHECK), "checked"])
+        .await;
+    let offered = models.prompt(1).pop().unwrap().1;
+    assert!(
+        offered.contains("job 1, cut after") && !offered.contains(CHECK),
+        "{offered}"
+    );
+    assert_eq!(room.owed_jobs(), 0);
+    serving.stop().await;
+}
+
+#[tokio::test]
+async fn denying_only_the_reminder_leaves_its_job_for_an_authorized_turn() {
+    let directory = cut_build(ReportIn::Reminder, &format!("{BUILD} &")).await;
+    let denied = ResponseEnvelope::invocation(
+        record_result(InvocationOutcome::Denied, Some("not granted")),
+        vec![],
+        vec![],
+        vec![],
+    );
+    let models = ModelScript::new([answer("checked")]);
+    let mut room = open_with(
+        directory,
+        Arc::new(Arc::clone(&models)),
+        vec![(crate::wake::DELIVER_WAKE_CAPABILITY, denied)],
+    );
+    let serving = room.serve().await;
+    room.posted_once_and_settled(&["checked"]).await;
+    let offered = models.prompt(0).pop().unwrap().1;
+    assert!(
+        offered.contains("job 1, cut after") && !offered.contains(CHECK),
+        "{offered}"
+    );
+    assert_eq!(room.owed_jobs(), 0);
+    assert!(wakes::stored_wakes(&room.store).is_empty());
+    serving.stop().await;
 }

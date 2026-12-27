@@ -331,6 +331,10 @@ impl FakeSlack {
             Some(reply) => reply,
             None => {
                 self.unparked("model", "").await;
+                if let Some(Refusal::Once(error)) = self.chats.lock().refused.remove(&("model", ""))
+                {
+                    return answered(401, &json!({"error": {"message": error}}));
+                }
                 answer(&format!("answer {turn}"))
             }
         };

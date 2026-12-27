@@ -342,6 +342,7 @@ impl Folder {
                 .resumed()
                 .map(|resumed| Arc::clone(&resumed.file)),
             tracking: message.tracking.clone(),
+            endings: Mutex::new("session.endings", Endings::default()),
             jobs: Mutex::new("turn.jobs", Vec::new()),
             state: Mutex::new("running.file", State::Waiting(None, Vec::new())),
         })
@@ -640,6 +641,7 @@ pub(crate) struct TurnFile {
     resumes: Option<Arc<CutFile>>,
     tracking: Tracking,
     state: Mutex<State>,
+    pub(super) endings: Mutex<Endings>,
     jobs: Mutex<Vec<Arc<crate::jobs::JobFile>>>,
 }
 
@@ -653,12 +655,31 @@ impl Default for TurnFile {
             resumes: None,
             tracking: Tracking::default(),
             state: Mutex::new("running.file", State::Ended),
+            endings: Mutex::new("session.endings", Endings::default()),
             jobs: Mutex::new("turn.jobs", Vec::new()),
         }
     }
 }
 
 impl TurnFile {
+    pub(crate) fn repeats_timeout(&self) -> bool {
+        self.endings.lock().repeats_failure()
+    }
+
+    pub(crate) async fn timeout_posted(self: &Arc<Self>, said: Option<String>) {
+        let missed: Vec<_> = self.endings.lock().files().cloned().collect();
+        if !missed.is_empty() {
+            let turn = Arc::clone(self);
+            in_file(move || {
+                for file in missed {
+                    file.mark_failure_posted();
+                }
+                turn.over(true, said);
+            })
+            .await;
+        }
+    }
+
     pub(crate) fn told_jobs(&self, files: &[Arc<crate::jobs::JobFile>]) {
         if files.is_empty() {
             return;

@@ -1279,3 +1279,53 @@ async fn saving_an_answer_after_a_kill_retires_the_jobs_that_turn_read() {
         second.stop().await;
     }
 }
+
+#[tokio::test]
+async fn a_failed_resumption_keeps_the_message_and_file_that_joined_its_job_report() {
+    dekopon_test_support::supply_worker();
+    let mut world = World::new().await;
+    world.config["routes"][0]["steering"] = json!("boundary");
+    let request = said(DIRECT, None, ASKER, "file the release notes");
+    let first = world.begin(End::Kill).await;
+    world.see(|chats| {
+        chats
+            .scripted
+            .push_back(script_call("{ echo started; sleep 60; } & sleep 60"))
+    });
+    world.say(&request);
+    world
+        .until("the background job started", |world| {
+            world.written().contains("Printed")
+        })
+        .await;
+    world.settled().await;
+    first.end().await;
+    let mut added = said(DIRECT, Some(ts(&request)), ASKER, "and tag it 1.2");
+    added["files"] = json!([{"id":"F0123", "name":"tags.txt", "mimetype":"text/plain", "size":9,
+        "url_private_download":"https://files.slack.com/files-pri/tags.txt"}]);
+    world.post(&added);
+    world.see(|chats| {
+        chats.parked.insert(("model", ""));
+        chats.refused.insert(("model", ""), Refusal::Once("login"));
+    });
+    let second = world.start().await;
+    world.caught_up(1).await;
+    world
+        .until("the resumed request reached the model", |world| {
+            world.asked().len() == 2
+        })
+        .await;
+    world.see(|chats| chats.parked.clear());
+    world.answers(2).await;
+    in_order(
+        &world.shown(),
+        &[GO_ON, "job 1, cut after", "and tag it 1.2", "tags.txt"],
+    );
+    second.stop().await;
+    let third = world.start().await;
+    world.answers(3).await;
+    let shown = world.shown();
+    in_order(&shown, &["and tag it 1.2", "tags.txt", "job 1, cut after"]);
+    assert_eq!(shown.matches("and tag it 1.2").count(), 1);
+    third.stop().await;
+}

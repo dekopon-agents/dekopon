@@ -20,7 +20,7 @@ fn refusal(retry: Retry) -> Refusal {
     }
 }
 
-fn refused(retry: Retry) -> Result<AssistantTurn, InferenceError> {
+pub(super) fn refused(retry: Retry) -> Result<AssistantTurn, InferenceError> {
     Err(InferenceError::OverBudget(refusal(retry)))
 }
 
@@ -441,14 +441,18 @@ async fn a_reminder_waits_out_a_real_budget_that_refills() {
 type Offered = (InboundMessage, Option<crate::wake::DeliveryTicket>);
 
 async fn run_together(room: &Room, offered: Vec<Offered>) {
+    run_on(room, offered, journal_route()).await;
+}
+
+async fn run_on(room: &Room, offered: Vec<Offered>, route: crate::routes::BoundRoute) {
     let turns = offered.into_iter().map(|(message, ticket)| {
         crate::session::run_session_resolving(
             Arc::clone(&room.runner),
-            journal_route(),
+            route.clone(),
             message,
             Arc::clone(&room.chat) as Arc<dyn ChatDriver>,
             (String::new(), None, ticket),
-            |_, _| Some((journal_route(), String::new())),
+            |_, route| Some((route.clone(), String::new())),
         )
     });
     tokio::time::timeout(
@@ -642,4 +646,37 @@ async fn a_wait_shorter_than_the_delay_after_a_failed_offer_ends_when_the_budget
         let due = store.take_due(SystemTime::now() + wait).unwrap();
         assert_eq!(due.fired.len() + due.jobs.len(), count);
     }
+}
+
+#[tokio::test]
+async fn a_route_timeout_covers_the_job_that_joined_the_request() {
+    let (mut room, models) =
+        room_with([Err(InferenceError::DeadlineExceeded), Ok(answer("checked"))]);
+    let model = InterruptibleModel::new([]);
+    let previous = std::mem::replace(
+        &mut Arc::get_mut(&mut room.runner).unwrap().models,
+        Arc::new(ModelCache::new(Arc::new(Arc::clone(&model)))),
+    );
+    let mut offered = end_jobs(&room, &["make build"]).await;
+    offered.insert(0, (wakes::slack_message("hello"), None));
+    let mut route = journal_route();
+    route.max_duration = Some(Duration::from_secs(2));
+    tokio::join!(run_on(&room, offered, route), async {
+        model.wait_until_entered().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::time::resume();
+    });
+    assert!(model.prompt(0).last().unwrap().1.contains("make build"));
+    assert_eq!(room.chat.posted(), [crate::session::WALL_CLOCK_REPLY]);
+    Arc::get_mut(&mut room.runner).unwrap().models = previous;
+    for _ in 0..2 {
+        tokio::time::sleep(SOON * 2).await;
+        run_together(&room, due_jobs(&room.store)).await;
+    }
+    assert_eq!(models.requests(), 2);
+    assert_eq!(
+        room.chat.posted(),
+        [crate::session::WALL_CLOCK_REPLY, "checked"]
+    );
 }

@@ -289,6 +289,14 @@ impl Wake {
         }
     }
 
+    fn cut_jobs(&self) -> Option<&[JobId]> {
+        let pending = &self.pending.as_ref()?.delivery;
+        match pending.owed {
+            Owed::Turn => pending.cut.as_deref(),
+            Owed::Post(_) | Owed::Finding(_) => None,
+        }
+    }
+
     fn is_digest(&self) -> bool {
         self.run_as.is_some()
             && match &self.kind {
@@ -944,6 +952,20 @@ struct EndedJob {
 }
 
 impl EndedJob {
+    fn paired_with(&self, anchor: &Anchor, ids: &[JobId]) -> bool {
+        !self.withdrawn()
+            && self.owes == Owed::Turn
+            && self
+                .report
+                .anchor()
+                .is_some_and(|job| anchor.same_thread(job))
+            && self
+                .report
+                .files()
+                .iter()
+                .any(|file| ids.contains(&file.id))
+    }
+
     fn id(&self) -> JobId {
         self.report.id()
     }
@@ -1141,13 +1163,7 @@ impl WakeStore {
         state
             .wakes
             .iter()
-            .filter_map(|wake| {
-                let pending = &wake.pending.as_ref()?.delivery;
-                if pending.owed != Owed::Turn {
-                    return None;
-                }
-                Some((wake.id, pending.cut.as_ref()?))
-            })
+            .filter_map(|wake| Some((wake.id, wake.cut_jobs()?)))
             .flat_map(|(wake, ids)| ids.iter().map(move |id| (*id, wake)))
             .collect()
     }
@@ -1156,20 +1172,10 @@ impl WakeStore {
         let mut state = self.state.lock();
         let State { jobs, wakes, .. } = &mut *state;
         let wake = wakes.iter().find(|wake| wake.id == id)?;
-        let pending = &wake.pending.as_ref()?.delivery;
-        if pending.owed != Owed::Turn {
-            return None;
-        }
-        let ids = pending.cut.as_ref()?;
-        let job = jobs.iter_mut().find(|job| {
-            !job.withdrawn()
-                && job.owes == Owed::Turn
-                && job
-                    .report
-                    .anchor()
-                    .is_some_and(|anchor| wake.anchor.same_thread(anchor))
-                && job.report.files().iter().any(|file| ids.contains(&file.id))
-        });
+        let ids = wake.cut_jobs()?;
+        let job = jobs
+            .iter_mut()
+            .find(|job| job.paired_with(&wake.anchor, ids));
         let notice = job.map(|job| {
             if let JobReport::Finished(report) = &mut job.report {
                 report.next_report();
@@ -1555,8 +1561,18 @@ impl WakeStore {
         )?;
         let wake = removed.ok_or(WakeRefusal::NotFound)?;
         // Only after the save, so a cancel that failed leaves the turn in line.
-        Ok(match wake.pending.map(|pending| pending.turn.cancel()) {
-            None | Some(TurnState::Waiting | TurnState::Cancelled) => CancelledWake::BeforeItsTurn,
+        let state = wake.pending.as_ref().map(|pending| pending.turn.cancel());
+        Ok(match state {
+            None | Some(TurnState::Waiting | TurnState::Cancelled) => {
+                if let Some(ids) = wake.cut_jobs() {
+                    for job in &mut self.state.lock().jobs {
+                        if job.paired_with(&wake.anchor, ids) {
+                            job.offer = Offer::At(SystemTime::now());
+                        }
+                    }
+                }
+                CancelledWake::BeforeItsTurn
+            }
             Some(TurnState::Started) => match wake.anchor.subject().principal_kind() {
                 PrincipalKind::Person => CancelledWake::DuringAPersonsTurn,
                 PrincipalKind::Space | PrincipalKind::Repository | PrincipalKind::Service => {
