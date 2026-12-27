@@ -4539,8 +4539,24 @@ fn provider_failure_detail(
                 &message,
             ))
         }
-        BrokerHostError::Timeout { .. } => answered_writes(http_calls)
-            .map(|writes| ProviderFailureDetail::new(public_host_error(error), &writes)),
+        BrokerHostError::Timeout { .. } => {
+            let pending = http_calls
+                .last()
+                .filter(|call| call.status.is_none())
+                .and_then(write_target)
+                .map(|write| format!(
+                    "The {write} got no answer in time, so it may have gone through. Check before trying again."
+                ));
+            let message = match (pending, answered_writes(http_calls)) {
+                (Some(pending), Some(answered)) => format!("{pending} {answered}"),
+                (Some(message), None) | (None, Some(message)) => message,
+                (None, None) => return None,
+            };
+            Some(ProviderFailureDetail::new(
+                public_host_error(error),
+                &message,
+            ))
+        }
         BrokerHostError::Storage { .. } => error.workspace_failure_detail(),
         BrokerHostError::ProviderFailure { stderr, .. } => {
             Some(ProviderFailureDetail::new("provider-exit", stderr))
@@ -4592,17 +4608,22 @@ fn provider_failure_detail(
     }
 }
 
+fn write_target(call: &HttpCallEvidence) -> Option<String> {
+    if matches!(call.method.as_str(), "GET" | "HEAD") {
+        return None;
+    }
+    let host = call
+        .authority
+        .strip_suffix(":443")
+        .unwrap_or(&call.authority);
+    Some(format!("{} to {host}", call.method))
+}
+
 fn answered_writes(http_calls: &[HttpCallEvidence]) -> Option<String> {
     let writes = http_calls
         .iter()
-        .filter(|call| call.status.is_some() && !matches!(call.method.as_str(), "GET" | "HEAD"))
-        .map(|call| {
-            let host = call
-                .authority
-                .strip_suffix(":443")
-                .unwrap_or(&call.authority);
-            format!("{} to {host}", call.method)
-        })
+        .filter(|call| call.status.is_some())
+        .filter_map(write_target)
         .collect::<Vec<_>>();
     match writes.as_slice() {
         [] => None,
