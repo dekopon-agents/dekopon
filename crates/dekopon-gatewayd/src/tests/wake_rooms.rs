@@ -395,6 +395,51 @@ async fn a_refused_wake_leaves_nothing_in_the_shared_history_and_a_refused_post_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_refused_job_notice_leaves_nothing_in_the_shared_history_and_a_refused_post_stays() {
+    let no_grants = || {
+        let who = Some("bob".parse().unwrap());
+        ResponseEnvelope::chat_capabilities(Vec::new(), Vec::new(), BTreeMap::new(), who)
+    };
+    for (chat, denied, asks) in SHARED.into_iter().flat_map(|chat| {
+        [(true, false), (true, true), (false, false), (false, true)]
+            .map(|(denied, asks)| (chat, denied, asks))
+    }) {
+        let refusal = || match denied {
+            true => follow_dispatch::denied(),
+            false => no_grants(),
+        };
+        let broker = vec![refusal(), refusal(), mapped("alice", "cli-probe.upper")];
+        let room = Room::answered(chat, broker, [says("Fine.")]).await;
+        room.follows();
+        room.says("u2", 2, "The release is r-7313.").await;
+        let job = dekopon_process::JobId::new(1);
+        let notice = if asks {
+            room.anchor().question_inbound(
+                dekopon_process::SubagentId::new(job, 1),
+                "is b-42 the build?".to_owned(),
+                None,
+                None,
+                CancelSignal::never(),
+            )
+        } else {
+            let text = "[gateway: job 1 finished, exit 0, after 1s]\necho b-42\nb-42";
+            room.anchor().job_inbound(job, text.to_owned(), None)
+        };
+        room.run(notice, None).await;
+        room.says("u1", 3, "What did I miss?").await;
+        room.stands(
+            0,
+            &[
+                ("r-7313", 1),
+                ("b-42", 0),
+                ("gateway: job", 0),
+                ("your subagent", 0),
+            ],
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_renewed_subscription_learns_that_its_channel_is_private() {
     let turns = [says("It failed."), says("Did it.")];
     let mut room = Room::new(Chat::PrivateThread, ["alice", "bob"], turns).await;
