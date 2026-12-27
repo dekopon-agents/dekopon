@@ -436,7 +436,11 @@ fn groups_compile_non_capturing() {
         assert_eq!(regex.captures_len(), 1);
         let original = crate::builtins::text::extended_pattern("awk", &source, false).unwrap();
         let input = "ab".repeat(400) + &"a".repeat(400);
-        assert_eq!(regex.find_at(&input, 0), original.find_at(&input, 0));
+        let budget = Budget::start(Limits::default());
+        assert_eq!(
+            regex.find_at(&input, 0, &budget).unwrap(),
+            original.find_at(&input, 0, &budget).unwrap()
+        );
     }
     for source in ["[(]", "[^(]", "[])(]", "[[:alpha:](]", r"\(", r"[\](]"] {
         assert_eq!(lex::rewrite_regex(source).unwrap(), source);

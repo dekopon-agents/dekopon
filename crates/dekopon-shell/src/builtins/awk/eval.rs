@@ -429,7 +429,7 @@ impl<'a> Engine<'a> {
             }
         };
         self.budget.check_deadline()?;
-        Ok(regex.find_at(text, at))
+        Ok(regex.find_at(text, at, self.budget)?)
     }
     fn pattern(&mut self, expression: &Expr) -> Result<Pattern, AwkError> {
         match &expression.kind {

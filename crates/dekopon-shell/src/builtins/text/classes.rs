@@ -2,11 +2,13 @@ use crate::builtins::awk::Bracket;
 
 // In GNU C.UTF-8 nonbreaking spaces are graphic and only ASCII digits belong to [:digit:].
 const SPACE: &str = r"[\t-\r\pZ--\xA0\u2007\u202F]";
-const WORD: &str = r"[\p{Alphabetic}\p{Nd}_]";
+pub(super) const WORD: &str = r"[\p{Alphabetic}\p{Nd}_]";
+
+const ALPHA: &str = r"[\p{Alphabetic}\p{Nd}--0-9]";
 
 pub(super) const NAMED: &[(&str, &str)] = &[
     ("alnum", r"[\p{Alphabetic}\p{Nd}]"),
-    ("alpha", r"[\p{Alphabetic}\p{Nd}--0-9]"),
+    ("alpha", ALPHA),
     ("blank", r"[\t\p{Zs}--\xA0\u2007\u202F]"),
     ("cntrl", r"[\p{Cc}\p{Zl}\p{Zp}]"),
     ("digit", "[0-9]"),
@@ -32,7 +34,7 @@ fn push(output: &mut String, class: &str, negated: bool) {
     }
 }
 
-pub(super) fn translate(pattern: &str) -> String {
+pub(super) fn translate(pattern: &str, ignore_case: bool) -> String {
     let mut output = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     let mut bracket = Bracket::Outside;
@@ -41,6 +43,7 @@ pub(super) fn translate(pattern: &str) -> String {
             && let Some(escape) = chars.next()
         {
             match escape {
+                'd' | 'D' => push(&mut output, "[0-9]", escape == 'D'),
                 'w' | 'W' => push(&mut output, WORD, escape == 'W'),
                 's' | 'S' => push(&mut output, SPACE, escape == 'S'),
                 _ => {
@@ -60,6 +63,7 @@ pub(super) fn translate(pattern: &str) -> String {
         {
             let positive = name.strip_prefix('^').unwrap_or(name);
             if let Some(class) = match positive {
+                "lower" | "upper" if ignore_case => Some(ALPHA),
                 "word" => Some(WORD),
                 _ => NAMED
                     .iter()
