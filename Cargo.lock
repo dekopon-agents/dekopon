@@ -1867,6 +1867,7 @@ dependencies = [
  "jaq-std",
  "parking_lot 0.13.0",
  "regex-bites",
+ "regex-syntax",
  "rustix",
  "serde",
  "serde_json",

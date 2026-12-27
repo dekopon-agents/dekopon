@@ -1,13 +1,13 @@
 use std::ops::Range;
 
-use regex_bites::{Regex, RegexBuilder};
-
-use crate::builtins::CommandFailure;
+use crate::{builtins::CommandFailure, limits::Budget};
 use basic::{Basic, Plain, Refusal};
+use dekopon_process::LimitExceeded;
 
 pub(crate) mod basic;
 #[cfg(test)]
 mod basic_tests;
+mod classes;
 pub(crate) mod cut;
 pub(crate) mod extra;
 #[cfg(test)]
@@ -16,6 +16,7 @@ pub(crate) mod grep;
 pub(crate) mod lines;
 pub(crate) mod sed;
 pub(crate) mod stream;
+mod unicode;
 
 const EXTENDED_PATTERN_MAX_BYTES: usize = 1024;
 
@@ -45,10 +46,9 @@ pub(crate) fn check_extended_length(command: &str, pattern: &str) -> Result<(), 
 pub(crate) fn basic_pattern(
     command: &str,
     pattern: &str,
-    ignore_case: bool,
     used_bytes: &mut usize,
 ) -> Result<Basic, CommandFailure> {
-    let basic = basic::translate(pattern, ignore_case, *used_bytes)
+    let basic = basic::translate(pattern, *used_bytes)
         .map_err(|refusal| refused(command, pattern, refusal))?;
     if basic.plain.is_none() {
         *used_bytes += pattern.len();
@@ -73,9 +73,7 @@ pub(crate) fn basic_regex(
     if pattern.len() > EXTENDED_PATTERN_MAX_BYTES {
         return Err(refused(command, pattern, Refusal::TooLong));
     }
-    build(extended, ignore_case).map_err(|error| {
-        CommandFailure::usage(format!("{command}: `{pattern}` did not compile: {error}"))
-    })
+    build(extended, ignore_case, || format!("{command}: `{pattern}`"))
 }
 
 const MAX_LIST_ENTRIES: usize = 65_536;
@@ -102,19 +100,76 @@ pub(crate) fn build_extended(
     pattern: &str,
     ignore_case: bool,
 ) -> Result<Regex, CommandFailure> {
-    build(compiled, ignore_case).map_err(|error| {
-        CommandFailure::usage(format!(
-            "{command}: -E pattern {pattern:?} did not compile: {error}"
-        ))
+    build(compiled, ignore_case, || {
+        format!("{command}: -E pattern {pattern:?}")
     })
 }
 
-fn build(compiled: &str, ignore_case: bool) -> Result<Regex, regex_bites::Error> {
-    RegexBuilder::new(compiled)
-        .case_insensitive(ignore_case)
+#[derive(Clone, Debug)]
+pub(crate) enum Regex {
+    Scalar(regex_bites::Regex),
+    Unicode(std::sync::Arc<unicode::Program>),
+}
+
+impl Regex {
+    pub(crate) fn captures_len(&self) -> usize {
+        match self {
+            Self::Scalar(regex) => regex.captures_len(),
+            Self::Unicode(regex) => regex.captures_len(),
+        }
+    }
+
+    pub(crate) fn find_at(
+        &self,
+        text: &str,
+        at: usize,
+        budget: &Budget,
+    ) -> Result<Option<Range<usize>>, LimitExceeded> {
+        match self {
+            Self::Scalar(regex) => Ok(regex.find_at(text, at).map(|found| found.range())),
+            Self::Unicode(regex) => regex.find_at(text, at, budget),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_match(&self, text: &str) -> bool {
+        self.find_at(text, 0, &Budget::start(Default::default()))
+            .unwrap()
+            .is_some()
+    }
+}
+
+fn build(
+    compiled: &str,
+    ignore_case: bool,
+    label: impl Fn() -> String,
+) -> Result<Regex, CommandFailure> {
+    let failure = |error: &dyn std::error::Error| {
+        CommandFailure::usage(format!(
+            "{} did not compile: {}",
+            label(),
+            dekopon_core::error_chain(error)
+        ))
+    };
+    // Check the source grammar and depth before introducing nested Unicode classes.
+    let scalar = regex_bites::RegexBuilder::new(compiled)
         .size_limit(EXTENDED_PATTERN_SIZE_LIMIT)
         .nest_limit(EXTENDED_PATTERN_NEST_LIMIT)
         .build()
+        .map_err(|error| failure(&error))?;
+    if !ignore_case
+        && !compiled.contains('\\')
+        && !compiled.contains("[:")
+        && compiled
+            .split("(?")
+            .skip(1)
+            .all(|flags| flags.starts_with(':') || flags.starts_with("s)"))
+    {
+        return Ok(Regex::Scalar(scalar));
+    }
+    unicode::Program::compile(compiled, ignore_case, scalar.captures_len())
+        .map(|program| Regex::Unicode(program.into()))
+        .map_err(|error| failure(&error))
 }
 
 #[derive(Clone, Debug)]
@@ -143,7 +198,7 @@ impl Pattern {
         ignore_case: bool,
         used_bytes: &mut usize,
     ) -> Result<Self, CommandFailure> {
-        let Basic { extended, plain } = basic_pattern(command, pattern, ignore_case, used_bytes)?;
+        let Basic { extended, plain } = basic_pattern(command, pattern, used_bytes)?;
         match plain {
             Some(plain) => Ok(Self::plain(plain, ignore_case)),
             None => basic_regex(command, pattern, &extended, ignore_case).map(Self::Regex),
@@ -176,12 +231,10 @@ impl Pattern {
         &self,
         line: &str,
         from: usize,
-        budget: &crate::limits::Budget,
-    ) -> Result<Option<Range<usize>>, dekopon_process::LimitExceeded> {
+        budget: &Budget,
+    ) -> Result<Option<Range<usize>>, LimitExceeded> {
         let (needle, anchored_start, anchored_end, ignore_case) = match self {
-            Self::Regex(regex) => {
-                return Ok(regex.find_at(line, from).map(|found| found.range()));
-            }
+            Self::Regex(regex) => return regex.find_at(line, from, budget),
             Self::Literal {
                 needle,
                 anchored_start,
@@ -232,9 +285,15 @@ impl Pattern {
         Ok(None)
     }
 
-    pub(crate) fn matches(&self, line: &str) -> bool {
+    #[cfg(test)]
+    fn matches(&self, line: &str) -> bool {
+        self.is_match(line, &Budget::start(Default::default()))
+            .unwrap()
+    }
+
+    fn is_match(&self, line: &str, budget: &Budget) -> Result<bool, LimitExceeded> {
         let (needle, anchored_start, anchored_end, ignore_case) = match self {
-            Self::Regex(regex) => return regex.is_match(line),
+            Self::Regex(regex) => return Ok(regex.find_at(line, 0, budget)?.is_some()),
             Self::Literal {
                 needle,
                 anchored_start,
@@ -244,12 +303,12 @@ impl Pattern {
         };
         let folded = ignore_case.then(|| folded_chars(line).collect::<String>());
         let candidate = folded.as_deref().unwrap_or(line);
-        match (anchored_start, anchored_end) {
+        Ok(match (anchored_start, anchored_end) {
             (true, true) => candidate == needle,
             (true, false) => candidate.starts_with(needle),
             (false, true) => candidate.ends_with(needle),
             (false, false) => candidate.contains(needle),
-        }
+        })
     }
 }
 
@@ -345,6 +404,121 @@ mod tests {
     }
 
     #[test]
+    fn basic_and_extended_classes_agree_with_gnu_in_a_utf8_locale() {
+        for (source, inside, outside) in [
+            ("[[:alpha:]]", "éЖ日", "1_"),
+            ("[[:alnum:]]", "éЖ日1", "_—"),
+            ("[[:lower:]]", "éж", "ÉЖ日"),
+            ("[[:upper:]]", "ÉЖ", "éж日"),
+            ("[[:space:]]", "\u{2028}\u{3000}", "\u{85}\u{a0}"),
+            ("[[:blank:]]", "\t\u{3000}", "\u{2028}\u{a0}"),
+            ("[[:cntrl:]]", "\u{85}\u{2028}", "\u{3000}é"),
+            ("[[:graph:]]", "日🙂\u{a0}", "\u{3000}\u{85}"),
+            ("[[:print:]]", "日🙂\u{3000}", "\u{2028}\u{85}"),
+            ("[[:punct:]]", "—🙂\u{301}", "日\u{3000}"),
+            (r"\w", "éЖ日_", "—\u{301}"),
+            (r"\W", "—\u{301}", "éЖ日_"),
+            (r"\s", "\u{2028}\u{3000}", "\u{85}\u{a0}"),
+            (r"\S", "\u{85}\u{a0}", "\u{2028}\u{3000}"),
+        ] {
+            for pattern in [compile(source, false), compile_extended(source, false)] {
+                for c in inside.chars().chain(outside.chars()) {
+                    assert_eq!(
+                        pattern.matches(&c.to_string()),
+                        inside.contains(c),
+                        "{source} on {c:?}"
+                    );
+                }
+            }
+        }
+        assert!(compile_extended(r"^\\w[[:alpha:][:digit:]]+$", false).matches(r"\wé9"));
+        assert!(compile_extended(r"(?i)école|x", false).matches("ÉCOLE"));
+    }
+
+    #[test]
+    fn repeated_unicode_classes_fit_the_pattern_budget() {
+        for (source, input) in [
+            (r"^[[:alpha:]]{4}$", "café"),
+            (r"\w{4,}", "Núñez"),
+            (r"\w{5}", "Núñez"),
+            (r"\b\w{4,8}\b", "Núñez"),
+            (r"[[:alpha:]]{4,}", "abcd"),
+            (
+                r"[[:alnum:]._%+-]+@[[:alnum:].-]+\.[[:alpha:]]{2,}",
+                "a.b@example.org",
+            ),
+            (r"^\w+ \w+ \w+ \w+$", "é Ж 日 café"),
+            (r".{0,100}\bfailed\b.{0,100}", "日 failed é"),
+            (r#""[^"]{1,200}"\s*"#, "\"Ж\" "),
+        ] {
+            let pattern = compile_extended(source, false);
+            let budget = super::Budget::start(Default::default());
+            assert_eq!(
+                pattern.first_match(input, 0, &budget).unwrap(),
+                Some(0..input.len()),
+                "{source}"
+            );
+        }
+        for source in [".{0,80}error.{0,80}", ".{0,80}(error|fail|timeout).{0,80}"] {
+            assert!(compile_extended(source, true).matches("é ERROR 日"));
+        }
+        assert!(compile(r".\{0,80\}error.\{0,80\}", true).matches("é ERROR 日"));
+    }
+
+    #[test]
+    fn only_distinct_unicode_ranges_consume_space_again() {
+        let repeated = r"\w{100}";
+        assert!(compile_extended(repeated, false).matches(&"日".repeat(100)));
+        let distinct = ('\u{1f600}'..='\u{1f61f}')
+            .map(|c| format!(r"[\w{c}]"))
+            .collect::<String>();
+        assert!(matches!(
+            super::unicode::Program::compile(&distinct, false, 1),
+            Err(super::unicode::Error::Size)
+        ));
+    }
+
+    #[test]
+    fn ignoring_case_includes_uncased_letters_before_negation() {
+        for name in ["upper", "lower"] {
+            for parse in [compile, compile_extended] {
+                assert!(parse(&format!("^[[:{name}:]]*$"), true).matches("東京Parisالقاهرة"));
+                assert!(!parse(&format!("[^[:{name}:]]"), true).matches("東京Parisالقاهرة"));
+                assert!(parse(&format!("[^[:{name}:]]"), true).matches("1"));
+            }
+        }
+    }
+
+    #[test]
+    fn word_assertions_and_classes_agree_around_join_controls() {
+        for parse in [compile, compile_extended] {
+            for source in [r"\bمی\b\W\bروم\b", r"\<می\>\W\<روم\>", r"\bم\Bی\b"] {
+                assert!(parse(source, false).matches("می\u{200c}روم"), "{source}");
+            }
+            assert!(!parse(r"می\B", false).matches("می\u{200c}روم"));
+        }
+    }
+
+    #[test]
+    fn only_source_nesting_counts_towards_the_limit() {
+        for atom in [r"\w", "[[:digit:]]"] {
+            let source = format!("{}{atom}{}", "(".repeat(15), ")".repeat(15));
+            assert!(compile_extended(&source, false).matches("1"));
+        }
+    }
+
+    #[test]
+    fn extended_digits_and_bracket_syntax_do_not_depend_on_case_folding() {
+        for fold in [false, true] {
+            assert!(!compile_extended(r"\d+", fold).matches("۱۲۱"));
+            assert!(compile_extended(r"\D+", fold).matches("۱۲۱"));
+            for source in [r"[a&&b]", r"[a-z--b]+\s", r"[a~~b]\w"] {
+                assert!(Pattern::extended("grep", source, fold).is_err(), "{source}");
+            }
+        }
+    }
+
+    #[test]
     fn an_uncompilable_extended_pattern_reports_the_engine_error_by_name() {
         let failure =
             Pattern::extended("grep", "a(", false).expect_err("an unclosed group is refused");
@@ -376,5 +550,18 @@ mod tests {
         let deep = format!("{}a{}", "(".repeat(64), ")".repeat(64));
         let failure = Pattern::extended("grep", &deep, false).expect_err("too deep");
         assert!(format!("{failure:?}").contains("nesting"), "{failure:?}");
+
+        for pattern in [
+            r"\w{1000000}".to_owned(),
+            format!(r"{}\w{}", "(".repeat(17), ")".repeat(17)),
+        ] {
+            assert!(matches!(
+                Pattern::extended("grep", &pattern, false),
+                Err(crate::builtins::CommandFailure::Status {
+                    status: dekopon_process::ExitCode::SYNTAX,
+                    ..
+                })
+            ));
+        }
     }
 }

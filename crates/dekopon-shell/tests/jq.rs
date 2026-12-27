@@ -616,6 +616,12 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
             Exactly("1e+20"),
         ),
         (
+            "regex classes and case-insensitive matching are ASCII-only",
+            r#"jq -nc '"É" | [test("[[:alpha:]]"), test("\\w"), test("é";"i")]'"#,
+            0,
+            Exactly("[false,false,false]"),
+        ),
+        (
             "debug and stderr print nothing extra",
             "jq -n '1 | debug | stderr'",
             0,

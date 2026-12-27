@@ -462,6 +462,7 @@ pub(super) fn rewrite_regex(source: &str) -> Result<String, Refusal> {
                         }
                         c
                     }
+                    Escape::Kept('y') if bracket == Bracket::Outside => 'b',
                     Escape::Kept(c) => c,
                 };
                 output.push(c);

@@ -21,15 +21,6 @@
     ]
   },
   {
-    "reason": "The built-in character class recognizes only ASCII letters.",
-    "cases": [
-      {"texts": ["accent", "cjk", "cyrillic", "sharp-s"], "places": ["grep-letter"], "status": 1, "output": ""},
-      {"texts": ["accent", "cjk", "cyrillic", "sharp-s"], "places": ["sed-letter"], "status": 0, "output": "\n"},
-      {"texts": ["accent", "cjk", "cyrillic", "sharp-s"], "places": ["awk-letter"], "status": 0, "output": ""},
-      {"texts": ["dotted-i"], "places": ["grep-letter", "sed-letter"], "status": 0, "output": "i\n"}
-    ]
-  },
-  {
     "reason": "The built-in jq word class excludes letters and combining marks outside ASCII.",
     "cases": [
       {"texts": ["accent", "cjk", "cyrillic", "sharp-s"], "places": ["jq-word"], "status": 0, "output": "[]\n"},

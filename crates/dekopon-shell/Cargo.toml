@@ -31,6 +31,7 @@ jaq-core.workspace = true
 jaq-json.workspace = true
 jaq-std.workspace = true
 regex-bites.workspace = true
+regex-syntax.workspace = true
 rustix.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true

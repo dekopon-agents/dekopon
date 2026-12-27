@@ -6,8 +6,8 @@ use std::{
 
 use super::parse::{Binary, Expr, ExprKind, Function, Phase, Stmt, StmtKind, Unary};
 use super::{AwkError, Compiled, RunError, RuntimeError, RuntimeKind, compile_regex};
+use crate::builtins::text::Regex;
 use crate::{builtins::CommandFailure, limits::Budget};
-use regex_bites::Regex;
 
 #[derive(Clone, Debug)]
 pub(super) struct Text(Arc<String>);
@@ -429,7 +429,7 @@ impl<'a> Engine<'a> {
             }
         };
         self.budget.check_deadline()?;
-        Ok(regex.find_at(text, at).map(|found| found.range()))
+        Ok(regex.find_at(text, at, self.budget)?)
     }
     fn pattern(&mut self, expression: &Expr) -> Result<Pattern, AwkError> {
         match &expression.kind {
