@@ -133,6 +133,33 @@ async fn one_chats_refused_answer_holds_back_new_messages_everywhere_and_edits_n
 }
 
 #[tokio::test]
+async fn a_refused_agent_post_reports_only_its_share_of_another_calls_pause() {
+    let api = ScriptedSlack::start(|method, nth| match (method, nth) {
+        (POST, 1) => Reply::Throttled,
+        (POST, 2) => Reply::Refused("not_in_channel"),
+        _ => Reply::Taken,
+    });
+    let driver = slack(&api.base).driver();
+    post_card(&driver, "d0123abc").await.expect_err("throttled");
+    pass(PAUSE - Duration::from_secs(2)).await;
+    let tool = reply_attachments::act(
+        &driver,
+        owned_slack_message("post", false),
+        &[("post", json!({"text": "update"}))],
+        InvocationOutcome::Succeeded,
+    )
+    .await;
+    assert_eq!(
+        tool.lines().collect::<Vec<_>>(),
+        [
+            "Slack refused the post (not_in_channel)",
+            "Slack delayed this post by 2 seconds. One longer message gets there sooner than several.",
+            "[exit code: 1]",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn waiting_out_anothers_pause_leaves_a_message_the_try_after_its_own_refusal() {
     for waiting in [Message::Answer, Message::Question] {
         let slack_api = ScriptedSlack::start(|method, nth| match (method, nth) {
