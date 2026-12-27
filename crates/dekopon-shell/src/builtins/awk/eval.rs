@@ -396,8 +396,8 @@ impl<'a> Engine<'a> {
             .cache
             .iter()
             .position(|(key, _)| key.as_str() == source.as_str())
+            && let Some(entry) = self.cache.remove(index)
         {
-            let entry = self.cache.remove(index).expect("cache position exists");
             self.cache.push_back(entry);
         } else {
             if self.cache.len() == 16 {
@@ -406,9 +406,10 @@ impl<'a> Engine<'a> {
             self.budget.check_deadline()?;
             let regex = compile_regex(source.as_str()).map_err(|error| match error {
                 AwkError::Refused(refusal) => self.error(RuntimeKind::Refused(refusal)),
-                other @ (AwkError::Syntax { .. } | AwkError::Runtime(_) | AwkError::Limit(_)) => {
-                    other
-                }
+                other @ (AwkError::Syntax { .. }
+                | AwkError::Runtime(_)
+                | AwkError::NumberCapacity
+                | AwkError::Limit(_)) => other,
             })?;
             self.cache.push_back((source.clone(), regex));
         }
@@ -856,7 +857,7 @@ impl Engine<'_> {
                 column,
                 expected,
             }),
-            other @ (AwkError::Runtime(_) | AwkError::Limit(_)) => other,
+            other @ (AwkError::Runtime(_) | AwkError::NumberCapacity | AwkError::Limit(_)) => other,
         }
     }
     fn printf(

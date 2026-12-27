@@ -65,10 +65,10 @@ impl Default for Retention {
 }
 
 fn default_age() -> NonZeroU64 {
-    NonZeroU64::new(7 * 24 * 60 * 60 * 1000).expect("positive retention age")
+    NonZeroU64::new(7 * 24 * 60 * 60 * 1000).unwrap_or(NonZeroU64::MIN)
 }
 fn default_agent_bytes() -> NonZeroU64 {
-    NonZeroU64::new(64 * 1024 * 1024).expect("positive agent ceiling")
+    NonZeroU64::new(64 * 1024 * 1024).unwrap_or(NonZeroU64::MIN)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -93,7 +93,7 @@ fn default_concurrency() -> NonZeroUsize {
     NonZeroUsize::MIN
 }
 fn default_queue() -> NonZeroUsize {
-    NonZeroUsize::new(64).expect("positive summary queue")
+    NonZeroUsize::new(64).unwrap_or(NonZeroUsize::MIN)
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -202,7 +202,7 @@ fn default_parts() -> Vec<NonZeroU32> {
         .collect()
 }
 fn default_max_input_bytes() -> NonZeroU32 {
-    NonZeroU32::new(128 * 1024).expect("positive summary input")
+    NonZeroU32::new(128 * 1024).unwrap_or(NonZeroU32::MIN)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -454,7 +454,7 @@ pub fn resolve_knobs(inputs: &KnobInputs<'_>) -> Result<MemoryKnobs, PolicyProbl
         .capture
         .or_else(|| agent.and_then(|agent| agent.capture))
         .map_or(
-            NonZeroU32::new(DEFAULT_CAPTURE_MAX_ITEM_BYTES).expect("positive capture cap"),
+            NonZeroU32::new(DEFAULT_CAPTURE_MAX_ITEM_BYTES).unwrap_or(NonZeroU32::MIN),
             |capture| capture.max_item_bytes,
         );
     let selection = match inputs

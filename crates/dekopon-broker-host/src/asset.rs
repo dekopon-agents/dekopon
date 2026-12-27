@@ -750,9 +750,7 @@ impl wit::HostWriter for StoreState {
         let next = spool.len().saturating_add(bytes.len() as u64);
         let stored_limit = match writer.encoding {
             wit::Encoding::Identity => MAX_ASSET_BYTES,
-            wit::Encoding::Base64 => {
-                base64::encoded_len(MAX_ASSET_BYTES).expect("bounded asset length")
-            }
+            wit::Encoding::Base64 => base64::encoded_len(MAX_ASSET_BYTES)?,
         };
         if next > stored_limit {
             return Ok(writer.refuse(

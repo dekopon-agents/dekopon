@@ -33,6 +33,15 @@ pub struct FileStat {
 }
 
 impl StorageHandle {
+    pub(super) fn vfs_entry(
+        &mut self,
+        token: &str,
+    ) -> Result<&mut crate::handle::FileEntry, StorageHostError> {
+        self.entries
+            .get_mut(token)
+            .ok_or(StorageHostError::corrupt("handle-entry"))
+    }
+
     pub fn vfs_open(&mut self, name: &str, options: OpenOptions) -> Result<u64, StorageHostError> {
         self.require_vfs()?;
         self.note_call()?;
@@ -64,7 +73,7 @@ impl StorageHandle {
                 let identity = self.allocate_file_identity()?;
                 let planned = self.reserve_candidate(&[(&token, Some(0))])?;
                 self.write_direct(&token, Some(&[]), planned)?;
-                let entry = self.entries.get_mut(&token).expect("resolved entry");
+                let entry = self.vfs_entry(&token)?;
                 entry.present(0);
                 entry.identity = identity;
             }
@@ -109,10 +118,7 @@ impl StorageHandle {
         {
             let planned = self.reserve_candidate(&[(&state.token, None)])?;
             self.write_direct(&state.token, None, planned)?;
-            self.entries
-                .get_mut(&state.token)
-                .ok_or(StorageHostError::corrupt("handle-entry"))?
-                .absent();
+            self.vfs_entry(&state.token)?.absent();
             self.pending_delete.remove(&state.token);
         }
         Ok(())
@@ -196,10 +202,7 @@ impl StorageHandle {
         } else {
             self.write_range(&state.token, offset, bytes, planned)?;
         }
-        self.entries
-            .get_mut(&state.token)
-            .expect("open entry")
-            .present(resulting_length);
+        self.vfs_entry(&state.token)?.present(resulting_length);
         Ok(())
     }
 
@@ -236,10 +239,7 @@ impl StorageHandle {
         self.charge_write(growth)?;
         let planned = self.reserve_candidate(&[(&state.token, Some(size))])?;
         self.truncate_direct(&state.token, size, planned)?;
-        self.entries
-            .get_mut(&state.token)
-            .expect("open entry")
-            .present(size);
+        self.vfs_entry(&state.token)?.present(size);
         Ok(())
     }
 
@@ -277,10 +277,7 @@ impl StorageHandle {
         }
         let planned = self.reserve_candidate(&[(&token, None)])?;
         self.write_direct(&token, None, planned)?;
-        self.entries
-            .get_mut(&token)
-            .expect("resolved entry")
-            .absent();
+        self.vfs_entry(&token)?.absent();
         Ok(())
     }
 
@@ -320,11 +317,8 @@ impl StorageHandle {
             &to_token,
         );
         self.after_mutation(renamed, planned)?;
-        self.entries
-            .get_mut(&from_token)
-            .expect("renamed source")
-            .absent();
-        let target = self.entries.get_mut(&to_token).expect("renamed target");
+        self.vfs_entry(&from_token)?.absent();
+        let target = self.vfs_entry(&to_token)?;
         target.present(length);
         target.identity = identity;
         Ok(())

@@ -561,12 +561,7 @@ impl Directory {
     pub(crate) fn unique_temporary_name(&self) -> Result<String, StorageHostError> {
         for _ in 0..16 {
             let bytes = random_bytes(16)?;
-            let mut name = String::from("tmp-");
-            for byte in bytes {
-                use std::fmt::Write as _;
-                write!(&mut name, "{byte:02x}")
-                    .expect("writing a hexadecimal byte to String cannot fail");
-            }
+            let name = format!("tmp-{}", crate::key::hex(&bytes));
             if !self.exists(&name)? {
                 return Ok(name);
             }

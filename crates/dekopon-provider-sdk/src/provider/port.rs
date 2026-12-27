@@ -111,88 +111,67 @@ pub fn with_port<R>(port: impl Port + 'static, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+pub(super) fn require() -> Result<(), super::SdkFailure> {
+    CURRENT
+        .with_borrow(Option::is_some)
+        .then_some(())
+        .ok_or(super::SdkFailure::NativePortRequired)
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "native grants check the port before synchronous dispatch and nested with_port calls restore it"
+)]
+fn call<R>(work: impl FnOnce(&mut dyn Port) -> R) -> R {
+    CURRENT.with_borrow_mut(|port| work(port.as_deref_mut().expect("native port granted")))
+}
+
 pub(crate) fn now_unix_millis() -> u64 {
-    CURRENT.with(|current| {
-        current
-            .borrow_mut()
-            .as_mut()
-            .expect("native call requires an installed Port")
-            .now_unix_millis()
-    })
+    call(|port| port.now_unix_millis())
 }
 
 pub(crate) fn now_nanos() -> u64 {
-    CURRENT.with(|current| {
-        current
-            .borrow_mut()
-            .as_mut()
-            .expect("native call requires an installed Port")
-            .now_nanos()
-    })
+    call(|port| port.now_nanos())
 }
 
 pub(crate) fn fill_random(out: &mut [u8]) {
-    CURRENT.with(|current| {
-        current
-            .borrow_mut()
-            .as_mut()
-            .expect("native call requires an installed Port")
-            .fill_random(out)
-    })
+    call(|port| port.fill_random(out))
 }
 
 pub(crate) fn settings() -> Option<String> {
+    call(|port| port.settings())
+}
+
+fn http<R>(
+    work: impl FnOnce(&mut dyn Port) -> Result<R, crate::http::HttpError>,
+) -> Result<R, crate::http::HttpError> {
     CURRENT.with(|current| {
-        current
-            .borrow_mut()
-            .as_mut()
-            .expect("native call requires an installed Port")
-            .settings()
+        let mut port = current.borrow_mut();
+        work(port.as_deref_mut().ok_or_else(|| crate::http::HttpError {
+            code: crate::http::HttpErrorCode::Denied,
+            message: "install a native Port with with_port before making an HTTP request".into(),
+        })?)
     })
 }
 
 pub(crate) fn send(
     request: crate::http::Request,
 ) -> Result<crate::http::Response, crate::http::HttpError> {
-    CURRENT.with(|current| {
-        current
-            .borrow_mut()
-            .as_mut()
-            .expect("native call requires an installed Port")
-            .send(request)
-    })
+    http(|port| port.send(request))
 }
 
 pub(crate) fn stream(
     request: crate::http::StreamedRequest<'_>,
 ) -> Result<crate::http::StreamedResponse, crate::http::HttpError> {
-    CURRENT.with(|current| {
-        current
-            .borrow_mut()
-            .as_mut()
-            .expect("native call requires an installed Port")
-            .stream(request)
-    })
+    http(|port| port.stream(request))
 }
 
 pub(crate) fn spawn(script: &str, stdin: NativeChildStdin) -> NativeChild {
-    CURRENT.with(|current| {
-        current
-            .borrow_mut()
-            .as_mut()
-            .expect("native call requires an installed Port")
-            .spawn(script, stdin)
-    })
+    call(|port| port.spawn(script, stdin))
 }
 
 pub(crate) fn declare_work(phase: crate::stop::WorkPhase, capability: &str, input_json: &str) {
-    CURRENT.with(|current| {
-        current
-            .borrow_mut()
-            .as_mut()
-            .expect("native call requires an installed Port")
-            .declare_work(phase, capability, input_json)
-    })
+    call(|port| port.declare_work(phase, capability, input_json))
 }
 
 #[cfg(feature = "native-test")]
@@ -213,14 +192,18 @@ pub(crate) mod workspace {
         EntryStat, Expect, Listing, Op, PoolUsage, StageFrom, StorageError,
     };
 
-    fn call<R>(work: impl FnOnce(&mut dyn NativeWorkspace) -> R) -> R {
+    fn call<R>(
+        work: impl FnOnce(&mut dyn NativeWorkspace) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
         CURRENT.with(|current| {
+            let mut port = current.borrow_mut();
             work(
-                current
-                    .borrow_mut()
-                    .as_mut()
+                port.as_mut()
                     .and_then(|port| port.workspace())
-                    .expect("native workspace call requires a Port with a workspace"),
+                    .ok_or_else(|| StorageError {
+                        path: String::new(),
+                        failure: crate::storage::workspace::Failure::PermissionDenied,
+                    })?,
             )
         })
     }
@@ -290,7 +273,7 @@ pub(crate) mod workspace {
             call(|host| host.commit(self.0, expect))
         }
         pub(crate) fn discard(&self) {
-            call(|host| host.discard(self.0));
+            release(|host| host.discard(self.0));
         }
     }
 
@@ -329,7 +312,11 @@ pub(crate) mod workspace {
         call(|host| host.rename(from, to))
     }
     pub(crate) fn usage() -> PoolUsage {
-        call(|host| host.usage())
+        #[expect(
+            clippy::expect_used,
+            reason = "Storage<Workspace> is granted only inside with_port after checking that the host provides a workspace"
+        )]
+        call(|host| Ok(host.usage())).expect("granted native workspace")
     }
 }
 
@@ -363,6 +350,32 @@ mod tests {
             unreachable!()
         }
     }
+    #[test]
+    fn native_requests_without_a_host_are_denied() {
+        use crate::http::{HttpErrorCode, Request, StreamedRequest};
+        let uri = "https://example.invalid/";
+        assert_eq!(
+            send(Request::new("GET", uri).unwrap()).unwrap_err().code,
+            HttpErrorCode::Denied
+        );
+        assert_eq!(
+            stream(StreamedRequest::new("GET", uri).unwrap())
+                .unwrap_err()
+                .code,
+            HttpErrorCode::Denied
+        );
+        assert!(matches!(
+            workspace::stat("file").unwrap_err().failure,
+            crate::storage::workspace::Failure::PermissionDenied
+        ));
+        with_port(Fake(1), || {
+            assert!(matches!(
+                workspace::stat("file").unwrap_err().failure,
+                crate::storage::workspace::Failure::PermissionDenied
+            ))
+        });
+    }
+
     #[test]
     fn a_native_port_without_spawn_refuses_the_child() {
         let error = std::panic::catch_unwind(|| {

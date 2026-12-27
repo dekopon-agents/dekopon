@@ -220,6 +220,8 @@ pub enum SdkFailure {
     UnknownCapability,
     InvalidInput,
     InvalidSettings,
+    #[cfg(not(target_arch = "wasm32"))]
+    NativePortRequired,
     ComponentHarnessRequired,
     SerializationFailed,
 }
@@ -230,6 +232,10 @@ impl fmt::Display for SdkFailure {
             Self::UnknownCapability => "the provider has no such capability",
             Self::InvalidInput => "the input does not match the capability's input schema",
             Self::InvalidSettings => "the provider settings do not match their schema",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NativePortRequired => {
+                "install a native Port with with_port before invoking this capability"
+            }
             Self::ComponentHarnessRequired => {
                 "this capability needs the component harness (Harness<P>)"
             }
@@ -244,6 +250,8 @@ impl Failure for SdkFailure {
             Self::UnknownCapability => Code::UNKNOWN_CAPABILITY,
             Self::InvalidInput => Code::INVALID_INPUT,
             Self::InvalidSettings => Code::INVALID_SETTINGS,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NativePortRequired => Code::new("native-port-required"),
             Self::ComponentHarnessRequired => Code::COMPONENT_HARNESS_REQUIRED,
             Self::SerializationFailed => Code::SERIALIZATION_FAILED,
         }

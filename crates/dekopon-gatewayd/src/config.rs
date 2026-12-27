@@ -3231,8 +3231,8 @@ fn resolve_with_service(
         }
     };
 
-    match (frame, socket_path, telemetry) {
-        (Some(frame), Some(socket_path), Some(telemetry)) if problems.is_empty() => {
+    match (frame, socket_path, telemetry, memory_settings) {
+        (Some(frame), Some(socket_path), Some(telemetry), Ok(memory)) if problems.is_empty() => {
             Ok(ResolvedConfig {
                 service,
                 fauxlack_socket,
@@ -3260,7 +3260,7 @@ fn resolve_with_service(
                 sessions: config.sessions,
                 journal,
                 assets,
-                memory: memory_settings.expect("memory settings validated before resolution"),
+                memory,
                 wakes,
                 durable,
                 shutdown_grace,

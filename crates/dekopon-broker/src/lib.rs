@@ -395,7 +395,7 @@ impl ConstraintCatalog {
         &self,
         registry: &BrokerProviderRegistry,
         maximum: usize,
-    ) -> Result<(), BrokerBuildError> {
+    ) -> Result<RetentionPolicies, BrokerBuildError> {
         if self.sets.len() > maximum {
             return Err(BrokerBuildError::TooManyConstraintSets {
                 count: self.sets.len(),
@@ -403,7 +403,7 @@ impl ConstraintCatalog {
             });
         }
         self.validate_storage_namespaces()?;
-        self.retention_policies()?;
+        let retention = self.retention_policies()?;
         for (capability_id, set) in &self.sets {
             validate_set_constraints(set)?;
             registry
@@ -417,7 +417,7 @@ impl ConstraintCatalog {
                 })?;
             validate_trusted_metadata(capability_id, set, provider, capability)?;
         }
-        Ok(())
+        Ok(retention)
     }
 
     fn retention_policies(&self) -> Result<RetentionPolicies, BrokerBuildError> {
@@ -1453,6 +1453,7 @@ pub(crate) enum AuditEvent {
 
 #[derive(Debug)]
 pub struct Broker {
+    retention: RetentionPolicies,
     registry: BrokerProviderRegistry,
     policy: Arc<PolicyEngine>,
     policy_digest: String,
@@ -1549,7 +1550,7 @@ impl Broker {
                 warnings.push(StartupWarning::UnroutedConstraintSet { capability });
             }
         }
-        constraints.validate(&registry, limits.max_constraint_sets)?;
+        let retention = constraints.validate(&registry, limits.max_constraint_sets)?;
         for capability in constraints.sets.keys() {
             if !policy.names_in_a_permit(capability) {
                 warnings.push(StartupWarning::UnreachableCapability {
@@ -1582,6 +1583,7 @@ impl Broker {
         Ok((
             Self {
                 registry,
+                retention,
                 policy_digest: policy.digest().to_owned(),
                 policy: Arc::new(policy),
                 constraints,
@@ -1619,9 +1621,7 @@ impl Broker {
 
     #[must_use]
     pub fn storage_retention_policies(&self) -> RetentionPolicies {
-        self.constraints
-            .retention_policies()
-            .expect("validated storage retention policy")
+        self.retention.clone()
     }
 
     #[must_use]
@@ -2224,18 +2224,15 @@ impl Broker {
     ) -> Vec<AvailableCapability> {
         let mut capabilities = authorized
             .iter()
-            .map(|(capability_id, set)| {
-                let (_, manifest_capability) = self
-                    .registry
-                    .capability(capability_id)
-                    .expect("constraint validation proves every capability route");
+            .filter_map(|(capability_id, set)| {
+                let (_, manifest_capability) = self.registry.capability(capability_id)?;
                 let mut capability = manifest_capability.clone();
                 capability.effect = set.effect;
                 capability.risk = set.risk;
-                AvailableCapability {
+                Some(AvailableCapability {
                     provider: set.provider.clone(),
                     capability,
-                }
+                })
             })
             .collect::<Vec<_>>();
         capabilities.sort_by(|left, right| left.capability.id.cmp(&right.capability.id));

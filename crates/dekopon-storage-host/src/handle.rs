@@ -550,6 +550,19 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_vfs_entry_reports_handle_corruption() {
+        let (_temporary, host) = probe_host(StorageLimits::default());
+        let mut invocation = vfs_transaction(&host, "missing");
+        assert!(matches!(
+            invocation.vfs_entry("missing"),
+            Err(StorageHostError::Corrupt {
+                scope: "handle-entry",
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn writes_are_visible_before_finalization_and_survive_abort() {
         let (_temporary, host) = probe_host(StorageLimits::default());
         let mut invocation = vfs_transaction(&host, "direct-write");

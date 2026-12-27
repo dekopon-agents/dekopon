@@ -168,8 +168,12 @@ pub fn conformance<P: Provider>(component: impl AsRef<Path>) -> Result<(), Confo
     let imports = decoded_imports(&bytes)?;
     check_imports(<P::Capabilities as Capabilities<P>>::IMPORTS, imports)?;
     let native = provider::manifest::<P>()?;
-    let registry =
-        super::typed::cached_registry::<P>(path.canonicalize()?, BrokerHostLimits::default())?;
+    let runtime = super::typed::runtime()?;
+    let registry = super::typed::cached_registry::<P>(
+        runtime,
+        path.canonicalize()?,
+        BrokerHostLimits::default(),
+    )?;
     let real = registry
         .manifests()
         .next()
@@ -205,8 +209,7 @@ pub fn conformance<P: Provider>(component: impl AsRef<Path>) -> Result<(), Confo
             (&["--definitely-invalid-option".to_owned()][..], false),
         ] {
             let native_outcome = provider::command::<P>(argv, false);
-            let real_outcome =
-                super::typed::runtime().block_on(registry.run_command(word, argv, false))?;
+            let real_outcome = runtime.block_on(registry.run_command(word, argv, false))?;
             if !rendered(&native_outcome, help) || !rendered(&real_outcome, help) {
                 return Err(ConformanceError::HelpUsage {
                     word: word.to_owned(),

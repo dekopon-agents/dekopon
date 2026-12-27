@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 #![allow(

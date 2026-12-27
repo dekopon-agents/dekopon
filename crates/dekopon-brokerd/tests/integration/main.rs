@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(
     clippy::disallowed_methods,
     reason = "tests spawn, join and build runtimes freely; production sites carry their own expectation"

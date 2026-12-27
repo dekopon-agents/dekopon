@@ -53,6 +53,10 @@ impl TestWorkspace {
         access: StorageAccess,
         handle: Handle,
     ) -> Result<TestWorkspaceSession, BrokerHostError> {
+        #[expect(
+            clippy::expect_used,
+            reason = "both fixture IDs are short ASCII words joined by one hyphen"
+        )]
         let request = StorageGrantRequest::new(
             "native-workspace"
                 .parse()

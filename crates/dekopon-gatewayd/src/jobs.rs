@@ -568,6 +568,10 @@ impl Jobs {
         self.ended_jobs.as_ref()
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the only consumer is serve, which consumes the gateway and takes this receiver once"
+    )]
     pub(crate) fn take_arrivals(&self) -> dekopon_concurrency::Receiver<Arrived> {
         self.notice_receiver
             .lock()

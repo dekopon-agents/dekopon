@@ -53,15 +53,7 @@ pub(crate) fn hashed_bytes() -> u64 {
     HASHED_BYTES.with(std::cell::Cell::get)
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(char::from(DIGITS[(byte >> 4) as usize]));
-        output.push(char::from(DIGITS[(byte & 0x0f) as usize]));
-    }
-    output
-}
+pub(crate) use dekopon_core::hex;
 
 pub(crate) fn random_bytes(length: usize) -> Result<Vec<u8>, StorageHostError> {
     let mut bytes = vec![0_u8; length];
