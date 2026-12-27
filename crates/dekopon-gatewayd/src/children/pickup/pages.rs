@@ -90,9 +90,10 @@ impl Histories {
     ) -> Result<String, PageError> {
         let view = query.view()?;
         let now = Instant::now();
-        let mut records = self.records.lock();
+        let mut store = self.store.lock();
+        let records = &mut store.records;
         records.retain(|_, record| {
-            record.fresh(now) && (!record.owned(parent) || record.owner == *current)
+            record.fresh(now) && (!record.owned(parent) || record.owner.as_ref() == current)
         });
         let mut owned: Vec<_> = records
             .values()
@@ -113,7 +114,8 @@ impl Histories {
             }
             ids.push(id.0);
             match &record.phase {
-                Phase::Live { number, .. } => {
+                Phase::Live { run, .. } => {
+                    let number = run.number;
                     sequence.push_str(&format!("{id}.{number}.live\n"));
                     body.push_str(&format!(
                         "{id} run {number} · {} · running\n",
@@ -126,7 +128,7 @@ impl Histories {
                 }
             }
         }
-        drop(records);
+        drop(store);
         if sequence.is_empty() {
             if query.id.is_some() {
                 return Err(PageError::Unavailable);

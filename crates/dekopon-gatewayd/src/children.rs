@@ -1186,6 +1186,56 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn terminal_tool_rejection_keeps_the_last_result_for_pickup() {
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        fixture.broker.messaging.store(true, Ordering::Release);
+        let invalid = || crate::tests::tool_call("bad", "missing", json!({}));
+        let model = crate::tests::ModelScript::new([
+            crate::tests::script_call("echo settled"),
+            invalid(),
+            invalid(),
+            invalid(),
+            crate::tests::answer("finished"),
+        ]);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
+        let result = fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("review"))
+            .await;
+        assert!(matches!(result, Err(ChildRefusal::Failed(_))), "{result:?}");
+        let next = follow_up(&fixture, &parent);
+        assert_eq!(
+            fixture
+                .children
+                .run(parent, "local-qwen", next)
+                .await
+                .unwrap(),
+            "finished"
+        );
+        let prompts = model.prompts.lock();
+        let results: Vec<_> = prompts[4]
+            .iter()
+            .filter_map(|m| match m {
+                ModelMessage::ToolResults { content, .. } => Some(content),
+                ModelMessage::System { .. }
+                | ModelMessage::User { .. }
+                | ModelMessage::Assistant { .. }
+                | ModelMessage::Journal { .. } => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0], "settled\n[exit code: 0]");
+        assert_eq!(results[1], results[3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn pickup_refuses_a_history_that_only_fits_if_the_assistant_is_truncated() {
         let mut fixture = Fixture::new(false, Vec::new(), 1).await;
         let mut call = crate::tests::script_call("echo settled");
@@ -1219,8 +1269,17 @@ pub(crate) mod tests {
         ]);
         Arc::get_mut(&mut fixture.children).unwrap().models =
             Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &crate::jobs::tests::asked(SUBJECT)
+                .0
+                .claim(dekopon_broker_protocol::Trigger::Job),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
         let result = fixture
-            .writer(Duration::from_secs(60), task("review"))
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("review"))
             .await;
         assert!(
             matches!(
@@ -1234,6 +1293,35 @@ pub(crate) mod tests {
         );
         assert!(crate::tests::tool_message(&model, 1).ends_with("done\n[exit code: 0]"));
         assert_eq!(fixture.broker.runs().len(), 1);
+        crate::jobs::tests::assert_helper_delivery(&fixture, &parent).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deadline_during_a_call_preserves_job_delivery_without_pickup() {
+        let fixture = Fixture::new(true, Vec::new(), 2).await;
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &crate::jobs::tests::asked(SUBJECT)
+                .0
+                .claim(dekopon_broker_protocol::Trigger::Job),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
+        let config = Arc::clone(&parent.origin.routes.models["local-qwen"]);
+        let ticket = fixture.owner.reserve(&fixture.threads).ok().unwrap();
+        let running = Subagent::start("local-qwen", std::time::Instant::now() + WAIT, WAIT);
+        let (answer, ()) = tokio::join!(
+            fixture
+                .children
+                .child(&parent, config, task("[probe]"), ticket, &running),
+            async {
+                fixture.broker.held().await;
+                running.child.expire();
+            }
+        );
+        assert!(matches!(answer, Err(ChildRefusal::Cancelled)), "{answer:?}");
+        assert_eq!(fixture.live.histories.retained.load(Ordering::Relaxed), 0);
+        crate::jobs::tests::assert_helper_delivery(&fixture, &parent).await;
     }
 
     #[test]

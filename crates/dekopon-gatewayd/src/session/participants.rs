@@ -655,6 +655,10 @@ fn with_jobs(
     handle: Handle,
 ) -> BrokerLeg {
     if let Some(anchor) = Anchor::for_job(message, &inputs.route) {
+        let calls = inputs.turn_calls.clone().map(|mut calls| {
+            calls.recheck(&leg);
+            (calls, inputs.route.clone())
+        });
         leg = leg.with_job_control(Arc::new(
             JobContext::for_turn(
                 Arc::clone(&inputs.jobs),
@@ -675,12 +679,7 @@ fn with_jobs(
                 inputs.thread_asset_import.clone(),
             )
             .with_participant(Some(handle.0))
-            .with_calls(
-                inputs
-                    .turn_calls
-                    .clone()
-                    .map(|calls| (calls, inputs.route.clone())),
-            ),
+            .with_calls(calls),
         ));
     }
     leg

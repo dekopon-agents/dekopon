@@ -336,6 +336,7 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq)]
     enum Arrives {
+        BeforeStop,
         DuringAScript,
         DuringAModelCall,
     }
@@ -370,7 +371,13 @@ mod tests {
         ) -> Result<AssistantTurn, InferenceError> {
             self.requests.lock().push(messages.to_vec());
             if messages.len() == 1 {
-                return Ok(crate::tests::script_call("cat a.txt"));
+                let mut batch = crate::tests::script_call("cat a.txt");
+                if self.arrives == Arrives::BeforeStop {
+                    let mut next = crate::tests::script_call("cat b.txt").tool_calls.remove(0);
+                    next.id = "second".into();
+                    batch.tool_calls.push(next);
+                }
+                return Ok(batch);
             }
             if !self.out_of_time.load(Ordering::Relaxed) {
                 self.correct();
@@ -382,8 +389,11 @@ mod tests {
 
     impl ScriptRuntime for Corrected {
         fn run_script(&self, _: &str, _: Option<&str>) -> ScriptOutcome {
-            if self.arrives == Arrives::DuringAScript {
+            if self.arrives != Arrives::DuringAModelCall {
                 self.correct();
+                if self.arrives == Arrives::BeforeStop {
+                    self.child.stop();
+                }
             }
             ScriptOutcome {
                 output: "a".to_owned(),
@@ -410,6 +420,68 @@ mod tests {
                 .load(Ordering::Relaxed)
                 .then_some(self.child.budget)
         }
+    }
+
+    #[test]
+    fn stopping_a_batch_keeps_the_result_the_unsent_call_and_unread_mail() {
+        let budget = Duration::from_secs(60);
+        let running = Subagent::start("reviewer", Instant::now() + budget, budget);
+        let scene = Corrected {
+            child: Arc::clone(&running.child),
+            arrives: Arrives::BeforeStop,
+            out_of_time: AtomicBool::new(false),
+            requests: Mutex::new("test.requests", Vec::new()),
+        };
+        let limits = PromptLimits {
+            max_steps: 8,
+            max_capability_calls: 8,
+        };
+        let mut checkpoint = None;
+        let inputs = SessionInputs::new("read the files", limits)
+            .with_steering(scene.child.as_ref())
+            .with_cancellation(&scene)
+            .with_checkpoint(&mut checkpoint);
+        assert!(matches!(
+            run_prompt_session(&scene, &scene, inputs, &[]).0,
+            Err(dekopon_agent::prompt::PromptError::Cancelled)
+        ));
+        let mut saved = checkpoint.unwrap();
+        let [
+            ..,
+            ModelMessage::ToolResults { content, .. },
+            ModelMessage::ToolResults {
+                tool_call_id,
+                content: skipped,
+            },
+        ] = saved.messages()
+        else {
+            panic!("missing batch result: {:?}", saved.messages())
+        };
+        assert_eq!(content, "a\n[exit code: 0]");
+        assert_eq!(tool_call_id.as_str(), "second");
+        assert_eq!(skipped, "[gateway: not dispatched before Stop]");
+        let (mail, _) = scene.child.unread();
+        assert_eq!(mail, ["read b.txt instead"]);
+        saved.append_unread(mail.into_iter().next().unwrap());
+        let mut checkpoint = Some(saved);
+        let next = Subagent::start("reviewer", Instant::now() + budget, budget);
+        let inputs = SessionInputs::new("finish", limits)
+            .with_steering(next.child.as_ref())
+            .with_cancellation(next.child.as_ref())
+            .with_checkpoint(&mut checkpoint);
+        run_prompt_session(&scene, &scene, inputs, &[]).0.unwrap();
+        let prompts = scene.requests.lock();
+        assert_eq!(prompts.len(), 2);
+        let seen: Vec<_> = prompts[1]
+            .iter()
+            .filter_map(ModelMessage::content)
+            .collect();
+        assert!(seen.ends_with(&[
+            "a\n[exit code: 0]",
+            "[gateway: not dispatched before Stop]",
+            "read b.txt instead",
+            "finish"
+        ]));
     }
 
     #[test]

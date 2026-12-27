@@ -596,21 +596,29 @@ impl HelperRequest {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct HelperRun {
     pub id: u64,
     pub number: usize,
+    pub unavailable: std::sync::OnceLock<String>,
 }
 
 impl std::fmt::Display for HelperRun {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "s{} run {}", self.id, self.number)
+        write!(f, "s{} run {}", self.id, self.number)?;
+        if let Some(reason) = self.unavailable.get() {
+            write!(
+                f,
+                " · cannot continue: {reason}. Check its work before starting again."
+            )?;
+        }
+        Ok(())
     }
 }
 
 #[derive(Clone, Default)]
 pub struct ScriptNotes {
-    pub helpers: Vec<HelperRun>,
+    pub helpers: Vec<Arc<HelperRun>>,
     pub private: Option<std::collections::BTreeSet<u64>>,
 }
 
@@ -1771,8 +1779,16 @@ where
         }
 
         let mut media = Vec::new();
+        let undispatched = |messages: &mut Vec<ModelMessage>, from: usize| {
+            messages.extend(turn.tool_calls[from..].iter().map(|call| {
+                ModelMessage::tool(
+                    call.id.clone(),
+                    "[gateway: not dispatched before Stop]".to_owned(),
+                )
+            }));
+        };
         for (position, call) in turn.tool_calls.iter().enumerate() {
-            check_cancelled(cancellation)?;
+            check_cancelled(cancellation).inspect_err(|_| undispatched(messages, position))?;
             if call.id.as_str().trim().is_empty() {
                 reject_empty_tool_call(model_turns, position + 1);
                 return Err(PromptError::EmptyToolCallId);
@@ -1875,7 +1891,8 @@ where
                         },
                         "agent.tool.script"
                     );
-                    check_cancelled(cancellation)?;
+                    check_cancelled(cancellation)
+                        .inspect_err(|_| undispatched(messages, position))?;
                     emit(
                         progress,
                         ProgressEvent::StepStarted {
@@ -1947,7 +1964,7 @@ where
                     record.script_interrupted();
                 }
                 messages.push(ModelMessage::tool(call.id.clone(), text));
-                stopped?;
+                stopped.inspect_err(|_| undispatched(messages, position + 1))?;
                 continue;
             } else {
                 use crate::memory_tools::Dispatched;
@@ -2343,8 +2360,8 @@ impl<'a> Rejections<'a> {
             );
             if answered {
                 record.exchange(call, &feedback, RecordedOutcome::Refused);
-                messages.push(ModelMessage::tool(call.id.clone(), feedback.clone()));
             }
+            messages.push(ModelMessage::tool(call.id.clone(), feedback.clone()));
         }
         if answered { Ok(()) } else { Err(*error) }
     }

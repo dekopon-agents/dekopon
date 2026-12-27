@@ -223,10 +223,25 @@ impl TurnCalls {
         }
     }
 
-    pub(crate) fn permits(&self, helpers: impl Iterator<Item = u64>) -> bool {
-        self.authority
-            .as_ref()
-            .is_some_and(|auth| self.live.histories.permits(auth, &self.routes, helpers))
+    pub(crate) fn recheck(&mut self, leg: &dekopon_agent::BrokerLeg) {
+        self.authority = crate::children::Authority::of(leg, self.invitation).map(Arc::new);
+        if let Some(claim) = leg.attestation() {
+            self.live
+                .histories
+                .recheck(claim, self.authority.as_deref());
+        }
+    }
+
+    pub(crate) fn permits(
+        &self,
+        helpers: &[Arc<dekopon_agent::prompt::HelperRun>],
+        private: impl Iterator<Item = u64>,
+    ) -> bool {
+        self.authority.as_ref().is_some_and(|auth| {
+            self.live
+                .histories
+                .permits(auth, &self.routes, helpers, private)
+        })
     }
 
     pub(crate) fn tally(&self) -> Arc<Tally> {
@@ -248,7 +263,14 @@ impl TurnCalls {
 
     pub(crate) fn freeze_for_job(&mut self, id: JobId) {
         self.caller = Caller::Job(id);
-        self.notes = Arc::new(Mutex::new("job.notes", Default::default()));
+        let private = self.notes.lock().private.clone();
+        self.notes = Arc::new(Mutex::new(
+            "job.notes",
+            dekopon_agent::prompt::ScriptNotes {
+                private,
+                ..Default::default()
+            },
+        ));
         if let Running::Turn(current) = &self.running {
             let model = Arc::clone(&current.borrow());
             self.running = Running::Selected(model);

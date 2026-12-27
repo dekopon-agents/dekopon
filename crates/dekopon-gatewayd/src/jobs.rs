@@ -263,13 +263,7 @@ impl Row {
             if notes.private.is_some() || !notes.helpers.is_empty() {
                 let reader = calls
                     .filter(|calls| {
-                        calls.permits(
-                            notes
-                                .helpers
-                                .iter()
-                                .map(|run| run.id)
-                                .chain(notes.private.iter().flatten().copied()),
-                        )
+                        calls.permits(&notes.helpers, notes.private.iter().flatten().copied())
                     })
                     .ok_or(JobRefusal::NotYours(self.id))?;
                 let mut report = reader.notes.lock();
@@ -792,9 +786,6 @@ impl Jobs {
                 assets: assets.unwrap_or_default(),
                 asset_errors: Vec::new(),
             });
-            if let Some(completion) = &run.completion {
-                completion.publish(&result);
-            }
             row.state = RowState::Finished {
                 result: Arc::clone(&result),
                 scope,
@@ -824,6 +815,9 @@ impl Jobs {
                 .map(|notes| notes.lock().clone())
                 .unwrap_or_default();
             let result = for_notice(result, notes.omission());
+            if let Some(completion) = &run.completion {
+                completion.publish(&result);
+            }
             (
                 result,
                 (waited, row.report.is_owed(), notes.helpers),
@@ -979,16 +973,19 @@ impl Jobs {
     ) -> Result<JobRead, JobRefusal> {
         let mut table = self.table.lock();
         let row = table.owned(owner, id)?;
-        row.report_helpers(calls)?;
         let script = row.recovered.map(|_| Arc::clone(&row.text));
         let (mut result, scope) = match &row.state {
             RowState::Running { progress, .. } => {
                 let progress = progress.clone();
                 drop(table);
-                return Ok(JobRead::Running(Box::new(progress.snapshot())));
+                // A job marks its notes before it prints a private page.
+                let output = progress.snapshot();
+                self.table.lock().owned(owner, id)?.report_helpers(calls)?;
+                return Ok(JobRead::Running(Box::new(output)));
             }
             RowState::Finished { result, scope, .. } => (Arc::clone(result), scope.clone()),
         };
+        row.report_helpers(calls)?;
         drop(table);
         if let Some(scope) = scope {
             let answer = Arc::make_mut(&mut result);
@@ -1669,7 +1666,7 @@ pub(crate) struct Admitted {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct JobNotice {
-    pub(crate) helpers: Vec<HelperRun>,
+    pub(crate) helpers: Vec<Arc<HelperRun>>,
     pub result: Arc<JobResult>,
     pub metadata: usize,
 }
@@ -1677,7 +1674,7 @@ pub(crate) struct JobNotice {
 impl JobNotice {
     pub(crate) fn permits(&self, calls: Option<&TurnCalls>) -> bool {
         self.helpers.is_empty()
-            || calls.is_some_and(|calls| calls.permits(self.helpers.iter().map(|run| run.id)))
+            || calls.is_some_and(|calls| calls.permits(&self.helpers, std::iter::empty()))
     }
 }
 
@@ -2464,7 +2461,7 @@ impl JobControl for JobContext {
         let mut table = self.jobs.table.lock();
         let ended = Instant::now();
         let id = table.allocate()?;
-        table.insert(
+        let row = table.insert(
             (id, text),
             (self.owner.clone(), self.turn_received_at),
             &self.anchor,
@@ -2475,6 +2472,12 @@ impl JobControl for JobContext {
                 ended,
             },
         );
+        if let Some((calls, _)) = &self.calls {
+            row.notes = Some(Arc::new(Mutex::new(
+                "job.notes",
+                calls.notes.lock().clone(),
+            )));
+        }
         table.trim_results();
         drop(table);
         record_finish(
@@ -2562,11 +2565,72 @@ pub(crate) mod tests {
 
     const WAIT: Duration = Duration::from_secs(10);
 
+    pub(crate) async fn assert_helper_delivery(fixture: &Fixture, parent: &ParentCall) {
+        let jobs = &fixture.children.jobs;
+        let mut notices = jobs.take_notices();
+        let (anchor, message) = asked(SUBJECT);
+        let owner = JobOwner::of(&message);
+        let leg = BrokerLeg::connect(fixture.children.client().unwrap(), parent.claim.clone())
+            .await
+            .unwrap();
+        let mut reader =
+            TurnCalls::new(Arc::clone(&fixture.live), Arc::clone(&parent.origin.routes));
+        reader.authority = crate::children::Authority::of(&leg, None).map(Arc::new);
+        let admitted = jobs
+            .admit(
+                (owner.clone(), Instant::now()),
+                anchor,
+                None,
+                "review &".into(),
+                parent.tree.shell_threads(),
+            )
+            .unwrap();
+        let id = admitted.run.id;
+        jobs.table.lock().owned(&owner, id).unwrap().notes = Some(Arc::clone(&parent.origin.notes));
+        admitted.run.finish_with_trace(
+            Ended::abandoned("other output"),
+            None,
+            tracing::Span::none(),
+        );
+        let notice = notices.try_recv().unwrap();
+        let MessageId::Job {
+            receipt: Some(receipt),
+            ..
+        } = notice.message_id
+        else {
+            panic!("missing job receipt");
+        };
+        assert!(notice.text.contains("other output"));
+        assert!(receipt.permits(Some(&reader)));
+        assert_eq!(
+            jobs.result_in(&owner, id, None, Some(&reader)),
+            Ok(JobRead::Finished(Arc::clone(&receipt.result)))
+        );
+        assert_eq!(
+            jobs.wait_in(&owner, &[id], &|| true, &Recording::None, Some(&reader)),
+            [Ok(JobWait::Exited(Arc::clone(&receipt.result)))]
+        );
+        fixture
+            .live
+            .histories
+            .forget(parent.claim.as_ref().unwrap());
+        assert!(!receipt.permits(Some(&reader)));
+        assert_eq!(
+            jobs.result_in(&owner, id, None, Some(&reader)),
+            Err(JobRefusal::NotYours(id))
+        );
+        assert_eq!(
+            jobs.wait_in(&owner, &[id], &|| true, &Recording::None, Some(&reader)),
+            [Err(JobRefusal::NotYours(id))]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queued_helper_notice_needs_the_same_person_and_current_access() {
         use crate::children::{Authority, tests::claim};
         let fixture = Fixture::new(false, Vec::new(), 2).await;
         let tree = fixture.tree(Duration::from_secs(60));
+        fixture.broker.messaging.store(true, Ordering::Release);
         let original = claim("writer", ChatTransportKind::Local, direct("second"), None);
         let turn = fixture.register(&original, &tree);
         let parent = fixture.call(&turn);
@@ -2603,8 +2667,19 @@ pub(crate) mod tests {
                 .unwrap();
         assert!(!notice.permits(Some(&reader(other).await)));
         fixture.broker.workspace.store(true, Ordering::Release);
-        assert!(!notice.permits(Some(&reader(original.clone()).await)));
-        fixture.live.histories.forget(&original);
+        let expanded = reader(original.clone()).await;
+        fixture
+            .live
+            .histories
+            .recheck(&original, expanded.authority.as_deref());
+        assert!(notice.permits(Some(&expanded)));
+        fixture.broker.messaging.store(false, Ordering::Release);
+        let reduced = reader(original.clone()).await;
+        assert!(!notice.permits(Some(&reduced)));
+        fixture
+            .live
+            .histories
+            .recheck(&original, reduced.authority.as_deref());
         assert!(!notice.permits(Some(&owner)));
     }
 
@@ -2815,8 +2890,9 @@ pub(crate) mod tests {
                 tracing::dispatcher::with_default(&dispatch, || {
                     tracing::info_span!("gateway.session").in_scope(|| {
                         let turn = IdSequence::for_session();
-                        let started =
-                            Interpreter::new(limits, threads).run("probe &", &Starter(context));
+                        let started = Interpreter::new(limits, threads)
+                            .with_tool_output(Arc::default())
+                            .run("probe &", &Starter(context));
                         assert_eq!(started.exit_code, ExitCode::SUCCESS);
                         turn
                     })
@@ -2984,6 +3060,31 @@ pub(crate) mod tests {
         let parent = job.parent(&attestation, &invocation);
         assert_eq!(parent.model.name(), "local-qwen");
         assert!(turn.unwrap().is_closed(), "the job still follows the turn");
+        job.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_output_is_snapshotted_before_its_privacy_check() {
+        let (job, scope) = Job::with_call().await;
+        let parent = job.fixture.live.parent(&scope).unwrap();
+        let strategy = parent.tree.tool_output.as_ref().unwrap();
+        let id = job.jobs.list(&job.owner)[0].id;
+        let before = Arc::strong_count(strategy);
+        let jobs = Arc::clone(&job.jobs);
+        let owner = job.owner.clone();
+        let read = {
+            let mut notes = parent.origin.notes.lock();
+            let read = tokio::task::spawn_blocking(move || jobs.result(&owner, id, None));
+            // An inline snapshot holds the output strategy until the read returns.
+            let until = Instant::now() + WAIT;
+            while Arc::strong_count(strategy) <= before && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(Arc::strong_count(strategy) > before);
+            notes.private = Some(BTreeSet::new());
+            read
+        };
+        assert_eq!(read.await.unwrap(), Err(JobRefusal::NotYours(id)));
         job.stop().await;
     }
 

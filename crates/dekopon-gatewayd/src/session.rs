@@ -3651,11 +3651,9 @@ impl HelperAccess {
                 return false;
             }
         };
-        let current = crate::children::Authority::of(&leg, self.calls.invitation);
-        if let Some(claim) = leg.attestation() {
-            self.calls.live.histories.recheck(claim, current.as_ref());
-        }
-        current.as_ref() == self.calls.authority.as_deref() && job.permits(Some(&self.calls))
+        let mut current = self.calls.clone();
+        current.recheck(&leg);
+        job.permits(Some(&current))
     }
 }
 
@@ -4537,13 +4535,7 @@ async fn session_turn(
     let mut turn_calls = turn_calls;
     if let Some(calls) = &mut turn_calls {
         calls.invitation = invitation.as_ref().map(|invitation| invitation.id);
-        calls.authority = crate::children::Authority::of(&leg, calls.invitation).map(Arc::new);
-        if let Some(claim) = leg.attestation() {
-            calls
-                .live
-                .histories
-                .recheck(claim, calls.authority.as_deref());
-        }
+        calls.recheck(&leg);
     }
     if let MessageId::Job {
         receipt: Some(job),

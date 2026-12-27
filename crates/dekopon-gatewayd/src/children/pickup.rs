@@ -12,7 +12,7 @@ use dekopon_agent::{
     BrokerLeg,
     arrival::{Arrival as _, Shown, Speaker},
     meta::EffectiveCapabilityView,
-    prompt::{HelperRequest, PromptError, PromptOutcome},
+    prompt::{HelperRequest, HelperRun, PromptError, PromptOutcome},
     receipt::{ReadReceipt, Sent},
 };
 use dekopon_broker_protocol::Attestation;
@@ -170,12 +170,31 @@ impl Authority {
         scope.trigger = dekopon_broker_protocol::Trigger::Message;
         scope.delivery = None;
         scope.participant = None;
+        scope.github = None;
         Some(Self {
             claim,
             principal: leg.participant()?.principal.clone(),
             rights: Rights::of(leg),
             invitation,
         })
+    }
+
+    fn still_allowed_by(&self, current: &Self) -> bool {
+        self.claim == current.claim
+            && self.principal == current.principal
+            && self.invitation == current.invitation
+            && self
+                .rights
+                .capabilities
+                .iter()
+                .all(|grant| current.rights.capabilities.contains(grant))
+            && self.rights.space.as_ref().is_none_or(|required| {
+                current
+                    .rights
+                    .space
+                    .as_ref()
+                    .is_some_and(|grants| required.iter().all(|grant| grants.contains(grant)))
+            })
     }
 
     fn same_chat(&self, claim: &Attestation) -> bool {
@@ -212,13 +231,13 @@ enum Phase {
     Live {
         child: Weak<Subagent>,
         answers: AnswerBy,
-        number: usize,
+        run: Arc<HelperRun>,
     },
     Ended(Box<Saved>),
 }
 
 struct Record {
-    owner: Authority,
+    owner: Arc<Authority>,
     parent: Option<HelperId>,
     spawn: Arc<Spawn>,
     phase: Phase,
@@ -249,15 +268,27 @@ impl Record {
 
 type Records = HashMap<HelperId, Record>;
 
+struct Delivery {
+    run: Weak<HelperRun>,
+    owner: Arc<Authority>,
+    model: Arc<crate::config::ModelConfig>,
+}
+
+#[derive(Default)]
+struct Store {
+    records: Records,
+    deliveries: HashMap<(HelperId, usize), Delivery>,
+}
+
 pub(crate) struct Histories {
-    records: Mutex<Records>,
+    store: Mutex<Store>,
     pub(crate) retained: Arc<AtomicUsize>,
 }
 
 impl Default for Histories {
     fn default() -> Self {
         Self {
-            records: Mutex::new("children.histories", HashMap::new()),
+            store: Mutex::new("children.histories", Store::default()),
             retained: Arc::default(),
         }
     }
@@ -282,13 +313,23 @@ impl Histories {
         &self,
         owner: &Authority,
         routes: &crate::routes::RoutingTable,
-        mut helpers: impl Iterator<Item = u64>,
+        helpers: &[Arc<HelperRun>],
+        mut private: impl Iterator<Item = u64>,
     ) -> bool {
-        let records = self.records.lock();
-        helpers.all(|id| {
-            records.get(&HelperId(id)).is_some_and(|record| {
+        let store = self.store.lock();
+        helpers.iter().all(|run| {
+            store
+                .deliveries
+                .get(&(HelperId(run.id), run.number))
+                .is_some_and(|delivery| {
+                    delivery.run.ptr_eq(&Arc::downgrade(run))
+                        && delivery.owner.still_allowed_by(owner)
+                        && routes.models.get(delivery.model.name()) == Some(&delivery.model)
+                })
+        }) && private.all(|id| {
+            store.records.get(&HelperId(id)).is_some_and(|record| {
                 record.parent.is_none()
-                    && record.owner == *owner
+                    && record.owner.as_ref() == owner
                     && record.same_model(routes)
                     && record.fresh(Instant::now())
             })
@@ -297,22 +338,32 @@ impl Histories {
 
     pub(crate) fn recheck(&self, claim: &Attestation, owner: Option<&Authority>) {
         let now = Instant::now();
-        self.records.lock().retain(|_, record| {
-            record.fresh(now)
-                && (!record.owner.same_chat(claim)
-                    || record.owner.claim.subjects != claim.subjects
-                    || owner == Some(&record.owner))
+        let unaffected =
+            |prior: &Authority| !prior.same_chat(claim) || prior.claim.subjects != claim.subjects;
+        let mut store = self.store.lock();
+        store.records.retain(|_, record| {
+            record.fresh(now) && (unaffected(&record.owner) || owner == Some(&record.owner))
+        });
+        store.deliveries.retain(|_, delivery| {
+            delivery.run.strong_count() > 0
+                && (unaffected(&delivery.owner)
+                    || owner.is_some_and(|current| delivery.owner.still_allowed_by(current)))
         });
     }
 
     pub(crate) fn forget(&self, claim: &Attestation) {
-        self.records
-            .lock()
+        let mut store = self.store.lock();
+        store
+            .records
             .retain(|_, record| !record.owner.same_chat(claim));
+        store
+            .deliveries
+            .retain(|_, delivery| !delivery.owner.same_chat(claim));
     }
 
     pub(crate) fn lookup(&self, id: HelperId, parent: &ParentCall) -> Option<Destination> {
-        let mut records = self.records.lock();
+        let mut store = self.store.lock();
+        let records = &mut store.records;
         records.retain(|_, record| record.fresh(Instant::now()));
         let record = records.get(&id).filter(|record| record.owned(parent))?;
         let spawn = Arc::clone(&record.spawn);
@@ -329,12 +380,13 @@ impl Histories {
         mut message: crate::session::FromParent,
         sent: Option<&Sent>,
     ) -> Result<usize, Refused> {
-        let mut records = self.records.lock();
+        let mut store = self.store.lock();
+        let records = &mut store.records;
         let record = records
             .get(&spawn.id)
             .filter(|r| Arc::ptr_eq(&r.spawn, spawn))
             .ok_or(Refused::Finished)?;
-        if &record.owner != current {
+        if record.owner.as_ref() != current {
             records.remove(&spawn.id);
             return Err(Refused::Finished);
         }
@@ -342,7 +394,7 @@ impl Histories {
             Phase::Live {
                 child,
                 answers,
-                number,
+                run,
             } => {
                 let child = child.upgrade().ok_or(Refused::Finished)?;
                 message.answers = *answers;
@@ -350,7 +402,7 @@ impl Histories {
                 let text = message.words().at_arrival().ok_or(Refused::Finished)?;
                 child.arrive(&lands, &Shown::new(text), sent)?;
                 child.answered();
-                Ok(*number)
+                Ok(run.number)
             }
             Phase::Ended(_) => Err(Refused::Finished),
         }
@@ -372,7 +424,8 @@ impl Histories {
         }
         let started = Instant::now();
         let job = parent.origin.caller.job().map(|job| job.get());
-        let mut records = self.records.lock();
+        let mut store = self.store.lock();
+        let records = &mut store.records;
         records.retain(|_, record| record.fresh(started));
         let (attempt, charge) = match assignment {
             Assignment::Start(task, body) => {
@@ -403,7 +456,7 @@ impl Histories {
                         started,
                         job,
                     },
-                    reserve(&mut records, &self.retained, bytes).map_err(failed)?,
+                    reserve(records, &self.retained, bytes).map_err(failed)?,
                 )
             }
             Assignment::Continue(spawn, direction, sent) => {
@@ -413,7 +466,7 @@ impl Histories {
                 else {
                     return Err(ChildRefusal::Unavailable);
                 };
-                if owner != record.owner
+                if &owner != record.owner.as_ref()
                     || !leg.is_granted(dekopon_broker_protocol::gateway_control::MESSAGE_CAPABILITY)
                 {
                     records.remove(&id);
@@ -449,27 +502,41 @@ impl Histories {
             }
         };
         let number = attempt.runs.len() + 1;
+        let owner = Arc::new(owner);
+        let run = Arc::new(HelperRun {
+            id: id.0,
+            number,
+            unavailable: Default::default(),
+        });
         records.insert(
             id,
             Record {
-                owner,
+                owner: Arc::clone(&owner),
                 parent: parent.origin.parent,
                 spawn: Arc::clone(&attempt.spawn),
                 phase: Phase::Live {
                     child: Arc::downgrade(child),
                     answers,
-                    number,
+                    run: Arc::clone(&run),
                 },
                 updated: started,
                 charge,
             },
         );
-        parent
-            .origin
-            .notes
-            .lock()
-            .helpers
-            .push(dekopon_agent::prompt::HelperRun { id: id.0, number });
+        if parent.origin.parent.is_none() {
+            store
+                .deliveries
+                .retain(|_, delivery| delivery.run.strong_count() > 0);
+            store.deliveries.insert(
+                (id, number),
+                Delivery {
+                    run: Arc::downgrade(&run),
+                    owner,
+                    model: Arc::clone(&attempt.spawn.model),
+                },
+            );
+        }
+        parent.origin.notes.lock().helpers.push(run);
         Ok(attempt)
     }
 }
@@ -517,18 +584,27 @@ impl Attempt {
 impl Histories {
     pub(super) fn publish(&self, pending: Pending) -> Result<HelperId, Unavailable> {
         let Pending { id, child, saved } = pending;
-        let mut records = self.records.lock();
-        if !records.get(&id).is_some_and(|r| match &r.phase {
-            Phase::Live { child: running, .. } => running.ptr_eq(&Arc::downgrade(&child)),
-            Phase::Ended(_) => false,
-        }) {
-            return Err(Unavailable::Incomplete);
-        }
+        let mut store = self.store.lock();
+        let records = &mut store.records;
+        let run = match &records.get(&id).ok_or(Unavailable::Incomplete)?.phase {
+            Phase::Live {
+                child: running,
+                run,
+                ..
+            } if running.ptr_eq(&Arc::downgrade(&child)) => Arc::clone(run),
+            Phase::Live { .. } | Phase::Ended(_) => return Err(Unavailable::Incomplete),
+        };
         let mut record = records.remove(&id).ok_or(Unavailable::Incomplete)?;
-        let (saved, bytes) = saved?;
-        let bytes = bytes + measure(&record.owner)?;
-        drop(record.charge);
-        record.charge = reserve(&mut records, &self.retained, bytes)?;
+        let (saved, charge) = saved
+            .and_then(|(saved, bytes)| {
+                let bytes = bytes + measure(record.owner.as_ref())?;
+                drop(record.charge);
+                Ok((saved, reserve(records, &self.retained, bytes)?))
+            })
+            .inspect_err(|error| {
+                run.unavailable.get_or_init(|| error.to_string());
+            })?;
+        record.charge = charge;
         record.updated = saved.ended;
         record.phase = Phase::Ended(saved);
         records.insert(id, record);
@@ -667,18 +743,23 @@ mod tests {
         let last = HelperId(runs[1].id);
         assert!(histories.lookup(first, &parent).is_some());
         assert!(Histories::default().lookup(first, &parent).is_none());
-        let mut records = histories.records.lock();
-        let ended = records[&first].updated;
-        assert!(records[&first].fresh(ended + Duration::from_secs(23 * 3600)));
-        assert!(!records[&first].fresh(ended + Duration::from_secs(24 * 3600)));
-        let total = &fixture.live.histories.retained;
-        let _held: Vec<_> = (0..15)
-            .map(|_| Charge::reserve(total, Charge::PER_HELPER).unwrap())
-            .collect();
-        let _rest = Charge::reserve(total, Charge::TOTAL - total.load(Ordering::Relaxed)).unwrap();
-        let _new = reserve(&mut records, total, 1).unwrap();
-        assert!(!records.contains_key(&first));
-        assert!(records.contains_key(&last));
+        {
+            let mut store = histories.store.lock();
+            let records = &mut store.records;
+            let ended = records[&first].updated;
+            assert!(records[&first].fresh(ended + Duration::from_secs(23 * 3600)));
+            assert!(!records[&first].fresh(ended + Duration::from_secs(24 * 3600)));
+            let total = &fixture.live.histories.retained;
+            let _held: Vec<_> = (0..15)
+                .map(|_| Charge::reserve(total, Charge::PER_HELPER).unwrap())
+                .collect();
+            let _rest =
+                Charge::reserve(total, Charge::TOTAL - total.load(Ordering::Relaxed)).unwrap();
+            let _new = reserve(records, total, 1).unwrap();
+            assert!(!records.contains_key(&first));
+            assert!(records.contains_key(&last));
+        }
+        crate::jobs::tests::assert_helper_delivery(&fixture, &parent).await;
     }
 
     #[test]

@@ -701,7 +701,7 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
         "providers": providers,
         "providerSettings": {"gateway-control": {"origin": audience}},
         "secretMapPath": write(root, "secrets.json", &serde_json::to_vec(&secrets).unwrap()),
-        "principals": {"alice": {"subjects": [SUBJECT]}},
+        "principals": {"alice": {"subjects": [SUBJECT]}, "bob": {"subjects": ["drn:slack:user:t0123abc:u8xyz"]}},
         "agents": {"writer": {"credentials": {"gateway-control": [SECRET]}}},
         "http": {"nonPublicHttps": [authority], "extraCABundles": [cert]},
         "capabilities": {"gateway-actions": {
@@ -2583,5 +2583,152 @@ async fn an_uncollected_answer_delivers_its_helper_id_once_to_the_later_turn() {
             ("POST", &format!("{MESSAGE_PATH}/1.7")),
             ("POST", &format!("{MESSAGE_PATH}/{id}")),
         ])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_history_in_jobs_never_replays_to_the_next_room_speaker() {
+    use super::slack_room_journal::{room_message, room_route};
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+    let jobs = Arc::clone(&room.runner.jobs);
+    let mut notices = jobs.take_notices();
+    let page = |prompt: &[(String, String)]| {
+        let line = &prompt
+            .iter()
+            .find(|(_, text)| text.contains("[gateway: s") && text.contains(" run 1]"))
+            .unwrap()
+            .1;
+        format!("dekopon agent history {} --step 1", run_id(line))
+    };
+    writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen review"))
+        .then(move |prompt| script_call(&format!("{} & sleep 30", page(prompt))))
+        .then(move |prompt| script_call(&format!("sleep 30 & sleep 30 & {} &", page(prompt))))
+        .then(|_| script_call("kill 2 3; jobs --result 4"))
+        .then(|_| script_call("wait 4"))
+        .then(move |prompt| script_call(&format!(r#"p=$({}); echo "$p" &"#, page(prompt))))
+        .then(move |_| {
+            wait_for("the inherited output is ready for its notice", || {
+                jobs.free_permits() == crate::config::DEFAULT_MAX_JOBS
+            });
+            script_call("wait 5")
+        })
+        .then(move |prompt| script_call(&format!("{{ {}; sleep 30; }} &", page(prompt))))
+        .then(|_| script_call("sleep 1; jobs --result 6; kill 6"))
+        .then(|_| answer("Checked."))
+        .then(|_| answer("Ready."));
+    reviewer
+        .then(|_| script_call("echo room-private-green"))
+        .then(|_| answer("Done."));
+    let mut bound = route(&room.routes, "writer");
+    bound.conversation = room_route().conversation;
+    bound.memory = MemoryPolicy::Persistent(window());
+    bound.memory_knobs = Some(knobs(window()));
+    bound.limits.max_steps = 14;
+    bound.limits.max_capability_calls = 12;
+    bound.script_timeout = Duration::from_secs(7);
+    let root = "1700000000.000001";
+    for mut inbound in [
+        room_message("u9xyz", root, root, "Review"),
+        room_message("u8xyz", "1700000000.000002", root, "Next"),
+    ] {
+        inbound.assets.clear();
+        run_session_serving(
+            Arc::clone(&room.runner),
+            bound.clone(),
+            (inbound, Default::default()),
+            Arc::clone(&room.driver) as Arc<dyn ChatDriver>,
+            room.generation.load().serving(Some(&room.calls)),
+            |_, _| None,
+        )
+        .await;
+    }
+    room.runner.jobs.seal();
+    room.runner.thread_owner.drain().await;
+    assert_eq!(writer.asked(), 11, "{:?}", room.driver.replies());
+    assert!(
+        writer.last(2).contains("[exit code: 124]"),
+        "{}",
+        writer.last(2)
+    );
+    assert!(writer.last(3).contains("foreground"), "{}", writer.last(3));
+    for step in [4, 5, 7, 9] {
+        assert!(
+            writer.last(step).contains("room-private-green"),
+            "step {step}: {}",
+            writer.last(step)
+        );
+    }
+    let recall = writer.prompt(10);
+    assert!(
+        recall.iter().any(|(_, text)| text.contains("Checked.")),
+        "{recall:?}"
+    );
+    assert!(
+        !recall
+            .iter()
+            .any(|(_, text)| text.contains("room-private-green")),
+        "{recall:?}"
+    );
+    let mut masked = 0;
+    while let Ok(notice) = notices.try_recv() {
+        assert!(
+            !notice.text.contains("room-private-green"),
+            "{}",
+            notice.text
+        );
+        masked += usize::from(notice.text.contains("private helper history omitted"));
+    }
+    assert_eq!(masked, 2);
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", HISTORY_PATH),
+            ("POST", HISTORY_PATH),
+            ("POST", HISTORY_PATH),
+            ("POST", HISTORY_PATH),
+        ])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_delivers_the_answer_and_other_output_when_the_history_is_too_large() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+    let settled = room.settled();
+    writer
+        .then(|_| script_call("{ echo before; dekopon agent spawn --model local-qwen review; } &"))
+        .then(|_| answer("Started."))
+        .then(|_| script_call("jobs --result 1"))
+        .then(|_| script_call("wait 1"))
+        .then(|_| answer("Done."));
+    reviewer
+        .then(move |_| {
+            settled(1);
+            let mut call = script_call("echo settled");
+            call.content = Some("x".repeat(4 * 1024 * 1024));
+            call
+        })
+        .then(|_| answer("Checked."));
+    room.converse(2).await;
+    let notice = writer
+        .prompt(2)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for output in [notice, writer.last(3), writer.last(4)] {
+        assert!(
+            output.contains("before") && output.contains("Checked."),
+            "{output}"
+        );
+        assert!(output.contains("history exceeds 4 MiB"), "{output}");
+    }
+    assert_eq!(reviewer.asked(), 2);
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen")])
         .await;
 }
