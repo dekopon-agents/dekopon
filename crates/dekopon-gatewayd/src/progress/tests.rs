@@ -445,7 +445,7 @@ impl ChatDriver for TestDriver {
     ) -> Result<(), TransportError> {
         self.recorder.stalled(&self.recorder.stall_reply).await;
         if !self.offers.slack {
-            assert!(matches!(target, ReplyTarget::Local { connection: 1, .. }));
+            assert_eq!(target, &crate::tests::pretend_reply(1));
             self.recorder.push(Call::Reply(reply.text));
             return Ok(());
         }
@@ -459,8 +459,7 @@ impl ChatDriver for TestDriver {
             | ReplyTarget::Telegram { .. }
             | ReplyTarget::WhatsApp { .. }
             | ReplyTarget::GithubTrace
-            | ReplyTarget::Check
-            | ReplyTarget::Local { .. } => {
+            | ReplyTarget::Check => {
                 panic!("a Slack reply goes to a Slack target: {target:?}")
             }
         };
@@ -623,12 +622,9 @@ fn inputs(
     ProgressInputs {
         turn: std::sync::Arc::default(),
         driver,
-        target: Some(LivenessTarget::Local { connection: 1 }),
-        reply: ReplyTarget::Local {
-            connection: 1,
-            place: Default::default(),
-        },
-        transport: "local".to_owned(),
+        target: Some(crate::tests::pretend_target(1)),
+        reply: crate::tests::pretend_reply(1),
+        transport: "fauxlack".to_owned(),
         detail,
         settings: liveness.settings,
         keep_alive: liveness.keep_alive.clone(),
@@ -1334,9 +1330,9 @@ fn note_adapter() -> (
     let counters = Arc::new(super::adapter::ProgressCounters::default());
     (
         ProgressAdapter::new(
-            "local".to_owned(),
+            "fauxlack".to_owned(),
             super::adapter::CallLines {
-                driver: Arc::new(crate::transport::local::LocalDriver::default()),
+                driver: Arc::new(crate::tests::RecordingDriver::default()),
                 reply: ReplyTarget::Check,
                 trace: dekopon_agent::session_trace_parent().trace(),
             },
@@ -1734,7 +1730,7 @@ async fn edits_inside_the_interval_coalesce_to_the_latest_state() {
 
 #[tokio::test(start_paused = true)]
 async fn keep_alive_ticks_at_fifteen_forty_five_then_every_sixty_seconds_up_to_ten() {
-    let harness = start(Offers::default(), ProgressDetail::Plain, ticking());
+    let mut harness = start(Offers::default(), ProgressDetail::Plain, ticking());
     harness.sink.emit(started());
     settle().await;
 
@@ -1767,6 +1763,16 @@ async fn keep_alive_ticks_at_fifteen_forty_five_then_every_sixty_seconds_up_to_t
         10,
         "ten keep-alives is the bound: {:?}",
         harness.recorder.texts()
+    );
+    harness.policy.seal();
+    let delivered = harness
+        .policy
+        .terminal(Terminal::Answered(OutboundReply::text("done")))
+        .await;
+    assert!(delivered.accepted());
+    assert_eq!(
+        harness.recorder.writes().last(),
+        Some(&Call::Finalize("done".into()))
     );
 }
 
@@ -1939,6 +1945,7 @@ async fn answer_streaming_is_independent_of_progress_and_detail() {
             .expect("unshared fixture")
             .settings
             .progress = progress;
+        let (capture, _guard) = capture();
         let mut harness = start(
             Offers {
                 stream: true,
@@ -1951,7 +1958,7 @@ async fn answer_streaming_is_independent_of_progress_and_detail() {
         harness.sink.emit(answered_with_tool(1));
         settle().await;
         assert!(harness.recorder.writes().is_empty(), "{case}");
-        let text = recorded_delta();
+        let text = recorded_delta().truncated(4);
         harness.sink.emit(ProgressEvent::TextDelta {
             turn: 1,
             cumulative_chars: text.as_str().chars().count(),
@@ -1962,6 +1969,28 @@ async fn answer_streaming_is_independent_of_progress_and_detail() {
             harness.recorder.writes(),
             vec![Call::Stream(text.as_str().to_owned())],
             "{case}"
+        );
+        let whole = text.as_str().repeat(2);
+        harness.sink.emit(ProgressEvent::TextDelta {
+            turn: 1,
+            cumulative_chars: whole.chars().count(),
+            text: text.clone(),
+        });
+        advance(Duration::from_secs(3)).await;
+        assert_eq!(
+            harness.recorder.writes(),
+            vec![
+                Call::Stream(text.as_str().into()),
+                Call::Stream(whole.clone())
+            ],
+            "{case}"
+        );
+        let rendered = events_named(&capture, "gateway_progress_rendered");
+        assert!(
+            rendered
+                .iter()
+                .any(|event| event.contains(&format!("chars={}", whole.chars().count()))),
+            "{rendered:?}"
         );
         harness.policy.seal();
         assert!(
@@ -2599,8 +2628,10 @@ async fn a_stop_after_the_loop_sealed_leaves_the_answer_as_the_only_terminal_wri
     harness.sink.emit(answered_with_tool(1));
     settle().await;
     assert_eq!(
-        crate::session::SessionGate::new(1)
-            .seal(&("local".to_owned(), "c".to_owned()), &harness.cancellation),
+        crate::session::SessionGate::new(1).seal(
+            &("fauxlack".to_owned(), "c".to_owned()),
+            &harness.cancellation
+        ),
         dekopon_agent::prompt::Seal::Sealed { leftover: 0 }
     );
     harness.sink.emit(finished());
@@ -2845,147 +2876,6 @@ fn every_unrenderable_template_placeholder_is_reported_together() {
         ],
         "every mistake is reported in one pass"
     );
-}
-
-#[tokio::test]
-async fn local_image_answers_fall_back_once_while_text_finalizes_in_place() {
-    use crate::transport::{ChatTransport, TransportEvent, local::LocalTransport};
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use serde_json::{Value, json};
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-
-    for stream in [false, true] {
-        for with_image in [false, true] {
-            use std::os::unix::fs::PermissionsExt as _;
-            let directory = tempfile::tempdir().unwrap();
-            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-                .unwrap();
-            let path = directory.path().join("dev.sock");
-            let config = liveness(stream);
-            let subject = "drn:tel:number::16034700182";
-            let mut transport = LocalTransport::new(
-                "dev".to_owned(),
-                path.clone(),
-                [subject.parse().unwrap()].into(),
-                config.settings,
-            );
-            transport.connect().await.unwrap();
-            let mut client = tokio::net::UnixStream::connect(path).await.unwrap();
-            client
-                .write_all(format!("{}\n", json!({"subject": subject, "text": "hello"})).as_bytes())
-                .await
-                .unwrap();
-            let TransportEvent::Message(inbound) =
-                tokio::time::timeout(Duration::from_secs(2), transport.next())
-                    .await
-                    .unwrap()
-                    .unwrap()
-            else {
-                panic!("message")
-            };
-            let (mut policy, sink) = ProgressPolicy::start(ProgressInputs {
-                target: inbound.liveness.clone(),
-                reply: inbound.reply.clone(),
-                transport: "dev".to_owned(),
-                ..inputs(
-                    transport.driver(),
-                    ProgressDetail::Plain,
-                    config,
-                    SessionCancellation::new(),
-                    None,
-                )
-            });
-            sink.emit(started());
-            if stream {
-                let text = recorded_delta();
-                sink.emit(ProgressEvent::TextDelta {
-                    turn: 1,
-                    cumulative_chars: text.as_str().chars().count(),
-                    text,
-                });
-            } else {
-                sink.emit(answered_with_tool(1));
-            }
-            let mut reader = BufReader::new(client);
-            let surface = if stream { "delta" } else { "progress" };
-            let mut lines = Vec::new();
-            let id = loop {
-                let mut line = String::new();
-                tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let line: Value = serde_json::from_str(&line).unwrap();
-                let id = line[surface]["id"].as_str().map(str::to_owned);
-                lines.push(line);
-                if let Some(id) = id {
-                    break id;
-                }
-            };
-            let png = b"\x89PNG\r\n\x1a\nlocal fidelity sentinel";
-            let reply = if with_image {
-                OutboundReply::with_images(
-                    "done",
-                    vec![
-                        dekopon_agent::attachment::GeneratedImage::from_png(png.to_vec()).unwrap(),
-                    ],
-                )
-            } else {
-                OutboundReply::text("done")
-            };
-            assert!(policy.terminal(Terminal::Answered(reply)).await.accepted());
-            transport
-                .driver()
-                .reply(&inbound.reply, OutboundReply::text("end marker"))
-                .await
-                .unwrap();
-            loop {
-                let mut line = String::new();
-                tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let line: Value = serde_json::from_str(&line).unwrap();
-                if line["reply"] == "end marker" {
-                    break;
-                }
-                lines.push(line);
-            }
-            let answers = lines
-                .iter()
-                .filter(|line| line["reply"] == "done")
-                .collect::<Vec<_>>();
-            assert_eq!(answers.len(), 1, "{lines:?}");
-            let answer = answers[0];
-            let deleted = lines
-                .iter()
-                .position(|line| line["progress"]["deleted"] == true);
-            if with_image {
-                assert!(answer.get("id").is_none(), "owned fallback, not finalize");
-                assert_eq!(answer["images"][0]["filename"], "asset-1.png");
-                assert_eq!(answer["images"][0]["mediaType"], "image/png");
-                assert_eq!(
-                    STANDARD
-                        .decode(answer["images"][0]["data"].as_str().unwrap())
-                        .unwrap(),
-                    png
-                );
-                let deleted = deleted.expect("surface removed before fallback");
-                assert_eq!(lines[deleted]["progress"]["id"], id);
-                assert!(
-                    deleted
-                        < lines
-                            .iter()
-                            .position(|line| line["reply"] == "done")
-                            .unwrap()
-                );
-            } else {
-                assert_eq!(answer["id"], id);
-                assert!(answer.get("images").is_none());
-                assert!(deleted.is_none());
-            }
-        }
-    }
 }
 
 #[test]

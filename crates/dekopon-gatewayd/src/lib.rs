@@ -39,7 +39,6 @@ mod threads;
 mod transport;
 mod wake;
 
-pub mod chat;
 pub mod cli;
 
 use std::{
@@ -87,7 +86,6 @@ use crate::{
         AssetFetcher, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
         discord::{DiscordTransport, MessageContent},
         github::GithubTransport,
-        local::LocalTransport,
         slack::SlackTransport,
         telegram::TelegramTransport,
         whatsapp::WhatsappTransport,
@@ -451,8 +449,10 @@ async fn run_with_service(
     let runner_threads = runner.shell_threads.clone();
     let live_calls = Arc::new(calls::LiveCalls::default());
     let children = Arc::new(children::Children::new(Arc::clone(&live_calls), &runner));
-    fauxlack::socket::listen(config, &mut owned_tasks).map_err(GatewaydError::Fauxlack)?;
-    let _command_sockets = chat::gateways::open_command_sockets(config);
+    fauxlack::socket::listen(config, &mut owned_tasks)
+        .await
+        .map_err(GatewaydError::Fauxlack)?;
+    let _discovery = fauxlack::gateways::announce(config.fauxlack_socket.as_deref());
     let gateway = gateway::Gateway::serving(
         runner,
         generation.clone(),
@@ -1652,8 +1652,7 @@ fn prepare(config: &ResolvedConfig, routes: &RoutingTable) -> Result<Prepared, G
             | TransportConfig::CheckWebhook { .. }
             | TransportConfig::SlackSocketMode { .. }
             | TransportConfig::DiscordGateway { .. }
-            | TransportConfig::TelegramLongPoll { .. }
-            | TransportConfig::Local { .. } => None,
+            | TransportConfig::TelegramLongPoll { .. } => None,
         })
         .collect::<std::collections::HashSet<_>>();
     let mut github_mounts = HashMap::new();
@@ -1705,10 +1704,6 @@ pub(crate) struct Prepared {
     generation: gateway::CurrentGeneration,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one constructor arm per transport kind"
-)]
 fn build_transport(
     spec: &TransportConfig,
     config: &ResolvedConfig,
@@ -1859,17 +1854,6 @@ fn build_transport(
             transport::read_credential(bot_token_env)?,
             surface(liveness),
         )?),
-        TransportConfig::Local {
-            name,
-            socket_path,
-            allowed_subjects,
-            liveness,
-        } => Box::new(LocalTransport::new(
-            name.clone(),
-            socket_path.clone(),
-            allowed_subjects.clone(),
-            surface(liveness),
-        )),
     })
 }
 

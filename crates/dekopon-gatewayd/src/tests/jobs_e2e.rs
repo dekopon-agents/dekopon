@@ -3479,10 +3479,7 @@ async fn a_button_press_answers_under_the_waiting_message_it_drops_and_leaves_th
     dispatcher.dispatch(NO_STOP_WORDS, message("first"));
     model.wait_until_entered().await;
     let second = "drn:tel:number::999";
-    let theirs = ReplyTarget::Local {
-        connection: 2,
-        place: Default::default(),
-    };
+    let theirs = pretend_reply(2);
     let waiting = InboundMessage {
         reply: theirs.clone(),
         ..message_from(second, "second")
@@ -3499,13 +3496,7 @@ async fn a_button_press_answers_under_the_waiting_message_it_drops_and_leaves_th
         *driver.0.lock(),
         [
             (theirs, crate::session::STOPPED_REPLY.to_owned()),
-            (
-                ReplyTarget::Local {
-                    connection: 1,
-                    place: Default::default(),
-                },
-                "the first person's answer".to_owned()
-            ),
+            (pretend_reply(1), "the first person's answer".to_owned()),
         ]
     );
 }

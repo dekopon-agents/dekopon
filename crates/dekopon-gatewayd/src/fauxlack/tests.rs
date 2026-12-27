@@ -5,9 +5,9 @@ use super::*;
 use crate::{
     message_status::Tracking,
     progress::ProgressText,
-    transport::{ChatTransport, LivenessTarget, OutboundReply, local::Place},
+    transport::{ChatTransport, LivenessTarget, OutboundReply},
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 const TEAM: &str = include_str!("../../tests/gateway/team.yaml");
 
@@ -286,7 +286,10 @@ async fn progress_driver_and_reply_observe_completed_answers_and_generated_files
     assert!(
         progress
             .post(
-                &LivenessTarget::Local { connection: 1 },
+                &LivenessTarget::WhatsApp {
+                    recipient: "1".into(),
+                    inbound_message_id: "2".into()
+                },
                 &ProgressText::for_test("no"),
                 false
             )
@@ -401,9 +404,22 @@ async fn a_running_turn_keeps_its_steps_its_answer_and_the_files_that_joined_it(
         (posted.id().to_owned(), file)
     };
     let (sender, mut steps) = dekopon_concurrency::Queue::refusing("test.steps", 1);
-    let (first, second) = (Place::default(), Place::default());
-    let running = Tracking::owing(Some(first.owe()));
-    let joining = Tracking::owing(Some(second.owe()));
+    let turns = std::sync::Arc::new(dekopon_concurrency::Semaphore::refusing("test.turns", 2));
+    let track = || {
+        let post = Arc::new(());
+        let asked = Arc::downgrade(&post);
+        let (answer, _ended) = tokio::sync::oneshot::channel();
+        let held = turns.try_acquire().unwrap();
+        (
+            Tracking::watched(
+                crate::message_status::TurnWatch { answer, held },
+                Some(post),
+            ),
+            asked,
+        )
+    };
+    let (running, first) = track();
+    let (joining, second) = track();
     let (asked, kept) = post(Some(sender), &running, first).await;
     let (_, joined) = post(None, &joining, second).await;
     running.absorb(joining);

@@ -516,9 +516,7 @@ impl Case {
                 "check".clone_into(&mut conversation.id);
                 conversation.thread = None;
             }
-            TransportConfig::DiscordGateway { .. }
-            | TransportConfig::TelegramLongPoll { .. }
-            | TransportConfig::Local { .. } => {}
+            TransportConfig::DiscordGateway { .. } | TransportConfig::TelegramLongPoll { .. } => {}
         }
         if conversation.thread.is_some() {
             unknown.push(Unknown::Thread);

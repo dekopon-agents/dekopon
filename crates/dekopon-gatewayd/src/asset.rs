@@ -116,12 +116,6 @@ pub(crate) enum AssetSourceRef {
     Telegram {
         file_id: String,
     },
-    Local {
-        // Registration moves this into the store: a copy left here would pin the file against
-        // eviction.
-        #[serde(skip)]
-        arriving: Option<DiskBlob>,
-    },
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -145,18 +139,6 @@ struct StoredDerivation {
 impl AssetSourceRef {
     fn refill(&self) -> storage::Refill {
         storage::Refill::of(self)
-    }
-
-    pub(crate) fn arriving(&mut self) -> Option<DiskBlob> {
-        match self {
-            Self::Local { arriving } => arriving.take(),
-            Self::Fauxlack { .. }
-            | Self::Generated { .. }
-            | Self::Slack { .. }
-            | Self::Discord { .. }
-            | Self::WhatsApp { .. }
-            | Self::Telegram { .. } => None,
-        }
     }
 }
 
@@ -185,7 +167,6 @@ impl fmt::Debug for AssetSourceRef {
                 .debug_struct("Telegram")
                 .field("file_id", file_id)
                 .finish(),
-            Self::Local { .. } => formatter.write_str("Local"),
         }
     }
 }
@@ -612,23 +593,13 @@ impl AssetStore {
                         .entry(state_key.clone())
                         .or_insert_with(|| ConversationAssets::new(access.weak_fence(), now));
                     entry.touched = now;
-                    for mut pending in arriving {
+                    for pending in arriving {
                         let Ok(id) = access.allocate_id(&self.next_one_shot_id) else {
                             break;
                         };
-                        let bytes = pending.source.as_mut().and_then(AssetSourceRef::arriving);
                         let asset = pending.registered(id, SystemTime::now());
                         arrived.push(asset.id);
-                        let state = match bytes {
-                            None => Attachment::Registered,
-                            Some(bytes) => match retention
-                                .check_size(asset.id, bytes.len())
-                                .and_then(|()| retention.store(state_key, &asset, bytes))
-                            {
-                                Ok(digest) => Attachment::Resident(digest),
-                                Err(error) => retention.record_failure(state_key, &asset, error),
-                            },
-                        };
+                        let state = Attachment::Registered;
                         entry.assets.push(Row { asset, state });
                     }
                 }
@@ -1188,8 +1159,7 @@ impl AssetRef {
                 | AssetSourceRef::Slack { .. }
                 | AssetSourceRef::Discord { .. }
                 | AssetSourceRef::WhatsApp { .. }
-                | AssetSourceRef::Telegram { .. }
-                | AssetSourceRef::Local { .. },
+                | AssetSourceRef::Telegram { .. },
             ) => true,
             Some(AssetSourceRef::Generated { .. }) | None => false,
         }
@@ -1272,8 +1242,7 @@ impl AssetRef {
                     | AssetSourceRef::Slack { .. }
                     | AssetSourceRef::Discord { .. }
                     | AssetSourceRef::WhatsApp { .. }
-                    | AssetSourceRef::Telegram { .. }
-                    | AssetSourceRef::Local { .. },
+                    | AssetSourceRef::Telegram { .. },
                 )
                 | None => "chat".to_owned(),
             },

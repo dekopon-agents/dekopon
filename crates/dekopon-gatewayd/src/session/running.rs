@@ -937,7 +937,7 @@ impl Opening {
 
     fn has_address(&self) -> bool {
         match &self.anchor.reply {
-            ReplyTarget::Local { .. } | ReplyTarget::Check => false,
+            ReplyTarget::Check => false,
             ReplyTarget::Slack { .. }
             | ReplyTarget::Fauxlack { .. }
             | ReplyTarget::Discord { .. }

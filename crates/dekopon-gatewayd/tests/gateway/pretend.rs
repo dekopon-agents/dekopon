@@ -2,10 +2,36 @@ use std::process::{Child, Command, Output, Stdio};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::{
-    chat::{err, finish, interrupt, out, wait},
-    *,
-};
+use super::*;
+
+async fn finish(mut command: Command) -> Output {
+    let child = command.spawn().expect("the command starts");
+    wait(child).await
+}
+
+async fn wait(child: std::process::Child) -> Output {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        tokio::task::spawn_blocking(move || child.wait_with_output()),
+    )
+    .await
+    .expect("the command ends")
+    .expect("the wait joins")
+    .expect("the command is reaped")
+}
+
+fn out(output: &Output) -> &str {
+    std::str::from_utf8(&output.stdout).expect("UTF-8 stdout")
+}
+
+fn err(output: &Output) -> &str {
+    std::str::from_utf8(&output.stderr).expect("UTF-8 stderr")
+}
+
+fn interrupt(child: &std::process::Child) {
+    let pid = rustix::process::Pid::from_child(child);
+    rustix::process::kill_process(pid, rustix::process::Signal::INT).expect("the chat is running");
+}
 
 fn timing() -> Timing {
     Timing {
@@ -1062,5 +1088,280 @@ async fn files_a_running_turn_needs_are_kept_and_more_than_fit_are_refused_until
     let sent = format!("image/png, {} bytes]\n", image.len());
     assert_eq!(shown.matches(&sent).count(), 2, "{shown}");
     answered(&fixture, &post("bob", "gteam"), "Yours too.").await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_reaches_the_agent_and_only_the_answer_reaches_stdout() {
+    let _audit = Audit::exclusive().await;
+    let fixture = boot(vec![
+        json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "fetch_chat_asset", "arguments": "{\"id\":1}"}
+        }]}}]}),
+        final_answer("The risk is this.\nAnd that."),
+    ])
+    .await;
+    let file = fixture.directory.path().join("diff.txt");
+    std::fs::write(&file, "+ a line only the attached diff has\n").expect("the file is written");
+    answered(
+        &fixture,
+        &[
+            "post",
+            "--from",
+            "alice",
+            "--in",
+            "dalice",
+            "--file",
+            file.to_str().unwrap(),
+            "What would bite us here?",
+        ],
+        "The risk is this.\nAnd that.",
+    )
+    .await;
+    let (_, prompt) = fixture.prompt(0).pop().expect("a prompt");
+    assert!(prompt.contains("What would bite us here?"), "{prompt}");
+    assert!(prompt.contains("diff.txt"), "{prompt}");
+    let seen = serde_json::to_string(&*fixture.model_prompts.lock()).expect("prompts serialize");
+    assert!(
+        seen.contains("+ a line only the attached diff has"),
+        "{seen}"
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_takes_a_sent_file_on_a_gateway_that_stores_none() {
+    let _audit = Audit::exclusive().await;
+    let fixture = boot(vec![
+        bash_tool_call("call-1", "probe upper --text chat-asset:1 && echo took it"),
+        final_answer("Done."),
+    ])
+    .await;
+    let file = fixture.directory.path().join("logo.svg");
+    std::fs::write(&file, "<svg/>").expect("the file is written");
+    answered(
+        &fixture,
+        &[
+            "post",
+            "--from",
+            "alice",
+            "--in",
+            "dalice",
+            "--file",
+            file.to_str().unwrap(),
+            "use it",
+        ],
+        "Done.",
+    )
+    .await;
+    let result = fixture.tool_result("call-1");
+    assert!(result.contains("took it"), "{result}");
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_terminal_posting_stop_in_the_same_direct_message_ends_the_turn() {
+    let audit = Audit::exclusive().await;
+    let hold = ModelHold::new();
+    let fixture = boot_held(vec![final_answer("never sent")], &hold).await;
+    let first = command(
+        &fixture,
+        &["post", "--from", "alice", "--in", "dalice", "wait"],
+    )
+    .spawn()
+    .unwrap();
+    hold.wait_until_entered().await;
+    let stopping = run(
+        &fixture,
+        &["post", "--from", "alice", "--in", "dalice", "stop"],
+    )
+    .await;
+    let stopped = wait(first).await;
+    hold.release();
+    assert_eq!(stopped.status.code(), Some(4), "{}", err(&stopped));
+    assert_eq!(
+        out(&stopped),
+        "Stopped. Anything I already did was not undone.\n"
+    );
+    assert_eq!(stopping.status.code(), Some(4), "{}", err(&stopping));
+    assert_eq!(audit.agent_turns(), 1);
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 1);
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_and_a_timeout_have_distinct_exit_codes() {
+    let _audit = Audit::unread().await;
+    for (response, model_hold, code) in [
+        (
+            json!({"choices": [{"message": {"role": "assistant"}}]}),
+            None,
+            1,
+        ),
+        (final_answer("too late"), Some(ModelHold::new()), 5),
+    ] {
+        let fixture = boot_pretend(
+            vec![response],
+            &Timing {
+                max_duration_ms: Some(1_000),
+                model_hold: model_hold.clone(),
+                ..Timing::default()
+            },
+        )
+        .await;
+        let output = run(
+            &fixture,
+            &["post", "--from", "alice", "--in", "dalice", "hello"],
+        )
+        .await;
+        if let Some(hold) = model_hold {
+            hold.release();
+        }
+        assert_eq!(output.status.code(), Some(code), "{}", err(&output));
+        assert!(
+            err(&output)
+                .lines()
+                .last()
+                .and_then(|line| line.strip_prefix("trace "))
+                .is_some_and(|id| id.len() == 32)
+        );
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_past_the_waiting_line_is_told_the_gateway_is_full() {
+    let _audit = Audit::unread().await;
+    let hold = ModelHold::new();
+    let fixture = boot_pretend(
+        vec![final_answer("done"), final_answer("done")],
+        &Timing {
+            model_hold: Some(hold.clone()),
+            max_concurrent_sessions: Some(1),
+            ..timing()
+        },
+    )
+    .await;
+    let first = command(
+        &fixture,
+        &["post", "--from", "alice", "--in", "dalice", "work"],
+    )
+    .spawn()
+    .unwrap();
+    hold.wait_until_entered().await;
+    let asked = async |place: &str| {
+        run(
+            &fixture,
+            &[
+                "post",
+                "--from",
+                "alice",
+                "--in",
+                place,
+                "@dekopon more work",
+            ],
+        )
+        .await
+    };
+    {
+        let (mut second, mut third) = (Box::pin(asked("team")), Box::pin(asked("gteam")));
+        let (refused, waiting) = tokio::select! {
+            refused = &mut second => (refused, third),
+            refused = &mut third => (refused, second),
+        };
+        assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+        hold.release();
+        assert_eq!(wait(first).await.status.code(), Some(0));
+        let answered = waiting.await;
+        assert_eq!(answered.status.code(), Some(0), "{}", err(&answered));
+        assert_eq!(out(&answered).trim_end(), "done");
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_chunks_and_empty_files_round_trip_in_order_without_replacing_files() {
+    let _audit = Audit::unread().await;
+    let fixture = boot_pretend(vec![final_answer("Read.")], &timing()).await;
+    let kept = fixture.directory.path().join("saved");
+    fs::create_dir(&kept).unwrap();
+    fs::write(kept.join("noise.bin"), b"keep me").unwrap();
+    let files = [
+        (
+            "noise.bin",
+            (0..300_001_u32).map(|n| (n % 251) as u8).collect(),
+        ),
+        ("empty.txt", Vec::new()),
+        ("diff.txt", b"+ one line\n".to_vec()),
+    ];
+    let mut posting = command(&fixture, &["post", "--from", "alice", "--in", "dalice"]);
+    for (name, data) in &files {
+        let path = fixture.directory.path().join(name);
+        fs::write(&path, data).unwrap();
+        posting.arg("--file").arg(path);
+    }
+    let posted = finish(posting).await;
+    assert_eq!(posted.status.code(), Some(0), "{}", err(&posted));
+    let mut reading = command(&fixture, &["read", "--in", "dalice"]);
+    reading.arg("--out").arg(&kept);
+    let shown = finish(reading).await;
+    assert_eq!(shown.status.code(), Some(0), "{}", err(&shown));
+    let saved: Vec<_> = err(&shown)
+        .lines()
+        .filter_map(|line| line.strip_prefix("saved "))
+        .map(PathBuf::from)
+        .collect();
+    assert_eq!(
+        saved,
+        ["noise-2.bin", "empty.txt", "diff.txt"].map(|name| kept.join(name))
+    );
+    assert_eq!(fs::read(kept.join("noise.bin")).unwrap(), b"keep me");
+    for (path, (_, data)) in saved.iter().zip(files) {
+        assert!(fs::read(path).unwrap() == data);
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_command_of_a_turn_prints_a_line_when_it_starts_and_when_it_ends() {
+    let _audit = Audit::unread().await;
+    let fixture = boot_pretend(vec![
+        bash_tool_call(
+            "call-1",
+            "word='two words'; probe upper --text \"$word\"; probe upper --colour red; probe upper --text last",
+        ),
+        final_answer("Done."),
+    ], &timing()).await;
+    let told = answered(
+        &fixture,
+        &["post", "--from", "alice", "--in", "dalice", "run them"],
+        "Done.",
+    )
+    .await;
+    let steps: Vec<_> = told.lines().collect();
+    assert_eq!(steps.len(), 8, "{told}");
+    for (index, (typed, exit)) in [
+        ("probe upper --text 'two words'", 0),
+        ("probe upper --colour red", 2),
+        ("probe upper --text last", 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = index + 1;
+        assert_eq!(
+            steps[2 * index + 1],
+            format!("udekopon runs [{id}] {typed}")
+        );
+        assert!(
+            steps[2 * id]
+                .strip_prefix(&format!("udekopon ended [{id}] exit {exit}, "))
+                .and_then(|time| time.strip_suffix(" ms"))
+                .is_some_and(|time| time.parse::<u64>().is_ok()),
+            "{told}"
+        );
+    }
     fixture.shutdown().await;
 }

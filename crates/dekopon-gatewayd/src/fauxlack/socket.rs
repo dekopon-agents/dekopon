@@ -1,11 +1,12 @@
 use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
 
+use dekopon_agent::{BudgetLimit, CancelSource};
 use dekopon_broker_protocol::ChatTransportKind;
 use dekopon_concurrency::{Queue, Receiver, Refuse, Semaphore, offload};
 use dekopon_core::base64::{Engine as _, STANDARD};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use tokio::{
-    io::{AsyncWriteExt as _, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     net::{
         UnixListener, UnixStream,
         unix::{OwnedReadHalf, OwnedWriteHalf},
@@ -16,26 +17,20 @@ use tokio::{
 
 use super::{
     Fauxlack, File, Server,
+    bind::{SocketGuard, bind},
     request::{self, Checked, Invalid, Spot},
-    wire,
+    upload::{Upload, UploadError},
+    wire::{self, FILE_CHUNK_BYTES, FileChunk, MAX_LINE_BYTES, Outcome},
     world::{Arrival, Draft, Message, Publication, Step, Watch, number},
 };
 use crate::{
     ResolvedConfig, TransportConfig,
     message_status::{Tracking, TurnEnd, TurnWatch},
     session::MessageOutcome,
-    transport::{
-        TransportError,
-        local::{
-            self, Place, SocketGuard, WRITE_TIMEOUT,
-            connection::{Line, next_line},
-            upload::{Upload, UploadError},
-            wire::{FILE_CHUNK_BYTES, FileChunk, MAX_LINE_BYTES, Outcome},
-        },
-        receive_span,
-    },
+    transport::{TransportError, receive_span},
 };
 
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTIONS: usize = 64;
 const OPEN_TURNS: usize = 256;
 const STEPS: usize = 256;
@@ -96,7 +91,7 @@ enum Ended {
     Encode(#[source] serde_json::Error),
 }
 
-pub(crate) fn listen(
+pub(crate) async fn listen(
     config: &ResolvedConfig,
     tasks: &mut JoinSet<()>,
 ) -> Result<(), TransportError> {
@@ -115,11 +110,10 @@ pub(crate) fn listen(
             | TransportConfig::TelegramLongPoll { .. }
             | TransportConfig::WhatsappCloudApi { .. }
             | TransportConfig::GithubWebhook { .. }
-            | TransportConfig::CheckWebhook { .. }
-            | TransportConfig::Local { .. } => None,
+            | TransportConfig::CheckWebhook { .. } => None,
         })
         .collect();
-    tasks.spawn(serve(local::bind(path)?, world.clone(), agents));
+    tasks.spawn(serve(bind(path).await?, world.clone(), agents));
     Ok(())
 }
 
@@ -270,8 +264,7 @@ impl Connection {
             .map(|container| server.addressed(container, &text))
             .unwrap_or_default();
         // The pretend chat keeps the post and what answers it until this and every turn it asks for end.
-        let asked = Place::default();
-        let _following = asked.owe();
+        let following = Arc::new(());
         let mut arrivals = BTreeMap::new();
         let mut turns = Vec::new();
         let mut named = Vec::new();
@@ -280,7 +273,8 @@ impl Connection {
             let received = receive_span(ChatTransportKind::Fauxlack);
             let trace = received.in_scope(|| dekopon_agent::session_trace_parent().trace());
             let (answer, ended) = oneshot::channel();
-            let tracking = Tracking::watched(TurnWatch { answer, held }, Some(asked.owe()));
+            let tracking =
+                Tracking::watched(TurnWatch { answer, held }, Some(Arc::clone(&following)));
             arrivals.insert(agent.clone(), Arrival { received, tracking });
             named.push(wire::Turn {
                 agent: agent.clone(),
@@ -304,7 +298,7 @@ impl Connection {
                 Watch {
                     arrivals,
                     steps: Some(sender),
-                    asked,
+                    asked: Arc::downgrade(&following),
                 },
             )
             .await
@@ -342,11 +336,8 @@ impl Connection {
             }
         };
         let mut files = Vec::with_capacity(assets.len());
-        for mut asset in assets {
-            let Some(blob) = asset.source.as_mut().and_then(|source| source.arriving()) else {
-                continue;
-            };
-            let bytes = offload(move || blob.read())
+        for asset in assets {
+            let bytes = offload(move || asset.blob.read())
                 .await
                 .map_err(|error| Refusal::Files(error.into()))?
                 .map_err(Refusal::from)?;
@@ -439,7 +430,7 @@ fn ending(
             }),
         ),
         Ok(end) => {
-            let (outcome, reason) = local::ending(end);
+            let (outcome, reason) = outcome(end);
             (outcome, reason.map(ToOwned::to_owned))
         }
         Err(error) => {
@@ -513,5 +504,106 @@ impl Lines {
             }
         }
         Ok(())
+    }
+}
+
+fn outcome(end: TurnEnd) -> (Outcome, Option<&'static str>) {
+    let outcome = match end.outcome {
+        MessageOutcome::Answered => Outcome::Answered,
+        MessageOutcome::Steered => Outcome::Steered,
+        MessageOutcome::Busy => Outcome::Busy,
+        MessageOutcome::Failed
+        | MessageOutcome::ReplyFailed
+        | MessageOutcome::Declined
+        | MessageOutcome::Queued => match end.stopped_by {
+            Some(by) => stop_outcome(by),
+            None => Outcome::Failed,
+        },
+        MessageOutcome::Cancelled => end.stopped_by.map_or(Outcome::Stopped, stop_outcome),
+        MessageOutcome::Refused | MessageOutcome::Unauthorized | MessageOutcome::FollowInactive => {
+            Outcome::Refused
+        }
+        MessageOutcome::Unrouted => {
+            return (
+                Outcome::Refused,
+                Some(
+                    "No route takes this conversation. Add one for this transport to the \
+                     gateway configuration, or name a conversation an existing route matches.",
+                ),
+            );
+        }
+        MessageOutcome::RouteLost => {
+            return (
+                Outcome::Refused,
+                Some("A reload removed this conversation's route before the message ran."),
+            );
+        }
+    };
+    (outcome, None)
+}
+
+const fn stop_outcome(by: CancelSource) -> Outcome {
+    match by {
+        CancelSource::User { .. } | CancelSource::Operator | CancelSource::Restart => {
+            Outcome::Stopped
+        }
+        CancelSource::Budget {
+            limit: BudgetLimit::WallClock,
+        } => Outcome::TimedOut,
+    }
+}
+
+enum Line {
+    Text(Vec<u8>),
+    TooLong,
+    End,
+}
+
+async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<Line> {
+    let mut line = Vec::new();
+    let read = reader
+        .take(MAX_LINE_BYTES as u64)
+        .read_until(b'\n', &mut line)
+        .await?;
+    if read == 0 {
+        return Ok(Line::End);
+    }
+    if line.ends_with(b"\n") || read < MAX_LINE_BYTES {
+        return Ok(Line::Text(line));
+    }
+    // The rest of the line is read and dropped, so the reason reaches a sender still writing it.
+    loop {
+        let available = reader.fill_buf().await?;
+        let (consumed, ended) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (available.len(), available.is_empty()),
+        };
+        reader.consume(consumed);
+        if ended {
+            return Ok(Line::TooLong);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_that_never_reads_is_dropped_at_the_write_deadline() {
+        let (socket, _caller) = UnixStream::pair().unwrap();
+        let mut lines = Lines {
+            writer: socket.into_split().1,
+            contents: false,
+        };
+        let started = tokio::time::Instant::now();
+        let line = "x".repeat(MAX_LINE_BYTES - 3);
+        let stalled = loop {
+            if let Err(error) = lines.send(&line).await {
+                break error;
+            }
+        };
+        assert!(matches!(stalled, Ended::Stuck(_)));
+        assert!(started.elapsed() >= WRITE_TIMEOUT);
     }
 }

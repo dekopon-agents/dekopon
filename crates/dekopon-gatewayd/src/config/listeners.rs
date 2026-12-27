@@ -65,8 +65,7 @@ impl Listener {
             TransportConfig::Fauxlack { .. }
             | TransportConfig::SlackSocketMode { .. }
             | TransportConfig::DiscordGateway { .. }
-            | TransportConfig::TelegramLongPoll { .. }
-            | TransportConfig::Local { .. } => return None,
+            | TransportConfig::TelegramLongPoll { .. } => return None,
         };
         Some(Self { owner, bind })
     }

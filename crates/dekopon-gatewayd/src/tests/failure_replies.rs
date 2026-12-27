@@ -150,7 +150,7 @@ async fn a_503_opens_live_progress_until_the_answer_or_retry_limit() {
         let driver =
             Arc::new(RecordingDriver::default().with_progress(4000, Duration::from_secs(3)));
         let mut inbound = message("question");
-        inbound.liveness = Some(LivenessTarget::Local { connection: 1 });
+        inbound.liveness = Some(pretend_target(1));
         let session = run_session(
             runner_with(
                 broker,

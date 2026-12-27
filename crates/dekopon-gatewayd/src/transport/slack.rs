@@ -6767,7 +6767,9 @@ mod driver_tests {
         let press = CancelPress {
             target: target(),
             subject: SUBJECT.to_owned(),
-            ack: AckToken::Local,
+            ack: AckToken::Telegram {
+                callback_query_id: "9".to_owned(),
+            },
         };
 
         let error = CancelButton::ack(&replier, &press)
