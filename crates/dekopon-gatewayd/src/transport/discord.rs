@@ -1,7 +1,9 @@
+mod missed;
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -13,6 +15,8 @@ use serde_json::{Value, json};
 use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tracing::{Instrument as _, Span};
+
+use super::{SeenIds, catchup, marks};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
@@ -36,6 +40,7 @@ use crate::{
 const API_VERSION: u8 = 10;
 const INTENTS: u64 = (1 << 9) | (1 << 12);
 const MESSAGE_CONTENT_INTENT: u64 = 1 << 15;
+const DEDUP_CAPACITY: usize = 4096;
 const CHANNEL_SHAPE_CAPACITY: usize = 512;
 const GUILD_ROLE_CAPACITY: usize = 128;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -87,7 +92,10 @@ pub(crate) struct DiscordTransport {
     resolving: FuturesUnordered<ChannelLookup>,
     waiting: HashMap<String, Vec<(String, DiscordMessage)>>,
     bot_roles: Lookups<BotRole>,
-    pending: VecDeque<TransportEvent>,
+    pending: VecDeque<Pending>,
+    seen: SeenIds,
+    look: Option<catchup::Look<missed::Chat>>,
+    mark_flush: Option<BoxFuture<'static, ()>>,
     native: bool,
 }
 
@@ -130,13 +138,33 @@ impl SessionStarts {
 enum PumpResult {
     Idle,
     Ready,
+    Event(Pending),
+}
+
+#[derive(Debug)]
+enum Pending {
+    Message(Routed),
     Event(TransportEvent),
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Opening,
+    Serving,
+}
+
+enum Routing<'a> {
+    Live,
+    History {
+        conversation: &'a Conversation,
+        role: Option<&'a BotRole>,
+    },
 }
 
 struct DiscordMessage {
     user_id: String,
     channel_id: String,
-    message_id: String,
+    message_id: u64,
     text: String,
     control_text: Option<String>,
     assets: Vec<PendingAsset>,
@@ -146,6 +174,59 @@ struct DiscordMessage {
     mentions_only_others: bool,
     received: Span,
     arrival: Option<Arrival>,
+    unresolved_role: Option<UnresolvedRole>,
+}
+
+#[derive(Debug)]
+struct Routed {
+    message: Box<InboundMessage>,
+    unresolved_role: Option<UnresolvedRole>,
+}
+
+#[derive(Debug)]
+struct UnresolvedRole {
+    mentioned: Vec<String>,
+    own: String,
+    quote: Option<String>,
+}
+
+impl Routed {
+    fn resolve_role(&mut self, role: &BotRole, bot: Option<&str>) {
+        let Some(unresolved) = self.unresolved_role.take() else {
+            return;
+        };
+        if let BotRole::Managed { id } = role
+            && unresolved.mentioned.contains(id)
+        {
+            self.message.addressed = Some(true);
+            self.message.mentions_only_others = false;
+            (self.message.text, self.message.control_text) =
+                words(&unresolved.own, unresolved.quote.as_deref(), Some(id), bot);
+        }
+    }
+}
+
+fn words(
+    own: &str,
+    quote: Option<&str>,
+    role: Option<&str>,
+    bot: Option<&str>,
+) -> (String, Option<String>) {
+    let own = match (role, bot) {
+        (Some(role), Some(bot)) => {
+            std::borrow::Cow::Owned(own.replace(&format!("<@&{role}>"), &format!("<@{bot}>")))
+        }
+        (None, _) | (Some(_), None) => std::borrow::Cow::Borrowed(own),
+    };
+    // The quote stays out of the control text, so "stop" as a reply is still only a stop word.
+    match quote {
+        None => (bound_inbound(&own), None),
+        Some(quote) if own.trim().is_empty() => (bound_inbound(quote), Some(String::new())),
+        Some(quote) => (
+            bound_inbound(&format!("{own}\n{quote}")),
+            Some(bound_inbound(&own)),
+        ),
+    }
 }
 
 #[derive(Default)]
@@ -257,11 +338,16 @@ fn attachment_count(message: &Value) -> usize {
     message["attachments"].as_array().map_or(0, Vec::len)
 }
 
-fn arrival(message_id: &str, received: Instant) -> Option<Arrival> {
+pub(super) fn snowflake_time(id: u64) -> SystemTime {
     const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-    let id = message_id.parse::<u64>().ok()?;
+    SystemTime::UNIX_EPOCH + Duration::from_millis((id >> 22) + DISCORD_EPOCH_MS)
+}
+
+fn arrival(message_id: &str, received: Instant) -> Option<Arrival> {
     Arrival::new(
-        Duration::from_millis((id >> 22) + DISCORD_EPOCH_MS),
+        snowflake_time(message_id.parse().ok()?)
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()?,
         received,
     )
 }
@@ -277,11 +363,12 @@ impl DiscordTransport {
         let http = client()?;
         let production = endpoint == DISCORD_ENDPOINT;
         Ok(Self {
-            name,
+            name: name.clone(),
             endpoint: endpoint.clone(),
             token: Redacted::new(token.clone()),
             http: http.clone(),
             driver: Arc::new(DiscordDriver {
+                marks: Arc::new(marks::Marks::new(marks::Service::Discord, &name)),
                 endpoint,
                 token: Redacted::new(token),
                 http,
@@ -308,6 +395,9 @@ impl DiscordTransport {
             waiting: HashMap::new(),
             bot_roles: Lookups::new(GUILD_ROLE_CAPACITY),
             pending: VecDeque::new(),
+            seen: SeenIds::new(DEDUP_CAPACITY),
+            look: None,
+            mark_flush: None,
             native: liveness.mode == LivenessMode::Native,
         })
     }
@@ -375,7 +465,7 @@ impl DiscordTransport {
         self.heartbeat_acked = true;
 
         loop {
-            let Some(frame) = self.read_payload().await? else {
+            let Some(frame) = self.read_payload(Phase::Opening).await? else {
                 continue;
             };
             if frame["op"].as_u64() == Some(10) {
@@ -412,8 +502,22 @@ impl DiscordTransport {
         }
 
         loop {
-            match self.pump().await? {
+            match self.pump(Phase::Opening).await? {
                 PumpResult::Ready => {
+                    let opened = (SystemTime::now(), Instant::now());
+                    let bot = self
+                        .identity
+                        .user_id
+                        .as_deref()
+                        .ok_or(TransportError::Response)?;
+                    let saved = self.driver.marks.snapshot_for_look(bot, opened);
+                    self.look = Some(catchup::Look::open(
+                        self.look.take(),
+                        saved,
+                        opened,
+                        &self.name,
+                        bot,
+                    ));
                     return Ok(());
                 }
                 PumpResult::Event(event) => self.pending.push_back(event),
@@ -467,13 +571,25 @@ impl DiscordTransport {
         Ok(())
     }
 
-    async fn read_payload(&mut self) -> Result<Option<Value>, TransportError> {
+    async fn read_payload(&mut self, phase: Phase) -> Result<Option<Value>, TransportError> {
         loop {
             let frame = if let Some(deadline) = self.next_heartbeat {
                 let result = {
                     let socket = self.socket.as_mut().ok_or(TransportError::Closed)?;
                     tokio::select! {
                         result = tokio::time::timeout_at(deadline, socket.next()) => result,
+                        released = async {
+                            match &mut self.look {
+                                Some(look) => look.next(&self.driver, &mut self.bot_roles).await,
+                                None => std::future::pending().await,
+                            }
+                        }, if matches!(phase, Phase::Serving) => {
+                            self.release_look(released).await;
+                            return Ok(None);
+                        }
+                        () = self.driver.marks.flush_on_change(&mut self.mark_flush) => {
+                            return Ok(None);
+                        }
                         Some((channel, shape)) = self.resolving.next() => {
                             self.finish_lookup(channel, shape)?;
                             return Ok(None);
@@ -545,8 +661,8 @@ impl DiscordTransport {
         }
     }
 
-    async fn pump(&mut self) -> Result<PumpResult, TransportError> {
-        let Some(frame) = self.read_payload().await? else {
+    async fn pump(&mut self, phase: Phase) -> Result<PumpResult, TransportError> {
+        let Some(frame) = self.read_payload(phase).await? else {
             return Ok(PumpResult::Idle);
         };
         match frame["op"].as_u64().ok_or(TransportError::Response)? {
@@ -586,13 +702,11 @@ impl DiscordTransport {
                     "MESSAGE_CREATE" => {
                         let received = receive_span(ChatTransportKind::Discord);
                         let routed = self
-                            .routable(&frame["d"], &received)
+                            .routable_with(&frame["d"], &received, Routing::Live)
                             .instrument(received.clone())
                             .await?;
                         Ok(match routed {
-                            Some(message) => {
-                                PumpResult::Event(TransportEvent::Message(Box::new(message)))
-                            }
+                            Some(message) => PumpResult::Event(Pending::Message(message)),
                             None => PumpResult::Idle,
                         })
                     }
@@ -615,7 +729,9 @@ impl DiscordTransport {
                                 "gateway.cancel.ack.failed"
                             );
                         }
-                        Ok(PumpResult::Event(TransportEvent::CancelRequested(request)))
+                        Ok(PumpResult::Event(Pending::Event(
+                            TransportEvent::CancelRequested(request),
+                        )))
                     }
                     _ => Ok(PumpResult::Idle),
                 }
@@ -714,11 +830,160 @@ impl DiscordTransport {
         }
     }
 
+    async fn release_look(&mut self, released: catchup::Released<Conversation, Routed>) {
+        let catchup::Released {
+            chat,
+            history,
+            live,
+            opened,
+        } = released;
+        let role = match &history {
+            Some((conversation, _)) => conversation
+                .container
+                .as_deref()
+                .and_then(|guild| self.bot_roles.get(guild)),
+            None => {
+                let guild = live.iter().find_map(|routed| {
+                    routed.unresolved_role.as_ref()?;
+                    routed.message.conversation.container.as_deref()
+                });
+                match guild {
+                    Some(guild) => self.bot_role(guild).await,
+                    None => None,
+                }
+            }
+        };
+        let mut lines = Vec::new();
+        for mut routed in live {
+            let missed = routed
+                .message
+                .tracking
+                .line()
+                .and_then(|line| line.sent())
+                .is_some_and(|sent| sent <= opened.0);
+            if routed.unresolved_role.is_some() {
+                if let Some(role) = &role {
+                    routed.resolve_role(role, self.identity.user_id.as_deref());
+                } else if missed && routed.message.addressed != Some(true) {
+                    continue;
+                }
+                if !self.keep_id(&routed) {
+                    continue;
+                }
+            }
+            let message = *routed.message;
+            if missed {
+                message
+                    .tracking
+                    .missed_at(marks::Service::Discord, opened.0);
+            }
+            lines.push(message);
+        }
+        if let Some((conversation, rows)) = history {
+            for mut row in rows {
+                row["guild_id"] = json!(conversation.container);
+                let received = receive_span(ChatTransportKind::Discord);
+                let routing = Routing::History {
+                    conversation: &conversation,
+                    role: role.as_ref(),
+                };
+                match self
+                    .routable_with(&row, &received, routing)
+                    .instrument(received.clone())
+                    .await
+                {
+                    Ok(Some(Routed {
+                        message,
+                        unresolved_role,
+                    })) => {
+                        let mut message = *message;
+                        if (unresolved_role.is_none() || message.addressed == Some(true))
+                            && self.first_seen(&message)
+                        {
+                            message.received_at = opened.1;
+                            message
+                                .tracking
+                                .missed_at(marks::Service::Discord, opened.0);
+                            lines.push(message);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => dekopon_core::warn_event!(
+                        event: "gateway_discord_catchup_row_ignored", class: error.category(),
+                        error: &error, transport = %self.name, channel = %chat.channel
+                    ),
+                }
+            }
+        }
+        lines.sort_by_key(|message| {
+            message
+                .message_id
+                .native_id()
+                .and_then(|id| id.parse::<u64>().ok())
+        });
+        self.pending
+            .push_back(Pending::Event(TransportEvent::Catchup {
+                transport: self.name.clone(),
+                chat,
+                opened: opened.1,
+                lines,
+            }));
+    }
+
+    fn first_seen(&mut self, message: &InboundMessage) -> bool {
+        message
+            .message_id
+            .native_id()
+            .is_some_and(|id| self.seen.insert(id.to_owned()))
+    }
+
+    fn keep_id(&mut self, routed: &Routed) -> bool {
+        if routed.unresolved_role.is_none() || routed.message.addressed == Some(true) {
+            return self.first_seen(&routed.message);
+        }
+        routed
+            .message
+            .message_id
+            .native_id()
+            .is_some_and(|id| !self.seen.contains(id))
+    }
+
+    fn deliver(&mut self, pending: Pending) -> Option<TransportEvent> {
+        let routed = match pending {
+            Pending::Event(event) => return Some(event),
+            Pending::Message(message) => message,
+        };
+        if routed.unresolved_role.is_none() && !self.keep_id(&routed) {
+            return None;
+        }
+        let routed = match (&mut self.look, routed.message.tracking.line()) {
+            (Some(look), Some(line)) => look.hold_line(&line, routed).err()?,
+            (Some(_), None) | (None, _) => routed,
+        };
+        if routed.unresolved_role.is_some() && !self.keep_id(&routed) {
+            return None;
+        }
+        Some(TransportEvent::Message(routed.message))
+    }
+
+    #[cfg(test)]
     async fn routable(
         &mut self,
         message: &Value,
         received: &Span,
     ) -> Result<Option<InboundMessage>, TransportError> {
+        Ok(self
+            .routable_with(message, received, Routing::Live)
+            .await?
+            .map(|routed| *routed.message))
+    }
+
+    async fn routable_with(
+        &mut self,
+        message: &Value,
+        received: &Span,
+        routing: Routing<'_>,
+    ) -> Result<Option<Routed>, TransportError> {
         let received_at = Instant::now();
         let message_type = message["type"].as_u64().unwrap_or_default();
         if !matches!(message_type, 0 | REPLY_MESSAGE_TYPE) {
@@ -738,10 +1003,12 @@ impl DiscordTransport {
             self.dropped(received, DropReason::MalformedEnvelope, None);
             return Ok(None);
         };
-        if !is_snowflake(user_id) || !is_snowflake(channel_id) || !is_snowflake(message_id) {
+        let Some(id) =
+            snowflake(message_id).filter(|_| is_snowflake(user_id) && is_snowflake(channel_id))
+        else {
             self.dropped(received, DropReason::MalformedEnvelope, None);
             return Ok(None);
-        }
+        };
         let origin = Some((user_id, channel_id));
         if self.identity.user_id.as_deref() == Some(user_id) {
             self.dropped(received, DropReason::SelfAuthored, origin);
@@ -768,24 +1035,42 @@ impl DiscordTransport {
         };
 
         let guild = message["guild_id"].as_str().filter(|id| is_snowflake(id));
-        let role_mention = self.role_mention(guild, mention_roles).await;
-        // A managed-role mention is rewritten to the bot's user mention so stop words and the
-        // prompt treat both "@Dekopon" pills alike.
-        let own = match (&role_mention, self.identity.user_id.as_deref()) {
-            (Some(role), Some(bot)) => content
-                .own
-                .replace(&format!("<@&{role}>"), &format!("<@{bot}>")),
-            (None, _) | (Some(_), None) => content.own.to_owned(),
+        let found;
+        let role = match routing {
+            Routing::Live => {
+                found = match guild.filter(|_| !mention_roles.is_empty()) {
+                    Some(guild) => self.bot_role(guild).await,
+                    None => None,
+                };
+                found.as_ref()
+            }
+            Routing::History { role, .. } => role,
         };
-        // The quote stays out of the control text, so "stop" as a reply is still only a stop word.
-        let (text, control_text) = match content.quote {
-            None => (bound_inbound(&own), None),
-            Some(quote) if own.trim().is_empty() => (bound_inbound(&quote), Some(String::new())),
-            Some(quote) => (
-                bound_inbound(&format!("{own}\n{quote}")),
-                Some(bound_inbound(&own)),
-            ),
+        let role_mention = match role {
+            Some(BotRole::Managed { id })
+                if mention_roles.iter().any(|role| role.as_str() == Some(id)) =>
+            {
+                Some(id)
+            }
+            Some(BotRole::Managed { .. } | BotRole::Absent) | None => None,
         };
+        let (text, control_text) = words(
+            content.own,
+            content.quote.as_deref(),
+            role_mention.map(String::as_str),
+            self.identity.user_id.as_deref(),
+        );
+        let unresolved_role = (role.is_none() && guild.is_some() && !mention_roles.is_empty())
+            .then(|| UnresolvedRole {
+                mentioned: mention_roles
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|id| is_snowflake(id))
+                    .map(str::to_owned)
+                    .collect(),
+                own: bound_inbound(content.own),
+                quote: content.quote.as_deref().map(bound_inbound),
+            });
         let mentions = message["mentions"]
             .as_array()
             .map(Vec::as_slice)
@@ -798,7 +1083,7 @@ impl DiscordTransport {
         let incoming = DiscordMessage {
             user_id: user_id.to_owned(),
             channel_id: channel_id.to_owned(),
-            message_id: message_id.to_owned(),
+            message_id: id,
             text,
             control_text,
             assets: content.assets,
@@ -808,7 +1093,11 @@ impl DiscordTransport {
             mentions_only_others: !addressed && !mentions.is_empty(),
             received: received.clone(),
             arrival: arrival(message_id, received_at),
+            unresolved_role,
         };
+        if let Routing::History { conversation, .. } = routing {
+            return self.place(incoming, conversation.clone()).map(Some);
+        }
         let conversation = match (direct, guild) {
             (true, _) => Conversation {
                 kind: ConversationKind::DirectMessage,
@@ -817,11 +1106,18 @@ impl DiscordTransport {
                 thread: None,
             },
             (false, Some(guild)) => {
-                let Some(shape) = self.channels.get(channel_id) else {
+                if let Some(shape) = self.channels.get(channel_id) {
+                    shape.conversation(guild.to_owned(), channel_id)
+                } else if let Some(conversation) = self
+                    .look
+                    .as_ref()
+                    .and_then(|look| look.guild_conversation(guild, channel_id))
+                {
+                    conversation.clone()
+                } else {
                     self.defer(guild, incoming);
                     return Ok(None);
-                };
-                shape.conversation(guild.to_owned(), channel_id)
+                }
             }
             (false, None) => {
                 self.dropped(received, DropReason::ConversationUnresolved, origin);
@@ -932,8 +1228,7 @@ impl DiscordTransport {
             let _entered = message.received.clone().entered();
             if let Some(shape) = &shape {
                 let inbound = self.place(message, shape.conversation(guild, &channel))?;
-                self.pending
-                    .push_back(TransportEvent::Message(Box::new(inbound)));
+                self.pending.push_back(Pending::Message(inbound));
             } else {
                 self.dropped(
                     &message.received,
@@ -949,7 +1244,7 @@ impl DiscordTransport {
         &self,
         message: DiscordMessage,
         conversation: Conversation,
-    ) -> Result<InboundMessage, TransportError> {
+    ) -> Result<Routed, TransportError> {
         let DiscordMessage {
             user_id,
             channel_id,
@@ -963,14 +1258,19 @@ impl DiscordTransport {
             mentions_only_others,
             received,
             arrival,
+            unresolved_role,
         } = message;
+        let id = message_id;
+        let message_id = id.to_string();
         record_conversation(&received, &conversation);
         received.record("message.id", message_id.as_str());
         // The conversation id is minted once here and carried onto the button rather than
         // re-derived, because a thread's channel id differs from its keyed parent-thread identity.
         let conversation_id = conversation.key();
         let direct = conversation.kind == ConversationKind::DirectMessage;
-        Ok(InboundMessage {
+        let tracking = crate::message_status::Tracking::default();
+        tracking.mark_line(self.driver.marks.discord_line(&conversation, id));
+        let message = InboundMessage {
             control_text,
             slack_private_follow: false,
             slack_room_text: None,
@@ -999,21 +1299,14 @@ impl DiscordTransport {
             receive_span: received,
             received_at: Instant::now(),
             arrival,
-            tracking: Default::default(),
+            tracking,
             asset_overflow,
             input_refusal,
+        };
+        Ok(Routed {
+            message: Box::new(message),
+            unresolved_role,
         })
-    }
-
-    async fn role_mention(&mut self, guild: Option<&str>, mentioned: &[Value]) -> Option<String> {
-        let guild = guild.filter(|_| !mentioned.is_empty())?;
-        match self.bot_role(guild).await? {
-            BotRole::Managed { id } => mentioned
-                .iter()
-                .any(|role| role.as_str() == Some(id.as_str()))
-                .then_some(id),
-            BotRole::Absent => None,
-        }
     }
 
     async fn bot_role(&mut self, guild_id: &str) -> Option<BotRole> {
@@ -1021,26 +1314,8 @@ impl DiscordTransport {
             return Some(role);
         }
         let bot = self.identity.user_id.as_deref()?;
-        let body = self
-            .driver
-            .lookup(
-                &Route::new(Call::FetchRoles, guild_id),
-                &format!("guilds/{guild_id}/roles"),
-                &self.name,
-                "gateway_role_unresolved",
-                LOOKUP_TIMEOUT,
-            )
-            .await
-            .ok()?;
-        let Some(role) = BotRole::of(&body, bot) else {
-            tracing::debug!(
-                event = "gateway_role_unresolved",
-                transport = %self.name,
-                cause = "role-shape",
-                "gateway.role.unresolved"
-            );
-            return None;
-        };
+        let body = self.driver.guild_roles(guild_id, &self.name).await.ok()?;
+        let role = BotRole::read(&body, bot, &self.name)?;
         self.bot_roles.insert(guild_id.to_owned(), role.clone());
         Some(role)
     }
@@ -1164,10 +1439,13 @@ impl ChatTransport for DiscordTransport {
         Box::pin(async move {
             loop {
                 if let Some(event) = self.pending.pop_front() {
-                    return Ok(event);
+                    if let Some(event) = self.deliver(event) {
+                        return Ok(event);
+                    }
+                    continue;
                 }
-                match self.pump().await {
-                    Ok(PumpResult::Event(event)) => return Ok(event),
+                match self.pump(Phase::Serving).await {
+                    Ok(PumpResult::Event(event)) => self.pending.push_back(event),
                     Ok(PumpResult::Ready | PumpResult::Idle) => {}
                     Err(error) => {
                         self.socket = None;
@@ -1255,6 +1533,19 @@ enum BotRole {
 }
 
 impl BotRole {
+    fn read(roles: &Value, bot_user: &str, transport: &str) -> Option<Self> {
+        let role = Self::of(roles, bot_user);
+        if role.is_none() {
+            tracing::debug!(
+                event = "gateway_role_unresolved",
+                transport,
+                cause = "role-shape",
+                "gateway.role.unresolved"
+            );
+        }
+        role
+    }
+
     fn of(roles: &Value, bot_user: &str) -> Option<Self> {
         let Some(role) = roles
             .as_array()?
@@ -1302,6 +1593,7 @@ impl<V: Clone> Lookups<V> {
 }
 
 enum LookupFailure {
+    RateLimited,
     Transient,
     Permanent,
 }
@@ -1315,6 +1607,7 @@ enum Call {
     Edit,
     Delete,
     FetchMessage,
+    FetchHistory,
     FetchChannel,
     FetchRoles,
 }
@@ -1363,15 +1656,19 @@ impl Cooldowns {
         }
     }
 
+    fn until(&self, route: &Route) -> Option<Instant> {
+        self.global.max(self.routes.get(route).copied())
+    }
+
     fn remaining(&self, route: &Route) -> Option<Duration> {
-        self.global
-            .max(self.routes.get(route).copied())?
+        self.until(route)?
             .checked_duration_since(Instant::now())
             .filter(|wait| !wait.is_zero())
     }
 }
 
 pub(crate) struct DiscordDriver {
+    marks: Arc<marks::Marks>,
     endpoint: String,
     token: Redacted<String>,
     http: reqwest::Client,
@@ -1381,6 +1678,10 @@ pub(crate) struct DiscordDriver {
 
 #[async_trait]
 impl ChatDriver for DiscordDriver {
+    fn catchup_marks(&self) -> Option<&Arc<marks::Marks>> {
+        Some(&self.marks)
+    }
+
     fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
         dekopon_agent::attachment::AttachmentLimit::new(ATTACHMENTS_PER_REPLY, super::HELD_REPLY)
     }
@@ -1698,7 +1999,7 @@ impl DiscordDriver {
                     return shape;
                 }
                 Err(LookupFailure::Permanent) => return None,
-                Err(LookupFailure::Transient) => {}
+                Err(LookupFailure::RateLimited | LookupFailure::Transient) => {}
             }
         }
         None
@@ -1719,7 +2020,7 @@ impl DiscordDriver {
                 cause = "rest-cooldown",
                 "gateway.discord.lookup.failed"
             );
-            return Err(LookupFailure::Transient);
+            return Err(LookupFailure::RateLimited);
         }
         let response = self
             .http
@@ -1761,14 +2062,24 @@ impl DiscordDriver {
             status = status.as_u16(),
             "gateway.discord.lookup.failed"
         );
-        if status.is_server_error()
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || status == reqwest::StatusCode::REQUEST_TIMEOUT
-        {
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            Err(LookupFailure::RateLimited)
+        } else if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
             Err(LookupFailure::Transient)
         } else {
             Err(LookupFailure::Permanent)
         }
+    }
+
+    async fn guild_roles(&self, guild: &str, transport: &str) -> Result<Value, LookupFailure> {
+        self.lookup(
+            &Route::new(Call::FetchRoles, guild),
+            &format!("guilds/{guild}/roles"),
+            transport,
+            "gateway_role_unresolved",
+            LOOKUP_TIMEOUT,
+        )
+        .await
     }
 
     async fn liveness_send(
@@ -2513,9 +2824,14 @@ fn is_interaction_token(value: &str) -> bool {
 }
 
 fn is_snowflake(value: &str) -> bool {
+    snowflake(value).is_some()
+}
+
+fn snowflake(value: &str) -> Option<u64> {
     value
         .parse::<u64>()
-        .is_ok_and(|parsed| parsed != 0 && parsed.to_string() == value)
+        .ok()
+        .filter(|parsed| *parsed != 0 && parsed.to_string() == value)
 }
 
 fn is_fatal(error: &TransportError) -> bool {
@@ -2752,6 +3068,10 @@ mod unit_tests {
 
     fn driver(endpoint: &str) -> DiscordDriver {
         DiscordDriver {
+            marks: Arc::new(super::marks::Marks::new(
+                super::marks::Service::Discord,
+                "discord",
+            )),
             endpoint: endpoint.to_owned(),
             token: Redacted::new("bot-secret".to_owned()),
             http: client().expect("the shared client builds"),
@@ -4200,10 +4520,10 @@ mod unit_tests {
         transport
             .finish_lookup("100".to_owned(), Some(ChannelShape::Channel))
             .unwrap();
-        let Some(super::TransportEvent::Message(placed)) = transport.pending.pop_front() else {
+        let Some(super::Pending::Message(placed)) = transport.pending.pop_front() else {
             panic!("the resolved channel places the message");
         };
-        let arrival = placed.arrival.unwrap();
+        let arrival = placed.message.arrival.unwrap();
         assert!(arrival.took >= Duration::from_secs(60), "{arrival:?}");
         assert!(
             arrival.elapsed() - arrival.took >= LOOKUP * 2,

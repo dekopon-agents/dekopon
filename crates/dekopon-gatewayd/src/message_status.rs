@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::SystemTime};
 
+use crate::transport::marks;
+
 use dekopon_agent::CancelSource;
 use dekopon_concurrency::Mutex;
 use tokio::sync::oneshot;
@@ -46,9 +48,9 @@ impl TurnWatch {
 struct Watchers {
     turn: Option<TurnWatch>,
     owed: Vec<Owed>,
-    slack: Option<Arc<crate::transport::slack::marks::Line>>,
-    joined: Vec<Arc<crate::transport::slack::marks::Line>>,
-    missed: Option<SystemTime>,
+    line: Option<Arc<marks::Line>>,
+    joined: Vec<Arc<marks::Line>>,
+    missed: Option<marks::Missed>,
 }
 
 #[derive(Clone)]
@@ -87,12 +89,12 @@ impl Tracking {
         })
     }
 
-    pub(crate) fn slack_line(&self, line: Arc<crate::transport::slack::marks::Line>) {
-        self.0.lock().slack = Some(line);
+    pub(crate) fn mark_line(&self, line: Arc<marks::Line>) {
+        self.0.lock().line = Some(line);
     }
 
-    pub(crate) fn line(&self) -> Option<Arc<crate::transport::slack::marks::Line>> {
-        self.0.lock().slack.clone()
+    pub(crate) fn line(&self) -> Option<Arc<marks::Line>> {
+        self.0.lock().line.clone()
     }
 
     pub(crate) fn waits_for_catchup(&self) -> bool {
@@ -112,18 +114,21 @@ impl Tracking {
         }
     }
 
-    fn lines(&self) -> Vec<Arc<crate::transport::slack::marks::Line>> {
+    fn lines(&self) -> Vec<Arc<marks::Line>> {
         let watchers = self.0.lock();
         watchers
-            .slack
+            .line
             .iter()
             .chain(&watchers.joined)
             .cloned()
             .collect()
     }
 
-    pub(crate) fn posts(&self) -> Vec<crate::transport::slack::marks::Post> {
-        self.lines().iter().map(|line| line.post()).collect()
+    pub(crate) fn posts(&self) -> Vec<marks::Post> {
+        self.lines()
+            .iter()
+            .filter_map(|line| line.slack_post())
+            .collect()
     }
 
     pub(crate) async fn checkpoint(&self) -> Result<(), crate::store::StoreFailed> {
@@ -134,11 +139,11 @@ impl Tracking {
         Ok(())
     }
 
-    pub(crate) fn missed_at(&self, opened: SystemTime) {
-        self.0.lock().missed = Some(opened);
+    pub(crate) fn missed_at(&self, service: marks::Service, opened: SystemTime) {
+        self.0.lock().missed = Some(marks::Missed::new(service, opened));
     }
 
-    pub(crate) fn missed(&self) -> Option<SystemTime> {
+    pub(crate) fn missed(&self) -> Option<marks::Missed> {
         self.0.lock().missed
     }
 
@@ -153,7 +158,7 @@ impl Tracking {
         let incoming = std::mem::take(&mut *other.0.lock());
         let mut watchers = self.0.lock();
         watchers.owed.extend(incoming.owed);
-        watchers.joined.extend(incoming.slack);
+        watchers.joined.extend(incoming.line);
         watchers.joined.extend(incoming.joined);
         let joined = if watchers.turn.is_none() {
             watchers.turn = incoming.turn;

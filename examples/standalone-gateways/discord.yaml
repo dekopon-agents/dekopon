@@ -1,6 +1,7 @@
 # Discord. In the developer portal create an application and its bot, copy the bot token into
 # DISCORD_BOT_TOKEN, enable the Message Content intent for any route beyond direct messages, and
-# invite the bot to your server with the bot scope.
+# invite the bot to your server with the bot scope. Give it Read Message History in channels
+# where it should catch up after a restart or reconnect.
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: catalog.yaml
 broker:

@@ -648,15 +648,14 @@ impl Mailbox {
             .receive_span
             .in_scope(|| record_admission(&entry.message, label.label(), depth + 1, None));
         let older = entry.message.tracking.missed().and_then(|_| {
-            let stamp = entry.message.message_id.native_id()?;
+            let stamp = entry.message.tracking.line()?;
             self.line.iter().position(|waiting| {
                 same_conversation(&waiting.message.conversation, &entry.message.conversation)
-                    && waiting.message.tracking.line().is_some()
                     && waiting
                         .message
-                        .message_id
-                        .native_id()
-                        .is_some_and(|id| id > stamp)
+                        .tracking
+                        .line()
+                        .is_some_and(|line| line.is_after(&stamp))
             })
         });
         self.line.insert(older.unwrap_or(self.line.len()), entry);
@@ -1330,7 +1329,7 @@ impl SessionGate {
     pub(crate) fn ready_after_catchup(
         &self,
         transport: &str,
-        chat: &crate::transport::slack::marks::ChatKey,
+        chat: &crate::transport::marks::ChatKey,
     ) -> Vec<AdmissionKey> {
         let mut floor = self.in_flight.lock();
         let Floor { holders, line } = &mut *floor;
@@ -3723,11 +3722,11 @@ impl SessionSteers {
                 | participants::Authorized::Notice(..)
                 | participants::Authorized::Mail => None,
             };
-            if let Some(opened) = missed
+            if let Some(missed) = missed
                 && !self.catchup_note.swap(true, Ordering::Relaxed)
             {
                 self.raw_texts.lock().push(TakenSteer::Notice);
-                shown.push(Shown::new(crate::transport::slack::marks::note(opened)));
+                shown.push(Shown::new(missed.note()));
             }
             match entry {
                 participants::Authorized::Request {
@@ -5014,8 +5013,8 @@ async fn session_turn(
         .map(|heard| (heard.text, heard.room))
         .unzip();
     let text = message.tracking.time_line(text);
-    if let Some(opened) = missed {
-        earlier.insert(0, crate::transport::slack::marks::note(opened));
+    if let Some(missed) = missed {
+        earlier.insert(0, missed.note());
     }
     let room_posts = slack_history::Posts {
         before_the_lead: before

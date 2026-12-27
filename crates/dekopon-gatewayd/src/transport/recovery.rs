@@ -210,7 +210,7 @@ impl ChatTransport for RecoveringTransport {
                     Ok(event) => return Ok(event),
                     Err(error) => {
                         let identity = self.open(Some(error)).await?;
-                        if self.inner.driver().slack().is_some() {
+                        if self.inner.driver().catchup_marks().is_some() {
                             return Ok(TransportEvent::Connected {
                                 name: self.name().to_owned(),
                                 identity,

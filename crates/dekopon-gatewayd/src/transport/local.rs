@@ -1196,7 +1196,7 @@ mod unit_tests {
             }
             TransportEvent::LateForward(message) => message,
             TransportEvent::Connected { .. }
-            | TransportEvent::SlackCatchup { .. }
+            | TransportEvent::Catchup { .. }
             | TransportEvent::Delivery(..)
             | TransportEvent::CancelRequested(_)
             | TransportEvent::Question(_)
