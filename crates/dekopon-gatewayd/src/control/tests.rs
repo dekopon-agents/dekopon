@@ -2313,7 +2313,22 @@ fn helper_failure(line: &str) -> (&str, &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pickup_after_retries_keeps_the_exact_request_and_never_replays_commands() {
-    use crate::tests::failover::{answer_events, dropped_after, streamed};
+    use crate::tests::failover::{answer_events, dropped_after};
+    let dropped = dropped_after(&answer_events("discard this partial stream"));
+    pickup_after_settled_calls([dropped.clone(), dropped]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pickup_after_an_empty_completion_keeps_one_read_and_one_create() {
+    let reason = pickup_after_settled_calls([crate::tests::failover::streamed("")]).await;
+    assert_eq!(
+        reason,
+        "model returned neither tool calls nor a final answer"
+    );
+}
+
+async fn pickup_after_settled_calls<const N: usize>(failures: [Vec<u8>; N]) -> String {
+    use crate::tests::failover::{answer_events, streamed};
     use dekopon_broker_protocol::{Arg, BrokerRequest};
     use dekopon_test_support::LoopbackServer;
 
@@ -2337,13 +2352,12 @@ async fn pickup_after_retries_keeps_the_exact_request_and_never_replays_commands
         ),
     ];
     let delta = json!({"choices":[{"delta":{"content":"checking now", "tool_calls":calls}}]});
-    let dropped = dropped_after(&answer_events("discard this partial stream"));
-    let vendor = LoopbackServer::sequence([
-        streamed(&format!("data: {delta}\n\n")),
-        dropped.clone(),
-        dropped,
-        streamed(&answer_events("value-9572, comment 81")),
-    ]);
+    let vendor = LoopbackServer::sequence(
+        [streamed(&format!("data: {delta}\n\n"))]
+            .into_iter()
+            .chain(failures)
+            .chain([streamed(&answer_events("value-9572, comment 81"))]),
+    );
     let fixture = crate::children::tests::Fixture::with_vendor(&vendor.url()).await;
     fixture.broker.messaging.store(true, Ordering::Release);
     let listener = Subagents::serve(&fixture).await;
@@ -2354,7 +2368,7 @@ async fn pickup_after_retries_keeps_the_exact_request_and_never_replays_commands
         .post(parent.scope.clone(), "local-qwen", body, body)
         .await;
     assert_eq!(status, 502, "{line}");
-    let (id, _) = helper_failure(&line);
+    let (id, reason) = helper_failure(&line);
     assert!(!line.contains("value-9572") && !line.contains("discard this"));
     assert_eq!(
         listener
@@ -2362,7 +2376,7 @@ async fn pickup_after_retries_keeps_the_exact_request_and_never_replays_commands
             .await,
         (200, "value-9572, comment 81".into())
     );
-    let requests: Vec<serde_json::Value> = (0..4)
+    let requests: Vec<serde_json::Value> = (0..N + 2)
         .map(|_| {
             let wire = vendor.request_text();
             serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap()
@@ -2370,7 +2384,9 @@ async fn pickup_after_retries_keeps_the_exact_request_and_never_replays_commands
         .collect();
     vendor.join();
     let mut expected = requests[1].clone();
-    assert_eq!(requests[2], expected);
+    for retry in &requests[2..=N] {
+        assert_eq!(retry, &expected);
+    }
     assert_eq!(expected["reasoning_effort"], "high");
     assert_eq!(expected["tools"], requests[0]["tools"]);
     let messages = expected["messages"].as_array_mut().unwrap();
@@ -2401,7 +2417,7 @@ async fn pickup_after_retries_keeps_the_exact_request_and_never_replays_commands
         &clipped[clipped.len().saturating_sub(400)..]
     );
     messages.push(json!({"role":"user","content":"[message from your parent agent]\nFinish."}));
-    assert_eq!(requests[3], expected);
+    assert_eq!(requests[N + 1], expected);
     assert_eq!(fixture.broker.comments.lock().as_slice(), ["test comment"]);
     let observed = fixture.broker.requests.lock();
     let mut commands = Vec::new();
@@ -2446,6 +2462,71 @@ async fn pickup_after_retries_keeps_the_exact_request_and_never_replays_commands
         format!("{}{SUBAGENTS_PATH}/local-qwen", listener.origin)
     );
     assert_eq!(request.body.as_bytes(), body);
+    reason.to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pickup_after_a_token_refusal_keeps_stdin_and_only_the_admitted_direction() {
+    use dekopon_model_token_governor::{
+        Budget, Call, Estimate, MeterSpec, Metering, Outcome, Tokens, Via,
+    };
+
+    let limit = Tokens(1_000_000);
+    let budget = Budget::new(
+        "writer".parse().unwrap(),
+        None,
+        &[MeterSpec::Session {
+            limit,
+            length: Duration::from_secs(3600),
+        }],
+        (Metering::system_clock())(),
+    );
+    let fixture = crate::children::tests::Fixture::new(false, vec![budget], 1).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let body = br#"{"task":"[fail] review","input":"only copy of the input"}"#;
+    let (status, line) = listener
+        .post(parent.scope.clone(), "local-qwen", body, body)
+        .await;
+    assert_eq!(status, 502);
+    let id = helper_failure(&line).0;
+    let held = fixture
+        .metering()
+        .admit_past_limit(
+            Call {
+                agent: parent.scope.agent.clone(),
+                model: "local-qwen".into(),
+                backend: "openai-compatible",
+                via: Via::Agent,
+                effort: None,
+            },
+            Estimate {
+                input: limit,
+                output_reserve: Tokens(0),
+            },
+        )
+        .unwrap();
+    let send = |text: &str| listener.message(&parent.scope, id, json!({"text": text}));
+    let (status, refusal) = send("Refused direction").await;
+    assert_eq!(status, 502, "{refusal}");
+    assert!(refusal.contains("token budget"), "{refusal}");
+    assert_eq!(fixture.script.calls(), 1);
+    held.settle(Outcome::NotSent);
+    assert_eq!(send("Finish.").await, (200, "child answer".into()));
+    let prompts = fixture.script.prompts.lock();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].contains("only copy of the input"));
+    let mut expected: Vec<serde_json::Value> = serde_json::from_str(&prompts[0]).unwrap();
+    expected.push(json!(dekopon_model::model::ModelMessage::user(
+        "[message from your parent agent]\nFinish."
+    )));
+    assert_eq!(
+        serde_json::from_str::<Vec<serde_json::Value>>(&prompts[1]).unwrap(),
+        expected
+    );
+    assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2510,9 +2591,6 @@ async fn pickup_refuses_changed_tool_access_and_forgets_the_record_with_its_pare
             "the helper's access changed. Check its work before starting again".into()
         )
     );
-    let (_, forgotten) = fail().await;
-    fixture.call(&parent).origin.failures.clear();
-    assert_eq!(send(helper_failure(&forgotten).0).await.0, 404);
     assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
     let (_, ended) = fail().await;
     let scope = parent.scope.clone();
@@ -2530,7 +2608,7 @@ async fn pickup_refuses_changed_tool_access_and_forgets_the_record_with_its_pare
             404
         );
     }
-    assert_eq!(fixture.script.calls(), 3);
+    assert_eq!(fixture.script.calls(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -66,6 +66,7 @@ pub(super) struct Attempt {
     pub(super) receipt: Option<ReadReceipt>,
     pub(super) spawn: Spawn,
     pub(super) checkpoint: Option<FailedRequest>,
+    pub(super) charge: Option<Charge>,
 }
 
 impl Assignment {
@@ -88,6 +89,7 @@ impl Assignment {
                 prompt: prompt(task, answers),
                 receipt: None,
                 checkpoint: None,
+                charge: None,
             }),
             Self::Continue(spawn, direction, sent) => {
                 let saved = failures.take(&spawn).ok_or(ChildRefusal::Unavailable)?;
@@ -102,6 +104,7 @@ impl Assignment {
                     prompt: Speaker::ParentAgent(answers).render(&direction),
                     receipt: sent.map(|sent| ReadReceipt::accepted(sent, tracing::Span::current())),
                     checkpoint: Some(saved.request),
+                    charge: Some(saved.charge),
                 })
             }
         }
@@ -114,7 +117,7 @@ pub(crate) struct Saved {
     rights: Rights,
     claim: Attestation,
     principal: PrincipalId,
-    _charge: Charge,
+    charge: Charge,
 }
 
 impl Saved {
@@ -123,6 +126,7 @@ impl Saved {
         total: &Arc<AtomicUsize>,
         spawn: Spawn,
         request: FailedRequest,
+        previous: Option<Charge>,
     ) -> Result<Box<Self>, Unavailable> {
         if leg.has_uncertain_call() {
             return Err(Unavailable::Uncertain);
@@ -141,7 +145,10 @@ impl Saved {
             rights,
             claim: claim.clone(),
             principal: principal.clone(),
-            _charge: Charge::reserve(total, bytes)?,
+            charge: match previous.filter(|charge| charge.bytes == bytes) {
+                Some(charge) => charge,
+                None => Charge::reserve(total, bytes)?,
+            },
         }))
     }
 }
@@ -160,7 +167,7 @@ pub(crate) enum Unavailable {
     Measure(#[from] serde_json::Error),
 }
 
-struct Charge {
+pub(super) struct Charge {
     total: Arc<AtomicUsize>,
     bytes: usize,
 }

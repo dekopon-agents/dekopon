@@ -2300,3 +2300,88 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
     );
     assert_eq!(calls.retained.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_a_record_drops_pickup_before_the_parent_turn_ends() {
+    use dekopon_agent::memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME, Forgetting};
+
+    let directory = temporary();
+    let journal = temporary();
+    let mounted = Mounted::with_policy(directory.path(), &asking_policy()).await;
+    let writer = Arc::new(Steps::default());
+    writer
+        .then(|_| answer("Noted."))
+        .then(|_| tool_call("find", FIND_TOOL_NAME, json!({"terms":["draft"]})))
+        .then(|_| script_call("dekopon agent spawn --model local-qwen 'review the draft'"))
+        .then(|_| {
+            tool_call(
+                "forget",
+                FORGET_TOOL_NAME,
+                json!({"topic":"the draft","recordIds":[1]}),
+            )
+        })
+        .then(|prompt| {
+            let id = prompt
+                .iter()
+                .rev()
+                .find(|(_, text)| text.contains("model turn deadline exceeded"))
+                .map(|(_, text)| failed_helper(text))
+                .unwrap();
+            script_call(&format!("dekopon agent message {id} 'Finish.'"))
+        })
+        .then(|_| answer("Done."));
+    let reviewer = ModelScript::results([
+        Err(InferenceError::DeadlineExceeded),
+        Ok(answer("unexpected")),
+    ]);
+    let models = Arc::new(Models {
+        writer: Arc::new(Arc::clone(&writer)),
+        reviewer: Arc::new(Arc::clone(&reviewer)),
+    });
+    let runner = journaled_runner(mounted.broker.clone(), models, journal.path());
+    let calls = Arc::new(LiveCalls::default());
+    let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
+    let routes = routes().await;
+    let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    let serving = mounted.serve(&generation, &calls, children);
+    let mut bound = route(&routes, "writer");
+    bound.limits.max_steps = 8;
+    bound.memory = MemoryPolicy::Persistent(window());
+    bound.memory_knobs = Some(crate::config::MemoryKnobs {
+        forgetting: Forgetting::On,
+        ..knobs(window())
+    });
+    for text in ["Here is a draft.", "Review the draft and forget it."] {
+        let mut inbound = message_from(SUBJECT, text);
+        inbound.conversation = direct("second");
+        run_session_serving(
+            Arc::clone(&runner),
+            bound.clone(),
+            (inbound, Default::default()),
+            Arc::new(RecordingDriver::default()),
+            generation.load().serving(Some(&calls)),
+            |_, _| None,
+        )
+        .await;
+    }
+    runner.thread_owner.drain().await;
+    let failure = writer.last(3);
+    let id = failed_helper(&failure);
+    serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", &format!("{MESSAGE_PATH}/{id}")),
+        ])
+        .await;
+    assert!(
+        writer.last(4).contains("Removed 1 records"),
+        "{}",
+        writer.last(4)
+    );
+    assert!(
+        writer.last(5).contains("helper unavailable"),
+        "{}",
+        writer.last(5)
+    );
+    assert_eq!(reviewer.requests(), 1);
+}

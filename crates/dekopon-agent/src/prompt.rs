@@ -1252,6 +1252,7 @@ where
 
     let mut models = Vec::new();
     let mut completed_turns = 0;
+    let mut pickup_prefix = None;
     if let Some(saved) = checkpoint.as_deref_mut().and_then(Option::take) {
         let direction = messages.pop().ok_or(PromptError::IncompatibleHistory)?;
         if saved.model != model.model_key()
@@ -1266,6 +1267,7 @@ where
             return Err(PromptError::IncompatibleHistory);
         }
         messages = saved.messages;
+        pickup_prefix = Some(messages.len());
         messages.push(direction);
         completed_turns = saved.completed_turns;
     }
@@ -1341,10 +1343,21 @@ where
             source.prepare_request(&mut request_messages, asset_bytes.text)
         });
         let inventory = asset_request.inventory;
-        let upstream = model.model_key().upstream().to_owned();
+        let key = model.model_key();
+        let upstream = key.upstream().to_owned();
         if !models.contains(&upstream) {
             models.push(upstream);
         }
+        let save = |messages, tools, completed_turns| {
+            if let Some(slot) = checkpoint.as_deref_mut() {
+                *slot = Some(FailedRequest {
+                    model: key,
+                    tools,
+                    messages,
+                    completed_turns,
+                });
+            }
+        };
         let completion = {
             let mut on_event = |event| stream.observe(event);
             model.complete(
@@ -1461,6 +1474,12 @@ where
                     "accounting.model.turn"
                 );
                 if completed_turns == 0 {
+                    if let Some(prefix) = pickup_prefix
+                        && refusal.retry_after().is_some()
+                    {
+                        messages.truncate(prefix);
+                        save(messages, model_tools, completed_turns);
+                    }
                     return Err(InferenceError::OverBudget(refusal).into());
                 }
                 if let Some(closing) = closing {
@@ -1486,15 +1505,8 @@ where
                     },
                     "accounting.model.turn"
                 );
-                if closing.is_none()
-                    && let Some(slot) = checkpoint
-                {
-                    *slot = Some(FailedRequest {
-                        model: model.model_key(),
-                        tools: model_tools,
-                        messages: request_messages,
-                        completed_turns,
-                    });
+                if closing.is_none() {
+                    save(request_messages, model_tools, completed_turns);
                 }
                 return Err(closing.map_or_else(|| error.into(), |closing| closing.unanswered));
             }
@@ -1979,6 +1991,9 @@ where
                     )
                 }
                 None => {
+                    if closing.is_none() && completed_turns < limits.max_steps {
+                        save(request_messages, model_tools, completed_turns);
+                    }
                     return Err(
                         closing.map_or(PromptError::EmptyAnswer, |closing| closing.unanswered)
                     );

@@ -309,7 +309,13 @@ impl Children {
                     let (outcome, _captured) =
                         run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
                     let history = attempt.checkpoint.map(|request| {
-                        Saved::new(&runtime.invoker, &retained, attempt.spawn, request)
+                        Saved::new(
+                            &runtime.invoker,
+                            &retained,
+                            attempt.spawn,
+                            request,
+                            attempt.charge,
+                        )
                     });
                     Ok::<_, ChildRefusal>(Finished {
                         outcome,
@@ -380,7 +386,7 @@ fn refusal(
             pickup,
             failure: ModelFailure::AtEffort { effort, words },
         }
-    } else if let PromptError::Model(error) = error {
+    } else if matches!(error, PromptError::Model(_) | PromptError::EmptyAnswer) {
         ChildRefusal::Model {
             pickup,
             failure: ModelFailure::Other(error.to_string()),
@@ -1044,6 +1050,10 @@ pub(crate) mod tests {
                 .models
                 .insert("local-qwen".into(), Arc::new(model));
             fixture
+        }
+
+        pub(crate) fn metering(&self) -> &Arc<Metering> {
+            &self.children.metering
         }
 
         pub(crate) fn tree(&self, timeout: Duration) -> TreeContext {

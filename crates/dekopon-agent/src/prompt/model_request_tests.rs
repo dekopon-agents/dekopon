@@ -375,3 +375,36 @@ fn pickup_preserves_intervening_directions_and_rejects_a_different_model_or_tool
     assert!(matches!(result, Err(PromptError::IncompatibleHistory)));
     assert_eq!(model.observed_messages.lock().len(), previous + 1);
 }
+
+#[test]
+fn pickup_counts_an_empty_completion_against_the_step_limit() {
+    use super::PromptError;
+    let runtime = RecordingRuntime::new(0);
+    for maximum in [1, 2] {
+        let model = ScriptedModel::new([answer("  "), answer("done")]);
+        let mut checkpoint = None;
+        let (failed, _) = run_prompt_session(
+            &model,
+            &runtime,
+            SessionInputs::new("work", limits(maximum, 1)).with_checkpoint(&mut checkpoint),
+            &[],
+        );
+        assert!(matches!(failed, Err(PromptError::EmptyAnswer)));
+        if maximum == 1 {
+            assert!(checkpoint.is_none());
+            continue;
+        }
+        assert!(checkpoint.is_some());
+        let (resumed, _) = run_prompt_session(
+            &model,
+            &runtime,
+            SessionInputs::new("finish", limits(maximum, 1)).with_checkpoint(&mut checkpoint),
+            &[],
+        );
+        assert_eq!(resumed.unwrap().model_turns, 2);
+        let seen = model.observed_messages.lock();
+        let mut expected = seen[0].clone();
+        expected.push(ModelMessage::user("finish"));
+        assert_eq!(seen[1], expected);
+    }
+}
