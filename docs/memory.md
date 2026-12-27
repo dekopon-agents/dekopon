@@ -91,15 +91,14 @@ locator, and is evicted with its record.
 Direct messages belong to their sender. Ordinary channels share history.
 Both require matching grants under `paranoid`.
 
-With `relaxed`, you keep your conversation and its files as tools change. Shared threads replay
-other people's tool results and files even to participants with fewer tools. Text a tool fetched can
-steer the model on another person's later turn.
+With `relaxed`, conversations and files survive grant changes. Even participants with fewer tools
+can see others' results and files in shared threads. Fetched text can steer later turns.
 
-With storage, registered participants in a Slack group DM or invited or followed private
-thread share retained turns, including tool results and record reads, across grant changes.
-Tool-step reasoning replays only with matching grants. Private threads stay separate. Group DMs
-share by thread unless `memory.level: channel` pools them. Only the current file list identifies
-usable files.
+With storage, registered participants in Slack group DMs and invited or followed private threads
+share turns, tool results and record reads across grants. Quoted posts from unregistered speakers
+can steer how the model uses a member's grants. Tool-step reasoning requires matching grants.
+Private threads stay separate. Group DMs share by thread unless `memory.level: channel` pools them.
+Only the current file list identifies usable files.
 
 ## Big script results
 

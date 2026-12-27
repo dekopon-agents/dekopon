@@ -1,3 +1,4 @@
+use super::records::TextSink as _;
 use super::*;
 use dekopon_agent::memory_tools::Target;
 use tools::ForgetGrant;

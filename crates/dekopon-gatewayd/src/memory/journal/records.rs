@@ -58,6 +58,8 @@ pub(crate) struct Header {
 pub(crate) struct Span {
     pub item: u32,
     pub field: Field,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_bytes: Option<u64>,
     pub kind: Kind,
     pub rel_offset: u64,
     pub len: u64,
@@ -333,6 +335,7 @@ fn corrupt(error: serde_json::Error) -> JournalError {
 
 struct BodyWriter<W> {
     out: W,
+    room: bool,
     offset: u64,
     spans: Vec<Span>,
 }
@@ -359,8 +362,23 @@ impl<W: Write> BodyWriter<W> {
     fn text(&mut self, item: u32, field: Field, value: &str) -> Result<(), JournalError> {
         let start = self.offset;
         self.json(value)?;
+        let quote_bytes = match field {
+            Field::User { .. } | Field::Steer { .. } => {
+                (self.room && RoomMessage::quoted(value)).then_some(value.len() as u64)
+            }
+            Field::Instruction { .. }
+            | Field::Assistant { .. }
+            | Field::Plain { .. }
+            | Field::Opaque { .. }
+            | Field::CallId
+            | Field::RejectedTool
+            | Field::Step
+            | Field::Arguments { .. }
+            | Field::Result { .. } => None,
+        };
         self.spans.push(Span {
             item,
+            quote_bytes,
             field,
             kind: Kind::Escaped,
             rel_offset: start + 1,
@@ -441,6 +459,7 @@ impl<W: Write> BodyWriter<W> {
                         model: model.clone(),
                         prefix: bytes.prefix(),
                     },
+                    quote_bytes: None,
                     kind: Kind::Raw,
                     rel_offset: start,
                     len: self.offset - start,
@@ -494,6 +513,7 @@ impl<W: Write> BodyWriter<W> {
                 self.spans.push(Span {
                     item: index,
                     field: Field::Step,
+                    quote_bytes: None,
                     kind: Kind::Raw,
                     rel_offset: self.offset,
                     len: 0,
@@ -535,6 +555,7 @@ pub(super) fn encode_record(
     u32::try_from(record.original.len()).map_err(|_invalid| JournalError::Corrupt)?;
     let mut body = BodyWriter {
         out: &mut *out,
+        room: record.room_message.is_some(),
         offset: 0,
         spans: Vec::new(),
     };
@@ -1359,18 +1380,43 @@ impl Audience {
     }
 }
 
+pub(crate) enum Quotes {
+    None,
+    Whole,
+    Split { start: u64, end: u64 },
+}
+
 pub(crate) struct RecordText {
     pub total: u64,
     pub selected: Vec<u8>,
-}
-
-struct Window {
-    total: u64,
+    pub quotes: Quotes,
     range: Option<(u64, u64)>,
-    selected: Vec<u8>,
 }
 
-impl Window {
+pub(super) trait TextSink {
+    fn push(&mut self, bytes: &[u8]);
+    fn quote(&mut self, _bytes: u64) {}
+}
+
+impl TextSink for RecordText {
+    fn quote(&mut self, bytes: u64) {
+        if let Some((start, end)) = self.range {
+            let from = self.total;
+            let to = from.saturating_add(bytes);
+            if start < to && end > from {
+                self.quotes = if start > from || end < to {
+                    self.range = None;
+                    Quotes::Split {
+                        start: from,
+                        end: to,
+                    }
+                } else {
+                    Quotes::Whole
+                };
+            }
+        }
+    }
+
     fn push(&mut self, bytes: &[u8]) {
         let from = self.total;
         self.total += bytes.len() as u64;
@@ -1392,22 +1438,20 @@ pub(crate) fn record_text(
     head: &Head,
     range: Option<(u64, u64)>,
 ) -> Result<RecordText, JournalError> {
-    let mut window = Window {
+    let mut window = RecordText {
         total: 0,
+        quotes: Quotes::None,
         range,
         selected: Vec::new(),
     };
-    visit_text(file, head, &mut |bytes| window.push(bytes))?;
-    Ok(RecordText {
-        total: window.total,
-        selected: window.selected,
-    })
+    visit_text(file, head, &mut window)?;
+    Ok(window)
 }
 
-pub(crate) fn visit_text(
+pub(super) fn visit_text(
     file: &File,
     head: &Head,
-    sink: &mut dyn FnMut(&[u8]),
+    sink: &mut impl TextSink,
 ) -> Result<(), JournalError> {
     let mut buffer = vec![0; BUFFER];
     let mut first = true;
@@ -1434,12 +1478,12 @@ pub(crate) fn visit_text(
             | Field::Assistant { .. }
             | Field::Plain { .. } => {
                 if !first {
-                    sink(b"\n");
+                    sink.push(b"\n");
                 }
             }
             Field::Arguments { tool: named, .. } => {
                 if !first {
-                    sink(b"\n");
+                    sink.push(b"\n");
                 }
                 let name = match named {
                     NamedTool::Rejected => tool.take().unwrap_or_default(),
@@ -1478,18 +1522,23 @@ pub(crate) fn visit_text(
                     Some(Outcome::Refused) => "refused".to_owned(),
                     Some(Outcome::Failed) | None => "failed".to_owned(),
                 };
-                sink(format!("[tool: {name}, outcome: {outcome}]\n[request] ").as_bytes());
+                sink.push(format!("[tool: {name}, outcome: {outcome}]\n[request] ").as_bytes());
             }
-            Field::Result { .. } => sink(b"\n[result] "),
+            Field::Result { .. } => sink.push(b"\n[result] "),
         }
         first = false;
-        decode_escaped(file, offset, span.len, &mut buffer, sink)?;
+        if let Some(bytes) = span.quote_bytes {
+            sink.quote(bytes);
+        }
+        decode_escaped(file, offset, span.len, &mut buffer, &mut |bytes| {
+            sink.push(bytes)
+        })?;
         if let Field::Result {
             receipt: Some(receipt),
             ..
         } = &span.field
         {
-            sink(format!("\n{receipt}").as_bytes());
+            sink.push(format!("\n{receipt}").as_bytes());
         }
     }
     Ok(())

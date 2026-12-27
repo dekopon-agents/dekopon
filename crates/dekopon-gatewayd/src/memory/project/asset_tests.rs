@@ -260,7 +260,7 @@ async fn a_pin_on_an_image_without_image_modality_is_unavailable() {
             tools
                 .read(Target::Asset(asset.number), "summary-1", None)
                 .unwrap(),
-            "caption"
+            dekopon_agent::memory_tools::MemoryRead::Replay("caption".into())
         );
         assert!(
             matches!(tools.read(Target::Asset(asset.number), "native", None), Err(MemoryRefusal::RepresentationUnavailable { available }) if available == [Rung::Summary(NonZeroU8::MIN), Rung::Metadata])

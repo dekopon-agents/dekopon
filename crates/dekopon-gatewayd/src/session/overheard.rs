@@ -930,21 +930,34 @@ impl Listening {
         let FollowUp {
             message, receipts, ..
         } = entry;
-        let mut text = companion(Overheard(&message))?;
-        let kept = match by {
-            Introduction::NotNeeded => None,
+        let (text, kept) = match by {
+            Introduction::NotNeeded => (companion(Overheard(&message))?, None),
             Introduction::Registered(speaker) => {
+                let text = companion(Overheard(&message))?;
                 let authored = message.slack_authored().unwrap_or(&message.text);
                 let with_preview = message
                     .slack_room_text
                     .as_ref()
                     .is_some_and(|room| room.preview_visible(&text));
                 let words = beside_its_files(&message, authored);
-                Some((attributed_prompt(Some(&speaker), &words), with_preview))
+                (
+                    text,
+                    Some((attributed_prompt(Some(&speaker), &words), with_preview)),
+                )
             }
             Introduction::Unregistered => {
-                slack_history::UNREGISTERED_ROOM_MESSAGE.clone_into(&mut text);
-                Some((text.clone(), false))
+                let prefix = message.tracking.time_line(String::new());
+                let text = slack_history::unregistered(
+                    &message,
+                    Shown::MAX_BYTES.saturating_sub(prefix.len()),
+                );
+                let cap = slack_history::capture_cap(&self.route);
+                let kept = if text.len() <= cap {
+                    text.clone()
+                } else {
+                    slack_history::unregistered(&message, cap)
+                };
+                (text, Some((kept, false)))
             }
         };
         let room = kept

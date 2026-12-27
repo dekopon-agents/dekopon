@@ -1832,6 +1832,16 @@ where
                     crate::memory_tools::dispatch(&mut messages, memory, call)
                 }) {
                     Ok(Dispatched::Served) => Ok(RecordedOutcome::Exit(0)),
+                    Ok(Dispatched::QuotedRead) => {
+                        rejections.accept(record);
+                        // A second copy could be cut or summarized without its source.
+                        record.exchange(
+                            call,
+                            "[gateway: read the original record for the quoted post]",
+                            RecordedOutcome::Exit(0),
+                        );
+                        continue;
+                    }
                     Ok(Dispatched::Removed) => {
                         removals = removals.saturating_add(1);
                         record.withhold_reads();

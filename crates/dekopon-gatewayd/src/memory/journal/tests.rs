@@ -11,7 +11,7 @@ use std::{
 
 use dekopon_agent::{
     memory::Kept,
-    memory_tools::{MemoryRefusal, MemoryTools as _, Rung},
+    memory_tools::{MemoryRead, MemoryRefusal, MemoryTools as _, Rung},
     prompt::HistoryLimits,
 };
 use dekopon_model::{
@@ -520,7 +520,7 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
         worker.join().unwrap();
         let (recalled, headers, read) = result.expect("readers never wait on the writer lock");
         assert!(recalled && headers);
-        assert!(read.unwrap().contains("kept turn"));
+        assert!(matches!(read.unwrap(), MemoryRead::Replay(text) if text.contains("kept turn")));
     });
     let len = fs::metadata(&path).unwrap().len();
     journal.agent_bytes.insert("reviewer".to_owned(), len - 1);
@@ -756,7 +756,7 @@ fn pin_ids_map_to_rungs() {
                 None
             )
             .unwrap(),
-        "part two text"
+        MemoryRead::Replay("part two text".into())
     );
     assert!(matches!(
         tools.read(dekopon_agent::memory_tools::Target::Record(id), "summary two", None),
@@ -912,7 +912,7 @@ fn reading_metadata_returns_the_envelope() {
                 None
             )
             .unwrap(),
-        expected
+        MemoryRead::Replay(expected)
     );
     assert_eq!(
         tools
@@ -922,7 +922,7 @@ fn reading_metadata_returns_the_envelope() {
                 Some((0, 7))
             )
             .unwrap(),
-        "[memory"
+        MemoryRead::Replay("[memory".into())
     );
 }
 

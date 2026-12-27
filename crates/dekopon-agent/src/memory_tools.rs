@@ -86,6 +86,8 @@ pub enum MemoryRefusal {
     RepresentationUnavailable { available: Vec<Rung> },
     #[error("range unavailable: select at most 16384 UTF-8 bytes (0..{len})")]
     Range { len: u64 },
+    #[error("Read the entire quoted room post with range [{start},{end}] to keep its source.")]
+    SplitQuote { start: u64, end: u64 },
     #[error(
         "nothing was removed: find_memory_records did not list record {} in this turn",
         numbers(records)
@@ -154,6 +156,12 @@ impl Target {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum MemoryRead {
+    Replay(String),
+    Quoted(String),
+}
+
 pub struct Forgotten {
     pub text: String,
     pub removed: usize,
@@ -171,7 +179,7 @@ pub trait MemoryTools: Send + Sync {
         target: Target,
         representation_id: &str,
         range: Option<(u64, u64)>,
-    ) -> Result<String, MemoryRefusal>;
+    ) -> Result<MemoryRead, MemoryRefusal>;
     fn set_pin(&self, target: Target, representation_id: &str) -> Result<String, MemoryRefusal>;
     fn clear_pin(&self, target: Option<Target>) -> Result<String, MemoryRefusal>;
     fn find(&self, terms: &[String]) -> Result<String, MemoryRefusal>;
@@ -288,6 +296,7 @@ struct ClearArguments {
 pub enum Dispatched {
     NotMemory,
     Served,
+    QuotedRead,
     Removed,
     Refused,
 }
@@ -326,7 +335,15 @@ pub fn dispatch(
                         source: serde_json::Error::custom(source),
                     })?;
                 if name == "read_memory_record" {
-                    memory.read(target, &args.representation_id, args.range)
+                    memory
+                        .read(target, &args.representation_id, args.range)
+                        .map(|read| match read {
+                            MemoryRead::Replay(text) => text,
+                            MemoryRead::Quoted(text) => {
+                                served = Dispatched::QuotedRead;
+                                text
+                            }
+                        })
                 } else {
                     memory.set_pin(target, &args.representation_id)
                 }
@@ -394,7 +411,8 @@ pub fn dispatch(
             MemoryRefusal::RecordNumberRequired
             | MemoryRefusal::UnknownRepresentation { .. }
             | MemoryRefusal::Range { .. } => return Err(PromptError::InvalidMemory(refusal)),
-            MemoryRefusal::RecordUnknown
+            MemoryRefusal::SplitQuote { .. }
+            | MemoryRefusal::RecordUnknown
             | MemoryRefusal::RecordIneligible
             | MemoryRefusal::Storage { .. }
             | MemoryRefusal::RepresentationUnavailable { .. }

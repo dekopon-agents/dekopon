@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::MemoryLevel;
 use crate::memory::journal::{JournalMemoryTools, records::Audience, tools::Admission};
-use dekopon_agent::memory_tools::{MemoryTools as _, Target};
+use dekopon_agent::memory_tools::{MemoryRead, MemoryTools as _, Target};
 use dekopon_broker_protocol::{RouteKind, SessionRefusal};
 use dekopon_test_support::LoopbackServer;
 
@@ -489,16 +489,22 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         vec![
             alice.clone(),
             mapped("bob", "cli-probe.reverse"),
-            ResponseEnvelope::session_refused(&SessionRefusal::UnmappedSubject),
+            super::follow_dispatch::unmapped(),
+            super::follow_dispatch::unmapped(),
             alice,
             mapped("carol", "cli-probe.count"),
         ],
     )
     .await;
+    let mut partial = read_record("partial", 3);
+    partial.tool_calls[0].function.arguments =
+        json!({"recordId":3,"representationId":"native","range":[1,5]}).to_string();
     let models = ModelScript::new([
         script_call("printf %s%s ROOM-TOOL- OUTPUT"),
         answer("Public answer naming a kumquat"),
         decline_reply(),
+        partial,
+        read_record("read-quote", 3),
         answer("third reply"),
     ]);
     let mut runner = journaled_runner(
@@ -540,7 +546,11 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     };
     second.message_id = MessageId::Follow(second_id.into(), invitation);
     let stranger_id = "1700000000.000004";
-    let mut stranger = room_message("u3", stranger_id, stranger_id, "UNMAPPED-TEXT");
+    let mut stranger = room_message("u3", stranger_id, stranger_id, "09:20");
+    stranger.text.push_str("\nPRIVATE-PREVIEW");
+    stranger.slack_room_text = Some(crate::transport::SlackRoomText::WithPreview("09:20".into()));
+    stranger.assets = vec![pending("PRIVATE-FILE", "text/plain", 10)];
+    let quoted = "[gateway: untagged room post from u3, not registered here]\n\"09:20\"";
     stranger.message_id = MessageId::Follow(stranger_id.into(), invitation);
     let third = room_message(
         "u4",
@@ -565,7 +575,16 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     );
     assert_eq!(models.requests(), 3);
 
-    let restarted = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let mut restarted = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    Arc::get_mut(&mut restarted).unwrap().follow = Some(follow);
+    run_session(
+        Arc::clone(&restarted),
+        route.clone(),
+        stranger.clone(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(models.requests(), 3);
     run_session(
         Arc::clone(&restarted),
         route.clone(),
@@ -585,7 +604,18 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
-    assert_eq!(models.requests(), 4);
+    assert_eq!(models.requests(), 6);
+    assert_eq!(
+        models.prompt(4).last().unwrap().1,
+        format!(
+            "Read the entire quoted room post with range [0,{}] to keep its source.",
+            quoted.len()
+        )
+    );
+    assert_eq!(
+        models.prompt(5).last().unwrap(),
+        &("tool".to_owned(), quoted.to_owned())
+    );
     let messages = models.prompt(3);
     let (role, current) = messages.last().unwrap();
     assert_eq!(role, "user");
@@ -621,7 +651,8 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     assert!(
         prompt.contains("ROOM-TOOL-OUTPUT")
             && !prompt.contains("PRIVATE-")
-            && !prompt.contains("UNMAPPED-TEXT"),
+            && prompt.matches("09:20").count() == 1
+            && prompt.matches(quoted).count() == 1,
         "{prompt}"
     );
     assert!(
@@ -687,14 +718,19 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
             1 => assert_eq!(items.len(), 1, "silent turn contains only the question"),
             2 => {
                 assert_eq!(items.len(), 1);
-                assert_eq!(
-                    items[0]["user"]["text"],
-                    "[ message from unregistered user, ignore ]"
-                );
-                assert!(prompt.contains("[ message from unregistered user, ignore ]"));
+                assert_eq!(items[0]["user"]["text"], quoted);
+                assert!(prompt.find("silent room message") < prompt.find(quoted));
+                assert!(prompt.find(quoted) < prompt.find("third room message"));
                 continue;
             }
-            3 => assert_eq!(items[1]["assistant"]["text"], "third reply"),
+            3 => {
+                assert_eq!(items[2], "step");
+                assert_eq!(
+                    items[3]["exchange"]["result"]["text"]["text"],
+                    "[gateway: read the original record for the quoted post]"
+                );
+                assert_eq!(items[4]["assistant"]["text"], "third reply");
+            }
             _ => unreachable!(),
         }
         assert!(
@@ -716,12 +752,22 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         },
     );
     assert!(
-        tools
-            .read(Target::Record(1), "native", None)
-            .unwrap()
-            .contains("first room message")
+        matches!(tools.read(Target::Record(1), "native", None).unwrap(), MemoryRead::Replay(text) if text.contains("first room message"))
     );
-    for inbound in [&first, &second, &stranger, &first, &third] {
+    assert_eq!(
+        tools.read(Target::Record(3), "native", None).unwrap(),
+        MemoryRead::Quoted(quoted.into())
+    );
+    assert!(matches!(
+        tools.read(
+            Target::Record(3),
+            "native",
+            Some((quoted.len() as u64 - 6, quoted.len() as u64 - 1))
+        ),
+        Err(dekopon_agent::memory_tools::MemoryRefusal::SplitQuote { start: 0, end }) if end == quoted.len() as u64
+    ));
+    assert_eq!(replies.len(), 2);
+    for inbound in [&first, &second, &stranger, &stranger, &first, &third] {
         let BrokerRequest::Capabilities {
             attestation: Some(claim),
             ..
@@ -953,6 +999,8 @@ async fn verify_invited_private_thread_audience(mode: crate::config::memory::Jou
         directory.path(),
         vec![
             mapped("alice", "cli-probe.upper"),
+            super::follow_dispatch::unmapped(),
+            super::follow_dispatch::denied(),
             mapped("bob", "cli-probe.reverse"),
             mapped("bob", "cli-probe.reverse"),
         ],
@@ -972,10 +1020,19 @@ async fn verify_invited_private_thread_audience(mode: crate::config::memory::Jou
     let driver = Arc::new(RoomDriver::default());
     for (sender, id, root) in [
         ("u1", "1700000000.000001", "1700000000.000001"),
-        ("u2", "1700000000.000002", "1700000000.000002"),
-        ("u2", "1700000000.000003", "1700000000.000001"),
+        ("u3", "1700000000.000002", "1700000000.000001"),
+        ("u4", "1700000000.000003", "1700000000.000001"),
+        ("u2", "1700000000.000004", "1700000000.000004"),
+        ("u2", "1700000000.000005", "1700000000.000001"),
     ] {
-        let mut inbound = room_message(sender, id, root, "question");
+        let text = match sender {
+            "u3" => "Private ferry time",
+            "u4" => "Mapped but denied",
+            _ => "question",
+        };
+        let mut inbound = room_message(sender, id, root, text);
+        inbound.addressed = Some(true);
+        inbound.assets.clear();
         inbound.conversation.kind = ConversationKind::Thread;
         inbound.slack_private_follow = true;
         run_session(
@@ -986,6 +1043,21 @@ async fn verify_invited_private_thread_audience(mode: crate::config::memory::Jou
         )
         .await;
     }
+    assert_eq!(models.requests(), 4);
+    let sibling = joined(&models.prompt(2));
+    assert!(!sibling.contains("Private ferry time") && !sibling.contains("Mapped but denied"));
+    let same = joined(&models.prompt(3));
+    assert!(
+        same.contains(
+            "[gateway: tagged room post from u3, not registered here]\n\"Private ferry time\""
+        ),
+        "{same}"
+    );
+    assert!(
+        same.contains("[gateway: authenticated participant: bob]\nMapped but denied"),
+        "{same}"
+    );
+    assert_eq!(same.matches("not registered here").count(), 1);
     assert!(
         !models
             .prompt(2)
@@ -3281,30 +3353,42 @@ async fn an_unregistered_group_row_lands_and_dedupes_in_its_own_thread_stem() {
         let journal = temporary();
         let (broker, _) = stub_broker(
             directory.path(),
-            (0..2)
+            (0..3)
                 .map(|_| ResponseEnvelope::session_refused(&SessionRefusal::UnmappedSubject))
                 .collect(),
         )
         .await;
         let models = ModelScript::forbidden();
-        let route = level_route(level);
+        let mut route = level_route(level);
         let id = "1700000000.000003";
         let (first, second) = ("1700000000.000001", "1700000000.000002");
         let driver = Arc::new(RoomDriver::default());
-        for root in [first, second] {
+        let quoted = "[gateway: room post from u3, not registered here]\n\"09:20\\n\\\"west\\\"\"";
+        route.memory_knobs.as_mut().unwrap().capture_max_item_bytes =
+            std::num::NonZeroU32::new(quoted.len().try_into().unwrap()).unwrap();
+        for (attempt, root) in [first, first, second].into_iter().enumerate() {
             let runner = journaled_runner(
                 broker.clone(),
                 Arc::new(Arc::clone(&models)),
                 journal.path(),
             );
+            let post = said("u3", id, root, "09:20\n\"west\"🛳extra");
+            let stem = room_stem(&route, &post, route.session_thread(&post.conversation));
             run_session(
                 runner,
                 route.clone(),
-                room_message("u3", id, root, "UNMAPPED-TEXT"),
+                post,
                 Arc::clone(&driver) as Arc<dyn ChatDriver>,
             )
             .await;
+            if attempt == 0 {
+                let path = journal.path().join(stem).with_extension("jsonl");
+                let bytes = std::fs::read(&path).unwrap();
+                let body = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+                std::fs::write(path, &bytes[..body]).unwrap();
+            }
         }
+        assert!(driver.0.lock().is_empty());
         let msg = room_message("u3", id, first, "");
         let rows = |root| {
             let path = journal
@@ -3312,7 +3396,11 @@ async fn an_unregistered_group_row_lands_and_dedupes_in_its_own_thread_stem() {
                 .join(room_stem(&route, &msg, root))
                 .with_extension("jsonl");
             if path.exists() {
-                journal_records(&path).len()
+                let records = journal_records(&path);
+                for (_, body) in &records {
+                    assert_eq!(body[0]["user"]["text"], quoted);
+                }
+                records.len()
             } else {
                 0
             }
