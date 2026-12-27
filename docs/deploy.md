@@ -159,8 +159,8 @@ Keep the durable store so a restarted gateway can read missed messages.
 
 Upgrade both daemons together from one release; their protocol has no cross-release negotiation.
 
-1. Run the new release's `dekopon-brokerd check` and `dekopon-gatewayd check` on the configuration
-   each will serve. With its credential files in place, pass `--materialized` to the broker check.
+1. Validate both configurations with the new `dekopon-brokerd check` and `dekopon-gatewayd check`.
+   With credential files installed, add `--materialized` to the broker check.
 2. Stop the gateway, then the broker.
 3. Replace both binaries; with a managed provider set, run the new broker's `provider precompile`.
 4. Start the broker, wait for its `probe`, then start the gateway.
@@ -170,10 +170,11 @@ before the release applies. With Homebrew, step 3 is `brew unpin dekopon && brew
 brew pin dekopon`, which deletes the previous keg: keep the previous release archive. On one
 account, steps 2 and 4 are its [restart](#one-account) order.
 
-To roll back, run the same steps with the previous pair and the configuration and provider lock it
-ran. Nothing migrates backwards:
+For rollback, repeat with the previous binaries, configuration and provider lock.
 
 - `precompile` prunes components compiled for other engines, so the old broker needs its own run.
-- The gateway deletes a journal file it can't read, with that conversation's history.
+- The gateway deletes unreadable journals. Once a release adds an entry kind, every earlier
+  release deletes chat histories containing it on rollback. Change the format only for good
+  reason and explain why in the changelog.
 - `helm rollback` skips the pre-upgrade hooks; `helm upgrade` to the previous chart version runs
   them.

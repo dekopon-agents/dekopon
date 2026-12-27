@@ -375,7 +375,7 @@ impl Step {
 fn body_offset(head: &Head, rel_offset: u64) -> Result<u64, JournalError> {
     head.body_at
         .checked_add(rel_offset)
-        .ok_or(JournalError::Corrupt)
+        .ok_or(JournalError::DAMAGED)
 }
 
 fn slice(file: &Arc<File>, head: &Head, rel_offset: u64, len: u64) -> Result<Text, JournalError> {
@@ -407,7 +407,7 @@ impl Projected {
 fn is_object(file: &File, offset: u64, len: u64) -> Result<bool, JournalError> {
     object::is_json_object(Unescaped::new(file, offset, len, 16 * 1024)).map_err(|error| {
         if error.kind() == std::io::ErrorKind::InvalidData {
-            JournalError::Corrupt
+            JournalError::DAMAGED
         } else {
             JournalError::Io { kind: error.kind() }
         }
@@ -591,13 +591,13 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
                         | Field::Assistant { .. }
                         | Field::Plain { .. }
                         | Field::Opaque { .. }
-                        | Field::Step => return Err(JournalError::Corrupt),
+                        | Field::Step => return Err(JournalError::DAMAGED),
                     }
                 }
                 let (Some(id), Some(name), Some(arguments), Some(text)) =
                     (id, name, arguments, result)
                 else {
-                    return Err(JournalError::Corrupt);
+                    return Err(JournalError::DAMAGED);
                 };
                 let id: dekopon_model::model::ToolCallId = id.into();
                 step.calls.push(ReplayCall {

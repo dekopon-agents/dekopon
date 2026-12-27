@@ -358,7 +358,7 @@ async fn run_with_service(
                 .map_err(|error| GatewaydError::Journal {
                     kind: match error {
                         journal::JournalError::Io { kind } => kind,
-                        journal::JournalError::Corrupt => std::io::ErrorKind::InvalidData,
+                        journal::JournalError::Corrupt(_) => std::io::ErrorKind::InvalidData,
                     },
                 })?;
         }
@@ -797,7 +797,7 @@ async fn open_journal(
     .map_err(|error| GatewaydError::Journal {
         kind: match error {
             journal::JournalError::Io { kind } => kind,
-            journal::JournalError::Corrupt => std::io::ErrorKind::InvalidData,
+            journal::JournalError::Corrupt(_) => std::io::ErrorKind::InvalidData,
         },
     })?;
     Ok(Some((Arc::new(journal.0), journal.1)))

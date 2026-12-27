@@ -585,7 +585,7 @@ fn history_failed(error: &TransportError) {
 fn journal_failed(error: &journal::JournalError) {
     let kind = match error {
         journal::JournalError::Io { kind } => Some(*kind),
-        journal::JournalError::Corrupt => None,
+        journal::JournalError::Corrupt(_) => None,
     };
     dekopon_core::warn_event!(
         event: "gateway_room_lineage_failed",
@@ -713,7 +713,7 @@ impl Lineage<'_> {
                     );
                     let adopted = match adopted {
                         Ok(adopted) => adopted,
-                        Err(journal::JournalError::Corrupt) => {
+                        Err(journal::JournalError::Corrupt(_)) => {
                             corrupt += 1;
                             continue;
                         }
