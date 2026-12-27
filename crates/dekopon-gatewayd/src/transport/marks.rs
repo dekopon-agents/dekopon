@@ -247,9 +247,14 @@ impl Room {
     }
 }
 
+// The same ordered pending set holds Slack timestamps and Discord snowflakes.
+fn discord_stamp(id: u64) -> String {
+    format!("{id:020}")
+}
+
 fn discord_before(stamp: &str) -> Option<String> {
     let id = stamp.parse::<u64>().ok()?;
-    Some(format!("{:020}", id.saturating_sub(1)))
+    Some(discord_stamp(id.saturating_sub(1)))
 }
 
 #[derive(Default)]
@@ -381,23 +386,32 @@ impl Marks {
     }
 
     // A cut turn's file already holds these posts, so a look passes over them.
-    pub(super) fn hold_cut(&self, posts: impl IntoIterator<Item = Post>) {
-        self.state.lock().cut.extend(posts);
+    pub(crate) fn hold_cut(&self, post: Post) {
+        self.state.lock().cut.insert(post);
     }
 
     // Older posts of the chat wait in line by now, so moving the mark can't pass one of them.
     fn pass_cut(self: &Arc<Self>, chat: &ChatKey) {
         let passed: Vec<_> = {
             let state = self.state.lock();
-            let kind = match state.saved.get(&chat.channel).map(|chat| &chat.kind) {
-                Some(Kind::Slack(kind)) => *kind,
-                Some(Kind::Discord(_)) | None => return,
+            let Some(saved) = state.saved.get(&chat.channel) else {
+                return;
             };
             state
                 .cut
                 .iter()
-                .filter(|post| ChatKey::slack(&post.channel, kind, &post.root) == *chat)
-                .filter_map(|post| self.slack_line(&post.channel, kind, &post.root, &post.ts))
+                .filter(|post| post.channel == chat.channel)
+                .filter_map(|post| match &saved.kind {
+                    Kind::Slack(kind) => {
+                        if ChatKey::slack(&post.channel, *kind, &post.root) != *chat {
+                            return None;
+                        }
+                        self.slack_line(&post.channel, *kind, &post.root, &post.ts)
+                    }
+                    Kind::Discord(conversation) => {
+                        Some(self.discord_line_at(conversation, post.ts.clone()))
+                    }
+                })
                 .collect()
         };
         for line in passed {
@@ -468,11 +482,25 @@ impl Marks {
         }))
     }
 
+    pub(super) fn discord_cut(&self, channel: &str, id: u64) -> bool {
+        let state = self.state.lock();
+        !state.cut.is_empty()
+            && state.cut.contains(&Post {
+                channel: channel.to_owned(),
+                root: String::new(),
+                ts: discord_stamp(id),
+            })
+    }
+
     pub(in crate::transport) fn discord_line(
         self: &Arc<Self>,
         conversation: &Conversation,
         id: u64,
     ) -> Arc<Line> {
+        self.discord_line_at(conversation, discord_stamp(id))
+    }
+
+    fn discord_line_at(self: &Arc<Self>, conversation: &Conversation, ts: String) -> Arc<Line> {
         Arc::new(Line {
             marks: Arc::clone(self),
             chat: ChatKey::discord(
@@ -480,8 +508,7 @@ impl Marks {
             ),
             kind: Kind::Discord(conversation.clone()),
             root: String::new(),
-            // The same ordered pending set holds Slack timestamps and Discord snowflakes.
-            ts: format!("{id:020}"),
+            ts,
             status: Mutex::new("catchup.line", Status::New),
         })
     }
@@ -620,14 +647,11 @@ impl Line {
         &self.chat
     }
 
-    pub(crate) fn slack_post(&self) -> Option<Post> {
-        match self.kind {
-            Kind::Slack(_) => Some(Post {
-                channel: self.chat.channel.clone(),
-                root: self.root.clone(),
-                ts: self.ts.clone(),
-            }),
-            Kind::Discord(_) => None,
+    pub(crate) fn post(&self) -> Post {
+        Post {
+            channel: self.chat.channel.clone(),
+            root: self.root.clone(),
+            ts: self.ts.clone(),
         }
     }
 
@@ -885,8 +909,12 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(through(), 8);
+        let cut = marks.discord_line(&conversation, 11);
+        marks.hold_cut(cut.post());
+        marks.open_chat(older.chat(), opened.1);
+        assert_eq!(through(), 8);
         older.taken();
-        assert_eq!(through(), 10);
+        assert_eq!(through(), 11);
         assert!(
             marks
                 .snapshot_for_look("2", (now + HORIZON + Duration::from_secs(1), opened.1))

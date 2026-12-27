@@ -499,31 +499,6 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
     })
 }
 
-struct GatewayChild(Option<std::process::Child>);
-
-impl GatewayChild {
-    fn terminate(mut self) -> std::io::Result<std::process::ExitStatus> {
-        let child = self.0.as_mut().unwrap();
-        child.kill()?;
-        let result = child.wait()?;
-        self.0 = None;
-        Ok(result)
-    }
-}
-
-impl Drop for GatewayChild {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.0 {
-            if let Err(error) = child.kill() {
-                eprintln!("fixture gateway kill: {error}");
-            }
-            if let Err(error) = child.wait() {
-                eprintln!("fixture gateway wait: {error}");
-            }
-        }
-    }
-}
-
 struct Running {
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), crate::GatewaydError>>,
@@ -668,19 +643,7 @@ impl World {
     async fn start_child(&self) -> GatewayChild {
         let before = self.see(|chats| chats.connections);
         let path = write_config(self.directory.path(), &self.config);
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        let child = command
-            .args([
-                "--ignored",
-                "--exact",
-                "tests::slack_missed::slack_gateway_subprocess",
-            ])
-            .env("DEKOPON_SLACK_TEST_CONFIG", path)
-            // The CI shard reads the parent's stdout as a single libtest run.
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("the fixture gateway subprocess starts");
-        let child = GatewayChild(Some(child));
+        let child = GatewayChild::start(path);
         self.connected(before + 1).await;
         child
     }
@@ -1801,18 +1764,6 @@ async fn catchup_uses_current_admission_for_strangers_bots_and_unfollowed_thread
             .contains("operator")
     }));
     second.stop().await;
-}
-
-#[tokio::test]
-#[ignore = "run as the child of a_waiting_slack_request_and_followed_line_survive_shutdown_and_sigkill"]
-async fn slack_gateway_subprocess() {
-    let Some(path) = std::env::var_os("DEKOPON_SLACK_TEST_CONFIG") else {
-        return;
-    };
-    dekopon_test_support::supply_worker();
-    crate::run(path, futures_util::stream::pending(), Duration::ZERO, 32)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]

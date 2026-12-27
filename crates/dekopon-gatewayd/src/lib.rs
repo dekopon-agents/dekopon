@@ -289,12 +289,12 @@ async fn run_with_service(
         .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))?
     };
     cut.report();
-    for (transport, post) in &cut.posts {
-        if let Some(slack) = drivers
+    for (transport, post) in cut.posts.drain(..) {
+        if let Some(marks) = drivers
             .get(transport.as_str())
-            .and_then(|driver| driver.slack())
+            .and_then(|driver| driver.catchup_marks())
         {
-            slack.hold_cut(vec![post.clone()]);
+            marks.hold_cut(post);
         }
     }
 

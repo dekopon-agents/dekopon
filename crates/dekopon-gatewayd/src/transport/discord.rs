@@ -1009,6 +1009,9 @@ impl DiscordTransport {
             self.dropped(received, DropReason::MalformedEnvelope, None);
             return Ok(None);
         };
+        if self.driver.marks.discord_cut(channel_id, id) {
+            return Ok(None);
+        }
         let origin = Some((user_id, channel_id));
         if self.identity.user_id.as_deref() == Some(user_id) {
             self.dropped(received, DropReason::SelfAuthored, origin);

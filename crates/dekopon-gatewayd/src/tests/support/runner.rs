@@ -156,3 +156,56 @@ pub(crate) async fn native_join<F: std::future::Future>(join: F) -> F::Output {
     drop(hold.await);
     output
 }
+
+pub(crate) struct GatewayChild(Option<std::process::Child>);
+
+impl GatewayChild {
+    pub(crate) fn start(path: PathBuf) -> Self {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        let child = command
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::support::runner::gateway_subprocess",
+            ])
+            .env("DEKOPON_GATEWAY_TEST_CONFIG", path)
+            // The CI shard reads the parent's stdout as a single libtest run.
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("the fixture gateway subprocess starts");
+        Self(Some(child))
+    }
+
+    pub(crate) fn terminate(mut self) -> std::io::Result<std::process::ExitStatus> {
+        let child = self.0.as_mut().unwrap();
+        child.kill()?;
+        let result = child.wait()?;
+        self.0 = None;
+        Ok(result)
+    }
+}
+
+impl Drop for GatewayChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            if let Err(error) = child.kill() {
+                eprintln!("fixture gateway kill: {error}");
+            }
+            if let Err(error) = child.wait() {
+                eprintln!("fixture gateway wait: {error}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "started by GatewayChild"]
+async fn gateway_subprocess() {
+    let Some(path) = std::env::var_os("DEKOPON_GATEWAY_TEST_CONFIG") else {
+        return;
+    };
+    dekopon_test_support::supply_worker();
+    crate::run(path, futures_util::stream::pending(), Duration::ZERO, 32)
+        .await
+        .unwrap();
+}
