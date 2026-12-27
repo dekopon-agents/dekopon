@@ -111,19 +111,19 @@ pub fn with_port<R>(port: impl Port + 'static, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+pub(super) fn require() -> Result<(), super::SdkFailure> {
+    CURRENT
+        .with_borrow(Option::is_some)
+        .then_some(())
+        .ok_or(super::SdkFailure::NativePortRequired)
+}
+
 #[expect(
     clippy::expect_used,
-    reason = "with_port installs the native test host for the entire synchronous invocation, including nested calls"
+    reason = "native grants check the port before synchronous dispatch and nested with_port calls restore it"
 )]
 fn call<R>(work: impl FnOnce(&mut dyn Port) -> R) -> R {
-    CURRENT.with(|current| {
-        work(
-            current
-                .borrow_mut()
-                .as_deref_mut()
-                .expect("native call requires an installed Port"),
-        )
-    })
+    CURRENT.with_borrow_mut(|port| work(port.as_deref_mut().expect("native port granted")))
 }
 
 pub(crate) fn now_unix_millis() -> u64 {

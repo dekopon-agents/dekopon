@@ -342,6 +342,17 @@ impl Port for FakePort {
 }
 
 #[test]
+fn a_native_clock_read_without_a_port_reports_the_missing_host() {
+    let exit = call::<ClockFixture>("clock-fixture.read", "{}");
+    assert_eq!(exit.status, 1);
+    assert!(exit.stdout.is_empty());
+    assert_eq!(
+        exit.stderr,
+        "install a native Port with with_port before invoking this capability\n"
+    );
+}
+
+#[test]
 fn native_fake_port_reaches_typed_dispatch_and_restores_after_return() {
     assert_eq!(
         with_port(FakePort::Clock, || call::<ClockFixture>(

@@ -62,6 +62,8 @@ impl Clock {
 }
 impl sealed::Needs for Clock {
     fn grant() -> Result<Self, SdkFailure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        super::port::require()?;
         Ok(Self(PhantomData))
     }
 }
@@ -86,6 +88,8 @@ impl Monotonic {
 }
 impl sealed::Needs for Monotonic {
     fn grant() -> Result<Self, SdkFailure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        super::port::require()?;
         Ok(Self(PhantomData))
     }
 }
@@ -109,6 +113,8 @@ impl Random {
 }
 impl sealed::Needs for Random {
     fn grant() -> Result<Self, SdkFailure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        super::port::require()?;
         Ok(Self(PhantomData))
     }
 }
@@ -145,6 +151,8 @@ impl Spawn {
 }
 impl sealed::Needs for Spawn {
     fn grant() -> Result<Self, SdkFailure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        super::port::require()?;
         Ok(Self(PhantomData))
     }
 }
@@ -172,6 +180,8 @@ impl Stop {
 }
 impl sealed::Needs for Stop {
     fn grant() -> Result<Self, SdkFailure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        super::port::require()?;
         Ok(Self(PhantomData))
     }
 }
@@ -190,6 +200,8 @@ impl<T> Settings<T> {
 }
 impl<T: DeserializeOwned> sealed::Needs for Settings<T> {
     fn grant() -> Result<Self, SdkFailure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        super::port::require()?;
         #[cfg(target_arch = "wasm32")]
         let json = settings_bindings::dekopon::settings::config::get();
         #[cfg(not(target_arch = "wasm32"))]
