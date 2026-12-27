@@ -60,9 +60,9 @@ pub fn component_for(script: &str) -> tempfile::NamedTempFile {
         (export "[method]writer.write" (func (param "self" (borrow $writer)) (param "bytes" (list u8)) (result (result (error $write-error)))))
     ))
     (alias export $streams "reader" (type $reader))
-    (import "dekopon:spawn/run@0.1.0" (instance $spawn
+    (import "dekopon:spawn/run@0.2.0" (instance $spawn
         (export "status" (type $status (sub resource)))
-        (type $exit-record (record (field "status" u8) (field "stderr" string)))
+        (type $exit-record (record (field "status" u8) (field "stderr" string) (field "wall-micros" u64) (field "fuel" u64) (field "peak-memory-bytes" u64) (field "calls" u32)))
         (export "exit" (type $exit (eq $exit-record)))
         (alias outer 1 $reader (type $outer-reader))
         (export "reader" (type $child-reader (eq $outer-reader)))

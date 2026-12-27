@@ -54,7 +54,7 @@ async fn a_kept_check_store_can_validate_new_imports_before_installation_approva
     };
     assert_eq!(
         changes,
-        ["cli-probe adds host import dekopon:spawn/run@0.1.0"]
+        ["cli-probe adds host import dekopon:spawn/run@0.2.0"]
     );
     assert_eq!(
         checked.access,
@@ -155,7 +155,7 @@ async fn refusing_spawn_preserves_the_installed_command_and_approval_is_specific
     };
     assert_eq!(
         changes,
-        &["cli-probe adds host import dekopon:spawn/run@0.1.0"]
+        &["cli-probe adds host import dekopon:spawn/run@0.2.0"]
     );
     validate_digest(approval).unwrap();
     assert_eq!(fs::read(&paths.lock_file).unwrap(), installed);

@@ -56,9 +56,9 @@ pub fn component_with_effects(
         (export "[method]reader.read" (func (param "self" (borrow $reader)) (param "max" u32) (result (list u8))))
     ))
     (alias export $streams "reader" (type $reader))
-    (import "dekopon:spawn/run@0.1.0" (instance $spawn
+    (import "dekopon:spawn/run@0.2.0" (instance $spawn
         (export "status" (type $status (sub resource)))
-        (type $exit-record (record (field "status" u8) (field "stderr" string)))
+        (type $exit-record (record (field "status" u8) (field "stderr" string) (field "wall-micros" u64) (field "fuel" u64) (field "peak-memory-bytes" u64) (field "calls" u32)))
         (export "exit" (type $exit (eq $exit-record)))
         (alias outer 1 $reader (type $outer-reader))
         (export "reader" (type $child-reader (eq $outer-reader)))

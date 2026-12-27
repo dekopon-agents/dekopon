@@ -11,7 +11,7 @@ use wasmtime::component::Resource;
 
 use crate::{
     BrokerHostError, BrokerHostLimits, BrokerHostOptions, Runtime, StoreState,
-    bindings::dekopon::storage0_2_0::workspace as ws,
+    bindings::dekopon::storage::workspace as ws,
     clock::ClockState,
     http::HttpState,
     settings::SettingsState,
