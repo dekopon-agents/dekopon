@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{num::NonZeroUsize, ops::Range};
 
 use super::{ExpansionSpan, Protection, Value, quoted_text};
 
@@ -105,8 +105,14 @@ pub(super) enum Pattern {
     Glob(Vec<Token>),
 }
 
+pub(super) enum PatternFields {
+    First,
+    Joined,
+}
+
 pub(super) fn compile(
     spans: Vec<ExpansionSpan>,
+    fields: PatternFields,
     budget: &Budget,
 ) -> Result<Pattern, CommandFailure> {
     let mut parts = Vec::new();
@@ -116,7 +122,10 @@ pub(super) fn compile(
             ExpansionSpan::Elements(items, _) => {
                 parts.push((quoted_text(&Value::Array(items)), Protection::Unquoted));
             }
-            ExpansionSpan::Boundary(_) => break,
+            ExpansionSpan::Boundary(_) => match fields {
+                PatternFields::First => break,
+                PatternFields::Joined => parts.push((" ".to_owned(), Protection::Quoted)),
+            },
             ExpansionSpan::SplitSpace => continue,
         }
     }
@@ -316,10 +325,11 @@ fn ranges<'a>(
         .char_indices()
         .map(|(start, _)| start)
         .chain([subject.len()]);
-    let mut ends = Vec::new();
+    // One-based offsets keep a missing match and a match at byte zero distinct in one word.
+    let mut ends = Vec::with_capacity(subject.chars().count() + 1);
     for (index, start) in starts.clone().enumerate() {
         check_deadline(index, budget)?;
-        ends.push(Some(start));
+        ends.push(NonZeroUsize::new(start + 1));
     }
     // Each entry is the best byte end of the remaining pattern at one character boundary.
     for token in tokens.iter().rev() {
@@ -355,7 +365,7 @@ fn ranges<'a>(
     budget.check_deadline()?;
     Ok(starts
         .zip(ends)
-        .filter_map(|(start, end)| end.map(|end| start..end)))
+        .filter_map(|(start, end)| end.map(|end| start..end.get() - 1)))
 }
 
 fn check_deadline(index: usize, budget: &Budget) -> Result<(), CommandFailure> {

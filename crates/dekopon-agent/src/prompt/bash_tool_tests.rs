@@ -305,7 +305,7 @@ fn the_bash_description_stays_short() {
     assert!(words <= 300, "{words} words: cut before appending");
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));
-    assert!(SCRIPT_TOOL_DESCRIPTION.contains("Quote literal parts of globs (`*`, `?`, brackets)"));
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("Quote literal glob parts (`*`, `?`, brackets)"));
     assert!(
         SCRIPT_TOOL_DESCRIPTION
             .contains("`case`, `[[ == ]]`, `[[ != ]]`, `${x#y}`, `${x%y}`, `${x/y/z}`")

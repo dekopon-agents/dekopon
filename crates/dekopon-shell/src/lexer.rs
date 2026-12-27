@@ -1661,13 +1661,14 @@ impl<'a> Lexer<'a> {
         terminators: &[char],
         enclosure: Enclosure,
     ) -> Result<(Word, char), ParseError> {
-        if let Some((_, character)) = self.chars.peek().copied()
-            && terminators.contains(&character)
-        {
-            self.chars.next();
-            return Ok((Word::default(), character));
+        if self.chars.next_if(|(_, ch)| *ch == '}').is_some() {
+            return Ok((Word::default(), '}'));
         }
         self.in_parameter_lexer(line, |lexer| {
+            // In `${x////-}` Bash takes the first slash after `//` as pattern text.
+            if terminators.contains(&'/') && lexer.chars.next_if(|(_, ch)| *ch == '/').is_some() {
+                lexer.push_literal('/');
+            }
             lexer.read_parameter_word(line, terminators, enclosure)
         })
     }

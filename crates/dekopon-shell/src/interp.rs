@@ -8,7 +8,7 @@ use array::{Binding, Spot, SubscriptText, TextAccess, TextIndex};
 mod case_pattern;
 mod declare;
 mod ifs;
-use case_pattern::Pattern;
+use case_pattern::{Pattern, PatternFields};
 pub(crate) use case_pattern::{UnsupportedBracket, validate_pattern};
 mod file_operand;
 pub(crate) use file_operand::reads_workspace;
@@ -1559,7 +1559,7 @@ impl<'a> Evaluator<'a> {
             for pattern in &clause.patterns {
                 self.budget.charge_step()?;
                 let matched = self
-                    .expand_pattern(pattern)
+                    .expand_pattern(pattern, PatternFields::First)
                     .and_then(|expanded| expanded.matches(&subject, &self.budget));
                 let matched = match matched {
                     Ok(matched) => matched,
@@ -4007,7 +4007,11 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn expand_pattern(&mut self, word: &Word) -> Result<Pattern, CommandFailure> {
+    fn expand_pattern(
+        &mut self,
+        word: &Word,
+        fields: PatternFields,
+    ) -> Result<Pattern, CommandFailure> {
         let mut spans = Vec::new();
         for part in &word.parts {
             self.collect_field_part(
@@ -4017,7 +4021,7 @@ impl<'a> Evaluator<'a> {
                 FieldContext::CasePattern,
             )?;
         }
-        case_pattern::compile(spans, &self.budget)
+        case_pattern::compile(spans, fields, &self.budget)
     }
 
     fn record_expanded_value(
@@ -4807,7 +4811,7 @@ impl<'a> Evaluator<'a> {
                 length,
                 pattern,
             } => {
-                let pattern = self.expand_pattern(pattern)?;
+                let pattern = self.expand_pattern(pattern, PatternFields::Joined)?;
                 edit_items(value, |text| {
                     pattern.strip(text, *side, *length, &self.budget)
                 })?
@@ -4817,7 +4821,7 @@ impl<'a> Evaluator<'a> {
                 pattern,
                 replacement,
             } => {
-                let pattern = self.expand_pattern(pattern)?;
+                let pattern = self.expand_pattern(pattern, PatternFields::Joined)?;
                 let replacement = joined(self.expand_preserved_fields(&replacement.parts, output)?);
                 edit_items(value, |text| {
                     pattern.replace(text, &replacement, *mode, &self.budget)
@@ -4912,7 +4916,7 @@ impl<'a> Evaluator<'a> {
             Conditional::Test(words) => self.evaluate_conditional_test(words),
             Conditional::Match { subject, pattern } => {
                 let subject = self.expand_quoted(&subject.parts)?;
-                let pattern = self.expand_pattern(pattern)?;
+                let pattern = self.expand_pattern(pattern, PatternFields::Joined)?;
                 Ok(if pattern.matches(&subject, &self.budget)? {
                     ExitCode::SUCCESS
                 } else {

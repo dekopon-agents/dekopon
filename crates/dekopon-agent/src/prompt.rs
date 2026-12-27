@@ -2922,9 +2922,9 @@ Name and type come from the list, contents only from a read that succeeded. \
 Text commands read workspace paths: `head -n 40 PATH`.
 - Sandbox: no processes, host files, environment variables, network or `cd`; \
 variables hold text, lists or tables.
-- Quote literal parts of globs (`*`, `?`, brackets) in `case`, `[[ == ]]`, `[[ != ]]`, `${x#y}`, `${x%y}`, `${x/y/z}`. Everything unsupported fails \
+- Quote literal glob parts (`*`, `?`, brackets) in `case`, `[[ == ]]`, `[[ != ]]`, `${x#y}`, `${x%y}`, `${x/y/z}`. Everything unsupported fails \
 loudly and by name: `eval`, backticks, subshells, and `<<<` are errors.
-- Verify commands, arguments and results from output. Exit codes: 0 success; 1 ran and failed; 2 parse, usage, refused construct or exhausted \
+- Check output. Never guess commands, arguments or results. Exit codes: 0 success; 1 ran and failed; 2 parse, usage, refused construct or exhausted \
 budget; 124 deadline; 126 refused: the message says what. The same command gets the same answer. 127 not a command here or \
 not granted, do not guess more names.
 - Builtins: `awk`, `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \

@@ -2664,6 +2664,29 @@ fn a_required_expansion_ends_the_script_rather_than_carrying_on_empty() {
 }
 
 #[test]
+fn comparisons_and_edits_join_quoted_pattern_fields_with_spaces() {
+    for script in [
+        r#"a=(a b c); b=(a b c); [[ "${a[@]}" == "${b[@]}" ]]; probe args $?; [[ a = "${b[@]}" ]]; probe args $?; [[ "${a[@]}" != "${b[@]}" ]]; probe args $?"#,
+        r#"a=(a b); x='a b a b'; probe args "${x#"${a[@]}"}" "${x##"${a[@]}"*}" "${x%"${a[@]}"}" "${x%%*"${a[@]}"}" "${x/"${a[@]}"/X}" "${x//"${a[@]}"/X}""#,
+        r#"f() { IFS=:; [[ "$@" == "$@" ]]; probe args $?; x='pre a b'; probe args "${x%"$@"}" "${x/*"$@"/X}"; }; f a b"#,
+        r#"a=('a*' '' '[b]'); x=('xa*  [b]y' 'xa  by'); [[ "${x[0]}" == *"${a[@]}"? ]]; probe args $?; probe args "${x[@]//x"${a[@]}"?/Y}""#,
+        r#"a=(a b); x='0 1'; [[ "$x" == "${!a[@]}" ]]; probe args $?; probe args "${x/"${!a[@]}"/X}""#,
+    ] {
+        ifs::compare(script);
+    }
+}
+
+#[test]
+fn global_substitution_reads_a_leading_slash_as_pattern_text() {
+    for script in [
+        r#"b=feature/x/y; probe args "${b////-}" "${b///-}" "${b///}" "${b///x/Z}""#,
+        r#"a=(feature/x/y a//b / ''); probe args "${a[@]////-}" "${a[@]///?/X}" "${a[@]//\//-}" "${a[@]//"/"/-}""#,
+    ] {
+        ifs::compare(script);
+    }
+}
+
+#[test]
 fn pattern_edits_choose_bash_match_lengths_for_text_and_lists() {
     for script in [
         r#"f=a/b/c.tar.gz; probe args "${f#*/}" "${f##*/}" "${f%/*}" "${f%.*}" "${f%%.*}""#,
@@ -2684,6 +2707,10 @@ mod odd_texts;
 
 #[test]
 fn pattern_characters_in_values_match_bash_quoted_and_unquoted() {
+    ifs::compare(r#"f='src/[id]/x'; p='src/[id]/'; probe args "${f#$p}" "${f#"$p"}""#);
+    ifs::compare(
+        r#"f='[id].tsx'; g='[id].tsx'; [[ "$f" == "$g" ]]; probe args $?; [[ "$f" != "$g" ]]; probe args $?"#,
+    );
     for (_, value) in odd_texts::odd_texts().filter(|(_, s)| s.contains(['*', '?', '['])) {
         let quoted = value.replace('\'', "'\\''");
         ifs::compare(&format!(
