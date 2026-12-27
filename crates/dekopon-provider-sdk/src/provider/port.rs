@@ -31,9 +31,6 @@ pub trait Port {
         drop(stdin);
         panic!("this native Port runs no child script: {script}");
     }
-    fn declare_work(&mut self, phase: crate::stop::WorkPhase, capability: &str, input_json: &str) {
-        panic!("this native Port takes no declaration: {phase:?} {capability} {input_json}");
-    }
     fn workspace(&mut self) -> Option<&mut dyn NativeWorkspace> {
         None
     }
@@ -168,10 +165,6 @@ pub(crate) fn stream(
 
 pub(crate) fn spawn(script: &str, stdin: NativeChildStdin) -> NativeChild {
     call(|port| port.spawn(script, stdin))
-}
-
-pub(crate) fn declare_work(phase: crate::stop::WorkPhase, capability: &str, input_json: &str) {
-    call(|port| port.declare_work(phase, capability, input_json))
 }
 
 #[cfg(feature = "native-test")]

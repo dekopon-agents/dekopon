@@ -210,7 +210,6 @@ pub struct CallStart<'a> {
     pub tree: &'a TreeContext,
     pub claim: Option<&'a Attestation>,
     pub principal: Option<&'a PrincipalId>,
-    pub work: Option<&'a dekopon_broker_protocol::WorkSink>,
 }
 
 #[cfg(unix)]
@@ -358,12 +357,6 @@ impl BrokerLeg {
 
     pub fn with_cancel_signal(mut self, signal: CancelSignal) -> Self {
         self.cancel = signal;
-        self
-    }
-
-    #[must_use]
-    pub fn with_work_sink(mut self, sink: dekopon_broker_protocol::WorkSink) -> Self {
-        self.client.set_work_sink(sink);
         self
     }
 
@@ -978,7 +971,6 @@ impl BrokerLeg {
                 tree,
                 claim: self.attestation.as_ref(),
                 principal: self.participant().map(|speaker| &speaker.principal),
-                work: self.client.work_sink(),
             })
         })
     }

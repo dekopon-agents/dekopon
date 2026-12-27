@@ -2884,11 +2884,134 @@ pub(super) enum StopBy {
 
 impl StopBy {
     fn stop(self, dispatcher: &mut Dispatcher<'_>) {
+        self.stop_for(dispatcher, SUBJECT);
+    }
+
+    fn stop_for(self, dispatcher: &mut Dispatcher<'_>, subject: &str) {
         match self {
-            Self::Button => dispatcher.press_stop(&cancel(SUBJECT, CancelVia::Button)),
-            Self::Word => dispatcher.dispatch(&["stop".to_owned()], message("stop")),
+            Self::Button => dispatcher.press_stop(&cancel(subject, CancelVia::Button)),
+            Self::Word => dispatcher.dispatch(&["stop".to_owned()], message_from(subject, "stop")),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_and_kill_close_the_brokers_pending_http_request() {
+    use futures_util::FutureExt as _;
+    use tokio::io::AsyncReadExt as _;
+
+    #[derive(Debug, Clone, Copy)]
+    enum Action {
+        Turn(StopBy),
+        Job(StopBy),
+        Kill,
+    }
+
+    const USER: &str = "drn:slack:user:t0123abc:u9xyz";
+    let directory = temporary();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let component = directory.path().join("http-probe-provider.wasm");
+    fs::copy(
+        dekopon_test_support::provider_fixture("http-probe-provider.wasm"),
+        &component,
+    )
+    .unwrap();
+    fs::set_permissions(&component, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = json!({
+        "providers": [component],
+        "principals": {"alice": {"subjects": [USER]}},
+        "capabilities": {"http-probe": {
+            "constraints": {"timeoutMs": 30000, "http": {
+                "allowedHosts": [authority], "allowedMethods": ["GET"], "maxRequests": 1,
+                "maxRequestBytes": 1024, "maxResponseBytes": 1024, "allowPlaintextLoopback": true
+            }},
+            "capabilities": {"http-probe.fetch": {}}
+        }}
+    });
+    let policy = r#"
+        @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+        @id("fetch") permit(principal, action == Dekopon::Action::"http-probe.fetch", resource);
+    "#;
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let (broker, server) = start_chat_broker(directory.path(), policy, config, stopped).await;
+    let routes = job_routes(directory.path(), None).await;
+    for action in [
+        Action::Turn(StopBy::Button),
+        Action::Turn(StopBy::Word),
+        Action::Job(StopBy::Button),
+        Action::Job(StopBy::Word),
+        Action::Kill,
+    ] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let fetch = format!("httpprobe fetch --uri http://{authority}/pending");
+            let mut turns = match action {
+                Action::Turn(_) => vec![script_call(&fetch)],
+                Action::Job(_) | Action::Kill => {
+                    vec![script_call(&format!("{fetch} &")), answer("started")]
+                }
+            };
+            if let Action::Kill = action {
+                turns.extend([script_call("kill 1"), answer("killed")]);
+            }
+            let models = ModelScript::new(turns);
+            let runner = runner_with_jobs(broker.clone(), models, 1, 1);
+            let driver = Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>;
+            let owner = JobOwner::of(&message_from(USER, "start"));
+            let say = |text| {
+                run_session(
+                    Arc::clone(&runner),
+                    job_route(Duration::from_secs(60), Duration::from_secs(60)),
+                    message_from(USER, text),
+                    Arc::clone(&driver),
+                )
+            };
+            let mut turn = tokio::spawn(say("start"));
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let (_, headers, body) = read_http_request_parts(&mut peer).await.unwrap();
+            assert!(headers.starts_with("GET /pending HTTP/1.1\r\n"));
+            let headers = headers.to_ascii_lowercase();
+            assert!(headers.contains(&format!("\r\nhost: {authority}\r\n")));
+            assert!(!headers.contains("authorization:"));
+            assert!(body.is_empty());
+            match action {
+                Action::Turn(_) => assert!(!turn.is_finished()),
+                Action::Job(_) | Action::Kill => {
+                    (&mut turn).await.unwrap();
+                    let jobs = runner.jobs.list(&owner);
+                    assert_eq!(jobs.len(), 1);
+                    assert_eq!(jobs[0].id, JobId::new(1));
+                    assert!(running(&jobs));
+                }
+            }
+            let mut dispatcher = Dispatcher::new(&runner, &routes)
+                .with_drivers(BTreeMap::from([("dev".to_owned(), Arc::clone(&driver))]));
+            assert_eq!(
+                peer.try_read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            match action {
+                Action::Turn(by) | Action::Job(by) => by.stop_for(&mut dispatcher, USER),
+                Action::Kill => say("end job").await,
+            }
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0, "{action:?}");
+            dispatcher.finish_sessions().await;
+            let jobs = settled(&runner.jobs, &owner, Duration::from_secs(5)).await;
+            match action {
+                Action::Turn(_) => turn.await.unwrap(),
+                Action::Job(_) => assert_eq!(finished(&jobs[0]).0, JobOutcome::Cancelled),
+                Action::Kill => assert_eq!(finished(&jobs[0]).0, JobOutcome::Killed),
+            }
+            assert!(
+                listener.accept().now_or_never().is_none(),
+                "one request per call"
+            );
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{action:?} did not finish before the HTTP deadline"));
+    }
+    shutdown.send(()).unwrap();
+    server.await.unwrap();
 }
 
 struct AboutToStart {

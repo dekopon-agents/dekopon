@@ -11,14 +11,14 @@ use dekopon_broker::{
     AttestorGrant, AuthenticatedContext, Broker, BrokerError, CarryError, OutputSpool, SpoolError,
     WorkspaceCarry,
 };
-use dekopon_broker_host::{BrokerHostError, CallAllowance, OpenCall, ScriptRequest, UpcallRequest};
+use dekopon_broker_host::{BrokerHostError, CallAllowance, OpenCall, ScriptRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
     ERROR_CAPACITY_EXHAUSTED, ERROR_FOREIGN_CAPABILITY, ERROR_INVALID_REQUEST,
     ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
     ERROR_TOOL_LIST_TOO_LONG, ERROR_UNAUTHENTICATED, FrameLimits, Generation, GenerationOutcome,
     InvocationRequest, ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams,
-    TraceParent, UpcallExit, WorkLogin, write_frame,
+    TraceParent, UpcallExit, write_frame,
 };
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
@@ -910,7 +910,6 @@ async fn handle(
                 )
                 .instrument(span.clone());
             let upcaller = Upcaller {
-                broker,
                 parent: &parent,
                 span: &span,
                 limits,
@@ -973,7 +972,6 @@ async fn handle(
                 )
                 .instrument(span.clone());
             let upcaller = Upcaller {
-                broker,
                 parent: &parent,
                 span: &span,
                 limits,
@@ -1192,7 +1190,6 @@ async fn handle(
 }
 
 struct Upcaller<'a> {
-    broker: &'a Broker,
     parent: &'a InvocationId,
     span: &'a tracing::Span,
     limits: FrameLimits,
@@ -1206,7 +1203,7 @@ impl Upcaller<'_> {
         &self,
         stream: &mut DescriptorStream,
         operation: F,
-        mut requests: dekopon_concurrency::Receiver<UpcallRequest>,
+        mut requests: dekopon_concurrency::Receiver<ScriptRequest>,
         cancel: &watch::Sender<bool>,
     ) -> F::Output {
         tokio::pin!(operation);
@@ -1248,38 +1245,14 @@ impl Upcaller<'_> {
         stream: &mut DescriptorStream,
         operation: &mut Pin<&mut F>,
         finished: &mut Option<F::Output>,
-        request: UpcallRequest,
+        request: ScriptRequest,
     ) -> Result<(), UpcallError> {
         let ScriptRequest {
             script,
             stdin,
             streams,
             reply,
-        } = match request {
-            UpcallRequest::Script(request) => request,
-            UpcallRequest::LeftWork {
-                work,
-                login,
-                delivered,
-            } => {
-                let frame = ResponseEnvelope {
-                    api_version: ProtocolVersion::V1Alpha2,
-                    response: dekopon_broker_protocol::BrokerResponse::LeftWork {
-                        login: login.map(|secret| {
-                            WorkLogin::Named(self.broker.stop_login(&work.capability, secret))
-                        }),
-                        work,
-                    },
-                };
-                stream
-                    .write_frame(&frame, &[], self.limits)
-                    .await
-                    .map_err(UpcallError::Frame)?;
-                // The guest may already be gone; the gateway still holds what it declared.
-                delivered.send(()).ok();
-                return Ok(());
-            }
-        };
+        } = request;
         let trace_parent = self
             .span
             .in_scope(dekopon_telemetry::current_trace_context)

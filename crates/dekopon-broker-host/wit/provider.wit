@@ -1,4 +1,4 @@
-package dekopon:broker-provider@0.4.0;
+package dekopon:broker-provider@0.5.0;
 
 /// Broker provider world with buffered HTTP and exact storage authority supplied per invocation,
 /// the host wall clock readable during an invocation, and live standard streams.
@@ -15,7 +15,6 @@ world provider {
     import dekopon:settings/config@0.1.0;
     import dekopon:spawn/run@0.1.0;
     import dekopon:spawn/run@0.2.0;
-    import dekopon:stop/work@0.1.0;
 }
 
 world signed-download-host {

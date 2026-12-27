@@ -1,6 +1,6 @@
 use std::os::fd::{AsFd as _, OwnedFd};
 
-use dekopon_broker_protocol::{LeftWork, UpcallExit, UpcallStdin, UpcallStreams};
+use dekopon_broker_protocol::{UpcallExit, UpcallStdin, UpcallStreams};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
@@ -27,16 +27,6 @@ pub(crate) enum SpawnTrap {
 }
 
 #[derive(Debug)]
-pub enum UpcallRequest {
-    Script(ScriptRequest),
-    LeftWork {
-        work: LeftWork,
-        login: Option<dekopon_core::SecretDrn>,
-        delivered: oneshot::Sender<()>,
-    },
-}
-
-#[derive(Debug)]
 pub struct ScriptRequest {
     pub script: String,
     pub stdin: UpcallStdin,
@@ -48,8 +38,7 @@ pub struct StatusResource;
 
 #[derive(Debug, Default)]
 pub(crate) struct SpawnState {
-    pub(crate) upcalls:
-        Option<dekopon_concurrency::Sender<UpcallRequest, dekopon_concurrency::Backpressure>>,
+    upcalls: Option<dekopon_concurrency::Sender<ScriptRequest, dekopon_concurrency::Backpressure>>,
     max_script_bytes: usize,
     generation: u64,
     child: Option<Child>,
@@ -74,7 +63,7 @@ impl Drop for Child {
 impl SpawnState {
     pub(crate) fn invoke(
         upcalls: Option<
-            dekopon_concurrency::Sender<UpcallRequest, dekopon_concurrency::Backpressure>,
+            dekopon_concurrency::Sender<ScriptRequest, dekopon_concurrency::Backpressure>,
         >,
         max_script_bytes: usize,
     ) -> Self {
@@ -202,7 +191,7 @@ impl wit::Host for StoreState {
         let (stdout, child_stdout) = socket_pair()?;
         let (kind, child_stdin, pumped) = self.child_stdin(stdin)?;
         let (reply, exit) = oneshot::channel();
-        let request = UpcallRequest::Script(ScriptRequest {
+        let request = ScriptRequest {
             script,
             stdin: kind,
             streams: UpcallStreams {
@@ -210,7 +199,7 @@ impl wit::Host for StoreState {
                 stdin: child_stdin,
             },
             reply,
-        });
+        };
         let parked = self.stdio.clock.park();
         let sent = match &self.spawn.upcalls {
             Some(upcalls) => upcalls.send(request).await.is_ok(),
@@ -336,14 +325,7 @@ mod tests {
         settings::SettingsState, storage::StorageState,
     };
 
-    use super::{Child, ScriptRequest, SpawnState, SpawnTrap, UpcallRequest, wit};
-
-    fn script(request: Option<UpcallRequest>) -> ScriptRequest {
-        match request.expect("upcall queued") {
-            UpcallRequest::Script(script) => script,
-            UpcallRequest::LeftWork { work, .. } => panic!("expected a script, got {work:?}"),
-        }
-    }
+    use super::{Child, SpawnState, SpawnTrap, wit};
 
     #[tokio::test]
     async fn one_live_child_is_busy_and_abandoning_status_closes_stdout() {
@@ -380,7 +362,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let request = script(receive.recv().await);
+        let request = receive.recv().await.expect("upcall queued");
         assert!(matches!(
             store
                 .data_mut()
@@ -440,7 +422,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let request = script(receive.recv().await);
+        let request = receive.recv().await.expect("upcall queued");
         assert_eq!(request.stdin, dekopon_broker_protocol::UpcallStdin::Inherit);
         let mut inherited = std::os::unix::net::UnixStream::from(request.streams.stdin.unwrap());
         let mut bytes = Vec::new();
@@ -459,7 +441,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let request = script(receive.recv().await);
+        let request = receive.recv().await.expect("upcall queued");
         assert_eq!(request.stdin, dekopon_broker_protocol::UpcallStdin::Reader);
         let read = std::os::unix::net::UnixStream::from(request.streams.stdin.unwrap());
         let bytes = tokio::task::spawn_blocking(move || {
