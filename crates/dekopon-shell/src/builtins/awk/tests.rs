@@ -10,7 +10,10 @@ use dekopon_process::{ExitCode, LimitExceeded, Limits};
 fn refused(source: &str) -> Refusal {
     match compile(source, &Budget::start(Limits::default())).unwrap_err() {
         AwkError::Refused(refusal) => refusal,
-        other @ (AwkError::Syntax { .. } | AwkError::Runtime(_) | AwkError::Limit(_)) => {
+        other @ (AwkError::Syntax { .. }
+        | AwkError::Runtime(_)
+        | AwkError::NumberCapacity
+        | AwkError::Limit(_)) => {
             panic!("expected a refusal for {source:?}, got {other:?}")
         }
     }

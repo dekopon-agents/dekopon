@@ -293,10 +293,8 @@ impl Server {
             id: id.into(),
         }
     }
-    pub async fn attached(&self, bot: &str) {
-        tokio::time::timeout(Duration::from_secs(30), self.until_attached(bot))
-            .await
-            .expect("fauxlack bot attached");
+    pub async fn attached(&self, bot: &str) -> Result<(), tokio::time::error::Elapsed> {
+        tokio::time::timeout(Duration::from_secs(30), self.until_attached(bot)).await
     }
     #[expect(
         clippy::let_underscore_must_use,
@@ -781,6 +779,10 @@ impl Thread {
                         return message.clone();
                     }
                 }
+                #[expect(
+                    clippy::expect_used,
+                    reason = "self.server holds the watch sender throughout this wait"
+                )]
                 changed.changed().await.expect("world is owned by thread");
             }
         };

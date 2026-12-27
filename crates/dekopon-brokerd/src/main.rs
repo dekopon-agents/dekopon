@@ -411,16 +411,23 @@ fn main() -> ExitCode {
 }
 
 #[cfg(unix)]
+fn missing_argument(message: &str) -> clap::Error {
+    Cli::command().error(ErrorKind::MissingRequiredArgument, message)
+}
+
+#[cfg(unix)]
+const PROVIDER_PATHS: &str =
+    "provider mode requires --lock-file and --store; sync also requires --provider-set";
+#[cfg(unix)]
+const SERVER_CONFIG: &str = "--config <PATH> is required when serving the broker";
+#[cfg(unix)]
+const STORAGE_CONFIG: &str = "--config <PATH> is required for storage maintenance";
+
+#[cfg(unix)]
 fn validate_cli(cli: &Cli) -> Result<(), clap::Error> {
     match (&cli.command, &cli.config) {
-        (None, None) => Err(Cli::command().error(
-            ErrorKind::MissingRequiredArgument,
-            "--config <PATH> is required when serving the broker",
-        )),
-        (Some(Command::Storage { .. }), None) => Err(Cli::command().error(
-            ErrorKind::MissingRequiredArgument,
-            "--config <PATH> is required for storage maintenance",
-        )),
+        (None, None) => Err(missing_argument(SERVER_CONFIG)),
+        (Some(Command::Storage { .. }), None) => Err(missing_argument(STORAGE_CONFIG)),
         (Some(Command::Storage { .. } | Command::Secret { .. }), Some(_)) => Ok(()),
         (Some(_), Some(_)) => Err(Cli::command().error(
             ErrorKind::ArgumentConflict,
@@ -441,10 +448,7 @@ fn validate_cli(cli: &Cli) -> Result<(), clap::Error> {
                 || (matches!(provider.command, ProviderCommand::Sync { .. })
                     && provider.provider_set.is_none()) =>
         {
-            Err(Cli::command().error(
-                ErrorKind::MissingRequiredArgument,
-                "provider mode requires --lock-file and --store; sync also requires --provider-set",
-            ))
+            Err(missing_argument(PROVIDER_PATHS))
         }
         _ => Ok(()),
     }
@@ -472,7 +476,26 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
             }
         },
         Some(Command::Provider(provider)) => {
-            observed(operator_console(), execute_provider(provider), None).await
+            let (Some(lock_file), Some(store)) = (provider.lock_file, provider.store) else {
+                return dekopon_core::render_cli_error(
+                    missing_argument(PROVIDER_PATHS),
+                    Cli::command(),
+                );
+            };
+            let options = dekopon_brokerd::ProviderManagerOptions {
+                paths: dekopon_brokerd::ProviderManagerPaths {
+                    provider_set: provider.provider_set,
+                    lock_file,
+                    store,
+                },
+                plaintext_loopback_registries: provider.plaintext_loopback_registries,
+            };
+            observed(
+                operator_console(),
+                execute_provider(options, provider.command, provider.output),
+                None,
+            )
+            .await
         }
         Some(Command::Check(check)) => {
             if let Some(previous) = &check.diff {
@@ -515,15 +538,21 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
             }
         }
         Some(Command::Storage { command }) => {
-            let config = cli
-                .config
-                .expect("validate_cli requires storage configuration");
+            let Some(config) = cli.config else {
+                return dekopon_core::render_cli_error(
+                    missing_argument(STORAGE_CONFIG),
+                    Cli::command(),
+                );
+            };
             observed(operator_console(), execute_storage(&config, command), None).await
         }
         None => {
-            let config = cli
-                .config
-                .expect("validate_cli requires daemon configuration");
+            let Some(config) = cli.config else {
+                return dekopon_core::render_cli_error(
+                    missing_argument(SERVER_CONFIG),
+                    Cli::command(),
+                );
+            };
             let settings =
                 dekopon_brokerd::telemetry_settings(&config, dekopon_brokerd::current_uid())
                     .await
@@ -690,21 +719,15 @@ async fn execute_server(
 }
 
 #[cfg(unix)]
-async fn execute_provider(provider: ProviderArgs) -> Result<(), AppError> {
-    let output = provider.output;
-    let manager = dekopon_brokerd::ProviderManager::new(dekopon_brokerd::ProviderManagerOptions {
-        paths: dekopon_brokerd::ProviderManagerPaths {
-            provider_set: provider.provider_set,
-            lock_file: provider
-                .lock_file
-                .expect("validate_cli requires --lock-file"),
-            store: provider.store.expect("validate_cli requires --store"),
-        },
-        plaintext_loopback_registries: provider.plaintext_loopback_registries,
-    })
-    .await
-    .map_err(AppError::Provider)?;
-    match provider.command {
+async fn execute_provider(
+    options: dekopon_brokerd::ProviderManagerOptions,
+    command: ProviderCommand,
+    output: OutputFormat,
+) -> Result<(), AppError> {
+    let manager = dekopon_brokerd::ProviderManager::new(options)
+        .await
+        .map_err(AppError::Provider)?;
+    match command {
         ProviderCommand::Sync {
             locked,
             accept_access_change,
@@ -738,18 +761,15 @@ async fn execute_provider(provider: ProviderArgs) -> Result<(), AppError> {
                 let mut table =
                     String::from("PROVIDER\tSOURCE\tMANIFEST\tCOMPONENT\tLOCAL\tREASON\n");
                 for status in &statuses {
-                    use std::fmt::Write as _;
-                    writeln!(
-                        &mut table,
-                        "{}\t{}\t{}\t{}\t{}\t{}",
+                    table.push_str(&format!(
+                        "{}\t{}\t{}\t{}\t{}\t{}\n",
                         status.provider_id,
                         status.source,
                         status.manifest_digest,
                         status.component_digest,
                         status.local_status,
                         status.local_reason.as_deref().unwrap_or("-")
-                    )
-                    .expect("writing to a String cannot fail");
+                    ));
                 }
                 table.pop();
                 table
@@ -758,15 +778,12 @@ async fn execute_provider(provider: ProviderArgs) -> Result<(), AppError> {
         ProviderCommand::Skills { out } => {
             let rows = manager.skills(&out).await.map_err(AppError::Provider)?;
             render(output, &rows, || {
-                use std::fmt::Write as _;
                 let mut table = String::from("PROVIDER\tSKILL\tFILES\tBYTES\tSHA256\n");
                 for row in &rows {
-                    writeln!(
-                        &mut table,
-                        "{}\t{}\t{}\t{}\t{}",
+                    table.push_str(&format!(
+                        "{}\t{}\t{}\t{}\t{}\n",
                         row.provider, row.skill, row.files, row.bytes, row.sha256
-                    )
-                    .expect("writing to a String cannot fail");
+                    ));
                 }
                 table.pop();
                 table

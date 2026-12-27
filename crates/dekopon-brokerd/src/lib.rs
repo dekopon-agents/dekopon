@@ -1835,9 +1835,13 @@ async fn prepare(
             None,
         ));
     }
-    let (Some(identity_directory), Some(policy), Some(constraints), true) =
-        (identity_directory, policy, constraints, problems.is_empty())
-    else {
+    let (Some(identity_directory), Some(policy), Some(constraints), Some(identity_digest), true) = (
+        identity_directory,
+        policy,
+        constraints,
+        identity_digest,
+        problems.is_empty(),
+    ) else {
         return Err(problems);
     };
     if secrets_unchecked {
@@ -1849,6 +1853,10 @@ async fn prepare(
         Leniency::Tolerant
     };
     let shared_registry = registry.clone();
+    #[expect(
+        clippy::expect_used,
+        reason = "the fixed broker ID is two short ASCII words joined by one hyphen"
+    )]
     let (broker, broker_warnings) = Broker::start(
         registry,
         BROKER_PRINCIPAL
@@ -1929,7 +1937,7 @@ async fn prepare(
     Ok(Ready {
         people,
         github_logins,
-        identity_digest: identity_digest.expect("a ready policy has an identity world"),
+        identity_digest,
         broker: Arc::new(broker),
         scheduled: scheduled.unwrap_or_default(),
         chatgpt: runtime.chatgpt,

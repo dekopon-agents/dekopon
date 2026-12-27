@@ -2086,6 +2086,10 @@ impl BrokerProviderRegistry {
             })
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "load_sources rejects empty input and loads every provider before constructing the immutable registry"
+    )]
     fn runtime(&self) -> &Runtime {
         &self
             .providers
@@ -2121,22 +2125,12 @@ impl BrokerProviderRegistry {
             .manifest
             .capabilities
             .iter()
-            .find(|candidate| &candidate.id == capability)
-            .expect("routes originate from validated provider manifests");
+            .find(|candidate| &candidate.id == capability)?;
         Some((&provider.manifest.id, capability))
     }
 
     pub fn capabilities(&self) -> impl Iterator<Item = (&ProviderId, &ProviderCapability)> {
-        self.routes.iter().map(|(capability_id, provider_index)| {
-            let provider = &self.providers[*provider_index];
-            let capability = provider
-                .manifest
-                .capabilities
-                .iter()
-                .find(|candidate| &candidate.id == capability_id)
-                .expect("routes originate from validated provider manifests");
-            (&provider.manifest.id, capability)
-        })
+        self.routes.keys().filter_map(|id| self.capability(id))
     }
 
     pub fn validate_constraints(

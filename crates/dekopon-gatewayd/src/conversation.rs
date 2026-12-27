@@ -356,15 +356,11 @@ impl ConversationLease<'_> {
         now: Instant,
     ) -> bool {
         let mut state = self.store.state.lock();
-        let current = state
-            .slots
-            .get(&self.key)
-            .is_some_and(|slot| slot.generation == self.generation && slot.granted == self.granted);
-        if current {
-            let slot = state
-                .slots
-                .get_mut(&self.key)
-                .expect("the matching conversation slot exists");
+        self.active = false;
+        if let Some(slot) = state.slots.get_mut(&self.key)
+            && slot.generation == self.generation
+            && slot.granted == self.granted
+        {
             decrement_pending(slot);
             let conversation = slot.live.get_or_insert_with(|| Conversation {
                 past: Past {
@@ -395,9 +391,10 @@ impl ConversationLease<'_> {
             conversation.touched = now;
             conversation.past.tell(std::mem::take(&mut self.told));
             self.store.enforce_ceiling(&mut state);
+            true
+        } else {
+            false
         }
-        self.active = false;
-        current
     }
 }
 
@@ -554,57 +551,42 @@ impl ConversationStore {
             slots,
             rooms,
         } = &mut *state;
-        if created {
-            if let Some(room) = room {
-                rooms
-                    .entry(room.clone())
-                    .or_insert_with(|| Room {
-                        generation: allocate_generation(next_generation),
-                        asset_fence: Arc::new(AssetFence::room()),
-                        slots: 0,
-                    })
-                    .slots += 1;
+        let shared = room.map(|key| {
+            let room = rooms.entry(key.clone()).or_insert_with(|| Room {
+                generation: allocate_generation(next_generation),
+                asset_fence: Arc::new(AssetFence::room()),
+                slots: 0,
+            });
+            if created {
+                room.slots += 1;
             }
-            slots.insert(
-                key.clone(),
-                Slot {
-                    generation: allocate_generation(next_generation),
-                    asset_fence: Arc::new(
-                        AssetFence::new()
-                            .with_grant(GrantDigest::of(granted).hex())
-                            .with_continuity(continuity),
-                    ),
-                    room: room.cloned(),
-                    granted: granted.to_vec(),
-                    pending: 0,
-                    live: None,
-                },
-            );
-        }
+            (key, room)
+        });
+        let slot = slots.entry(key.clone()).or_insert_with(|| Slot {
+            generation: allocate_generation(next_generation),
+            asset_fence: Arc::new(
+                AssetFence::new()
+                    .with_grant(GrantDigest::of(granted).hex())
+                    .with_continuity(continuity),
+            ),
+            room: room.cloned(),
+            granted: granted.to_vec(),
+            pending: 0,
+            live: None,
+        });
         let cache_key = self.cache_keys.for_conversation(&key.cache_projection());
-        let slot = slots
-            .get_mut(key)
-            .expect("the conversation slot was inserted above");
-        slot.pending = slot
-            .pending
-            .checked_add(1)
-            .expect("pending conversations are bounded by session admission");
+        slot.pending += 1;
         let (window_seed, cache_key) = slot.live.as_ref().map_or_else(
             || (empty, cache_key.clone()),
             |conversation| (conversation.window.clone(), conversation.cache_key.clone()),
         );
-        let assets = match room {
-            Some(room_key) => {
-                let room = rooms
-                    .get(room_key)
-                    .expect("a room outlives each of its slots");
-                AssetAccess::room(
-                    room_key.clone(),
-                    room.generation,
-                    Arc::clone(&room.asset_fence),
-                    Arc::clone(&slot.asset_fence),
-                )
-            }
+        let assets = match shared {
+            Some((room_key, room)) => AssetAccess::room(
+                room_key.clone(),
+                room.generation,
+                Arc::clone(&room.asset_fence),
+                Arc::clone(&slot.asset_fence),
+            ),
             None => {
                 AssetAccess::persistent(key.clone(), slot.generation, Arc::clone(&slot.asset_fence))
             }
@@ -678,6 +660,10 @@ impl ConversationStore {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "this process-local counter would take 584 years even at a billion new slots per second"
+)]
 fn allocate_generation(next_generation: &mut u64) -> u64 {
     let generation = *next_generation;
     *next_generation = next_generation

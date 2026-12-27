@@ -79,6 +79,8 @@ pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<B
 enum Unlisted {
     #[error("the assertion names no provider or the call no person")]
     Unnamed,
+    #[error("invalid spawn capability")]
+    Capability(#[from] dekopon_core::IdentifierError),
     #[error("the broker could not be asked")]
     Broker(#[from] ClientError),
 }
@@ -112,7 +114,7 @@ async fn startable<'a>(
         invocation: scope.invocation.clone(),
         provider: provider.clone(),
     };
-    let spawn = SPAWN_CAPABILITY.parse().expect("a capability name");
+    let spawn = SPAWN_CAPABILITY.parse()?;
     let passes = question.passes(&spawn, &requests).await?;
     Ok(models
         .into_iter()

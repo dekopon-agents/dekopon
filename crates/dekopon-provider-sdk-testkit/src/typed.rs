@@ -34,13 +34,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::assets::{Fixtures, InputAsset};
 
-static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+type RuntimeSlot = OnceLock<std::io::Result<tokio::runtime::Runtime>>;
+static RUNTIME: RuntimeSlot = OnceLock::new();
 type CacheKey = (TypeId, PathBuf);
 type ComponentCache =
     Mutex<HashMap<CacheKey, Vec<(BrokerHostLimits, Arc<BrokerProviderRegistry>)>>>;
 static COMPONENTS: OnceLock<ComponentCache> = OnceLock::new();
 
 pub(crate) fn cached_registry<P: Provider>(
+    runtime: &tokio::runtime::Runtime,
     component: PathBuf,
     limits: BrokerHostLimits,
 ) -> Result<Arc<BrokerProviderRegistry>, dekopon_broker_host::BrokerHostError> {
@@ -52,22 +54,37 @@ pub(crate) fn cached_registry<P: Provider>(
         return Ok(Arc::clone(cached));
     }
     let loaded =
-        Arc::new(runtime().block_on(BrokerProviderRegistry::load([component], limits.clone()))?);
+        Arc::new(runtime.block_on(BrokerProviderRegistry::load([component], limits.clone()))?);
     configurations.push((limits, Arc::clone(&loaded)));
     Ok(loaded)
+}
+
+pub(crate) fn runtime() -> std::io::Result<&'static tokio::runtime::Runtime> {
+    cached_runtime(&RUNTIME)
+}
+
+#[test]
+fn runtime_startup_failure_keeps_the_io_cause() {
+    static FAILED: RuntimeSlot = OnceLock::new();
+    let kind = std::io::ErrorKind::PermissionDenied;
+    FAILED.set(Err(kind.into())).unwrap();
+    let error = cached_runtime(&FAILED).unwrap_err();
+    assert_eq!(error.kind(), kind);
+    assert!(error.get_ref().is_some());
 }
 
 #[expect(
     clippy::disallowed_methods,
     reason = "owner: the testkit's process-wide OnceLock; bound: one runtime per test process, ended with it"
 )]
-pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
-    RUNTIME.get_or_init(|| {
+fn cached_runtime(slot: &'static RuntimeSlot) -> std::io::Result<&'static tokio::runtime::Runtime> {
+    slot.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .expect("testkit runtime")
     })
+    .as_ref()
+    .map_err(|error| std::io::Error::new(error.kind(), error))
 }
 
 #[derive(Clone, Debug)]
@@ -382,7 +399,8 @@ impl<P: Provider> Run<P> {
     )]
     pub fn call(self, capability: &str, input: Value) -> Result<ComponentOutput, HarnessError> {
         let component = self.component.canonicalize()?;
-        let registry = cached_registry::<P>(component, self.limits.clone())?;
+        let runtime = runtime()?;
+        let registry = cached_registry::<P>(runtime, component, self.limits.clone())?;
         let mut fixture = self.http.transpose()?;
         let signed_assets = match &fixture {
             Some(HttpFixture::Signed(_)) => Some(AssetConstraints::default()),
@@ -456,7 +474,7 @@ impl<P: Provider> Run<P> {
         });
         assets.upcalls = Some(upcalls);
         let children = self.children;
-        let (result, captured, fed, answered) = runtime().block_on(async {
+        let (result, captured, fed, answered) = runtime.block_on(async {
             let (capture, ready) = capture_stdout(stdout, self.close_stdout_after);
             ready
                 .await
@@ -743,7 +761,7 @@ impl ScriptServer {
     fn finish(&mut self, timeout: Duration) -> Result<Option<Request>, HarnessError> {
         let request = self.request.lock().take();
         if request.is_some() || self.task.is_finished() {
-            runtime().block_on(async {
+            runtime()?.block_on(async {
                 tokio::time::timeout(timeout, &mut self.task)
                     .await
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::TimedOut, error))?
@@ -835,7 +853,7 @@ fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
             rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
                 .into(),
         )?;
-    let listener = runtime().block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let listener = runtime()?.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let address: SocketAddr = listener.local_addr()?;
     let authority = format!("{}:{}", script.hostname, address.port());
     let pin = LoopbackHttpsPin::new(&authority, address, certified.cert.pem().into_bytes())
@@ -845,7 +863,7 @@ fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
     let request = Arc::new(Mutex::new(None));
     let captured = Arc::clone(&request);
     let request_origin = origin.clone();
-    let task = runtime().spawn(async move {
+    let task = runtime()?.spawn(async move {
         let (stream, _) = listener.accept().await?;
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let tls = acceptor.accept(stream).await?;
@@ -903,6 +921,7 @@ fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
 pub struct Workspace(Arc<WorkspaceRoot>);
 
 struct WorkspaceRoot {
+    handle: tokio::runtime::Handle,
     pool: TestWorkspace,
     _directory: tempfile::TempDir,
 }
@@ -924,6 +943,7 @@ impl Workspace {
         let directory = tempfile::tempdir()?;
         let pool = open(&directory.path().canonicalize()?.join("storage"))?;
         Ok(Self(Arc::new(WorkspaceRoot {
+            handle: runtime()?.handle().clone(),
             pool,
             _directory: directory,
         })))
@@ -938,7 +958,7 @@ impl Workspace {
             &P::ID.parse()?,
             &capability.parse()?,
             access,
-            runtime().handle().clone(),
+            self.0.handle.clone(),
         )?)
     }
 }
@@ -1216,8 +1236,11 @@ impl Port for FakePort {
             },
         };
         let before = scenario.transport.requests().len();
-        let result =
-            runtime().block_on(client.signed_download(request.api_uri.clone(), window, directory));
+        let result = assets.runtime.block_on(client.signed_download(
+            request.api_uri.clone(),
+            window,
+            directory,
+        ));
         self.requests.lock().extend(
             scenario
                 .transport
@@ -1315,6 +1338,10 @@ impl Port for FakePort {
                 message: "invalid signed-download scenario".to_owned(),
             })?;
             return runtime()
+                .map_err(|error| HttpError {
+                    code: HttpErrorCode::Internal,
+                    message: error.to_string(),
+                })?
                 .block_on(client.send(crate::signed_download::host_request(request)))
                 .map(crate::signed_download::guest_response)
                 .map_err(crate::signed_download::http_error);

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use wasmtime::{Engine, component::Component};
 
-use crate::metadata::{hex_digest, identify_bytes};
+use crate::metadata::identify_bytes;
 
 const MAX_INDEX_BYTES: u64 = 4096;
 // Compiled artifacts can exceed the 64 MiB source ceiling; this bounds refusal only, never
@@ -411,7 +411,7 @@ fn verify(path: &Path, entry: &Entry) -> wasmtime::Result<()> {
         hash.update(&buffer[..size]);
         remaining -= size as u64;
     }
-    let actual = hex_digest(&hash.finalize());
+    let actual = dekopon_core::hex(&hash.finalize());
     wasmtime::ensure!(
         actual == entry.sha256,
         "compiled SHA-256 mismatch for {}: expected {}, got {actual}",

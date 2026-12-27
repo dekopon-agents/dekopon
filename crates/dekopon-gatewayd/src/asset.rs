@@ -347,16 +347,16 @@ impl AssetAccess {
         self.fence.as_ref().map(Arc::downgrade)
     }
 
-    fn allocate_id(&self, next_one_shot_id: &AtomicU64) -> u64 {
-        if let Some(fence) = self.fence.as_ref() {
-            return fence
-                .next_asset_id
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
-                .expect("conversation asset identifier space exhausted");
-        }
-        next_one_shot_id
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
-            .expect("one-shot asset identifier space exhausted")
+    fn allocate_id(&self, next_one_shot_id: &AtomicU64) -> Result<u64, BlobError> {
+        let next = self
+            .fence
+            .as_ref()
+            .map_or(next_one_shot_id, |fence| &fence.next_asset_id);
+        next.try_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
+            .map_err(|id| {
+                dekopon_core::error_event!(event: "gateway_asset_id_exhausted", class: "capacity", asset.id = id);
+                BlobError::Capacity
+            })
     }
 }
 
@@ -613,11 +613,11 @@ impl AssetStore {
                         .or_insert_with(|| ConversationAssets::new(access.weak_fence(), now));
                     entry.touched = now;
                     for mut pending in arriving {
+                        let Ok(id) = access.allocate_id(&self.next_one_shot_id) else {
+                            break;
+                        };
                         let bytes = pending.source.as_mut().and_then(AssetSourceRef::arriving);
-                        let asset = pending.registered(
-                            access.allocate_id(&self.next_one_shot_id),
-                            SystemTime::now(),
-                        );
+                        let asset = pending.registered(id, SystemTime::now());
                         arrived.push(asset.id);
                         let state = match bytes {
                             None => Attachment::Registered,
@@ -1435,7 +1435,7 @@ impl SessionAssets {
         {
             return Ok(alias);
         }
-        let alias = self.access.allocate_id(&self.store.next_one_shot_id);
+        let alias = self.access.allocate_id(&self.store.next_one_shot_id)?;
         inventory.job_assets.insert(
             alias,
             ScopedBlob {
@@ -2886,7 +2886,7 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
         let registered = self.access.with_active(|key| {
             let mut entries = self.store.entries.lock();
             let mut retention = self.store.retention.lock();
-            let id = self.access.allocate_id(&self.store.next_one_shot_id);
+            let id = self.access.allocate_id(&self.store.next_one_shot_id)?;
             let now = Instant::now();
             let derived = metadata.derivation.as_ref().and_then(|derivation| {
                 let entry = entries.get(key)?;
@@ -7031,6 +7031,25 @@ pub(crate) mod retention_tests {
             .iter()
             .map(|asset| asset.id)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn exhausted_asset_ids_refuse_registration_without_reusing_an_id() {
+        let store = store(1024);
+        let conversation = access("full");
+        conversation.advance_asset_id(u64::MAX);
+        store.next_one_shot_id.store(u64::MAX, Ordering::Release);
+        let once = AssetAccess::one_shot(conversation.key.conversation.clone(), test_grant().hex());
+        for access in [conversation, once] {
+            let turn = session(Arc::clone(&store), access);
+            let (fd, metadata) = received(b"photo", "image/png", AssetEncoding::Identity);
+            assert_eq!(
+                turn.register(fd, &metadata, "image.convert", "call"),
+                Err(BlobError::Capacity)
+            );
+            assert_eq!(turn.register_thread_attachment(upload("next")), None);
+            assert!(ids(&store, &turn.access).is_empty());
+        }
     }
 
     #[tokio::test]

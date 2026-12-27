@@ -20,7 +20,7 @@ use dekopon_capability::EffectKind;
 use dekopon_concurrency::{FileLock, FileLockError, FileLockGuard, offload};
 use dekopon_core::{
     AncestorOwners, AncestorPolicy, CapabilityId, FileHygieneError, FileTier, ProviderId,
-    check_trusted_ancestors, check_trusted_metadata,
+    check_trusted_ancestors, check_trusted_metadata, hex as hex_digest,
     private_file::{
         TemporarySweep, replace_private_file, replace_private_file_noclobber,
         sweep_private_temporaries, sync_directory,
@@ -2705,16 +2705,6 @@ fn is_sha256_hex(hex: &str) -> bool {
 
 fn prefixed_sha256(bytes: &[u8]) -> String {
     format!("sha256:{}", hex_digest(Sha256::digest(bytes).as_slice()))
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
-            use std::fmt::Write as _;
-            write!(&mut text, "{byte:02x}").expect("writing to a String cannot fail");
-            text
-        })
 }
 
 fn absolute(path: &Path) -> Result<PathBuf, ProviderManagerError> {

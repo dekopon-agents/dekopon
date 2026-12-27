@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::cell::RefCell;
 use std::convert::Infallible;
 use std::fmt;

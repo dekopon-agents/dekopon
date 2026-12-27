@@ -459,7 +459,7 @@ fn full_screen(
             .agents
             .iter()
             .position(|candidate| candidate.metadata.name == agent.as_str())
-            .expect("validated catalog agent");
+            .ok_or_else(|| unknown_agent(agent, &selection.catalog))?;
     }
     app.profile = selection.profile.map(|profile| profile.name);
     runtime.block_on(dekopon_tui::run(app, client, options))?;

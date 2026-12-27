@@ -176,6 +176,12 @@ pub(super) fn validate_format(function: &str, source: &str) -> Result<(), AwkErr
     Ok(())
 }
 
+impl From<fmt::Error> for AwkError {
+    fn from(_: fmt::Error) -> Self {
+        Self::NumberCapacity
+    }
+}
+
 struct Number {
     bytes: [u8; 4608],
     len: usize,
@@ -188,8 +194,20 @@ impl Number {
             len: 0,
         }
     }
+    #[expect(
+        clippy::expect_used,
+        reason = "Number appends whole strings and trims only ASCII digits and dots"
+    )]
     fn text(&self) -> &str {
         std::str::from_utf8(&self.bytes[..self.len]).expect("formatted UTF-8")
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "LowerExp on a finite f64 always ends in e and a signed decimal exponent in -324..=308"
+    )]
+    fn scientific_parts(&self) -> (&str, i32) {
+        let (mantissa, exponent) = self.text().split_once('e').expect("finite LowerExp");
+        (mantissa, exponent.parse().expect("f64 exponent"))
     }
     fn trim_fraction(&mut self) {
         if self.bytes[..self.len].contains(&b'.') {
@@ -201,10 +219,11 @@ impl Number {
             }
         }
     }
-    fn decimal_point(&mut self) {
+    fn decimal_point(&mut self) -> fmt::Result {
         if !self.bytes[..self.len].contains(&b'.') {
-            self.write_str(".").expect("bounded number");
+            self.write_str(".")?;
         }
+        Ok(())
     }
 }
 
@@ -220,54 +239,59 @@ impl Write for Number {
     }
 }
 
-fn scientific(out: &mut Number, number: f64, precision: usize, upper: bool, alternate: bool) {
+fn scientific(
+    out: &mut Number,
+    number: f64,
+    precision: usize,
+    upper: bool,
+    alternate: bool,
+) -> fmt::Result {
     let mut raw = Number::new();
-    write!(raw, "{number:.precision$e}").expect("bounded scientific number");
-    let (mantissa, exponent) = raw
-        .text()
-        .split_once('e')
-        .expect("Rust scientific notation");
-    out.write_str(mantissa).expect("bounded mantissa");
+    write!(raw, "{number:.precision$e}")?;
+    let (mantissa, exponent) = raw.scientific_parts();
+    out.write_str(mantissa)?;
     if alternate && precision == 0 {
-        out.decimal_point();
+        out.decimal_point()?;
     }
-    let exponent: i32 = exponent.parse().expect("Rust exponent");
-    write!(out, "{}{exponent:+03}", if upper { 'E' } else { 'e' }).expect("bounded exponent");
+    write!(out, "{}{exponent:+03}", if upper { 'E' } else { 'e' })
 }
 
-fn general(out: &mut Number, number: f64, precision: usize, upper: bool, alternate: bool) {
+fn general(
+    out: &mut Number,
+    number: f64,
+    precision: usize,
+    upper: bool,
+    alternate: bool,
+) -> fmt::Result {
     let precision = precision.max(1);
     let mut raw = Number::new();
-    write!(raw, "{number:.digits$e}", digits = precision - 1).expect("bounded significant digits");
-    let (mantissa, exponent) = raw
-        .text()
-        .split_once('e')
-        .expect("Rust scientific notation");
-    let exponent: i32 = exponent.parse().expect("Rust exponent");
+    write!(raw, "{number:.digits$e}", digits = precision - 1)?;
+    let (mantissa, exponent) = raw.scientific_parts();
     if exponent < -4 || exponent >= precision as i32 {
-        out.write_str(mantissa).expect("bounded mantissa");
+        out.write_str(mantissa)?;
         if alternate {
-            out.decimal_point();
+            out.decimal_point()?;
         } else {
             out.trim_fraction();
         }
-        write!(out, "{}{exponent:+03}", if upper { 'E' } else { 'e' }).expect("bounded exponent");
+        write!(out, "{}{exponent:+03}", if upper { 'E' } else { 'e' })?;
     } else {
         let digits = (precision as i32 - exponent - 1).max(0) as usize;
-        write!(out, "{number:.digits$}").expect("bounded fixed number");
+        write!(out, "{number:.digits$}")?;
         if alternate {
-            out.decimal_point();
+            out.decimal_point()?;
         } else {
             out.trim_fraction();
         }
     }
+    Ok(())
 }
 
 pub(super) fn number(number: f64, budget: &Budget) -> Result<Text, AwkError> {
     budget.check_deadline()?;
     let mut out = Number::new();
     if number.fract() == 0.0 && number.abs() < 9223372036854775808.0 {
-        write!(out, "{}", number as i64).expect("bounded integer");
+        write!(out, "{}", number as i64)?;
     } else {
         floating(
             &mut out,
@@ -275,14 +299,19 @@ pub(super) fn number(number: f64, budget: &Budget) -> Result<Text, AwkError> {
             Conversion::General(false),
             6,
             Flags::default(),
-        );
+        )?;
     }
     Text::new(out.text(), budget)
 }
 
-fn floating(out: &mut Number, number: f64, conversion: Conversion, precision: usize, flags: Flags) {
-    out.write_str(flags.sign(number.is_sign_negative()))
-        .expect("sign");
+fn floating(
+    out: &mut Number,
+    number: f64,
+    conversion: Conversion,
+    precision: usize,
+    flags: Flags,
+) -> fmt::Result {
+    out.write_str(flags.sign(number.is_sign_negative()))?;
     let upper = match conversion {
         Conversion::Scientific(upper) | Conversion::Fixed(upper) | Conversion::General(upper) => {
             upper
@@ -301,19 +330,20 @@ fn floating(out: &mut Number, number: f64, conversion: Conversion, precision: us
             (true, false) => "nan",
             (false, true) => "INF",
             (false, false) => "inf",
-        })
-        .expect("nonfinite number");
-        return;
+        })?;
+        return Ok(());
     }
     match conversion {
         Conversion::Scientific(upper) => {
-            scientific(out, number.abs(), precision, upper, flags.alternate)
+            scientific(out, number.abs(), precision, upper, flags.alternate)?
         }
-        Conversion::General(upper) => general(out, number.abs(), precision, upper, flags.alternate),
+        Conversion::General(upper) => {
+            general(out, number.abs(), precision, upper, flags.alternate)?
+        }
         Conversion::Fixed(_) => {
-            write!(out, "{:.precision$}", number.abs()).expect("bounded fixed number");
+            write!(out, "{:.precision$}", number.abs())?;
             if flags.alternate {
-                out.decimal_point();
+                out.decimal_point()?;
             }
         }
         Conversion::Signed
@@ -324,9 +354,10 @@ fn floating(out: &mut Number, number: f64, conversion: Conversion, precision: us
         | Conversion::String
         | Conversion::Percent => unreachable!("floating conversion"),
     }
+    Ok(())
 }
 
-fn integer(out: &mut Number, number: f64, spec: &Spec) -> usize {
+fn integer(out: &mut Number, number: f64, spec: &Spec) -> Result<usize, fmt::Error> {
     let mut digits = Number::new();
     let unsigned = if number < 0.0 {
         number as i64 as u64
@@ -338,21 +369,19 @@ fn integer(out: &mut Number, number: f64, spec: &Spec) -> usize {
             out.write_str(
                 spec.flags
                     .sign(number.is_sign_negative() && number.trunc() != 0.0),
-            )
-            .expect("sign");
-            write!(digits, "{:.0}", number.trunc().abs()).expect("bounded decimal integer");
+            )?;
+            write!(digits, "{:.0}", number.trunc().abs())?;
         }
-        Conversion::Unsigned => write!(digits, "{unsigned}").expect("u64"),
-        Conversion::Octal => write!(digits, "{unsigned:o}").expect("octal u64"),
+        Conversion::Unsigned => write!(digits, "{unsigned}")?,
+        Conversion::Octal => write!(digits, "{unsigned:o}")?,
         Conversion::Hex(upper) => {
             if spec.flags.alternate && unsigned != 0 {
-                out.write_str(if upper { "0X" } else { "0x" })
-                    .expect("prefix");
+                out.write_str(if upper { "0X" } else { "0x" })?;
             }
             if upper {
-                write!(digits, "{unsigned:X}").expect("hex u64");
+                write!(digits, "{unsigned:X}")?;
             } else {
-                write!(digits, "{unsigned:x}").expect("hex u64");
+                write!(digits, "{unsigned:x}")?;
             }
         }
         Conversion::Scientific(_)
@@ -368,17 +397,17 @@ fn integer(out: &mut Number, number: f64, spec: &Spec) -> usize {
     let prefix = out.len;
     let zeros = spec.precision.unwrap_or(0).saturating_sub(digits.len);
     for _ in 0..zeros {
-        out.write_str("0").expect("bounded precision");
+        out.write_str("0")?;
     }
     if let Conversion::Octal = spec.conversion
         && spec.flags.alternate
         && zeros == 0
         && !digits.text().starts_with('0')
     {
-        out.write_str("0").expect("octal prefix");
+        out.write_str("0")?;
     }
-    out.write_str(digits.text()).expect("bounded integer");
-    prefix
+    out.write_str(digits.text())?;
+    Ok(prefix)
 }
 
 fn padded<E: From<AwkError>>(
@@ -392,6 +421,7 @@ fn padded<E: From<AwkError>>(
     static SPACES: [u8; 4096] = [b' '; 4096];
     static ZEROS: [u8; 4096] = [b'0'; 4096];
     let padding = spec.width.saturating_sub(text.chars().count());
+    #[expect(clippy::expect_used, reason = "both padding arrays contain only ASCII")]
     let pad = std::str::from_utf8(if zeros && !spec.flags.left {
         &ZEROS[..padding]
     } else {
@@ -438,30 +468,32 @@ fn conversion<E: From<AwkError>>(
                 Value::Str(text) => text.as_str().chars().next().unwrap_or('\0'),
                 Value::Uninit => '\0',
             };
-            out.write_char(c).expect("one character");
+            out.write_char(c).map_err(AwkError::from)?;
             (0, false)
         }
         Conversion::Percent => {
-            out.write_str("%").expect("percent");
+            out.write_str("%").map_err(AwkError::from)?;
             (0, false)
         }
         Conversion::Signed
             if !value.number().is_finite() || value.number().abs() >= 9223372036854775808.0 =>
         {
             let n = value.number();
-            floating(&mut out, n, Conversion::Fixed(false), 0, spec.flags);
+            floating(&mut out, n, Conversion::Fixed(false), 0, spec.flags)
+                .map_err(AwkError::from)?;
             (
                 spec.flags.sign(n.is_sign_negative()).len(),
                 spec.flags.zero && n.is_finite(),
             )
         }
         Conversion::Signed | Conversion::Unsigned | Conversion::Octal | Conversion::Hex(_) => {
-            let prefix = integer(&mut out, value.number(), spec);
+            let prefix = integer(&mut out, value.number(), spec).map_err(AwkError::from)?;
             (prefix, spec.flags.zero && spec.precision.is_none())
         }
         kind @ (Conversion::Scientific(_) | Conversion::Fixed(_) | Conversion::General(_)) => {
             let n = value.number();
-            floating(&mut out, n, kind, spec.precision.unwrap_or(6), spec.flags);
+            floating(&mut out, n, kind, spec.precision.unwrap_or(6), spec.flags)
+                .map_err(AwkError::from)?;
             (
                 spec.flags.sign(n.is_sign_negative()).len(),
                 spec.flags.zero && n.is_finite(),
@@ -510,4 +542,23 @@ pub(super) fn write<E: From<AwkError>>(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excessive_precision_reports_number_capacity() {
+        let spec = Spec {
+            flags: Flags::default(),
+            width: 0,
+            precision: Some(4608),
+            conversion: Conversion::Fixed(false),
+        };
+        let mut budget = Budget::start(Default::default());
+        let result =
+            conversion::<AwkError>(&spec, &Value::Num(1.0), &mut budget, &mut |_, _| Ok(true));
+        assert_eq!(result, Err(AwkError::NumberCapacity));
+    }
 }

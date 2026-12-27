@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(clippy::disallowed_methods)]
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
 use dekopon_process::{Limits, TreeContext};

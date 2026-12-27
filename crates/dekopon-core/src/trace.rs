@@ -9,6 +9,11 @@ const TRACE_ID_HEX_DIGITS: usize = 32;
 pub struct TraceId([u8; 16]);
 
 impl TraceId {
+    #[must_use]
+    pub fn invocation(self, counter: u32) -> crate::InvocationId {
+        crate::InvocationId(format!("{self}-{counter}"))
+    }
+
     pub const fn new(bytes: [u8; 16]) -> Result<Self, TraceIdError> {
         if u128::from_be_bytes(bytes) == 0 {
             return Err(TraceIdError::Zero);
@@ -146,5 +151,6 @@ mod tests {
         let trace = TraceId::new([0xff; 16]).expect("non-zero identifier");
         let derived = format!("{trace}-{}", u32::MAX);
         assert!(derived.parse::<crate::InvocationId>().is_ok(), "{derived}");
+        assert_eq!(trace.invocation(u32::MAX).as_str(), derived);
     }
 }

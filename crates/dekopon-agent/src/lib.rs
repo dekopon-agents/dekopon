@@ -169,6 +169,10 @@ pub fn session_trace_parent() -> TraceParent {
     current_trace_parent().unwrap_or_else(minted_trace_parent)
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "setting both low bits rules out the only two invalid trace parent inputs"
+)]
 fn minted_trace_parent() -> TraceParent {
     let mut bytes = [0_u8; 24];
     if let Err(error) = getrandom::fill(&mut bytes) {
@@ -194,8 +198,6 @@ fn minted_trace_parent() -> TraceParent {
     trace_id.copy_from_slice(&bytes[..16]);
     let mut parent_id = [0_u8; 8];
     parent_id.copy_from_slice(&bytes[16..]);
-    // Setting the low bit avoids the one all-zero value W3C forbids for these identifiers, which a
-    // 1-in-2^128 draw does not justify making every caller handle as a failure.
     trace_id[15] |= 1;
     parent_id[7] |= 1;
     TraceParent::new(trace_id, parent_id, 1)
@@ -1832,9 +1834,7 @@ impl IdSequence {
     #[must_use]
     pub fn next_invocation(&self) -> InvocationId {
         let counter = self.next.fetch_add(1, Ordering::Relaxed);
-        format!("{}-{counter}", self.parent.trace())
-            .parse()
-            .expect("a trace and a counter are a valid invocation identifier")
+        self.parent.trace().invocation(counter)
     }
 }
 

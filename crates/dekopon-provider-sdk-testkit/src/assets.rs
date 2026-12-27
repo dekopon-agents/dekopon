@@ -13,6 +13,7 @@ pub(crate) struct InputAsset {
 }
 
 pub(crate) struct Fixtures {
+    pub runtime: &'static tokio::runtime::Runtime,
     pub directory: AssetDirectory,
     files: Vec<(AssetRow, AssetFile)>,
     _root: tempfile::TempDir,
@@ -31,7 +32,8 @@ impl Fixtures {
             root.path().to_owned(),
             dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES as u64,
         );
-        let files = runtime().block_on(async {
+        let runtime = runtime()?;
+        let files = runtime.block_on(async {
             let mut files = Vec::new();
             for input in inputs {
                 let mut spool = directory.allocate().await?;
@@ -57,6 +59,7 @@ impl Fixtures {
             Ok::<_, HarnessError>(files)
         })?;
         Ok(Some(Self {
+            runtime,
             directory,
             files,
             _root: root,

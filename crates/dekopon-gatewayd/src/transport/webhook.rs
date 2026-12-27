@@ -263,6 +263,10 @@ pub(crate) fn hmac_sha256(key: &[u8], body: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "HMAC accepts any key length, hashing keys longer than its block size"
+)]
 fn valid_hmac_sha256(key: &[u8], body: &[u8], signature: &[u8]) -> bool {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts keys of every length");
     mac.update(body);

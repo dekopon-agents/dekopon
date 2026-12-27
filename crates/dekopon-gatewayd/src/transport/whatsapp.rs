@@ -398,7 +398,9 @@ async fn process_webhook(
     if messages.is_empty() {
         return content_free(StatusCode::OK);
     }
-    let permit_count = u32::try_from(messages.len()).expect("delivery bound fits u32");
+    let Ok(permit_count) = u32::try_from(messages.len()) else {
+        return refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
+    };
     let Ok(capacity) = state.queue_capacity.try_acquire_many(permit_count) else {
         return refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
     };

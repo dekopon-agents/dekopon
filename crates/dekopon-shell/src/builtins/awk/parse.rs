@@ -1618,7 +1618,10 @@ fn check_format_expression(function: &str, expr: &Expr) -> Result<(), AwkError> 
         ExprKind::String(format) => {
             super::lex::validate_format(function, format).map_err(|error| match error {
                 AwkError::Syntax { expected, .. } => expr.error(&expected),
-                other @ (AwkError::Refused(_) | AwkError::Runtime(_) | AwkError::Limit(_)) => other,
+                other @ (AwkError::Refused(_)
+                | AwkError::Runtime(_)
+                | AwkError::NumberCapacity
+                | AwkError::Limit(_)) => other,
             })?
         }
         ExprKind::Group(expr) => check_format_expression(function, expr)?,

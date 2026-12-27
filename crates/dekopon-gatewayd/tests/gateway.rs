@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -1126,7 +1127,10 @@ async fn boot_with(
     }
     if let Some(chat) = &timing.fauxlack {
         for server in &timing.fauxlack_servers {
-            chat.server(server).attached("udekopon").await;
+            chat.server(server)
+                .attached("udekopon")
+                .await
+                .expect("fauxlack bot attached");
         }
     }
 

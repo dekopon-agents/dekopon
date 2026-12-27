@@ -711,9 +711,9 @@ pub fn resolve_storage_root_path(path: &Path) -> Result<PathBuf, StorageHostErro
             Component::ParentDir | Component::Prefix(_) => return Err(unsafe_path(&absolute)),
         }
     }
-    if components.is_empty() {
+    let Some((last, parents)) = components.split_last() else {
         return Err(unsafe_path(&absolute));
-    }
+    };
 
     let root_fd = rustix::fs::open(
         "/",
@@ -726,7 +726,7 @@ pub fn resolve_storage_root_path(path: &Path) -> Result<PathBuf, StorageHostErro
     .map_err(|source| io_error(Path::new("/"), std::io::Error::from(source)))?;
     let mut directory = File::from(root_fd);
     let mut traversed = PathBuf::from("/");
-    for component in &components[..components.len() - 1] {
+    for component in parents {
         traversed.push(component);
         let fd = rustix::fs::openat(
             &directory,
@@ -740,7 +740,7 @@ pub fn resolve_storage_root_path(path: &Path) -> Result<PathBuf, StorageHostErro
         .map_err(|source| io_error(&traversed, std::io::Error::from(source)))?;
         directory = File::from(fd);
     }
-    traversed.push(components.last().expect("non-empty path components"));
+    traversed.push(last);
     Ok(traversed)
 }
 

@@ -95,6 +95,13 @@ fn manifest_rejects_unknown_fields_at_each_authored_level() {
     Fauxlack::from_manifest("servers: [{id: acme, users: [{id: ua, name: A}, {id: ub, name: B}], directMessages: [{id: da, members: [ua, ub]}, {id: db, members: [ua, ub]}]}]").expect("distinct DMs may share members");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_missing_bot_returns_the_attachment_timeout() {
+    let chat = Fauxlack::from_manifest(TEAM).unwrap();
+    let _: tokio::time::error::Elapsed =
+        chat.server("acme").attached("udekopon").await.unwrap_err();
+}
+
 #[tokio::test]
 async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcript_entry() {
     let chat = Fauxlack::from_manifest(TEAM).unwrap();
