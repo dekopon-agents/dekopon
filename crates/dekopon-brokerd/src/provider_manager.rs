@@ -758,18 +758,16 @@ async fn validate_candidates(
     store: &ProviderStore,
 ) -> Result<(ProviderLock, dekopon_broker_host::CompiledCacheCounts), ProviderManagerError> {
     candidates.sort_by(|left, right| left.source.cmp(&right.source));
-    let paths = candidates
+    let sources = candidates
         .iter()
-        .map(|candidate| store.blob_path(&candidate.component_digest))
-        .collect::<Result<Vec<_>, _>>()?;
-    let registry = BrokerProviderRegistry::load_with_options(
-        paths,
-        BrokerHostLimits::default(),
-        None,
-        &store.cache_options(),
-    )
-    .await
-    .map_err(ProviderManagerError::Host)?;
+        .map(|candidate| {
+            let path = store.blob_path(&candidate.component_digest)?;
+            Ok((path, candidate.source.clone()))
+        })
+        .collect::<Result<Vec<_>, ProviderManagerError>>()?;
+    let registry = BrokerProviderRegistry::load_candidates(sources, &store.cache_options())
+        .await
+        .map_err(ProviderManagerError::Host)?;
     let mut metadata = registry
         .loaded_provider_metadata()
         .map(|metadata| (metadata.source.clone(), metadata))

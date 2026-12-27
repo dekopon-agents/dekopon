@@ -1314,7 +1314,7 @@ mod tests {
     fn provider_access_approval_is_only_for_resolving_sync() {
         let approval = format!("sha256:{}", "a".repeat(64));
         let refusal = dekopon_brokerd::ProviderManagerError::AccessChanged {
-            changes: vec!["example adds host import dekopon:spawn/run@0.1.0".to_owned()],
+            changes: vec!["example adds host import dekopon:spawn/run@0.2.0".to_owned()],
             approval: approval.clone(),
         };
         let message = dekopon_core::error_chain(&super::AppError::Provider(refusal));

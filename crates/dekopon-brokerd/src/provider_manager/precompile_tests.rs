@@ -21,6 +21,23 @@ async fn boot_locked(paths: &ProviderManagerPaths) {
     .expect("broker maps every compiled component");
 }
 
+#[tokio::test]
+async fn precompile_names_the_locked_provider_and_refused_durable_files_version() {
+    for import in [
+        "dekopon:storage/durable-files@0.1.3",
+        "dekopon:storage/durable-files@0.1.1",
+    ] {
+        let bytes = wat::parse_str(format!(
+            r#"(component (import "{import}" (instance (export "file" (type (sub resource))))))"#
+        ))
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let (manager, _) = local_locked_fixture(directory.path(), &[("db-probe", bytes)]).await;
+        let error = manager.precompile().await.unwrap_err();
+        test_support::assert_refused_import(&error, "db-probe", import);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn precompile_then_boot_maps_every_component_without_compiling() {
     let directory = tempfile::tempdir().expect("fixture");

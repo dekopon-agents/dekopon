@@ -14,7 +14,7 @@ use wasmtime::component::{Resource, ResourceTable};
 
 use crate::{StorageRejection, StoreState, bindings};
 
-use bindings::dekopon::storage0_2_0::workspace as ws;
+use bindings::dekopon::storage::workspace as ws;
 
 impl crate::BrokerHostError {
     #[must_use]
@@ -855,15 +855,7 @@ pub(crate) fn new_table() -> ResourceTable {
     ResourceTable::new()
 }
 
-mod current {
-    use crate::bindings::dekopon::storage0_2_0::durable_files as durable;
-    include!("storage/namespace.rs");
-}
-
-mod legacy {
-    use crate::bindings::dekopon::storage0_1_3::durable_files as durable;
-    include!("storage/namespace.rs");
-}
+mod namespace;
 
 fn terminal(error: &StorageHostError) -> bool {
     !matches!(
@@ -1092,7 +1084,7 @@ mod workspace_tests {
     use wasmtime::component::Resource;
 
     use super::{StorageState, Transaction, ws};
-    use crate::bindings::dekopon::storage0_2_0::durable_files;
+    use crate::bindings::dekopon::storage::durable_files;
     use crate::{
         BrokerHostLimits, BrokerHostOptions, Runtime, StorageRejection, StoreState,
         clock::ClockState, http::HttpState, settings::SettingsState,

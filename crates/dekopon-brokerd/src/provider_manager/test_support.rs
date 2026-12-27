@@ -289,6 +289,25 @@ async fn registry_token_response(State(state): State<RegistryState>) -> Response
         .unwrap()
 }
 
+pub(super) fn assert_refused_import(error: &ProviderManagerError, expected: &str, import: &str) {
+    let ProviderManagerError::Host(
+        host @ BrokerHostError::Instantiate {
+            stage: dekopon_broker_host::InstantiationStage::Link { provider },
+            ..
+        },
+    ) = error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(provider, expected);
+    assert_eq!(
+        host.to_string(),
+        format!(
+            "update provider {expected}: component imports instance `{import}`, but a matching implementation was not found in the linker"
+        )
+    );
+}
+
 pub(super) fn cli_probe_component() -> Vec<u8> {
     example_component("cli-probe")
 }

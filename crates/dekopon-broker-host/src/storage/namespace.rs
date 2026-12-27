@@ -1,4 +1,5 @@
 use super::*;
+use crate::bindings::dekopon::storage::durable_files as durable;
 
 impl durable::HostFile for StoreState {
     async fn read_at(

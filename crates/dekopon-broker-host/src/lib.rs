@@ -100,7 +100,6 @@ pub(crate) mod bindings {
         imports: { default: async | trappable },
         exports: { default: async },
         with: {
-            "dekopon:storage/durable-files@0.1.3.file": crate::storage::FileResource,
             "dekopon:storage/durable-files@0.2.0.file": crate::storage::FileResource,
             "dekopon:storage/workspace.file": crate::storage::WorkspaceFileResource,
             "dekopon:storage/workspace.staged-file": crate::storage::StagedFileResource,
@@ -108,7 +107,6 @@ pub(crate) mod bindings {
             "dekopon:asset/asset.writer": crate::asset::WriterResource,
             "dekopon:stdio/streams.reader": crate::stdio::ReaderResource,
             "dekopon:stdio/streams.writer": crate::stdio::WriterResource,
-            "dekopon:spawn/run@0.1.0.status": crate::spawn::StatusResource,
             "dekopon:spawn/run@0.2.0.status": crate::spawn::StatusResource,
         },
     });
@@ -361,26 +359,25 @@ impl LockedProviderSource {
     }
 }
 
-#[derive(Clone)]
-struct ProviderSource {
-    path: PathBuf,
-    expected: Option<LockedProviderSource>,
+enum ProviderSource {
+    File(PathBuf),
+    Candidate { path: PathBuf, reference: String },
+    Locked(LockedProviderSource),
 }
 
-impl From<PathBuf> for ProviderSource {
-    fn from(path: PathBuf) -> Self {
-        Self {
-            path,
-            expected: None,
+impl ProviderSource {
+    fn path(&self) -> &Path {
+        match self {
+            Self::File(path) | Self::Candidate { path, .. } => path,
+            Self::Locked(locked) => locked.path(),
         }
     }
-}
 
-impl From<LockedProviderSource> for ProviderSource {
-    fn from(expected: LockedProviderSource) -> Self {
-        Self {
-            path: expected.path.clone(),
-            expected: Some(expected),
+    fn label(&self) -> String {
+        match self {
+            Self::File(path) => path.display().to_string(),
+            Self::Candidate { reference, .. } => reference.clone(),
+            Self::Locked(locked) => locked.provider_id.to_string(),
         }
     }
 }
@@ -841,7 +838,7 @@ fn compile_component(
 ) -> Result<CompiledComponent, BrokerHostError> {
     let span = tracing::info_span!(
         "provider.compile",
-        path = %source.path.display(),
+        path = %source.path().display(),
         artifact_bytes = tracing::field::Empty,
         artifact_sha256 = tracing::field::Empty,
         cache = if runtime.cwasm.is_some() { "lookup" } else { "bypass" },
@@ -893,7 +890,11 @@ fn prepare_component(
     source: ProviderSource,
 ) -> Result<CompiledComponent, BrokerHostError> {
     let started = Instant::now();
-    let (bytes, artifact) = read_source(&source.path, source.expected.as_ref())?;
+    let expected = match &source {
+        ProviderSource::File(_) | ProviderSource::Candidate { .. } => None,
+        ProviderSource::Locked(locked) => Some(locked),
+    };
+    let (bytes, artifact) = read_source(source.path(), expected)?;
     let span = tracing::Span::current();
     span.record("artifact_bytes", artifact.bytes);
     span.record("artifact_sha256", &artifact.sha256);
@@ -904,20 +905,18 @@ fn prepare_component(
         artifact_bytes = artifact.bytes,
         "provider.source.verified"
     );
-    let expected_provider_id = source.expected.map(|expected| expected.provider_id);
-    let source = source.path;
     let (component, publication) = match &runtime.cwasm {
         Some(cache) => match runtime.compiled_cache_mode {
             CompiledCacheMode::Reader => match cache
                 .load(&runtime.engine, &artifact.sha256)
                 .map_err(|error| BrokerHostError::CompiledArtifact {
-                    path: source.clone(),
+                    path: source.path().to_owned(),
                     source: error,
                 })? {
                 cwasm::Lookup::Mapped(component) => (component, Some(cwasm::Publication::Hit)),
                 cwasm::Lookup::Missing => {
                     return Err(BrokerHostError::CompiledArtifactMissing {
-                        path: source,
+                        path: source.path().to_owned(),
                         engine_key: runtime.engine_key.clone(),
                     });
                 }
@@ -926,7 +925,7 @@ fn prepare_component(
                 .publish_component(&runtime.engine, &bytes, &artifact.sha256)
                 .map(|(component, publication)| (component, Some(publication)))
                 .map_err(|error| BrokerHostError::CompiledArtifact {
-                    path: source.clone(),
+                    path: source.path().to_owned(),
                     source: error,
                 })?,
         },
@@ -940,7 +939,7 @@ fn prepare_component(
         })
         .map(|component| (component, None))
         .map_err(|error| BrokerHostError::Compile {
-            path: source.clone(),
+            path: source.path().to_owned(),
             source: error,
         })?,
     };
@@ -949,11 +948,22 @@ fn prepare_component(
     let pre = runtime
         .linker
         .instantiate_pre(&component)
-        .and_then(bindings::ProviderPre::new)
         .map_err(|error| BrokerHostError::Instantiate {
-            path: source.clone(),
+            path: source.path().to_owned(),
+            stage: InstantiationStage::Link {
+                provider: source.label(),
+            },
             source: error,
         })?;
+    let pre = bindings::ProviderPre::new(pre).map_err(|error| BrokerHostError::Instantiate {
+        path: source.path().to_owned(),
+        stage: InstantiationStage::Component,
+        source: error,
+    })?;
+    let (source, expected_provider_id) = match source {
+        ProviderSource::File(path) | ProviderSource::Candidate { path, .. } => (path, None),
+        ProviderSource::Locked(locked) => (locked.path, Some(locked.provider_id)),
+    };
     Ok(CompiledComponent {
         source,
         expected_provider_id,
@@ -1191,6 +1201,7 @@ impl BrokerWasmProvider {
                 .await
                 .map_err(|source| BrokerHostError::Instantiate {
                     path: self.source.clone(),
+                    stage: InstantiationStage::Component,
                     source,
                 })?;
             store.data_mut().instantiations += 1;
@@ -1598,6 +1609,7 @@ impl BrokerWasmProvider {
                 .await
                 .map_err(|source| BrokerHostError::Instantiate {
                     path: self.source.clone(),
+                    stage: InstantiationStage::Component,
                     source,
                 })?;
             store.data_mut().instantiations += 1;
@@ -1747,8 +1759,7 @@ fn precompile_sources(
     };
     let span = tracing::Span::current();
     for locked in sources {
-        let source = ProviderSource::from(locked.clone());
-        let (bytes, artifact) = read_source(&source.path, source.expected.as_ref())?;
+        let (bytes, artifact) = read_source(locked.path(), Some(locked))?;
         let cache = cwasm::Cache::new(cwasm_dir.to_owned(), &engine);
         let publication = cache
             .precompile_component(&engine, &bytes, &artifact.sha256)
@@ -1840,9 +1851,24 @@ impl BrokerProviderRegistry {
         Self::load_sources(
             sources
                 .into_iter()
-                .map(|source| ProviderSource::from(source.into())),
+                .map(|source| ProviderSource::File(source.into())),
             limits,
             storage,
+            options,
+        )
+        .await
+    }
+
+    pub async fn load_candidates(
+        candidates: Vec<(PathBuf, String)>,
+        options: &BrokerHostOptions,
+    ) -> Result<Self, BrokerHostError> {
+        Self::load_sources(
+            candidates
+                .into_iter()
+                .map(|(path, reference)| ProviderSource::Candidate { path, reference }),
+            BrokerHostLimits::default(),
+            None,
             options,
         )
         .await
@@ -1858,7 +1884,7 @@ impl BrokerProviderRegistry {
         I: IntoIterator<Item = LockedProviderSource>,
     {
         Self::load_sources(
-            sources.into_iter().map(ProviderSource::from),
+            sources.into_iter().map(ProviderSource::Locked),
             limits,
             storage_host.map(Storage::Host),
             options,
@@ -1875,7 +1901,7 @@ impl BrokerProviderRegistry {
         I: IntoIterator<Item = LockedProviderSource>,
     {
         Self::load_sources(
-            sources.into_iter().map(ProviderSource::from),
+            sources.into_iter().map(ProviderSource::Locked),
             limits,
             Some(Storage::Validation),
             options,
@@ -1911,13 +1937,12 @@ impl BrokerProviderRegistry {
             let mut scan = ConflictScan::new();
             for source in sources {
                 let task_runtime = Arc::clone(&runtime);
-                let task_source = source.clone();
+                let path = source.path().to_owned();
                 let span = tracing::Span::current();
-                let compiling = offload(move || {
-                    span.in_scope(|| compile_component(&task_runtime, task_source))
-                });
+                let compiling =
+                    offload(move || span.in_scope(|| compile_component(&task_runtime, source)));
                 let compiled = compiling.await.map_err(|join| BrokerHostError::Compile {
-                    path: source.path,
+                    path,
                     source: wasmtime::Error::new(dekopon_core::TaskOutcome::from(join)),
                 })??;
                 match compiled.publication {
@@ -2421,6 +2446,7 @@ async fn describe_component(
         let bindings = pre.instantiate_async(&mut store).await.map_err(|error| {
             BrokerHostError::Instantiate {
                 path: source.to_path_buf(),
+                stage: InstantiationStage::Component,
                 source: error,
             }
         })?;
@@ -2566,6 +2592,26 @@ fn invalid_manifest(source: &Path, message: impl Into<String>) -> BrokerHostErro
     }
 }
 
+#[derive(Debug)]
+pub enum InstantiationStage {
+    Link { provider: String },
+    Component,
+}
+
+impl InstantiationStage {
+    fn message(&self, path: &Path, source: &wasmtime::Error) -> String {
+        match self {
+            Self::Link { provider } => format!("update provider {provider}: {source}"),
+            Self::Component => {
+                format!(
+                    "could not instantiate broker provider component {}",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum BrokerHostError {
     #[error("broker peer disconnected during invocation")]
@@ -2706,9 +2752,10 @@ pub enum BrokerHostError {
         #[source]
         source: wasmtime::Error,
     },
-    #[error("could not instantiate broker provider component {}", path.display())]
+    #[error("{}", .stage.message(.path, .source))]
     Instantiate {
         path: PathBuf,
+        stage: InstantiationStage,
         #[source]
         source: wasmtime::Error,
     },
