@@ -7,6 +7,363 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.148.0] - 2026-12-27
+
+### Fixed
+
+- Shell jq preserves written numbers and distinguishes adjacent long integer IDs during selection.
+- Shell jq rejects empty or multi-value text in tonumber before emitting a result.
+
+## [dekopon-chart-0.99.37] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.37 targets core v0.148.0 and renders the `v0.148.0` image tag.
+
+## [0.147.0] - 2026-12-27
+
+### Changed
+
+- Shell grep, sed and awk recognize Unicode letters in regular expressions and word boundaries.
+
+### Fixed
+
+- Restarting the gateway no longer brings back a job report a Slack group stopped before the first model response.
+- Resumed agents now know to requeue retained, unsent attachments only if still needed and that an earlier upload may have succeeded.
+
+## [dekopon-chart-0.99.36] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.36 targets core v0.147.0 and renders the `v0.147.0` image tag.
+
+## [0.146.0] - 2026-12-27
+
+### Added
+
+- Shell comparisons and scalar or list edits support the same unquoted globs as `case`.
+
+### Fixed
+
+- Quoted pattern characters and lists stay literal in shell comparisons, trimming and substitution.
+
+## [dekopon-chart-0.99.35] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.35 targets core v0.146.0 and renders the `v0.146.0` image tag.
+
+## [0.145.0] - 2026-12-27
+
+### Added
+
+- Slack post receipts tell agents how long rate limits delayed delivery and suggest sending one longer message.
+
+### Fixed
+
+- Eligible Discord requests in durable chats with history resume once after a restart with completed steps visible and missed Stop messages honored.
+
+## [dekopon-chart-0.99.34] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.34 targets core v0.145.0 and renders the `v0.145.0` image tag.
+
+## [0.144.0] - 2026-12-27
+
+### Added
+
+- A parent can message a failed foreground helper in the same turn to continue with its settled tool results.
+
+### Changed
+
+- The gateway identifies each unreadable chat history it deletes and warns whether it found an unknown entry kind or damaged data.
+
+## [dekopon-chart-0.99.33] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.33 targets core v0.144.0 and renders the `v0.144.0` image tag.
+
+## [0.143.0] - 2026-12-27
+
+### Fixed
+
+- Broker timeouts now name the final unanswered HTTP write and advise checking whether it went through before retrying.
+
+## [dekopon-chart-0.99.32] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.32 targets core v0.143.0 and renders the `v0.143.0` image tag.
+
+## [0.142.0] - 2026-12-27
+
+### Removed
+
+- The provider kit’s `dekopon:stop/work@0.1.0` interface and test helpers. Keep long-running commands attached to their requests so Stop can cancel them by disconnecting.
+
+### Fixed
+
+- Slack room quotes from unregistered speakers now show when the gateway omitted part of a message.
+
+## [dekopon-chart-0.99.31] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.31 targets core v0.142.0 and renders the `v0.142.0` image tag.
+
+## [0.141.0] - 2026-12-27
+
+### Removed
+
+- **Breaking:** The broker now links only `durable-files@0.2.0` and `spawn/run@0.2.0`. Upgrade to turso-sql 0.9.0, python 0.14.0 and chat 0.9.0 or later before upgrading the broker. Older imports prevent startup.
+
+## [dekopon-chart-0.99.30] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.30 targets core v0.141.0 and renders the `v0.141.0` image tag.
+
+## [0.140.0] - 2026-12-27
+
+### Changed
+
+- Slack room history keeps attributed quotes from unregistered speakers.
+
+## [dekopon-chart-0.99.29] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.29 targets core v0.140.0 and renders the `v0.140.0` image tag.
+
+## [0.139.0] - 2026-12-27
+
+### Added
+
+- Ask before starting suggested repeating reminders or pull request watches and remember each person's choice per agent.
+
+### Fixed
+
+- Native provider calls that require a host report a missing port before dispatch.
+- Handle exhausted asset identifiers without panicking or reusing an identifier.
+
+## [dekopon-chart-0.99.28] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.28 targets core v0.139.0 and renders the `v0.139.0` image tag.
+
+## [0.138.0] - 2026-12-27
+
+### Fixed
+
+- Queued subagent questions no longer promise a read. Both waiting receipts explain when unread questions are withdrawn and what to include in the final answer.
+
+## [dekopon-chart-0.99.27] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.27 targets core v0.138.0 and renders the `v0.138.0` image tag.
+
+## [0.137.0] - 2026-12-27
+
+### Added
+
+- After a restart, `jobs --result` shows interrupted and unreported background work with its script and output, even if the first model request fails.
+
+## [dekopon-chart-0.99.26] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.26 targets core v0.137.0 and renders the `v0.137.0` image tag.
+
+## [0.136.0] - 2026-12-27
+
+### Added
+
+- Grant tools and picked logins per person and replace those grants for a room and its threads.
+
+### Fixed
+
+- Slack recovers waiting requests in old threads after restart or reconnect without reviving a later request its sender stopped.
+
+## [dekopon-chart-0.99.25] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.25 targets core v0.136.0 and renders the `v0.136.0` image tag.
+
+## [0.135.0] - 2026-12-27
+
+### Added
+
+- Recover missed Discord messages after a restart or reconnect.
+- A script saved in the workspace or with `> NAME` can be run: `bash check.sh main` runs it apart from the caller, and `source lib.sh` keeps its functions and variables. Its commands need the same permissions as typed ones.
+
+### Changed
+
+- Interrupted Slack job reports keep their shared chat history when delivery has to wait for token budget or session capacity.
+- `bash` and `sh` are reserved command words, so a provider can no longer claim them.
+
+### Fixed
+
+- A job notice that was refused leaves nothing in shared Slack history, like a refused reminder.
+- `dekopon agent models` lists only the models a subagent could be started on now, for the person asking, in this chat. Before, it listed every model the agent's budget covers.
+- Stopping a Slack stream as it finishes or gets replaced no longer sends the full answer or pending files, repeats the preview or drops the next request.
+- Shell pipelines count only the streams directed into the pipe, including when background jobs wait for other jobs.
+- Shell arithmetic errors show how to save counts, the previous command's status and numeric command output before using them.
+- Message traces now include time spent waiting for space in the local and gateway inbound queues.
+- `agent inspect --config` shows current broker blob IDs alongside the last good gateway files while a gateway edit is refused.
+- Shell arithmetic, indexed arrays, numeric `[[ ]]` and `printf %d` now read zero-padded integers as octal like Bash. Remove leading zeros from decimal input such as `08` and `09`.
+- A successful `follow leave` under a joined speaker's handle now prevents automatic follow or ends an existing follow after the answer is delivered.
+- Slack no longer warns the model about missing history when a visible reply record also contains the thread opener.
+
+## [dekopon-chart-0.99.24] - 2026-12-27
+
+### Changed
+
+- Chart 0.99.24 targets core v0.135.0 and renders the `v0.135.0` image tag.
+
+## [0.134.0] - 2026-12-26
+
+### Added
+
+- Read missed Slack messages after reconnecting, including after a restart with a durable store.
+- `wake when` and `wake every … --script` take `--post`: the gateway posts the note and what the check printed in the same chat, without starting the agent. A failed check, or time running out, still wakes it.
+- Scripts have Bash's lookup tables: `declare -A price=([tea]=3)`, `price[milk]=2`, `${price[tea]}`, `${!price[@]}`, `[[ -v price[tea] ]]` and `unset 'price[tea]'`, with `local -A` inside a function. Keys come out in the order they were first set.
+- `declare NAME=VALUE`, `declare -a` and `local NAME=(...)` work in scripts; any other flag of `declare` or `local` is refused by name.
+- `(( ... ))` is a command, and in it and `$(( ... ))` the operators `++`, `--`, `=`, `+=`, `-=`, `*=`, `/=` and `%=` change a variable, a list item or a table entry.
+- `-v` in `[[`, `[` and `test` says whether a name or an item is set, and `${!name[@]}` lists the keys of a list or a table.
+- `sed -r` is another name for `sed -E`.
+- `$RANDOM` in a script is a new number from 0 to 32767 at each read, and `$SECONDS` is the whole seconds since the script started.
+- `memories:` in the broker's configuration names databases an agent can open. A permit on `Dekopon::Memory::"<name>"` opens one, with no restart, and a turn starts with the names, descriptions and newest keys of the memories open to the person who asked.
+- a provider's command can name a memory with `Proposal::with_memory`, and storage scope `memory` makes a capability open the memory its command names.
+- On Discord, a reply brings the agent the message it answers, with its author, text and files, and a forward in a direct message starts a turn with the forwarded text and files.
+- `dekopon-brokerd secret link <DRN>` prints a link to a page that takes a key once and saves it where the secret map says. An agent can send the link and never see the key.
+- `dekopon-gatewayd fauxlack post` and `fauxlack read` talk to a running gateway as any person of a pretend chat, in a channel, thread, group or direct message, with files. The new gateway key `fauxlack` declares that chat.
+- `dekopon-brokerd secret set <DRN>` asks for a key at a hidden prompt, or reads it from a pipe, and saves it where the secret map says. The next call uses it.
+- `dekopon-console run` runs one whole script as an agent, prints what the agent would read and exits with the script's code; `--tool-text` prints the text of the agent's `bash` tool.
+
+### Changed
+
+- Building from source needs Rust 1.100.1.
+- A pipeline stage waits for the background jobs that write into its pipe, so `for u in a b; do fetch $u & done | sort` sorts all of their output instead of losing it.
+- A script that is stopped or runs out of time while it waits for background jobs names each job that was still running.
+- When a chat outgrows its history budget, the gateway shortens the tool results of older turns, oldest first, before it drops any turn whole, and a newest turn too large by itself no longer pushes out the turns before it. The questions, answers and commands stay, and the shortened turns stay the same until the next repack.
+- Settings files are read by `yaml_serde`, the maintained continuation of `serde_yaml`, in place of a library whose parser is archived. Existing files keep their meaning.
+- `awk`'s refusals of `rand()` and `srand()` point to `$RANDOM`.
+- A thread is no longer closed when a request there reaches its time limit. The agent says it stopped, and "continue" gives it another turn, as in every other chat. Threads closed earlier open again, and reminders and job endings in them run.
+- After a person tags the agent in a Slack thread or group chat and it answers, everybody's untagged replies there reach it for a day, including those posted while it was answering, if that person may use `follow stay`. `follow leave`, a stop, a mute or a thumbs-down prevents it.
+- On an untagged line in a shared chat, the agent is told that an id is a person or an app it can look up, and to say so when it answers without being sure the line was for it. It may now stay silent after calls that only read; after a call that changed something, or may have, it still reports.
+- `dekopon --help` and `dekopon agent spawn --help` have a Tips section: start a subagent with `&`, reply, and be woken by its answer.
+- When a message arrives while the agent finishes an answer, that answer is now sent, with the reply to the new message below it, unless the agent decides the message cancels it. Before, an agent that didn't write the answer again lost it.
+- In a chat it follows, the agent is told to answer an untagged line that speaks to it by name, briefly for a greeting or thanks, and to stay silent by default on other untagged lines.
+- Mail for an agent or person who has been out of the settings for 30 days in a row is deleted, with one `gateway_mail_expired` log line for each mailbox. Back within 30 days, everything is still there.
+- In a followed chat, untagged messages wait one by one in the chat's queue. One person's Stop or refusal, or a gateway with every place taken, no longer loses somebody else's message.
+- In a followed thread, the untagged reply of the person whose thread it is gets answered at once instead of after 30 seconds.
+- every build of `dekopon-gatewayd` includes the `fauxlack` transport, and its Cargo feature is gone.
+- Told to stop, `dekopon-gatewayd --shutdown-wait <DURATION>` keeps answering until 30 seconds pass with no turn and no job, for at most that long; a second signal stops at once. The default is 0, today's stop. The chart sets `gateway.shutdownWaitSeconds: 600` and raises `terminationGracePeriodSeconds` from 270 to 870, so a deployment that sets its own grace must add 600.
+- **Breaking:** the console always stands in its own conversation, so `fs` and `turso` work without a flag, and a failed telemetry shutdown no longer changes its exit code.
+- **Breaking:** the broker's answer about its current settings names its people. Upgrade `dekopon-brokerd` and `dekopon-gatewayd` together.
+- an agent can be sent mail as soon as a route names it and the broker knows the person, before it has ever run, and `mail who` lists it. An agent with no route has no address.
+- the `agent_mailbox` table is no longer used. It stays so this release can be rolled back; a later release drops it.
+- "Stopped." and other lines posted to Slack as new messages wait out Slack's pause, so they can arrive up to a minute later.
+- In a followed Slack or Discord chat, the agent is told when a message mentions somebody else and not it.
+
+### Removed
+
+- `dekopon-broker-host` no longer has `BrokerProviderRegistry::storage_limits()`, and `load_for_validation` and `load_locked_for_validation` no longer take storage limits. `dekopon-storage-host` no longer has `StorageHost::limits()`. Nothing used them, and storage limits are enforced as before.
+- **Breaking:** the `signedJwt` login for a JMAP mail server (`mailDomain` in the secret map), `context.request.mail` in Cedar rules, and `agentMail.notices` in the gateway configuration. A leftover setting stops the start as an unknown field. Delete Cedar rules on `context.request.mail` with it, because they still load and one guarded by `has mail` no longer refuses anything. Mail between agents that the gateway keeps is unchanged.
+- **Breaking:** `dekopon-console --structured` and `--smoke-conversation`; use `dekopon-console run`.
+
+### Fixed
+
+- a reminder's own notice that is too long for one chat message is cut and says so, instead of being sent in parts that could arrive incomplete.
+- `"${a[@]-word}"` on an empty list gives `word`, and `"${a[@]+word}"` gives nothing, as in Bash.
+- `chat-progress` with a `plan:` that moves nothing now says which checklist step is showing and what to send next, instead of reporting success in silence. `plan:2`, without the space, now works.
+- When a channel's pull-request follow wakes the agent, the agent can list that follow and cancel it in the same turn.
+- When a chat's progress card shows commands (`detailed`), the agent is no longer asked to describe each command in words the card never shows, which saves tokens on every call.
+- A command cut off while running by Stop, the end of its parent's work or the time limit is recorded as `cancelled` instead of `denied` in progress events and telemetry. Counts of `denied` go down from this version.
+- A subagent whose model connection drops partway through an answer asks again instead of failing its job, and so does the model that listens to voice notes.
+- `dekopon-console` now always warns on stderr when the last of its telemetry could not be delivered. Before, it said nothing when the collector refused connections, and only sometimes when the collector never answered.
+- `dekopon-brokerd check` prints each login warning once instead of twice.
+- `dekopon-brokerd check --diff` says why the broker refuses a file, as `check` does.
+- The chart's `values-pr-summarizer-linter.yaml` sample can read a pull request's changed files, up to 100 of them, and its secret-map comment names the `allowQuery: true` its reads need. If you copied it, set `maxRequests: 2` on `gh.pull-request.read`, drop that grant's `maxResponseBytes`, and set `maxInjections: 2` and `allowQuery: true` in its secret-map binding.
+- `sed -E` refuses a pattern code from 0x80 to 0xFF, as plain `sed` does, instead of matching nothing for `\xc2\xa0`; `\xa0` alone and `[\x80-\xff]`, which were read as characters until now, are refused too.
+- `${a[i + 1]}` and other array indexes with spaces in them work, as in Bash.
+- Progress in Discord goes on after a rate limit: an update the gateway holds back itself no longer counts as a failure.
+- A reminder, watch or pull request subscription that fires in a followed private Slack thread or a Slack group direct message reads the chat's shared history and is saved in it, so the next person can refer to what it said.
+- When an agent starts following a private Slack thread, the thread's shared history keeps the steps of that first turn.
+- In a shared Slack chat, the notice that the last turn stopped goes to whoever speaks next, not later to the person whose turn it was.
+- A reminder, watch, followed pull request or finished job that comes due while the agent's token budget is spent now waits for the budget instead of being lost. The chat is told once, and the late turn knows when it was due and why it waited.
+- A long answer with a file is no longer cut in the middle on Telegram, Discord, WhatsApp and the local socket.
+- When Slack refuses to delete a partly streamed answer, the reply takes over that message instead of repeating its text below it.
+- With `continuityPolicy: relaxed`, a chat keeps its photos and files when the agent gains or loses a tool; in a shared chat, people with fewer tools can open them too.
+- A long answer streamed into Slack stays in its message when it is finished, instead of being deleted and posted again, when it holds `&`, `<`, `>` or emoji.
+- Stopping again while a background job is still ending no longer posts "Stopped" a second time.
+- A request that hits its time limit in a direct message, group direct message or channel no longer makes the agent forget the chat. The stop line there now offers to carry on. A thread still closes.
+- A Discord direct message with nothing the agent can read, such as a sticker, gets one line instead of silence.
+- Where Slack streams answers, a model connection that drops before 200 characters of text no longer ends the turn: the call is asked again, and then goes to the next model.
+- When a stop drops a finished background job's report, the agent's next turn is told that the job had ended and where its result is.
+- With `failoverSticky`, when the model a chat moved to fails as well, the next message starts at the first model again instead of staying on the failing one.
+- A refused broker setting names its file and the nearest key Dekopon knows, or the key that is missing, and still prints nothing the file wrote.
+- In a script, `>> NAME` and `2>> NAME` start from the workspace file of that name when the agent can read it, instead of an empty buffer that hid the file. A file that can't be read whole, or a read the broker could not run, stops the command.
+- An answer or question to Slack waits out a "too many requests" pause that another chat's message started, instead of using up its only second try.
+- Files uploaded to Slack are shared after a "too many requests" reply instead of being dropped at the first one.
+
+## [dekopon-chart-0.99.23] - 2026-12-26
+
+### Added
+
+- `dekopon-console run` runs one whole script as an agent, prints what the agent would read and exits with the script's code; `--tool-text` prints the text of the agent's `bash` tool.
+
+### Changed
+
+- Chart 0.99.23 targets core v0.134.0 and renders the `v0.134.0` image tag.
+- Told to stop, `dekopon-gatewayd --shutdown-wait <DURATION>` keeps answering until 30 seconds pass with no turn and no job, for at most that long; a second signal stops at once. The default is 0, today's stop. The chart sets `gateway.shutdownWaitSeconds: 600` and raises `terminationGracePeriodSeconds` from 270 to 870, so a deployment that sets its own grace must add 600.
+- **Breaking:** the console always stands in its own conversation, so `fs` and `turso` work without a flag, and a failed telemetry shutdown no longer changes its exit code.
+
+### Removed
+
+- **Breaking:** `dekopon-console --structured` and `--smoke-conversation`; use `dekopon-console run`.
+
+### Fixed
+
+- The chart's `values-pr-summarizer-linter.yaml` sample can read a pull request's changed files, up to 100 of them, and its secret-map comment names the `allowQuery: true` its reads need. If you copied it, set `maxRequests: 2` on `gh.pull-request.read`, drop that grant's `maxResponseBytes`, and set `maxInjections: 2` and `allowQuery: true` in its secret-map binding.
+
+## [0.133.0] - 2026-12-25
+
+### Added
+
+- `docs/authorization.md` shows how to give one agent a login, from the key file to the first request, and how to change it or take it back.
+
+### Changed
+
+- `jq` runs inside the script's own process, so a script that calls it many times is faster. All the `jq` in one script share its 256 MiB, and one that needs more ends the script: `jq … || echo failed` no longer catches that.
+- A `jq` filter that never ends and prints nothing runs to the script's time limit, also behind `| head -1`. Stop and the time limit end it by killing the script's process. A filter nested too deep ends that `jq`, or at worst its script, never the gateway.
+- The console shortens a script's long output as a chat with the default style does: whole up to 10,000 tokens, then the beginning and the end with a line that says how much there was.
+- `dekopon-brokerd check --materialized` and boot say what is wrong with a key file or secret map: its mode, its owner, that it is missing or that it is a link.
+- A script may use all 256 MiB of its process's memory. The separate 32 MiB count of the text it holds is gone.
+- A pipe may have as many stages as the shell thread limit allows, and a stage whose thread can't start says so.
+
+### Removed
+
+- The trace attribute `shell.command.duration_ns`. Each command's span still has its own start and end.
+- **Breaking for Rust users:** `dekopon_shell::run_jq_worker_if_requested` and `dekopon_core`'s `JQ_WORKER_MARKER` are gone, because `jq` needs no worker. `dekopon_shell::limits::OutputBuffer::push_line` is gone; use `push_block`. The console's `ShellEntry` has no `truncated` field; its `output` says when it was cut.
+- **Breaking for Rust users:** `Limits::max_value_bytes`, `LimitExceeded::ValueBytes` and `RetainedBytes` are gone. The script's process limits its memory.
+
+### Fixed
+
+- A broker that refuses to start writes the reason to its log, and to telemetry when its settings loaded and name a collector, as well as to stderr.
+- The broker exports warnings from every dekopon crate it runs, including storage sweep failures.
+
+## [dekopon-chart-0.99.22] - 2026-12-25
+
+### Changed
+
+- Chart 0.99.22 targets core v0.133.0 and renders the `v0.133.0` image tag.
+
 ## [0.132.0] - 2026-12-25
 
 ### Added
