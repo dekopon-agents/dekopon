@@ -13,10 +13,9 @@ pub(crate) use refusal::{ParseError, Refusal};
 use crate::{
     ast::{
         AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assigned, Assignment, Background,
-        CaseClause, CaseStatement, Command, Conditional, ConditionalTest, ForLoop,
-        FunctionDefinition, HereDocument, IfStatement, ListItem, Pattern, Pipeline, Place, Program,
-        Redirect, RedirectTarget, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
-        Yields,
+        CaseClause, CaseStatement, Command, Conditional, ForLoop, FunctionDefinition, HereDocument,
+        IfStatement, ListItem, Pipeline, Place, Program, Redirect, RedirectTarget, SimpleCommand,
+        Statement, Stream, WhileLoop, Word, WordPart, Yields,
     },
     lexer::{Lexer, Position, Subscript, Token, TokenKind},
 };
@@ -635,7 +634,7 @@ impl<'a> Parser<'a> {
         let word = word.clone();
         self.position += 1;
         self.lex_position = Position::Argument;
-        Ok(word)
+        shell_pattern(word, line)
     }
 
     fn parse_and_or_list(&mut self) -> Result<AndOrList, ParseError> {
@@ -790,30 +789,24 @@ impl<'a> Parser<'a> {
             return Err(ParseError::refused(line, Refusal::TooManyConditionOperands));
         }
 
-        let mut check_right_pattern = false;
-        if let [_, operator, right] = words.as_slice() {
-            let operator = operator.as_literal().unwrap_or_default().to_owned();
-            if operator == "=~" {
-                return Err(ParseError::refused(line, Refusal::RegexCondition));
-            }
-            if matches!(operator.as_str(), "=" | "==" | "!=") {
-                if word_is_constant(right) {
-                    if let Some(character) = literal_pattern_metacharacter(right) {
-                        return Err(ParseError::refused(
-                            line,
-                            Refusal::ConditionalPattern { character },
-                        ));
-                    }
-                } else {
-                    check_right_pattern = true;
+        if let [subject, operator, pattern] = words.as_mut_slice() {
+            match operator.as_literal() {
+                Some("=~") => return Err(ParseError::refused(line, Refusal::RegexCondition)),
+                Some(op @ ("=" | "==" | "!=")) => {
+                    let test = Conditional::Match {
+                        subject: std::mem::take(subject),
+                        pattern: shell_pattern(std::mem::take(pattern), line)?,
+                    };
+                    return Ok(if op == "!=" {
+                        Conditional::Not(Box::new(test))
+                    } else {
+                        test
+                    });
                 }
+                _ => {}
             }
         }
-
-        Ok(Conditional::Test(ConditionalTest {
-            words,
-            check_right_pattern,
-        }))
+        Ok(Conditional::Test(words))
     }
 
     fn parse_redirects(&mut self) -> Result<Vec<Redirect>, ParseError> {
@@ -1029,44 +1022,6 @@ fn after_command_word(command: &str) -> Position {
     }
 }
 
-const CASE_METACHARACTERS: &[char] = &['*', '?', '['];
-
-pub(crate) fn pattern_metacharacter(text: &str) -> Option<char> {
-    text.chars()
-        .find(|character| CASE_METACHARACTERS.contains(character))
-}
-
-pub(crate) fn expanded_pattern(character: char) -> String {
-    format!(
-        "this pattern expanded to text containing `{character}`, and patterns are literal; build it without `{character}` or use `jq`"
-    )
-}
-
-fn word_is_constant(word: &Word) -> bool {
-    fn parts_are_constant(parts: &[WordPart]) -> bool {
-        parts.iter().all(|part| match part {
-            WordPart::Asset(_) | WordPart::Literal(_) | WordPart::SingleQuoted(_) => true,
-            WordPart::DoubleQuoted(inner) => parts_are_constant(inner),
-            WordPart::Parameter(_) | WordPart::CommandSubstitution(_) | WordPart::Arithmetic(_) => {
-                false
-            }
-        })
-    }
-    parts_are_constant(&word.parts)
-}
-
-fn literal_pattern_metacharacter(word: &Word) -> Option<char> {
-    word.parts.iter().find_map(|part| match part {
-        WordPart::Literal(text) => pattern_metacharacter(text),
-        WordPart::Asset(_)
-        | WordPart::SingleQuoted(_)
-        | WordPart::DoubleQuoted(_)
-        | WordPart::Parameter(_)
-        | WordPart::CommandSubstitution(_)
-        | WordPart::Arithmetic(_) => None,
-    })
-}
-
 pub(crate) fn is_name_start(character: char) -> bool {
     character.is_ascii_alphabetic() || character == '_'
 }
@@ -1080,17 +1035,10 @@ pub(crate) fn is_valid_name(name: &str) -> bool {
     characters.next().is_some_and(is_name_start) && characters.all(is_name_character)
 }
 
-pub(crate) fn parameter_pattern(word: Word, line: usize) -> Result<Pattern, ParseError> {
-    if word_is_constant(&word) {
-        if let Some(character) = literal_pattern_metacharacter(&word) {
-            return Err(ParseError::refused(
-                line,
-                Refusal::ParameterPattern { character },
-            ));
-        }
-        return Ok(Pattern::Literal(word));
-    }
-    Ok(Pattern::Expanded(word))
+pub(crate) fn shell_pattern(word: Word, line: usize) -> Result<Word, ParseError> {
+    crate::interp::validate_pattern(&word)
+        .map_err(|cause| ParseError::refused(line, Refusal::UnsupportedBracket(cause)))?;
+    Ok(word)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2002,15 +1950,19 @@ mod tests {
     }
 
     #[test]
-    fn constant_expansion_patterns_return_typed_refusals() {
-        assert_refusal(
-            "echo ${name#*}",
-            Refusal::ParameterPattern { character: '*' },
-        );
-        assert_refusal(
-            "[[ x == * ]]",
-            Refusal::ConditionalPattern { character: '*' },
-        );
+    fn unsupported_brackets_are_refused_even_beside_expansions() {
+        for script in [
+            "echo ${name#$prefix[[:alpha:]]}",
+            "[[ x != [[:alpha:]]$suffix ]]",
+            "[[ x == ${p:-[[:alpha:]]} ]]",
+            "echo ${x%${p:+[[:alpha:]]}}",
+            "case x in [[:alpha:]]) :;; esac",
+        ] {
+            assert_refusal(
+                script,
+                Refusal::UnsupportedBracket(crate::interp::UnsupportedBracket::Class),
+            );
+        }
     }
 
     #[test]

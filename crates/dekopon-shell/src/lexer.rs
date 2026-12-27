@@ -2,8 +2,8 @@ use std::{collections::VecDeque, fmt, iter::Peekable};
 
 use crate::{
     ast::{
-        ArithExpr, Assigned, Assignment, HereDocument, Index, ListItem, Modifier, Parameter,
-        Program, Stream, Word, WordPart,
+        ArithExpr, Assigned, Assignment, HereDocument, Index, ListItem, MatchLength, Modifier,
+        Parameter, Program, ReplaceMode, Side, Stream, Word, WordPart,
     },
     parser::{self, ParseError, Refusal},
 };
@@ -1578,22 +1578,32 @@ impl<'a> Lexer<'a> {
             }
             '#' | '%' => {
                 self.chars.next();
-                let doubled = self.chars.peek().map(|(_, character)| *character) == Some(operator);
-                if doubled {
+                let length = if self.chars.peek().map(|(_, character)| *character) == Some(operator)
+                {
                     self.chars.next();
-                }
+                    MatchLength::Longest
+                } else {
+                    MatchLength::Shortest
+                };
                 let pattern = self.read_modifier_word(line, &['}'], Enclosure::Bare)?.0;
-                match parser::parameter_pattern(pattern, line) {
-                    Ok(pattern) if operator == '#' => Modifier::StripPrefix(pattern),
-                    Ok(pattern) => Modifier::StripSuffix(pattern),
+                match parser::shell_pattern(pattern, line) {
+                    Ok(pattern) => Modifier::Strip {
+                        side: if operator == '#' {
+                            Side::Prefix
+                        } else {
+                            Side::Suffix
+                        },
+                        length,
+                        pattern,
+                    },
                     Err(error) => return self.refused(error, Modifier::None),
                 }
             }
             '/' => {
                 self.chars.next();
-                let all = self.chars.peek().map(|(_, character)| *character) == Some('/');
-                if all {
+                let mode = if self.chars.peek().map(|(_, character)| *character) == Some('/') {
                     self.chars.next();
+                    ReplaceMode::All
                 } else if let Some((_, anchor @ ('#' | '%'))) = self.chars.peek().copied() {
                     return self.refused_rest(
                         ParseError::lexical(
@@ -1607,7 +1617,9 @@ impl<'a> Lexer<'a> {
                         enclosure,
                         Modifier::None,
                     );
-                }
+                } else {
+                    ReplaceMode::First
+                };
                 let (pattern, terminator) =
                     self.read_modifier_word(line, &['/', '}'], Enclosure::Bare)?;
                 let replacement = if terminator == '/' {
@@ -1615,9 +1627,9 @@ impl<'a> Lexer<'a> {
                 } else {
                     Word { parts: Vec::new() }
                 };
-                match parser::parameter_pattern(pattern, line) {
+                match parser::shell_pattern(pattern, line) {
                     Ok(pattern) => Modifier::Replace {
-                        all,
+                        mode,
                         pattern,
                         replacement,
                     },
@@ -1649,13 +1661,14 @@ impl<'a> Lexer<'a> {
         terminators: &[char],
         enclosure: Enclosure,
     ) -> Result<(Word, char), ParseError> {
-        if let Some((_, character)) = self.chars.peek().copied()
-            && terminators.contains(&character)
-        {
-            self.chars.next();
-            return Ok((Word::default(), character));
+        if self.chars.next_if(|(_, ch)| *ch == '}').is_some() {
+            return Ok((Word::default(), '}'));
         }
         self.in_parameter_lexer(line, |lexer| {
+            // In `${x////-}` Bash takes the first slash after `//` as pattern text.
+            if terminators.contains(&'/') && lexer.chars.next_if(|(_, ch)| *ch == '/').is_some() {
+                lexer.push_literal('/');
+            }
             lexer.read_parameter_word(line, terminators, enclosure)
         })
     }
@@ -2666,10 +2679,10 @@ mod tests {
         assert_eq!(
             *modifier,
             Modifier::Replace {
-                all: true,
-                pattern: crate::ast::Pattern::Literal(Word {
+                mode: super::ReplaceMode::All,
+                pattern: Word {
                     parts: vec![WordPart::Literal("#ab".to_owned())],
-                }),
+                },
                 replacement: Word {
                     parts: vec![WordPart::Literal("X".to_owned())],
                 },
