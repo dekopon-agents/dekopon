@@ -1066,7 +1066,14 @@ impl BrokerLeg {
             Some(slot) => slot.post(text, tree),
             None => attachment::PostError::Unavailable.into(),
         };
-        let stderr = match &report.outcome {
+        Self::post_receipt(report, streams)
+    }
+
+    fn post_receipt(
+        report: attachment::PostReport,
+        streams: dekopon_shell::Streams,
+    ) -> CapabilityCallResult {
+        let mut stderr = match &report.outcome {
             Ok(()) if report.messages.is_empty() => {
                 "[gateway: Slack confirmed the post, but has not given its ts. Do not repeat the post.]"
                     .to_owned()
@@ -1074,6 +1081,20 @@ impl BrokerLeg {
             Ok(()) => "[gateway: Slack confirmed the post]".to_owned(),
             Err(error) => error.to_string(),
         };
+        if !report.rate_limit_wait.is_zero() {
+            let seconds = report
+                .rate_limit_wait
+                .saturating_add(Duration::from_millis(500))
+                .as_secs();
+            let delay = match seconds {
+                0 => "less than a second".to_owned(),
+                1 => "1 second".to_owned(),
+                n => format!("{n} seconds"),
+            };
+            stderr.push_str(&format!(
+                "\nSlack delayed this post by {delay}. One longer message gets there sooner than several."
+            ));
+        }
         // A delivered message keeps its ts here even when the rest of the post failed.
         let lines: String = report
             .messages
@@ -2656,6 +2677,32 @@ mod tests {
                 CapabilityCallResult::Denied { .. }
             ));
             assert!(output(reader).is_empty());
+        }
+
+        #[test]
+        fn a_short_slack_pause_goes_to_stderr_and_leaves_stdout_as_json() {
+            use crate::attachment::{PostReport, PostedMessage};
+
+            let (open, reader) = streams();
+            let report = PostReport {
+                messages: vec![PostedMessage {
+                    ts: "1700000000.000100".into(),
+                    permalink: None,
+                }],
+                rate_limit_wait: Duration::from_millis(200),
+                outcome: Ok(()),
+            };
+            let result = BrokerLeg::post_receipt(report, open);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&output(reader)).unwrap(),
+                json!({"ts": "1700000000.000100", "permalink": null})
+            );
+            assert_eq!(
+                result,
+                CapabilityCallResult::SucceededWithStderr(
+                    "[gateway: Slack confirmed the post]\nSlack delayed this post by less than a second. One longer message gets there sooner than several.".into()
+                )
+            );
         }
 
         #[tokio::test(flavor = "multi_thread")]

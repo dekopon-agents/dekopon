@@ -19,6 +19,7 @@ const SHARE_LOOKUP_DELAYS: [Duration; 4] = [
 
 #[derive(Default)]
 pub(crate) struct Sent {
+    pub(crate) rate_limit_wait: Duration,
     pub(super) messages: Vec<String>,
     pub(super) share: Option<String>,
     pub(crate) files: PostFate,

@@ -2514,7 +2514,11 @@ impl TextPosts<'_> {
         };
         let timestamp = match replaced {
             Some(timestamp) => timestamp,
-            None => self.driver.post_message(channel, &body, stop).await?,
+            None => {
+                self.driver
+                    .post_message(channel, &body, stop, Some(&mut sent.rate_limit_wait))
+                    .await?
+            }
         };
         self.driver
             .remember_answer(channel, &timestamp, text, self.reply.slack_turn.as_ref());
@@ -2558,6 +2562,7 @@ impl SlackReplier {
         channel: &str,
         body: &Value,
         stop: &CancelSignal,
+        rate_limit_wait: Option<&mut Duration>,
     ) -> Result<String, PostFailure> {
         const METHOD: &str = "chat.postMessage";
         let request = self
@@ -2565,6 +2570,7 @@ impl SlackReplier {
             .map_err(|error| PostFailure::Lost(PostFate::Refused, error))?;
         let call = Call {
             limit: SLACK_REQUEST_TIMEOUT,
+            rate_limit_wait,
             ..Call::waiting(METHOD, stop, Retry::Post)
         };
         let sent = self.pauses.send(call, || request.try_clone()).await;
@@ -2701,7 +2707,10 @@ impl SlackReplier {
             }
             let index = uploaded.len() + missing.len();
             let upload = match read {
-                Ok((_, image)) => self.upload_file(image, stop.signal).await,
+                Ok((_, image)) => {
+                    self.upload_file(image, stop.signal, &mut sent.rate_limit_wait)
+                        .await
+                }
                 Err(error) => Err(error),
             };
             match upload {
@@ -2859,6 +2868,7 @@ impl SlackReplier {
         &self,
         image: super::hydration::HydratedImage,
         stop: &CancelSignal,
+        rate_limit_wait: &mut Duration,
     ) -> Result<UploadedFile, TransportError> {
         const DESCRIBE: &str = "files.getUploadURLExternal";
         super::hydration::validate_file_type(&image.media_type)?;
@@ -2874,6 +2884,7 @@ impl SlackReplier {
             .form(&[("filename", filename.as_str()), ("length", length.as_str())]);
         let call = Call {
             limit: SLACK_REQUEST_TIMEOUT,
+            rate_limit_wait: Some(rate_limit_wait),
             ..Call::waiting(DESCRIBE, stop, Retry::Throttled)
         };
         let described = self.pauses.send(call, || request.try_clone()).await?;
@@ -2944,6 +2955,7 @@ impl SlackReplier {
         let call = Call {
             limit: SLACK_REQUEST_TIMEOUT,
             fate: Some(&mut sent.files),
+            rate_limit_wait: Some(&mut sent.rate_limit_wait),
             ..Call::waiting(METHOD, &never, Retry::Throttled)
         };
         let completed = self
@@ -5866,7 +5878,9 @@ mod driver_tests {
             let replier = replier(&mock.base, SlackExperience::Classic);
             let method = throttled.trim_start_matches("/api/");
             let target = answer_target();
-            let first = ChatDriver::reply(&replier, &target, two_kittens());
+            let stop = CancelSignal::never();
+            let mut sent = super::Sent::default();
+            let first = replier.post_now(&target, two_kittens(), &stop, &mut sent);
             let second = async {
                 while replier.pauses.until(method).is_none() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -5875,6 +5889,7 @@ mod driver_tests {
             };
             let (first, second) = tokio::join!(first, second);
             first.unwrap_or_else(|error| panic!("{throttled}: {error:?}"));
+            assert!(!sent.rate_limit_wait.is_zero(), "{throttled}");
             second.unwrap_or_else(|error| panic!("{throttled}: {error:?}"));
             assert_eq!(shares(&mock), tries, "{throttled}");
             assert!(answer_posts(&mock).is_empty(), "{throttled}: all attached");
@@ -5901,6 +5916,7 @@ mod driver_tests {
                 } => {}
             }
             assert_eq!(sent.files, super::PostFate::Refused);
+            assert!(!sent.rate_limit_wait.is_zero());
             assert_eq!(shares(&mock), 1);
         }
     }
