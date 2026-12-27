@@ -3674,6 +3674,7 @@ struct SessionSteers {
     previews: Mutex<slack_history::Previews>,
     room_posts: Mutex<slack_history::Posts>,
     questions: Arc<TurnQuestions>,
+    wakes: Option<Arc<SessionWakes>>,
     jobs: Arc<crate::jobs::Jobs>,
     listening: overheard::Listening,
     turn: Arc<TurnFile>,
@@ -3936,6 +3937,9 @@ impl SessionSteers {
         };
         if Attendance::of(&steer) == Attendance::Person {
             self.turn.person_wrote();
+            if let Some(wakes) = &self.wakes {
+                wakes.person_wrote(steer.subject.name());
+            }
         }
         let optional = answer_is_optional(&steer);
         let words = steer.tracking.time_line(steer.text.clone());
@@ -5119,36 +5123,6 @@ async fn session_turn(
             | MessageId::Resumed(_) => OpeningJobs::Paired(files),
         };
     }
-    let steers = Arc::new(SessionSteers {
-        listening,
-        turn: Arc::clone(&turn),
-        runtime: tokio::runtime::Handle::current(),
-        questions,
-        jobs: Arc::clone(&runner.jobs),
-        spools: Arc::clone(&deferred.spools),
-        tracking: message.tracking.clone(),
-        inventory,
-        gate: runner.gate.clone(),
-        key: admission_key(message),
-        cancellation: cancellation.clone(),
-        store: Arc::clone(&runner.assets),
-        access: asset_access,
-        native_inputs,
-        text_reader,
-        listing,
-        delivery_notice,
-        stop_notice,
-        catchup_note: std::sync::atomic::AtomicBool::new(missed.is_some()),
-        participant: participant.clone(),
-        participants: participant_drain,
-        mail,
-        received_at: message.received_at,
-        raw_texts: Mutex::new("session.raw_texts", Vec::new()),
-        opening: message.message_id.native_id().map(str::to_owned),
-        previews: Mutex::new("session.previews", opening_previews),
-        room_posts: Mutex::new("session.room_posts", room_posts),
-    });
-    let session_steers = Arc::clone(&steers);
     let shell = ShellLimits {
         max_capability_calls: limits.max_capability_calls,
         timeout: route.script_timeout,
@@ -5435,6 +5409,37 @@ async fn session_turn(
             .with_calls(turn_calls.clone().map(|calls| (calls, route.clone())))
         })
         .map(Arc::new);
+    let steers = Arc::new(SessionSteers {
+        listening,
+        turn: Arc::clone(&turn),
+        runtime: tokio::runtime::Handle::current(),
+        questions,
+        wakes: wakes.clone(),
+        jobs: Arc::clone(&runner.jobs),
+        spools: Arc::clone(&deferred.spools),
+        tracking: message.tracking.clone(),
+        inventory,
+        gate: runner.gate.clone(),
+        key: admission_key(message),
+        cancellation: cancellation.clone(),
+        store: Arc::clone(&runner.assets),
+        access: asset_access,
+        native_inputs,
+        text_reader,
+        listing,
+        delivery_notice,
+        stop_notice,
+        catchup_note: std::sync::atomic::AtomicBool::new(missed.is_some()),
+        participant: participant.clone(),
+        participants: participant_drain,
+        mail,
+        received_at: message.received_at,
+        raw_texts: Mutex::new("session.raw_texts", Vec::new()),
+        opening: message.message_id.native_id().map(str::to_owned),
+        previews: Mutex::new("session.previews", opening_previews),
+        room_posts: Mutex::new("session.room_posts", room_posts),
+    });
+    let session_steers = Arc::clone(&steers);
     let questions = accept_questions.then(|| Arc::new(dekopon_shell::Questions::default()));
     let follow_ticket = (route.supports_follow(&message.conversation) || is_follow)
         .then(|| {
