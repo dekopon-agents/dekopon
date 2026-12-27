@@ -310,6 +310,84 @@ async fn discord_uses_each_send_name_in_the_payload_and_multipart_upload() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn discord_delivers_the_whole_answer_when_it_rewrites_a_filename() {
+    let (capture, _guard) = capture_spans();
+    let http = spawn_http_mock(|_, body| {
+        if body.contains("name=\"files[0]\"") {
+            json!({
+                "id": "444444444444444444",
+                "channel_id": DISCORD_CHANNEL,
+                "attachments": [{"id": "555555555555555555", "filename": "June_notes.txt"}],
+            })
+        } else {
+            json!({"id": "444444444444444445", "channel_id": DISCORD_CHANNEL})
+        }
+    });
+    let directory = temporary();
+    let (broker, _) = stub_broker_assets(
+        directory.path(),
+        vec![
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("create")),
+            asset_response(b"notes", "text/plain"),
+            plain_response(upper_proposal("send")),
+            plain_response(ResponseEnvelope::invocation(
+                record_success(),
+                vec![],
+                vec![],
+                vec![AssetSend::Named {
+                    id: 1,
+                    name: "June notes.txt".to_owned().try_into().unwrap(),
+                }],
+            )),
+        ],
+    )
+    .await;
+    let report = format!("{}End.", "notes ".repeat(800));
+    let model = ModelScript::new([
+        script_call("probe upper --text create"),
+        script_call("probe upper --text send"),
+        answer(&report),
+    ]);
+    let mut inbound = message("Send notes");
+    inbound.reply = ReplyTarget::Discord {
+        channel_id: DISCORD_CHANNEL.to_owned(),
+        reply_to: None,
+    };
+    run_session(
+        runner(broker, model, 4),
+        route(model_config()),
+        inbound,
+        discord(&http.base).driver(),
+    )
+    .await;
+
+    let calls = http.calls();
+    let posts: Vec<_> = calls
+        .iter()
+        .filter(|(path, _)| path.ends_with("/messages"))
+        .collect();
+    assert_eq!(posts.len(), 2);
+    assert!(
+        posts[0]
+            .1
+            .contains("name=\"files[0]\"; filename=\"June notes.txt\"")
+    );
+    assert!(!posts[1].1.contains("name=\"files["));
+    let text: String = posts
+        .iter()
+        .filter_map(|(_, body)| answer_text(body))
+        .collect();
+    assert_eq!(text, report);
+    assert_eq!(dispatched(&capture, "true"), ids([1]));
+    let delivered = capture.events_where(
+        "dekopon_gatewayd::audit",
+        &[("audit.event", "reply.delivered"), ("outcome", "answered")],
+    );
+    assert_eq!(delivered.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn slack_uploads_svg_with_its_extension_and_media_type() {
     let slack = SlackStandIn::start(None);
     let directory = temporary();
