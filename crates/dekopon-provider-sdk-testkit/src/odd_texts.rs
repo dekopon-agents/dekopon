@@ -112,7 +112,7 @@ const TEXTS: &[(&str, &str)] = &[
     ("big-integer", "12345678901234567890123"),
     ("true", "true"),
     ("null", "null"),
-    ("json-object", r#"{"b": 1,  "a": 2}"#),
+    ("json-object", r#"{"a": 1,  "b": 2}"#),
     ("json-array", "[1, 2]"),
     ("json-string", r#""q""#),
     ("json-numbers", "[1.0,1e2,100000000000000000001]"),

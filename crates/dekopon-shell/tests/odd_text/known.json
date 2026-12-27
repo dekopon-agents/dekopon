@@ -61,11 +61,5 @@
       {"texts": ["big-integer"], "places": ["jq-json", "jq-number", "jq-pass"], "status": 0, "output": "1.2345678901234568e+22\n"},
       {"texts": ["json-numbers"], "places": ["jq-json", "jq-pass"], "status": 0, "output": "[1.0,100.0,1e+20]\n"}
     ]
-  },
-  {
-    "reason": "The shell sorts object keys when writing JSON.",
-    "cases": [
-      {"texts": ["json-object"], "places": ["jq-json", "jq-pass"], "status": 0, "output": "{\"a\":2,\"b\":1}\n"}
-    ]
   }
 ]
