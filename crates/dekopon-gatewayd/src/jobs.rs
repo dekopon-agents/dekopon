@@ -1669,6 +1669,12 @@ impl FinishedJob {
         &self.withdrawal
     }
 
+    pub(crate) fn invitation_ended(&self) -> bool {
+        self.invitation
+            .as_ref()
+            .is_some_and(|invitation| invitation.signal.is_cancelled())
+    }
+
     pub(crate) const fn anchor(&self) -> &Anchor {
         &self.anchor
     }

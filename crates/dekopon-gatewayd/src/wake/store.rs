@@ -1822,7 +1822,13 @@ impl WakeStore {
                     .jobs
                     .iter()
                     .find(|job| matches(job))
-                    .filter(|job| lost.is_some() || job.owes != Owed::Turn)
+                    .filter(|job| match &job.report {
+                        // The cancelled turn can settle before the stop withdraws its report.
+                        JobReport::Finished(report) => {
+                            lost.is_some() || job.owes != Owed::Turn || report.invitation_ended()
+                        }
+                        JobReport::Restored(_) => false,
+                    })
                     .map(|job| job.report.files().to_vec())
                     .unwrap_or_default();
                 self.retire_jobs(&mut state, matches)?;

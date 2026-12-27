@@ -813,14 +813,34 @@ async fn report_runner(
     Arc::new(runner)
 }
 
-async fn restart_during_report(kind: ConversationKind, stopper: Option<&str>) {
+#[derive(Clone, Copy)]
+enum ReportStop {
+    Word(&'static str),
+    ThumbsDown,
+    SettleBeforeWithdrawal,
+}
+
+async fn settle_before_withdrawal(running: &SessionRunner, key: &str, id: u64) {
+    let table = running.follow.as_ref().unwrap();
+    let request = crate::transport::CancelRequest::of(&native_message(ALICE, STOP, FIRST, "stop"));
+    assert!(table.suspend_invitation(key, id));
+    running.gate.cancel_invitation(key, id, &request);
+    until("the cancelled report settled before withdrawal", || {
+        running.gate.activity().running == 0
+    })
+    .await;
+    running.jobs.cancel_invitation(key, id, &request);
+    table.finish_group_stop(key, id).unwrap();
+}
+
+async fn restart_during_report(stopper: Option<ReportStop>) {
     let directory = temporary();
     let dir = directory.path();
-    let private = kind == ConversationKind::Thread;
-    let route_kind = if private {
-        "channel"
-    } else {
-        "groupDirectMessage"
+    let (kind, route_kind) = match stopper {
+        Some(ReportStop::ThumbsDown) => (ConversationKind::Thread, "channel"),
+        Some(ReportStop::Word(_) | ReportStop::SettleBeforeWithdrawal) | None => {
+            (ConversationKind::GroupDirectMessage, "groupDirectMessage")
+        }
     };
     let (config, routes) = followed_config(dir, true, route_kind, "persistent").await;
     let open = |broker, models| report_runner(&config, &routes, broker, models);
@@ -877,7 +897,7 @@ async fn restart_during_report(kind: ConversationKind, stopper: Option<&str>) {
         let heard = model.prompt(2).pop().unwrap().1;
         assert!(heard.contains("[gateway: job 1 finished"), "{heard}");
         assert!(file.is_file());
-        if let Some(user) = stopper {
+        if let Some(stop) = stopper {
             let separate = running
                 .jobs
                 .admit(
@@ -899,20 +919,23 @@ async fn restart_during_report(kind: ConversationKind, stopper: Option<&str>) {
                 running.offers().unwrap().next_at().is_some()
             })
             .await;
-            let stop = untagged(native_message(user, STOP, FIRST, "stop"));
-            if private {
-                sender
+            match stop {
+                ReportStop::Word(user) => {
+                    send(&sender, untagged(native_message(user, STOP, FIRST, "stop")));
+                }
+                ReportStop::ThumbsDown => sender
                     .try_send(TransportEvent::FollowLeave {
-                        subject: Box::new(stop.subject),
+                        subject: Box::new(native_message(ALICE, STOP, FIRST, "").subject),
                         transport: TRANSPORT.to_owned(),
                         conversation: lead.conversation,
                         invitation: Some(id),
-                        received_at: stop.received_at,
+                        received_at: tokio::time::Instant::now(),
                         received: tracing::Span::none(),
                     })
-                    .unwrap();
-            } else {
-                send(&sender, stop);
+                    .unwrap(),
+                ReportStop::SettleBeforeWithdrawal => {
+                    settle_before_withdrawal(&running, &key, id).await;
+                }
             }
             until_left(table, &key).await;
             until("the stop interrupted the report", || {
@@ -959,22 +982,27 @@ async fn restart_during_report(kind: ConversationKind, stopper: Option<&str>) {
 
 #[tokio::test]
 async fn a_room_stop_retires_only_the_interrupted_report_across_restart() {
-    restart_during_report(ConversationKind::GroupDirectMessage, Some(ALICE)).await;
+    restart_during_report(Some(ReportStop::Word(ALICE))).await;
+}
+
+#[tokio::test]
+async fn a_stopped_report_that_settles_before_withdrawal_stays_gone_after_restart() {
+    restart_during_report(Some(ReportStop::SettleBeforeWithdrawal)).await;
 }
 
 #[tokio::test]
 async fn the_owners_room_stop_retires_the_interrupted_report_across_restart() {
-    restart_during_report(ConversationKind::GroupDirectMessage, Some(BOB)).await;
+    restart_during_report(Some(ReportStop::Word(BOB))).await;
 }
 
 #[tokio::test]
 async fn a_private_thread_thumbs_down_retires_the_interrupted_report_across_restart() {
-    restart_during_report(ConversationKind::Thread, Some(ALICE)).await;
+    restart_during_report(Some(ReportStop::ThumbsDown)).await;
 }
 
 #[tokio::test]
 async fn an_unstopped_report_returns_on_restart_before_the_first_response() {
-    restart_during_report(ConversationKind::GroupDirectMessage, None).await;
+    restart_during_report(None).await;
 }
 
 #[tokio::test]
