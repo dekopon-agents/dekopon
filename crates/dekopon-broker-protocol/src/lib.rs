@@ -824,7 +824,7 @@ pub enum RunOutcome {
 #[must_use]
 pub fn pre_execution_denial(capability: &str, mut reason: String) -> String {
     match capability {
-        "gateway-control.agent.spawn" => {
+        gateway_control::SPAWN_CAPABILITY => {
             reason.push_str("\nrun `dekopon agent models` to see what you can use")
         }
         gateway_control::MESSAGE_CAPABILITY => reason.push_str(

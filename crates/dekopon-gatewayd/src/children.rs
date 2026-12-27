@@ -627,8 +627,21 @@ pub(crate) mod tests {
                                 return;
                             };
                             let run = matches!(request.request, BrokerRequest::Run { .. });
+                            let asked = match &request.request {
+                                BrokerRequest::WouldPass { question, .. } => {
+                                    Some(question.requests.len())
+                                }
+                                _ => None,
+                            };
                             requests.lock().push(request);
-                            let response = if !run {
+                            let response = if let Some(asked) = asked {
+                                ResponseEnvelope {
+                                    api_version: ProtocolVersion::V1Alpha2,
+                                    response: BrokerResponse::WouldPass {
+                                        passes: vec![true; asked],
+                                    },
+                                }
+                            } else if !run {
                                 ResponseEnvelope::chat_capabilities(
                                     [(workspace, "fs.read"), (messaging, MESSAGE_CAPABILITY)]
                                         .into_iter()

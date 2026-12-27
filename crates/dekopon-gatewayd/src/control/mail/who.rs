@@ -8,10 +8,9 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use dekopon_broker_protocol::{
-    AskedRequest, Attestation, BrokerClient, ClientError, ERROR_FOREIGN_CAPABILITY, SendQuestion,
-    TraceParent, gateway_control::MAIL_WHO_OPERATION,
+    AskedRequest, ClientError, ERROR_FOREIGN_CAPABILITY, gateway_control::MAIL_WHO_OPERATION,
 };
-use dekopon_core::{CapabilityId, InvocationId, ProviderId};
+use dekopon_core::CapabilityId;
 use serde_json::json;
 use thiserror::Error;
 
@@ -20,6 +19,7 @@ use crate::store::MailAddress;
 use super::{REQUEST_BYTES, UNSIGNED};
 use crate::control::{
     Control, inline_schema,
+    question::{Question, unavailable},
     subagents::{decode, plain, signed_body, usage},
     text,
 };
@@ -58,12 +58,10 @@ struct Reachable {
     about: Option<String>,
 }
 
+const CHECKED: &str = "who you can write to";
+
 struct Ask<'a> {
-    client: BrokerClient,
-    claim: &'a Attestation,
-    trace_parent: TraceParent,
-    invocation: InvocationId,
-    provider: ProviderId,
+    question: Question<'a>,
     from: &'a MailAddress,
 }
 
@@ -101,34 +99,17 @@ impl Template {
         to: &[MailAddress],
     ) -> Result<Vec<MailAddress>, Unanswered> {
         let from = ask.from.to_string();
-        let mut passing = Vec::new();
-        for batch in to.chunks(SendQuestion::MAX_REQUESTS) {
-            let requests = batch
-                .iter()
-                .map(|to| self.filled(&from, to))
-                .collect::<Result<_, _>>()?;
-            let passes = ask
-                .client
-                .would_pass(
-                    ask.claim,
-                    ask.trace_parent,
-                    ask.invocation.clone(),
-                    SendQuestion {
-                        provider: ask.provider.clone(),
-                        capability: self.capability.clone(),
-                        requests,
-                    },
-                )
-                .await?;
-            passing.extend(
-                batch
-                    .iter()
-                    .zip(passes)
-                    .filter(|(_, passes)| *passes)
-                    .map(|(to, _)| to.clone()),
-            );
-        }
-        Ok(passing)
+        let requests = to
+            .iter()
+            .map(|to| self.filled(&from, to))
+            .collect::<Result<Vec<_>, _>>()?;
+        let passes = ask.question.passes(&self.capability, &requests).await?;
+        Ok(to
+            .iter()
+            .zip(passes)
+            .filter(|(_, passes)| *passes)
+            .map(|(to, _)| to.clone())
+            .collect())
     }
 }
 
@@ -172,7 +153,7 @@ pub(in crate::control) async fn who(
     };
     let (Some(claim), Some(provider)) = (&call.claim, scope.provider.clone()) else {
         dekopon_core::warn_event!(event: "gateway_mail_who_failed", class: "unnamed-provider");
-        return unavailable();
+        return unavailable(CHECKED);
     };
     let Sends {
         same_person,
@@ -193,11 +174,13 @@ pub(in crate::control) async fn who(
         .split_at(candidates.partition_point(|candidate| candidate.principal == from.principal));
     let answer = async {
         let ask = Ask {
-            client: state.children.client()?,
-            claim,
-            trace_parent: call.origin.identifiers.trace_parent(),
-            invocation: invocation.clone(),
-            provider,
+            question: Question {
+                client: state.children.client()?,
+                claim,
+                trace_parent: call.origin.identifiers.trace_parent(),
+                invocation: invocation.clone(),
+                provider,
+            },
             from: &from,
         };
         let mut passing = same_person.passing(&ask, own).await?;
@@ -220,7 +203,7 @@ pub(in crate::control) async fn who(
                 class: "broker",
                 error: &error
             );
-            return unavailable();
+            return unavailable(CHECKED);
         }
     };
     tracing::info!(
@@ -239,13 +222,6 @@ pub(in crate::control) async fn who(
         })
         .collect::<Vec<_>>();
     Json(reachable).into_response()
-}
-
-fn unavailable() -> Response {
-    text(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "who you can write to could not be checked; try again later".to_owned(),
-    )
 }
 
 pub(in crate::control) fn describe() -> serde_json::Value {

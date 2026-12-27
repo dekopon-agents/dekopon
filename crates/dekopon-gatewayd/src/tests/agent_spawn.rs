@@ -243,8 +243,9 @@ async fn spawn_denied_before_http_preserves_the_reason_and_points_to_models_once
             answer("Done."),
         ]);
         let runner = runner(mounted.broker.clone(), Arc::clone(&writer), 1);
-        let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
-        let serving = mounted.serve(&generation, &fixture.live, Arc::clone(&fixture.children));
+        let calls = Arc::new(LiveCalls::default());
+        let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
+        let serving = mounted.serve(&generation, &calls, children);
         let mut inbound = message_from(SUBJECT, "Review this");
         inbound.conversation = direct("second");
         run_session_serving(
@@ -252,7 +253,7 @@ async fn spawn_denied_before_http_preserves_the_reason_and_points_to_models_once
             route(&routes, "writer"),
             (inbound, Default::default()),
             Arc::new(RecordingDriver::default()),
-            generation.load().serving(Some(&fixture.live)),
+            generation.load().serving(Some(&calls)),
             |_, _| None,
         )
         .await;
@@ -260,7 +261,7 @@ async fn spawn_denied_before_http_preserves_the_reason_and_points_to_models_once
         runner.thread_owner.drain().await;
         assert_eq!(
             tool_message(&writer, 2),
-            "local-qwen    qwen3\nsecond-model  qwen3: quick lookups [you]\n[exit code: 0]"
+            "No models available, so do the work yourself.\n[exit code: 0]"
         );
         refusals.push(tool_message(&writer, 1));
     }
@@ -367,11 +368,11 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     }
     assert_eq!(
         tool_message(&writer, 1),
-        "local-qwen    qwen3\nsecond-model  qwen3: quick lookups [you]\n[exit code: 0]"
+        "local-qwen  qwen3\n[exit code: 0]"
     );
     assert_eq!(
         tool_message(&reviewer, 1),
-        "local-qwen    qwen3 [you]\nsecond-model  qwen3: quick lookups\n[exit code: 0]"
+        "local-qwen  qwen3 [you]\n[exit code: 0]"
     );
     assert_eq!(tool_message(&writer, 2), "No issues found.\n[exit code: 0]");
     assert_eq!(

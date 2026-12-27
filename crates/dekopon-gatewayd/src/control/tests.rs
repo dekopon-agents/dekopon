@@ -1127,7 +1127,8 @@ async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
     let listener = Subagents::serve(&fixture).await;
     let tree = fixture.tree(Duration::from_secs(60));
     let reviewer = fixture.register(&local_claim("reviewer"), &tree);
-    let scope = parent_scope("reviewer", &reviewer);
+    let mut scope = parent_scope("reviewer", &reviewer);
+    scope.provider = Some("gateway-control".parse().unwrap());
     let url = format!("{}{SUBAGENTS_PATH}", listener.origin);
     let request = |method, operation: &str, hash| {
         let now = unix_seconds();
