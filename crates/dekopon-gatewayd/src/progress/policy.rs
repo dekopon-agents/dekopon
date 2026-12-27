@@ -57,8 +57,6 @@ const STATUS_RETRY: Duration = Duration::from_secs(15);
 pub(super) const CALL_DEADLINE: Duration = Duration::from_secs(2);
 const DEADLINE_MISSED: &str = "deadline";
 
-// What replaces the progress message. An answer whose edit may have reached Slack is never posted
-// again; a line can be.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Finalizing {
     Answer,
@@ -2697,7 +2695,12 @@ impl Live {
                             "gateway.progress.rendered"
                         ),
                     }
-                    let slack = matches!(message.target, LivenessTarget::Slack { .. });
+                    let may_have_landed = match message.target {
+                        LivenessTarget::Slack { .. } | LivenessTarget::Discord { .. } => true,
+                        LivenessTarget::Fauxlack { .. }
+                        | LivenessTarget::Telegram { .. }
+                        | LivenessTarget::WhatsApp { .. } => false,
+                    };
                     match (failure, finalizing) {
                         // The edit may still land, so the progress message is left as it is and the
                         // answer is not posted again.
@@ -2708,7 +2711,7 @@ impl Live {
                                 UndeliveredAnswer::said(&source, self.reply.service()),
                             );
                         }
-                        (EditFailure::Late, Finalizing::Answer) if slack => {
+                        (EditFailure::Late, Finalizing::Answer) if may_have_landed => {
                             self.message = None;
                             return Delivery::unconfirmed(
                                 DEADLINE_MISSED,

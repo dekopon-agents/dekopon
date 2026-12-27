@@ -327,8 +327,30 @@ async fn a_service_refusal_reaches_the_command_once_with_its_code() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[derive(Clone, Copy, Debug)]
+enum FinalEdit {
+    Accepted,
+    Refused,
+    Withheld,
+    Disconnected,
+    ServerError,
+}
+
+#[tokio::test]
 async fn a_discord_post_leaves_the_live_answer_to_finish_in_place() {
+    discord_live_answer(FinalEdit::Accepted).await;
+    discord_live_answer(FinalEdit::Refused).await;
+}
+
+#[tokio::test]
+async fn an_uncertain_discord_final_edit_never_reposts_the_answer_or_deletes_the_message() {
+    discord_live_answer(FinalEdit::Withheld).await;
+    discord_live_answer(FinalEdit::Disconnected).await;
+    discord_live_answer(FinalEdit::ServerError).await;
+}
+
+async fn discord_live_answer(edit: FinalEdit) {
+    use tokio::io::AsyncWriteExt as _;
     let directory = temporary();
     let (broker, _) = stub_broker(
         directory.path(),
@@ -344,53 +366,97 @@ async fn a_discord_post_leaves_the_live_answer_to_finish_in_place() {
         written: BTreeMap::from([(0, vec!["Working".to_owned()])]),
         showing: Arc::new(Mutex::new(showing)),
     };
-    let http = spawn_http_mock(move |path, body| {
-        if body.contains("Working") {
-            shown.send(()).unwrap();
-        }
-        let mut reply = accepted(path, body);
-        if body.contains("update") {
-            reply["id"] = json!("555555555555555555");
-        }
-        reply
-    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
     let mut inbound = ask(Discord, ConversationKind::Channel);
     inbound.liveness = Some(LivenessTarget::Discord {
         channel_id: DISCORD_CHANNEL.into(),
         message_id: DISCORD_MESSAGE.into(),
         conversation_id: inbound.conversation.key(),
     });
-    run_session(
+    let session = run_session(
         runner_with(broker, Arc::new(model), 1),
         route(model_config()),
         inbound,
-        driver(Discord, &http.base),
-    )
-    .await;
-    let calls = http.calls();
+        driver(Discord, &base),
+    );
     let messages = format!("/api/v10/channels/{DISCORD_CHANNEL}/messages");
     let edits = format!("{messages}/444444444444444444");
-    let writes: Vec<_> = calls
-        .iter()
-        .zip(http.headers())
-        .filter(|((path, _), _)| path.starts_with(&messages))
-        .collect();
-    let mut created = Vec::new();
-    let mut final_edits = 0;
-    for ((path, body), headers) in writes {
-        if headers.starts_with("POST ") {
-            assert_eq!(path, &messages);
-            created.push(body);
-        } else {
-            assert!(headers.starts_with("PATCH "), "{calls:?}");
-            assert_eq!(path, &edits);
-            final_edits += usize::from(body.contains("finished"));
+    let mut writes = Vec::new();
+    let serve = async {
+        let mut withheld = None;
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (path, headers, body) = read_http_request_parts(&mut socket).await.unwrap();
+            let mut status = "200 OK";
+            if path == messages {
+                assert!(headers.starts_with("POST "));
+                writes.push(body.clone());
+            } else if path == edits && headers.starts_with("DELETE ") {
+                writes.push("delete".into());
+            } else if path.starts_with(&messages) {
+                assert_eq!(path, edits);
+                assert!(headers.starts_with("PATCH "));
+                if body.contains("finished") {
+                    writes.push("final edit".into());
+                    match edit {
+                        FinalEdit::Accepted => {}
+                        FinalEdit::Refused => status = "403 Forbidden",
+                        FinalEdit::ServerError => status = "503 Service Unavailable",
+                        FinalEdit::Disconnected => continue,
+                        FinalEdit::Withheld => {
+                            assert!(withheld.replace(socket).is_none());
+                            tokio::time::pause();
+                            tokio::time::advance(Duration::from_secs(3)).await;
+                            tokio::time::resume();
+                            continue;
+                        }
+                    }
+                }
+            }
+            if body.contains("Working") {
+                shown.send(()).unwrap();
+            }
+            let mut response = accepted(&path, &body);
+            if body.contains("update") {
+                response["id"] = json!("555555555555555555");
+            }
+            socket
+                .write_all(
+                    format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{response}").as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            () = session => {}
+            () = serve => unreachable!(),
+        }
+    })
+    .await
+    .expect("turn ends");
+    assert!(writes[0].contains("Working"), "{writes:?}");
+    assert_eq!(payload(&writes[1])["content"], "update");
+    assert_eq!(writes[2], "final edit");
+    let follow_up = &writes[3..];
+    match edit {
+        FinalEdit::Accepted => assert!(follow_up.is_empty(), "{writes:?}"),
+        FinalEdit::Refused => {
+            assert_eq!(follow_up.len(), 2, "{writes:?}");
+            assert_eq!(follow_up[0], "delete");
+            assert!(follow_up[1].contains("finished"), "{writes:?}");
+        }
+        FinalEdit::Withheld | FinalEdit::Disconnected | FinalEdit::ServerError => {
+            assert_eq!(follow_up.len(), 1, "{edit:?}: {writes:?}");
+            assert_eq!(
+                payload(&follow_up[0])["content"],
+                "I may not have delivered my answer.",
+                "{edit:?}: {writes:?}"
+            );
         }
     }
-    assert_eq!(created.len(), 2, "{calls:?}");
-    assert!(created[0].contains("Working"), "{calls:?}");
-    assert_eq!(payload(created[1])["content"], "update");
-    assert_eq!(final_edits, 1, "{calls:?}");
 }
 
 #[tokio::test]
