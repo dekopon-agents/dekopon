@@ -487,6 +487,8 @@ jobs:
           shellcheck scripts/release-prep.sh
       - name: Test release metadata validation
         run: python3 .github/scripts/test_verify_release_metadata.py
+      - name: Test crates.io credential checks
+        run: python3 .github/scripts/test_publish_credential.py
       - name: Test Homebrew formula rendering
         run: python3 .github/scripts/test_render_homebrew_formula.py
       - name: Test image variant staging
@@ -521,7 +523,7 @@ jobs:
             --plan .github/release-crates.txt \
             --changelog CHANGELOG.md
       # Archive contents and metadata only. The test lane already builds these sources, so PRs skip
-      # the cold verify rebuild; release.yml still verifies before publishing.
+      # the cold verify rebuild; release.yml's verify-crates job compiles the archives.
       - name: Package every publishable crate
         if: ${{ needs.changes.outputs.run_build != 'false' }}
         shell: bash
