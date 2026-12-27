@@ -305,7 +305,11 @@ fn the_bash_description_stays_short() {
     assert!(words <= 300, "{words} words: cut before appending");
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));
-    assert!(SCRIPT_TOOL_DESCRIPTION.contains("patterns in `${x%y}` are literal"));
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("Quote literal parts of globs (`*`, `?`, brackets)"));
+    assert!(
+        SCRIPT_TOOL_DESCRIPTION
+            .contains("`case`, `[[ == ]]`, `[[ != ]]`, `${x#y}`, `${x%y}`, `${x/y/z}`")
+    );
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("prints what each wrote. Files appear then."));
 }
 

@@ -1,4 +1,12 @@
-use crate::{builtins::CommandFailure, limits::Budget};
+use std::ops::Range;
+
+use super::{ExpansionSpan, Protection, Value, quoted_text};
+
+use crate::{
+    ast::{MatchLength, Modifier, Parameter, ReplaceMode, Side, Word, WordPart},
+    builtins::{CommandFailure, FatalError},
+    limits::Budget,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum PatternChar {
@@ -21,33 +29,112 @@ impl PatternChar {
     }
 }
 
-enum Token<'a> {
+pub(super) enum Token {
     Literal(char),
     Any,
     Star,
     Bracket {
-        members: &'a [PatternChar],
+        members: Box<[PatternChar]>,
         negated: bool,
     },
 }
 
-#[derive(Debug, thiserror::Error)]
-enum UnsupportedBracket {
-    #[error("`case` POSIX bracket classes are not supported")]
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+pub(crate) enum UnsupportedBracket {
+    #[error(
+        "POSIX bracket classes are not supported. Use a range like `[a-z]` or quote the pattern for literal text"
+    )]
     Class,
-    #[error("`case` POSIX collating symbols are not supported")]
+    #[error(
+        "POSIX collating symbols are not supported. List the characters in brackets or quote the pattern for literal text"
+    )]
     Collating,
-    #[error("`case` POSIX equivalence classes are not supported")]
+    #[error(
+        "POSIX equivalence classes are not supported. List the characters in brackets or quote the pattern for literal text"
+    )]
     Equivalence,
 }
 
-pub(super) fn matches(
-    pattern: &[PatternChar],
-    subject: &str,
+impl From<UnsupportedBracket> for CommandFailure {
+    fn from(cause: UnsupportedBracket) -> Self {
+        Self::Fatal(FatalError::Unsupported(cause.to_string()))
+    }
+}
+
+pub(crate) fn validate_pattern(word: &Word) -> Result<(), UnsupportedBracket> {
+    let mut pattern = Vec::new();
+    for part in &word.parts {
+        match part {
+            WordPart::Literal(text) => {
+                if !pattern.is_empty() || text.contains('[') {
+                    pattern.extend(text.chars().map(PatternChar::Unquoted));
+                }
+                continue;
+            }
+            WordPart::SingleQuoted(text) if text.is_empty() => continue,
+            WordPart::DoubleQuoted(parts) if parts.is_empty() => continue,
+            WordPart::Parameter(
+                Parameter::Named {
+                    modifier:
+                        Modifier::Default { word, .. }
+                        | Modifier::Alternate { word, .. }
+                        | Modifier::Assign { word, .. },
+                    ..
+                }
+                | Parameter::PositionalDefault { word, .. },
+            ) => validate_pattern(word)?,
+            WordPart::SingleQuoted(_)
+            | WordPart::DoubleQuoted(_)
+            | WordPart::Parameter(_)
+            | WordPart::Arithmetic(_)
+            | WordPart::CommandSubstitution(_)
+            | WordPart::Asset(_) => {}
+        }
+        if !pattern.is_empty() {
+            pattern.push(PatternChar::Literal(' '));
+        }
+    }
+    if pattern.is_empty() {
+        return Ok(());
+    }
+    read(&pattern, |_| Ok(())).map(drop)
+}
+
+pub(super) enum Pattern {
+    Literal(String),
+    Glob(Vec<Token>),
+}
+
+pub(super) fn compile(
+    spans: Vec<ExpansionSpan>,
     budget: &Budget,
-) -> Result<bool, CommandFailure> {
-    let mut normalized = Vec::with_capacity(pattern.len());
-    let mut input = pattern.iter().copied();
+) -> Result<Pattern, CommandFailure> {
+    let mut parts = Vec::new();
+    for span in spans {
+        match span {
+            ExpansionSpan::Text(text, protection) => parts.push((text, protection)),
+            ExpansionSpan::Elements(items, _) => {
+                parts.push((quoted_text(&Value::Array(items)), Protection::Unquoted));
+            }
+            ExpansionSpan::Boundary(_) => break,
+            ExpansionSpan::SplitSpace => continue,
+        }
+    }
+    if parts.iter().all(|(text, protection)| match protection {
+        Protection::Unquoted | Protection::EmptyIfs => !text.contains(['*', '?', '[', '\\']),
+        Protection::Quoted | Protection::Checked => true,
+    }) {
+        return Ok(Pattern::Literal(
+            parts.into_iter().map(|(text, _)| text).collect(),
+        ));
+    }
+    let mut normalized = Vec::new();
+    let mut input = parts.iter().flat_map(|(text, protection)| {
+        text.chars().map(|character| match protection {
+            Protection::Unquoted | Protection::EmptyIfs => PatternChar::Unquoted(character),
+            Protection::Quoted | Protection::Checked => PatternChar::Literal(character),
+        })
+    });
     let mut pending = None;
     while let Some(character) = pending.take().or_else(|| input.next()) {
         check_deadline(normalized.len(), budget)?;
@@ -65,9 +152,16 @@ pub(super) fn matches(
             PatternChar::Unquoted(_) | PatternChar::Literal(_) => normalized.push(character),
         }
     }
+    read(&normalized, |index| check_deadline(index, budget)).map(Pattern::Glob)
+}
+
+fn read<E: From<UnsupportedBracket>>(
+    normalized: &[PatternChar],
+    check: impl Fn(usize) -> Result<(), E>,
+) -> Result<Vec<Token>, E> {
     let mut closers = vec![None; normalized.len() + 1];
     for index in (0..normalized.len()).rev() {
-        check_deadline(index, budget)?;
+        check(index)?;
         closers[index] = match normalized[index] {
             PatternChar::Unquoted(']') => Some(index),
             PatternChar::Unquoted(_) | PatternChar::Literal(_) => closers[index + 1],
@@ -76,7 +170,7 @@ pub(super) fn matches(
     let mut tokens = Vec::with_capacity(normalized.len());
     let mut index = 0;
     while index < normalized.len() {
-        check_deadline(tokens.len(), budget)?;
+        check(tokens.len())?;
         let token = match normalized[index] {
             PatternChar::Unquoted('*') => Token::Star,
             PatternChar::Unquoted('?') => Token::Any,
@@ -94,10 +188,10 @@ pub(super) fn matches(
                     );
                 if let Some(end) = closers.get(after_initial_close).copied().flatten() {
                     let contents = &normalized[members..end];
-                    reject_posix(contents, budget)?;
+                    reject_posix(contents, &check)?;
                     index = end;
                     Token::Bracket {
-                        members: contents,
+                        members: contents.into(),
                         negated,
                     }
                 } else {
@@ -111,41 +205,157 @@ pub(super) fn matches(
         tokens.push(token);
         index += 1;
     }
-    let mut characters = Vec::with_capacity(subject.len());
-    for (index, character) in subject.chars().enumerate() {
-        check_deadline(index, budget)?;
-        characters.push(character);
+    Ok(tokens)
+}
+
+impl Pattern {
+    pub(super) fn matches(&self, subject: &str, budget: &Budget) -> Result<bool, CommandFailure> {
+        match self {
+            Self::Literal(text) => Ok(text == subject),
+            Self::Glob(tokens) => Ok(
+                ranges(tokens, subject, MatchLength::Longest, budget)?.next()
+                    == Some(0..subject.len()),
+            ),
+        }
     }
-    let subject = characters;
-    let mut previous = vec![false; subject.len() + 1];
-    let mut next = vec![false; subject.len() + 1];
-    previous[0] = true;
-    for token in tokens {
+
+    pub(super) fn strip(
+        &self,
+        subject: String,
+        side: Side,
+        length: MatchLength,
+        budget: &Budget,
+    ) -> Result<String, CommandFailure> {
+        budget.check_deadline()?;
+        let remaining = match self {
+            Self::Literal(text) => match side {
+                Side::Prefix => subject.strip_prefix(text),
+                Side::Suffix => subject.strip_suffix(text),
+            },
+            Self::Glob(tokens) => match side {
+                Side::Prefix => ranges(tokens, &subject, length, budget)?
+                    .next()
+                    .filter(|m| m.start == 0)
+                    .map(|m| &subject[m.end..]),
+                Side::Suffix => {
+                    let mut suffixes = ranges(tokens, &subject, MatchLength::Longest, budget)?
+                        .filter(|m| m.end == subject.len());
+                    match length {
+                        MatchLength::Shortest => suffixes.last(),
+                        MatchLength::Longest => suffixes.next(),
+                    }
+                    .map(|m| &subject[..m.start])
+                }
+            },
+        };
+        Ok(remaining.map(str::to_owned).unwrap_or(subject))
+    }
+
+    pub(super) fn replace(
+        &self,
+        subject: String,
+        replacement: &str,
+        mode: ReplaceMode,
+        budget: &Budget,
+    ) -> Result<String, CommandFailure> {
+        budget.check_deadline()?;
+        match self {
+            Self::Literal(text) if text.is_empty() => Ok(subject),
+            Self::Literal(text) => replace_ranges(
+                &subject,
+                subject.match_indices(text).map(|(i, s)| i..i + s.len()),
+                replacement,
+                mode,
+                budget,
+            ),
+            Self::Glob(tokens) => replace_ranges(
+                &subject,
+                ranges(tokens, &subject, MatchLength::Longest, budget)?,
+                replacement,
+                mode,
+                budget,
+            ),
+        }
+    }
+}
+
+fn replace_ranges(
+    subject: &str,
+    matches: impl Iterator<Item = Range<usize>>,
+    replacement: &str,
+    mode: ReplaceMode,
+    budget: &Budget,
+) -> Result<String, CommandFailure> {
+    let mut result = String::new();
+    let mut copied = 0;
+    for (index, range) in matches.enumerate() {
+        check_deadline(index, budget)?;
+        if range.start < copied {
+            continue;
+        }
+        result.push_str(&subject[copied..range.start]);
+        result.push_str(replacement);
+        copied = range.end;
+        match mode {
+            ReplaceMode::First => break,
+            ReplaceMode::All if copied == subject.len() => break,
+            ReplaceMode::All => {}
+        }
+    }
+    result.push_str(&subject[copied..]);
+    Ok(result)
+}
+
+fn ranges<'a>(
+    tokens: &[Token],
+    subject: &'a str,
+    length: MatchLength,
+    budget: &Budget,
+) -> Result<impl Iterator<Item = Range<usize>> + 'a, CommandFailure> {
+    let starts = subject
+        .char_indices()
+        .map(|(start, _)| start)
+        .chain([subject.len()]);
+    let mut ends = Vec::new();
+    for (index, start) in starts.clone().enumerate() {
+        check_deadline(index, budget)?;
+        ends.push(Some(start));
+    }
+    // Each entry is the best byte end of the remaining pattern at one character boundary.
+    for token in tokens.iter().rev() {
         budget.check_deadline()?;
         match token {
             Token::Star => {
-                next[0] = previous[0];
-                for index in 0..subject.len() {
+                let mut best = None;
+                for (index, end) in ends.iter_mut().rev().enumerate() {
                     check_deadline(index, budget)?;
-                    next[index + 1] = previous[index + 1] || next[index];
+                    best = match length {
+                        MatchLength::Shortest => end.or(best),
+                        MatchLength::Longest => best.or(*end),
+                    };
+                    *end = best;
                 }
             }
             Token::Literal(_) | Token::Any | Token::Bracket { .. } => {
-                next[0] = false;
-                for (index, character) in subject.iter().copied().enumerate() {
+                for (index, character) in subject.chars().enumerate() {
                     check_deadline(index, budget)?;
-                    next[index + 1] = if previous[index] {
-                        token.matches(character, budget)?
-                    } else {
-                        false
-                    };
+                    ends[index] =
+                        if ends[index + 1].is_some() && token.matches(character, budget)? {
+                            ends[index + 1]
+                        } else {
+                            None
+                        };
+                }
+                if let Some(last) = ends.last_mut() {
+                    *last = None;
                 }
             }
         }
-        std::mem::swap(&mut previous, &mut next);
     }
     budget.check_deadline()?;
-    Ok(previous[subject.len()])
+    Ok(starts
+        .zip(ends)
+        .filter_map(|(start, end)| end.map(|end| start..end)))
 }
 
 fn check_deadline(index: usize, budget: &Budget) -> Result<(), CommandFailure> {
@@ -155,9 +365,12 @@ fn check_deadline(index: usize, budget: &Budget) -> Result<(), CommandFailure> {
     Ok(())
 }
 
-fn reject_posix(contents: &[PatternChar], budget: &Budget) -> Result<(), CommandFailure> {
+fn reject_posix<E: From<UnsupportedBracket>>(
+    contents: &[PatternChar],
+    check: impl Fn(usize) -> Result<(), E>,
+) -> Result<(), E> {
     for (index, pair) in contents.windows(2).enumerate() {
-        check_deadline(index, budget)?;
+        check(index)?;
         if !pair[0].is_unquoted('[') {
             continue;
         }
@@ -168,13 +381,13 @@ fn reject_posix(contents: &[PatternChar], budget: &Budget) -> Result<(), Command
             PatternChar::Unquoted(_) | PatternChar::Literal(_) => None,
         };
         if let Some(unsupported) = unsupported {
-            return Err(CommandFailure::usage(unsupported.to_string()));
+            return Err(unsupported.into());
         }
     }
     Ok(())
 }
 
-impl Token<'_> {
+impl Token {
     fn matches(&self, character: char, budget: &Budget) -> Result<bool, CommandFailure> {
         Ok(match self {
             Self::Literal(literal) => *literal == character,

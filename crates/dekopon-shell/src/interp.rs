@@ -8,7 +8,8 @@ use array::{Binding, Spot, SubscriptText, TextAccess, TextIndex};
 mod case_pattern;
 mod declare;
 mod ifs;
-use case_pattern::PatternChar;
+use case_pattern::Pattern;
+pub(crate) use case_pattern::{UnsupportedBracket, validate_pattern};
 mod file_operand;
 pub(crate) use file_operand::reads_workspace;
 mod live;
@@ -45,9 +46,9 @@ use crate::{
     CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed,
     ast::{
         AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assigned, Assignment, Background,
-        CaseStatement, Command, Conditional, ConditionalTest, DEV_NULL, ForLoop, HereDocument,
-        IfStatement, Index, ListItem, Modifier, Parameter, Pattern, Pipeline, Program, Redirect,
-        RedirectTarget, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
+        CaseStatement, Command, Conditional, DEV_NULL, ForLoop, HereDocument, IfStatement, Index,
+        ListItem, Modifier, Parameter, Pipeline, Program, Redirect, RedirectTarget, SimpleCommand,
+        Statement, Stream, WhileLoop, Word, WordPart,
     },
     builtins::{
         self, Builtin, BuiltinContext, CommandFailure, CommandResult, ControlWord, FatalError,
@@ -58,10 +59,7 @@ use crate::{
         LocalJobs, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Stored, Writer, WrittenFiles,
     },
     limits::{Budget, OutputBuffer, OutputStream},
-    parser::{
-        ParseError, Refusal, Script, arithmetic_integer, expanded_pattern, parse_subscript,
-        pattern_metacharacter,
-    },
+    parser::{ParseError, Refusal, Script, arithmetic_integer, parse_subscript},
     value::display,
 };
 
@@ -1561,8 +1559,8 @@ impl<'a> Evaluator<'a> {
             for pattern in &clause.patterns {
                 self.budget.charge_step()?;
                 let matched = self
-                    .expand_case_pattern(pattern)
-                    .and_then(|expanded| case_pattern::matches(&expanded, &subject, &self.budget));
+                    .expand_pattern(pattern)
+                    .and_then(|expanded| expanded.matches(&subject, &self.budget));
                 let matched = match matched {
                     Ok(matched) => matched,
                     Err(failure) => {
@@ -4009,7 +4007,7 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn expand_case_pattern(&mut self, word: &Word) -> Result<Vec<PatternChar>, CommandFailure> {
+    fn expand_pattern(&mut self, word: &Word) -> Result<Pattern, CommandFailure> {
         let mut spans = Vec::new();
         for part in &word.parts {
             self.collect_field_part(
@@ -4019,23 +4017,7 @@ impl<'a> Evaluator<'a> {
                 FieldContext::CasePattern,
             )?;
         }
-        let mut characters = Vec::new();
-        for span in spans {
-            let (text, protection) = match span {
-                ExpansionSpan::Text(text, protection) => (text, protection),
-                ExpansionSpan::Elements(items, _) => {
-                    (quoted_text(&Value::Array(items)), Protection::Unquoted)
-                }
-                ExpansionSpan::Boundary(_) => break,
-                ExpansionSpan::SplitSpace => continue,
-            };
-            characters.reserve_exact(text.chars().count());
-            characters.extend(text.chars().map(|character| match protection {
-                Protection::Unquoted | Protection::EmptyIfs => PatternChar::Unquoted(character),
-                Protection::Quoted | Protection::Checked => PatternChar::Literal(character),
-            }));
-        }
-        Ok(characters)
+        case_pattern::compile(spans, &self.budget)
     }
 
     fn record_expanded_value(
@@ -4744,7 +4726,7 @@ impl<'a> Evaluator<'a> {
             output
         };
         let edits_items = match modifier {
-            Modifier::StripPrefix(_) | Modifier::StripSuffix(_) | Modifier::Replace { .. } => true,
+            Modifier::Strip { .. } | Modifier::Replace { .. } => true,
             Modifier::None
             | Modifier::Default { .. }
             | Modifier::Assign { .. }
@@ -4820,45 +4802,26 @@ impl<'a> Evaluator<'a> {
                     self.expand_selected_word(word, split.take(), output)?
                 }
             }
-            Modifier::StripPrefix(pattern) => {
-                let pattern = self.literal_pattern(pattern, output)?;
-                edit_items(value, |mut text| {
-                    if text.starts_with(&pattern) {
-                        text.drain(..pattern.len());
-                        text.shrink_to_fit();
-                    }
-                    text
-                })
-            }
-            Modifier::StripSuffix(pattern) => {
-                let pattern = self.literal_pattern(pattern, output)?;
-                edit_items(value, |mut text| {
-                    if text.ends_with(&pattern) {
-                        text.truncate(text.len() - pattern.len());
-                        text.shrink_to_fit();
-                    }
-                    text
-                })
+            Modifier::Strip {
+                side,
+                length,
+                pattern,
+            } => {
+                let pattern = self.expand_pattern(pattern)?;
+                edit_items(value, |text| {
+                    pattern.strip(text, *side, *length, &self.budget)
+                })?
             }
             Modifier::Replace {
-                all,
+                mode,
                 pattern,
                 replacement,
             } => {
-                let pattern = self.literal_pattern(pattern, output)?;
+                let pattern = self.expand_pattern(pattern)?;
                 let replacement = joined(self.expand_preserved_fields(&replacement.parts, output)?);
-                if pattern.is_empty() {
-                    return Err(CommandFailure::usage(format!(
-                        "${{{name}/...}} needs text to replace; an empty pattern matches everywhere"
-                    )));
-                }
                 edit_items(value, |text| {
-                    if *all {
-                        text.replace(&pattern, &replacement)
-                    } else {
-                        text.replacen(&pattern, &replacement, 1)
-                    }
-                })
+                    pattern.replace(text, &replacement, *mode, &self.budget)
+                })?
             }
         };
         let value = if edits_items
@@ -4940,32 +4903,22 @@ impl<'a> Evaluator<'a> {
         self.item(name, &spot)
     }
 
-    fn literal_pattern(
-        &mut self,
-        pattern: &Pattern,
-        output: ExpansionOutput,
-    ) -> Result<String, CommandFailure> {
-        match pattern {
-            Pattern::Literal(word) => {
-                Ok(joined(self.expand_preserved_fields(&word.parts, output)?))
-            }
-            Pattern::Expanded(word) => {
-                let text = joined(self.expand_preserved_fields(&word.parts, output)?);
-                if let Some(character) = pattern_metacharacter(&text) {
-                    return Err(CommandFailure::usage(expanded_pattern(character)));
-                }
-                Ok(text)
-            }
-        }
-    }
-
     fn evaluate_conditional(
         &mut self,
         expression: &Conditional,
     ) -> Result<ExitCode, CommandFailure> {
         self.budget.charge_step()?;
         match expression {
-            Conditional::Test(test) => self.evaluate_conditional_test(test),
+            Conditional::Test(words) => self.evaluate_conditional_test(words),
+            Conditional::Match { subject, pattern } => {
+                let subject = self.expand_quoted(&subject.parts)?;
+                let pattern = self.expand_pattern(pattern)?;
+                Ok(if pattern.matches(&subject, &self.budget)? {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                })
+            }
             Conditional::Not(inner) => Ok(invert(self.evaluate_conditional(inner)?)),
             Conditional::And(terms) => self.evaluate_conditional_chain(terms, AndOr::And),
             Conditional::Or(terms) => self.evaluate_conditional_chain(terms, AndOr::Or),
@@ -4995,21 +4948,12 @@ impl<'a> Evaluator<'a> {
         Ok(status)
     }
 
-    fn evaluate_conditional_test(
-        &mut self,
-        test: &ConditionalTest,
-    ) -> Result<ExitCode, CommandFailure> {
-        let mut operands = Vec::with_capacity(test.words.len());
-        for word in &test.words {
+    fn evaluate_conditional_test(&mut self, words: &[Word]) -> Result<ExitCode, CommandFailure> {
+        let mut operands = Vec::with_capacity(words.len());
+        for word in words {
             operands.push(self.expand_quoted(&word.parts)?);
         }
-        if test.check_right_pattern
-            && let [_, _, right] = operands.as_slice()
-            && let Some(character) = pattern_metacharacter(right)
-        {
-            return Err(CommandFailure::usage(expanded_pattern(character)));
-        }
-        let subscript = match test.words.last().and_then(|word| word.parts.first()) {
+        let subscript = match words.last().and_then(|word| word.parts.first()) {
             Some(WordPart::Literal(text)) if text.contains('[') => SubscriptText::Expanded,
             Some(_) | None => SubscriptText::Quoted,
         };
@@ -5725,17 +5669,19 @@ fn expansion_text(text: &str, output: ExpansionOutput) -> Value {
     }
 }
 
-fn edit_items(value: Value, mut edit: impl FnMut(String) -> String) -> Value {
+fn edit_items(
+    value: Value,
+    mut edit: impl FnMut(String) -> Result<String, CommandFailure>,
+) -> Result<Value, CommandFailure> {
     match value {
-        Value::Null => Value::Null,
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(|item| Value::String(edit(into_text(item))))
-                .collect(),
-        ),
+        Value::Null => Ok(Value::Null),
+        Value::Array(items) => items
+            .into_iter()
+            .map(|item| edit(into_text(item)).map(Value::String))
+            .collect::<Result<_, _>>()
+            .map(Value::Array),
         scalar @ (Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_)) => {
-            Value::String(edit(into_text(scalar)))
+            edit(into_text(scalar)).map(Value::String)
         }
     }
 }

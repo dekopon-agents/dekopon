@@ -257,33 +257,43 @@ pub enum Modifier {
         colon: bool,
         word: Word,
     },
-    StripPrefix(Pattern),
-    StripSuffix(Pattern),
+    Strip {
+        side: Side,
+        length: MatchLength,
+        pattern: Word,
+    },
     Replace {
-        all: bool,
-        pattern: Pattern,
+        mode: ReplaceMode,
+        pattern: Word,
         replacement: Word,
     },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Conditional {
-    Test(ConditionalTest),
+    Test(Vec<Word>),
+    Match { subject: Word, pattern: Word },
     Not(Box<Conditional>),
     And(Vec<Conditional>),
     Or(Vec<Conditional>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ConditionalTest {
-    pub words: Vec<Word>,
-    pub check_right_pattern: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    Prefix,
+    Suffix,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Pattern {
-    Literal(Word),
-    Expanded(Word),
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MatchLength {
+    Shortest,
+    Longest,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplaceMode {
+    First,
+    All,
 }
 
 #[derive(Clone, Debug, PartialEq)]

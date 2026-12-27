@@ -2027,33 +2027,51 @@ fn a_case_pattern_with_many_stars_finishes_with_the_expected_non_match() {
 }
 
 #[test]
-fn case_posix_bracket_constructs_are_refused_by_name() {
-    for (pattern, diagnostic) in [
+fn unsupported_patterns_stop_the_script_as_soon_as_they_are_known() {
+    for (patterns, diagnostic) in [
         (
-            "[[:alpha:]]",
-            "`case` POSIX bracket classes are not supported",
+            ["[[:alpha:]]", "[a[:b]"],
+            "POSIX bracket classes are not supported. Use a range like `[a-z]` or quote the pattern for literal text",
         ),
         (
-            "[[.a.]]",
-            "`case` POSIX collating symbols are not supported",
-        ),
-        ("[[.a]", "`case` POSIX collating symbols are not supported"),
-        (
-            "[[=a=]]",
-            "`case` POSIX equivalence classes are not supported",
+            ["[[.a.]]", "[[.a]"],
+            "POSIX collating symbols are not supported. List the characters in brackets or quote the pattern for literal text",
         ),
         (
-            "[[=a]",
-            "`case` POSIX equivalence classes are not supported",
+            ["[[=a=]]", "[[=a]"],
+            "POSIX equivalence classes are not supported. List the characters in brackets or quote the pattern for literal text",
         ),
     ] {
-        for script in [
-            format!("case a in {pattern}) echo yes ;; esac"),
-            format!("p='{pattern}'; case a in $p) echo yes ;; esac"),
-        ] {
-            let outcome = run(&script);
-            assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
-            assert_eq!(outcome.output, diagnostic, "{script}");
+        for pattern in patterns {
+            for command in [
+                "case a in PAT) echo yes ;; *) echo no ;; esac",
+                "if [[ a == PAT ]]; then echo yes; else echo no; fi",
+                "if [[ a != PAT ]]; then echo yes; else echo no; fi",
+                "r=${x##PAT}; echo after",
+                "r=${x%PAT}; echo after",
+                r#"echo "${a[@]//PAT/y}"; echo after"#,
+            ] {
+                let script = format!("echo before; {}", command.replace("PAT", pattern));
+                let outcome = run(&script);
+                assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
+                assert_eq!(
+                    outcome.output,
+                    format!("dekopon-shell: syntax error: line 1: {diagnostic}"),
+                    "{script}"
+                );
+
+                let script = format!(
+                    "x=a; a=(a b); p='{pattern}'; {}",
+                    command.replace("PAT", "$p")
+                );
+                let outcome = run(&script);
+                assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
+                assert_eq!(
+                    outcome.output,
+                    format!("dekopon-shell: {diagnostic}"),
+                    "{script}"
+                );
+            }
         }
     }
 }
@@ -2095,35 +2113,26 @@ fn case_backslashes_preserve_mixed_quote_boundaries() {
 }
 
 #[test]
-fn case_matching_checks_the_deadline_inside_stars_and_brackets() {
+fn shell_pattern_matching_checks_the_deadline_inside_stars_and_brackets() {
     for (subject, pattern) in [
         ("a".repeat(8192), format!("{}b", "*a".repeat(4096))),
         ("b".repeat(8192), format!("*[{}]", "a".repeat(65536))),
     ] {
-        let script = format!("case '{subject}' in {pattern}) : ;; esac");
-        let outcome = run_with(
-            &script,
-            Limits {
-                timeout: Duration::from_millis(100),
-                ..Limits::default()
-            },
-        );
-        assert_eq!(outcome.exit_code, ExitCode::TIMEOUT);
-    }
-}
-
-#[test]
-fn case_incomplete_posix_classes_are_refused_directly_and_after_expansion() {
-    for script in [
-        "case '[' in [a[:b]) echo yes ;; *) echo no ;; esac",
-        "p='[a[:b]'; case '[' in $p) echo yes ;; *) echo no ;; esac",
-    ] {
-        let outcome = run(script);
-        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
-        assert_eq!(
-            outcome.output, "`case` POSIX bracket classes are not supported",
-            "{script}"
-        );
+        for script in [
+            format!("case '{subject}' in {pattern}) : ;; esac"),
+            format!("[[ '{subject}' == {pattern} ]]"),
+            format!("s={subject}; echo ${{s%%{pattern}}}"),
+            format!("s={subject}; echo ${{s//{pattern}/x}}"),
+        ] {
+            let outcome = run_with(
+                &script,
+                Limits {
+                    timeout: Duration::from_millis(100),
+                    ..Limits::default()
+                },
+            );
+            assert_eq!(outcome.exit_code, ExitCode::TIMEOUT);
+        }
     }
 }
 
@@ -2521,22 +2530,23 @@ fn double_brackets_run_the_same_tests_single_ones_do() {
 }
 
 #[test]
-fn comparison_operands_inside_double_brackets_stay_literal() {
-    let outcome = run("f=report.json\n[[ $f == *.json ]] && echo matched");
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-    assert!(
-        outcome.output.contains("patterns are literal"),
-        "{outcome:?}"
-    );
-    assert!(!outcome.output.contains("matched"), "{outcome:?}");
-
-    assert_eq!(output("f='*'\n[[ $f == '*' ]] && echo literal"), "literal");
-    let outcome = run("p='*.json'\nf=report.json\n[[ $f == $p ]] && echo matched");
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-    assert!(
-        outcome.output.contains("expanded to text containing `*`"),
-        "{outcome:?}"
-    );
+fn double_bracket_patterns_match_only_the_unquoted_parts_as_globs() {
+    for script in [
+        r#"f='[id].tsx'; if [[ "$f" == "$f" ]]; then echo yes; else echo no; fi"#,
+        r#"f='[id].tsx'; [[ i.tsx != "$f" && i.tsx == $f && "$f" != $f ]] && echo yes"#,
+        r#"text='x[id]y'; word='[id]'; [[ "$text" == *"$word"* && xiy != *"$word"* ]] && echo yes"#,
+        r#"b=feature/topic; [[ $b == feature/* && $b != bug/* ]] && echo yes"#,
+        r#"p='*.json'; [[ report.json == $p && report.json != "$p" && report.json = *.json ]] && echo yes"#,
+        r#"[[ 'a*b' == a\*b && abc != a\*b && '*' == '*' ]] && echo yes"#,
+        r#"[[ 'a🙂' == [a-c]? && x == [!a-c] && '!' == "!" ]] && echo yes"#,
+        r#"[[ '[[:alpha:]]' == "[[:alpha:]]" && x != '[[:alpha:]]' ]] && echo yes"#,
+        r#"[[ "xabcx" == *"$(printf abc)"* ]] && echo yes"#,
+        r#"[[ '[[:alpha:]]' == "${p:-[[:alpha:]]}" ]] && echo yes"#,
+        r#"[[ report.rs == ${p:-*.rs} && report.rs != ${p:-'*'.rs} ]] && echo yes"#,
+        r#"[ i != '[id]' ] && echo i | grep -q '[id]' && echo yes"#,
+    ] {
+        assert_eq!(output(script), "yes", "{script}");
+    }
 
     let outcome = run("[[ abc =~ a.c ]]");
     assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
@@ -2654,19 +2664,68 @@ fn a_required_expansion_ends_the_script_rather_than_carrying_on_empty() {
 }
 
 #[test]
-fn a_metacharacter_in_an_expansion_pattern_is_rejected_rather_than_matched_literally() {
-    for script in ["p=a/b\necho ${p##*/}", "p=a.json\necho ${p%.*}"] {
-        let outcome = run(script);
-        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
-        assert!(outcome.output.contains("patterns are literal"), "{script}");
+fn pattern_edits_choose_bash_match_lengths_for_text_and_lists() {
+    for script in [
+        r#"f=a/b/c.tar.gz; probe args "${f#*/}" "${f##*/}" "${f%/*}" "${f%.*}" "${f%%.*}""#,
+        r#"f='éa1b2a3b4'; probe args "${f/a*b/X}" "${f//a*b/X}" "${f/[0-9]/X}" "${f//[0-9]/X}" "${f//?/X}""#,
+        r#"f='[id].tsx'; p='[id]'; probe args "${f#"$p"}" "${f%"$p"*}" "${f/"$p".*/x}" "${f//\[id\]/X}""#,
+        r#"f='[[:alpha:]]'; probe args "${f#'[[:alpha:]]'}" "${f/"$f"/X}""#,
+        r#"a=(a/b/c.tar.gz 'd e/f.txt' '' plain); probe args "${a[@]#*/}" "${a[@]##*/}" "${a[@]%.*}" "${a[@]%%.*}""#,
+        r#"a=(a1b2 'a b' '' '🙂🙂'); IFS=,; probe args "${a[@]/?/X}" "${a[@]//?/X}" "${a[*]//[a-z]/Y}""#,
+        r#"p='[id]'; a=('a[id][id]' 'id' ''); probe args "${a[@]/"$p"/X}" "${a[@]//"$p"/X}" "${a[@]//$p/Y}""#,
+        r#"a=(abc ''); p=''; probe args "${a[@]#*}" "${a[@]##*}" "${a[@]%*}" "${a[@]%%*}" "${a[@]//*/X}" "${a[@]//"$p"/X}""#,
+    ] {
+        ifs::compare(script);
     }
-    let outcome = run("star='*'\np=a.json\necho ${p%$star}");
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-    assert!(
-        outcome.output.contains("expanded to text containing `*`"),
-        "{outcome:?}"
+}
+
+#[path = "../../dekopon-provider-sdk-testkit/src/odd_texts.rs"]
+mod odd_texts;
+
+#[test]
+fn pattern_characters_in_values_match_bash_quoted_and_unquoted() {
+    for (_, value) in odd_texts::odd_texts().filter(|(_, s)| s.contains(['*', '?', '['])) {
+        let quoted = value.replace('\'', "'\\''");
+        ifs::compare(&format!(
+            r#"v='{quoted}'
+w="x$v"; probe args "${{w%"$v"}}"
+w="${{v}}x"; probe args "${{w#"$v"}}"
+w="xyz$v"; probe args "${{w%$v}}"
+w="a${{v}}b"; probe args "${{w/"$v"/Y}}" "${{w/$v/Y}}"
+w="${{v}}-${{v}}"; probe args "${{w//"$v"/Y}}"
+a=("x$v" "y$v"); probe args "${{a[@]%"$v"}}"
+[[ "$v" == "$v" ]]; probe args $?; [[ abc == "$v" ]]; probe args $?
+[[ "$v" == $v ]]; probe args $?; [[ abc == $v ]]; probe args $?"#
+        ));
+    }
+}
+
+#[test]
+fn saved_scripts_and_jobs_use_the_same_patterns() {
+    let invoker = WithJobs::default();
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        r#"echo 'f=$1; [[ $f == *"$2" ]] && echo "${f%"$2"}"' > f.sh
+bash f.sh 'a[id]' '[id]'
+f='a/b/[id]'; { [[ $f == */"[id]" ]] && echo "${f##*/}"; } &"#,
+        &invoker,
     );
-    assert_eq!(output("p='*.json'\necho ${p#'*'}"), ".json");
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "a\n[1]");
+    assert_eq!(invoker.jobs.output(), "[id]");
+}
+
+#[test]
+fn bash_help_shows_how_to_quote_patterns_and_trim_an_extension() {
+    let help = output("bash --help");
+    assert!(help.contains("quote literal parts"));
+    let example = help
+        .split("are globs. `")
+        .nth(1)
+        .unwrap()
+        .split('`')
+        .next()
+        .unwrap();
+    assert_eq!(output(example), "a.tar");
 }
 
 #[test]
