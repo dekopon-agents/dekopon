@@ -62,6 +62,15 @@ impl Kind {
             Self::Discord(_) => Some(super::discord::snowflake_time(stamp.parse().ok()?)),
         }
     }
+
+    fn just_before(&self, stamp: &str) -> String {
+        match self {
+            Self::Slack(_) => slack_instant(stamp)
+                .and_then(|at| at.checked_sub(Duration::from_micros(1)))
+                .map_or_else(|| stamp.to_owned(), slack_timestamp),
+            Self::Discord(_) => discord_before(stamp).unwrap_or_else(|| stamp.to_owned()),
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -70,13 +79,17 @@ pub(in crate::transport) struct ChatMarks {
     pub(in crate::transport) top: Option<String>,
     pub(in crate::transport) threads: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    discord_waiting: Option<DiscordWaiting>,
+    discord_waiting: Option<Waiting>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    slack_waiting: BTreeMap<String, Waiting>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-struct DiscordWaiting {
+struct Waiting {
     before: String,
     newest: String,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    dealt: BTreeSet<String>,
 }
 
 impl ChatMarks {
@@ -86,6 +99,26 @@ impl ChatMarks {
             top: None,
             threads: BTreeMap::new(),
             discord_waiting: None,
+            slack_waiting: BTreeMap::new(),
+        }
+    }
+
+    fn set_waiting(&mut self, root: &str, waiting: Option<Waiting>) {
+        match self.kind {
+            Kind::Discord(_) => self.discord_waiting = waiting,
+            Kind::Slack(_) => match waiting {
+                Some(waiting) => {
+                    if let Some(current) = self.slack_waiting.get_mut(root) {
+                        current.before = waiting.before;
+                        current.newest = waiting.newest;
+                    } else {
+                        self.slack_waiting.insert(root.to_owned(), waiting);
+                    }
+                }
+                None => {
+                    self.slack_waiting.remove(root);
+                }
+            },
         }
     }
 
@@ -152,7 +185,34 @@ fn expire(saved: &mut Saved, now: SystemTime) {
         {
             chat.discord_waiting = None;
         }
-        chat.threads.retain(|_, ts| {
+        chat.slack_waiting.retain(|root, waiting| {
+            waiting.dealt.retain(|ts| recent(ts));
+            if !recent(&waiting.newest) {
+                if let Some(last) = waiting.dealt.last()
+                    && let Some(mark) = chat.threads.get_mut(root)
+                    && *mark < *last
+                {
+                    mark.clone_from(last);
+                }
+                return false;
+            }
+            if !recent(&waiting.before) {
+                // Slack excludes the starting timestamp, including when a waiter lies exactly on the cutoff.
+                waiting.before = slack_timestamp(
+                    oldest
+                        .checked_sub(Duration::from_nanos(1))
+                        .unwrap_or(oldest),
+                );
+            }
+            true
+        });
+        chat.threads.retain(|root, ts| {
+            if let Some(waiting) = chat.slack_waiting.get(root) {
+                if !recent(ts) || *ts > waiting.before {
+                    ts.clone_from(&waiting.before);
+                }
+                return true;
+            }
             if recent(ts) {
                 return true;
             }
@@ -178,10 +238,11 @@ struct Room {
 }
 
 impl Room {
-    fn discord_waiting(&self) -> Option<DiscordWaiting> {
-        Some(DiscordWaiting {
-            before: discord_before(self.pending.first()?)?,
+    fn waiting(&self, kind: &Kind) -> Option<Waiting> {
+        Some(Waiting {
+            before: kind.just_before(self.pending.first()?),
             newest: self.pending.last()?.clone(),
+            dealt: BTreeSet::new(),
         })
     }
 }
@@ -298,10 +359,8 @@ impl Marks {
                             ChatKey::slack(channel, *kind, root),
                             LookMark {
                                 marks: ChatMarks {
-                                    kind: chat.kind.clone(),
-                                    top: None,
                                     threads: BTreeMap::from([(root.clone(), mark.clone())]),
-                                    discord_waiting: None,
+                                    ..ChatMarks::new(chat.kind.clone())
                                 },
                                 waiting: state.rooms.contains_key(&(channel.clone(), root.clone())),
                             },
@@ -366,6 +425,12 @@ impl Marks {
             .cut
             .iter()
             .any(|post| post.channel == channel && post.ts == ts)
+            || [&state.boot, &state.saved].into_iter().any(|chats| {
+                chats
+                    .get(channel)
+                    .and_then(|chat| chat.slack_waiting.get(root))
+                    .is_some_and(|waiting| waiting.dealt.contains(ts))
+            })
             || state
                 .boot
                 .get(channel)
@@ -375,11 +440,10 @@ impl Marks {
 
     pub(in crate::transport) fn thread_gone(&self, channel: &str, root: &str) {
         let mut state = self.state.lock();
-        if state
-            .saved
-            .get_mut(channel)
-            .is_some_and(|chat| chat.threads.remove(root).is_some())
+        if let Some(chat) = state.saved.get_mut(channel)
+            && chat.threads.remove(root).is_some()
         {
+            chat.slack_waiting.remove(root);
             self.changed(&mut state);
         }
     }
@@ -519,16 +583,14 @@ impl Line {
         }
         chat.threads
             .entry(self.root.clone())
-            .or_insert_with(|| self.just_before());
+            .or_insert_with(|| self.kind.just_before(&self.ts));
         let room = state
             .rooms
             .entry((self.chat.channel.clone(), self.root.clone()))
             .or_default();
         room.pending.insert(self.ts.clone());
-        if let Kind::Discord(_) = self.kind {
-            let waiting = room.discord_waiting();
-            self.saved_chat(&mut state).discord_waiting = waiting;
-        }
+        let waiting = room.waiting(&self.kind);
+        self.saved_chat(&mut state).set_waiting(&self.root, waiting);
         *status = Status::Waiting;
         self.marks.changed(&mut state);
     }
@@ -537,7 +599,7 @@ impl Line {
     pub(in crate::transport) fn held_for_look(&self) {
         let mut state = self.marks.state.lock();
         state.held.insert(self.chat.clone());
-        let before = self.just_before();
+        let before = self.kind.just_before(&self.ts);
         let chat = self.saved_chat(&mut state);
         let mark = match chat.for_unmarked_thread() {
             Some(mark) if mark < before.as_str() => mark.to_owned(),
@@ -552,15 +614,6 @@ impl Line {
             .saved
             .entry(self.chat.channel.clone())
             .or_insert_with(|| ChatMarks::new(self.kind.clone()))
-    }
-
-    fn just_before(&self) -> String {
-        match self.kind {
-            Kind::Slack(_) => slack_instant(&self.ts)
-                .and_then(|at| at.checked_sub(Duration::from_micros(1)))
-                .map_or_else(|| self.ts.clone(), slack_timestamp),
-            Kind::Discord(_) => discord_before(&self.ts).unwrap_or_else(|| self.ts.clone()),
-        }
     }
 
     pub(in crate::transport) fn chat(&self) -> &ChatKey {
@@ -630,41 +683,37 @@ impl Line {
         *status = Status::Dealt;
         let mut state = self.marks.state.lock();
         let key = (self.chat.channel.clone(), self.root.clone());
-        let Some(room) = state.rooms.get_mut(&key) else {
+        let State { rooms, saved, .. } = &mut *state;
+        let Some(room) = rooms.get_mut(&key) else {
             return;
         };
         room.pending.remove(&self.ts);
-        room.dealt.insert(self.ts.clone());
+        let dealt = saved
+            .get_mut(&self.chat.channel)
+            .and_then(|chat| chat.slack_waiting.get_mut(&self.root))
+            .map_or(&mut room.dealt, |waiting| &mut waiting.dealt);
+        dealt.insert(self.ts.clone());
         let through = match room.pending.first() {
-            Some(first) => room.dealt.range::<String, _>(..first).next_back(),
-            None => room.dealt.last(),
+            Some(first) => dealt.range::<String, _>(..first).next_back(),
+            None => dealt.last(),
         }
         .cloned();
         if let Some(through) = &through {
-            room.dealt.retain(|ts| ts > through);
+            dealt.retain(|ts| ts > through);
         }
-        let discord_waiting = match self.kind {
-            Kind::Discord(_) => room.discord_waiting(),
-            Kind::Slack(_) => None,
-        };
+        let waiting = room.waiting(&self.kind);
         if room.pending.is_empty() {
-            state.rooms.remove(&key);
+            rooms.remove(&key);
         }
-        if let Some(chat) = state.saved.get_mut(&self.chat.channel) {
-            let mut changed = matches!(self.kind, Kind::Discord(_));
-            if changed {
-                chat.discord_waiting = discord_waiting;
-            }
+        if let Some(chat) = saved.get_mut(&self.chat.channel) {
+            chat.set_waiting(&self.root, waiting);
             if let Some(through) = through
                 && let Some(mark) = chat.threads.get_mut(&self.root)
                 && *mark < through
             {
                 *mark = through;
-                changed = true;
             }
-            if changed {
-                self.marks.changed(&mut state);
-            }
+            self.marks.changed(&mut state);
         }
     }
 }
@@ -729,6 +778,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reconnect_keeps_an_old_slack_thread_behind_its_first_waiter_until_settlement() {
+        let marks = Arc::new(Marks::new(Service::Slack, "fixture"));
+        let now = slack_instant("1700000000.000000").unwrap();
+        let look = |at| marks.snapshot_for_look("T0TEAM", (at, tokio::time::Instant::now()));
+        assert!(look(now).is_empty());
+        let root = slack_timestamp(now - Duration::from_hours(25));
+        let reply = |ts| {
+            marks
+                .slack_line("C0ROOM", SlackChannelKind::PrivateChannel, &root, ts)
+                .unwrap()
+        };
+        let old = reply(&root);
+        old.arrive(true);
+        old.taken();
+        let first = reply("1699999999.000001");
+        let second = reply("1699999999.500000");
+        let last = reply("1700000000.000000");
+        first.arrive(true);
+        second.arrive(true);
+        last.arrive(true);
+        let snapshot = look(now);
+        let active = &snapshot[first.chat()];
+        assert!(active.waiting);
+        assert_eq!(active.marks.newest(), Some("1699999999.000000"));
+        first.taken();
+        assert_eq!(
+            look(now)[first.chat()].marks.newest(),
+            Some(first.ts.as_str())
+        );
+        let boundary = now + HORIZON;
+        assert_eq!(
+            look(boundary)[first.chat()].marks.newest(),
+            Some("1699999999.999999")
+        );
+        second.taken();
+        last.taken();
+        let settled = look(boundary);
+        assert!(!settled[first.chat()].waiting);
+        assert_eq!(settled[first.chat()].marks.newest(), Some(last.ts.as_str()));
+        assert!(look(boundary + Duration::from_micros(1)).is_empty());
+    }
+
+    #[test]
     fn taking_a_newer_line_leaves_the_mark_behind_the_older_waiter() {
         const OLDER: &str = "1700000000.000001";
         const NEWER: &str = "1700000000.000002";
@@ -741,8 +833,8 @@ mod tests {
         let newer = marks
             .slack_line("C0ROOM", SlackChannelKind::Channel, OLDER, NEWER)
             .unwrap();
-        older.arrive(true);
         newer.arrive(true);
+        older.arrive(true);
         newer.taken();
         assert_eq!(
             marks.snapshot_for_look("T0TEAM", opened)[older.chat()]
@@ -750,7 +842,13 @@ mod tests {
                 .newest(),
             Some("1700000000.000000")
         );
+        assert!(marks.covered("C0ROOM", OLDER, NEWER));
+        let mut expired = marks.state.lock().saved.clone();
+        expire(&mut expired, opened.0 + HORIZON);
+        assert!(expired["C0ROOM"].slack_waiting.is_empty());
+        assert_eq!(expired["C0ROOM"].newest(), Some(NEWER));
         older.taken();
+        assert!(marks.state.lock().saved["C0ROOM"].slack_waiting.is_empty());
         assert_eq!(
             marks.snapshot_for_look("T0TEAM", opened)[older.chat()]
                 .marks
