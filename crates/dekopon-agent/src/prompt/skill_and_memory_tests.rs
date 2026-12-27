@@ -182,7 +182,7 @@ impl crate::memory_tools::MemoryTools for LocalMemory {
         id: crate::memory_tools::Target,
         representation: &str,
         range: Option<(u64, u64)>,
-    ) -> Result<String, MemoryRefusal> {
+    ) -> Result<crate::memory_tools::MemoryRead, MemoryRefusal> {
         if range == Some((5, 2)) {
             return Err(MemoryRefusal::Range { len: 8 });
         }
@@ -190,7 +190,7 @@ impl crate::memory_tools::MemoryTools for LocalMemory {
             (id, representation, range),
             (self.0, "summary", Some((0, 4)))
         );
-        Ok("text".into())
+        Ok(crate::memory_tools::MemoryRead::Replay("text".into()))
     }
     fn set_pin(
         &self,

@@ -1023,7 +1023,8 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
                 | Field::RejectedTool
                 | Field::Step => false,
             };
-            if !selected || left == 0 {
+            // Generated prose cannot carry the gateway's attribution for an unregistered speaker.
+            if !selected || left == 0 || span.quote_bytes.is_some() {
                 continue;
             }
             let offset = head

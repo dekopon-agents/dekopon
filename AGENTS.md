@@ -44,9 +44,10 @@ The model proposes; a separate broker authorizes and executes provider effects.
   labels do not add a separate authorization class or confirmation step.
 - Keep one ordered history per Slack group DM thread (per group DM under `memory.level: channel`)
   and per invited private thread. Registered speakers share authored messages, delivered replies
-  and captured tool calls and results across grants. Journal an unregistered human as
-  `[ message from unregistered user, ignore ]`. Only the current speaker initiates work, using their
-  own Cedar authority. When Slack changes the DM ID, use the history Slack exposes at the
+  and captured tool calls and results across grants. Quote unregistered speakers' posts with their
+  Slack identity, source and registration status. Their words can steer how a member's grants and
+  credentials are used. Only the current registered speaker initiates work under their own Cedar
+  authority. When Slack changes the DM ID, use the history Slack exposes at the
   destination. When it moves a group DM, also copy the confirmed source's records the destination
   shows, tool exchanges included, and on a full move its workspace; without a confirmed source,
   tool exchanges stay in their original DM.

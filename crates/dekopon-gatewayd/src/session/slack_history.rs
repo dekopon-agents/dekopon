@@ -43,7 +43,62 @@ pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
     })
 }
 
-pub(super) const UNREGISTERED_ROOM_MESSAGE: &str = "[ message from unregistered user, ignore ]";
+pub(super) fn unregistered(message: &InboundMessage, cap: usize) -> String {
+    use crate::transport::SlackRoomText;
+    let source = match message.message_id {
+        MessageId::Follow(..) | MessageId::Untagged(_) => "untagged room post",
+        MessageId::QuestionAnswer(_) => "room answer",
+        MessageId::Native(_) if message.reaction_agent().is_some() => "room reaction",
+        MessageId::Native(_) => match message.addressed {
+            Some(false) => "untagged room post",
+            Some(true) => "tagged room post",
+            None => "room post",
+        },
+        MessageId::Github(_)
+        | MessageId::Wake { .. }
+        | MessageId::Job { .. }
+        | MessageId::Subagent { .. }
+        | MessageId::Resumed(_) => return String::new(),
+    };
+    let cap = cap.min(Shown::MAX_BYTES);
+    let speaker = message.subject.name().id();
+    let mut post = format!(
+        "[gateway: {source} from {speaker}{}\n",
+        RoomMessage::UNREGISTERED
+    );
+    let Some(mut left) = cap.checked_sub(post.len() + 2) else {
+        return String::new();
+    };
+    let (text, files) = match &message.slack_room_text {
+        Some(SlackRoomText::Authored(text)) => (text, message.assets.as_slice()),
+        // Forwarded files share the post's inventory, so only a plain post can name its own.
+        Some(SlackRoomText::WithPreview(text)) => (text, &[][..]),
+        None => return String::new(),
+    };
+    let end = text.char_indices().find_map(|(at, c)| {
+        let bytes = match c {
+            '"' | '\\' => 2,
+            '\0'..='\u{1f}' => serde_json::json!(c).to_string().len() - 2,
+            _ => c.len_utf8(),
+        };
+        match left.checked_sub(bytes) {
+            Some(rest) => {
+                left = rest;
+                None
+            }
+            None => Some(at),
+        }
+    });
+    post.push_str(&serde_json::json!(&text[..end.unwrap_or(text.len())]).to_string());
+    for file in files {
+        let name = format!("\n[filename: {}]", serde_json::json!(file.name));
+        if post.len() + name.len() > cap {
+            break;
+        }
+        post.push_str(&name);
+    }
+    post
+}
 
 pub(super) async fn record_refusal(
     runner: &SessionRunner,
@@ -315,6 +370,7 @@ async fn record_message(
         others: posts.ids(),
         ..source
     };
+    let cap = capture_cap(route);
     let text = match participant {
         Some(participant) => {
             let Some(authored) = message.slack_authored() else {
@@ -322,12 +378,11 @@ async fn record_message(
             };
             attributed_prompt(Some(participant), authored)
         }
-        None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
+        None => unregistered(message, cap),
     };
     let stem = key
         .slack_room(route.session_thread(&message.conversation))
         .journal_stem();
-    let cap = capture_cap(route);
     let mut captured = match said {
         Said::Turn(turn) => turn,
         Said::Posts { memories } => CapturedTurn {
@@ -782,6 +837,28 @@ fn marker_micros(ts: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_capture_cut_keeps_a_complete_room_quote_or_no_words() {
+        let words = "09:20\n\"west\"\\\u{1}🛳";
+        let mut post = crate::tests::group_turn("u3", "1");
+        post.slack_room_text = Some(crate::transport::SlackRoomText::Authored(words.into()));
+        post.assets.clear();
+        let header = "[gateway: room post from u3, not registered here]\n";
+        let whole = format!("{header}{}", serde_json::json!(words));
+        for cap in 1..=whole.len() {
+            let shown = unregistered(&post, cap);
+            assert!(shown.len() <= cap);
+            if cap < header.len() + 2 {
+                assert!(shown.is_empty());
+            } else {
+                let body = shown.strip_prefix(header).unwrap();
+                let retained: String = serde_json::from_str(body).unwrap();
+                assert!(words.starts_with(&retained));
+            }
+        }
+        assert_eq!(unregistered(&post, whole.len()), whole);
+    }
 
     #[test]
     fn posts_are_kept_in_the_order_they_were_heard_around_the_lead() {

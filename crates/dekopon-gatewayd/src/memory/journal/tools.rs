@@ -6,13 +6,13 @@ use std::{
 };
 
 use dekopon_agent::memory_tools::{
-    AttachmentTargets, Forgetting, Forgotten, MemoryRefusal, MemoryTools, Rung, Target,
+    AttachmentTargets, Forgetting, Forgotten, MemoryRead, MemoryRefusal, MemoryTools, Rung, Target,
 };
 use dekopon_concurrency::Mutex;
 
 use super::{
     Journal, JournalError, millis,
-    records::{Audience, Head, record_text, visit_text},
+    records::{Audience, Head, Quotes, TextSink, record_text, visit_text},
 };
 use crate::asset::MemoryAssets;
 use crate::memory::engine::Sender;
@@ -194,7 +194,7 @@ impl<'a> JournalMemoryTools<'a> {
             return Ok(true);
         }
         let mut search = Search::new(terms);
-        visit_text(file, head, &mut |bytes| search.push(bytes))?;
+        visit_text(file, head, &mut search)?;
         Ok(search.found)
     }
 }
@@ -228,8 +228,10 @@ impl<'a> Search<'a> {
             found: false,
         }
     }
+}
 
-    pub(super) fn push(&mut self, bytes: &[u8]) {
+impl TextSink for Search<'_> {
+    fn push(&mut self, bytes: &[u8]) {
         if self.found {
             return;
         }
@@ -478,7 +480,7 @@ impl MemoryTools for JournalMemoryTools<'_> {
         target: Target,
         representation_id: &str,
         range: Option<(u64, u64)>,
-    ) -> Result<String, MemoryRefusal> {
+    ) -> Result<MemoryRead, MemoryRefusal> {
         let located = self.lookup(target)?;
         let representation = self.rung(&located, representation_id, Purpose::Read)?;
         let text = match representation {
@@ -487,12 +489,13 @@ impl MemoryTools for JournalMemoryTools<'_> {
                     .map_err(storage)?
                     .total;
                 let (start, end) = window(total, range)?;
-                return utf8(
-                    record_text(&located.file, &located.head, Some((start, end)))
-                        .map_err(storage)?
-                        .selected,
-                    total,
-                );
+                let read = record_text(&located.file, &located.head, Some((start, end)))
+                    .map_err(storage)?;
+                return match read.quotes {
+                    Quotes::None => utf8(read.selected, total).map(MemoryRead::Replay),
+                    Quotes::Whole => utf8(read.selected, total).map(MemoryRead::Quoted),
+                    Quotes::Split { start, end } => Err(MemoryRefusal::SplitQuote { start, end }),
+                };
             }
             Representation::Summary { text, .. } => text.to_owned(),
             Representation::Metadata => match located.asset() {
@@ -503,7 +506,7 @@ impl MemoryTools for JournalMemoryTools<'_> {
         let total = text.len() as u64;
         let (start, end) = window(total, range)?;
         text.get(start as usize..end as usize)
-            .map(str::to_owned)
+            .map(|text| MemoryRead::Replay(text.to_owned()))
             .ok_or(MemoryRefusal::Range { len: total })
     }
 
