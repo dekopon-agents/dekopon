@@ -269,7 +269,7 @@ async fn slack_tells_the_next_turn_what_became_of_an_answer_it_could_not_confirm
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn five_agent_posts_land_in_order_and_only_the_delayed_post_reports_the_wait() {
     use super::slack_removals::{Reply, ScriptedSlack};
 
@@ -282,11 +282,10 @@ async fn five_agent_posts_land_in_order_and_only_the_delayed_post_reports_the_wa
         _ => Reply::Taken,
     });
     let texts = ["one", "two", "three", "four", "five"];
-    let tool = reply_attachments::act(
+    let tool = slack_pauses::delayed_posts(
         &slack(&api.base).driver(),
-        owned_slack_message("Count to five", false),
+        "Count to five",
         &texts.map(|text| ("post", json!({"text": text}))),
-        InvocationOutcome::Succeeded,
     )
     .await;
 
