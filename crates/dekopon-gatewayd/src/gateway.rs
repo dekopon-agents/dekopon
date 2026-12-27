@@ -57,8 +57,16 @@ pub(crate) struct Gateway {
     store_fatal: Option<crate::store::FatalWatch>,
     replay: Option<wake::Replay>,
     cut: session::CutTurns,
+    recovering: BTreeMap<String, BTreeMap<String, DiscordRecovery>>,
     calls: Option<Arc<LiveCalls>>,
     quiet: Option<quiet::QuietWatch>,
+}
+
+// Each in-flight ticket keeps its store row pending until this chat can admit the continuation first.
+struct DiscordRecovery {
+    line: Arc<transport::marks::Line>,
+    wakes: Vec<wake::Delivery>,
+    jobs: Vec<wake::JobNotice>,
 }
 
 struct Stopped {
@@ -546,6 +554,7 @@ impl Gateway {
             store_fatal: None,
             replay: None,
             cut: session::CutTurns::default(),
+            recovering: BTreeMap::new(),
             calls: None,
             quiet: None,
         }
@@ -778,9 +787,18 @@ impl Gateway {
                     .get(&message.transport)
                     .and_then(|driver| driver.catchup_marks())
             {
-                message
-                    .tracking
-                    .mark_line(marks.discord_line(&message.conversation, id));
+                let line = marks.discord_line(&message.conversation, id);
+                message.tracking.mark_line(Arc::clone(&line));
+                let channel = message.conversation.api_channel(ChatTransportKind::Discord);
+                self.recovering
+                    .entry(message.transport.clone())
+                    .or_default()
+                    .entry(channel.to_owned())
+                    .or_insert_with(|| DiscordRecovery {
+                        line,
+                        wakes: Vec::new(),
+                        jobs: Vec::new(),
+                    });
                 discord
                     .entry(message.transport.clone())
                     .or_default()
@@ -903,7 +921,9 @@ impl Gateway {
                             // READY establishes which chats the session gate must hold for history.
                             if let Some(turns) = discord.remove(&name) {
                                 for (message, ticket) in turns {
+                                    let channel = message.conversation.api_channel(ChatTransportKind::Discord).to_owned();
                                     self.start_notice(&mut sessions, message, ticket);
+                                    self.release_deliveries(&mut sessions, &name, &channel);
                                 }
                             }
                             Arc::make_mut(&mut self.identities).insert(name, identity);
@@ -917,6 +937,7 @@ impl Gateway {
                         TransportEvent::Catchup { transport, chat, opened, lines } => {
                             self.dispatch_catchup(&mut sessions, &chat, lines);
                             self.open_caught_up_chat(&mut sessions, &transport, &chat, opened);
+                            self.release_deliveries(&mut sessions, &transport, &chat.channel);
                         }
                         TransportEvent::LateForward(late) => {
                             if let Err(late) = self.runner.gate.enrich(late) {
@@ -1945,7 +1966,40 @@ impl Gateway {
         }
     }
 
-    fn start_wake(&self, sessions: &mut JoinSet<()>, delivery: wake::Delivery) {
+    fn recovering_chat(&mut self, anchor: &wake::Anchor) -> Option<&mut DiscordRecovery> {
+        let chats = self.recovering.get_mut(anchor.transport().as_str())?;
+        let channel = anchor
+            .conversation()
+            .api_channel(ChatTransportKind::Discord);
+        chats.get_mut(channel)
+    }
+
+    fn release_deliveries(&mut self, sessions: &mut JoinSet<()>, transport: &str, channel: &str) {
+        let Some(chats) = self.recovering.get_mut(transport) else {
+            return;
+        };
+        if chats
+            .get(channel)
+            .is_some_and(|chat| chat.line.waits_for_catchup())
+        {
+            return;
+        }
+        let Some(recovery) = chats.remove(channel) else {
+            return;
+        };
+        for delivery in recovery.wakes {
+            self.start_wake(sessions, delivery);
+        }
+        for notice in recovery.jobs {
+            self.start_job_notice(sessions, notice);
+        }
+    }
+
+    fn start_wake(&mut self, sessions: &mut JoinSet<()>, delivery: wake::Delivery) {
+        if let Some(chat) = self.recovering_chat(delivery.fired.anchor()) {
+            chat.wakes.push(delivery);
+            return;
+        }
         let wake::Delivery { mut fired, ticket } = delivery;
         let id = fired.id();
         let generation = self.active.load();
@@ -1987,7 +2041,15 @@ impl Gateway {
         );
     }
 
-    fn start_job_notice(&self, sessions: &mut JoinSet<()>, notice: wake::JobNotice) {
+    fn start_job_notice(&mut self, sessions: &mut JoinSet<()>, notice: wake::JobNotice) {
+        if let Some(chat) = notice
+            .report
+            .anchor()
+            .and_then(|anchor| self.recovering_chat(anchor))
+        {
+            chat.jobs.push(notice);
+            return;
+        }
         let wake::JobNotice {
             report,
             due,
