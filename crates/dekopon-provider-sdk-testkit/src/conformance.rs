@@ -91,6 +91,7 @@ fn decoded_imports(bytes: &[u8]) -> Result<BTreeSet<String>, ConformanceError> {
     Ok(imports)
 }
 
+const NAMED_SEND: &str = "dekopon:asset-send/named@0.1.0";
 const ASSET_IMPORT: &str = "dekopon:asset/asset@0.1.0";
 
 fn declared_imports(set: ImportSet) -> BTreeSet<String> {
@@ -127,6 +128,9 @@ fn check_imports(declared: ImportSet, component: BTreeSet<String>) -> Result<(),
             required.remove("dekopon:http/client@1.1.0");
             required.insert(ASSET_IMPORT.to_owned());
         }
+    }
+    if declared.contains(ImportSet::ASSETS) && component.contains(ASSET_IMPORT) {
+        allowed.insert(NAMED_SEND.to_owned());
     }
     if required.is_subset(&component) && component.is_subset(&allowed) {
         Ok(())
@@ -249,6 +253,16 @@ mod tests {
 
     const HTTP: &str = "dekopon:http/client@1.1.0";
     const STDIO: &str = "dekopon:stdio/streams@0.1.0";
+
+    #[test]
+    fn assets_allow_either_send_import_with_the_original_handle() {
+        let assets = <provider::Assets as provider::Needs>::IMPORTS;
+        check_imports(assets, imports(&[STDIO, ASSET_IMPORT])).unwrap();
+        check_imports(assets, imports(&[STDIO, ASSET_IMPORT, NAMED_SEND])).unwrap();
+        assert!(check_imports(assets, imports(&[STDIO, NAMED_SEND])).is_err());
+        let http = <provider::Http as provider::Needs>::IMPORTS;
+        assert!(check_imports(http, imports(&[STDIO, HTTP, NAMED_SEND])).is_err());
+    }
 
     #[test]
     fn http_need_conforms_without_the_asset_import_stream_would_add() {

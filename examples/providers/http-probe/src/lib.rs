@@ -26,6 +26,7 @@ struct Command {
 enum Action {
     AssetSend {
         reference: String,
+        name: Option<String>,
     },
     /// Fetch one broker-authorized URI
     Fetch(FetchArgs),
@@ -94,6 +95,8 @@ struct FetchInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     reference: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     references: Option<Vec<String>>,
     #[serde(rename = "catch_stream_error", skip_serializing_if = "Option::is_none")]
     catch_stream_error: Option<bool>,
@@ -120,6 +123,8 @@ struct PurgeInput {
     asset_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bytes: Option<u64>,
 }
@@ -193,10 +198,11 @@ impl Provider for HttpProbe {
     type Capabilities = (Fetch, ConditionalWrite, Purge);
     fn propose(args: Command, _: bool) -> Result<Proposal<Self>, Usage> {
         match args.action {
-            Action::AssetSend { reference } => Ok(Proposal::to::<Purge>(PurgeInput {
+            Action::AssetSend { reference, name } => Ok(Proposal::to::<Purge>(PurgeInput {
                 uri: None,
                 asset_mode: Some("send".to_owned()),
                 reference: Some(reference),
+                name,
                 bytes: None,
             })),
             Action::Fetch(fetch) => {
@@ -221,6 +227,7 @@ impl Provider for HttpProbe {
                     bytes: None,
                     after_write_error: None,
                     reference: None,
+                    name: None,
                     references: None,
                     catch_stream_error: None,
                 };
@@ -254,6 +261,7 @@ impl Provider for HttpProbe {
                 uri: Some(uri.uri),
                 asset_mode: None,
                 reference: None,
+                name: None,
                 bytes: None,
             })),
         }
@@ -385,6 +393,7 @@ impl Capability for Purge {
                     bytes: input.bytes,
                     after_write_error: None,
                     reference: input.reference,
+                    name: input.name,
                     references: None,
                     catch_stream_error: None,
                 };
@@ -429,7 +438,11 @@ fn asset_probe(
         let handle = assets
             .open(input.reference.as_deref().unwrap())
             .map_err(asset_failed)?;
-        assets.send(&handle).map_err(asset_failed)?;
+        match &input.name {
+            Some(name) => assets.send_as(&handle, name),
+            None => assets.send(&handle),
+        }
+        .map_err(asset_failed)?;
         return Ok(json!({"sent":true}));
     }
     if mode == "budget-write" {
