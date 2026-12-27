@@ -7,18 +7,21 @@ use dekopon_core::{InvocationId, PrincipalId};
 use dekopon_process::{JobId, SubagentId, TreeContext};
 
 use crate::{
+    children::Failures,
     config::ModelConfig,
     progress::Tally,
     routes::{BoundRoute, RoutingTable},
 };
 
 pub(crate) struct LiveCalls {
+    pub(crate) retained: Arc<std::sync::atomic::AtomicUsize>,
     calls: Mutex<HashMap<InvocationId, Vec<Arc<ParentCall>>>>,
 }
 
 impl Default for LiveCalls {
     fn default() -> Self {
         Self {
+            retained: Arc::default(),
             calls: Mutex::new("calls.live", HashMap::new()),
         }
     }
@@ -76,6 +79,7 @@ impl Caller {
 
 #[derive(Clone)]
 pub(crate) struct Origin {
+    pub(crate) failures: Arc<Failures>,
     pub(crate) caller: Caller,
     pub(crate) identifiers: IdSequence,
     pub(crate) route: BoundRoute,
@@ -100,7 +104,7 @@ impl ParentCall {
             subject,
             agent,
             transport,
-            transport_kind: _,
+            transport_kind,
             conversation,
             invocation: _,
             provider: _,
@@ -110,7 +114,9 @@ impl ParentCall {
                 claim.subjects.name() == subject
                     && &claim.agent == agent
                     && claim.scope.as_ref().is_some_and(|chat| {
-                        &chat.transport == transport && &chat.conversation == conversation
+                        &chat.transport == transport
+                            && &chat.kind == transport_kind
+                            && &chat.conversation == conversation
                     })
             })
     }
@@ -193,6 +199,7 @@ impl Drop for Registered {
 
 #[derive(Clone)]
 pub(crate) struct TurnCalls {
+    pub(crate) failures: Arc<Failures>,
     live: Arc<LiveCalls>,
     routes: Arc<RoutingTable>,
     running: Running,
@@ -205,6 +212,7 @@ impl TurnCalls {
         Self {
             live,
             routes,
+            failures: Arc::default(),
             running: Running::Configured,
             caller: Caller::Turn,
             tally: Arc::default(),
@@ -230,6 +238,7 @@ impl TurnCalls {
 
     pub(crate) fn freeze_for_job(&mut self, id: JobId) {
         self.caller = Caller::Job(id);
+        self.failures = Arc::default();
         if let Running::Turn(current) = &self.running {
             let model = Arc::clone(&current.borrow());
             self.running = Running::Selected(model);
@@ -247,6 +256,7 @@ impl TurnCalls {
             running: self.running.clone(),
             origin: Arc::new(Origin {
                 caller: self.caller,
+                failures: Arc::clone(&self.failures),
                 identifiers: identifiers.clone(),
                 route: route.clone(),
                 routes: Arc::clone(&self.routes),

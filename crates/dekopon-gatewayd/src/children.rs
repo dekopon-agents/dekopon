@@ -72,15 +72,30 @@ fn requested_effort<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Debug)]
 pub(crate) enum ChildRefusal {
+    Unavailable,
+    AccessChanged,
     UnknownModel,
     UnbudgetedModel,
     Busy,
     OverBudget(Refusal),
     Deadline(Duration),
     Cancelled,
-    FailedAtEffort { effort: Effort, words: RemoteText },
+    Model {
+        pickup: Option<Result<HelperId, Unavailable>>,
+        failure: ModelFailure,
+    },
     Failed(String),
 }
+
+#[derive(Debug)]
+pub(crate) enum ModelFailure {
+    AtEffort { effort: Effort, words: RemoteText },
+    Other(String),
+}
+
+mod pickup;
+use pickup::Saved;
+pub(crate) use pickup::{Assignment, Failures, HelperId, Unavailable};
 
 mod subagent;
 pub(crate) use subagent::{Refused, Subagent};
@@ -130,7 +145,7 @@ impl Children {
         &self,
         parent: Arc<ParentCall>,
         model: &str,
-        task: Task,
+        task: Assignment,
     ) -> Result<String, ChildRefusal> {
         let config = parent
             .origin
@@ -179,7 +194,7 @@ impl Children {
         &self,
         parent: &ParentCall,
         config: Arc<ModelConfig>,
-        task: Task,
+        task: Assignment,
         ticket: Ticket,
         running: &subagent::Running,
     ) -> Result<String, ChildRefusal> {
@@ -203,6 +218,7 @@ impl Children {
                 Arc::clone(&self.calls),
                 Arc::new(Origin {
                     caller,
+                    failures: Arc::default(),
                     tally: Arc::clone(&helper.tally),
                     ..(*parent.origin).clone()
                 }),
@@ -235,10 +251,7 @@ impl Children {
         let skills = Arc::clone(&route.skills);
         let agent = route.agent.clone();
         // The child's model call names the parent's conversation, so the thread's cost includes it.
-        let mut options = CompletionOptions::default()
-            .with_live_text(LiveText::Hidden)
-            .with_effort(task.effort)
-            .with_prompt_cache_key(crate::cache_key::for_subagent().map_err(failed)?);
+        let mut options = CompletionOptions::default().with_live_text(LiveText::Hidden);
         if let Some(chat) = parent.claim.as_ref().and_then(|claim| claim.scope.as_ref()) {
             options = options.with_session(agent.clone(), session_conversation(&chat.conversation));
         }
@@ -255,7 +268,9 @@ impl Children {
         };
         let jobs = Arc::clone(&self.jobs);
         let child = Arc::clone(&running.child);
-        let (answer, upstream) = ticket
+        let failures = Arc::clone(&parent.origin.failures);
+        let retained = Arc::clone(&self.calls.retained);
+        let result = ticket
             .spawn(Work::Turn, move || {
                 // A stopped helper's last call reports after its caller has given up, so its thread holds this.
                 let _helper = helper;
@@ -272,19 +287,36 @@ impl Children {
                     );
                     let upstream = model.model_key().upstream().to_owned();
                     let answers = jobs.attach(caller, &child, &may_ask);
-                    let prompt = prompt(task, answers);
-                    let inputs = SessionInputs::new(&prompt, limits)
+                    let mut attempt =
+                        task.open(config.name(), &runtime.invoker, answers, &failures)?;
+                    let options = options
+                        .with_effort(attempt.spawn.effort)
+                        .with_prompt_cache_key(&attempt.spawn.cache_key);
+                    let inputs = SessionInputs::new(&attempt.prompt, limits)
                         .with_system(instructions.as_deref())
                         .with_skills(&skills)
                         .with_steering(child.as_ref())
                         .with_observer(jobs.steps(caller))
                         .with_cancellation(child.as_ref())
                         .with_options(&options);
+                    let inputs = if caller.job().is_none() {
+                        inputs
+                            .with_checkpoint(&mut attempt.checkpoint)
+                            .with_receipt(attempt.receipt)
+                    } else {
+                        inputs
+                    };
                     let (outcome, _captured) =
                         run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
-                    outcome
-                        .map(|outcome| (reported(outcome), upstream))
-                        .map_err(|error| refusal(error, options.effort))
+                    let history = attempt.checkpoint.map(|request| {
+                        Saved::new(&runtime.invoker, &retained, attempt.spawn, request)
+                    });
+                    Ok::<_, ChildRefusal>(Finished {
+                        outcome,
+                        upstream,
+                        effort: options.effort,
+                        history,
+                    })
                 })
             })
             .map_err(|error| {
@@ -296,18 +328,35 @@ impl Children {
             .await
             .map_err(|_closed| ChildRefusal::Failed("the child's thread ended".to_owned()))?
             .map_err(failed)??;
+        let outcome = result.outcome.map_err(|error| {
+            let pickup = result
+                .history
+                .map(|history| history.map(|saved| parent.origin.failures.keep(saved)));
+            refusal(error, result.effort, pickup)
+        })?;
         if let Some(progress) = &parent.origin.progress {
-            progress.child_answered(&upstream);
+            progress.child_answered(&result.upstream);
         }
-        Ok(answer)
+        Ok(reported(outcome))
     }
+}
+
+struct Finished {
+    outcome: Result<PromptOutcome, PromptError>,
+    upstream: String,
+    effort: Option<Effort>,
+    history: Option<Result<Box<Saved>, Unavailable>>,
 }
 
 fn failed(error: impl std::fmt::Display) -> ChildRefusal {
     ChildRefusal::Failed(error.to_string())
 }
 
-fn refusal(error: PromptError, requested: Option<Effort>) -> ChildRefusal {
+fn refusal(
+    error: PromptError,
+    requested: Option<Effort>,
+    pickup: Option<Result<HelperId, Unavailable>>,
+) -> ChildRefusal {
     if let PromptError::Model(InferenceError::OverBudget(refusal))
     | PromptError::OutOfTokens(refusal) = error
     {
@@ -327,7 +376,15 @@ fn refusal(error: PromptError, requested: Option<Effort>) -> ChildRefusal {
             ..
         })) = error
     {
-        ChildRefusal::FailedAtEffort { effort, words }
+        ChildRefusal::Model {
+            pickup,
+            failure: ModelFailure::AtEffort { effort, words },
+        }
+    } else if let PromptError::Model(error) = error {
+        ChildRefusal::Model {
+            pickup,
+            failure: ModelFailure::Other(error.to_string()),
+        }
     } else {
         failed(error)
     }
@@ -525,7 +582,9 @@ pub(crate) mod tests {
                     }],
                     usage,
                 ))
-            } else if prompt.contains("[fail]") {
+            } else if prompt.contains("[fail]")
+                && !prompt.contains("[message from your parent agent]")
+            {
                 Err(InferenceError::DeadlineExceeded)
             } else if prompt.contains("[big]") {
                 Ok(AssistantTurn::new(
@@ -575,8 +634,8 @@ pub(crate) mod tests {
                     Vec::new(),
                     usage,
                 ))
-            } else if prompt.contains("[wait]")
-                && !prompt.contains("[message from your parent agent]")
+            } else if prompt.contains("[wait on pickup]")
+                || prompt.contains("[wait]") && !prompt.contains("[message from your parent agent]")
             {
                 self.script.entered.notify_one();
                 let mut cancel = self.cancel.clone();
@@ -606,8 +665,10 @@ pub(crate) mod tests {
 
     pub(crate) struct Broker {
         pub(crate) socket: PathBuf,
-        requests: Arc<Mutex<Vec<RequestEnvelope>>>,
-        workspace: Arc<AtomicBool>,
+        pub(crate) requests: Arc<Mutex<Vec<RequestEnvelope>>>,
+        pub(crate) workspace: Arc<AtomicBool>,
+        pub(crate) deny_spawn: Arc<AtomicBool>,
+        pub(crate) comments: Arc<Mutex<Vec<String>>>,
         pub(crate) messaging: Arc<AtomicBool>,
         held: Arc<Notify>,
         pub(crate) closed: Arc<AtomicBool>,
@@ -628,9 +689,13 @@ pub(crate) mod tests {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let held = Arc::new(Notify::new());
             let closed = Arc::new(AtomicBool::new(false));
+            let comments = Arc::new(Mutex::new(Vec::new()));
+            let deny_spawn = Arc::new(AtomicBool::new(false));
             let workspace = Arc::new(AtomicBool::new(false));
             let messaging = Arc::new(AtomicBool::new(false));
             let server = tokio::spawn({
+                let comments = Arc::clone(&comments);
+                let deny_spawn = Arc::clone(&deny_spawn);
                 let workspace = Arc::clone(&workspace);
                 let messaging = Arc::clone(&messaging);
                 let requests = Arc::clone(&requests);
@@ -641,6 +706,8 @@ pub(crate) mod tests {
                         let requests = Arc::clone(&requests);
                         let held = Arc::clone(&held);
                         let closed = Arc::clone(&closed);
+                        let comments = Arc::clone(&comments);
+                        let passes = !deny_spawn.load(Ordering::Acquire);
                         let workspace = workspace.load(Ordering::Acquire);
                         let messaging = messaging.load(Ordering::Acquire);
                         tokio::spawn(async move {
@@ -659,12 +726,18 @@ pub(crate) mod tests {
                             } else {
                                 None
                             };
+                            let command = if let BrokerRequest::Run { argv, .. } = &request.request
+                            {
+                                Some(argv.clone())
+                            } else {
+                                None
+                            };
                             requests.lock().push(request);
                             let response = if let Some(asked) = asked {
                                 ResponseEnvelope {
                                     api_version: ProtocolVersion::V1Alpha2,
                                     response: BrokerResponse::WouldPass {
-                                        passes: vec![true; asked],
+                                        passes: vec![passes; asked],
                                     },
                                 }
                             } else if !run {
@@ -690,6 +763,18 @@ pub(crate) mod tests {
                                 closed.store(true, Ordering::SeqCst);
                                 return;
                             } else {
+                                use dekopon_broker_protocol::Arg;
+                                let stdout = match command.as_deref() {
+                                    Some([Arg::Text(word)]) if word == "read" => "value-9572\n",
+                                    Some([Arg::Text(word), Arg::Text(text)])
+                                        if word == "create" =>
+                                    {
+                                        comments.lock().push(text.clone());
+                                        "comment 81\n"
+                                    }
+                                    Some([Arg::Text(word)]) if word == "disconnect" => return,
+                                    _ => "probed\n",
+                                };
                                 let left_work = ResponseEnvelope {
                                     api_version: ProtocolVersion::V1Alpha2,
                                     response: BrokerResponse::LeftWork {
@@ -709,7 +794,7 @@ pub(crate) mod tests {
                                     api_version: ProtocolVersion::V1Alpha2,
                                     response: BrokerResponse::Ran {
                                         outcome: RunOutcome::Rendered {
-                                            stdout: "probed\n".to_owned(),
+                                            stdout: stdout.to_owned(),
                                             stderr: String::new(),
                                             status: 0,
                                         },
@@ -725,6 +810,8 @@ pub(crate) mod tests {
             });
             Self {
                 socket,
+                deny_spawn,
+                comments,
                 workspace,
                 messaging,
                 requests,
@@ -870,12 +957,15 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn task(task: &str) -> Task {
-        Task {
-            task: task.to_owned(),
-            input: String::new(),
-            effort: None,
-        }
+    pub(crate) fn task(task: &str) -> Assignment {
+        Assignment::Start(
+            Task {
+                task: task.to_owned(),
+                input: String::new(),
+                effort: None,
+            },
+            json!({"task":task,"input":""}).to_string(),
+        )
     }
 
     pub(crate) struct Parent {
@@ -1010,6 +1100,7 @@ pub(crate) mod tests {
             let (caller, running) = attached(&self.children.jobs, call.origin.caller);
             let origin = Origin {
                 caller,
+                failures: Arc::default(),
                 ..(*call.origin).clone()
             };
             let identifiers = origin.identifiers.clone();
@@ -1037,7 +1128,11 @@ pub(crate) mod tests {
             }
         }
 
-        async fn writer(&self, timeout: Duration, task: Task) -> Result<String, ChildRefusal> {
+        async fn writer(
+            &self,
+            timeout: Duration,
+            task: Assignment,
+        ) -> Result<String, ChildRefusal> {
             let tree = self.tree(timeout);
             let parent = self.register(
                 &claim("writer", ChatTransportKind::Local, direct("second"), None),
@@ -1088,6 +1183,57 @@ pub(crate) mod tests {
         .is_ok()
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pickup_refuses_a_history_that_only_fits_if_the_assistant_is_truncated() {
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        let mut call = crate::tests::script_call("echo settled");
+        call.content = Some("x".repeat(4 * 1024 * 1024));
+        let model =
+            crate::tests::ModelScript::results([Ok(call), Err(InferenceError::DeadlineExceeded)]);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(model)));
+        let result = fixture
+            .writer(Duration::from_secs(60), task("review"))
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(ChildRefusal::Model {
+                    pickup: Some(Err(Unavailable::TooLarge)),
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pickup_refuses_a_lost_broker_reply_even_when_the_script_succeeds() {
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        let model = crate::tests::ModelScript::results([
+            Ok(crate::tests::script_call("probe disconnect; echo done")),
+            Err(InferenceError::DeadlineExceeded),
+        ]);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+        let result = fixture
+            .writer(Duration::from_secs(60), task("review"))
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(ChildRefusal::Model {
+                    pickup: Some(Err(Unavailable::Uncertain)),
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(crate::tests::tool_message(&model, 1).ends_with("done\n[exit code: 0]"));
+        assert_eq!(fixture.broker.runs().len(), 1);
+    }
+
     #[test]
     fn login_and_rate_limit_failures_keep_their_own_diagnostic_at_explicit_effort() {
         use dekopon_model::error::{AuthError, RateLimitError};
@@ -1101,8 +1247,8 @@ pub(crate) mod tests {
             InferenceError::Provider(ProviderFailure::new(503, "unavailable")),
         ] {
             let expected = error.to_string();
-            assert!(matches!(refusal(error.into(), Some(Effort::Max)),
-                ChildRefusal::Failed(line) if line == expected));
+            assert!(matches!(refusal(error.into(), Some(Effort::Max), None),
+                ChildRefusal::Model { failure: ModelFailure::Other(line), .. } if line == expected));
         }
     }
 
@@ -1269,7 +1415,7 @@ pub(crate) mod tests {
     fn a_child_whose_last_call_failed_ends_at_its_deadline() {
         let allowed = Duration::from_secs(265);
         assert!(matches!(
-            refusal(PromptError::OutOfTime { allowed }, Some(Effort::Max)),
+            refusal(PromptError::OutOfTime { allowed }, Some(Effort::Max), None),
             ChildRefusal::Deadline(after) if after == allowed
         ));
     }

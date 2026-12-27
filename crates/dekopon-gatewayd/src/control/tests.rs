@@ -1059,6 +1059,8 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
             .post(scope.clone(), "local-qwen", &body, &body)
             .await;
         assert_eq!(status, 502, "{line}");
+        assert!(line.len() <= 512);
+        let (_, line) = helper_failure(&line);
         if effort == "none" {
             assert_eq!(
                 line,
@@ -1073,12 +1075,11 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
             assert!(line.ends_with(&format!("…{advice}")));
         }
     }
+    let (status, line) = listener.spawn(scope, "local-qwen", "review").await;
+    assert_eq!(status, 502);
     assert_eq!(
-        listener.spawn(scope, "local-qwen", "review").await,
-        (
-            502,
-            "model request failed: HTTP 400: task too long".to_owned()
-        )
+        helper_failure(&line).1,
+        "model request failed: HTTP 400: task too long"
     );
     let expected = ["none", "max", "medium"];
     for level in expected {
@@ -2259,7 +2260,8 @@ async fn a_message_requires_its_own_signature_one_job_and_bounded_json_text() {
         assert_eq!(result.status().as_u16(), status);
     }
     for id in [
-        "00", "01", "%30", "%31", "+1", "invalid", "0.1", "1.", ".1", "1.0", "1.01", "1.1.1",
+        "s", "s0", "s01", "s+1", "s3.1", "00", "01", "%30", "%31", "+1", "invalid", "0.1", "1.",
+        ".1", "1.0", "1.01", "1.1.1",
     ] {
         assert_eq!(
             listener
@@ -2301,4 +2303,304 @@ async fn a_message_requires_its_own_signature_one_job_and_bounded_json_text() {
         "boolean"
     );
     assert!(post["responses"]["429"].is_object());
+}
+
+fn helper_failure(line: &str) -> (&str, &str) {
+    let (id, reason) = line.split_once(": ").unwrap();
+    assert!(id.strip_prefix('s').unwrap().parse::<u64>().unwrap() > 0);
+    (id, reason)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pickup_after_retries_keeps_the_exact_request_and_never_replays_commands() {
+    use crate::tests::failover::{answer_events, dropped_after, streamed};
+    use dekopon_broker_protocol::{Arg, BrokerRequest};
+    use dekopon_test_support::LoopbackServer;
+
+    let call = |index, id: &str, script: &str| {
+        json!({
+            "index":index, "id":id, "type":"function",
+            "function":{"name":"bash","arguments":json!({"command":script}).to_string()}
+        })
+    };
+    let calls = [
+        call(0, "read-7", "probe read"),
+        call(
+            1,
+            "post-8",
+            "probe create 'test comment'; echo issue >&2; false",
+        ),
+        call(
+            2,
+            "large-9",
+            r#"awk 'BEGIN { for (i=0; i<300; i++) printf "%01023d\n", i }'"#,
+        ),
+    ];
+    let delta = json!({"choices":[{"delta":{"content":"checking now", "tool_calls":calls}}]});
+    let dropped = dropped_after(&answer_events("discard this partial stream"));
+    let vendor = LoopbackServer::sequence([
+        streamed(&format!("data: {delta}\n\n")),
+        dropped.clone(),
+        dropped,
+        streamed(&answer_events("value-9572, comment 81")),
+    ]);
+    let fixture = crate::children::tests::Fixture::with_vendor(&vendor.url()).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let body = br#"{"task":"Review this","input":"piped lines","effort":"high"}"#;
+    let (status, line) = listener
+        .post(parent.scope.clone(), "local-qwen", body, body)
+        .await;
+    assert_eq!(status, 502, "{line}");
+    let (id, _) = helper_failure(&line);
+    assert!(!line.contains("value-9572") && !line.contains("discard this"));
+    assert_eq!(
+        listener
+            .message(&parent.scope, id, json!({"text":"Finish."}))
+            .await,
+        (200, "value-9572, comment 81".into())
+    );
+    let requests: Vec<serde_json::Value> = (0..4)
+        .map(|_| {
+            let wire = vendor.request_text();
+            serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap()
+        })
+        .collect();
+    vendor.join();
+    let mut expected = requests[1].clone();
+    assert_eq!(requests[2], expected);
+    assert_eq!(expected["reasoning_effort"], "high");
+    assert_eq!(expected["tools"], requests[0]["tools"]);
+    let messages = expected["messages"].as_array_mut().unwrap();
+    let opening = requests[0]["messages"].as_array().unwrap();
+    assert_eq!(&messages[..opening.len()], opening);
+    assert!(
+        opening.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("Review this\n\n[gateway: input]\npiped lines")
+    );
+    let tail = &messages[opening.len()..];
+    assert_eq!(tail.len(), 4);
+    assert_eq!(tail[0]["content"], "checking now");
+    for (i, mut call) in calls.into_iter().enumerate() {
+        call.as_object_mut().unwrap().remove("index");
+        assert_eq!(tail[0]["tool_calls"][i], call);
+        assert_eq!(tail[i + 1]["tool_call_id"], call["id"]);
+    }
+    assert_eq!(tail[1]["content"], "value-9572\n[exit code: 0]");
+    assert_eq!(tail[2]["content"], "comment 81\nissue\n[exit code: 1]");
+    let clipped = tail[3]["content"].as_str().unwrap();
+    assert!(
+        clipped.contains("[incomplete: ")
+            && clipped.contains("307,200 bytes, 300 lines")
+            && clipped.ends_with("[exit code: 0]"),
+        "{}",
+        &clipped[clipped.len().saturating_sub(400)..]
+    );
+    messages.push(json!({"role":"user","content":"[message from your parent agent]\nFinish."}));
+    assert_eq!(requests[3], expected);
+    assert_eq!(fixture.broker.comments.lock().as_slice(), ["test comment"]);
+    let observed = fixture.broker.requests.lock();
+    let mut commands = Vec::new();
+    let mut checks = Vec::new();
+    for envelope in observed.iter() {
+        match &envelope.request {
+            BrokerRequest::Run { word, argv, .. } => commands.push((word.as_str(), argv.clone())),
+            BrokerRequest::WouldPass {
+                question,
+                invocation,
+                ..
+            } => checks.push((question, invocation)),
+            BrokerRequest::Capabilities { .. } => {}
+            BrokerRequest::Invoke { .. }
+            | BrokerRequest::CarryWorkspace { .. }
+            | BrokerRequest::SpoolOutput { .. }
+            | BrokerRequest::UpcallResult { .. }
+            | BrokerRequest::ObserveGeneration
+            | BrokerRequest::ManageSpools { .. } => panic!("unexpected broker request"),
+        }
+    }
+    assert_eq!(
+        commands,
+        [
+            ("probe", vec![Arg::Text("read".into())]),
+            (
+                "probe",
+                vec![Arg::Text("create".into()), Arg::Text("test comment".into())]
+            )
+        ]
+    );
+    let [(question, invocation)] = checks.as_slice() else {
+        panic!("one authorization")
+    };
+    assert_eq!(*invocation, &parent.invocation);
+    assert_eq!(question.capability.as_str(), "gateway-control.agent.spawn");
+    assert_eq!(question.requests.len(), 1);
+    let request = &question.requests[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(
+        request.url,
+        format!("{}{SUBAGENTS_PATH}/local-qwen", listener.origin)
+    );
+    assert_eq!(request.body.as_bytes(), body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let root = fixture.register(&local_claim("writer"), &tree);
+    let nested = fixture.subagent_of(&root.scope);
+    for (parent, other) in [(&root, &nested), (&nested, &root)] {
+        let (status, line) = listener
+            .spawn(parent.scope.clone(), "local-qwen", "[fail]")
+            .await;
+        assert_eq!(status, 502);
+        let id = helper_failure(&line).0;
+        let send = |caller| listener.message(caller, id, json!({"text":"Finish."}));
+        let unknown = listener
+            .message(&parent.scope, "s7", json!({"text":"Finish."}))
+            .await;
+        assert_eq!(unknown.0, 404);
+        assert_eq!(send(&other.scope).await, unknown);
+        let foreign = Scope {
+            principal: "bob".parse().unwrap(),
+            ..parent.scope.clone()
+        };
+        assert_eq!(send(&foreign).await, unknown);
+        assert_eq!(
+            listener
+                .message(&parent.scope, id, json!({"text":"Finish.", "steer":true}))
+                .await
+                .0,
+            400
+        );
+        fixture.broker.deny_spawn.store(true, Ordering::Release);
+        assert_eq!(send(&parent.scope).await.0, 403);
+        fixture.broker.deny_spawn.store(false, Ordering::Release);
+        let (a, b) = tokio::join!(send(&parent.scope), send(&parent.scope));
+        let (winner, loser) = if a.0 == 200 { (a, b) } else { (b, a) };
+        assert_eq!(winner, (200, "child answer".into()));
+        assert_eq!(loser, unknown);
+        assert_eq!(send(&parent.scope).await, unknown);
+    }
+    assert_eq!(fixture.script.calls(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pickup_refuses_changed_tool_access_and_forgets_the_record_with_its_parent() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let fail = || listener.spawn(parent.scope.clone(), "local-qwen", "[fail]");
+    let send = |id| listener.message(&parent.scope, id, json!({"text":"Finish."}));
+    let (_, line) = fail().await;
+    fixture.broker.workspace.store(true, Ordering::Release);
+    assert_eq!(
+        send(helper_failure(&line).0).await,
+        (
+            403,
+            "the helper's access changed. Check its work before starting again".into()
+        )
+    );
+    let (_, forgotten) = fail().await;
+    fixture.call(&parent).origin.failures.clear();
+    assert_eq!(send(helper_failure(&forgotten).0).await.0, 404);
+    assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+    let (_, ended) = fail().await;
+    let scope = parent.scope.clone();
+    assert!(fixture.live.retained.load(Ordering::Relaxed) > 0);
+    drop(parent);
+    assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+    let id = helper_failure(&ended).0;
+    let later = fixture.register(&local_claim("writer"), &tree);
+    for caller in [&scope, &later.scope] {
+        assert_eq!(
+            listener
+                .message(caller, id, json!({"text":"Finish."}))
+                .await
+                .0,
+            404
+        );
+    }
+    assert_eq!(fixture.script.calls(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_cancels_a_pickup_and_prevents_another_one() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let (cancel, signal) = dekopon_process::CancelSignal::pair();
+    let tree = fixture
+        .tree(Duration::from_secs(60))
+        .with_cancel(vec![signal]);
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let fail = || listener.spawn(parent.scope.clone(), "local-qwen", "[fail]");
+    let (_, first) = fail().await;
+    let (_, second) = fail().await;
+    let send = |line| {
+        listener.message(
+            &parent.scope,
+            helper_failure(line).0,
+            json!({"text":"[wait on pickup]"}),
+        )
+    };
+    let stop = async {
+        fixture.script.entered().await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(send(&first), stop);
+    assert_eq!(result, (502, "cancelled".into()));
+    assert_eq!(send(&second).await.0, 404);
+    assert_eq!(fixture.script.calls(), 3);
+    drop(parent);
+    assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_gateway_leaves_the_helper_available_for_pickup() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let spawn = |task| listener.spawn(parent.scope.clone(), "local-qwen", task);
+    let (_, failure) = spawn("[fail]").await;
+    let id = helper_failure(&failure).0;
+    let send = || listener.message(&parent.scope, id, json!({"text":"Finish."}));
+    let busy = async {
+        fixture.script.entered().await;
+        let result = send().await;
+        fixture.script.release.notify_one();
+        result
+    };
+    let (other, refused) = tokio::join!(spawn("[pause]"), busy);
+    assert_eq!(other.0, 200);
+    assert_eq!(refused.0, 429);
+    assert_eq!(send().await, (200, "child answer".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_pickup_with_spawn_access_still_needs_the_message_grant() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let (_, failure) = listener
+        .spawn(parent.scope.clone(), "local-qwen", "[fail]")
+        .await;
+    let id = helper_failure(&failure).0;
+    let refused = listener
+        .message(&parent.scope, id, json!({"text":"Finish."}))
+        .await;
+    assert_eq!(refused.0, 403);
+    assert_eq!(fixture.script.calls(), 1);
 }
