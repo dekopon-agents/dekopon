@@ -756,6 +756,10 @@ pub(crate) mod in_place {
 }
 
 #[cfg(test)]
+#[path = "../tests/odd_text/mod.rs"]
+mod odd_text;
+
+#[cfg(test)]
 #[global_allocator]
 static ALLOCATOR: cap::Cap<std::alloc::System> = cap::Cap::new(std::alloc::System, usize::MAX);
 
