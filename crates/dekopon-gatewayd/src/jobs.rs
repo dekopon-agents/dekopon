@@ -1135,11 +1135,6 @@ impl Jobs {
                 in_scope && report.is_stopped_by(request)
             });
             stopped.extend(withdrawn.into_iter().filter_map(|report| {
-                if let JobReport::Finished(job) = &report {
-                    for file in job.files() {
-                        file.remove();
-                    }
-                }
                 Some(StoppedJob {
                     id: report.id(),
                     was_ending: false,

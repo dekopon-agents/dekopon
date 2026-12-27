@@ -1227,13 +1227,20 @@ impl WakeStore {
     }
 
     pub(crate) fn withdraw_jobs(&self, withdrawn: impl Fn(&JobReport) -> bool) -> Vec<JobReport> {
-        let state = self.state.lock();
-        let reports = state.jobs.iter().map(|job| &job.report);
-        reports
+        let reports: Vec<_> = self
+            .state
+            .lock()
+            .jobs
+            .iter()
+            .map(|job| &job.report)
             .filter(|report| !report.withdrawal().is_withdrawn() && withdrawn(report))
             .inspect(|report| report.withdrawal().withdraw())
             .cloned()
-            .collect()
+            .collect();
+        for file in reports.iter().flat_map(JobReport::files) {
+            file.remove();
+        }
+        reports
     }
 
     fn retire_jobs(

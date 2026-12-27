@@ -783,6 +783,200 @@ async fn a_finished_job_that_waited_behind_another_turn_starts_nothing_after_the
     assert_eq!(models.requests(), 4);
 }
 
+async fn report_runner(
+    config: &crate::ResolvedConfig,
+    routes: &RoutingTable,
+    broker: ResolvedBroker,
+    models: Arc<dyn ModelFactory>,
+) -> Arc<SessionRunner> {
+    let (store, _, restored) = crate::acquire_store(config, routes).await.unwrap();
+    let (offers, _) = crate::wake::WakeStore::restored(
+        store.as_ref(),
+        restored.wakes,
+        restored.reserved,
+        restored.jobs,
+        config.wakes.as_ref().unwrap().bounds,
+    );
+    let journal = &config.journal.as_ref().unwrap().dir;
+    let mut runner = Arc::into_inner(journaled_runner(broker, models, journal)).unwrap();
+    runner.follow = Some(Arc::new(FollowTable::restored(
+        store,
+        restored.follows,
+        SystemTime::now(),
+    )));
+    runner.running = crate::session::Folder::beside(&config.durable.as_ref().unwrap().path);
+    runner.jobs = Arc::new(
+        crate::jobs::Jobs::new(4, Arc::clone(&runner.thread_owner))
+            .with_folder(Arc::clone(&runner.running), offers.reserved_job_ids())
+            .with_ended_jobs(offers),
+    );
+    Arc::new(runner)
+}
+
+async fn restart_during_report(kind: ConversationKind, stopper: Option<&str>) {
+    let directory = temporary();
+    let dir = directory.path();
+    let private = kind == ConversationKind::Thread;
+    let route_kind = if private {
+        "channel"
+    } else {
+        "groupDirectMessage"
+    };
+    let (config, routes) = followed_config(dir, true, route_kind, "persistent").await;
+    let open = |broker, models| report_runner(&config, &routes, broker, models);
+    let serve = |runner: &Arc<SessionRunner>, driver: &Arc<RecordingDriver>| {
+        start_gateway(
+            Arc::clone(runner),
+            CurrentGeneration::boot(Arc::clone(&routes), Arc::new(vec!["stop".into()])),
+            None,
+            Arc::clone(driver) as Arc<dyn ChatDriver>,
+        )
+    };
+    let mut lead = native_message(BOB, FIRST, FIRST, "Run a job.");
+    lead.conversation.kind = kind;
+    lead.slack_room_text = Some(crate::transport::SlackRoomText::Authored(lead.text.clone()));
+    let route = &routes.routes()[0];
+    let key = route.follow_key(&lead.conversation);
+    let file = dir.join("state/running/job-1.jsonl");
+    let mut other = native_message(CAROL, SECOND, SECOND, "Separate job.");
+    other.conversation.kind = kind;
+    let owner = crate::jobs::JobOwner::of(&other);
+    {
+        let path = dir.join("first.sock");
+        let listener = listen(&path);
+        let model = InterruptibleModel::at_request(
+            [script_call("probe upper --text job &"), answer("Started.")],
+            3,
+        );
+        let running = open(served_by(path), Arc::new(Arc::clone(&model))).await;
+        let table = running.follow.as_ref().unwrap();
+        table
+            .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
+            .unwrap();
+        let id = invitation(table, &key);
+        let driver = Arc::new(RecordingDriver::default());
+        let (sender, task) = serve(&running, &driver);
+        send(&sender, untagged(lead.clone()));
+        for _ in 0..2 {
+            Exchange::accept(&listener)
+                .await
+                .answer(probes("bob"))
+                .await;
+        }
+        let job = Exchange::accept(&listener).await;
+        until("the starting turn answered", || {
+            driver.replies() == ["Started."]
+        })
+        .await;
+        job.answer_upper("job").await;
+        Exchange::accept(&listener)
+            .await
+            .answer(probes("bob"))
+            .await;
+        model.wait_until_entered().await;
+        let heard = model.prompt(2).pop().unwrap().1;
+        assert!(heard.contains("[gateway: job 1 finished"), "{heard}");
+        assert!(file.is_file());
+        if let Some(user) = stopper {
+            let separate = running
+                .jobs
+                .admit(
+                    (owner.clone(), other.received_at.into_std()),
+                    crate::wake::Anchor::for_job(&other, route).unwrap(),
+                    None,
+                    Arc::from("echo separate"),
+                    &running.shell_threads,
+                )
+                .unwrap();
+            drop(separate);
+            Exchange::accept(&listener)
+                .await
+                .answer(ResponseEnvelope::session_refused(
+                    &dekopon_broker_protocol::SessionRefusal::Other,
+                ))
+                .await;
+            until("the separate report awaits another offer", || {
+                running.offers().unwrap().next_at().is_some()
+            })
+            .await;
+            let stop = untagged(native_message(user, STOP, FIRST, "stop"));
+            if private {
+                sender
+                    .try_send(TransportEvent::FollowLeave {
+                        subject: Box::new(stop.subject),
+                        transport: TRANSPORT.to_owned(),
+                        conversation: lead.conversation,
+                        invitation: Some(id),
+                        received_at: stop.received_at,
+                        received: tracing::Span::none(),
+                    })
+                    .unwrap();
+            } else {
+                send(&sender, stop);
+            }
+            until_left(table, &key).await;
+            until("the stop interrupted the report", || {
+                model.interrupted.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            assert!(!file.try_exists().unwrap());
+        } else {
+            assert!(running.gate.stop_for_shutdown().is_empty());
+        }
+        finish_gateway(sender, task).await;
+        assert_eq!(model.interrupted.load(Ordering::SeqCst), 1);
+        assert_eq!(file.try_exists().unwrap(), stopper.is_none());
+    }
+
+    let expected = if stopper.is_some() { "carol" } else { "bob" };
+    let (broker, requests) = stub_broker(dir, vec![probes(expected), probes("bob")]).await;
+    let models = ModelScript::new([answer("Recovered."), answer("Unexpected.")]);
+    let running = open(broker, Arc::new(Arc::clone(&models))).await;
+    let driver = Arc::new(RecordingDriver::default());
+    let (sender, task) = serve(&running, &driver);
+    until("the outstanding report was answered", || {
+        !driver.replies().is_empty()
+    })
+    .await;
+    finish_gateway(sender, task).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(models.requests(), 1);
+    assert_eq!(driver.replies(), ["Recovered."]);
+    let heard = models.prompt(0).pop().unwrap().1;
+    assert_eq!(
+        heard.contains("job 1, ended before that"),
+        stopper.is_none(),
+        "{heard}"
+    );
+    if stopper.is_some() {
+        assert!(heard.contains("job 2, ended before that"), "{heard}");
+        assert!(matches!(
+            running.jobs.result(&owner, dekopon_process::JobId::new(2), None),
+            Ok(dekopon_shell::JobRead::Recovered { script, .. }) if &*script == "echo separate"
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_room_stop_retires_only_the_interrupted_report_across_restart() {
+    restart_during_report(ConversationKind::GroupDirectMessage, Some(ALICE)).await;
+}
+
+#[tokio::test]
+async fn the_owners_room_stop_retires_the_interrupted_report_across_restart() {
+    restart_during_report(ConversationKind::GroupDirectMessage, Some(BOB)).await;
+}
+
+#[tokio::test]
+async fn a_private_thread_thumbs_down_retires_the_interrupted_report_across_restart() {
+    restart_during_report(ConversationKind::Thread, Some(ALICE)).await;
+}
+
+#[tokio::test]
+async fn an_unstopped_report_returns_on_restart_before_the_first_response() {
+    restart_during_report(ConversationKind::GroupDirectMessage, None).await;
+}
+
 #[tokio::test]
 async fn whoever_speaks_next_in_a_followed_chat_hears_once_of_the_report_its_stop_dropped() {
     let readable = "`jobs --result 1` shows the result.";
@@ -986,6 +1180,14 @@ fn start_gateway(
     dekopon_concurrency::Sender<TransportEvent, dekopon_concurrency::Refuse>,
     tokio::task::JoinHandle<crate::ServeOutcome>,
 ) {
+    let cut = crate::session::Start {
+        folder: &running.running,
+        journal: running.journal.as_deref(),
+        follow: running.follow.as_ref(),
+        routes: &generation.load().routes,
+        now: SystemTime::now(),
+    }
+    .recover();
     let gateway = Gateway::serving(
         running,
         generation,
@@ -996,7 +1198,8 @@ fn start_gateway(
                 .collect(),
         ),
         Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), driver)])),
-    );
+    )
+    .with_cut_turns(cut);
     let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 8);
     let task = tokio::spawn(gateway.serve(receiver, std::future::pending(), TIMEOUT));
     (sender, task)
