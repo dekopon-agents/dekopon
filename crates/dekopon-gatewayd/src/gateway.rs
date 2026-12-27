@@ -71,6 +71,12 @@ struct Stopped {
     edits: Vec<serde_json::Value>,
 }
 
+enum FollowAtStop {
+    Absent,
+    OutsideInvitation,
+    Current(u64),
+}
+
 impl Stopped {
     fn needs_answer(&self) -> bool {
         !self.running.turn_answers()
@@ -885,8 +891,8 @@ impl Gateway {
                                 self.dispatch(&mut sessions, *message);
                             });
                         }
-                        TransportEvent::SlackCatchup { transport, chat, opened, lines } => {
-                            self.dispatch_catchup(&mut sessions, lines);
+                        TransportEvent::Catchup { transport, chat, opened, lines } => {
+                            self.dispatch_catchup(&mut sessions, &chat, lines);
                             self.open_caught_up_chat(&mut sessions, &transport, &chat, opened);
                         }
                         TransportEvent::LateForward(late) => {
@@ -928,11 +934,11 @@ impl Gateway {
                 // Last, so whatever has already arrived starts its turn before the quiet can end.
                 () = async {
                     match quiet.as_mut() {
-                        Some(quiet) => quiet.reached(&self.runner, || !self.holds_slack_live()).await,
+                        Some(quiet) => quiet.reached(&self.runner, || !self.holds_catchup_live()).await,
                         None => std::future::pending().await,
                     }
                 }, if sessions.is_empty() && choices.is_empty() && !self.runner.gate.holds_untagged()
-                    && !self.holds_slack_live() => {},
+                    && !self.holds_catchup_live() => {},
             }
         }
 
@@ -1012,31 +1018,37 @@ impl Gateway {
         {
             dekopon_core::warn_event!(event: "gateway_left_work_cancel_abandoned", class: "timeout");
         }
-        for slack in self.drivers.values().filter_map(|driver| driver.slack()) {
-            slack.checkpoint_marks().await;
+        for marks in self
+            .drivers
+            .values()
+            .filter_map(|driver| driver.catchup_marks())
+        {
+            marks.checkpoint_marks().await;
         }
         outcome
     }
 
-    fn holds_slack_live(&self) -> bool {
+    fn holds_catchup_live(&self) -> bool {
         self.drivers
             .values()
-            .filter_map(|driver| driver.slack())
-            .any(transport::slack::SlackReplier::holds_live_for_catchup)
+            .filter_map(|driver| driver.catchup_marks())
+            .any(|marks| marks.holds_live())
     }
 
     fn open_caught_up_chat(
         &self,
         sessions: &mut JoinSet<()>,
         transport: &str,
-        chat: &transport::slack::marks::ChatKey,
+        chat: &transport::marks::ChatKey,
         opened: tokio::time::Instant,
     ) {
         let Some(driver) = self.drivers.get(transport) else {
             return;
         };
-        let Some(slack) = driver.slack() else { return };
-        slack.open_caught_up_chat(chat, opened);
+        let Some(marks) = driver.catchup_marks() else {
+            return;
+        };
+        marks.open_chat(chat, opened);
         let now = tokio::time::Instant::now();
         for key in self.runner.gate.ready_after_catchup(transport, chat) {
             sessions.spawn(session::run_ready(
@@ -1048,8 +1060,87 @@ impl Gateway {
         }
     }
 
-    fn dispatch_catchup(&self, sessions: &mut JoinSet<()>, lines: Vec<InboundMessage>) {
+    fn discord_catchup_candidate(
+        &self,
+        generation: &ServingGeneration,
+        message: &InboundMessage,
+        ended: &BTreeSet<(String, u64)>,
+    ) -> bool {
+        let Some(route) = generation.routes.route(message) else {
+            return false;
+        };
+        if message.addressed == Some(true)
+            || message.conversation.kind == ConversationKind::DirectMessage
+        {
+            return true;
+        }
+        !trigger_removed(route, message)
+            && route.supports_follow(&message.conversation)
+            && self.runner.follow.as_ref().is_some_and(|table| {
+                let key = route.follow_key(&message.conversation);
+                session::Due::of(message)
+                    .invitation(table, &key, message)
+                    .is_some_and(|invitation| !ended.contains(&(key, invitation)))
+            })
+    }
+
+    fn dispatch_catchup(
+        &self,
+        sessions: &mut JoinSet<()>,
+        chat: &transport::marks::ChatKey,
+        mut lines: Vec<InboundMessage>,
+    ) {
         let generation = self.active.load();
+        if let Some(first) = lines.first()
+            && first.transport_kind == ChatTransportKind::Discord
+        {
+            let transport = first.transport.clone();
+            let mut ended = BTreeSet::new();
+            let mut candidates = 0usize;
+            lines.retain(|message| {
+                if self.stop_word(&generation, message).is_some() {
+                    if let Some(route) = generation
+                        .routes
+                        .route(message)
+                        .filter(|route| route.supports_follow(&message.conversation))
+                    {
+                        let key = route.follow_key(&message.conversation);
+                        if let FollowAtStop::Current(invitation) =
+                            self.follow_at_stop(&key, message)
+                        {
+                            ended.insert((key, invitation));
+                        }
+                    }
+                    return true;
+                }
+                if message.tracking.missed().is_none() {
+                    return true;
+                }
+                if !self.discord_catchup_candidate(&generation, message, &ended) {
+                    return false;
+                }
+                candidates += 1;
+                true
+            });
+            let omitted = candidates.saturating_sub(transport::catchup::LINES);
+            if omitted > 0 {
+                let mut skip = omitted;
+                lines.retain(|message| {
+                    if skip != 0
+                        && message.tracking.missed().is_some()
+                        && self.stop_word(&generation, message).is_none()
+                    {
+                        skip -= 1;
+                        return false;
+                    }
+                    true
+                });
+                dekopon_core::warn_event!(
+                    event: "gateway_discord_catchup_capped", class: "read-limit",
+                    transport, channel = %chat.channel, lines.omitted = omitted
+                );
+            }
+        }
         let stops: Vec<_> = lines
             .iter()
             .enumerate()
@@ -1060,14 +1151,23 @@ impl Gateway {
             .collect();
         for message in &lines {
             if let Some(line) = message.tracking.line() {
-                line.arrive(
-                    message.addressed == Some(true)
-                        || message.conversation.kind == ConversationKind::DirectMessage
-                        || message
-                            .thread_continuation
-                            .as_ref()
-                            .is_some_and(|thread| thread.inherited),
-                );
+                if message.transport_kind == ChatTransportKind::Discord {
+                    if message.tracking.missed().is_some()
+                        || self.stop_word(&generation, message).is_some()
+                        || self.discord_catchup_candidate(&generation, message, &BTreeSet::new())
+                    {
+                        line.arrive(true);
+                    }
+                } else {
+                    line.arrive(
+                        message.addressed == Some(true)
+                            || message.conversation.kind == ConversationKind::DirectMessage
+                            || message
+                                .thread_continuation
+                                .as_ref()
+                                .is_some_and(|thread| thread.inherited),
+                    );
+                }
             }
         }
         let mut withdrawn = BTreeSet::new();
@@ -1110,7 +1210,9 @@ impl Gateway {
         let route = generation.routes.route_index(&message);
         let stop = self.stop_word(&generation, &message);
         let missed = message.tracking.missed().is_some();
-        if let Some(line) = message.tracking.line() {
+        if let Some(line) = message.tracking.line()
+            && (message.transport_kind != ChatTransportKind::Discord || stop.is_some())
+        {
             line.arrive(
                 stop.is_some()
                     && (message.conversation.kind == ConversationKind::DirectMessage
@@ -1436,7 +1538,26 @@ impl Gateway {
         )
     }
 
-    // A stop that Slack delivers twice goes by its first receipt, so it can't end a newer follow.
+    fn follow_at_stop(&self, key: &str, message: &InboundMessage) -> FollowAtStop {
+        let Some(table) = self.runner.follow.as_ref() else {
+            return FollowAtStop::Absent;
+        };
+        let Some((invitation, since)) = table.invited(key) else {
+            return FollowAtStop::Absent;
+        };
+        let from_this_follow = message.tracking.missed().is_none()
+            || message
+                .tracking
+                .line()
+                .and_then(|line| line.sent())
+                .is_some_and(|sent| table.invited_at(key, invitation, sent));
+        if since <= message.received_at && from_this_follow {
+            FollowAtStop::Current(invitation)
+        } else {
+            FollowAtStop::OutsideInvitation
+        }
+    }
+
     fn stop_follow(
         &self,
         stops: &mut JoinSet<()>,
@@ -1444,34 +1565,20 @@ impl Gateway {
         message: &InboundMessage,
         cause: follow::LeaveCause,
     ) -> bool {
-        let Some((invitation, since)) = self
-            .runner
-            .follow
-            .as_ref()
-            .and_then(|table| table.invited(&route.follow_key(&message.conversation)))
-        else {
-            return false;
-        };
-        let from_this_follow = message.tracking.missed().is_none()
-            || self.runner.follow.as_ref().is_some_and(|table| {
-                message
-                    .tracking
-                    .line()
-                    .and_then(|line| line.sent())
-                    .is_some_and(|sent| {
-                        table.invited_at(&route.follow_key(&message.conversation), invitation, sent)
-                    })
-            });
-        if since <= message.received_at && from_this_follow {
-            self.stop_group_follow(
-                stops,
-                route,
-                &message.conversation,
-                &message.subject,
-                (invitation, cause),
-            );
+        match self.follow_at_stop(&route.follow_key(&message.conversation), message) {
+            FollowAtStop::Absent => false,
+            FollowAtStop::OutsideInvitation => true,
+            FollowAtStop::Current(invitation) => {
+                self.stop_group_follow(
+                    stops,
+                    route,
+                    &message.conversation,
+                    &message.subject,
+                    (invitation, cause),
+                );
+                true
+            }
         }
-        true
     }
 
     // A thumbs-down that found no follow still keeps the answer that is on its way from starting one.
@@ -2101,7 +2208,7 @@ fn reload_reason(problem: &GatewaydError) -> &'static str {
         | GatewaydError::Fauxlack(_)
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
-        | GatewaydError::SlackMarks
+        | GatewaydError::CatchupMarks { .. }
         | GatewaydError::Problems { .. } => "preparation",
     }
 }
@@ -2169,7 +2276,7 @@ pub(crate) fn reload_problem(problem: &GatewaydError) -> String {
         | GatewaydError::Fauxlack(_)
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
-        | GatewaydError::SlackMarks
+        | GatewaydError::CatchupMarks { .. }
         | GatewaydError::Problems { .. } => error_chain(problem),
     }
 }
@@ -2214,7 +2321,7 @@ fn reload_entries(problem: &GatewaydError) -> Vec<(&'static str, String)> {
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Probe(_)
-        | GatewaydError::SlackMarks
+        | GatewaydError::CatchupMarks { .. }
         | GatewaydError::Problems { .. } => vec![(reload_reason(problem), reload_problem(problem))],
     }
 }

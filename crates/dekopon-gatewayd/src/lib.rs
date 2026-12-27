@@ -246,12 +246,14 @@ async fn run_with_service(
             &mut thread_ownership,
         );
         if let Some(store) = &durable
-            && let Some(slack) = transport.driver().slack()
+            && let Some(marks) = transport.driver().catchup_marks()
         {
-            slack
-                .restore_marks(Arc::clone(store))
+            marks
+                .restore(Arc::clone(store))
                 .await
-                .map_err(|store::StoreFailed| GatewaydError::SlackMarks)?;
+                .map_err(|store::StoreFailed| GatewaydError::CatchupMarks {
+                    transport: transport.name().to_owned(),
+                })?;
         }
         transports.push(transport);
     }
@@ -1902,8 +1904,8 @@ pub enum GatewaydError {
     },
     #[error("chat transport task failed")]
     TransportTask(#[source] dekopon_core::TaskOutcome),
-    #[error("could not restore Slack catch-up marks")]
-    SlackMarks,
+    #[error("could not restore catch-up marks for {transport}")]
+    CatchupMarks { transport: String },
     #[error("every chat transport ended; the gateway can no longer be reached")]
     TransportsLost,
     #[error("conversation journal directory is unusable: {kind}")]

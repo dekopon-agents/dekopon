@@ -23,7 +23,7 @@ use crate::{
         record::{AssetRow, ChoiceLine, PinLine, TurnId as RecordTurn},
     },
     store::AnchorRow,
-    transport::slack::marks::Post,
+    transport::marks::Post,
     wake::SlackRoom,
 };
 use dekopon_agent::wake::WakeId;
@@ -915,6 +915,10 @@ impl Opening {
         may_follow: MayFollow,
         history: Option<History>,
     ) -> Option<Self> {
+        if message.transport_kind == ChatTransportKind::Discord && message.tracking.line().is_some()
+        {
+            return None;
+        }
         let anchor = Anchor::for_job(message, route)?;
         Some(Self {
             began_ms: journal::millis(SystemTime::now()),

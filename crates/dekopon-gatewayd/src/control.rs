@@ -1,4 +1,5 @@
 mod mail;
+mod question;
 mod settings;
 mod subagents;
 
@@ -176,7 +177,8 @@ pub fn openapi() -> serde_json::Value {
             (SUBAGENTS_PATH): {
                 "get": {
                     "operationId": "listSubagentModels",
-                    "summary": "List available subagent models for a live turn or job",
+                    "summary": "List the models a live turn or job could start a subagent on now",
+                    "description": "Each model the caller's budget covers is decided as a start of it would be; none is started.",
                     "security": [{"brokerAssertion": []}],
                     "responses": {
                         "200": {
@@ -186,6 +188,7 @@ pub fn openapi() -> serde_json::Value {
                         "400": {"description": "Unexpected request input"},
                         "401": {"description": "Missing, invalid, or mismatched broker assertion"},
                         "404": {"description": "No live call for the assertion's invocation"},
+                        "502": {"description": "The broker could not be asked"},
                         "503": {"description": "The verifier clock is unavailable"}
                     }
                 }

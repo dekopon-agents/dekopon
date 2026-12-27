@@ -1,51 +1,25 @@
 use std::{
     collections::{BTreeMap, VecDeque},
-    future::pending,
     sync::Arc,
-    time::{Duration, SystemTime},
 };
 
-use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::Instant;
 
-use super::{
-    Call, Failed, HISTORY_PAGE_LIMIT, SlackChannelKind, SlackReplier, canonical_timestamp, marks,
+use super::{Call, HISTORY_PAGE_LIMIT, SlackChannelKind, SlackReplier, canonical_timestamp};
+use crate::transport::{
+    InboundMessage, TransportError,
+    catchup::{self, LINES, Opened, PAGES, RETRY, Readback},
+    marks,
 };
-use crate::transport::{InboundMessage, TransportError};
 
 const INFO: &str = "conversations.info";
 const HISTORY: &str = "conversations.history";
 const REPLIES: &str = "conversations.replies";
-const PAGES: usize = 10;
-const LINES: usize = 100;
-const LIVE_LIMIT: usize = 100;
-const WAIT: Duration = Duration::from_secs(30);
-const RETRY: Duration = Duration::from_secs(1);
 
-pub(super) struct Released {
-    pub(super) chat: marks::ChatKey,
-    pub(super) kind: SlackChannelKind,
-    pub(super) rows: Vec<Value>,
-    pub(super) live: Vec<InboundMessage>,
-    pub(super) opened: (SystemTime, Instant),
-}
-
-pub(super) struct Look {
-    opened: (SystemTime, Instant),
-    transport: String,
-    reported: bool,
-    chats: BTreeMap<marks::ChatKey, Chat>,
-    channel_kinds: BTreeMap<String, SlackChannelKind>,
-    request: Option<Request>,
-    looked: usize,
-    found: usize,
-}
-
-struct Chat {
+pub(super) struct Chat {
     marks: marks::ChatMarks,
-    live: Vec<InboundMessage>,
-    deadline: Option<Instant>,
+    kind: SlackChannelKind,
     reads: VecDeque<Read>,
     replies: BTreeMap<String, String>,
     rows: Vec<Value>,
@@ -115,249 +89,139 @@ impl Read {
     }
 }
 
-struct Request {
-    chat: marks::ChatKey,
-    result: BoxFuture<'static, Result<Value, Failed>>,
-}
+impl Readback for Chat {
+    type Driver = SlackReplier;
+    type Cache = BTreeMap<String, SlackChannelKind>;
+    type Place = SlackChannelKind;
+    type Live = InboundMessage;
+    const FINISHED: &'static str = "gateway_slack_catchup";
 
-impl Look {
-    pub(super) fn open(
-        previous: Option<Self>,
-        saved: BTreeMap<marks::ChatKey, marks::LookMark>,
-        opened: (SystemTime, Instant),
-        transport: &str,
-    ) -> Self {
-        let mut previous =
-            previous.map_or_else(BTreeMap::new, |mut look| std::mem::take(&mut look.chats));
-        let mut chats = BTreeMap::new();
-        for (channel, mark) in saved {
-            let marks::LookMark { marks, waiting } = mark;
-            let (live, deadline) = previous
-                .remove(&channel)
-                .map_or_else(|| (Vec::new(), None), |chat| (chat.live, chat.deadline));
-            let mut reads = VecDeque::new();
-            let mut replies = marks.threads.clone();
-            match marks.kind {
-                SlackChannelKind::Im | SlackChannelKind::Mpim => {
-                    reads.push_back(Read::new(ReadKind::History, marks::oldest(opened.0)));
-                }
-                SlackChannelKind::Channel | SlackChannelKind::PrivateChannel => {
-                    add_replies(&mut reads, std::mem::take(&mut replies));
-                }
-            }
-            chats.insert(
-                channel,
-                Chat {
-                    marks,
-                    live,
-                    deadline: deadline.or_else(|| waiting.then_some(opened.1 + WAIT)),
-                    reads,
-                    replies,
-                    rows: Vec::new(),
-                },
-            );
-        }
-        for (channel, mut chat) in previous {
-            if !chat.live.is_empty() {
-                chat.reads.clear();
-                chat.rows.clear();
-                chats.insert(channel, chat);
-            }
-        }
-        let mut look = Self {
-            opened,
-            transport: transport.to_owned(),
-            reported: false,
-            chats,
-            channel_kinds: BTreeMap::new(),
-            request: None,
-            looked: 0,
-            found: 0,
+    fn open(marks: marks::ChatMarks, opened: Opened, _: &str) -> Option<Self> {
+        let marks::Kind::Slack(kind) = marks.kind else {
+            return None;
         };
-        if look.chats.is_empty() {
-            look.report();
+        let mut reads = VecDeque::new();
+        let mut replies = marks.threads.clone();
+        match kind {
+            SlackChannelKind::Im | SlackChannelKind::Mpim => {
+                reads.push_back(Read::new(ReadKind::History, marks::oldest(opened.0)));
+            }
+            SlackChannelKind::Channel | SlackChannelKind::PrivateChannel => {
+                add_replies(&mut reads, std::mem::take(&mut replies));
+            }
         }
-        look
+        Some(Self {
+            marks,
+            kind,
+            reads,
+            replies,
+            rows: Vec::new(),
+        })
     }
 
-    pub(super) fn hold(&mut self, message: InboundMessage) -> Result<(), Box<InboundMessage>> {
-        let Some(line) = message.tracking.line() else {
-            return Err(Box::new(message));
-        };
-        let Some(chat) = self.chats.get_mut(line.chat()) else {
-            return Err(Box::new(message));
-        };
-        line.held_for_look();
-        let first = *chat.deadline.get_or_insert_with(|| Instant::now() + WAIT);
-        chat.live.push(message);
-        if chat.live.len() >= LIVE_LIMIT {
-            chat.deadline = Some(first.min(Instant::now()));
-        }
-        Ok(())
+    fn newest(&self) -> Option<&str> {
+        self.marks.newest()
     }
 
-    pub(super) fn enrich(&mut self, late: InboundMessage) -> Result<(), Box<InboundMessage>> {
-        let Some(held) = self
-            .chats
-            .values_mut()
-            .flat_map(|chat| &mut chat.live)
-            .find(|held| {
-                held.message_id.native_id() == late.message_id.native_id()
-                    && held.subject == late.subject
-                    && held.conversation == late.conversation
-            })
-        else {
-            return Err(Box::new(late));
-        };
-        held.absorb(late);
-        Ok(())
+    fn finished(&self, _: &Self::Cache) -> bool {
+        self.reads.is_empty()
     }
 
-    pub(super) async fn next(&mut self, slack: &Arc<SlackReplier>) -> Released {
-        loop {
-            let now = Instant::now();
-            if let Some((channel, timeout)) = self.chats.iter().find_map(|(channel, chat)| {
-                if chat.deadline.is_some_and(|deadline| deadline <= now) {
-                    Some((channel.clone(), true))
-                } else if chat.reads.is_empty() {
-                    Some((channel.clone(), false))
-                } else {
-                    None
-                }
-            }) && let Some(mut chat) = self.chats.remove(&channel)
-            {
-                if timeout {
-                    dekopon_core::warn_event!(event: "gateway_slack_catchup_abandoned", class: "live-wait-limit", transport = %slack.name, channel = %channel.channel, thread = channel.thread.as_deref());
-                    if self
-                        .request
-                        .as_ref()
-                        .is_some_and(|request| request.chat == channel)
-                    {
-                        self.request = None;
-                    }
-                    match chat.reads.front().map(|read| &read.kind) {
-                        // Their privacy was never confirmed, and a public channel's rows must not pass as private.
-                        Some(ReadKind::ChannelKind) => chat.rows.clear(),
-                        Some(ReadKind::History | ReadKind::Replies { .. }) | None => {}
-                    }
-                }
-                chat.rows.sort_by(|a, b| stamp(a).cmp(&stamp(b)));
-                chat.rows.dedup_by(|a, b| stamp(a) == stamp(b));
-                self.looked += 1;
-                self.found += chat.rows.len();
-                if self.chats.is_empty() {
-                    self.report();
-                }
-                return Released {
-                    chat: channel,
-                    kind: chat.marks.kind,
-                    rows: chat.rows,
-                    live: chat.live,
-                    opened: self.opened,
-                };
-            }
-            let mut wake = self.chats.values().filter_map(|chat| chat.deadline).min();
-            if self.request.is_none() {
-                let mut selected = None;
-                for (channel, chat) in &self.chats {
-                    let Some(read) = chat.reads.front() else {
-                        continue;
-                    };
-                    let ready = slack
-                        .pauses
-                        .until(read.method())
-                        .map_or(read.ready_at, |pause| pause.max(read.ready_at));
-                    if ready <= now {
-                        let rank = (chat.deadline.is_some(), chat.marks.newest());
-                        if selected.as_ref().is_none_or(|(_, _, prior)| rank > *prior) {
-                            selected = Some((channel, read, rank));
-                        }
-                    } else {
-                        wake = Some(wake.map_or(ready, |prior| ready.min(prior)));
-                    }
-                }
-                if let Some((channel, read, _)) = selected {
-                    let method = read.method();
-                    let query = read.query(&channel.channel, super::slack_timestamp(self.opened.0));
-                    let slack = Arc::clone(slack);
-                    self.request = Some(Request {
-                        chat: channel.clone(),
-                        result: Box::pin(async move {
-                            let query: Vec<_> = query
-                                .iter()
-                                .map(|(key, value)| (*key, value.as_str()))
-                                .collect();
-                            let request = slack.get_request(method, &query);
-                            let call = Call {
-                                limit: super::SLACK_REQUEST_TIMEOUT,
-                                max_bytes: 8 * 1024 * 1024,
-                                ..Call::now(method)
-                            };
-                            slack.pauses.send(call, || request.try_clone()).await
-                        }),
-                    });
-                }
-            }
-            tokio::select! {
-                biased;
-                () = async { match wake { Some(at) => sleep_until(at).await, None => pending().await } } => {}
-                result = async {
-                    match &mut self.request {
-                        Some(request) => (&mut request.result).await,
-                        None => pending().await,
-                    }
-                } => {
-                    if let Some(request) = self.request.take()
-                        && let Some(chat) = self.chats.get_mut(&request.chat)
-                    {
-                        let gone = chat.page(
-                            &slack.name, &request.chat, &super::slack_timestamp(self.opened.0),
-                            &mut self.channel_kinds, result,
-                        );
-                        if let Some(root) = gone {
-                            slack.marks.thread_gone(&request.chat.channel, &root);
-                        }
-                    }
-                }
-            }
+    fn ready_at(&self, slack: &SlackReplier, _: &marks::ChatKey, _: Instant) -> Option<Instant> {
+        let read = self.reads.front()?;
+        Some(
+            slack
+                .pauses
+                .until(read.method())
+                .map_or(read.ready_at, |pause| pause.max(read.ready_at)),
+        )
+    }
+
+    fn request(
+        &self,
+        slack: &Arc<SlackReplier>,
+        chat: &marks::ChatKey,
+        _: &str,
+        opened: Opened,
+    ) -> Option<catchup::Request> {
+        let read = self.reads.front()?;
+        let method = read.method();
+        let query = read.query(&chat.channel, super::slack_timestamp(opened.0));
+        let slack = Arc::clone(slack);
+        Some(Box::pin(async move {
+            let query: Vec<_> = query
+                .iter()
+                .map(|(key, value)| (*key, value.as_str()))
+                .collect();
+            let request = slack.get_request(method, &query);
+            let call = Call {
+                limit: super::SLACK_REQUEST_TIMEOUT,
+                max_bytes: 8 * 1024 * 1024,
+                ..Call::now(method)
+            };
+            slack
+                .pauses
+                .send(call, || request.try_clone())
+                .await
+                .map_err(TransportError::from)
+        }))
+    }
+
+    fn page(
+        &mut self,
+        slack: &SlackReplier,
+        (chat, transport, opened): (&marks::ChatKey, &str, Opened),
+        channel_kinds: &mut Self::Cache,
+        result: Result<Value, TransportError>,
+    ) {
+        if let Some(root) = self.accept(
+            transport,
+            chat,
+            &super::slack_timestamp(opened.0),
+            channel_kinds,
+            result,
+        ) {
+            slack.marks.thread_gone(&chat.channel, &root);
         }
     }
 
-    fn report(&mut self) {
-        if std::mem::replace(&mut self.reported, true) {
-            return;
-        }
-        tracing::info!(
-            event = "gateway_slack_catchup",
-            transport = %self.transport,
-            chats.looked = self.looked,
-            lines.found = self.found,
-            duration_ms = self.opened.1.elapsed().as_millis() as u64,
-            "Slack catch-up ended"
+    fn abandoned(transport: &str, chat: &marks::ChatKey) {
+        dekopon_core::warn_event!(
+            event: "gateway_slack_catchup_abandoned", class: "live-wait-limit",
+            transport, channel = %chat.channel, thread = chat.thread.as_deref()
         );
     }
-}
 
-impl Drop for Look {
-    fn drop(&mut self) {
-        self.report();
+    fn release(mut self, timed_out: bool) -> (Self::Place, Vec<Value>) {
+        // A public channel's rows must not pass as private while its kind is unconfirmed.
+        if timed_out
+            && self
+                .reads
+                .front()
+                .is_some_and(|read| matches!(read.kind, ReadKind::ChannelKind))
+        {
+            self.rows.clear();
+        }
+        self.rows.sort_by(|a, b| stamp(a).cmp(&stamp(b)));
+        self.rows.dedup_by(|a, b| stamp(a) == stamp(b));
+        (self.kind, self.rows)
     }
 }
 
 impl Chat {
-    fn page(
+    fn accept(
         &mut self,
         transport: &str,
         chat: &marks::ChatKey,
         latest: &str,
         channel_kinds: &mut BTreeMap<String, SlackChannelKind>,
-        result: Result<Value, Failed>,
+        result: Result<Value, TransportError>,
     ) -> Option<String> {
         let channel = &chat.channel;
         let thread = chat.thread.as_deref();
         let read = self.reads.front_mut()?;
         let mut gone = None;
-        let parsed = result.map_err(TransportError::from).and_then(|mut body| {
+        let parsed = result.and_then(|mut body| {
             if let ReadKind::ChannelKind = read.kind {
                 return SlackChannelKind::of_info(&body["channel"])
                     .filter(|_| body["channel"]["id"].as_str() == Some(channel))
@@ -387,7 +251,7 @@ impl Chat {
             }
             (Ok(Page::ChannelKind(kind)), _) => {
                 self.reads.pop_front();
-                self.marks.kind = kind;
+                self.kind = kind;
                 channel_kinds.insert(channel.clone(), kind);
                 return None;
             }
@@ -469,7 +333,7 @@ impl Chat {
             }
             if self.reads.is_empty() && !self.rows.is_empty() && chat.thread.is_some() {
                 if let Some(kind) = channel_kinds.get(channel) {
-                    self.marks.kind = *kind;
+                    self.kind = *kind;
                 } else {
                     self.reads
                         .push_back(Read::new(ReadKind::ChannelKind, String::new()));
@@ -504,15 +368,11 @@ mod tests {
             channel: "C0ROOM".to_owned(),
             thread: Some(root.to_owned()),
         };
-        let marks = marks::ChatMarks {
-            kind: SlackChannelKind::Channel,
-            top: None,
-            threads: BTreeMap::from([(root.to_owned(), root.to_owned())]),
-        };
+        let mut marks = marks::ChatMarks::new(marks::Kind::Slack(SlackChannelKind::Channel));
+        marks.threads.insert(root.to_owned(), root.to_owned());
         let mut chat = Chat {
             marks,
-            live: Vec::new(),
-            deadline: None,
+            kind: SlackChannelKind::Channel,
             reads: VecDeque::from([Read::new(
                 ReadKind::Replies {
                     root: root.to_owned(),
@@ -527,7 +387,7 @@ mod tests {
             let messages = (page * 12 + 1..=page * 12 + 12)
                 .map(|row| json!({"ts": format!("1700000000.{row:06}")}))
                 .collect::<Vec<_>>();
-            chat.page(
+            chat.accept(
                 "slack",
                 &key,
                 "1700000001.000000",

@@ -4,28 +4,92 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use dekopon_broker_protocol::Conversation;
 use dekopon_concurrency::{Mutex, offload};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
-use super::{SlackChannelKind, canonical_timestamp, slack_timestamp};
+use super::slack::{SlackChannelKind, canonical_timestamp, slack_instant, slack_timestamp};
 use crate::store::{DurableStore, StoreFailed};
 
-pub(super) const HORIZON: Duration = Duration::from_hours(24);
+pub(in crate::transport) const HORIZON: Duration = Duration::from_hours(24);
 
-pub(super) fn oldest(now: SystemTime) -> String {
+pub(in crate::transport) fn oldest(now: SystemTime) -> String {
     slack_timestamp(now.checked_sub(HORIZON).unwrap_or(SystemTime::UNIX_EPOCH))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Service {
+    Slack,
+    Discord,
+}
+
+impl Service {
+    const fn storage(self) -> &'static str {
+        match self {
+            Self::Slack => "slack-marks",
+            Self::Discord => "discord-marks",
+        }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Slack => "Slack",
+            Self::Discord => "Discord",
+        }
+    }
+
+    const fn lock(self) -> &'static str {
+        match self {
+            Self::Slack => "slack.marks",
+            Self::Discord => "discord.marks",
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct ChatMarks {
-    pub(super) kind: SlackChannelKind,
-    pub(super) top: Option<String>,
-    pub(super) threads: BTreeMap<String, String>,
+#[serde(untagged)]
+pub(in crate::transport) enum Kind {
+    Slack(SlackChannelKind),
+    Discord(Conversation),
+}
+
+impl Kind {
+    fn sent(&self, stamp: &str) -> Option<SystemTime> {
+        match self {
+            Self::Slack(_) => slack_instant(stamp),
+            Self::Discord(_) => Some(super::discord::snowflake_time(stamp.parse().ok()?)),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(in crate::transport) struct ChatMarks {
+    pub(in crate::transport) kind: Kind,
+    pub(in crate::transport) top: Option<String>,
+    pub(in crate::transport) threads: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discord_waiting: Option<DiscordWaiting>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct DiscordWaiting {
+    before: String,
+    newest: String,
 }
 
 impl ChatMarks {
-    pub(super) fn newest(&self) -> Option<&str> {
+    pub(in crate::transport) fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            top: None,
+            threads: BTreeMap::new(),
+            discord_waiting: None,
+        }
+    }
+
+    pub(in crate::transport) fn newest(&self) -> Option<&str> {
         self.top
             .iter()
             .chain(self.threads.values())
@@ -33,14 +97,14 @@ impl ChatMarks {
             .map(String::as_str)
     }
 
-    pub(super) fn for_unmarked_thread(&self) -> Option<&str> {
+    pub(in crate::transport) fn for_unmarked_thread(&self) -> Option<&str> {
         self.top.as_deref().or_else(|| self.newest())
     }
 }
 
-pub(super) struct LookMark {
-    pub(super) marks: ChatMarks,
-    pub(super) waiting: bool,
+pub(in crate::transport) struct LookMark {
+    pub(in crate::transport) marks: ChatMarks,
+    pub(in crate::transport) waiting: bool,
 }
 
 type Saved = BTreeMap<String, ChatMarks>;
@@ -58,7 +122,14 @@ pub(crate) struct ChatKey {
 }
 
 impl ChatKey {
-    fn of(channel: &str, kind: SlackChannelKind, thread: &str) -> Self {
+    pub(super) fn discord(channel: &str) -> Self {
+        Self {
+            channel: channel.to_owned(),
+            thread: None,
+        }
+    }
+
+    fn slack(channel: &str, kind: SlackChannelKind, thread: &str) -> Self {
         let thread = match kind {
             SlackChannelKind::Im | SlackChannelKind::Mpim => None,
             SlackChannelKind::Channel | SlackChannelKind::PrivateChannel => Some(thread.to_owned()),
@@ -71,10 +142,29 @@ impl ChatKey {
 }
 
 fn expire(saved: &mut Saved, now: SystemTime) {
-    let oldest = oldest(now);
+    let oldest = now.checked_sub(HORIZON).unwrap_or(SystemTime::UNIX_EPOCH);
     saved.retain(|_, chat| {
-        chat.threads.retain(|_, ts| *ts >= oldest);
-        if chat.top.as_ref().is_some_and(|ts| *ts < oldest) {
+        let recent = |ts: &str| chat.kind.sent(ts).is_some_and(|sent| sent >= oldest);
+        if chat
+            .discord_waiting
+            .as_ref()
+            .is_some_and(|waiting| !recent(&waiting.newest))
+        {
+            chat.discord_waiting = None;
+        }
+        chat.threads.retain(|_, ts| {
+            if recent(ts) {
+                return true;
+            }
+            if let Some(waiting) = &chat.discord_waiting {
+                if *ts < waiting.before {
+                    ts.clone_from(&waiting.before);
+                }
+                return true;
+            }
+            false
+        });
+        if chat.top.as_ref().is_some_and(|ts| !recent(ts)) {
             chat.top = None;
         }
         chat.newest().is_some()
@@ -85,6 +175,20 @@ fn expire(saved: &mut Saved, now: SystemTime) {
 struct Room {
     pending: BTreeSet<String>,
     dealt: BTreeSet<String>,
+}
+
+impl Room {
+    fn discord_waiting(&self) -> Option<DiscordWaiting> {
+        Some(DiscordWaiting {
+            before: discord_before(self.pending.first()?)?,
+            newest: self.pending.last()?.clone(),
+        })
+    }
+}
+
+fn discord_before(stamp: &str) -> Option<String> {
+    let id = stamp.parse::<u64>().ok()?;
+    Some(format!("{:020}", id.saturating_sub(1)))
 }
 
 #[derive(Default)]
@@ -107,29 +211,32 @@ pub(crate) struct Post {
     pub(crate) ts: String,
 }
 
-pub(super) struct Marks {
+pub(crate) struct Marks {
     store: OnceLock<Arc<DurableStore>>,
+    service: Service,
     name: String,
     state: Mutex<State>,
     changed: Notify,
 }
 
 impl Marks {
-    pub(super) fn new(name: &str) -> Self {
+    pub(in crate::transport) fn new(service: Service, name: &str) -> Self {
         Self {
             store: OnceLock::new(),
-            name: format!("slack-marks/{name}"),
-            state: Mutex::new("slack.marks", State::default()),
+            service,
+            name: format!("{}/{name}", service.storage()),
+            state: Mutex::new(service.lock(), State::default()),
             changed: Notify::new(),
         }
     }
 
-    pub(super) async fn restore(
+    pub(crate) async fn restore(
         self: &Arc<Self>,
         store: Arc<DurableStore>,
     ) -> Result<(), StoreFailed> {
         let marks = Arc::clone(self);
         joined(
+            self.service,
             offload(move || {
                 let mut saved: SavedMarks = store.read_meta(&marks.name)?.unwrap_or_default();
                 expire(&mut saved.chats, SystemTime::now());
@@ -148,14 +255,14 @@ impl Marks {
         )
     }
 
-    pub(super) fn snapshot_for_look(
+    pub(in crate::transport) fn snapshot_for_look(
         &self,
-        team: &str,
+        identity: &str,
         (now, opened): (SystemTime, tokio::time::Instant),
     ) -> BTreeMap<ChatKey, LookMark> {
         let mut state = self.state.lock();
-        if state.team.as_deref() != Some(team) {
-            state.team = Some(team.to_owned());
+        if state.team.as_deref() != Some(identity) {
+            state.team = Some(identity.to_owned());
             state.saved.clear();
             state.boot.clear();
             state.rooms.clear();
@@ -165,30 +272,36 @@ impl Marks {
         expire(&mut state.boot, now);
         let mut chats = BTreeMap::new();
         for (channel, chat) in &state.saved {
-            match chat.kind {
-                SlackChannelKind::Im | SlackChannelKind::Mpim => {
+            match &chat.kind {
+                Kind::Slack(SlackChannelKind::Im | SlackChannelKind::Mpim) | Kind::Discord(_) => {
                     let waiting = state
                         .rooms
                         .range((channel.clone(), String::new())..)
                         .next()
                         .is_some_and(|((id, _), _)| id == channel);
                     chats.insert(
-                        ChatKey::of(channel, chat.kind, ""),
+                        ChatKey {
+                            channel: channel.clone(),
+                            thread: None,
+                        },
                         LookMark {
                             marks: chat.clone(),
                             waiting,
                         },
                     );
                 }
-                SlackChannelKind::Channel | SlackChannelKind::PrivateChannel => {
+                Kind::Slack(
+                    kind @ (SlackChannelKind::Channel | SlackChannelKind::PrivateChannel),
+                ) => {
                     for (root, mark) in &chat.threads {
                         chats.insert(
-                            ChatKey::of(channel, chat.kind, root),
+                            ChatKey::slack(channel, *kind, root),
                             LookMark {
                                 marks: ChatMarks {
-                                    kind: chat.kind,
+                                    kind: chat.kind.clone(),
                                     top: None,
                                     threads: BTreeMap::from([(root.clone(), mark.clone())]),
+                                    discord_waiting: None,
                                 },
                                 waiting: state.rooms.contains_key(&(channel.clone(), root.clone())),
                             },
@@ -217,14 +330,15 @@ impl Marks {
     fn pass_cut(self: &Arc<Self>, chat: &ChatKey) {
         let passed: Vec<_> = {
             let state = self.state.lock();
-            let Some(kind) = state.saved.get(&chat.channel).map(|chat| chat.kind) else {
-                return;
+            let kind = match state.saved.get(&chat.channel).map(|chat| &chat.kind) {
+                Some(Kind::Slack(kind)) => *kind,
+                Some(Kind::Discord(_)) | None => return,
             };
             state
                 .cut
                 .iter()
-                .filter(|post| ChatKey::of(&post.channel, kind, &post.root) == *chat)
-                .filter_map(|post| self.line(&post.channel, kind, &post.root, &post.ts))
+                .filter(|post| ChatKey::slack(&post.channel, kind, &post.root) == *chat)
+                .filter_map(|post| self.slack_line(&post.channel, kind, &post.root, &post.ts))
                 .collect()
         };
         for line in passed {
@@ -233,7 +347,7 @@ impl Marks {
         }
     }
 
-    pub(super) fn open_chat(self: &Arc<Self>, chat: &ChatKey, opened: tokio::time::Instant) {
+    pub(crate) fn open_chat(self: &Arc<Self>, chat: &ChatKey, opened: tokio::time::Instant) {
         self.pass_cut(chat);
         let mut state = self.state.lock();
         if state.looking.get(chat).is_none_or(|since| *since == opened) {
@@ -242,11 +356,11 @@ impl Marks {
         }
     }
 
-    pub(super) fn holds_live(&self) -> bool {
+    pub(crate) fn holds_live(&self) -> bool {
         !self.state.lock().held.is_empty()
     }
 
-    pub(super) fn covered(&self, channel: &str, root: &str, ts: &str) -> bool {
+    pub(in crate::transport) fn covered(&self, channel: &str, root: &str, ts: &str) -> bool {
         let state = self.state.lock();
         state
             .cut
@@ -259,7 +373,7 @@ impl Marks {
                 .is_some_and(|mark| ts <= mark.as_str())
     }
 
-    pub(super) fn thread_gone(&self, channel: &str, root: &str) {
+    pub(in crate::transport) fn thread_gone(&self, channel: &str, root: &str) {
         let mut state = self.state.lock();
         if state
             .saved
@@ -270,7 +384,7 @@ impl Marks {
         }
     }
 
-    pub(super) fn line(
+    pub(in crate::transport) fn slack_line(
         self: &Arc<Self>,
         channel: &str,
         kind: SlackChannelKind,
@@ -282,12 +396,30 @@ impl Marks {
         }
         Some(Arc::new(Line {
             marks: Arc::clone(self),
-            chat: ChatKey::of(channel, kind, root),
-            kind,
+            chat: ChatKey::slack(channel, kind, root),
+            kind: Kind::Slack(kind),
             root: root.to_owned(),
             ts: ts.to_owned(),
-            status: Mutex::new("slack.mark.line", Status::New),
+            status: Mutex::new("catchup.line", Status::New),
         }))
+    }
+
+    pub(in crate::transport) fn discord_line(
+        self: &Arc<Self>,
+        conversation: &Conversation,
+        id: u64,
+    ) -> Arc<Line> {
+        Arc::new(Line {
+            marks: Arc::clone(self),
+            chat: ChatKey::discord(
+                conversation.api_channel(dekopon_broker_protocol::ChatTransportKind::Discord),
+            ),
+            kind: Kind::Discord(conversation.clone()),
+            root: String::new(),
+            // The same ordered pending set holds Slack timestamps and Discord snowflakes.
+            ts: format!("{id:020}"),
+            status: Mutex::new("catchup.line", Status::New),
+        })
     }
 
     fn changed(&self, state: &mut State) {
@@ -297,16 +429,33 @@ impl Marks {
         }
     }
 
-    pub(super) async fn changes(&self) {
-        self.changed.notified().await;
+    pub(in crate::transport) async fn flush_on_change(
+        self: &Arc<Self>,
+        pending: &mut Option<BoxFuture<'static, ()>>,
+    ) {
+        if pending.is_none() {
+            self.changed.notified().await;
+            let marks = Arc::clone(self);
+            *pending = Some(Box::pin(async move { marks.checkpoint_marks().await }));
+        }
+        if let Some(flush) = pending {
+            flush.await;
+            *pending = None;
+        }
     }
 
-    pub(super) async fn checkpoint(self: &Arc<Self>) -> Result<(), StoreFailed> {
+    pub(crate) async fn checkpoint(self: &Arc<Self>) -> Result<(), StoreFailed> {
         if self.store.get().is_none() {
             return Ok(());
         }
         let marks = Arc::clone(self);
-        joined(offload(move || marks.flush()).await)
+        joined(self.service, offload(move || marks.flush()).await)
+    }
+
+    pub(crate) async fn checkpoint_marks(self: &Arc<Self>) {
+        match self.checkpoint().await {
+            Ok(()) | Err(StoreFailed) => {}
+        }
     }
 
     fn flush(&self) -> Result<(), StoreFailed> {
@@ -335,7 +484,7 @@ enum Status {
 pub(crate) struct Line {
     marks: Arc<Marks>,
     chat: ChatKey,
-    kind: SlackChannelKind,
+    kind: Kind,
     root: String,
     ts: String,
     status: Mutex<Status>,
@@ -358,9 +507,12 @@ impl Line {
             return;
         }
         let chat = self.saved_chat(&mut state);
-        chat.kind = self.kind;
+        chat.kind = self.kind.clone();
         if self.ts == self.root
-            && matches!(self.kind, SlackChannelKind::Im | SlackChannelKind::Mpim)
+            && matches!(
+                self.kind,
+                Kind::Slack(SlackChannelKind::Im | SlackChannelKind::Mpim)
+            )
             && chat.top.as_ref().is_none_or(|top| *top < self.ts)
         {
             chat.top = Some(self.ts.clone());
@@ -368,18 +520,21 @@ impl Line {
         chat.threads
             .entry(self.root.clone())
             .or_insert_with(|| self.just_before());
-        state
+        let room = state
             .rooms
             .entry((self.chat.channel.clone(), self.root.clone()))
-            .or_default()
-            .pending
-            .insert(self.ts.clone());
+            .or_default();
+        room.pending.insert(self.ts.clone());
+        if let Kind::Discord(_) = self.kind {
+            let waiting = room.discord_waiting();
+            self.saved_chat(&mut state).discord_waiting = waiting;
+        }
         *status = Status::Waiting;
         self.marks.changed(&mut state);
     }
 
-    // Slack won't send an acknowledged line again, so its thread needs a mark before a stop can drop the look.
-    pub(super) fn held_for_look(&self) {
+    // A live line held for read-back needs a mark before shutdown can drop the reader.
+    pub(in crate::transport) fn held_for_look(&self) {
         let mut state = self.marks.state.lock();
         state.held.insert(self.chat.clone());
         let before = self.just_before();
@@ -396,28 +551,30 @@ impl Line {
         state
             .saved
             .entry(self.chat.channel.clone())
-            .or_insert_with(|| ChatMarks {
-                kind: self.kind,
-                top: None,
-                threads: BTreeMap::new(),
-            })
+            .or_insert_with(|| ChatMarks::new(self.kind.clone()))
     }
 
     fn just_before(&self) -> String {
-        super::slack_instant(&self.ts)
-            .and_then(|at| at.checked_sub(Duration::from_micros(1)))
-            .map_or_else(|| self.ts.clone(), slack_timestamp)
+        match self.kind {
+            Kind::Slack(_) => slack_instant(&self.ts)
+                .and_then(|at| at.checked_sub(Duration::from_micros(1)))
+                .map_or_else(|| self.ts.clone(), slack_timestamp),
+            Kind::Discord(_) => discord_before(&self.ts).unwrap_or_else(|| self.ts.clone()),
+        }
     }
 
-    pub(super) fn chat(&self) -> &ChatKey {
+    pub(in crate::transport) fn chat(&self) -> &ChatKey {
         &self.chat
     }
 
-    pub(crate) fn post(&self) -> Post {
-        Post {
-            channel: self.chat.channel.clone(),
-            root: self.root.clone(),
-            ts: self.ts.clone(),
+    pub(crate) fn slack_post(&self) -> Option<Post> {
+        match self.kind {
+            Kind::Slack(_) => Some(Post {
+                channel: self.chat.channel.clone(),
+                root: self.root.clone(),
+                ts: self.ts.clone(),
+            }),
+            Kind::Discord(_) => None,
         }
     }
 
@@ -430,7 +587,11 @@ impl Line {
     }
 
     pub(crate) fn sent(&self) -> Option<SystemTime> {
-        super::slack_instant(&self.ts)
+        self.kind.sent(&self.ts)
+    }
+
+    pub(crate) fn is_after(&self, other: &Self) -> bool {
+        self.ts > other.ts
     }
 
     pub(crate) fn time_line(&self, text: String) -> String {
@@ -482,18 +643,28 @@ impl Line {
         if let Some(through) = &through {
             room.dealt.retain(|ts| ts > through);
         }
+        let discord_waiting = match self.kind {
+            Kind::Discord(_) => room.discord_waiting(),
+            Kind::Slack(_) => None,
+        };
         if room.pending.is_empty() {
             state.rooms.remove(&key);
         }
-        if let Some(through) = through
-            && let Some(mark) = state
-                .saved
-                .get_mut(&self.chat.channel)
-                .and_then(|chat| chat.threads.get_mut(&self.root))
-            && *mark < through
-        {
-            *mark = through;
-            self.marks.changed(&mut state);
+        if let Some(chat) = state.saved.get_mut(&self.chat.channel) {
+            let mut changed = matches!(self.kind, Kind::Discord(_));
+            if changed {
+                chat.discord_waiting = discord_waiting;
+            }
+            if let Some(through) = through
+                && let Some(mark) = chat.threads.get_mut(&self.root)
+                && *mark < through
+            {
+                *mark = through;
+                changed = true;
+            }
+            if changed {
+                self.marks.changed(&mut state);
+            }
         }
     }
 }
@@ -505,12 +676,21 @@ impl Drop for Line {
 }
 
 fn joined<T>(
+    service: Service,
     result: Result<Result<T, StoreFailed>, dekopon_concurrency::OffloadError>,
 ) -> Result<T, StoreFailed> {
     match result {
         Ok(result) => result,
         Err(error) => {
-            dekopon_core::error_event!(event: "gateway_slack_mark_write_failed", class: dekopon_core::TaskOutcome::from(error).category());
+            let class = dekopon_core::TaskOutcome::from(error).category();
+            match service {
+                Service::Slack => {
+                    dekopon_core::error_event!(event: "gateway_slack_mark_write_failed", class: class)
+                }
+                Service::Discord => {
+                    dekopon_core::error_event!(event: "gateway_discord_mark_write_failed", class: class)
+                }
+            }
             Err(StoreFailed)
         }
     }
@@ -524,11 +704,24 @@ fn utc(time: SystemTime, width: usize) -> String {
     )
 }
 
-pub(crate) fn note(opened: SystemTime) -> String {
-    format!(
-        "[gateway: Slack couldn't reach me until {}. The lines marked with a time were written before that, and you're seeing them only now. Decide what still needs an answer.]",
-        utc(opened, 16)
-    )
+#[derive(Clone, Copy)]
+pub(crate) struct Missed {
+    service: Service,
+    opened: SystemTime,
+}
+
+impl Missed {
+    pub(crate) fn new(service: Service, opened: SystemTime) -> Self {
+        Self { service, opened }
+    }
+
+    pub(crate) fn note(self) -> String {
+        format!(
+            "[gateway: {} couldn't reach me until {}. The lines marked with a time were written before that, and you're seeing them only now. Decide what still needs an answer.]",
+            self.service.name(),
+            utc(self.opened, 16)
+        )
+    }
 }
 
 #[cfg(test)]
@@ -539,17 +732,14 @@ mod tests {
     fn taking_a_newer_line_leaves_the_mark_behind_the_older_waiter() {
         const OLDER: &str = "1700000000.000001";
         const NEWER: &str = "1700000000.000002";
-        let marks = Arc::new(Marks::new("fixture"));
-        let opened = (
-            super::super::slack_instant(NEWER).unwrap(),
-            tokio::time::Instant::now(),
-        );
+        let marks = Arc::new(Marks::new(Service::Slack, "fixture"));
+        let opened = (slack_instant(NEWER).unwrap(), tokio::time::Instant::now());
         assert!(marks.snapshot_for_look("T0TEAM", opened).is_empty());
         let older = marks
-            .line("C0ROOM", SlackChannelKind::Channel, OLDER, OLDER)
+            .slack_line("C0ROOM", SlackChannelKind::Channel, OLDER, OLDER)
             .unwrap();
         let newer = marks
-            .line("C0ROOM", SlackChannelKind::Channel, OLDER, NEWER)
+            .slack_line("C0ROOM", SlackChannelKind::Channel, OLDER, NEWER)
             .unwrap();
         older.arrive(true);
         newer.arrive(true);
@@ -568,5 +758,41 @@ mod tests {
             Some(NEWER)
         );
         assert!(marks.snapshot_for_look("T0OTHER", opened).is_empty());
+    }
+
+    #[test]
+    fn discord_marks_order_snowflakes_by_number_and_expire_with_the_chat() {
+        let marks = Arc::new(Marks::new(Service::Discord, "fixture"));
+        let conversation = Conversation {
+            kind: dekopon_broker_protocol::ConversationKind::DirectMessage,
+            container: None,
+            id: "1".to_owned(),
+            thread: None,
+        };
+        let older = marks.discord_line(&conversation, 9);
+        let newer = marks.discord_line(&conversation, 10);
+        let now = newer.sent().unwrap();
+        let opened = (now, tokio::time::Instant::now());
+        assert!(marks.snapshot_for_look("2", opened).is_empty());
+        assert!(newer.is_after(&older));
+        older.arrive(true);
+        newer.arrive(true);
+        newer.taken();
+        let through = || {
+            marks.snapshot_for_look("2", opened)[newer.chat()]
+                .marks
+                .newest()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        assert_eq!(through(), 8);
+        older.taken();
+        assert_eq!(through(), 10);
+        assert!(
+            marks
+                .snapshot_for_look("2", (now + HORIZON + Duration::from_secs(1), opened.1))
+                .is_empty()
+        );
     }
 }

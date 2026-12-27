@@ -510,12 +510,12 @@ async fn discord_resumes_after_a_reconnect_request_or_an_unacknowledged_heartbea
             crate::transport::recovery::RecoveringTransport::new(Box::new(discord(&http.base)));
         transport.connect().await.expect("Discord connects");
 
-        let message = expect_message(
-            tokio::time::timeout(Duration::from_secs(10), transport.next())
-                .await
-                .unwrap_or_else(|_| panic!("{case}: the transport resumes on its own"))
-                .expect("a message arrives after resume"),
-        );
+        let opened = tokio::time::timeout(Duration::from_secs(10), transport.next())
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the transport resumes on its own"))
+            .expect("Discord reconnects");
+        assert!(matches!(opened, TransportEvent::Connected { .. }));
+        let message = next_message(&mut transport).await;
         assert_eq!(message.text, "after resume", "{case}");
 
         if !acknowledged {
@@ -568,7 +568,13 @@ async fn connections_and_reset_around_a_used_up_login_limit(
             .connect()
             .await
             .expect("a used-up login limit is waited out");
-        expect_message(transport.next().await.expect("a lost session is replaced"))
+        if logins > 1 {
+            assert!(matches!(
+                transport.next().await.expect("a lost session is replaced"),
+                TransportEvent::Connected { .. }
+            ));
+        }
+        next_message(&mut transport).await
     })
     .await
     .expect("Discord comes back after the reset");

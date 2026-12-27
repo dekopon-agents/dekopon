@@ -25,6 +25,7 @@ use crate::{
 use futures_util::future::BoxFuture;
 use thiserror::Error;
 
+pub(crate) mod catchup;
 pub(crate) mod check;
 pub(crate) mod deadline;
 pub(crate) mod discord;
@@ -33,6 +34,7 @@ pub(crate) mod github;
 mod hydration;
 pub(crate) mod limits;
 pub(crate) mod local;
+pub(crate) mod marks;
 pub(crate) mod recovery;
 pub(crate) mod slack;
 pub(crate) mod telegram;
@@ -604,9 +606,9 @@ pub(crate) enum TransportEvent {
         identity: TransportIdentity,
     },
     Message(Box<InboundMessage>),
-    SlackCatchup {
+    Catchup {
         transport: String,
-        chat: slack::marks::ChatKey,
+        chat: marks::ChatKey,
         opened: tokio::time::Instant,
         lines: Vec<InboundMessage>,
     },
@@ -631,7 +633,7 @@ impl TransportEvent {
                 message.receive_span.clone()
             }
             Self::Connected { .. }
-            | Self::SlackCatchup { .. }
+            | Self::Catchup { .. }
             | Self::CancelRequested(_)
             | Self::Question(_)
             | Self::FollowLeave { .. } => tracing::Span::none(),
@@ -1289,6 +1291,10 @@ impl<'a> CallLine<'a> {
 pub(crate) trait ChatDriver: Send + Sync {
     async fn reply(&self, target: &ReplyTarget, reply: OutboundReply)
     -> Result<(), TransportError>;
+
+    fn catchup_marks(&self) -> Option<&Arc<marks::Marks>> {
+        None
+    }
 
     fn slack(&self) -> Option<&slack::SlackReplier> {
         None

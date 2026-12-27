@@ -1,0 +1,1189 @@
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    response::Response,
+};
+use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
+use dekopon_test_support::{BrokerFixture, CaptureLayer};
+use tokio::sync::{Notify, oneshot};
+
+use super::*;
+
+const TRANSPORT: &str = "fixture-discord";
+const DIRECT: &str = "200000000000000001";
+const TAGGED: &str = "200000000000000002";
+const FOLLOWED: &str = "200000000000000003";
+const THREAD: &str = "200000000000000004";
+const OTHER_USER: &str = "200000000000000005";
+const MANAGED_ROLE: &str = "200000000000000006";
+const ROLE_PAUSE: Duration = Duration::from_secs(60);
+
+fn current_snowflake() -> u64 {
+    snowflake_ago(Duration::ZERO)
+}
+
+fn snowflake_ago(age: Duration) -> u64 {
+    let now = (SystemTime::now() - age)
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    (u64::try_from(now.as_millis()).unwrap() - 1_420_070_400_000) << 22
+}
+
+fn row(id: u64, channel: &str, text: &str, tagged: bool) -> Value {
+    let text = if tagged {
+        format!("<@{DISCORD_BOT}> {text}")
+    } else {
+        text.to_owned()
+    };
+    let mut row = discord_message(
+        &id.to_string(),
+        channel,
+        (channel != DIRECT).then_some(DISCORD_GUILD),
+        DISCORD_USER,
+        false,
+        &text,
+    );
+    if tagged {
+        row["mentions"] = json!([{"id": DISCORD_BOT}]);
+    }
+    row
+}
+
+fn snowflake(row: &Value) -> u64 {
+    row["id"].as_str().unwrap().parse().unwrap()
+}
+
+fn role_row(id: u64, text: &str) -> Value {
+    let mut row = row(id, TAGGED, &format!("<@&{MANAGED_ROLE}> {text}"), false);
+    row["mention_roles"] = json!([MANAGED_ROLE]);
+    row
+}
+
+#[derive(Default)]
+struct Chats {
+    rows: Vec<Value>,
+    reads: Vec<(String, Option<u64>, tokio::time::Instant)>,
+    refused: HashMap<String, u16>,
+    posts: Vec<(String, Value)>,
+    prompts: Vec<String>,
+    park_model: bool,
+    role_failures: VecDeque<u16>,
+    role_rate_limit_global: bool,
+    role_reads: Vec<tokio::time::Instant>,
+}
+
+struct Discord {
+    chats: Mutex<Chats>,
+    changed: Notify,
+    socket: String,
+}
+
+fn json_response(status: u16, body: Value) -> Response {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> Response {
+    let url = reqwest::Url::parse(&format!("http://example.test{}", request.uri())).unwrap();
+    let method = request.method().clone();
+    let body = axum::body::to_bytes(request.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    if url.path() == "/v1/chat/completions" {
+        let request: Value = serde_json::from_str(&body).unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        let latest = messages
+            .iter()
+            .rposition(|message| matches!(message["role"].as_str(), Some("assistant" | "tool")))
+            .map_or(0, |index| index + 1);
+        let prompt = messages[latest..]
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let turn = {
+            let mut chats = discord.chats.lock();
+            chats.prompts.push(prompt);
+            chats.prompts.len()
+        };
+        loop {
+            let changed = discord.changed.notified();
+            if !discord.chats.lock().park_model {
+                break;
+            }
+            changed.await;
+        }
+        return json_response(
+            200,
+            json!({"choices":[{"message":answer(&format!("answer {turn}")), "finish_reason":"stop"}]}),
+        );
+    }
+    if url.path() == format!("/api/v10/guilds/{DISCORD_GUILD}/roles") {
+        let mut chats = discord.chats.lock();
+        chats.role_reads.push(tokio::time::Instant::now());
+        match chats.role_failures.pop_front() {
+            Some(429) => {
+                return json_response(
+                    429,
+                    json!({"retry_after": ROLE_PAUSE.as_secs_f64(), "global": chats.role_rate_limit_global}),
+                );
+            }
+            Some(status) => return json_response(status, json!({"message":"roles unavailable"})),
+            None => {}
+        }
+        return json_response(
+            200,
+            json!([{"id": MANAGED_ROLE, "tags": {"bot_id": DISCORD_BOT}}]),
+        );
+    }
+    if let Some(channel) = url.path().strip_prefix("/api/v10/channels/") {
+        if let Some(channel) = channel.strip_suffix("/messages") {
+            let mut chats = discord.chats.lock();
+            if method == reqwest::Method::GET {
+                let query: HashMap<_, _> = url.query_pairs().collect();
+                assert_eq!(query.get("limit").map(AsRef::as_ref), Some("100"));
+                assert!(!query.contains_key("after"));
+                let before = query
+                    .get("before")
+                    .map(|before| before.parse::<u64>().unwrap());
+                chats
+                    .reads
+                    .push((channel.to_owned(), before, tokio::time::Instant::now()));
+                if let Some(status) = chats.refused.get(channel).copied() {
+                    if status == 429 {
+                        chats.refused.remove(channel);
+                        return json_response(429, json!({"retry_after": 1.5, "global": false}));
+                    }
+                    if status == 200 {
+                        return json_response(200, json!([]));
+                    }
+                    return json_response(status, json!({"message":"history refused"}));
+                }
+                let mut rows = chats
+                    .rows
+                    .iter()
+                    .filter(|row| {
+                        row["channel_id"] == channel
+                            && before.is_none_or(|before| snowflake(row) < before)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                rows.sort_by_key(|row| std::cmp::Reverse(snowflake(row)));
+                rows.truncate(100);
+                for row in &mut rows {
+                    row.as_object_mut().unwrap().remove("guild_id");
+                }
+                return json_response(200, json!(rows));
+            }
+            let post: Value = serde_json::from_str(&body).unwrap();
+            chats.posts.push((channel.to_owned(), post));
+            return json_response(
+                200,
+                json!({"channel_id": channel, "id": current_snowflake().to_string()}),
+            );
+        }
+        if channel == THREAD {
+            return json_response(
+                200,
+                json!({"id":channel, "type":11, "parent_id": FOLLOWED, "guild_id":DISCORD_GUILD}),
+            );
+        }
+    }
+    json_response(
+        200,
+        discord_handler(discord.socket.clone())(url.path(), &body),
+    )
+}
+
+struct Running {
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), crate::GatewaydError>>,
+}
+
+impl Running {
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(8), self.task)
+            .await
+            .expect("gateway stops")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+struct World {
+    directory: tempfile::TempDir,
+    config: Value,
+    socket: DiscordSocketMock,
+    discord: Arc<Discord>,
+    logs: CaptureLayer,
+    _guard: tracing::subscriber::DefaultGuard,
+    _broker: BrokerFixture,
+    next_id: u64,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl World {
+    async fn new(connections: Vec<Vec<Value>>) -> Self {
+        let (logs, guard) = capture_spans();
+        let directory = catalog_root();
+        fs::set_permissions(
+            directory.path().join("dekopon.yaml"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let socket = spawn_discord_connections_mock(connections, None, 60_000, true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let discord = Arc::new(Discord {
+            chats: Mutex::default(),
+            changed: Notify::new(),
+            socket: socket.url.clone(),
+        });
+        let router = axum::Router::new()
+            .fallback(discord_http)
+            .with_state(Arc::clone(&discord));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let broker = BrokerFixture::scripted(directory.path(), |request, _| {
+            let response = match &request.request {
+                BrokerRequest::ObserveGeneration => ResponseEnvelope {
+                    api_version: ProtocolVersion::V1Alpha2,
+                    response: BrokerResponse::Generation(broker_generation(
+                        GenerationOutcome::Active,
+                    )),
+                },
+                BrokerRequest::Capabilities { .. } => principal_listing("alice"),
+                BrokerRequest::Run { .. }
+                | BrokerRequest::Invoke { .. }
+                | BrokerRequest::CarryWorkspace { .. }
+                | BrokerRequest::SpoolOutput { .. }
+                | BrokerRequest::UpcallResult { .. }
+                | BrokerRequest::WouldPass { .. }
+                | BrokerRequest::ManageSpools { .. } => ResponseEnvelope::error(
+                    dekopon_broker_protocol::ERROR_STORAGE_ABSENT,
+                    "no workspace is stored",
+                ),
+            };
+            Some((response, Vec::new()))
+        });
+        let mut config = document(directory.path());
+        config["broker"]["serverUid"] = json!(crate::current_uid());
+        config["transports"] = json!([{"name":TRANSPORT, "kind":"discordGateway",
+            "botTokenEnv":"CARGO_PKG_VERSION", "endpoint":base, "messageContent": true,
+            "indicators":{"mode":"off"}}]);
+        config["models"][0]["endpoint"] = json!(format!("{base}/v1"));
+        config["models"][0]["stream"] = json!(false);
+        config["routes"][0] = json!({"transport":TRANSPORT, "conversation":{"kind":"any"},
+            "agent":"reviewer", "steering":"queue",
+            "memory":{"mode":"persistent","summaries":"off"}});
+        config["sessions"] = json!({
+            "memory":{"path":directory.path().join("journal")},
+            "assets":{"path":directory.path().join("assets")},
+            "durable":{"path":directory.path().join("state").join("state.sqlite")}
+        });
+        config["shutdownGraceMs"] = json!(250);
+        Self {
+            directory,
+            config,
+            socket,
+            discord,
+            logs,
+            _guard: guard,
+            _broker: broker,
+            next_id: current_snowflake(),
+            server,
+        }
+    }
+
+    fn follow(&self, channel: &str) {
+        let path = self.config["sessions"]["durable"]["path"].as_str().unwrap();
+        let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+            path: path.into(),
+            sync: crate::store::SyncMode::Normal,
+        })
+        .unwrap()
+        .store;
+        let table = Arc::new(crate::follow::FollowTable::restored(
+            Some(store),
+            Vec::new(),
+            SystemTime::now(),
+        ));
+        let key = if channel == THREAD {
+            format!("{FOLLOWED}:{THREAD}")
+        } else {
+            channel.to_owned()
+        };
+        let key = crate::follow::follow_key(TRANSPORT, "reviewer", Some(DISCORD_GUILD), &key);
+        table
+            .stay_and_write(&key, crate::follow::FollowHome::Retained, SystemTime::now())
+            .unwrap();
+    }
+
+    async fn handshake(&mut self) -> Value {
+        self.socket_payload(|frame| matches!(frame["op"].as_u64(), Some(2 | 6)))
+            .await
+    }
+
+    async fn socket_payload(&mut self, accepts: impl Fn(&Value) -> bool) -> Value {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let frame = self.socket.sent.recv().await.unwrap();
+                if accepts(&frame) {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("Discord gets a matching gateway frame")
+    }
+
+    async fn start(&mut self) -> Running {
+        let path = write_config(self.directory.path(), &self.config);
+        let (stop, stopped) = oneshot::channel();
+        let mut task = tokio::spawn(async move {
+            crate::run(
+                &path,
+                futures_util::stream::once(async { stopped.await.unwrap() }),
+                Duration::ZERO,
+                32,
+            )
+            .await
+        });
+        let opened = tokio::select! {
+            result = &mut task => panic!("gateway stopped before Identify: {result:?}\n{}", self.logs.events_text()),
+            opened = self.handshake() => opened,
+        };
+        assert_eq!(opened["op"], 2);
+        Running { stop, task }
+    }
+
+    fn post(&mut self, channel: &str, text: &str, tagged: bool) -> Value {
+        self.next_id = current_snowflake().max(self.next_id + 1);
+        let row = row(self.next_id, channel, text, tagged);
+        self.store(&row);
+        row
+    }
+
+    fn store(&self, row: &Value) {
+        self.discord.chats.lock().rows.push(row.clone());
+    }
+
+    fn push(&self, frame: Value) {
+        self.socket.push.send(frame).unwrap();
+    }
+
+    fn deliver(&self, row: &Value) {
+        self.push(discord_dispatch(
+            snowflake(row),
+            "MESSAGE_CREATE",
+            row.clone(),
+        ));
+    }
+
+    async fn until(&self, description: &str, check: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !check() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing {description}\n{}", self.logs.events_text()));
+    }
+
+    async fn answers(&self, count: usize) {
+        self.until("Discord answers", || {
+            self.discord.chats.lock().posts.len() >= count
+        })
+        .await;
+    }
+
+    async fn seed(&mut self, channel: &str) {
+        let before = self.discord.chats.lock().posts.len();
+        let row = self.post(channel, "seed request", true);
+        self.deliver(&row);
+        self.answers(before + 1).await;
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.discord.chats.lock().prompts.clone()
+    }
+}
+
+async fn elapse_role_pause(elapsed: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(elapsed).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn discord_recovers_a_dm_a_tag_and_followed_channel_and_thread_after_restart() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    world.follow(FOLLOWED);
+    world.follow(THREAD);
+    let first = world.start().await;
+    for channel in [DIRECT, TAGGED, FOLLOWED, THREAD] {
+        world.seed(channel).await;
+    }
+    assert!(world.discord.chats.lock().reads.is_empty());
+    first.stop().await;
+    let missed = [
+        (DIRECT, "missed direct question", false),
+        (TAGGED, "missed tagged question", true),
+        (FOLLOWED, "missed followed channel", false),
+        (THREAD, "missed followed thread", false),
+    ];
+    for (channel, text, tagged) in missed {
+        world.post(channel, text, tagged);
+    }
+    let second = world.start().await;
+    world.answers(8).await;
+    second.stop().await;
+    let prompts = world.prompts();
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.posts.len(), 8);
+    let mut answered = BTreeSet::new();
+    for (channel, post) in &chats.posts[4..] {
+        assert!(
+            answered.insert(channel.as_str()),
+            "duplicate answer in {channel}"
+        );
+        let number = post["content"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("answer ")
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let prompt = &prompts[number - 1];
+        let (_, text, _) = missed.iter().find(|(id, _, _)| id == channel).unwrap();
+        assert!(prompt.contains(text), "{prompt}");
+        assert!(prompt.contains("Discord couldn't reach me"), "{prompt}");
+        assert!(prompt.contains(" UTC"), "{prompt}");
+    }
+    assert_eq!(answered, BTreeSet::from([DIRECT, TAGGED, FOLLOWED, THREAD]));
+    assert_eq!(
+        chats
+            .reads
+            .iter()
+            .map(|(channel, _, _)| channel.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([DIRECT, TAGGED, FOLLOWED, THREAD])
+    );
+}
+
+#[tokio::test]
+async fn discord_leaves_a_request_waiting_at_shutdown_for_the_next_gateway() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    world.discord.chats.lock().park_model = true;
+    let cut = world.post(TAGGED, "already running", true);
+    world.deliver(&cut);
+    world
+        .until("running model request", || world.prompts().len() == 1)
+        .await;
+    let waiting = world.post(TAGGED, "waiting for the next gateway", true);
+    world.deliver(&waiting);
+    world
+        .until("waiting request enters the queue", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd::audit",
+                    &[("audit.event", "gateway.admission"), ("outcome", "queued")],
+                )
+                .is_empty()
+        })
+        .await;
+    first.stop().await;
+    assert!(
+        world
+            .discord
+            .chats
+            .lock()
+            .posts
+            .iter()
+            .all(|(_, post)| post["content"] != "Stopped.")
+    );
+    let before = world.discord.chats.lock().posts.len();
+    world.discord.chats.lock().park_model = false;
+    world.discord.changed.notify_waiters();
+    let second = world.start().await;
+    world.answers(before + 1).await;
+    second.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("waiting for the next gateway"));
+    assert!(prompts[1].contains("Discord couldn't reach me"));
+}
+
+#[tokio::test]
+async fn discord_resume_replay_and_history_answer_one_time() {
+    let id = current_snowflake();
+    let seed = row(id, DIRECT, "seed direct message", false);
+    let missed = row(id + 1, DIRECT, "overlap between replay and history", false);
+    let mut world = World::new(vec![
+        vec![],
+        vec![discord_dispatch(id + 1, "MESSAGE_CREATE", missed.clone())],
+    ])
+    .await;
+    world.config["sessions"]
+        .as_object_mut()
+        .unwrap()
+        .remove("durable");
+    let gateway = world.start().await;
+    world.discord.chats.lock().rows.push(seed.clone());
+    world.deliver(&seed);
+    world.answers(1).await;
+    world.discord.chats.lock().rows.push(missed);
+    world.push(json!({"op":7,"d":null}));
+    let resume = world.handshake().await;
+    assert_eq!(resume["op"], 6);
+    assert_eq!(resume["d"]["seq"], id);
+    world.answers(2).await;
+    let live = world.post(DIRECT, "after the overlap", false);
+    world.deliver(&live);
+    world.answers(3).await;
+    gateway.stop().await;
+    assert_eq!(world.discord.chats.lock().reads.len(), 1);
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[1].contains("overlap between replay and history"));
+    assert!(prompts[1].contains("Discord couldn't reach me"));
+    assert!(prompts[2].contains("after the overlap"));
+}
+
+#[tokio::test]
+async fn discord_recovers_more_tags_than_lookup_slots_behind_a_page_of_chatter() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    world.seed(TAGGED).await;
+    first.stop().await;
+    let tags = (0..40)
+        .map(|id| world.post(TAGGED, &format!("missed-tag-{id:02}"), true))
+        .collect::<Vec<_>>();
+    let chatter = (0..150)
+        .map(|_| world.post(TAGGED, "unfollowed chatter", false))
+        .collect::<Vec<_>>();
+    let second = world.start().await;
+    world.answers(41).await;
+    second.stop().await;
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.posts.len(), 41);
+    assert_eq!(chats.prompts.len(), 41);
+    for (prompt, tag) in chats.prompts[1..].iter().zip(tags) {
+        let text = tag["content"].as_str().unwrap().split_once(' ').unwrap().1;
+        assert!(prompt.contains(text), "{prompt}");
+        assert!(prompt.contains("Discord couldn't reach me"), "{prompt}");
+        assert!(!prompt.contains("unfollowed chatter"), "{prompt}");
+    }
+    assert_eq!(chats.reads.len(), 2);
+    assert_eq!(chats.reads[0].1, None);
+    assert_eq!(chats.reads[1].1, Some(snowflake(&chatter[50])));
+}
+
+#[tokio::test]
+async fn discord_refused_history_logs_the_channel_and_releases_live_messages() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    for channel in [DIRECT, TAGGED, FOLLOWED] {
+        world.seed(channel).await;
+    }
+    first.stop().await;
+    world.discord.chats.lock().refused.extend([
+        (DIRECT.to_owned(), 403),
+        (TAGGED.to_owned(), 500),
+        (FOLLOWED.to_owned(), 200),
+    ]);
+    let second = world.start().await;
+    for (channel, status) in [(DIRECT, "403"), (TAGGED, "500")] {
+        world
+            .until("first history attempt", || {
+                world
+                    .discord
+                    .chats
+                    .lock()
+                    .reads
+                    .iter()
+                    .any(|(id, _, _)| id == channel)
+            })
+            .await;
+        let line = world.post(channel, &format!("live after {status}"), true);
+        world.deliver(&line);
+        world
+            .until("history refusal is logged", || {
+                world
+                    .logs
+                    .events_where(
+                        "dekopon_gatewayd",
+                        &[
+                            ("event", "gateway_discord_catchup_read_failed"),
+                            ("channel", channel),
+                        ],
+                    )
+                    .iter()
+                    .any(|record| {
+                        record
+                            .field("error")
+                            .is_some_and(|error| error.contains(status))
+                    })
+            })
+            .await;
+    }
+    let line = world.post(FOLLOWED, "live with empty history", true);
+    world.deliver(&line);
+    world.answers(6).await;
+    second.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 6);
+    assert!(
+        prompts[3..]
+            .iter()
+            .any(|prompt| prompt.contains("live with empty history"))
+    );
+    assert!(
+        world
+            .logs
+            .events_where(
+                "dekopon_gatewayd",
+                &[
+                    ("event", "gateway_discord_catchup_read_failed"),
+                    ("channel", FOLLOWED)
+                ]
+            )
+            .is_empty()
+    );
+    for status in ["403", "500"] {
+        assert!(
+            prompts[3..]
+                .iter()
+                .any(|prompt| prompt.contains(&format!("live after {status}")))
+        );
+    }
+}
+
+#[tokio::test]
+async fn discord_missed_stop_withdraws_its_senders_missed_tag_in_an_unfollowed_channel() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    world.seed(TAGGED).await;
+    first.stop().await;
+    world.post(TAGGED, "withdrawn request", true);
+    world.post(TAGGED, "stop", false);
+    let second = world.start().await;
+    world
+        .until("history finishes", || {
+            world
+                .logs
+                .events_where("dekopon_gatewayd", &[("event", "gateway_discord_catchup")])
+                .len()
+                == 2
+        })
+        .await;
+    assert_eq!(world.prompts().len(), 1);
+    let live = world.post(TAGGED, "new request after stop", true);
+    world.deliver(&live);
+    world.answers(2).await;
+    second.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("new request after stop"));
+    assert!(!prompts[1].contains("withdrawn request"));
+    assert_eq!(world.discord.chats.lock().posts.len(), 2);
+}
+
+#[tokio::test]
+async fn discord_reads_after_a_refused_resume_and_waits_out_the_rest_pause() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let gateway = world.start().await;
+    world.seed(TAGGED).await;
+    world.post(TAGGED, "missed while the session was lost", true);
+    world
+        .discord
+        .chats
+        .lock()
+        .refused
+        .insert(TAGGED.to_owned(), 429);
+    world.push(json!({"op":9, "d":false}));
+    assert_eq!(world.handshake().await["op"], 2);
+    world.answers(2).await;
+    gateway.stop().await;
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.reads.len(), 2);
+    assert_eq!(chats.reads[0].1, None);
+    assert_eq!(chats.reads[1].1, None);
+    assert!(chats.reads[1].2 - chats.reads[0].2 >= Duration::from_millis(1500));
+    assert!(chats.prompts[1].contains("missed while the session was lost"));
+    assert!(chats.prompts[1].contains("Discord couldn't reach me"));
+}
+
+#[tokio::test]
+async fn discord_bounds_a_look_to_ten_pages_and_one_hundred_eligible_lines() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    world.seed(TAGGED).await;
+    first.stop().await;
+    world.post(TAGGED, "below the page budget", true);
+    for _ in 0..902 {
+        world.post(TAGGED, "chatter", false);
+    }
+    let excluded = world.post(TAGGED, "below the eligible-line budget", true);
+    {
+        let mut chats = world.discord.chats.lock();
+        let row = chats
+            .rows
+            .iter_mut()
+            .find(|row| row["id"] == excluded["id"])
+            .unwrap();
+        row["author"]["id"] = json!(OTHER_USER);
+    }
+    for _ in 0..100 {
+        world.post(TAGGED, "tag withdrawn by the missed stop", true);
+    }
+    world.post(TAGGED, "stop", false);
+    let second = world.start().await;
+    world
+        .until("page and line caps are logged", || {
+            world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd",
+                    &[
+                        ("event", "gateway_discord_catchup_capped"),
+                        ("channel", TAGGED),
+                    ],
+                )
+                .len()
+                == 2
+        })
+        .await;
+    let line = world.post(TAGGED, "live after the capped look", true);
+    world.deliver(&line);
+    world.answers(2).await;
+    second.stop().await;
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.reads.len(), 10);
+    assert_eq!(chats.posts.len(), 2);
+    assert_eq!(chats.prompts.len(), 2);
+    assert!(chats.prompts[1].contains("live after the capped look"));
+    assert!(!chats.prompts[1].contains("tag withdrawn by the missed stop"));
+    assert!(
+        chats
+            .prompts
+            .iter()
+            .all(|prompt| !prompt.contains("below the eligible-line budget"))
+    );
+}
+
+#[tokio::test]
+async fn discord_does_not_read_back_a_live_stop_that_cancelled_work() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    for (index, channel) in [TAGGED, THREAD].into_iter().enumerate() {
+        world.discord.chats.lock().park_model = true;
+        let running = world.post(channel, "cancel this running request", true);
+        world.deliver(&running);
+        world
+            .until("running request reaches the model", || {
+                world.prompts().len() == index + 1
+            })
+            .await;
+        let stop = world.post(channel, "stop", false);
+        world.deliver(&stop);
+        world
+            .until("live stop cancels the turn", || {
+                world
+                    .logs
+                    .events_where(
+                        "dekopon_gatewayd",
+                        &[("event", "gateway_session_cancelled")],
+                    )
+                    .len()
+                    == index + 1
+            })
+            .await;
+    }
+    first.stop().await;
+    let second = world.start().await;
+    world
+        .until(
+            "both marked chats were checked without replaying their stops",
+            || {
+                world
+                    .logs
+                    .events_where(
+                        "dekopon_gatewayd",
+                        &[
+                            ("event", "gateway_discord_catchup"),
+                            ("chats.looked", "2"),
+                            ("lines.found", "0"),
+                        ],
+                    )
+                    .len()
+                    == 1
+            },
+        )
+        .await;
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn discord_keeps_a_fresh_waiter_when_the_previous_mark_expires() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    world.config["sessions"]["maxConcurrent"] = json!(1);
+    let first = world.start().await;
+    let old = row(
+        snowflake_ago(Duration::from_hours(25)),
+        TAGGED,
+        "yesterday's request",
+        true,
+    );
+    world.store(&old);
+    world.deliver(&old);
+    world.answers(1).await;
+
+    world.discord.chats.lock().park_model = true;
+    let blocker = world.post(DIRECT, "hold the only turn slot", false);
+    world.deliver(&blocker);
+    world
+        .until("the only slot is occupied", || world.prompts().len() == 2)
+        .await;
+    let waiting = world.post(TAGGED, "fresh request in an idle chat", true);
+    world.deliver(&waiting);
+    world
+        .until("the request waits for a slot", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd::audit",
+                    &[("audit.event", "gateway.admission"), ("outcome", "queued")],
+                )
+                .is_empty()
+        })
+        .await;
+    first.stop().await;
+    let before = world.discord.chats.lock().posts.len();
+    world.discord.chats.lock().park_model = false;
+    world.discord.changed.notify_waiters();
+    let second = world.start().await;
+    world.answers(before + 1).await;
+    second.stop().await;
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.prompts.len(), 3);
+    assert!(chats.prompts[2].contains("fresh request in an idle chat"));
+    assert!(chats.prompts[2].contains("Discord couldn't reach me"));
+    assert!(
+        chats
+            .posts
+            .iter()
+            .filter(|(channel, _)| channel == TAGGED)
+            .all(|(_, post)| post["content"] != "Stopped.")
+    );
+}
+
+#[tokio::test]
+async fn discord_applies_a_missed_follow_stop_before_counting_later_chatter() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    world.follow(FOLLOWED);
+    let first = world.start().await;
+    world.seed(FOLLOWED).await;
+    first.stop().await;
+    world.post(FOLLOWED, "stop", false);
+    for _ in 0..100 {
+        world.post(FOLLOWED, "chatter after the follow stopped", false);
+    }
+    let second = world.start().await;
+    world
+        .until("missed stop ends the follow", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd::gateway",
+                    &[("audit.event", "gateway.follow"), ("operation", "banished")],
+                )
+                .is_empty()
+        })
+        .await;
+    let tag = world.post(FOLLOWED, "explicit request after the follow stopped", true);
+    world.deliver(&tag);
+    world.answers(2).await;
+    second.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("explicit request after the follow stopped"));
+    assert!(!prompts[1].contains("chatter after the follow stopped"));
+}
+
+#[tokio::test]
+async fn discord_follow_only_recovers_untagged_lines_sent_during_the_invitation() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    let seed = row(
+        snowflake_ago(Duration::from_secs(120)),
+        FOLLOWED,
+        "seed request",
+        true,
+    );
+    world.store(&seed);
+    world.deliver(&seed);
+    world.answers(1).await;
+    let before = row(
+        snowflake_ago(Duration::from_secs(60)),
+        FOLLOWED,
+        "written before the follow",
+        false,
+    );
+    world.store(&before);
+    world.deliver(&before);
+    world
+        .until("live line is ignored before the follow", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd::gateway",
+                    &[
+                        ("event", "gateway_message_ignored"),
+                        ("reason", "not-addressed"),
+                    ],
+                )
+                .is_empty()
+        })
+        .await;
+    first.stop().await;
+    world.follow(FOLLOWED);
+    for index in 0..100 {
+        world.store(&row(
+            snowflake(&before) + index + 1,
+            FOLLOWED,
+            "earlier chatter",
+            false,
+        ));
+    }
+    world.post(FOLLOWED, "written during the follow", false);
+    let second = world.start().await;
+    world.answers(2).await;
+    second.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("written during the follow"));
+    assert!(
+        !prompts
+            .iter()
+            .any(|prompt| prompt.contains("written before the follow")
+                || prompt.contains("earlier chatter"))
+    );
+    assert!(
+        world
+            .logs
+            .events_where(
+                "dekopon_gatewayd",
+                &[
+                    ("event", "gateway_discord_catchup_capped"),
+                    ("channel", FOLLOWED)
+                ],
+            )
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn discord_resolves_replayed_role_tags_and_stops_before_deduplicating_history() {
+    let id = snowflake_ago(Duration::from_secs(1));
+    let withdrawn = role_row(id + 1, "request withdrawn by a managed-role stop");
+    let stop = role_row(id + 2, "stop");
+    let kept = role_row(id + 3, "managed-role request after stop");
+    let mut world = World::new(vec![
+        vec![],
+        [&withdrawn, &stop, &kept]
+            .into_iter()
+            .map(|line| discord_dispatch(snowflake(line), "MESSAGE_CREATE", line.clone()))
+            .collect(),
+    ])
+    .await;
+    let gateway = world.start().await;
+    let seed = row(id, TAGGED, "seed request", true);
+    world.store(&seed);
+    world.deliver(&seed);
+    world.answers(1).await;
+    world.discord.chats.lock().role_failures = [500, 500, 500].into();
+    for line in [&withdrawn, &stop, &kept] {
+        world.store(line);
+    }
+    world.push(json!({"op":7,"d":null}));
+    assert_eq!(world.handshake().await["op"], 6);
+    world.answers(2).await;
+    let tag = world.post(TAGGED, "ordinary tag after the resume", true);
+    world.deliver(&tag);
+    world.answers(3).await;
+    gateway.stop().await;
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.role_reads.len(), 4);
+    assert_eq!(chats.posts.len(), 3);
+    assert_eq!(chats.prompts.len(), 3);
+    assert!(chats.prompts[1].contains("managed-role request after stop"));
+    assert!(chats.prompts[1].contains("Discord couldn't reach me"));
+    assert!(chats.prompts[2].contains("ordinary tag after the resume"));
+    assert!(
+        !chats
+            .prompts
+            .iter()
+            .any(|prompt| prompt.contains("withdrawn by a managed-role stop"))
+    );
+}
+
+#[tokio::test]
+async fn discord_holds_replayed_managed_role_stops_and_requests_through_a_long_rate_limit() {
+    let id = snowflake_ago(Duration::from_secs(1));
+    let withdrawn = row(id + 1, TAGGED, "request withdrawn during the pause", true);
+    let stop = role_row(id + 2, "stop");
+    let kept = role_row(id + 3, "managed-role request after stop");
+    let ordinary = row(id + 4, TAGGED, "ordinary tag after the role request", true);
+    let lines = [&withdrawn, &stop, &kept, &ordinary];
+    let mut world = World::new(vec![
+        vec![],
+        lines
+            .into_iter()
+            .map(|line| discord_dispatch(snowflake(line), "MESSAGE_CREATE", line.clone()))
+            .collect(),
+    ])
+    .await;
+    let gateway = world.start().await;
+    let seed = row(id, TAGGED, "seed request", true);
+    world.store(&seed);
+    world.deliver(&seed);
+    world.answers(1).await;
+    world.discord.chats.lock().role_failures = [429].into();
+    for line in lines {
+        world.store(line);
+    }
+    world.push(json!({"op":7,"d":null}));
+    assert_eq!(world.handshake().await["op"], 6);
+    world
+        .until("Discord history read", || {
+            !world.discord.chats.lock().reads.is_empty()
+        })
+        .await;
+    let elapsed = Duration::from_secs(40);
+    elapse_role_pause(elapsed).await;
+    world.push(json!({"op":1,"d":null}));
+    world
+        .socket_payload(|frame| frame["op"] == 1 && frame["d"] == snowflake(&ordinary))
+        .await;
+    let heartbeat = tokio::time::Instant::now();
+    assert_eq!(world.discord.chats.lock().role_reads.len(), 1);
+    assert_eq!(world.prompts().len(), 1);
+    elapse_role_pause(ROLE_PAUSE - elapsed).await;
+    world.answers(3).await;
+    gateway.stop().await;
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.prompts.len(), 3);
+    assert!(chats.prompts[1].contains("managed-role request after stop"));
+    assert!(chats.prompts[1].contains("Discord couldn't reach me"));
+    assert!(chats.prompts[2].contains("ordinary tag after the role request"));
+    assert_eq!(chats.role_reads.len(), 2);
+    assert!(heartbeat < chats.role_reads[1]);
+    assert!(chats.role_reads[1] - chats.role_reads[0] >= ROLE_PAUSE);
+}
+
+#[tokio::test]
+async fn discord_retries_a_long_rate_limited_role_lookup_for_history_after_restart() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    world.seed(TAGGED).await;
+    first.stop().await;
+    let id = current_snowflake().max(world.next_id + 1);
+    world.store(&row(id, TAGGED, "request withdrawn from history", true));
+    world.store(&role_row(id + 1, "stop"));
+    world.store(&role_row(id + 2, "managed-role request from history"));
+    world.store(&row(id + 3, TAGGED, "ordinary tag from history", true));
+    world.discord.chats.lock().role_failures = [429].into();
+    let second = world.start().await;
+    world
+        .until("Discord records the role rate limit", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd",
+                    &[("event", "gateway_role_unresolved"), ("status", "429")],
+                )
+                .is_empty()
+        })
+        .await;
+    elapse_role_pause(ROLE_PAUSE).await;
+    world.answers(3).await;
+    second.stop().await;
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.role_reads.len(), 2);
+    assert!(chats.role_reads[1] - chats.role_reads[0] >= ROLE_PAUSE);
+    assert_eq!(chats.prompts.len(), 3);
+    assert!(chats.prompts[1].contains("managed-role request from history"));
+    assert!(chats.prompts[1].contains("Discord couldn't reach me"));
+    assert!(chats.prompts[2].contains("ordinary tag from history"));
+}
+
+#[tokio::test]
+async fn discord_holds_live_stop_and_tag_during_a_global_role_pause_after_restart() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    world.seed(TAGGED).await;
+    first.stop().await;
+    world.next_id = current_snowflake().max(world.next_id + 1);
+    world.store(&role_row(
+        world.next_id,
+        "managed-role request withdrawn by a live stop",
+    ));
+    {
+        let mut chats = world.discord.chats.lock();
+        chats.role_failures = [429].into();
+        chats.role_rate_limit_global = true;
+    }
+
+    let second = world.start().await;
+    world
+        .until("Discord records the global role rate limit", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd",
+                    &[("event", "gateway_role_unresolved"), ("status", "429")],
+                )
+                .is_empty()
+        })
+        .await;
+    let stop = world.post(TAGGED, "stop", false);
+    let kept = world.post(TAGGED, "live tag after the stop", true);
+    world.deliver(&stop);
+    world.deliver(&kept);
+    world.push(json!({"op":1,"d":null}));
+    world
+        .socket_payload(|frame| frame["op"] == 1 && frame["d"] == snowflake(&kept))
+        .await;
+    let elapsed = Duration::from_secs(20);
+    elapse_role_pause(elapsed).await;
+    assert_eq!(world.discord.chats.lock().role_reads.len(), 1);
+    assert_eq!(world.prompts().len(), 1);
+    elapse_role_pause(ROLE_PAUSE - elapsed).await;
+    world.answers(2).await;
+    second.stop().await;
+
+    let chats = world.discord.chats.lock();
+    assert_eq!(chats.role_reads.len(), 2);
+    assert!(chats.role_reads[1] - chats.role_reads[0] >= ROLE_PAUSE);
+    assert_eq!(chats.posts.len(), 2);
+    assert_eq!(chats.prompts.len(), 2);
+    assert!(chats.prompts[1].contains("live tag after the stop"));
+    assert!(!chats.prompts[1].contains("managed-role request withdrawn by a live stop"));
+}

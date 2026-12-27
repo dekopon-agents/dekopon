@@ -41,6 +41,7 @@ pub const MAIL_WHO_PATH: &str = "/v1/mail/who";
 pub const MAIL_WHO_OPERATION: &str = "mail.who";
 pub const MODELS_OPERATION: &str = "agent.models";
 pub const SPAWN_OPERATION: &str = "agent.spawn";
+pub const SPAWN_CAPABILITY: &str = "gateway-control.agent.spawn";
 pub const SUBAGENT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const ASSERTION_LIFETIME_SECONDS: u64 = 15;
 
@@ -70,7 +71,7 @@ struct Call {
     transport_kind: ChatTransportKind,
     conversation: Conversation,
     invocation: InvocationId,
-    // Only a `mail.who` token carries it: an older gateway refuses a claim it doesn't know.
+    // Only a token for a question carries it: an older gateway refuses a claim it doesn't know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider: Option<ProviderId>,
 }
@@ -467,6 +468,11 @@ impl Verifier {
             audience,
             keys,
         }
+    }
+
+    #[must_use]
+    pub fn audience(&self) -> &str {
+        &self.audience
     }
 
     fn check(

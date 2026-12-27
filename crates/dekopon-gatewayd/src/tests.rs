@@ -98,6 +98,7 @@ mod derived_assets;
 #[path = "tests/digests.rs"]
 mod digests;
 mod discord;
+mod discord_missed;
 #[path = "tests/durable_store.rs"]
 mod durable_store;
 #[path = "tests/failover.rs"]
