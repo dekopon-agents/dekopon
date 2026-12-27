@@ -30,6 +30,7 @@ indexmap.workspace = true
 jaq-core.workspace = true
 jaq-json.workspace = true
 jaq-std.workspace = true
+regex-automata.workspace = true
 regex-bites.workspace = true
 rustix.workspace = true
 serde = { workspace = true, features = ["rc"] }

@@ -30,6 +30,21 @@ fn rules_fields_and_functions_run_over_a_real_reader() {
         ("NR==2", "x\ny\nz\n", "y\n"),
         ("/err/{n++} END{print n+0}", "ok\nerr 1\nerr 2\n", "2\n"),
         (
+            r#"tolower($0) ~ /\yécole\y/ {print ($0 ~ /\b/)}"#,
+            "ÉCOLE\nÉCOLEs\nÉCOLE\x08\n",
+            "0\n1\n",
+        ),
+        (
+            r#"{r="[[:upper:]]+"; gsub(r,"X"); print}"#,
+            "ÉЖé日\n",
+            "Xé日\n",
+        ),
+        (
+            r#"/^\w+\s\S+$/ {gsub(/\W+/,":"); print}"#,
+            "Жé\u{3000}日\n",
+            "Жé:日\n",
+        ),
+        (
             "{c[$1]++} END{for(k in c)print k,c[k]}",
             "b\na\nb\n",
             "a 1\nb 2\n",

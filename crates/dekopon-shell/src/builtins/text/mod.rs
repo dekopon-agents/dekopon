@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use regex_bites::{Regex, RegexBuilder};
+use regex_automata::{Input, meta, util::syntax};
 
 use crate::builtins::CommandFailure;
 use basic::{Basic, Plain, Refusal};
@@ -8,6 +8,7 @@ use basic::{Basic, Plain, Refusal};
 pub(crate) mod basic;
 #[cfg(test)]
 mod basic_tests;
+mod classes;
 pub(crate) mod cut;
 pub(crate) mod extra;
 #[cfg(test)]
@@ -45,10 +46,9 @@ pub(crate) fn check_extended_length(command: &str, pattern: &str) -> Result<(), 
 pub(crate) fn basic_pattern(
     command: &str,
     pattern: &str,
-    ignore_case: bool,
     used_bytes: &mut usize,
 ) -> Result<Basic, CommandFailure> {
-    let basic = basic::translate(pattern, ignore_case, *used_bytes)
+    let basic = basic::translate(pattern, *used_bytes)
         .map_err(|refusal| refused(command, pattern, refusal))?;
     if basic.plain.is_none() {
         *used_bytes += pattern.len();
@@ -73,9 +73,7 @@ pub(crate) fn basic_regex(
     if pattern.len() > EXTENDED_PATTERN_MAX_BYTES {
         return Err(refused(command, pattern, Refusal::TooLong));
     }
-    build(extended, ignore_case).map_err(|error| {
-        CommandFailure::usage(format!("{command}: `{pattern}` did not compile: {error}"))
-    })
+    build(extended, ignore_case, || format!("{command}: `{pattern}`"))
 }
 
 const MAX_LIST_ENTRIES: usize = 65_536;
@@ -102,19 +100,87 @@ pub(crate) fn build_extended(
     pattern: &str,
     ignore_case: bool,
 ) -> Result<Regex, CommandFailure> {
-    build(compiled, ignore_case).map_err(|error| {
-        CommandFailure::usage(format!(
-            "{command}: -E pattern {pattern:?} did not compile: {error}"
-        ))
+    build(compiled, ignore_case, || {
+        format!("{command}: -E pattern {pattern:?}")
     })
 }
 
-fn build(compiled: &str, ignore_case: bool) -> Result<Regex, regex_bites::Error> {
-    RegexBuilder::new(compiled)
-        .case_insensitive(ignore_case)
-        .size_limit(EXTENDED_PATTERN_SIZE_LIMIT)
-        .nest_limit(EXTENDED_PATTERN_NEST_LIMIT)
-        .build()
+#[derive(Clone, Debug)]
+pub(crate) enum Regex {
+    Scalar(regex_bites::Regex),
+    Unicode(meta::Regex),
+}
+
+impl Regex {
+    pub(crate) fn captures_len(&self) -> usize {
+        match self {
+            Self::Scalar(regex) => regex.captures_len(),
+            Self::Unicode(regex) => regex.captures_len(),
+        }
+    }
+
+    pub(crate) fn find_at(&self, text: &str, at: usize) -> Option<Range<usize>> {
+        match self {
+            Self::Scalar(regex) => regex.find_at(text, at).map(|found| found.range()),
+            Self::Unicode(regex) => regex
+                .find(Input::new(text).range(at..))
+                .map(|found| found.range()),
+        }
+    }
+
+    pub(crate) fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Scalar(regex) => regex.is_match(text),
+            Self::Unicode(regex) => regex.is_match(text),
+        }
+    }
+}
+
+fn build(
+    compiled: &str,
+    ignore_case: bool,
+    label: impl FnOnce() -> String,
+) -> Result<Regex, CommandFailure> {
+    let failure = |error: &dyn std::error::Error| {
+        CommandFailure::usage(format!(
+            "{} did not compile: {}",
+            label(),
+            dekopon_core::error_chain(error)
+        ))
+    };
+    // A scalar dot takes one state, so long runs still fit the compiled size limit.
+    if !ignore_case
+        && !compiled.contains('\\')
+        && !compiled.contains("[:")
+        && compiled
+            .split("(?")
+            .skip(1)
+            .all(|flags| flags.starts_with(':') || flags.starts_with("s)"))
+    {
+        return regex_bites::RegexBuilder::new(compiled)
+            .size_limit(EXTENDED_PATTERN_SIZE_LIMIT)
+            .nest_limit(EXTENDED_PATTERN_NEST_LIMIT)
+            .build()
+            .map(Regex::Scalar)
+            .map_err(|error| failure(&error));
+    }
+    // A reverse automaton for two Unicode words would exceed the pattern budget.
+    meta::Regex::builder()
+        .configure(
+            meta::Regex::config()
+                .nfa_size_limit(Some(EXTENDED_PATTERN_SIZE_LIMIT))
+                .dfa(false)
+                .hybrid(false)
+                .onepass(false),
+        )
+        .syntax(
+            syntax::Config::new()
+                .case_insensitive(ignore_case)
+                .nest_limit(EXTENDED_PATTERN_NEST_LIMIT),
+        )
+        .build(&classes::translate(compiled))
+        .map(Regex::Unicode)
+        .map_err(|error| failure(&error))
 }
 
 #[derive(Clone, Debug)]
@@ -143,7 +209,7 @@ impl Pattern {
         ignore_case: bool,
         used_bytes: &mut usize,
     ) -> Result<Self, CommandFailure> {
-        let Basic { extended, plain } = basic_pattern(command, pattern, ignore_case, used_bytes)?;
+        let Basic { extended, plain } = basic_pattern(command, pattern, used_bytes)?;
         match plain {
             Some(plain) => Ok(Self::plain(plain, ignore_case)),
             None => basic_regex(command, pattern, &extended, ignore_case).map(Self::Regex),
@@ -179,9 +245,7 @@ impl Pattern {
         budget: &crate::limits::Budget,
     ) -> Result<Option<Range<usize>>, dekopon_process::LimitExceeded> {
         let (needle, anchored_start, anchored_end, ignore_case) = match self {
-            Self::Regex(regex) => {
-                return Ok(regex.find_at(line, from).map(|found| found.range()));
-            }
+            Self::Regex(regex) => return Ok(regex.find_at(line, from)),
             Self::Literal {
                 needle,
                 anchored_start,
@@ -345,6 +409,38 @@ mod tests {
     }
 
     #[test]
+    fn basic_and_extended_classes_agree_with_gnu_in_a_utf8_locale() {
+        for (source, inside, outside) in [
+            ("[[:alpha:]]", "éЖ日", "1_"),
+            ("[[:alnum:]]", "éЖ日1", "_—"),
+            ("[[:lower:]]", "éж", "ÉЖ日"),
+            ("[[:upper:]]", "ÉЖ", "éж日"),
+            ("[[:space:]]", "\u{2028}\u{3000}", "\u{85}\u{a0}"),
+            ("[[:blank:]]", "\t\u{3000}", "\u{2028}\u{a0}"),
+            ("[[:cntrl:]]", "\u{85}\u{2028}", "\u{3000}é"),
+            ("[[:graph:]]", "日🙂\u{a0}", "\u{3000}\u{85}"),
+            ("[[:print:]]", "日🙂\u{3000}", "\u{2028}\u{85}"),
+            ("[[:punct:]]", "—🙂\u{301}", "日\u{3000}"),
+            (r"\w", "éЖ日_", "—\u{301}"),
+            (r"\W", "—\u{301}", "éЖ日_"),
+            (r"\s", "\u{2028}\u{3000}", "\u{85}\u{a0}"),
+            (r"\S", "\u{85}\u{a0}", "\u{2028}\u{3000}"),
+        ] {
+            for pattern in [compile(source, false), compile_extended(source, false)] {
+                for c in inside.chars().chain(outside.chars()) {
+                    assert_eq!(
+                        pattern.matches(&c.to_string()),
+                        inside.contains(c),
+                        "{source} on {c:?}"
+                    );
+                }
+            }
+        }
+        assert!(compile_extended(r"^\\w[[:alpha:][:digit:]]+$", false).matches(r"\wé9"));
+        assert!(compile_extended(r"(?i)école|x", false).matches("ÉCOLE"));
+    }
+
+    #[test]
     fn an_uncompilable_extended_pattern_reports_the_engine_error_by_name() {
         let failure =
             Pattern::extended("grep", "a(", false).expect_err("an unclosed group is refused");
@@ -376,5 +472,18 @@ mod tests {
         let deep = format!("{}a{}", "(".repeat(64), ")".repeat(64));
         let failure = Pattern::extended("grep", &deep, false).expect_err("too deep");
         assert!(format!("{failure:?}").contains("nesting"), "{failure:?}");
+
+        for pattern in [
+            r"\w{100}".to_owned(),
+            format!(r"{}\w{}", "(".repeat(17), ")".repeat(17)),
+        ] {
+            assert!(matches!(
+                Pattern::extended("grep", &pattern, false),
+                Err(crate::builtins::CommandFailure::Status {
+                    status: dekopon_process::ExitCode::SYNTAX,
+                    ..
+                })
+            ));
+        }
     }
 }

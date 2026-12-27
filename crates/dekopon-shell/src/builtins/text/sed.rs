@@ -2,7 +2,7 @@ use std::{cell::LazyCell, iter::Peekable, num::NonZeroUsize, ops::Range, str::Ch
 
 use clap::{Arg, ArgAction};
 use dekopon_process::pipe::CHUNK_BYTES;
-use regex_bites::{Captures, Regex};
+use regex_automata::Input;
 
 use crate::{
     builtins::{Builtin, CommandFailure, awk::Bracket, parse_flags_or, unsupported_flag},
@@ -10,7 +10,7 @@ use crate::{
 };
 
 use super::{
-    EXTENDED_PATTERN_MAX_BYTES,
+    EXTENDED_PATTERN_MAX_BYTES, Regex,
     basic::{Basic, Plain},
 };
 
@@ -583,7 +583,7 @@ impl Patterns {
             }
             Syntax::Basic => {
                 let Basic { extended, plain } =
-                    super::basic_pattern("sed", pattern, ignore_case, &mut self.used_bytes)?;
+                    super::basic_pattern("sed", pattern, &mut self.used_bytes)?;
                 match plain {
                     Some(Plain {
                         needle,
@@ -705,10 +705,7 @@ impl Substitution {
                 let text = match part {
                     Part::Text(text) => text,
                     Part::Matched => &line[found.clone()],
-                    Part::Group(group) => captures
-                        .as_ref()
-                        .and_then(|captures| captures.get(*group))
-                        .map_or("", |found| found.as_str()),
+                    Part::Group(group) => captures.get(*group).copied().unwrap_or_default(),
                 };
                 open = open && write(text, budget)?;
             }
@@ -726,10 +723,27 @@ impl Matcher {
         }
     }
 
-    fn captures<'a>(&self, line: &'a str, start: usize) -> Option<Captures<'a>> {
+    fn captures<'a>(&self, line: &'a str, start: usize) -> [&'a str; 10] {
         match self {
-            Self::Literal { .. } => None,
-            Self::Regex(regex) => regex.captures_at(line, start),
+            Self::Literal { .. } => [""; 10],
+            Self::Regex(Regex::Scalar(regex)) => {
+                let captures = regex.captures_at(line, start);
+                std::array::from_fn(|group| {
+                    captures
+                        .as_ref()
+                        .and_then(|c| c.get(group))
+                        .map_or("", |found| found.as_str())
+                })
+            }
+            Self::Regex(Regex::Unicode(regex)) => {
+                let mut captures = regex.create_captures();
+                regex.captures(Input::new(line).range(start..), &mut captures);
+                std::array::from_fn(|group| {
+                    captures
+                        .get_group(group)
+                        .map_or("", |span| &line[span.range()])
+                })
+            }
         }
     }
 
@@ -749,10 +763,13 @@ impl Matcher {
         visit: impl FnMut(Range<usize>, &mut Budget) -> Result<bool, CommandFailure>,
     ) -> Result<(), CommandFailure> {
         match self {
-            Self::Regex(regex) => visit_each(
-                regex
-                    .find_iter(line)
-                    .map(|found| found.start()..found.end()),
+            Self::Regex(Regex::Scalar(regex)) => visit_each(
+                regex.find_iter(line).map(|found| found.range()),
+                budget,
+                visit,
+            ),
+            Self::Regex(Regex::Unicode(regex)) => visit_each(
+                regex.find_iter(line).map(|found| found.range()),
                 budget,
                 visit,
             ),
@@ -1288,6 +1305,34 @@ mod tests {
     #[test]
     fn the_i_flag_folds_case() {
         assert_eq!(sed(&["s/A/X/gi"], json!("Banana")).value, json!("BXnXnX"));
+        assert_eq!(
+            sed(&["-E", r"s/\b(école|ж)\b/<\1>/gi"], json!("ÉCOLE Ж")).value,
+            json!("<ÉCOLE> <Ж>")
+        );
+    }
+
+    #[test]
+    fn stop_between_unicode_matches_ends_the_substitution() {
+        use dekopon_process::{CallBudget, CancelSignal, LimitExceeded, TreeContext};
+        let limits = Limits::default();
+        let (handle, signal) = CancelSignal::pair();
+        let tree = TreeContext::new(limits, CallBudget::new(1), crate::test_threads())
+            .with_cancel(vec![signal]);
+        let mut budget = Budget::start_tree(limits, tree);
+        let mut patterns = super::Patterns {
+            syntax: Syntax::Extended,
+            used_bytes: 0,
+        };
+        let matcher = patterns.matcher(r"\w+", false).unwrap();
+        let line = "é 日";
+        let mut seen = Vec::new();
+        let result = matcher.each_match(line, &mut budget, |found, _| {
+            seen.push(&line[found]);
+            handle.cancel();
+            Ok(true)
+        });
+        assert_eq!(seen, ["é"]);
+        assert_eq!(result, Err(CommandFailure::from(LimitExceeded::Cancelled)));
     }
 
     #[test]

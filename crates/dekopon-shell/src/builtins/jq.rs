@@ -35,6 +35,7 @@ pub(crate) const HELP: &str = concat!(
     "Input comes from the pipe, or from the FILE operands after the filter, read as one stream.\n",
     "Unlike jq: each JSON result prints on one line, with or without -c; ",
     "integers past 64 bits can lose precision (100000000000000000001 prints 1e+20); ",
+    "regex classes and case-insensitive matching are ASCII-only; ",
     "debug and stderr print nothing extra; a failing filter exits 1, not 5.\n",
     "Refused: every other flag (--argjson -e -j -R -S ...); ",
     "input inputs now env $ENV @csv @tsv IN INDEX tostream; regex look-around."

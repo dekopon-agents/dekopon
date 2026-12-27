@@ -9,6 +9,7 @@ mod parse;
 #[cfg(test)]
 mod tests;
 
+use crate::builtins::text::Regex;
 use crate::interp::telemetry::StageObservation;
 use crate::{builtins::CommandFailure, limits::Budget};
 use dekopon_process::{
@@ -19,7 +20,6 @@ use dekopon_process::{LimitExceeded, ThreadName};
 use eval::{Engine, Flow, Text, Value};
 pub(crate) use lex::Bracket;
 use parse::{Program, Refusal};
-use regex_bites::Regex;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum AwkError {
