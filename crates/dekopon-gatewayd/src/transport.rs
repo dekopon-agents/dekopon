@@ -1704,12 +1704,14 @@ pub(crate) fn credential_client(timeout: Duration) -> reqwest::ClientBuilder {
     )
 }
 
+pub(crate) const INBOUND_TRUNCATION: &str = "\n[message truncated by the gateway]";
+
 pub(crate) fn bound_inbound(text: &str) -> String {
     if text.len() <= MAX_INBOUND_TEXT_BYTES {
         return text.to_owned();
     }
     let head = floor_boundary(text, MAX_INBOUND_TEXT_BYTES);
-    format!("{}\n[message truncated by the gateway]", &text[..head])
+    format!("{}{INBOUND_TRUNCATION}", &text[..head])
 }
 
 pub(crate) fn bound_outbound(text: &str) -> String {

@@ -44,7 +44,7 @@ pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
 }
 
 pub(super) fn unregistered(message: &InboundMessage, cap: usize) -> String {
-    use crate::transport::SlackRoomText;
+    use crate::transport::{INBOUND_TRUNCATION, SlackRoomText};
     let source = match message.message_id {
         MessageId::Follow(..) | MessageId::Untagged(_) => "untagged room post",
         MessageId::QuestionAnswer(_) => "room answer",
@@ -75,21 +75,30 @@ pub(super) fn unregistered(message: &InboundMessage, cap: usize) -> String {
         Some(SlackRoomText::WithPreview(text)) => (text, &[][..]),
         None => return String::new(),
     };
-    let end = text.char_indices().find_map(|(at, c)| {
+    let mut kept = text.as_str();
+    let mut marked_end = None;
+    for (at, c) in text.char_indices() {
+        if left >= INBOUND_TRUNCATION.len() {
+            marked_end = Some(at);
+        }
         let bytes = match c {
             '"' | '\\' => 2,
             '\0'..='\u{1f}' => serde_json::json!(c).to_string().len() - 2,
             _ => c.len_utf8(),
         };
-        match left.checked_sub(bytes) {
-            Some(rest) => {
-                left = rest;
-                None
-            }
-            None => Some(at),
-        }
-    });
-    post.push_str(&serde_json::json!(&text[..end.unwrap_or(text.len())]).to_string());
+        let Some(rest) = left.checked_sub(bytes) else {
+            let Some(end) = marked_end else {
+                return String::new();
+            };
+            kept = &text[..end];
+            break;
+        };
+        left = rest;
+    }
+    post.push_str(&serde_json::json!(kept).to_string());
+    if kept.len() < text.len() {
+        post.push_str(INBOUND_TRUNCATION);
+    }
     for file in files {
         let name = format!("\n[filename: {}]", serde_json::json!(file.name));
         if post.len() + name.len() > cap {
@@ -840,21 +849,32 @@ mod tests {
 
     #[test]
     fn every_capture_cut_keeps_a_complete_room_quote_or_no_words() {
-        let words = "09:20\n\"west\"\\\u{1}🛳";
+        let words = "09:20\n\"west\"\\\u{1}🛳 and the rest of the ship's log";
         let mut post = crate::tests::group_turn("u3", "1");
         post.slack_room_text = Some(crate::transport::SlackRoomText::Authored(words.into()));
         post.assets.clear();
         let header = "[gateway: room post from u3, not registered here]\n";
+        let warning = "\n[message truncated by the gateway]";
         let whole = format!("{header}{}", serde_json::json!(words));
-        for cap in 1..=whole.len() {
+        for cap in 0..whole.len() {
             let shown = unregistered(&post, cap);
             assert!(shown.len() <= cap);
-            if cap < header.len() + 2 {
+            if cap < header.len() + 2 + warning.len() {
                 assert!(shown.is_empty());
             } else {
-                let body = shown.strip_prefix(header).unwrap();
+                let body = shown
+                    .strip_prefix(header)
+                    .unwrap()
+                    .strip_suffix(warning)
+                    .unwrap();
                 let retained: String = serde_json::from_str(body).unwrap();
-                assert!(words.starts_with(&retained));
+                let next = words
+                    .strip_prefix(&retained)
+                    .unwrap()
+                    .chars()
+                    .next()
+                    .unwrap();
+                assert!(shown.len() + serde_json::json!(next).to_string().len() - 2 > cap);
             }
         }
         assert_eq!(unregistered(&post, whole.len()), whole);
