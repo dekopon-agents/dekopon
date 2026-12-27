@@ -46,10 +46,14 @@ async fn boot_pretend(responses: Vec<Value>, timing: &Timing) -> Fixture {
 }
 
 fn command(fixture: &Fixture, arguments: &[&str]) -> Command {
+    command_at(&fixture.socket(), arguments)
+}
+
+fn command_at(socket: &Path, arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"));
     command
         .args(["fauxlack", arguments[0], "--socket"])
-        .arg(fixture.socket())
+        .arg(socket)
         .args(&arguments[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -465,6 +469,68 @@ async fn ctrl_c_stops_the_turn_this_post_started() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn after_ctrl_c_a_post_prints_a_finished_answer_or_leaves() {
+    use tokio::io::AsyncBufReadExt as _;
+
+    enum Then {
+        Answer,
+        Silence,
+        SecondInterrupt,
+    }
+    for (then, code, stdout, warned) in [
+        (Then::Answer, 0, "Just done.\n", false),
+        (Then::Silence, 4, "", true),
+        (Then::SecondInterrupt, 4, "", false),
+    ] {
+        let directory = temporary();
+        let socket = directory.path().join("pretend.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut child = command_at(
+            &socket,
+            &["post", "--from", "alice", "--in", "dalice", "hi"],
+        )
+        .spawn()
+        .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        let post = lines.next_line().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&post).unwrap()["post"]["text"],
+            "hi"
+        );
+        let posted = json!({"posted": {"id": "m1", "place": "dalice",
+            "turns": [{"agent": "bot", "trace": "trace"}]}});
+        writer
+            .write_all(format!("{posted}\n").as_bytes())
+            .await
+            .unwrap();
+        read_steps_until(&mut child, "posted m1 in dalice").await;
+        interrupt(&child);
+        let stop = lines.next_line().await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&stop).unwrap(), "stop");
+        match then {
+            Then::Answer => {
+                let message = json!({"message": {"id": "m2", "author": "bot", "name": "bot",
+                    "text": "Just done.", "files": []}});
+                let ended = json!({"ended": {"outcome": "answered"}});
+                writer
+                    .write_all(format!("{message}\n{ended}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            Then::Silence => {}
+            Then::SecondInterrupt => interrupt(&child),
+        }
+        let output = wait(child).await;
+        assert_eq!(output.status.code(), Some(code), "{}", err(&output));
+        assert_eq!(out(&output), stdout);
+        assert!(err(&output).contains("Asked the gateway to stop this turn."));
+        assert_eq!(err(&output).contains("may still run"), warned);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_command_that_is_killed_leaves_its_turn_running_and_read_shows_the_answer() {
     let _audit = Audit::unread().await;
     let hold = ModelHold::new();
@@ -587,6 +653,7 @@ async fn a_refused_post_says_why_and_asks_no_model() {
         .and_then(|file| file.set_len(200 * 1024 * 1024))
         .expect("a sparse file");
     let long = "x".repeat(17 * 1024);
+    let oversized_line = "x".repeat(65 * 1024);
     let people = "--from takes one of: ualice (Alice), ubob (Bob), ucarol (Carol)";
     let unknown = "policy does not let drn:fauxlack:user:acme:ucarol use this agent here";
     let table: &[(&[&str], &[&str])] = &[
@@ -645,6 +712,10 @@ async fn a_refused_post_says_why_and_asks_no_model() {
         (
             &["--from", "alice", "--in", "dalice", &long],
             &["the text is 17408 bytes"],
+        ),
+        (
+            &["--from", "alice", "--in", "dalice", &oversized_line],
+            &["this line is over 64 KiB"],
         ),
         (
             &[

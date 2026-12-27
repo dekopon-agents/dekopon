@@ -647,6 +647,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_oversized_reply_is_refused_before_the_newline() {
+        let (ours, mut gateway) = UnixStream::pair().unwrap();
+        let mut lines = Lines::new(ours.into_split().0, None);
+        let bytes = vec![b'x'; 6 * super::MAX_LINE_BYTES + 1];
+        let (sent, reply) = tokio::join!(gateway.write_all(&bytes), async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), lines.line())
+                .await
+                .unwrap()
+        });
+        sent.unwrap();
+        assert!(matches!(reply, Err(ClientError::LongReply)));
+    }
+
+    #[tokio::test]
     async fn a_file_the_gateway_stops_sending_halfway_leaves_nothing() {
         let out = crate::tests::temporary();
         let (ours, mut gateway) = UnixStream::pair().unwrap();
