@@ -963,6 +963,14 @@ when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
         wakes,
         timing.grant_progress,
     );
+    if timing.fauxlack.is_some() {
+        for entry in broker_document["providers"].as_array_mut().unwrap() {
+            let source = Path::new(entry.as_str().unwrap());
+            let private = directory.join(source.file_name().unwrap());
+            write_owner_only(&private, &fs::read(source).expect("provider fixture"));
+            *entry = json!(private);
+        }
+    }
     (broker_document, policies)
 }
 

@@ -5699,6 +5699,10 @@ async fn a_step_whose_capability_the_policy_does_not_permit_is_refused_as_grant(
     let refusals = fixture.refusals().await;
     assert_eq!(refusals.len(), 1, "{refusals:?}");
     assert_eq!(refusals[0].step, "fetch");
+    assert_eq!(
+        refusals[0].to_string(),
+        "approve: fetch: grant: policy-denied: no permit matched"
+    );
     assert!(
         matches!(
             &refusals[0].refused,
@@ -5743,7 +5747,10 @@ async fn a_step_naming_a_login_the_policy_forbids_its_person_is_refused() {
     let pick = json!([WORKFLOW_LOGIN]);
     fixture.log_in(&pick, "http-probe.fetch", LOGIN_FORBIDDEN);
     fixture
-        .assert_login_refused(LOGIN_UNUSABLE, "fetch-for-chat-agent, no-login")
+        .assert_login_refused(
+            &format!("{LOGIN_UNUSABLE}: forbid no-login"),
+            "fetch-for-chat-agent, no-login",
+        )
         .await;
 
     fixture.log_in(&pick, "http-probe.fetch", "");
@@ -5757,7 +5764,10 @@ async fn a_step_naming_no_login_is_refused_when_the_policy_forbids_its_default()
     let default = json!({"default": [WORKFLOW_LOGIN]});
     fixture.log_in(&default, "http-probe.fetch", LOGIN_FORBIDDEN);
     fixture
-        .assert_login_refused(LOGIN_CLOSED_HERE, "fetch-for-chat-agent, no-login")
+        .assert_login_refused(
+            &format!("{LOGIN_CLOSED_HERE}: forbid no-login"),
+            "fetch-for-chat-agent, no-login",
+        )
         .await;
 
     fixture.log_in(&default, "http-probe.fetch", "");
@@ -5853,7 +5863,7 @@ async fn a_step_with_a_default_for_each_host_passes_while_one_of_them_is_open() 
         assert!(
             told.starts_with(&format!(
                 "approve: fetch: grant: secret-denied: login {WORKFLOW_LOGIN}, \
-                 {OTHER}{LOGIN_CLOSED_HERE}; "
+                 {OTHER}{LOGIN_CLOSED_HERE}: forbid no-login, no-other; "
             )) && told
                 .ends_with("(policies that matched: fetch-for-chat-agent, no-login, no-other)"),
             "{told}"
@@ -5866,9 +5876,10 @@ fn a_refused_vm_login_prints_which_one_failed() {
     use super::workflows::{GrantRefusal, Refused};
 
     let refused = Refused::Grant(GrantRefusal::Login {
+        denial: None,
         logins: vec![WORKFLOW_LOGIN.parse().expect("DRN")],
         reason: "secret-denied",
-        policy_ids: vec!["fetch-for-chat-agent".to_owned()],
+        policy_ids: Box::new(["fetch-for-chat-agent".to_owned()]),
         detail: Some(Box::new(dekopon_core::ProviderFailureDetail::new(
             "vm-precondition-failed",
             "runner bearer: secret-denied",

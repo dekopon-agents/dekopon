@@ -8,6 +8,10 @@ const WAIT: Duration = Duration::from_secs(30);
 const DAY: u64 = 86_400;
 
 pub(super) fn configure_broker(config: &mut Value, policies: &mut String, api: Option<&str>) {
+    config["rooms"] = json!({
+        "team":{"transport":"acme-chat","id":"cteam","use":{"team":["read"]}},
+        "personal":{"transport":"acme-chat","id":"dalice","use":{"alice":["read","extra"]}}
+    });
     config["principals"]["random-space"] =
         json!({"subjects":["drn:fauxlack:channel:acme:crandom"]});
     policies.push_str(&format!(r#"
@@ -333,6 +337,25 @@ async fn channel_schedule_and_watch_wakes_run_as_space_while_dm_wakes_remain_per
             ))
             .text,
             "Fresh."
+        );
+        let grant = if container == "cteam" {
+            "dekopon-broker-tools..team..read..room..team"
+        } else {
+            "dekopon-broker-tools..alice..read..room..personal"
+        };
+        assert_eq!(
+            audit
+                .capture
+                .events_where(
+                    "dekopon_broker",
+                    &[
+                        ("turn.started_by", "wake"),
+                        ("decision.point", "invocation"),
+                        ("policy.ids", grant)
+                    ]
+                )
+                .len(),
+            1
         );
         if container == "cteam" {
             assert_space_read(&audit, "cli-probe.upper", "wake", root.id());

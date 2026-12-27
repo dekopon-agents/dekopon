@@ -140,6 +140,11 @@ impl fmt::Debug for Conversation {
 
 impl Conversation {
     #[must_use]
+    pub fn possible_id(value: &str) -> bool {
+        bounded_scope_part(value) && lowercase_scope_value(value)
+    }
+
+    #[must_use]
     pub fn key(&self) -> String {
         match &self.thread {
             Some(thread) => format!("{}:{thread}", self.id),
