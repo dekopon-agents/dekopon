@@ -16,7 +16,7 @@ use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tracing::{Instrument as _, Span};
 
-use super::{SeenIds, catchup, marks};
+use super::{PostFate, SeenIds, catchup, marks};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
@@ -2117,6 +2117,12 @@ impl DiscordDriver {
         if response.status().is_success() {
             return Ok(());
         }
+        if route.call == Call::Edit {
+            return Err(TransportError::ReplyRefused {
+                status: response.status().as_u16(),
+                service_code: None,
+            });
+        }
         Err(TransportError::Service {
             code: dekopon_core::RemoteText::numbered(
                 "http-",
@@ -2221,6 +2227,20 @@ impl DiscordDriver {
         }
         self.edit_liveness_message(message, body, false, previews)
             .await
+            .map_err(|source| {
+                if let TransportError::Request(_) | TransportError::ReplyRefused { .. } = &source
+                    && source.fate() == PostFate::Unconfirmed
+                {
+                    TransportError::Undelivered {
+                        confirmed: 0,
+                        fate: PostFate::Unconfirmed,
+                        files: PostFate::Refused,
+                        source: Box::new(source),
+                    }
+                } else {
+                    source
+                }
+            })
     }
 
     async fn create_message(&self, channel_id: &str, body: &Value) -> Result<(), TransportError> {
@@ -2728,6 +2748,12 @@ struct Post {
 fn answer_posts(reply: &OutboundReply) -> Vec<Post> {
     let footer = reply.footer.as_ref();
     if reply.steps.is_none() && reply.text.encode_utf16().count() <= MAX_MESSAGE_CHARS {
+        if footer.is_none() && !reply.images.is_empty() && reply.text.trim().is_empty() {
+            return vec![Post {
+                body: text_body(""),
+                confirms: 0,
+            }];
+        }
         let suffix = footer.map(crate::progress::Footer::discord_suffix);
         let chunks = crate::progress::Footer::chunks(
             &reply.text,

@@ -2314,6 +2314,36 @@ async fn a_refused_finalize_deletes_the_surface_but_one_that_missed_its_deadline
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_discord_final_edit_past_the_progress_deadline_leaves_the_answer_unconfirmed() {
+    let (recorder, driver) = test_driver(Offers::default(), Duration::from_secs(3));
+    let mut input = inputs(
+        driver,
+        ProgressDetail::Plain,
+        liveness(false),
+        SessionCancellation::new(),
+        None,
+    );
+    input.target = Some(LivenessTarget::Discord {
+        channel_id: "100".into(),
+        message_id: "200".into(),
+        conversation_id: "100".into(),
+    });
+    let (mut policy, sink) = ProgressPolicy::start(input);
+    sink.emit(started());
+    sink.emit(answered_with_tool(1));
+    settle().await;
+    recorder.stall_finalize.store(1, Ordering::Relaxed);
+    let delivery = policy
+        .terminal(Terminal::Answered(OutboundReply::text("the answer")))
+        .await;
+    assert_eq!(delivery.failure(), Some("deadline"));
+    assert_eq!(
+        &recorder.writes()[1..],
+        &[Call::Reply("I may not have delivered my answer.".into())]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn two_refusals_or_one_missed_creating_deadline_stop_the_surface_for_the_session() {
     for (refused, category) in [(true, "response"), (false, "deadline")] {
         let (capture, _guard) = capture();

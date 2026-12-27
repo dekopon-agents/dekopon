@@ -953,10 +953,10 @@ async fn a_stop_is_refused_once_the_whole_answer_is_on_its_way_into_the_chat() {
 }
 
 #[derive(Clone)]
-struct PostsThenStreams {
-    script: Arc<ModelScript>,
-    written: BTreeMap<usize, Vec<String>>,
-    showing: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+pub(super) struct PostsThenStreams {
+    pub(super) script: Arc<ModelScript>,
+    pub(super) written: BTreeMap<usize, Vec<String>>,
+    pub(super) showing: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl ModelFactory for PostsThenStreams {

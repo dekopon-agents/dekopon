@@ -948,7 +948,7 @@ enum GatewayAction {
     ListAssets,
     ImportAsset,
     ImportOtherThreadAsset,
-    Post,
+    Post(attachment::PostService),
     Edit,
     Delete,
     Permalink,
@@ -961,11 +961,10 @@ impl GatewayAction {
             BrokerLeg::ASSET_LS => Some(Self::ListAssets),
             BrokerLeg::THREAD_ASSET_IMPORT => Some(Self::ImportAsset),
             BrokerLeg::OTHER_THREAD_ASSET_IMPORT => Some(Self::ImportOtherThreadAsset),
-            BrokerLeg::MESSAGE_POST => Some(Self::Post),
             "chat.slack.message.edit" => Some(Self::Edit),
             "chat.slack.message.delete" => Some(Self::Delete),
             "chat.slack.message.permalink" => Some(Self::Permalink),
-            _ => None,
+            _ => attachment::PostService::of(capability).map(Self::Post),
         }
     }
 }
@@ -975,7 +974,6 @@ impl BrokerLeg {
     const ASSET_LS: &str = "asset.ls";
     const THREAD_ASSET_IMPORT: &str = "chat.slack.asset.import";
     const OTHER_THREAD_ASSET_IMPORT: &str = "chat.slack.threads.import";
-    pub const MESSAGE_POST: &'static str = "chat.slack.message.post";
 
     fn watch_call(&self, invocation: &InvocationId, tree: &TreeContext) -> Option<Box<dyn Send>> {
         self.watch.as_ref().map(|watch| {
@@ -1069,6 +1067,7 @@ impl BrokerLeg {
 
     fn post_message(
         &self,
+        service: attachment::PostService,
         input: &Value,
         streams: dekopon_shell::Streams,
         tree: &TreeContext,
@@ -1076,10 +1075,19 @@ impl BrokerLeg {
         let text = message_field(input, "text");
         let report = match &self.attachments {
             _ if self.script_stopped(tree) => attachment::PostError::Stopped.into(),
-            Some(slot) => slot.post(text, tree),
+            Some(slot) => slot.post(service, text, tree),
             None => attachment::PostError::Unavailable.into(),
         };
-        Self::post_receipt(report, streams)
+        use attachment::PostService;
+        match (service, &report.outcome) {
+            (PostService::Discord, Ok(())) => CapabilityCallResult::SucceededWithStderr(
+                "[gateway: Discord confirmed the post]".to_owned(),
+            ),
+            (PostService::WhatsApp, Ok(())) => CapabilityCallResult::SucceededWithStderr(
+                "[gateway: WhatsApp accepted the post]".to_owned(),
+            ),
+            (PostService::Slack, _) | (_, Err(_)) => Self::post_receipt(report, streams),
+        }
     }
 
     fn post_receipt(
@@ -1463,7 +1471,7 @@ impl BrokerLeg {
             (_, GatewayAction::ListAssets) => self
                 .runtime
                 .block_on(self.list_assets(streams, tree, result)),
-            (_, GatewayAction::Post) => self.post_message(input, streams, tree),
+            (_, GatewayAction::Post(service)) => self.post_message(service, input, streams, tree),
             (_, GatewayAction::Edit) => self.act_on_message(
                 attachment::MessageAction::Edit {
                     ts: message_field(input, "ts"),

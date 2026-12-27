@@ -976,17 +976,26 @@ impl ReplyTarget {
         }
     }
 
-    // A post in several messages can land in part, and what is missing is never sent again.
-    pub(crate) fn bound_to_one_message(&self, text: &str) -> String {
-        let (max_units, unit) = match self {
+    fn message_limit(&self) -> (usize, TextUnit) {
+        match self {
             Self::Slack { .. } => (slack::ONE_MESSAGE_MAX_CHARS, TextUnit::Scalar),
             Self::Discord { .. } => (limits::discord::MAX_DESCRIPTION, TextUnit::Utf16),
             Self::Telegram { .. } => (limits::telegram::MAX_MESSAGE_CHARS, TextUnit::Utf16),
             Self::WhatsApp { .. } => (limits::whatsapp::MAX_WHATSAPP_TEXT_CHARS, TextUnit::Scalar),
             Self::Fauxlack { .. } | Self::GithubTrace | Self::Check => {
-                return bound_outbound(text);
+                (usize::MAX, TextUnit::Scalar)
             }
-        };
+        }
+    }
+
+    pub(crate) fn fits_one_message(&self) -> impl Fn(&str) -> bool + use<> {
+        let (max_units, unit) = self.message_limit();
+        move |text| units(text, unit) <= max_units
+    }
+
+    // A post in several messages can land in part, and what is missing is never sent again.
+    pub(crate) fn bound_to_one_message(&self, text: &str) -> String {
+        let (max_units, unit) = self.message_limit();
         bound_outbound_to(text, max_units, unit)
     }
 }

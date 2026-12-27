@@ -130,12 +130,13 @@ API offers on a granted model.
 - A GitHub issue template can apply labels for an outsider, so never permit on a label. Logins are
   chosen by their owners; trust the numeric actor ID.
 - A GitHub webhook delivery carries no signed timestamp, so a captured delivery can be replayed.
-- The gateway's own chat calls (replies, reactions, downloads) are not Cedar-governed; Cedar governs
-  provider effects.
+- Cedar governs provider effects. Ordinary replies, reactions and downloads bypass Cedar.
 - A provider credential is one account at its destination: every agent that lists the credential acts
   as that account, a GitHub token's user for example.
 - A fine-grained GitHub token limited to selected repositories still reads every public repository.
-- A grant decides who may run a command, not who sees the answer: in a shared channel, every member
-  reads the reply.
+- Everyone in a channel can read replies. With the service's post grant, injected text can prompt
+  an immediate message with queued files in that conversation. Slack posts separately. Discord
+  keeps editing its live answer. WhatsApp can refuse 24 hours after the person's last message
+  or fail after acceptance.
 - A ChatGPT subscription credential calls an undocumented backend; the OpenAI API's retention terms
   don't cover it.

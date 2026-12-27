@@ -8,7 +8,7 @@ use std::{
 
 use dekopon_agent::{
     BudgetLimit, CancelSource, CancelVia, ProgressEvent,
-    attachment::{AttachmentReference, PostError, PostReport, ReplyAttachments},
+    attachment::{AttachmentReference, PostError, PostReport, PostService, ReplyAttachments},
     progress::FOLLOW_ACTIVITY_DELAY,
 };
 use dekopon_model::{ModelText, model::LiveText};
@@ -57,8 +57,6 @@ const STATUS_RETRY: Duration = Duration::from_secs(15);
 pub(super) const CALL_DEADLINE: Duration = Duration::from_secs(2);
 const DEADLINE_MISSED: &str = "deadline";
 
-// What replaces the progress message. An answer whose edit may have reached Slack is never posted
-// again; a line can be.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Finalizing {
     Answer,
@@ -292,21 +290,27 @@ impl Coordination {
         files: Vec<AttachmentReference>,
         result: &Result<(), PostError>,
     ) {
-        let failed: &[usize] = match result {
-            Ok(()) => &[],
-            Err(PostError::Partial { failed }) => failed,
+        let (text, failed): (_, &[usize]) = match result {
+            Ok(()) => (text, &[]),
+            Err(PostError::Partial { failed }) => (text, failed),
+            Err(PostError::PartlyAccepted {
+                confirmed, failed, ..
+            }) => (text.get(..*confirmed).unwrap_or_default(), failed),
             Err(PostError::FilesUnclear) => {
                 self.posts
                     .lock()
                     .push(PostReceipt::Confirmed(text.to_owned()));
                 return;
             }
-            Err(PostError::Unclear { .. }) => {
+            Err(
+                PostError::Unclear { .. } | PostError::Unconfirmed { .. } | PostError::Interrupted,
+            ) => {
                 self.posts.lock().push(PostReceipt::Unclear);
                 return;
             }
             Err(
                 PostError::Refused { .. }
+                | PostError::Rejected { .. }
                 | PostError::Unavailable
                 | PostError::Empty
                 | PostError::TooLong
@@ -637,6 +641,7 @@ impl ProgressPolicy {
 
     pub(crate) fn with_posts(
         &self,
+        service: PostService,
         attachments: ReplyAttachments,
         driver: Arc<dyn ChatDriver>,
         target: ReplyTarget,
@@ -644,16 +649,45 @@ impl ProgressPolicy {
     ) -> ReplyAttachments {
         let coordination = Arc::clone(&self.coordination);
         let runtime = tokio::runtime::Handle::current();
-        attachments.with_post(MAX_OUTBOUND_TEXT_BYTES, move |text, images, tree| {
-            let Some(slack) = driver.slack() else {
-                return PostError::Unavailable.into();
-            };
+        let fits = target.fits_one_message();
+        let send = move |text: &str,
+                         images: Vec<dekopon_agent::attachment::GeneratedImage>,
+                         tree: &dekopon_process::TreeContext| {
+            if !coordination.running()
+                || stop.is_cancelled()
+                || tree.is_cancelled()
+                || tree.remaining().is_zero()
+            {
+                return PostError::Stopped.into();
+            }
             let files = images
                 .iter()
                 .enumerate()
                 .map(|(i, image)| image.attachment_reference(i))
                 .collect();
             let reply = OutboundReply::with_images(text.to_owned(), images);
+            if service != PostService::Slack {
+                let outcome = runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        () = stop.cancelled() => Err(PostError::Interrupted),
+                        () = tree.cancelled() => Err(PostError::Interrupted),
+                        result = within(tree.remaining(), driver.reply(&target, reply)) => match result {
+                            Ok(result) => result.map_err(|error| post_failure(error, &target)),
+                            Err(_elapsed) => Err(PostError::Unconfirmed { cause: "deadline".to_owned() }),
+                        },
+                    }
+                });
+                coordination.record_post(text, files, &outcome);
+                return PostReport {
+                    messages: Vec::new(),
+                    rate_limit_wait: Duration::ZERO,
+                    outcome,
+                };
+            }
+            let Some(slack) = driver.slack() else {
+                return PostError::Unavailable.into();
+            };
             let mut sent = Sent::default();
             let outcome = runtime.block_on(async {
                 tokio::select! {
@@ -693,7 +727,13 @@ impl ProgressPolicy {
                 rate_limit_wait,
                 outcome,
             }
-        })
+        };
+        match service {
+            PostService::Slack => attachments.with_post(MAX_OUTBOUND_TEXT_BYTES, send),
+            PostService::Discord | PostService::WhatsApp => {
+                attachments.with_service_post(service, fits, send)
+            }
+        }
     }
 
     pub(crate) fn posted_text(&self) -> Option<String> {
@@ -726,6 +766,58 @@ impl ProgressPolicy {
             (Some(posts), Some(answer)) => Some(format!("{posts}\n\n{answer}")),
             (posts, answer) => posts.or(answer),
         }
+    }
+}
+
+fn post_failure(error: TransportError, target: &ReplyTarget) -> PostError {
+    let service = target.service();
+    dekopon_core::error_event!(
+        event: "gateway_post_failed",
+        class: error.category(),
+        service,
+        error = dekopon_core::cause_chain(&error)
+    );
+    let reason = |error: &TransportError| {
+        if let (
+            ReplyTarget::WhatsApp { .. },
+            TransportError::ReplyRefused {
+                service_code: Some(131047),
+                ..
+            },
+        ) = (target, error)
+        {
+            "WhatsApp said 131047, the 24-hour reply window has closed".to_owned()
+        } else if let TransportError::Request(source) = error
+            && source
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+        {
+            format!("{service} timed out")
+        } else {
+            UndeliveredAnswer::said(error, service)
+        }
+    };
+    if let TransportError::PartialDelivery {
+        confirmed,
+        failed_attachments,
+        source,
+    } = error
+    {
+        let unconfirmed = match source.fate() {
+            PostFate::Unconfirmed => failed_attachments.first().copied(),
+            PostFate::Refused => None,
+        };
+        return PostError::PartlyAccepted {
+            confirmed,
+            unconfirmed,
+            failed: failed_attachments,
+            cause: reason(&source),
+        };
+    }
+    let cause = reason(&error);
+    match error.fate() {
+        PostFate::Refused => PostError::Rejected { cause },
+        PostFate::Unconfirmed => PostError::Unconfirmed { cause },
     }
 }
 
@@ -2008,7 +2100,7 @@ impl Live {
             };
         }
         self.stream.clear();
-        if self.coordination.has_posts() {
+        if self.driver.slack().is_some() && self.coordination.has_posts() {
             self.discard().await;
         }
         let driver = Arc::clone(&self.driver);
@@ -2603,7 +2695,12 @@ impl Live {
                             "gateway.progress.rendered"
                         ),
                     }
-                    let slack = matches!(message.target, LivenessTarget::Slack { .. });
+                    let may_have_landed = match message.target {
+                        LivenessTarget::Slack { .. } | LivenessTarget::Discord { .. } => true,
+                        LivenessTarget::Fauxlack { .. }
+                        | LivenessTarget::Telegram { .. }
+                        | LivenessTarget::WhatsApp { .. } => false,
+                    };
                     match (failure, finalizing) {
                         // The edit may still land, so the progress message is left as it is and the
                         // answer is not posted again.
@@ -2614,7 +2711,7 @@ impl Live {
                                 UndeliveredAnswer::said(&source, self.reply.service()),
                             );
                         }
-                        (EditFailure::Late, Finalizing::Answer) if slack => {
+                        (EditFailure::Late, Finalizing::Answer) if may_have_landed => {
                             self.message = None;
                             return Delivery::unconfirmed(
                                 DEADLINE_MISSED,

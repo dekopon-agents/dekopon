@@ -149,6 +149,7 @@ mod other_mentions;
 mod partial_delivery_logs;
 mod participants;
 mod photo_burst;
+mod posts;
 mod private_prompt;
 mod progress_delivery;
 mod prompt_cache_key;

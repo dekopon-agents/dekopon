@@ -8,7 +8,7 @@ use std::{
 use dekopon_agent::{
     BrokerLeg, BrokerLegError, CancelSource, CancelVia, IdSequence, ProgressEvent, ProgressSink,
     ShellRuntime,
-    attachment::{AssetDeliveryDisposition, ChatAssetInputs, ReplyAttachments},
+    attachment::{AssetDeliveryDisposition, ChatAssetInputs, PostService, ReplyAttachments},
     meta::{AgentConfigView, MemoryConfigView, MemoryLevelView, SessionConfigView, SkillView},
     prompt::{
         ArrivalSource, CancellationProbe, ConversationTurn, Handoff, History, Limit, Listener,
@@ -5212,7 +5212,17 @@ async fn session_turn(
     let slack_turn = !is_digest
         && driver.slack().is_some()
         && matches!(message.reply, ReplyTarget::Slack { .. });
-    let can_post = slack_turn && leg.is_granted(BrokerLeg::MESSAGE_POST);
+    let post = match message.reply {
+        ReplyTarget::Slack { .. } if slack_turn => Some(PostService::Slack),
+        ReplyTarget::Discord { .. } => Some(PostService::Discord),
+        ReplyTarget::WhatsApp { .. } => Some(PostService::WhatsApp),
+        ReplyTarget::Slack { .. }
+        | ReplyTarget::Fauxlack { .. }
+        | ReplyTarget::Telegram { .. }
+        | ReplyTarget::GithubTrace
+        | ReplyTarget::Check => None,
+    }
+    .filter(|service| !is_digest && leg.is_granted(service.capability()));
     let instructions = (!instructions.is_empty()).then(|| instructions.join("\n\n"));
     // Keep this declared before progress and sink: Rust drops them first, so cancellation can't
     // wake ahead of the terminal reply being sent.
@@ -5268,8 +5278,9 @@ async fn session_turn(
     } else {
         attachments
     };
-    let attachments = Arc::new(if can_post {
+    let attachments = Arc::new(if let Some(service) = post {
         progress.with_posts(
+            service,
             attachments,
             Arc::clone(driver),
             message.reply.clone(),
@@ -6860,7 +6871,10 @@ async fn session_turn(
                 files: UnsentFiles::Only(failed),
                 ..
             },
-        ) => AssetDeliveryDisposition::Partial { failed },
+        ) => AssetDeliveryDisposition::Partial {
+            failed,
+            unconfirmed: None,
+        },
         (
             Ok(_),
             Delivery::UnconfirmedAttachments
