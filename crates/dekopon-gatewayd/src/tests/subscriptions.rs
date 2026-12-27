@@ -492,7 +492,7 @@ pub(super) fn subscription_wake() -> InboundMessage {
         due: std::time::SystemTime::now(),
         id: dekopon_agent::wake::WakeId(1),
         notice: "review".into(),
-        origin: crate::wake::WakeOrigin::Subscription,
+        origin: crate::wake::WakeOrigin::Subscription(subscription_target("acme/widget", 17)),
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
     };

@@ -336,7 +336,16 @@ impl PolicyWorld {
         };
 
         let entity_shape = json!({ "shape": { "type": "Record", "attributes": {} } });
-        let capability_context = context(&["effect", "risk"]);
+        let mut capability_context = context(&["effect", "risk"]);
+        capability_context["attributes"]["event"] = json!({
+            "type": "Record", "required": false,
+            "attributes": {
+                "source": { "type": "String" },
+                "owner": { "type": "String" },
+                "repo": { "type": "String" },
+                "number": { "type": "Long", "required": false },
+            }
+        });
         let prompt_context = context(&[]);
         // Capability, provider and sink are required together on secret.use so a request cannot
         // satisfy policy via a binding different from the one it is actually trusted for.
@@ -493,6 +502,7 @@ pub struct PolicyContext {
     pub started_by: Option<String>,
     pub conversation: Option<PolicyConversation>,
     pub github: Option<serde_json::Value>,
+    pub event: Option<dekopon_core::github::PullRequestRef>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -807,6 +817,36 @@ impl PolicyEngine {
         }
     }
 
+    pub fn could_follow(&self, request: PolicyRequest) -> Result<bool, RequestError> {
+        let event = RestrictedExpression::new_record([
+            (
+                "source".to_owned(),
+                RestrictedExpression::new_string("github".to_owned()),
+            ),
+            (
+                "owner".to_owned(),
+                RestrictedExpression::new_unknown("owner"),
+            ),
+            ("repo".to_owned(), RestrictedExpression::new_unknown("repo")),
+            (
+                "number".to_owned(),
+                RestrictedExpression::new_unknown("number"),
+            ),
+        ])
+        .map_err(|source| RequestError::Context {
+            message: source.to_string(),
+        })?;
+        let (request, _) = self.build_request(
+            request,
+            RequestFacts::Preview(vec![("event".to_owned(), event)]),
+        )?;
+        let response =
+            self.authorizer
+                .is_authorized_partial(&request, &self.policies, &self.entities);
+        Ok(response.definitely_errored().next().is_none()
+            && response.decision() != Some(Decision::Deny))
+    }
+
     pub fn preview(
         &self,
         chats: &ChatPartition,
@@ -1003,6 +1043,22 @@ impl PolicyEngine {
                 fields.insert("thread".to_owned(), json!(thread));
             }
             attributes.insert("conversation".to_owned(), fields.into());
+        }
+        if let Some(event) = context.event {
+            let (owner, repo) =
+                event
+                    .repository
+                    .as_str()
+                    .split_once('/')
+                    .ok_or_else(|| RequestError::Context {
+                        message: "expected a GitHub owner and repository".to_owned(),
+                    })?;
+            attributes.insert(
+                "event".to_owned(),
+                json!({
+                    "source": "github", "owner": owner, "repo": repo, "number": event.number,
+                }),
+            );
         }
         let github_schema = if let Some(github) = context.github {
             attributes.insert("github".to_owned(), github);

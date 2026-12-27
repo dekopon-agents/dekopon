@@ -828,14 +828,10 @@ async fn boot_in(
     .await
 }
 
-fn configure_gateway_actions(
-    broker: &mut Value,
-    policies: &mut String,
-    wakes: bool,
-    progress: Option<bool>,
-) {
+fn configure_gateway_actions(broker: &mut Value, policies: &mut String, timing: &Timing) {
     let mut actions = Vec::new();
-    if wakes {
+    let progress = timing.grant_progress;
+    if timing.wakes.is_some() || timing.subscriptions.is_some() {
         actions.extend([
             "schedule-wake",
             "watch",
@@ -862,14 +858,22 @@ fn configure_gateway_actions(
         .push(json!(provider("gateway-actions")));
     let mut capabilities = serde_json::Map::new();
     for name in actions {
+        let condition = match (&timing.subscriptions, name) {
+            (Some(settings), "subscribe") => settings.subscribe,
+            (Some(settings), "deliver-wake") => settings.deliver,
+            _ => "true",
+        };
         let id = format!("gateway-actions.{name}");
         capabilities.insert(id.clone(), json!({}));
         use std::fmt::Write as _;
         writeln!(policies, r#"
 @id("fixture-{name}")
 permit(principal, action == Dekopon::Action::"{id}", resource == Dekopon::Provider::"gateway-actions")
-when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
+when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" && ({condition}) }};
 "#).unwrap();
+    }
+    if let Some(settings) = &timing.subscriptions {
+        policies.push_str(settings.policy);
     }
     if progress == Some(false) {
         policies.push_str(
@@ -926,13 +930,7 @@ permit(principal, action == Dekopon::Action::"http-probe.fetch", resource == Dek
 when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
 "#));
     }
-    let wakes = timing.wakes.is_some() || timing.subscriptions.is_some();
-    configure_gateway_actions(
-        &mut broker_document,
-        &mut policies,
-        wakes,
-        timing.grant_progress,
-    );
+    configure_gateway_actions(&mut broker_document, &mut policies, timing);
     if timing.fauxlack.is_some() {
         for entry in broker_document["providers"].as_array_mut().unwrap() {
             let source = Path::new(entry.as_str().unwrap());

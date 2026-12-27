@@ -458,7 +458,7 @@ impl MessageId {
                 notice,
                 origin:
                     WakeOrigin::Scheduled
-                    | WakeOrigin::Subscription
+                    | WakeOrigin::Subscription(_)
                     | WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed)),
                 ..
             } => Some(notice),
@@ -545,7 +545,7 @@ impl MessageId {
                 ..
             } => Trigger::Probe,
             Self::Wake {
-                origin: WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription,
+                origin: WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription(_),
                 ..
             } => Trigger::Wake,
             Self::Job { .. } | Self::Subagent { .. } => Trigger::Job,

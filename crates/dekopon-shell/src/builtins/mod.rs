@@ -169,14 +169,9 @@ pub(crate) struct BuiltinContext<'a> {
 }
 
 impl BuiltinContext<'_> {
-    pub(crate) fn authorize(&self, capability: &str) -> Result<(), CommandFailure> {
-        crate::interp::check_host_action(
-            self.invoker,
-            capability,
-            serde_json::json!({}),
-            self.budget.tree(),
-        )
-        .map_err(CommandFailure::from)
+    pub(crate) fn authorize(&self, capability: &str, input: Value) -> Result<(), CommandFailure> {
+        crate::interp::check_host_action(self.invoker, capability, input, self.budget.tree())
+            .map_err(CommandFailure::from)
     }
 }
 

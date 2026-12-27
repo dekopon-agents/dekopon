@@ -17,6 +17,41 @@ use super::{
     public_host_error, render_chat_slots,
 };
 
+#[test]
+fn only_wake_actions_consume_a_complete_pull_request_target() {
+    use serde_json::json;
+
+    let take = |action: &CapabilityId, input: &mut serde_json::Value| {
+        super::take_wake_event(action, input).map_err(|refusal| refusal.reason)
+    };
+    let target: dekopon_core::github::PullRequestRef = "acme/widget#42".parse().unwrap();
+    let mut input = json!(target);
+    let watch = "gateway-actions.watch".parse().unwrap();
+    assert_eq!(take(&watch, &mut input).unwrap(), None);
+    assert_eq!(input, json!(target));
+    for action in ["gateway-actions.subscribe", "gateway-actions.deliver-wake"] {
+        let capability = action.parse().unwrap();
+        let mut input = json!(target);
+        assert_eq!(
+            take(&capability, &mut input).unwrap().as_ref(),
+            Some(&target)
+        );
+        assert_eq!(input, json!({}));
+        assert_eq!(take(&capability, &mut input).unwrap(), None);
+        for mut invalid in [
+            json!({"repository":"acme/widget"}),
+            json!({"repository":"acme/widget", "number":42, "repo":"other"}),
+            json!({"repository":"acme/widget", "number":0}),
+            json!(["acme/widget", 42]),
+        ] {
+            assert_eq!(
+                take(&capability, &mut invalid).unwrap_err(),
+                "invalid-wake-target"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn desired_pin_without_a_loaded_artifact_is_not_an_execution_digest() {
     use dekopon_broker_host::{BrokerProviderRegistry, LockedProviderSource};
