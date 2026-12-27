@@ -27,7 +27,7 @@ use tracing::Instrument as _;
 
 use crate::{
     calls::ParentCall,
-    children::{ChildRefusal, MODEL_NAME_BYTES, Task, named},
+    children::{Assignment, ChildRefusal, HelperId, MODEL_NAME_BYTES, ModelFailure, Task, named},
     config::ModelConfig,
 };
 
@@ -85,6 +85,15 @@ enum Unlisted {
     Broker(#[from] ClientError),
 }
 
+fn spawn_request(state: &Control, model: &str, body: String) -> AskedRequest {
+    AskedRequest {
+        method: "POST".to_owned(),
+        url: format!("{}{SUBAGENTS_PATH}/{model}", state.verifier.audience()),
+        headers: [("content-type".to_owned(), "application/json".to_owned())].into(),
+        body,
+    }
+}
+
 async fn startable<'a>(
     state: &Control,
     parent: &'a ParentCall,
@@ -96,16 +105,7 @@ async fn startable<'a>(
     let models: Vec<_> = state.children.available(parent).collect();
     let requests: Vec<_> = models
         .iter()
-        .map(|model| AskedRequest {
-            method: "POST".to_owned(),
-            url: format!(
-                "{}{SUBAGENTS_PATH}/{}",
-                state.verifier.audience(),
-                model.name()
-            ),
-            headers: [("content-type".to_owned(), "application/json".to_owned())].into(),
-            body: r#"{"task":"","input":""}"#.to_owned(),
-        })
+        .map(|model| spawn_request(state, model.name(), r#"{"task":"","input":""}"#.to_owned()))
         .collect();
     let question = Question {
         client: state.children.client()?,
@@ -191,6 +191,7 @@ impl Message {
 #[derive(Clone, Copy)]
 enum Target {
     Parent,
+    Helper(HelperId),
     Subagents(To),
 }
 
@@ -203,6 +204,9 @@ impl Target {
         if address == "0" {
             return Some(Self::Parent);
         }
+        if let Some(id) = address.strip_prefix('s') {
+            return Some(Self::Helper(HelperId(number(id)?)));
+        }
         Some(Self::Subagents(match address.split_once('.') {
             None => To::All(JobId::new(number(address)?)),
             Some((job, one)) => To::One(SubagentId::new(JobId::new(number(job)?), number(one)?)),
@@ -212,6 +216,7 @@ impl Target {
     fn address(self) -> String {
         match self {
             Self::Parent => "parent".to_owned(),
+            Self::Helper(id) => id.to_string(),
             Self::Subagents(To::All(job)) => format!("job {job}"),
             Self::Subagents(To::One(id)) => format!("job {id}"),
         }
@@ -257,7 +262,14 @@ struct Taken {
     report: String,
 }
 
+const UNAVAILABLE: &str = "helper unavailable. Use the ID from a foreground failure in this turn";
+
 enum Unsent {
+    Unavailable,
+    SteeredHelper,
+    SpawnDenied,
+    Check(Unlisted),
+    Child(StatusCode, String),
     Address,
     Body,
     TooLong,
@@ -273,6 +285,11 @@ impl From<MessageRefusal> for Unsent {
 impl Unsent {
     const fn name(&self) -> &'static str {
         match self {
+            Self::Unavailable => "unavailable",
+            Self::SteeredHelper => "steered-helper",
+            Self::SpawnDenied => "spawn-denied",
+            Self::Check(_) => "check-failed",
+            Self::Child(..) => "helper-failed",
             Self::Address => "invalid-address",
             Self::Body => "invalid-body",
             Self::TooLong => "too-long",
@@ -284,8 +301,24 @@ impl Unsent {
 impl IntoResponse for Unsent {
     fn into_response(self) -> Response {
         match self {
+            Self::Unavailable => text(StatusCode::NOT_FOUND, UNAVAILABLE.to_owned()),
+            Self::SteeredHelper => {
+                usage("the helper has stopped. Send the message without --steer")
+            }
+            Self::SpawnDenied => text(
+                StatusCode::FORBIDDEN,
+                "you can't start this helper's model. Run `dekopon agent models`".to_owned(),
+            ),
+            Self::Check(error) => {
+                dekopon_core::warn_event!(event: "gateway_pickup_check_failed", class: "broker", error: &error);
+                text(
+                    StatusCode::BAD_GATEWAY,
+                    "could not check access to the helper's model. Try again this turn".to_owned(),
+                )
+            }
+            Self::Child(status, line) => text(status, line),
             Self::Address => usage(
-                "use a job number from jobs, the number a subagent's question shows, or 0 for the agent that started you",
+                "use a foreground failure ID such as s7, a job number from jobs, the number a subagent's question shows, or 0 for the agent that started you",
             ),
             Self::Body => usage(r#"send {"text": string} with an optional boolean "steer""#),
             Self::TooLong => usage("the message is over 8192 bytes as JSON; shorten it"),
@@ -337,7 +370,8 @@ impl Sending {
         }
     }
 
-    async fn run(&self, jobs: &Jobs, bytes: &[u8]) -> Result<Taken, Unsent> {
+    async fn run(&self, state: &Control, bytes: &[u8]) -> Result<Taken, Unsent> {
+        let jobs = &state.children.jobs;
         let target = self.target.ok_or(Unsent::Address)?;
         let message = decode::<Message>(bytes).map_err(|error| {
             tracing::debug!(%error, "gateway.message.invalid");
@@ -357,6 +391,12 @@ impl Sending {
         let sent = dekopon_telemetry::span_trace_context(&self.span)
             .map(|context| Sent::new(context, target.address()));
         let to = match (target, &self.caller) {
+            (Target::Helper(id), _) => {
+                return self
+                    .pickup(state, id, message, sent)
+                    .instrument(self.span.clone())
+                    .await;
+            }
             (Target::Parent, _) => {
                 let landed = self.ask(jobs, message, sent).await?;
                 return Ok(Taken {
@@ -385,6 +425,69 @@ impl Sending {
         };
         Ok(Taken {
             receivers: accepted,
+            report,
+        })
+    }
+
+    async fn pickup(
+        &self,
+        state: &Control,
+        id: HelperId,
+        message: Message,
+        sent: Option<Sent>,
+    ) -> Result<Taken, Unsent> {
+        if let When::Interrupt = message.steer {
+            return Err(Unsent::SteeredHelper);
+        }
+        if message.text.trim().is_empty() {
+            return Err(MessageRefusal::MissingText.into());
+        }
+        let parent = state.calls.parent(&self.scope).ok_or(Unsent::Unavailable)?;
+        let failures = &parent.origin.failures;
+        let spawn = failures.lookup(id, &parent).ok_or(Unsent::Unavailable)?;
+        let check = async {
+            let question = Question {
+                client: state.children.client()?,
+                claim: parent.claim.as_ref().ok_or(Unlisted::Unnamed)?,
+                trace_parent: parent.origin.identifiers.trace_parent(),
+                invocation: self.scope.invocation.clone(),
+                provider: "gateway-control".parse()?,
+            };
+            let request = spawn_request(state, &spawn.model, spawn.body.to_string());
+            question
+                .passes(&SPAWN_CAPABILITY.parse()?, &[request])
+                .await
+                .map_err(Unlisted::Broker)
+        };
+        let passes = tokio::select! {
+            biased;
+            () = parent.tree.cancelled() => return Err(Unsent::Unavailable),
+            () = tokio::time::sleep(parent.tree.remaining()) => return Err(Unsent::Unavailable),
+            result = check => result.map_err(Unsent::Check)?,
+        };
+        if passes != [true] {
+            return Err(Unsent::SpawnDenied);
+        }
+        if !state
+            .calls
+            .parent(&self.scope)
+            .is_some_and(|live| Arc::ptr_eq(&live, &parent))
+        {
+            return Err(Unsent::Unavailable);
+        }
+        let task = Assignment::Continue(Arc::clone(&spawn), message.text, sent);
+        let report = run_child(
+            state,
+            parent,
+            &self.scope,
+            &spawn.model,
+            task,
+            self.asked_in,
+        )
+        .await
+        .map_err(|(status, line)| Unsent::Child(status, line))?;
+        Ok(Taken {
+            receivers: 1,
             report,
         })
     }
@@ -431,7 +534,7 @@ pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<
     };
     let sending = Sending::open(&state, scope, target, asked_in);
     // Entering the span here would put a question's new turn in the asker's trace, where call ids repeat.
-    let sent = sending.run(&state.children.jobs, &bytes).await;
+    let sent = sending.run(&state, &bytes).await;
     let (receivers, outcome) = match &sent {
         Ok(taken) => (taken.receivers, "accepted"),
         Err(unsent) => (0, unsent.name()),
@@ -493,6 +596,36 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
             "spawn a subagent from a turn or a job".to_owned(),
         );
     };
+    let body = match String::from_utf8(bytes.to_vec()) {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::debug!(%error, "gateway.spawn.encoding");
+            return usage("send the task and input as UTF-8");
+        }
+    };
+    match run_child(
+        &state,
+        parent,
+        &scope,
+        &model,
+        Assignment::Start(task, body),
+        trace_parent,
+    )
+    .await
+    {
+        Ok(answer) => text(StatusCode::OK, answer),
+        Err((status, line)) => text(status, line),
+    }
+}
+
+async fn run_child(
+    state: &Control,
+    parent: Arc<ParentCall>,
+    scope: &Scope,
+    model: &str,
+    task: Assignment,
+    trace_parent: Option<TraceParent>,
+) -> Result<String, (StatusCode, String)> {
     let span = tracing::info_span!(
         "gateway.subagent",
         subagent.model = %model,
@@ -502,7 +635,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
     join_trace(&span, trace_parent);
     let outcome = state
         .children
-        .run(Arc::clone(&parent), &model, task)
+        .run(Arc::clone(&parent), model, task)
         .instrument(span.clone())
         .await;
     span.record("subagent.outcome", outcome_name(&outcome));
@@ -513,7 +646,12 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
         )
     };
     let (status, line) = match outcome {
-        Ok(answer) => return text(StatusCode::OK, answer),
+        Ok(answer) => return Ok(answer),
+        Err(ChildRefusal::Unavailable) => (StatusCode::NOT_FOUND, UNAVAILABLE.to_owned()),
+        Err(ChildRefusal::AccessChanged) => (
+            StatusCode::FORBIDDEN,
+            "the helper's access changed. Check its work before starting again".to_owned(),
+        ),
         Err(ChildRefusal::UnknownModel) => (
             StatusCode::NOT_FOUND,
             choices(format!("unknown model {model}")),
@@ -524,20 +662,37 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
         ),
         Err(ChildRefusal::Busy) => (StatusCode::TOO_MANY_REQUESTS, "busy".to_owned()),
         Err(ChildRefusal::OverBudget(refusal)) => (StatusCode::BAD_GATEWAY, refusal.to_string()),
-        Err(ChildRefusal::FailedAtEffort { effort, words }) => {
-            const ADVICE: &str = "; if that is about the level, try another or leave out --effort";
-            const ROOM: usize = REFUSAL_BYTES - ADVICE.len();
-            let mut line = format!("{model} failed at effort {}: HTTP 400:", effort.label());
-            for word in words.split_whitespace() {
-                line.push(' ');
-                line.push_str(word);
-                if line.len() > ROOM {
-                    line.truncate(line.floor_char_boundary(ROOM - '…'.len_utf8()));
-                    line.push('…');
-                    break;
+        Err(ChildRefusal::Model { pickup, failure }) => {
+            let prefix = match pickup {
+                None => String::new(),
+                Some(Ok(id)) => format!("{id}: "),
+                Some(Err(reason)) => {
+                    format!("Cannot continue: {reason}. Check its work before starting again. ")
                 }
-            }
-            line.push_str(ADVICE);
+            };
+            let line = match failure {
+                ModelFailure::Other(reason) => format!("{prefix}{reason}"),
+                ModelFailure::AtEffort { effort, words } => {
+                    const ADVICE: &str =
+                        "; if that is about the level, try another or leave out --effort";
+                    const ROOM: usize = REFUSAL_BYTES - ADVICE.len();
+                    let mut line = format!(
+                        "{prefix}{model} failed at effort {}: HTTP 400:",
+                        effort.label()
+                    );
+                    for word in words.split_whitespace() {
+                        line.push(' ');
+                        line.push_str(word);
+                        if line.len() > ROOM {
+                            line.truncate(line.floor_char_boundary(ROOM - '…'.len_utf8()));
+                            line.push('…');
+                            break;
+                        }
+                    }
+                    line.push_str(ADVICE);
+                    line
+                }
+            };
             (StatusCode::BAD_GATEWAY, line)
         }
         Err(ChildRefusal::Failed(reason)) => (StatusCode::BAD_GATEWAY, reason),
@@ -547,7 +702,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
             format!("deadline after {} s", after.as_secs()),
         ),
     };
-    text(status, refusal_line(line))
+    Err((status, refusal_line(line)))
 }
 
 fn with_choices<'a>(mut line: String, names: impl Iterator<Item = &'a str>) -> String {
@@ -592,13 +747,15 @@ fn refusal_line(mut line: String) -> String {
 const fn outcome_name(outcome: &Result<String, ChildRefusal>) -> &'static str {
     match outcome {
         Ok(_) => "answer",
+        Err(ChildRefusal::Unavailable) => "unavailable",
+        Err(ChildRefusal::AccessChanged) => "access-changed",
         Err(ChildRefusal::UnknownModel) => "unknown-model",
         Err(ChildRefusal::UnbudgetedModel) => "unbudgeted-model",
         Err(ChildRefusal::Busy) => "busy",
         Err(ChildRefusal::OverBudget(_)) => "over-budget",
         Err(ChildRefusal::Deadline(_)) => "deadline",
         Err(ChildRefusal::Cancelled) => "cancelled",
-        Err(ChildRefusal::FailedAtEffort { .. } | ChildRefusal::Failed(_)) => "failed",
+        Err(ChildRefusal::Model { .. } | ChildRefusal::Failed(_)) => "failed",
     }
 }
 
@@ -617,26 +774,28 @@ pub(super) fn message_openapi() -> serde_json::Value {
     serde_json::json!({
         "post": {
             "operationId": "messageSubagents",
-            "summary": "Message every running subagent of your job, one of them, or the agent that started you as job 0",
+            "summary": "Continue a failed foreground helper this turn or message running subagents or your parent",
             "description": format!("Sign as {MESSAGE_OPERATION}. Text must be nonblank and at most {} bytes as a JSON string. Set steer to interrupt a subagent's model reply. Scripts finish first. A message to 0 starts a turn when none is running.", Message::MAX_JSON_BYTES),
             "security": [{"brokerAssertion": []}],
             "parameters": [{
                 "name": "job", "in": "path", "required": true,
-                "description": "3 is every running subagent of job 3, 3.482913 is one of them",
-                "schema": {"type": "string", "pattern": r"^(0|[1-9][0-9]*(\.[1-9][0-9]*)?)$"}
+                "description": "s7 continues a failed foreground helper without steer, 3 is every running subagent of job 3, 3.482913 is one of them",
+                "schema": {"type": "string", "pattern": r"^(0|s[1-9][0-9]*|[1-9][0-9]*(\.[1-9][0-9]*)?)$"}
             }],
             "requestBody": {
                 "required": true,
                 "content": {"application/json": {"schema": super::inline_schema::<Message>()}}
             },
             "responses": {
-                "200": plain("Count accepted and any partial refusal, or when the parent agent reads it"),
+                "200": plain("Helper answer, count accepted and any partial refusal, or when the parent agent reads it"),
                 "400": plain("Invalid address or message"),
                 "401": {"description": "Missing, invalid, or mismatched broker assertion"},
-                "403": plain("Subagents cannot message jobs, or the invitation has ended"),
-                "404": plain("No such job for this person and conversation, no such subagent, or no parent agent"),
+                "403": plain("Helper access refused, subagents cannot message jobs, or the invitation has ended"),
+                "404": plain("No such failed helper this turn, job for this person and conversation, subagent or parent agent"),
                 "409": plain("The job or its subagent is not running, or the parent agent is waiting for it"),
-                "429": plain("All running subagents have full queues, or the parent agent takes no messages"),
+                "429": plain("No free helper thread, all running subagents have full queues, or the parent agent takes no messages"),
+                "502": plain("Helper or authorization check failed"),
+                "504": plain("Helper deadline"),
                 "503": {"description": "The verifier clock is unavailable"}
             }
         }

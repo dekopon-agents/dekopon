@@ -109,7 +109,7 @@ impl<'a> JournalMemoryTools<'a> {
                 kind: io::ErrorKind::NotFound,
             } => MemoryRefusal::RecordUnknown,
             JournalError::Io { kind } => MemoryRefusal::Storage { kind },
-            JournalError::Corrupt => MemoryRefusal::Storage {
+            JournalError::Corrupt(_) => MemoryRefusal::Storage {
                 kind: io::ErrorKind::InvalidData,
             },
         })?
@@ -336,7 +336,7 @@ fn utf8(bytes: Vec<u8>, total: u64) -> Result<String, MemoryRefusal> {
 fn storage(error: JournalError) -> MemoryRefusal {
     match error {
         JournalError::Io { kind } => MemoryRefusal::Storage { kind },
-        JournalError::Corrupt => MemoryRefusal::Storage {
+        JournalError::Corrupt(_) => MemoryRefusal::Storage {
             kind: io::ErrorKind::InvalidData,
         },
     }

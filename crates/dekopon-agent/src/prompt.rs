@@ -578,7 +578,22 @@ pub enum DeclineOffer {
     EveryTurn,
 }
 
+#[derive(serde::Serialize)]
+pub struct FailedRequest {
+    model: dekopon_model::model::ModelKey,
+    tools: Vec<ModelTool>,
+    messages: Vec<ModelMessage>,
+    completed_turns: u32,
+}
+
+impl FailedRequest {
+    pub fn messages(&self) -> &[ModelMessage] {
+        &self.messages
+    }
+}
+
 pub struct SessionInputs<'a> {
+    checkpoint: Option<&'a mut Option<FailedRequest>>,
     prompt: &'a str,
     receipt: Option<ReadReceipt>,
     earlier: &'a [String],
@@ -613,6 +628,12 @@ pub struct SessionInputs<'a> {
 
 impl<'a> SessionInputs<'a> {
     #[must_use]
+    pub fn with_checkpoint(mut self, checkpoint: &'a mut Option<FailedRequest>) -> Self {
+        self.checkpoint = Some(checkpoint);
+        self
+    }
+
+    #[must_use]
     pub const fn with_native_asset_bytes(mut self, bytes: usize) -> Self {
         self.native_asset_bytes = bytes;
         self
@@ -622,6 +643,7 @@ impl<'a> SessionInputs<'a> {
     pub const fn new(prompt: &'a str, limits: PromptLimits) -> Self {
         Self {
             prompt,
+            checkpoint: None,
             receipt: None,
             earlier: &[],
             live_note: None,
@@ -872,6 +894,7 @@ impl ReplyNotice {
 }
 
 struct SessionExtensions<'a> {
+    checkpoint: Option<&'a mut Option<FailedRequest>>,
     receipt: Option<ReadReceipt>,
     record: &'a mut RecordBuilder,
     options: &'a CompletionOptions,
@@ -906,6 +929,7 @@ where
     R: ScriptRuntime + ?Sized,
 {
     let SessionInputs {
+        checkpoint,
         prompt,
         receipt,
         earlier,
@@ -1027,6 +1051,7 @@ where
         messages,
         limits,
         SessionExtensions {
+            checkpoint,
             receipt,
             record: &mut record,
             memory_tools,
@@ -1138,6 +1163,7 @@ where
     R: ScriptRuntime + ?Sized,
 {
     let SessionExtensions {
+        mut checkpoint,
         receipt: _,
         record,
         options,
@@ -1226,6 +1252,25 @@ where
 
     let mut models = Vec::new();
     let mut completed_turns = 0;
+    let mut pickup_prefix = None;
+    if let Some(saved) = checkpoint.as_deref_mut().and_then(Option::take) {
+        let direction = messages.pop().ok_or(PromptError::IncompatibleHistory)?;
+        if saved.model != model.model_key()
+            || saved.tools != model_tools
+            || !saved.messages.starts_with(&messages)
+            || !matches!(
+                saved.messages.get(messages.len()),
+                Some(ModelMessage::User { .. })
+            )
+            || saved.completed_turns >= limits.max_steps
+        {
+            return Err(PromptError::IncompatibleHistory);
+        }
+        messages = saved.messages;
+        pickup_prefix = Some(messages.len());
+        messages.push(direction);
+        completed_turns = saved.completed_turns;
+    }
     let ran = |removals: u32| {
         runtime
             .capability_calls_used()
@@ -1298,10 +1343,21 @@ where
             source.prepare_request(&mut request_messages, asset_bytes.text)
         });
         let inventory = asset_request.inventory;
-        let upstream = model.model_key().upstream().to_owned();
+        let key = model.model_key();
+        let upstream = key.upstream().to_owned();
         if !models.contains(&upstream) {
             models.push(upstream);
         }
+        let save = |messages, tools, completed_turns| {
+            if let Some(slot) = checkpoint.as_deref_mut() {
+                *slot = Some(FailedRequest {
+                    model: key,
+                    tools,
+                    messages,
+                    completed_turns,
+                });
+            }
+        };
         let completion = {
             let mut on_event = |event| stream.observe(event);
             model.complete(
@@ -1418,6 +1474,12 @@ where
                     "accounting.model.turn"
                 );
                 if completed_turns == 0 {
+                    if let Some(prefix) = pickup_prefix
+                        && refusal.retry_after().is_some()
+                    {
+                        messages.truncate(prefix);
+                        save(messages, model_tools, completed_turns);
+                    }
                     return Err(InferenceError::OverBudget(refusal).into());
                 }
                 if let Some(closing) = closing {
@@ -1443,6 +1505,9 @@ where
                     },
                     "accounting.model.turn"
                 );
+                if closing.is_none() {
+                    save(request_messages, model_tools, completed_turns);
+                }
                 return Err(closing.map_or_else(|| error.into(), |closing| closing.unanswered));
             }
         };
@@ -1926,6 +1991,9 @@ where
                     )
                 }
                 None => {
+                    if closing.is_none() && completed_turns < limits.max_steps {
+                        save(request_messages, model_tools, completed_turns);
+                    }
                     return Err(
                         closing.map_or(PromptError::EmptyAnswer, |closing| closing.unanswered)
                     );
@@ -2937,6 +3005,10 @@ Run a saved script with `bash NAME ARGS`; `source NAME` keeps its functions.";
 
 #[derive(Debug, Error)]
 pub enum PromptError {
+    #[error(
+        "the helper's model, instructions, tools or limits changed. Check its work before starting again"
+    )]
+    IncompatibleHistory,
     #[error("prompt session was cancelled")]
     Cancelled,
     #[error("prompt max steps must be greater than zero")]
@@ -3005,6 +3077,7 @@ impl PromptError {
     pub fn telemetry_kind(&self) -> &'static str {
         match self {
             Self::Cancelled => "cancelled",
+            Self::IncompatibleHistory => "incompatible-history",
             Self::ZeroSteps => "zero-steps",
             Self::Model(error) => error.kind().as_str(),
             Self::UnknownTool(_) => "unknown-tool",

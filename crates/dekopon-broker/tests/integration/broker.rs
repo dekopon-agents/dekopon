@@ -1428,29 +1428,26 @@ async fn a_call_with_no_memory_to_start_says_it_sent_no_request() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn request_exhaustion_explains_the_grant_only_to_the_caller() {
+async fn conditional_write(
+    id: &str,
+    authority: &str,
+    max_requests: u32,
+    timeout_ms: u64,
+) -> dekopon_capability::InvocationResult {
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("http-probe-provider.wasm")],
         BrokerHostLimits::default(),
     )
     .await
     .expect("HTTP provider fixture loads");
-    let server = LoopbackServer::once(
-        b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    );
-    let mut constraints = loopback_constraints(server.authority());
-    constraints
-        .http
-        .as_mut()
-        .unwrap()
-        .allowed_methods
-        .push("POST".into());
+    let mut constraints = loopback_constraints(authority);
+    constraints.timeout_ms = timeout_ms;
+    let http = constraints.http.as_mut().unwrap();
+    http.max_requests = max_requests;
+    http.allowed_methods.push("POST".into());
     let capability = "http-probe.conditional-write";
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let (_audit, _guard) = capture_http_console(&log);
     let broker = TestBroker::new(
-        "broker-request-limit",
+        "broker-conditional-write",
         registry,
         engine(
             &http_policy("caller", "provider-test", capability),
@@ -1468,20 +1465,64 @@ async fn request_exhaustion_explains_the_grant_only_to_the_caller() {
         )]),
     )
     .build()
-    .expect("one request is allowed");
-    let result = invoke_as(
+    .expect("HTTP constraints match the provider and host ceilings");
+    invoke_as(
         &broker,
         "caller",
         "provider-test",
         request(
-            "invoke-request-limit",
+            id,
             capability,
-            json!({"uri": format!("http://{}/resource", server.authority())}),
+            json!({"uri": format!("http://{authority}/resource")}),
         ),
     )
     .await
     .unwrap()
-    .result;
+    .result
+}
+
+const READ_RESPONSE: &[u8] =
+    b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timeout_after_an_answered_read_names_the_unanswered_write() {
+    let (release, wait) = std::sync::mpsc::sync_channel(1);
+    let server = LoopbackServer::answering(2, move |request| {
+        if request.starts_with(b"GET ") {
+            std::thread::sleep(Duration::from_millis(250));
+            READ_RESPONSE.to_vec()
+        } else {
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            Vec::new()
+        }
+    });
+    let authority = server.authority();
+    let result = conditional_write("invoke-timeout", authority, 2, 1_000).await;
+    release.send(()).unwrap();
+    for method in ["get", "post"] {
+        let wire = server.request_text().to_ascii_lowercase();
+        assert!(wire.starts_with(&format!("{method} /resource http/1.1\r\n")));
+        assert!(wire.contains(&format!("\r\nhost: {authority}\r\n")));
+        assert!(!wire.contains("authorization:"));
+    }
+    assert_eq!(result.error.as_deref(), Some("provider-timeout"));
+    let message = format!(
+        "The POST to {authority} got no answer in time, so it may have gone through. \
+         Check before trying again."
+    );
+    assert_eq!(
+        result.detail,
+        Some(ProviderFailureDetail::new("provider-timeout", &message))
+    );
+    server.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_exhaustion_explains_the_grant_only_to_the_caller() {
+    let server = LoopbackServer::once(READ_RESPONSE);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let (_audit, _guard) = capture_http_console(&log);
+    let result = conditional_write("invoke-request-limit", server.authority(), 1, 5_000).await;
     assert_eq!(
         result.outcome,
         dekopon_capability::InvocationOutcome::Failed

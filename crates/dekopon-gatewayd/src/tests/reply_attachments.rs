@@ -1730,7 +1730,7 @@ fn message_proposal(verb: &str, input: &Value) -> ResponseEnvelope {
     invoked(&format!("chat.slack.message.{verb}"), input.clone())
 }
 
-async fn act(
+pub(super) async fn act(
     driver: &Arc<dyn ChatDriver>,
     inbound: InboundMessage,
     calls: &[(&str, Value)],

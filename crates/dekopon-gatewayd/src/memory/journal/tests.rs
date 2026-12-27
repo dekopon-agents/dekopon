@@ -206,6 +206,11 @@ fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
         )
         .unwrap();
         assert_eq!(boot.reset, 0, "{tail:?}");
+        assert!(
+            capture
+                .events_where("dekopon_gatewayd", &[("event", "gateway_journal_reset")])
+                .is_empty()
+        );
         let warnings = capture.events_where(
             "dekopon_gatewayd",
             &[("event", "gateway_journal_tail_truncated")],
@@ -403,6 +408,232 @@ fn boot_resets_a_damaged_middle_even_with_a_torn_tail() {
     assert!(!path.exists());
 }
 
+fn assert_reset(
+    capture: &dekopon_test_support::CaptureLayer,
+    path: &Path,
+    bytes: u64,
+    reason: &str,
+    kind: Option<&str>,
+) {
+    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_journal_reset")]);
+    let [
+        dekopon_test_support::Record::Event {
+            level: "WARN",
+            fields,
+            ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("expected one reset warning, got {events:?}");
+    };
+    assert_eq!(fields.get("agent"), Some("reviewer"));
+    assert_eq!(fields.get("file.name"), path.file_name().unwrap().to_str());
+    assert_eq!(fields.get("file.size"), Some(bytes.to_string().as_str()));
+    assert_eq!(fields.get("error.type"), Some(reason));
+    assert_eq!(fields.get("memory.unknown_kind"), kind);
+    assert_eq!(fields.values().count(), 6 + usize::from(kind.is_some()));
+    assert!(!capture.events_text().contains("private chat text"));
+}
+
+fn replace_field(path: &Path, field: serde_json::Value) -> u64 {
+    let data = fs::read_to_string(path).unwrap();
+    let (body, header) = data.split_once('\n').unwrap();
+    let mut line: serde_json::Value = serde_json::from_str(header).unwrap();
+    line["h"]["spans"][0]["field"] = field;
+    let changed = format!("{body}\n{line}\n");
+    fs::write(path, &changed).unwrap();
+    changed.len() as u64
+}
+
+#[tokio::test]
+async fn boot_names_the_unknown_field_and_the_chat_can_start_again() {
+    use crate::tests::{
+        ModelScript, RecordingDriver, answer, capture_spans, journal_route, journaled_runner,
+        listings, message, run_settled, stub_broker, temporary,
+    };
+    let dir = temporary();
+    let journal = open(dir.path());
+    let route = journal_route();
+    let inbound = message("new question");
+    let stem = ConversationKey::of(
+        &route.agent,
+        &route.transport,
+        &inbound.conversation,
+        Some(inbound.subject.name()),
+    )
+    .journal_stem();
+    let now = SystemTime::now();
+    append_user(&journal, &stem, now, "private chat text");
+    append_user(&journal, STEM, now, "untouched");
+    let path = journal.path(&stem);
+    let other = journal.path(STEM);
+    let before = fs::read(&other).unwrap();
+    drop(journal);
+    let bytes = replace_field(&path, json!({"Hologram": {}}));
+    let broker_dir = temporary();
+    let (broker, _) = stub_broker(broker_dir.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("new answer")]);
+    let (capture, _guard) = capture_spans();
+    let runner = journaled_runner(broker, Arc::new(models), dir.path());
+    assert!(!path.exists());
+    assert_eq!(fs::read(&other).unwrap(), before);
+    assert_reset(&capture, &path, bytes, "newer_format", Some("Hologram"));
+
+    let driver = Arc::new(RecordingDriver::default());
+    run_settled(
+        runner,
+        route,
+        inbound,
+        Arc::clone(&driver) as Arc<dyn crate::transport::ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), ["new answer"]);
+    let records = journal_records(&path);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].0["id"], 1);
+    let body = records[0].1.as_array().unwrap();
+    assert!(
+        body.iter().any(|item| item["user"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("new question"))),
+        "{body:?}"
+    );
+    assert_eq!(body.last().unwrap()["assistant"]["text"], "new answer");
+}
+
+#[test]
+fn boot_names_an_unknown_line_tag_even_when_the_file_has_expired() {
+    for age in [Duration::ZERO, RETENTION + Duration::from_secs(1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = open(dir.path());
+        append_user(&journal, STEM, SystemTime::now(), "private chat text");
+        let path = journal.path(STEM);
+        leave_tail(&path, b"{\"x\":{\"record\":1}}\n");
+        let bytes = fs::metadata(&path).unwrap().len();
+        drop(journal);
+        let (capture, _guard) = crate::tests::capture_spans();
+        let (_, boot) = Journal::boot(
+            dir.path(),
+            Limits::of_age(RETENTION),
+            RETENTION,
+            NonZeroUsize::MIN,
+            SystemTime::now() + age,
+        )
+        .unwrap();
+        assert!(!path.exists());
+        assert_reset(&capture, &path, bytes, "newer_format", Some("x"));
+        assert_eq!(boot.reset, 1);
+    }
+}
+
+#[test]
+fn recall_names_an_unknown_line_tag_when_the_history_is_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    append_user(&journal, STEM, now, "private chat text");
+    let path = journal.path(STEM);
+    leave_tail(&path, b"{\"x\":{\"record\":1}}\n");
+    let bytes = fs::metadata(&path).unwrap().len();
+    let (capture, _guard) = crate::tests::capture_spans();
+    let Err(RecallFailure::Corrupt(corrupt)) =
+        journal.recall(STEM, &Audience::Grant(grant()), window(), now)
+    else {
+        panic!("expected an unreadable journal");
+    };
+    journal.reset(corrupt);
+    assert!(!path.exists());
+    assert_reset(&capture, &path, bytes, "newer_format", Some("x"));
+}
+
+#[test]
+fn the_agent_cap_reports_only_the_unreadable_room_it_removes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = open(dir.path());
+    let now = SystemTime::now();
+    let room = format!("reviewer/room-{}", "b".repeat(64));
+    append_user(&journal, STEM, now, "retained");
+    append_user(&journal, &room, now, "private chat text");
+    let path = journal.path(&room);
+    let bytes = replace_field(&path, json!({"Hologram": {}}));
+    journal.max_bytes_per_agent = fs::metadata(journal.path(STEM)).unwrap().len();
+    let (capture, _guard) = crate::tests::capture_spans();
+    journal.maintain(STEM, now, 1, &mut |_| {});
+    assert!(!path.exists());
+    assert_eq!(users(&journal.path(STEM)), ["retained"]);
+    assert_reset(&capture, &path, bytes, "newer_format", Some("Hologram"));
+}
+
+#[test]
+fn readers_and_writers_report_the_same_reset_only_when_they_delete() {
+    let resets: &[fn(&Journal)] = &[
+        |journal| {
+            assert_eq!(
+                journal.load_summary_tasks(NonZeroUsize::MIN).unwrap().reset,
+                1
+            );
+        },
+        |journal| journal.maintain(STEM, SystemTime::now(), 1, &mut |_| {}),
+        |journal| {
+            journal
+                .expire(SystemTime::now() + RETENTION + Duration::from_secs(1))
+                .unwrap();
+        },
+        |journal| {
+            append_user(journal, STEM, SystemTime::now(), "replacement");
+            assert_eq!(users(&journal.path(STEM)), ["replacement"]);
+        },
+        |journal| {
+            let from = format!("reviewer/room-{}", "c".repeat(64));
+            append_user(journal, &from, SystemTime::now(), "source");
+            journal.adopt(&from, STEM, |_| true, &mut |_| {}).unwrap();
+        },
+        |journal| {
+            let read = || match journal.recall(
+                STEM,
+                &Audience::Grant(grant()),
+                window(),
+                SystemTime::now(),
+            ) {
+                Err(RecallFailure::Corrupt(corrupt)) => corrupt,
+                _ => panic!("expected an unreadable journal"),
+            };
+            let first = read();
+            let second = read();
+            journal.reset(first);
+            journal.reset(second);
+        },
+    ];
+    for reset in resets {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = open(dir.path());
+        append_user(&journal, STEM, SystemTime::now(), "private chat text");
+        let path = journal.path(STEM);
+        let bytes = replace_field(&path, json!({"Hologram": {"text": "private chat text"}}));
+        let (capture, _guard) = crate::tests::capture_spans();
+        reset(&journal);
+        assert_reset(&capture, &path, bytes, "newer_format", Some("Hologram"));
+    }
+}
+
+#[test]
+fn a_damaged_field_never_supplies_chat_text_as_a_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let path = journal.path(STEM);
+    for field in [
+        json!({"private chat text": {}}),
+        json!({"User": {"original_bytes": "private chat text"}}),
+    ] {
+        append_user(&journal, STEM, SystemTime::now(), "private chat text");
+        let bytes = replace_field(&path, field);
+        let (capture, _guard) = crate::tests::capture_spans();
+        journal.load_summary_tasks(NonZeroUsize::MIN).unwrap();
+        assert!(!path.exists());
+        assert_reset(&capture, &path, bytes, "damaged", None);
+    }
+}
+
 #[test]
 fn boot_resets_only_the_damaged_chat_with_or_without_a_leftover_loading_marker() {
     let other = "reviewer/".to_owned() + &"e".repeat(64);
@@ -410,11 +641,13 @@ fn boot_resets_only_the_damaged_chat_with_or_without_a_leftover_loading_marker()
         let dir = tempfile::tempdir().unwrap();
         let journal = open(dir.path());
         let now = SystemTime::now();
-        append_user(&journal, STEM, now, "damaged");
+        append_user(&journal, STEM, now, "private chat text");
         append_user(&journal, &other, now, "good");
         let (damaged, good) = (journal.path(STEM), journal.path(&other));
         drop(journal);
-        fs::write(&damaged, b"{\"b\":[]}\n{broken\n").unwrap();
+        leave_tail(&damaged, b"{\"b\":[]}\n{\"h\":{\n");
+        let bytes = fs::metadata(&damaged).unwrap().len();
+        let (capture, _guard) = crate::tests::capture_spans();
         if marked {
             fs::write(dir.path().join("loading.marker"), STEM).unwrap();
         }
@@ -428,6 +661,7 @@ fn boot_resets_only_the_damaged_chat_with_or_without_a_leftover_loading_marker()
         .unwrap();
         assert_eq!(boot.reset, 1, "marked: {marked}");
         assert!(!damaged.exists(), "marked: {marked}");
+        assert_reset(&capture, &damaged, bytes, "damaged", None);
         assert_eq!(users(&good), ["good"], "marked: {marked}");
     }
 }
@@ -1709,7 +1943,10 @@ async fn the_age_sweep_keeps_live_and_stored_spools_and_cleans_up_misses_without
     );
     append_turn(&journal, STEM, now, &spool_turn("reset"), None);
     fs::write(journal.path(STEM), b"broken\n").unwrap();
-    journal.reset(CorruptStem(STEM.into()));
+    journal.reset(CorruptStem {
+        stem: STEM.into(),
+        reason: ResetReason::Damaged,
+    });
     journal.fail_next_append();
     assert!(
         journal

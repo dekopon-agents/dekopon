@@ -1215,7 +1215,8 @@ fn start_gateway(
         routes: &generation.load().routes,
         now: SystemTime::now(),
     }
-    .recover();
+    .recover(&BTreeMap::new())
+    .unwrap();
     let gateway = Gateway::serving(
         running,
         generation,
