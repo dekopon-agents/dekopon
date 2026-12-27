@@ -2830,7 +2830,7 @@ fn is_snowflake(value: &str) -> bool {
     snowflake(value).is_some()
 }
 
-fn snowflake(value: &str) -> Option<u64> {
+pub(super) fn snowflake(value: &str) -> Option<u64> {
     value
         .parse::<u64>()
         .ok()

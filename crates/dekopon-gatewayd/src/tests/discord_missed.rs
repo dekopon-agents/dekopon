@@ -558,7 +558,12 @@ async fn discord_continues_a_cut_script_once_with_its_completed_result() {
     use std::os::unix::process::ExitStatusExt as _;
 
     dekopon_test_support::supply_worker();
-    for channel in [DIRECT, THREAD] {
+    for (channel, kill) in [
+        (DIRECT, true),
+        (THREAD, false),
+        (DIRECT, false),
+        (THREAD, true),
+    ] {
         let mut world = World::new(vec![vec![], vec![], vec![]]).await;
         let seed = world.start().await;
         world.seed(channel).await;
@@ -575,13 +580,14 @@ async fn discord_continues_a_cut_script_once_with_its_completed_result() {
             tokio::time::sleep(Duration::from_millis(400)).await;
             format!("{:020}", snowflake(&request))
         };
-        let taken = if channel == DIRECT {
+        let taken = if kill {
             let child = GatewayChild::start(write_config(world.directory.path(), &world.config));
             assert_eq!(world.handshake().await["op"], 2);
             let taken = work(&mut world).await;
             assert_eq!(child.terminate().unwrap().signal(), Some(9));
             taken
         } else {
+            world.config["shutdownGraceMs"] = json!(3000);
             let first = world.start().await;
             let taken = work(&mut world).await;
             first.stop().await;
@@ -600,17 +606,17 @@ async fn discord_continues_a_cut_script_once_with_its_completed_result() {
             "publish the release notes",
             "published-42",
             "sleep 60",
-            if channel == DIRECT {
-                "Any of its commands may have taken effect"
-            } else {
-                "pending-43"
-            },
             "and cut it here",
             "go on with the request above",
             "Check what the cut script did",
         ] {
             assert_eq!(shown.matches(words).count(), 1, "{words} in {shown}");
         }
+        assert!(
+            shown.contains("Any of its commands may have taken effect")
+                || (!kill && shown.contains("pending-43")),
+            "{shown}"
+        );
         assert!(!shown.contains("never-44"));
         assert!(
             world
@@ -633,10 +639,8 @@ async fn discord_continues_a_cut_script_once_with_its_completed_result() {
     }
 }
 
-#[tokio::test]
-async fn discord_skips_both_taken_lines_at_a_stale_mark_and_answers_the_waiter() {
+async fn cut_joined_request(world: &mut World) -> (Value, Value) {
     dekopon_test_support::supply_worker();
-    let mut world = World::new(vec![vec![], vec![], vec![]]).await;
     let seed = world.start().await;
     world.seed(THREAD).await;
     seed.stop().await;
@@ -644,11 +648,13 @@ async fn discord_skips_both_taken_lines_at_a_stale_mark_and_answers_the_waiter()
     world.config["routes"][0]["steering"] = json!("boundary");
     let first = world.start().await;
     world.discord.chats.lock().park_model = true;
+    world.next_id += 1;
     let lead = world.post(THREAD, "draft the notice", true);
     world.deliver(&lead);
     world
         .until("opener at model", || world.prompts().len() == 2)
         .await;
+    world.next_id += 2;
     let joined = world.post(THREAD, "include the schedule", true);
     world.deliver(&joined);
     world.admitted("steered", 1).await;
@@ -662,6 +668,7 @@ async fn discord_skips_both_taken_lines_at_a_stale_mark_and_answers_the_waiter()
     world.discord.changed.notify_waiters();
     world.blocked_script().await;
     assert!(world.shown(2).contains("include the schedule"));
+    world.next_id += 1;
     let waiter = world.post(THREAD, "a separate question", true);
     world.deliver(&waiter);
     world.admitted("steered", 2).await;
@@ -671,12 +678,22 @@ async fn discord_skips_both_taken_lines_at_a_stale_mark_and_answers_the_waiter()
         format!("{:020}", snowflake(&joined))
     );
     world.restore_marks(before);
-    world.config["routes"][0]["steering"] = json!("queue");
+    world.store(&row(snowflake(&lead) - 1, THREAD, "stop", false));
+    (joined, waiter)
+}
+
+#[tokio::test]
+async fn discord_skips_both_taken_lines_at_a_stale_mark_and_answers_the_waiter() {
+    let mut world = World::new(vec![vec![], vec![], vec![]]).await;
+    let (joined, waiter) = cut_joined_request(&mut world).await;
+    let mut other_stop = row(snowflake(&joined) + 1, THREAD, "stop", false);
+    other_stop["author"]["id"] = json!(OTHER_USER);
+    world.store(&other_stop);
     let second = world.start().await;
-    world.answers(3).await;
+    world.answers(2).await;
     second.stop().await;
     let prompts = world.prompts();
-    assert_eq!(prompts.len(), 5, "{prompts:?}");
+    assert_eq!(prompts.len(), 4, "{prompts:?}");
     let resumed = world.shown(3);
     for text in [
         "draft the notice",
@@ -685,13 +702,130 @@ async fn discord_skips_both_taken_lines_at_a_stale_mark_and_answers_the_waiter()
     ] {
         assert_eq!(resumed.matches(text).count(), 1, "{resumed}");
     }
-    assert!(!resumed.contains("a separate question"));
-    assert!(prompts[4].contains("a separate question"));
-    assert!(prompts[4].contains("Discord couldn't reach me"));
+    assert_eq!(resumed.matches("a separate question").count(), 1);
+    assert!(resumed.contains("Discord couldn't reach me"));
     assert_eq!(
         world.marks()["chats"][THREAD]["threads"][""],
         format!("{:020}", snowflake(&waiter))
     );
+}
+
+#[tokio::test]
+async fn discord_keeps_taken_lines_across_a_second_cut_during_delayed_history() {
+    let mut world = World::new(vec![vec![]; 5]).await;
+    let (joined, waiter) = cut_joined_request(&mut world).await;
+    world.store(&row(snowflake(&joined) - 1, THREAD, "older waiter", true));
+    world.config["routes"][0]["steering"] = json!("queue");
+    {
+        let mut chats = world.discord.chats.lock();
+        chats.reads.clear();
+        chats.refused.insert(THREAD.to_owned(), 429);
+        chats.park_model = true;
+    }
+    let delayed = GatewayChild::start(write_config(world.directory.path(), &world.config));
+    world.handshake().await;
+    world
+        .until("delayed history", || {
+            !world.discord.chats.lock().reads.is_empty()
+        })
+        .await;
+    delayed.terminate().unwrap();
+    let taken = world.marks()["discord_taken"].as_array().unwrap().clone();
+    assert_eq!(taken.len(), 2);
+    assert_eq!(taken[1]["ts"], format!("{:020}", snowflake(&joined)));
+    assert_eq!(world.prompts().len(), 3);
+
+    let resumed = GatewayChild::start(write_config(world.directory.path(), &world.config));
+    world.handshake().await;
+    world
+        .until("continuation at model", || world.prompts().len() == 4)
+        .await;
+    resumed.terminate().unwrap();
+    assert!(world.prompts()[3].contains("go on with the request above"));
+    assert!(!world.prompts()[3].contains("a separate question"));
+    assert_eq!(world.marks()["discord_taken"], json!([taken[1]]));
+
+    world.discord.chats.lock().park_model = false;
+    world.discord.changed.notify_waiters();
+    let last = world.start().await;
+    world.answers(3).await;
+    last.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 6, "{prompts:?}");
+    assert!(prompts[4].contains("older waiter"));
+    assert!(prompts[5].contains("a separate question"));
+    assert!(prompts[5].contains("Discord couldn't reach me"));
+    assert!(world.marks().get("discord_taken").is_none());
+    assert_eq!(
+        world.marks()["chats"][THREAD]["threads"][""],
+        format!("{:020}", snowflake(&waiter))
+    );
+}
+
+#[tokio::test]
+async fn discord_keeps_a_continuation_when_shutdown_interrupts_history() {
+    let mut world = World::new(vec![vec![]; 3]).await;
+    let first = world.start().await;
+    world.discord.chats.lock().park_model = true;
+    let request = world.post(DIRECT, "waiting for history", false);
+    world.deliver(&request);
+    world
+        .until("running request", || world.prompts().len() == 1)
+        .await;
+    first.stop().await;
+    world
+        .discord
+        .chats
+        .lock()
+        .refused
+        .insert(DIRECT.to_owned(), 429);
+    let second = world.start().await;
+    world.admitted("queued", 1).await;
+    second.stop().await;
+    world.discord.chats.lock().park_model = false;
+    world.discord.changed.notify_waiters();
+    let last = world.start().await;
+    world.answers(1).await;
+    last.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("go on with the request above"));
+    assert!(world.shown(1).contains("waiting for history"));
+}
+
+#[tokio::test]
+async fn discord_applies_a_missed_stop_before_continuing_after_delayed_history() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    world.discord.chats.lock().park_model = true;
+    let request = world.post(DIRECT, "withdraw this request", false);
+    world.deliver(&request);
+    world
+        .until("running request", || world.prompts().len() == 1)
+        .await;
+    first.stop().await;
+    world.restore_marks(json!({"chats": {}}));
+    world.post(DIRECT, "stop", false);
+    world.post(DIRECT, "new request after stop", false);
+    {
+        let mut chats = world.discord.chats.lock();
+        chats.park_model = false;
+        chats.refused.insert(DIRECT.to_owned(), 429);
+    }
+    world.discord.changed.notify_waiters();
+    let second = world.start().await;
+    world
+        .until("retried history", || {
+            world.discord.chats.lock().reads.len() >= 2
+        })
+        .await;
+    world.answers(1).await;
+    second.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("new request after stop"));
+    assert!(!prompts[1].contains("go on with the request above"));
+    assert_eq!(world.answer_count(), 1);
 }
 
 #[tokio::test]

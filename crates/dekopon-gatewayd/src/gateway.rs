@@ -763,6 +763,7 @@ impl Gateway {
             })?;
             Some(reports.remove(index))
         };
+        let mut discord = BTreeMap::<_, Vec<_>>::new();
         for mut turn in cut.going_on {
             let ticket = matching(turn.anchor())
                 .and_then(wake::JobNotice::into_note)
@@ -770,7 +771,23 @@ impl Gateway {
                     turn.include_jobs(note);
                     ticket
                 });
-            self.start_notice(&mut sessions, turn.inbound(), ticket);
+            let message = turn.inbound();
+            if let Some(id) = message.discord_id()
+                && let Some(marks) = self
+                    .drivers
+                    .get(&message.transport)
+                    .and_then(|driver| driver.catchup_marks())
+            {
+                message
+                    .tracking
+                    .mark_line(marks.discord_line(&message.conversation, id));
+                discord
+                    .entry(message.transport.clone())
+                    .or_default()
+                    .push((message, ticket));
+            } else {
+                self.start_notice(&mut sessions, message, ticket);
+            }
         }
         if let Some(replay) = self.replay.take() {
             for delivery in replay.wakes {
@@ -883,6 +900,12 @@ impl Gateway {
                     };
                     match event {
                         TransportEvent::Connected { name, identity } => {
+                            // READY establishes which chats the session gate must hold for history.
+                            if let Some(turns) = discord.remove(&name) {
+                                for (message, ticket) in turns {
+                                    self.start_notice(&mut sessions, message, ticket);
+                                }
+                            }
                             Arc::make_mut(&mut self.identities).insert(name, identity);
                         }
                         TransportEvent::Message(message) => {
@@ -943,6 +966,9 @@ impl Gateway {
             }
         }
 
+        for (message, _) in discord.into_values().flatten() {
+            session::leave_for_readback(&message);
+        }
         self.runner.gate.close_line();
         if let Some(store) = self.runner.offers() {
             store.stop_checks();
@@ -1257,7 +1283,7 @@ impl Gateway {
             let scope = if room_stop {
                 transport::OwnerStop::ExplicitThrough(message.received_at.into_std())
             } else if followable.is_some() || missed {
-                transport::OwnerStop::Through(message.received_at.into_std())
+                transport::OwnerStop::through_message(&message)
             } else {
                 transport::OwnerStop::All
             };

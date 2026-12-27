@@ -146,6 +146,8 @@ type Saved = BTreeMap<String, ChatMarks>;
 struct SavedMarks {
     team: Option<String>,
     chats: Saved,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    discord_taken: BTreeSet<Post>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -307,6 +309,7 @@ impl Marks {
                 let mut saved: SavedMarks = store.read_meta(&marks.name)?.unwrap_or_default();
                 expire(&mut saved.chats, SystemTime::now());
                 let mut state = marks.state.lock();
+                state.cut = saved.discord_taken;
                 state.boot = saved.chats.clone();
                 state.saved = saved.chats;
                 state.team = saved.team;
@@ -327,13 +330,13 @@ impl Marks {
         (now, opened): (SystemTime, tokio::time::Instant),
     ) -> BTreeMap<ChatKey, LookMark> {
         let mut state = self.state.lock();
-        if state.team.as_deref() != Some(identity) {
-            state.team = Some(identity.to_owned());
+        if state.team.as_deref().is_some_and(|team| team != identity) {
             state.saved.clear();
             state.boot.clear();
             state.rooms.clear();
             state.held.clear();
         }
+        state.team = Some(identity.to_owned());
         expire(&mut state.saved, now);
         expire(&mut state.boot, now);
         let mut chats = BTreeMap::new();
@@ -385,9 +388,19 @@ impl Marks {
         chats
     }
 
-    // A cut turn's file already holds these posts, so a look passes over them.
-    pub(crate) fn hold_cut(&self, post: Post) {
-        self.state.lock().cut.insert(post);
+    pub(crate) fn hold_cut(&self, conversation: &Conversation, post: Post) {
+        let mut state = self.state.lock();
+        if self.service == Service::Discord {
+            let chat = state
+                .saved
+                .entry(post.channel.clone())
+                .or_insert_with(|| ChatMarks::new(Kind::Discord(conversation.clone())));
+            chat.threads
+                .entry(post.root.clone())
+                .or_insert_with(|| chat.kind.just_before(&post.ts));
+            state.dirty = true;
+        }
+        state.cut.insert(post);
     }
 
     // Older posts of the chat wait in line by now, so moving the mark can't pass one of them.
@@ -492,7 +505,7 @@ impl Marks {
             })
     }
 
-    pub(in crate::transport) fn discord_line(
+    pub(crate) fn discord_line(
         self: &Arc<Self>,
         conversation: &Conversation,
         id: u64,
@@ -549,7 +562,7 @@ impl Marks {
         }
     }
 
-    fn flush(&self) -> Result<(), StoreFailed> {
+    pub(crate) fn flush(&self) -> Result<(), StoreFailed> {
         if let Some(store) = self.store.get() {
             // The store lock orders snapshots even when the caller of an offload was cancelled.
             store.write_meta(&self.name, || {
@@ -557,6 +570,19 @@ impl Marks {
                 std::mem::take(&mut state.dirty).then(|| SavedMarks {
                     team: state.team.clone(),
                     chats: state.saved.clone(),
+                    discord_taken: state
+                        .cut
+                        .iter()
+                        .filter(|post| {
+                            self.service == Service::Discord
+                                && state
+                                    .saved
+                                    .get(&post.channel)
+                                    .and_then(|chat| chat.newest())
+                                    .is_some_and(|mark| mark < post.ts.as_str())
+                        })
+                        .cloned()
+                        .collect(),
                 })
             })?;
         }
@@ -910,7 +936,7 @@ mod tests {
         };
         assert_eq!(through(), 8);
         let cut = marks.discord_line(&conversation, 11);
-        marks.hold_cut(cut.post());
+        marks.hold_cut(&conversation, cut.post());
         marks.open_chat(older.chat(), opened.1);
         assert_eq!(through(), 8);
         older.taken();
