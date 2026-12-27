@@ -1,14 +1,15 @@
 # Memory lab (not for merge)
 
-Runs the real `dekopon-brokerd` and `dekopon-gatewayd` from any ref, drives scripted
-conversations through the gateway's local transport and collects evidence and enforces the scenario verdict.
-It lives on the `lab/memory-unify` branch only; CI fetches a pinned harness SHA.
+The lab drives scripted Fauxlack conversations against a candidate's broker and gateway,
+collects evidence and enforces the scenario verdict. CI fetches the harness by commit.
 
 ## Run
 
 ```console
 lab/memory/run.sh <ref> <scenario> [--profile fake|real|codex] [--diagnostic]
 ```
+
+Choose a candidate with Fauxlack and `sessions.memory` support.
 
 Needs Linux, Docker (a running daemon), the repository's Rust toolchain, Python 3, `setpriv`
 and `curl`. Run as root to get separate daemon UIDs; otherwise both daemons share the caller's UID
@@ -32,14 +33,14 @@ One run:
 
 ## Configuration under test
 
-One agent, one local transport, two models on the fake (`chat`, and `summarizer` for the summary
-routine, 20 s timeout) and journal memory on, with three routes selected by conversation ID:
+Each route has its own Fauxlack sender and direct message with the same bot. Stable DM IDs
+keep the journals distinct across gateway restarts. All senders share the same broker principal.
 
 | Conversation | Memory |
 |---|---|
-| `summary` | `recall: journal`, `summaries` on the `summarizer` model with parts of 256 B and 1 KiB, ladder selection |
-| `plain` | `recall: journal`, `summaries: off` (original only, no model call) |
-| `none` | `recall: none` |
+| `summary` | Persistent with ladder selection and 256 B and 1 KiB summary parts |
+| `plain` | Persistent without summaries |
+| `none` | One shot |
 
 ## Scenarios
 
@@ -133,8 +134,7 @@ which is how the overlay is checked without a real endpoint.
 
 - ARM64 and the Pi's memory-optimized Wasmtime build: this is stock Wasmtime on x86-64.
 - Streaming model responses: both models use `stream: false`.
-- Chat platform transports (Slack, Discord, WhatsApp) and `platform` recall: only the local
-  transport is driven.
+- Delivery by external chat platforms. Only Fauxlack is driven.
 - Debug-build latency and RSS are not release numbers; use `LAB_BUILD=release` for those.
 
 Remove the build worktrees with `git worktree remove lab/memory/.work/src/<sha>`.

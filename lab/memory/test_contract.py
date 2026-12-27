@@ -9,8 +9,35 @@ import time
 import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
+
+import lab
 
 LAB = Path(__file__).resolve().parent
+
+
+class FauxlackTurn(unittest.TestCase):
+    def test_only_a_successful_post_with_text_counts_as_a_reply(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gateway = SimpleNamespace(poll=lambda: None)
+            driver = SimpleNamespace(args=SimpleNamespace(max_turns=0), run=Path(directory),
+                                     turns=[], daemons={"gatewayd": gateway})
+            conversation = lab.Conversation(driver, "plain")
+            cases = [(1, "partial", "failed"), (0, "", "failed"), (5, "late", "timeout"), (0, "ok", "reply")]
+            for code, text, expected in cases:
+                with self.subTest(code=code, text=text):
+                    def command(*args):
+                        script = 'echo trace >&2; echo "$1"; exit "$2"'
+                        return ["sh", "-c", script, "post", text, str(code)], {}, directory
+
+                    driver.fauxlack_command = command
+                    row = conversation.send(1)
+                    self.assertEqual(row["kind"], expected)
+                    self.assertEqual(row["reply"], "ok" if expected == "reply" else None)
+                    evidence = json.loads((driver.run / "replies.jsonl").read_text().splitlines()[-1])
+                    self.assertEqual(evidence["lines"][0], "trace")
+                    if expected != "reply":
+                        self.assertEqual(evidence["lines"][-1], {"returncode": code, "stdout": text + "\n"})
 
 
 class ExitContract(unittest.TestCase):

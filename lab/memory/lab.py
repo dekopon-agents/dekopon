@@ -3,11 +3,12 @@ import argparse
 import csv
 import json
 import os
+import select
 import shutil
 import signal
-import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -16,9 +17,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakemodel  # noqa: E402
 
-SUBJECT = "drn:tel:number::16034700182"
+SERVER = "lab"
+BOT = "ubot"
 AGENT = "lab-agent"
-ROUTES = ("summary", "plain", "none")
+ROUTES = {name: f"u{name}" for name in ("summary", "plain", "none")}
 SUMMARIZER_TIMEOUT_MS = 20000
 CHAT_TIMEOUT_MS = 30000
 TURN_DEADLINE_S = 150
@@ -48,6 +50,7 @@ class Lab:
         self.bin = Path(args.bin)
         self.ids = {"broker": args.broker_uid, "gateway": args.gateway_uid, "ipc": args.ipc_gid}
         self.dirs = {name: self.state / name for name in ("broker", "ipc", "gateway")}
+        self.fauxlack_socket = self.dirs["gateway"] / "fauxlack.sock"
         self.journal = self.dirs["gateway"] / "journal"
         self.events = open(self.run / "events.jsonl", "a", encoding="utf-8")
         self.turns = []
@@ -100,8 +103,9 @@ class Lab:
             "providers": [str(wasm)],
             "identities": [{"uid": self.ids["gateway"], "principal": "dekopon-gatewayd",
                             "actor": {"type": "service", "principal": "dekopon-gatewayd"},
-                            "attestor": {"namespaces": ["drn:tel:*:*:*"]}}],
-            "principals": {"lab-user": {"subjects": [SUBJECT]}},
+                            "attestor": {"namespaces": [f"drn:fauxlack:user:{SERVER}:*"]}}],
+            "principals": {"lab-user": {"subjects": [
+                f"drn:fauxlack:user:{SERVER}:{person}" for person in ROUTES.values()]}},
             "capabilities": {"cli-probe": {"constraints": {"timeoutMs": 30000},
                                            "capabilities": {"cli-probe.upper": {}}}},
             "telemetry": telemetry("lab-brokerd")})
@@ -129,7 +133,7 @@ class Lab:
             "name": name, "kind": "openaiCompatible", "model": model_id, "endpoint": endpoint,
             "apiKeyEnv": "LAB_MODEL_KEY", "timeoutMs": timeout, "classes": classes, "stream": False}
         capture = {"maxItemBytes": 4 * 1024 * 1024}
-        summary_memory = {"mode": "persistent", "recall": "journal", "capture": capture,
+        summary_memory = {"mode": "persistent", "capture": capture,
                           "selection": "ladder",
                           "summaries": {"model": "summarizer", "parts": [256, 1024]}
                           if self.summaries_on else "off"}
@@ -141,15 +145,20 @@ class Lab:
             "catalogPath": str(self.dirs["gateway"] / "catalog.json"),
             "broker": {"socketPath": str(self.dirs["ipc"] / "broker.sock"),
                        "serverUid": self.ids["broker"]},
-            "transports": [{"name": "dev", "kind": "local",
-                            "socketPath": str(self.dirs["gateway"] / "dev.sock")}],
+            "transports": [{"name": "dev", "kind": "fauxlack", "server": SERVER, "bot": BOT}],
+            "fauxlack": {"socketPath": str(self.fauxlack_socket), "servers": [{
+                "id": SERVER,
+                "users": [{"id": BOT, "name": "bot", "bot": True},
+                          *({"id": person, "name": name} for name, person in ROUTES.items())],
+                "directMessages": [{"id": name, "members": [person, BOT]}
+                                   for name, person in ROUTES.items()]}]},
             "models": [self.chat_model(model),
                        self.summarizer_model(model)],
             "routes": [route("summary", summary_memory),
-                       route("plain", {"mode": "persistent", "recall": "journal", "capture": capture,
+                       route("plain", {"mode": "persistent", "capture": capture,
                                        "summaries": "off"}),
-                       route("none", {"mode": "persistent", "recall": "none"})],
-            "sessions": {"journal": {"path": str(self.journal)},
+                       route("none", {"mode": "oneShot"})],
+            "sessions": {"memory": {"path": str(self.journal)},
                          "assets": {"path": str(self.dirs["gateway"] / "assets")}},
             "shutdownGraceMs": 15000,
             "telemetry": {"endpoint": self.args.otlp, "transport": "http",
@@ -205,14 +214,18 @@ class Lab:
             env["LAB_MODEL_KEY"] = "lab-fake-model-key"
             if self.args.profile == "codex":
                 env.update({key: value for key, value in os.environ.items() if key in PROXY_ENV})
-        argv = [str(self.bin / f"dekopon-{name}"), *(arguments or ("--config",)), str(config)]
+        argv = [str(self.bin / f"dekopon-{name}"), *(arguments or ("--config", str(config)))]
         if self.ids["broker"] != self.ids["gateway"]:
             argv = ["setpriv", f"--reuid={self.ids[who]}", f"--regid={self.ids[who]}",
                     f"--groups={self.ids['ipc']}", "--", *argv]
         return argv, env, self.dirs[who]
 
+    def fauxlack_command(self, action, conversation, *args):
+        return self.command("gatewayd", "fauxlack", action, "--socket", str(self.fauxlack_socket),
+                            "--in", conversation, *args)
+
     def check_gateway(self):
-        argv, env, cwd = self.command("gatewayd", "check")
+        argv, env, cwd = self.command("gatewayd", "check", str(self.dirs["gateway"] / "gateway.json"))
         with open(self.run / "gatewayd.check.log", "wb") as out:
             code = subprocess.run(argv, env=env, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
                                   timeout=120).returncode
@@ -229,25 +242,22 @@ class Lab:
         stderr.close()
         self.daemons[name] = process
         self.pids[name] = process.pid
-        ready = self.dirs["ipc"] / "broker.sock" if name == "brokerd" else self.dirs["gateway"] / "dev.sock"
+        ready = self.dirs["ipc"] / "broker.sock" if name == "brokerd" else self.fauxlack_socket
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 raise RuntimeError(f"{name} exited with {process.returncode} before readiness")
-            if ready.exists() and (name == "brokerd" or self.connectable(ready)):
+            if ready.exists() and (name == "brokerd" or self.fauxlack_ready()):
                 self.event("daemon-ready", daemon=name, pid=process.pid)
                 return process
             time.sleep(0.1)
         raise TimeoutError(f"{name} readiness deadline")
 
-    @staticmethod
-    def connectable(path):
+    def fauxlack_ready(self):
+        argv, env, cwd = self.fauxlack_command("read", "summary")
         try:
-            with socket.socket(socket.AF_UNIX) as probe:
-                probe.settimeout(1)
-                probe.connect(str(path))
-            return True
-        except OSError:
+            return subprocess.run(argv, env=env, cwd=cwd, capture_output=True, timeout=1).returncode == 0
+        except subprocess.TimeoutExpired:
             return False
 
     def stop(self, name):
@@ -323,25 +333,10 @@ class Conversation:
     def __init__(self, lab, conversation_id):
         self.lab = lab
         self.id = conversation_id
-        self.socket = None
-        self.reader = None
-
-    def connect(self):
-        self.socket = socket.socket(socket.AF_UNIX)
-        self.socket.connect(str(self.lab.dirs["gateway"] / "dev.sock"))
-        self.reader = self.socket.makefile("rb")
-
-    def close(self):
-        if self.socket:
-            self.reader.close()
-            self.socket.close()
-            self.socket = None
 
     def send(self, turn, phase="main", deadline=TURN_DEADLINE_S, **tag):
         if self.lab.args.max_turns and len(self.lab.turns) >= self.lab.args.max_turns:
             raise TurnBudgetExhausted
-        if self.socket is None:
-            self.connect()
         tag = {"turn": f"{self.id}-{turn}", **tag}
         prompt = f"[lab:{';'.join(f'{k}={v}' for k, v in tag.items())}] "
         if tag.get("act") == "tool-big":
@@ -350,30 +345,39 @@ class Conversation:
             prompt += 'Run `probe upper --text "lab probe"` and tell me the result.'
         else:
             prompt += f"This is turn {turn}. Reply with one short sentence."
-        line = json.dumps({"subject": SUBJECT, "conversation": {"kind": "directMessage", "id": self.id},
-                           "text": prompt}) + "\n"
-        sent = time.time()
-        self.socket.settimeout(deadline)
-        self.socket.sendall(line.encode())
-        kind, reply, extra = "timeout", None, []
-        try:
-            while True:
-                raw = self.reader.readline(1 << 20)
-                if not raw:
-                    kind = "disconnected"
-                    break
-                record = json.loads(raw)
-                if "reply" in record and "kind" not in record:
-                    kind, reply = "reply", record["reply"]
-                    break
-                extra.append(record)
-                if time.time() - sent > deadline:
-                    break
-        except (TimeoutError, socket.timeout):
-            pass
-        except OSError:
-            kind = "disconnected"
-        received = time.time()
+        argv, env, cwd = self.lab.fauxlack_command("post", self.id, "--from", ROUTES[self.id], prompt)
+        with tempfile.TemporaryFile(mode="w+") as diagnostics:
+            sent = time.time()
+            until = time.monotonic() + deadline
+            with subprocess.Popen(argv, env=env, cwd=cwd, stdout=subprocess.PIPE,
+                                  stderr=diagnostics, text=True) as post:
+                try:
+                    # Fauxlack can print the answer before the gateway finishes the turn.
+                    select.select([post.stdout], [], [], max(0, until - time.monotonic()))
+                    received = time.time()
+                    output, _ = post.communicate(timeout=max(0, until - time.monotonic()))
+                    code = post.returncode
+                except subprocess.TimeoutExpired:
+                    post.kill()
+                    output, _ = post.communicate()
+                    code = None
+                finally:
+                    if post.poll() is None:
+                        post.kill()
+            diagnostics.seek(0)
+            extra = diagnostics.read().splitlines()
+        if code == 0 and output.strip():
+            kind, reply = "reply", output.removesuffix("\n")
+        else:
+            received = time.time()
+            reply = None
+            if code in (None, 5):
+                kind = "timeout"
+            elif self.lab.daemons["gatewayd"].poll() is not None:
+                kind = "disconnected"
+            else:
+                kind = "failed"
+            extra.append({"returncode": code, "stdout": output})
         row = {"turn": turn, "conversation": self.id, "phase": phase, "tag": tag, "sent": sent,
                "received": received, "wall_ms": round((received - sent) * 1000, 1), "kind": kind,
                "reply": reply, "other_lines": len(extra)}
@@ -381,8 +385,6 @@ class Conversation:
         with open(self.lab.run / "replies.jsonl", "a", encoding="utf-8") as out:
             out.write(json.dumps({**row, "lines": extra[-8:]}) + "\n")
         print(f"[turn] {self.id}#{turn} {phase} {kind} {row['wall_ms']}ms {str(reply)[:60]!r}", flush=True)
-        if kind != "reply":
-            self.close()
         return row
 
 
@@ -391,15 +393,12 @@ def run_baseline(lab):
     for turn in range(1, 31):
         for route, conversation in conversations.items():
             conversation.send(turn, act="tool-probe" if turn % 5 == 0 else "answer")
-    for conversation in conversations.values():
-        conversation.close()
 
 
 def run_flood(lab):
     conversation = lab.conversation("summary")
     for turn in range(1, 21):
         conversation.send(turn, act="tool-big")
-    conversation.close()
     tool = [c for c in lab.model.calls if c.get("status") == "answer-after-tool"]
     sizes = [c.get("tool_result_bytes", 0) for c in tool]
     lab.findings["tool results seen by model"] = (
@@ -412,8 +411,6 @@ def run_summarizer_behaviour(behaviour):
         for turn in range(1, 11):
             summary.send(turn, sum=behaviour)
             other.send(turn)
-        summary.close()
-        other.close()
     return scenario
 
 
@@ -427,13 +424,11 @@ def run_restart_mid_summary(lab):
     lab.findings["summary in flight at kill"] = "yes" if started else "no (summarizer was never called)"
     time.sleep(1)
     lab.snapshot_journal("journal-at-kill")
-    conversation.close()
     lab.kill9("gatewayd")
     killed_at = time.time()
     lab.start("gatewayd")
     for turn in range(5, 8):
         conversation.send(turn)
-    conversation.close()
     time.sleep(SUMMARIZER_TIMEOUT_MS / 1000 + 2)
     after = [c for c in lab.model.summarizer_calls()
              if c["start"] > killed_at and c.get("tag", {}).get("turn") == killed_tag]
@@ -453,8 +448,6 @@ def run_unloadable_journal(lab):
     for turn in range(1, 5):
         for conversation in conversations.values():
             conversation.send(turn, phase="before")
-    for conversation in conversations.values():
-        conversation.close()
     lab.stop("gatewayd")
     lab.snapshot_journal("journal-before-corrupt")
     files = sorted((p for p in lab.journal.rglob("*.jsonl")), key=lambda p: p.stat().st_size)
@@ -471,8 +464,6 @@ def run_unloadable_journal(lab):
     for turn in range(5, 8):
         for conversation in conversations.values():
             conversation.send(turn, phase="after")
-    for conversation in conversations.values():
-        conversation.close()
     lab.findings["boot after corruption"] = utc(booted)
 
 
@@ -490,7 +481,6 @@ def run_summaries_off_vs_on(lab):
         conversation = lab.conversation("summary")
         for turn in range(1, 21):
             conversation.send(turn, phase=phase)
-        conversation.close()
 
 
 SCENARIOS = {
