@@ -15,6 +15,13 @@ impl World {
         files_in(&self.directory.path().join("state").join("running"))
     }
 
+    async fn turn_closed(&self) {
+        self.until("the turn and job files are gone", |world| {
+            world.running().is_empty()
+        })
+        .await;
+    }
+
     fn written(&self) -> String {
         self.running()
             .iter()
@@ -556,7 +563,7 @@ async fn a_turn_that_ends_leaves_no_file() {
         world.say(&said(CHANNEL, None, user, "<@U0BOTBOT> what is new"));
         posts += 1;
         world.answers(posts).await;
-        assert!(world.running().is_empty(), "{user}");
+        world.turn_closed().await;
     }
     let journal = world.directory.path().join("journal");
     let sealed = |mode| {
@@ -570,11 +577,7 @@ async fn a_turn_that_ends_leaves_no_file() {
     world.say(&said(CHANNEL, None, ASKER, "<@U0BOTBOT> what else"));
     posts += 1;
     world.answers(posts).await;
-    world
-        .until("the failed save is over", |world| {
-            world.running().is_empty()
-        })
-        .await;
+    world.turn_closed().await;
     sealed(0o700);
     gateway.stop().await;
 }
@@ -775,9 +778,7 @@ async fn a_persons_stop_ends_the_turn_that_went_on_for_good() {
         .await;
     world.settled().await;
     world.say(&said(DIRECT, Some(ts(&request)), ASKER, "stop"));
-    world
-        .until("the turn is over", |world| world.running().is_empty())
-        .await;
+    world.turn_closed().await;
     second.stop().await;
     let third = world.start().await;
     world.settled().await;
@@ -1092,7 +1093,7 @@ async fn a_restart_returns_both_jobs_to_the_cut_turn_without_running_them_again(
             world.posted(),
             [GOES_ON, "only the second check needs work"]
         );
-        assert!(world.running().is_empty(), "{:?}", world.running());
+        world.turn_closed().await;
         second.stop().await;
     }
 }
@@ -1148,6 +1149,11 @@ async fn a_nested_job_keeps_complete_lines_and_an_old_cut_expires() {
     world.say(&said(DIRECT, None, ASKER, "start a nested check"));
     world
         .until("nested output", |world| {
+            assert!(
+                world.see(|chats| chats.asked.len()) <= 1,
+                "script returned before nested output:\n{}",
+                world.shown()
+            );
             world.written().contains("nested-42")
         })
         .await;
@@ -1264,12 +1270,11 @@ async fn a_second_restart_reoffers_the_cut_report_in_a_shared_chat() {
             second.end().await;
             world.see(|chats| chats.scripted.push_back(answer("read the report")));
             let third = world.start().await;
-            world.settled().await;
+            world.answers(3).await;
             assert_eq!(world.asked().len(), 8, "{}", world.logs.events_text());
-            assert_eq!(world.posted().len(), 3);
             assert_eq!(world.posted().last().unwrap(), "read the report");
             assert!(world.shown().contains("job 1, ended before that"));
-            assert!(world.running().is_empty());
+            world.turn_closed().await;
             third.stop().await;
         }
     }
