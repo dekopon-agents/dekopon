@@ -924,7 +924,7 @@ impl Journal {
                 Ok(snapshot) => snapshot,
                 Err(JournalError::Corrupt(reason)) => {
                     assets.changed.insert(agent_stem(agent, path));
-                    reset_file(path, reason);
+                    removed(try_reset_file(path, reason, Some(*size)));
                     total = total.saturating_sub(*size);
                     continue;
                 }
@@ -1048,6 +1048,7 @@ impl Journal {
                             }
                             Err(JournalError::Corrupt(reason)) => {
                                 if reset_file(&file_path, reason) {
+                                    reset = reset.saturating_add(1);
                                     expired(&[], Expiry::FileAge);
                                 }
                                 continue;
@@ -1099,11 +1100,11 @@ fn blob_error(error: dekopon_model::asset::BlobError) -> JournalError {
 }
 
 fn reset_file(path: &Path, reason: ResetReason) -> bool {
-    removed(try_reset_file(path, reason))
+    removed(try_reset_file(path, reason, None))
 }
 
-fn try_reset_file(path: &Path, reason: ResetReason) -> io::Result<()> {
-    let size = path.metadata().map(|metadata| metadata.len());
+fn try_reset_file(path: &Path, reason: ResetReason, size: Option<u64>) -> io::Result<()> {
+    let size = size.map_or_else(|| path.metadata().map(|metadata| metadata.len()), Ok);
     fs::remove_file(path)?;
     let (class, kind) = match reason {
         ResetReason::Damaged => ("damaged", None),

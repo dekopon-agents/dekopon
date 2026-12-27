@@ -289,6 +289,34 @@ fn decode_line<T: serde::de::DeserializeOwned>(line: &[u8]) -> Result<T, Journal
     })
 }
 
+#[derive(PartialEq, Eq)]
+enum LineTag {
+    Body,
+    Header,
+    Slot,
+    Pin,
+    Choice,
+}
+
+impl LineTag {
+    fn parse(line: &[u8]) -> Result<Self, JournalError> {
+        let [b'{', b'"', tag, b'"', b':', ..] = line else {
+            return Err(JournalError::DAMAGED);
+        };
+        match *tag {
+            b'b' => Ok(Self::Body),
+            b'h' => Ok(Self::Header),
+            b's' => Ok(Self::Slot),
+            b'p' => Ok(Self::Pin),
+            b'c' => Ok(Self::Choice),
+            letter if letter.is_ascii_alphabetic() => Err(JournalError::Corrupt(
+                super::ResetReason::NewerFormat(char::from(letter).to_string()),
+            )),
+            _ => Err(JournalError::DAMAGED),
+        }
+    }
+}
+
 enum Side {
     Slot(SlotLine),
     Pin(PinLine),
@@ -296,14 +324,11 @@ enum Side {
 }
 impl Side {
     fn decode(line: &[u8]) -> Result<Self, JournalError> {
-        if line.starts_with(b"{\"s\":") {
-            Ok(Self::Slot(decode_line::<SummaryLine>(line)?.s))
-        } else if line.starts_with(b"{\"p\":") {
-            Ok(Self::Pin(decode_line::<PinEnvelope>(line)?.p))
-        } else if line.starts_with(b"{\"c\":") {
-            Ok(Self::Choice(decode_line::<ChoiceEnvelope>(line)?.c))
-        } else {
-            Err(JournalError::DAMAGED)
+        match LineTag::parse(line)? {
+            LineTag::Slot => Ok(Self::Slot(decode_line::<SummaryLine>(line)?.s)),
+            LineTag::Pin => Ok(Self::Pin(decode_line::<PinEnvelope>(line)?.p)),
+            LineTag::Choice => Ok(Self::Choice(decode_line::<ChoiceEnvelope>(line)?.c)),
+            LineTag::Body | LineTag::Header => Err(JournalError::DAMAGED),
         }
     }
     fn record(&self) -> RecordId {
@@ -1240,7 +1265,7 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
     while offset < end {
         let at = offset;
         line.clear();
-        let mut is_body = false;
+        let mut tag = None;
         loop {
             let buffer = reader.fill_buf()?;
             if buffer.is_empty() {
@@ -1256,18 +1281,11 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
                 .map_or(buffer.len(), |n| n + 1);
             if line.len() < 5 {
                 line.extend_from_slice(&buffer[..count.min(5 - line.len())]);
-            }
-            if line.len() == 5 {
-                if line == b"{\"b\":" {
-                    is_body = true;
-                } else if !matches!(
-                    line.as_slice(),
-                    b"{\"h\":" | b"{\"s\":" | b"{\"c\":" | b"{\"p\":"
-                ) {
-                    return Err(JournalError::DAMAGED);
+                if line.len() == 5 {
+                    tag = Some(LineTag::parse(&line)?);
                 }
             }
-            if !is_body {
+            if tag != Some(LineTag::Body) {
                 let already = usize::try_from(offset - at).unwrap_or(usize::MAX);
                 let skip = line.len().saturating_sub(already).min(count);
                 line.extend_from_slice(&buffer[skip..count]);
@@ -1291,13 +1309,13 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
             offset = at;
             break;
         }
-        if is_body {
+        if tag == Some(LineTag::Body) {
             if body.replace((at, offset - at)).is_some() {
                 return Err(JournalError::DAMAGED);
             }
             continue;
         }
-        if line.starts_with(b"{\"h\":") {
+        if tag == Some(LineTag::Header) {
             let header = decode_line::<HeaderLine>(&line)?.h;
             let (body_at, body_len) = body.take().ok_or(JournalError::DAMAGED)?;
             validate_header(&header, body_len)?;
@@ -1912,7 +1930,7 @@ impl Journal {
                     Ok(Some(snapshot)) => boot_file(&path, &stem, &snapshot, queue, boot)?,
                     Ok(None) => {}
                     Err(JournalError::Corrupt(reason)) => {
-                        super::try_reset_file(&path, reason)?;
+                        super::try_reset_file(&path, reason, None)?;
                         boot.reset = boot.reset.saturating_add(1);
                     }
                     Err(error) => return Err(error),

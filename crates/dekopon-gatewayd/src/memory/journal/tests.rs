@@ -502,6 +502,51 @@ async fn boot_names_the_unknown_field_and_the_chat_can_start_again() {
 }
 
 #[test]
+fn boot_names_an_unknown_line_tag_even_when_the_file_has_expired() {
+    for age in [Duration::ZERO, RETENTION + Duration::from_secs(1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = open(dir.path());
+        append_user(&journal, STEM, SystemTime::now(), "private chat text");
+        let path = journal.path(STEM);
+        leave_tail(&path, b"{\"x\":{\"record\":1}}\n");
+        let bytes = fs::metadata(&path).unwrap().len();
+        drop(journal);
+        let (capture, _guard) = crate::tests::capture_spans();
+        let (_, boot) = Journal::boot(
+            dir.path(),
+            Limits::of_age(RETENTION),
+            RETENTION,
+            NonZeroUsize::MIN,
+            SystemTime::now() + age,
+        )
+        .unwrap();
+        assert!(!path.exists());
+        assert_reset(&capture, &path, bytes, "newer_format", Some("x"));
+        assert_eq!(boot.reset, 1);
+    }
+}
+
+#[test]
+fn recall_names_an_unknown_line_tag_when_the_history_is_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    append_user(&journal, STEM, now, "private chat text");
+    let path = journal.path(STEM);
+    leave_tail(&path, b"{\"x\":{\"record\":1}}\n");
+    let bytes = fs::metadata(&path).unwrap().len();
+    let (capture, _guard) = crate::tests::capture_spans();
+    let Err(RecallFailure::Corrupt(corrupt)) =
+        journal.recall(STEM, &Audience::Grant(grant()), window(), now)
+    else {
+        panic!("expected an unreadable journal");
+    };
+    journal.reset(corrupt);
+    assert!(!path.exists());
+    assert_reset(&capture, &path, bytes, "newer_format", Some("x"));
+}
+
+#[test]
 fn the_agent_cap_reports_only_the_unreadable_room_it_removes() {
     let dir = tempfile::tempdir().unwrap();
     let mut journal = open(dir.path());

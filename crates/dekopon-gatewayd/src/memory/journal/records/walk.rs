@@ -58,18 +58,18 @@ pub(crate) fn window(file: File, limit: NonZeroUsize) -> Result<Snapshot, Journa
             return Err(JournalError::DAMAGED);
         }
         file.read_exact_at(&mut tag, at)?;
-        match &tag {
-            b"{\"b\":" if !above => {
+        match LineTag::parse(&tag)? {
+            LineTag::Body if !above => {
                 extent = at;
                 above = true;
                 continue;
             }
-            b"{\"s\":" | b"{\"p\":" | b"{\"c\":" => {
+            LineTag::Slot | LineTag::Pin | LineTag::Choice => {
                 above = true;
                 continue;
             }
-            b"{\"h\":" => {}
-            _ => return Err(JournalError::DAMAGED),
+            LineTag::Header => {}
+            LineTag::Body => return Err(JournalError::DAMAGED),
         }
         above = true;
         let mut raw = vec![0; usize::try_from(len).map_err(|_invalid| JournalError::DAMAGED)?];
@@ -86,7 +86,7 @@ pub(crate) fn window(file: File, limit: NonZeroUsize) -> Result<Snapshot, Journa
             .checked_sub(header.body_len)
             .ok_or(JournalError::DAMAGED)?;
         file.read_exact_at(&mut tag, body_at)?;
-        if &tag != b"{\"b\":" {
+        if LineTag::parse(&tag)? != LineTag::Body {
             return Err(JournalError::DAMAGED);
         }
         let arrived_raw = decode_line::<RawHeaderLine>(&raw)?.h.arrived;
