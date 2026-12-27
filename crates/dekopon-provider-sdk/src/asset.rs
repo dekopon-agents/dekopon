@@ -224,6 +224,10 @@ pub(crate) fn send(handle: &Handle) -> Result<(), AssetError> {
     wit::send(handle.wit()?).map_err(Into::into)
 }
 
+pub(crate) fn send_as(handle: &Handle, name: &str) -> Result<(), AssetError> {
+    bindings::dekopon::asset_send::named::send_as(handle.wit()?, name).map_err(Into::into)
+}
+
 fn read_into(
     buffer: &mut [u8],
     read: impl FnOnce(u32) -> Result<Vec<u8>, AssetError>,

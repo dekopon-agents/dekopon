@@ -213,8 +213,7 @@ impl Driver {
             | LivenessTarget::Slack { .. }
             | LivenessTarget::Discord { .. }
             | LivenessTarget::Telegram { .. }
-            | LivenessTarget::WhatsApp { .. }
-            | LivenessTarget::Local { .. } => Err(TransportError::Response),
+            | LivenessTarget::WhatsApp { .. } => Err(TransportError::Response),
         }
     }
     async fn images(
@@ -384,7 +383,6 @@ impl AssetFetcher for Driver {
             }
             AssetSourceRef::Fauxlack { .. }
             | AssetSourceRef::Generated { .. }
-            | AssetSourceRef::Local { .. }
             | AssetSourceRef::Slack { .. }
             | AssetSourceRef::Discord { .. }
             | AssetSourceRef::WhatsApp { .. }

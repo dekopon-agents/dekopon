@@ -515,7 +515,7 @@ async fn a_digest_and_a_watchs_check_draw_nothing_while_they_work() {
 fn only_a_persons_turn_lends_its_jobs_a_sign() {
     let route = journal_route();
     let mut person = owned_slack_message("start", false);
-    person.liveness = Some(LivenessTarget::Local { connection: 1 });
+    person.liveness = Some(pretend_target(1));
     let wakes = Anchor::from_inbound(&person, &route);
     let reminder = Anchor::for_job(&person, &route).map(|anchor| {
         anchor.inbound(

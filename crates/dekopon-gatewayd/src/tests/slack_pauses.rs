@@ -132,6 +132,57 @@ async fn one_chats_refused_answer_holds_back_new_messages_everywhere_and_edits_n
     }
 }
 
+pub(super) async fn delayed_posts(
+    driver: &Arc<dyn ChatDriver>,
+    prompt: &str,
+    calls: &[(&str, Value)],
+) -> String {
+    let slack = driver.slack().expect("a Slack driver");
+    // A native thread runs the post, so hold the clock through setup and I/O until it starts waiting.
+    native_join(async {
+        let session = reply_attachments::act(
+            driver,
+            owned_slack_message(prompt, false),
+            calls,
+            InvocationOutcome::Succeeded,
+        );
+        tokio::pin!(session);
+        loop {
+            tokio::select! {
+                tool = &mut session => return tool,
+                () = slack.waiting_on_pause() => {
+                    let until = slack.paused_until(POST).expect("post is paused");
+                    tokio::time::advance(until - tokio::time::Instant::now()).await;
+                }
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_agent_post_reports_only_its_share_of_another_calls_pause() {
+    let api = ScriptedSlack::start(|method, nth| match (method, nth) {
+        (POST, 1) => Reply::Throttled,
+        (POST, 2) => Reply::Refused("not_in_channel"),
+        _ => Reply::Taken,
+    });
+    let driver = slack(&api.base).driver();
+    native_join(post_card(&driver, "d0123abc"))
+        .await
+        .expect_err("throttled");
+    tokio::time::advance(PAUSE - Duration::from_secs(2)).await;
+    let tool = delayed_posts(&driver, "post", &[("post", json!({"text": "update"}))]).await;
+    assert_eq!(
+        tool.lines().collect::<Vec<_>>(),
+        [
+            "Slack refused the post (not_in_channel)",
+            "Slack delayed this post by 2 seconds. One longer message gets there sooner than several.",
+            "[exit code: 1]",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn waiting_out_anothers_pause_leaves_a_message_the_try_after_its_own_refusal() {
     for waiting in [Message::Answer, Message::Question] {

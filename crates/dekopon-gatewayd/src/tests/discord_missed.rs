@@ -66,7 +66,10 @@ struct Chats {
     refused: HashMap<String, u16>,
     posts: Vec<(String, Value)>,
     prompts: Vec<String>,
+    messages: Vec<String>,
+    scripted: VecDeque<AssistantTurn>,
     park_model: bool,
+    held_history: Option<String>,
     role_failures: VecDeque<u16>,
     role_rate_limit_global: bool,
     role_reads: Vec<tokio::time::Instant>,
@@ -109,18 +112,29 @@ async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> 
         let turn = {
             let mut chats = discord.chats.lock();
             chats.prompts.push(prompt);
+            chats.messages.push(request["messages"].to_string());
             chats.prompts.len()
         };
         loop {
             let changed = discord.changed.notified();
-            if !discord.chats.lock().park_model {
+            let parked = {
+                let chats = discord.chats.lock();
+                chats.park_model && chats.scripted.is_empty()
+            };
+            if !parked {
                 break;
             }
             changed.await;
         }
+        let reply = discord
+            .chats
+            .lock()
+            .scripted
+            .pop_front()
+            .unwrap_or_else(|| answer(&format!("answer {turn}")));
         return json_response(
             200,
-            json!({"choices":[{"message":answer(&format!("answer {turn}")), "finish_reason":"stop"}]}),
+            json!({"choices":[{"message":reply, "finish_reason":"stop"}]}),
         );
     }
     if url.path() == format!("/api/v10/guilds/{DISCORD_GUILD}/roles") {
@@ -143,8 +157,11 @@ async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> 
     }
     if let Some(channel) = url.path().strip_prefix("/api/v10/channels/") {
         if let Some(channel) = channel.strip_suffix("/messages") {
-            let mut chats = discord.chats.lock();
             if method == reqwest::Method::GET {
+                while discord.chats.lock().held_history.as_deref() == Some(channel) {
+                    discord.changed.notified().await;
+                }
+                let mut chats = discord.chats.lock();
                 let query: HashMap<_, _> = url.query_pairs().collect();
                 assert_eq!(query.get("limit").map(AsRef::as_ref), Some("100"));
                 assert!(!query.contains_key("after"));
@@ -181,7 +198,7 @@ async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> 
                 return json_response(200, json!(rows));
             }
             let post: Value = serde_json::from_str(&body).unwrap();
-            chats.posts.push((channel.to_owned(), post));
+            discord.chats.lock().posts.push((channel.to_owned(), post));
             return json_response(
                 200,
                 json!({"channel_id": channel, "id": current_snowflake().to_string()}),
@@ -238,11 +255,6 @@ impl World {
     async fn new(connections: Vec<Vec<Value>>) -> Self {
         let (logs, guard) = capture_spans();
         let directory = catalog_root();
-        fs::set_permissions(
-            directory.path().join("dekopon.yaml"),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
         let socket = spawn_discord_connections_mock(connections, None, 60_000, true);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -263,7 +275,20 @@ impl World {
                         GenerationOutcome::Active,
                     )),
                 },
-                BrokerRequest::Capabilities { .. } => principal_listing("alice"),
+                BrokerRequest::Capabilities { .. } => ResponseEnvelope::chat_capabilities(
+                    vec![
+                        capability("cli-probe.upper"),
+                        capability(crate::wake::DELIVER_WAKE_CAPABILITY),
+                    ],
+                    Vec::new(),
+                    BTreeMap::new(),
+                    Some("alice".parse().unwrap()),
+                ),
+                BrokerRequest::Invoke { invocation, .. }
+                    if invocation.capability.as_str() == crate::wake::DELIVER_WAKE_CAPABILITY =>
+                {
+                    ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![])
+                }
                 BrokerRequest::Run { .. }
                 | BrokerRequest::Invoke { .. }
                 | BrokerRequest::CarryWorkspace { .. }
@@ -401,15 +426,27 @@ impl World {
         .unwrap_or_else(|_| panic!("missing {description}\n{}", self.logs.events_text()));
     }
 
+    fn answer_count(&self) -> usize {
+        self.discord
+            .chats
+            .lock()
+            .posts
+            .iter()
+            .filter(|(_, post)| {
+                post["content"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("answer "))
+            })
+            .count()
+    }
+
     async fn answers(&self, count: usize) {
-        self.until("Discord answers", || {
-            self.discord.chats.lock().posts.len() >= count
-        })
-        .await;
+        self.until("Discord answers", || self.answer_count() >= count)
+            .await;
     }
 
     async fn seed(&mut self, channel: &str) {
-        let before = self.discord.chats.lock().posts.len();
+        let before = self.answer_count();
         let row = self.post(channel, "seed request", true);
         self.deliver(&row);
         self.answers(before + 1).await;
@@ -485,6 +522,515 @@ async fn discord_recovers_a_dm_a_tag_and_followed_channel_and_thread_after_resta
     );
 }
 
+const MARKS: &str = "discord-marks/fixture-discord";
+const GOES_ON: &str = "A restart cut this off. I'll pick it up again in a minute.";
+
+impl World {
+    fn marks(&self) -> Value {
+        durable_store(self.directory.path())
+            .read_meta(MARKS)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn restore_marks(&self, marks: Value) {
+        durable_store(self.directory.path())
+            .write_meta(MARKS, || Some(marks))
+            .unwrap();
+    }
+
+    fn shown(&self, index: usize) -> String {
+        self.discord.chats.lock().messages[index].clone()
+    }
+
+    async fn blocked_script(&self) {
+        let dir = self.directory.path().join("state/running");
+        self.until("second script starts", || {
+            fs::read_dir(&dir).unwrap().any(|entry| {
+                fs::read_to_string(entry.unwrap().path())
+                    .unwrap()
+                    .contains("sleep 60")
+            })
+        })
+        .await;
+    }
+
+    async fn admitted(&self, outcome: &str, count: usize) {
+        self.until(outcome, || {
+            self.logs
+                .events_where(
+                    "dekopon_gatewayd::audit",
+                    &[("audit.event", "gateway.admission"), ("outcome", outcome)],
+                )
+                .len()
+                == count
+        })
+        .await;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OtherTurn {
+    PendingReminder,
+    NewReminder,
+    Job,
+}
+
+impl World {
+    async fn interrupt_request(&mut self, channel: &str) -> PathBuf {
+        dekopon_test_support::supply_worker();
+        let first = self.start().await;
+        {
+            let mut chats = self.discord.chats.lock();
+            chats
+                .scripted
+                .push_back(script_call("echo published-$((40+2))"));
+            chats.park_model = true;
+        }
+        let request = self.post(channel, "publish the release notes", channel != DIRECT);
+        self.deliver(&request);
+        self.until("completed command at model", || self.prompts().len() == 2)
+            .await;
+        assert!(self.shown(1).contains("published-42"));
+        first.stop().await;
+        self.discord.chats.lock().park_model = false;
+        self.discord.changed.notify_waiters();
+        let dir = self.directory.path().join("state/running");
+        fs::read_dir(dir).unwrap().next().unwrap().unwrap().path()
+    }
+
+    fn owe_turns(&self, file: &Path, other: OtherTurn) {
+        use crate::wake::{Anchor, WakeStore, store::Schedule};
+
+        let opening = journal_lines(file).remove(0);
+        let row: crate::store::AnchorRow =
+            serde_json::from_value(opening["turn"]["anchor"].clone()).unwrap();
+        let anchor = Anchor::restored(row.clone()).unwrap();
+        let durable = durable_store(self.directory.path());
+        let now = SystemTime::now();
+        let (store, _) =
+            WakeStore::restored(Some(&durable), vec![], None, vec![], Default::default());
+        let once = |anchor, text: &str| {
+            store
+                .register(
+                    anchor,
+                    text.to_owned(),
+                    now,
+                    Schedule::Once {
+                        after: Duration::from_secs(1),
+                    },
+                )
+                .unwrap();
+        };
+        match other {
+            OtherTurn::PendingReminder => {
+                once(anchor, "water the basil");
+                let pending = store.take_due(now + Duration::from_secs(2)).unwrap();
+                assert_eq!(pending.fired.len(), 1);
+            }
+            OtherTurn::NewReminder => once(anchor, "water the basil"),
+            OtherTurn::Job => {
+                let job = durable_store::job(&anchor, 7, crate::store::millis(now));
+                durable
+                    .commit(vec![(anchor.key(), crate::store::Change::JobStarted(job))])
+                    .unwrap();
+            }
+        }
+        let mut elsewhere = row;
+        elsewhere.conversation = Conversation {
+            kind: ConversationKind::Channel,
+            container: Some(DISCORD_GUILD.to_owned()),
+            id: FOLLOWED.to_owned(),
+            thread: None,
+        };
+        elsewhere.reply = ReplyTarget::Discord {
+            channel_id: FOLLOWED.to_owned(),
+            reply_to: None,
+        };
+        once(Anchor::restored(elsewhere).unwrap(), "check the other room");
+    }
+}
+
+async fn discord_recovery(channel: &str, other: OtherTurn) {
+    use std::io::Write as _;
+
+    let mut world = World::new(vec![vec![]; 3]).await;
+    world.config["sessions"]["maxConcurrent"] = json!(1);
+    let path = world.interrupt_request(channel).await;
+    let partial = "The notes are published";
+    let (instruction, notice) = match other {
+        OtherTurn::PendingReminder => {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "{}", json!({"cut":{"part":partial}})).unwrap();
+            ("finish the answer above", "water the basil")
+        }
+        OtherTurn::NewReminder => ("go on with the request above", "water the basil"),
+        OtherTurn::Job => ("go on with the request above", "sleep 600"),
+    };
+    world.owe_turns(&path, other);
+    world.discord.chats.lock().held_history = Some(channel.to_owned());
+    let mut recovering = world.start().await;
+    world.admitted("queued", 1).await;
+    world
+        .until("the other channel releases the only turn slot", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd::audit",
+                    &[("audit.event", "reply.delivered"), ("outcome", "answered")],
+                )
+                .is_empty()
+        })
+        .await;
+    {
+        let chats = world.discord.chats.lock();
+        assert_eq!(chats.prompts.len(), 3, "{:?}", chats.prompts);
+        assert!(chats.prompts[2].contains("check the other room"));
+        assert!(chats.posts.iter().any(|(target, post)| target == FOLLOWED
+            && post["content"].as_str().unwrap().starts_with("answer 3")));
+    }
+    if let OtherTurn::Job = other {
+        recovering.stop().await;
+        recovering = world.start().await;
+        world.admitted("queued", 2).await;
+    }
+    world.discord.chats.lock().held_history = None;
+    world.discord.changed.notify_waiters();
+    world.answers(3).await;
+    recovering.stop().await;
+
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 5, "{prompts:?}");
+    assert!(prompts[3].contains(instruction), "{prompts:?}");
+    assert!(prompts[4].contains(notice), "{prompts:?}");
+    let shown = world.shown(3);
+    let mut rest = shown.as_str();
+    for words in [
+        "publish the release notes",
+        "published-42",
+        "and cut it here",
+        instruction,
+    ] {
+        assert_eq!(shown.matches(words).count(), 1, "{shown}");
+        rest = rest.split_once(words).unwrap().1;
+    }
+    if let OtherTurn::PendingReminder = other {
+        assert!(
+            shown
+                .split_once("and cut it here")
+                .unwrap()
+                .0
+                .contains(partial),
+            "{shown}"
+        );
+    }
+    assert!(!shown.contains(notice), "{shown}");
+    let chats = world.discord.chats.lock();
+    let answers = chats
+        .posts
+        .iter()
+        .filter(|(target, _)| target == channel)
+        .filter_map(|(_, post)| post["content"].as_str()?.lines().next())
+        .filter(|text| text.starts_with("answer "))
+        .collect::<Vec<_>>();
+    assert_eq!(answers, ["answer 4", "answer 5"]);
+    let restored = durable_store(world.directory.path())
+        .restore(SystemTime::now())
+        .unwrap();
+    assert!(restored.wakes.is_empty());
+    assert!(restored.interrupted_jobs.is_empty());
+}
+
+#[tokio::test]
+async fn discord_finishes_the_cut_answer_before_a_pending_reminder() {
+    discord_recovery(TAGGED, OtherTurn::PendingReminder).await;
+}
+
+#[tokio::test]
+async fn discord_resumes_before_a_reminder_due_during_history() {
+    discord_recovery(THREAD, OtherTurn::NewReminder).await;
+}
+
+#[tokio::test]
+async fn discord_resumes_before_a_separate_job_report() {
+    discord_recovery(DIRECT, OtherTurn::Job).await;
+}
+
+#[tokio::test]
+async fn discord_continues_a_cut_script_once_with_its_completed_result() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    dekopon_test_support::supply_worker();
+    for (channel, kill) in [
+        (DIRECT, true),
+        (THREAD, false),
+        (DIRECT, false),
+        (THREAD, true),
+    ] {
+        let mut world = World::new(vec![vec![], vec![], vec![]]).await;
+        let seed = world.start().await;
+        world.seed(channel).await;
+        seed.stop().await;
+        let before = world.marks();
+        world.discord.chats.lock().scripted.extend([
+            script_call("echo published-$((40+2))"),
+            script_call("echo pending-$((40+3)); sleep 60; echo never-$((40+4))"),
+        ]);
+        let work = async |world: &mut World| {
+            let request = world.post(channel, "publish the release notes", channel == THREAD);
+            world.deliver(&request);
+            world.blocked_script().await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            format!("{:020}", snowflake(&request))
+        };
+        let taken = if kill {
+            let child = GatewayChild::start(write_config(world.directory.path(), &world.config));
+            assert_eq!(world.handshake().await["op"], 2);
+            let taken = work(&mut world).await;
+            assert_eq!(child.terminate().unwrap().signal(), Some(9));
+            taken
+        } else {
+            world.config["shutdownGraceMs"] = json!(3000);
+            let first = world.start().await;
+            let taken = work(&mut world).await;
+            first.stop().await;
+            taken
+        };
+        assert_eq!(world.marks()["chats"][channel]["threads"][""], taken);
+        world.restore_marks(before);
+        world.logs.clear();
+        let second = world.start().await;
+        world.answers(2).await;
+        second.stop().await;
+        assert_eq!(world.marks()["chats"][channel]["threads"][""], taken);
+        assert_eq!(world.prompts().len(), 4);
+        let shown = world.shown(3);
+        for words in [
+            "publish the release notes",
+            "published-42",
+            "sleep 60",
+            "and cut it here",
+            "go on with the request above",
+            "Check what the cut script did",
+        ] {
+            assert_eq!(shown.matches(words).count(), 1, "{words} in {shown}");
+        }
+        assert!(
+            shown.contains("Any of its commands may have taken effect")
+                || (!kill && shown.contains("pending-43")),
+            "{shown}"
+        );
+        assert!(!shown.contains("never-44"));
+        assert!(
+            world
+                .logs
+                .events_where(
+                    "dekopon_agent::audit",
+                    &[("audit.event", "agent.tool.script")]
+                )
+                .is_empty()
+        );
+        let chats = world.discord.chats.lock();
+        assert_eq!(chats.posts.len(), 3);
+        for ((target, post), content) in chats.posts[1..].iter().zip([GOES_ON, "answer 4"]) {
+            assert_eq!(target, channel);
+            assert_eq!(
+                post["content"].as_str().unwrap().lines().next(),
+                Some(content)
+            );
+        }
+    }
+}
+
+async fn cut_joined_request(world: &mut World) -> (Value, Value) {
+    dekopon_test_support::supply_worker();
+    let seed = world.start().await;
+    world.seed(THREAD).await;
+    seed.stop().await;
+    let before = world.marks();
+    world.config["routes"][0]["steering"] = json!("boundary");
+    let first = world.start().await;
+    world.discord.chats.lock().park_model = true;
+    world.next_id += 1;
+    let lead = world.post(THREAD, "draft the notice", true);
+    world.deliver(&lead);
+    world
+        .until("opener at model", || world.prompts().len() == 2)
+        .await;
+    world.next_id += 2;
+    let joined = world.post(THREAD, "include the schedule", true);
+    world.deliver(&joined);
+    world.admitted("steered", 1).await;
+    world
+        .discord
+        .chats
+        .lock()
+        .scripted
+        .extend([script_call("echo ready"), script_call("sleep 60")]);
+    world.discord.chats.lock().park_model = false;
+    world.discord.changed.notify_waiters();
+    world.blocked_script().await;
+    assert!(world.shown(2).contains("include the schedule"));
+    world.next_id += 1;
+    let waiter = world.post(THREAD, "a separate question", true);
+    world.deliver(&waiter);
+    world.admitted("steered", 2).await;
+    first.stop().await;
+    assert_eq!(
+        world.marks()["chats"][THREAD]["threads"][""],
+        format!("{:020}", snowflake(&joined))
+    );
+    world.restore_marks(before);
+    world.store(&row(snowflake(&lead) - 1, THREAD, "stop", false));
+    (joined, waiter)
+}
+
+#[tokio::test]
+async fn discord_skips_both_taken_lines_at_a_stale_mark_and_answers_the_waiter() {
+    let mut world = World::new(vec![vec![], vec![], vec![]]).await;
+    let (joined, waiter) = cut_joined_request(&mut world).await;
+    let mut other_stop = row(snowflake(&joined) + 1, THREAD, "stop", false);
+    other_stop["author"]["id"] = json!(OTHER_USER);
+    world.store(&other_stop);
+    let second = world.start().await;
+    world.answers(2).await;
+    second.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    let resumed = world.shown(3);
+    for text in [
+        "draft the notice",
+        "include the schedule",
+        "go on with the request above",
+    ] {
+        assert_eq!(resumed.matches(text).count(), 1, "{resumed}");
+    }
+    assert_eq!(resumed.matches("a separate question").count(), 1);
+    assert!(resumed.contains("Discord couldn't reach me"));
+    assert_eq!(
+        world.marks()["chats"][THREAD]["threads"][""],
+        format!("{:020}", snowflake(&waiter))
+    );
+}
+
+#[tokio::test]
+async fn discord_keeps_taken_lines_across_a_second_cut_during_delayed_history() {
+    let mut world = World::new(vec![vec![]; 5]).await;
+    let (joined, waiter) = cut_joined_request(&mut world).await;
+    world.store(&row(snowflake(&joined) - 1, THREAD, "older waiter", true));
+    world.config["routes"][0]["steering"] = json!("queue");
+    {
+        let mut chats = world.discord.chats.lock();
+        chats.reads.clear();
+        chats.refused.insert(THREAD.to_owned(), 429);
+        chats.park_model = true;
+    }
+    let delayed = GatewayChild::start(write_config(world.directory.path(), &world.config));
+    world.handshake().await;
+    world
+        .until("delayed history", || {
+            !world.discord.chats.lock().reads.is_empty()
+        })
+        .await;
+    delayed.terminate().unwrap();
+    let taken = world.marks()["discord_taken"].as_array().unwrap().clone();
+    assert_eq!(taken.len(), 2);
+    assert_eq!(taken[1]["ts"], format!("{:020}", snowflake(&joined)));
+    assert_eq!(world.prompts().len(), 3);
+
+    let resumed = GatewayChild::start(write_config(world.directory.path(), &world.config));
+    world.handshake().await;
+    world
+        .until("continuation at model", || world.prompts().len() == 4)
+        .await;
+    resumed.terminate().unwrap();
+    assert!(world.prompts()[3].contains("go on with the request above"));
+    assert!(!world.prompts()[3].contains("a separate question"));
+    assert_eq!(world.marks()["discord_taken"], json!([taken[1]]));
+
+    world.discord.chats.lock().park_model = false;
+    world.discord.changed.notify_waiters();
+    let last = world.start().await;
+    world.answers(3).await;
+    last.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 6, "{prompts:?}");
+    assert!(prompts[4].contains("older waiter"));
+    assert!(prompts[5].contains("a separate question"));
+    assert!(prompts[5].contains("Discord couldn't reach me"));
+    assert!(world.marks().get("discord_taken").is_none());
+    assert_eq!(
+        world.marks()["chats"][THREAD]["threads"][""],
+        format!("{:020}", snowflake(&waiter))
+    );
+}
+
+#[tokio::test]
+async fn discord_keeps_a_continuation_when_shutdown_interrupts_history() {
+    let mut world = World::new(vec![vec![]; 3]).await;
+    let first = world.start().await;
+    world.discord.chats.lock().park_model = true;
+    let request = world.post(DIRECT, "waiting for history", false);
+    world.deliver(&request);
+    world
+        .until("running request", || world.prompts().len() == 1)
+        .await;
+    first.stop().await;
+    world
+        .discord
+        .chats
+        .lock()
+        .refused
+        .insert(DIRECT.to_owned(), 429);
+    let second = world.start().await;
+    world.admitted("queued", 1).await;
+    second.stop().await;
+    world.discord.chats.lock().park_model = false;
+    world.discord.changed.notify_waiters();
+    let last = world.start().await;
+    world.answers(1).await;
+    last.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("go on with the request above"));
+    assert!(world.shown(1).contains("waiting for history"));
+}
+
+#[tokio::test]
+async fn discord_applies_a_missed_stop_before_continuing_after_delayed_history() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let first = world.start().await;
+    world.discord.chats.lock().park_model = true;
+    let request = world.post(DIRECT, "withdraw this request", false);
+    world.deliver(&request);
+    world
+        .until("running request", || world.prompts().len() == 1)
+        .await;
+    first.stop().await;
+    world.restore_marks(json!({"chats": {}}));
+    world.post(DIRECT, "stop", false);
+    world.post(DIRECT, "new request after stop", false);
+    {
+        let mut chats = world.discord.chats.lock();
+        chats.park_model = false;
+        chats.refused.insert(DIRECT.to_owned(), 429);
+    }
+    world.discord.changed.notify_waiters();
+    let second = world.start().await;
+    world
+        .until("retried history", || {
+            world.discord.chats.lock().reads.len() >= 2
+        })
+        .await;
+    world.answers(1).await;
+    second.stop().await;
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("new request after stop"));
+    assert!(!prompts[1].contains("go on with the request above"));
+    assert_eq!(world.answer_count(), 1);
+}
+
 #[tokio::test]
 async fn discord_leaves_a_request_waiting_at_shutdown_for_the_next_gateway() {
     let mut world = World::new(vec![vec![], vec![]]).await;
@@ -497,17 +1043,7 @@ async fn discord_leaves_a_request_waiting_at_shutdown_for_the_next_gateway() {
         .await;
     let waiting = world.post(TAGGED, "waiting for the next gateway", true);
     world.deliver(&waiting);
-    world
-        .until("waiting request enters the queue", || {
-            !world
-                .logs
-                .events_where(
-                    "dekopon_gatewayd::audit",
-                    &[("audit.event", "gateway.admission"), ("outcome", "queued")],
-                )
-                .is_empty()
-        })
-        .await;
+    world.admitted("queued", 1).await;
     first.stop().await;
     assert!(
         world
@@ -518,16 +1054,17 @@ async fn discord_leaves_a_request_waiting_at_shutdown_for_the_next_gateway() {
             .iter()
             .all(|(_, post)| post["content"] != "Stopped.")
     );
-    let before = world.discord.chats.lock().posts.len();
     world.discord.chats.lock().park_model = false;
     world.discord.changed.notify_waiters();
     let second = world.start().await;
-    world.answers(before + 1).await;
+    world.answers(2).await;
     second.stop().await;
     let prompts = world.prompts();
-    assert_eq!(prompts.len(), 2);
-    assert!(prompts[1].contains("waiting for the next gateway"));
-    assert!(prompts[1].contains("Discord couldn't reach me"));
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[1].contains("go on with the request above"));
+    assert!(!prompts[1].contains("waiting for the next gateway"));
+    assert!(prompts[2].contains("waiting for the next gateway"));
+    assert!(prompts[2].contains("Discord couldn't reach me"));
 }
 
 #[tokio::test]
@@ -863,28 +1400,27 @@ async fn discord_keeps_a_fresh_waiter_when_the_previous_mark_expires() {
         .await;
     let waiting = world.post(TAGGED, "fresh request in an idle chat", true);
     world.deliver(&waiting);
-    world
-        .until("the request waits for a slot", || {
-            !world
-                .logs
-                .events_where(
-                    "dekopon_gatewayd::audit",
-                    &[("audit.event", "gateway.admission"), ("outcome", "queued")],
-                )
-                .is_empty()
-        })
-        .await;
+    world.admitted("queued", 1).await;
     first.stop().await;
-    let before = world.discord.chats.lock().posts.len();
     world.discord.chats.lock().park_model = false;
     world.discord.changed.notify_waiters();
     let second = world.start().await;
-    world.answers(before + 1).await;
+    world.answers(3).await;
     second.stop().await;
     let chats = world.discord.chats.lock();
-    assert_eq!(chats.prompts.len(), 3);
-    assert!(chats.prompts[2].contains("fresh request in an idle chat"));
-    assert!(chats.prompts[2].contains("Discord couldn't reach me"));
+    assert_eq!(chats.prompts.len(), 4);
+    let resumed = &chats.prompts[2..];
+    assert!(
+        resumed
+            .iter()
+            .any(|prompt| prompt.contains("go on with the request above"))
+    );
+    assert!(
+        resumed
+            .iter()
+            .any(|prompt| prompt.contains("fresh request in an idle chat")
+                && prompt.contains("Discord couldn't reach me"))
+    );
     assert!(
         chats
             .posts

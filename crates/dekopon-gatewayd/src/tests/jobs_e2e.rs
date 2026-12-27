@@ -1045,6 +1045,7 @@ async fn wait_returns_the_last_jobs_exit_and_bare_wait_covers_all_started_jobs()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn job_results_keep_their_own_images_for_later_provider_inputs() {
+    use dekopon_broker_protocol::AssetSend;
     let directory = temporary();
     let (broker, mut observed) = stub_broker_assets(
         directory.path(),
@@ -1061,7 +1062,7 @@ async fn job_results_keep_their_own_images_for_later_provider_inputs() {
                 record_success(),
                 vec![],
                 vec![],
-                vec![2, 1],
+                vec![AssetSend::Unnamed(2), AssetSend::Unnamed(1)],
             )),
         ],
     )
@@ -3479,10 +3480,7 @@ async fn a_button_press_answers_under_the_waiting_message_it_drops_and_leaves_th
     dispatcher.dispatch(NO_STOP_WORDS, message("first"));
     model.wait_until_entered().await;
     let second = "drn:tel:number::999";
-    let theirs = ReplyTarget::Local {
-        connection: 2,
-        place: Default::default(),
-    };
+    let theirs = pretend_reply(2);
     let waiting = InboundMessage {
         reply: theirs.clone(),
         ..message_from(second, "second")
@@ -3499,13 +3497,7 @@ async fn a_button_press_answers_under_the_waiting_message_it_drops_and_leaves_th
         *driver.0.lock(),
         [
             (theirs, crate::session::STOPPED_REPLY.to_owned()),
-            (
-                ReplyTarget::Local {
-                    connection: 1,
-                    place: Default::default(),
-                },
-                "the first person's answer".to_owned()
-            ),
+            (pretend_reply(1), "the first person's answer".to_owned()),
         ]
     );
 }

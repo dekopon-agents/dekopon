@@ -1,6 +1,6 @@
 use crate::arrival::UndeliveredFiles;
 use dekopon_broker_protocol::{
-    AssetEncoding, AssetRow, InvokeAssets, MAX_ASSET_DESCRIPTORS, NewAsset, Reuse,
+    AssetEncoding, AssetRow, AssetSend, InvokeAssets, MAX_ASSET_DESCRIPTORS, NewAsset, Reuse,
 };
 use dekopon_concurrency::{AsyncMutex, Deadline, Mutex};
 use dekopon_core::base64::{DecoderReader, STANDARD};
@@ -16,7 +16,7 @@ pub struct GeneratedImage {
     data: DiskBlob,
     content_type: String,
     encoding: AssetEncoding,
-    chat_asset: Option<u64>,
+    chat_asset: Option<AssetSend>,
 }
 impl GeneratedImage {
     pub fn new(data: DiskBlob, content_type: String, encoding: AssetEncoding) -> Self {
@@ -38,12 +38,17 @@ impl GeneratedImage {
         &self.content_type
     }
     pub fn attachment_reference(&self, index: usize) -> AttachmentReference {
-        match self.chat_asset {
-            Some(id) => AttachmentReference::ChatAsset(id),
+        match &self.chat_asset {
+            Some(send) => AttachmentReference::ChatAsset(send.id()),
             None => AttachmentReference::ReplyAttachment(index + 1),
         }
     }
     pub fn filename(&self, index: usize) -> String {
+        let number = match &self.chat_asset {
+            Some(AssetSend::Named { name, .. }) => return name.as_str().to_owned(),
+            Some(AssetSend::Unnamed(id)) => *id,
+            None => index as u64 + 1,
+        };
         let content_type = self
             .content_type
             .split(';')
@@ -78,7 +83,6 @@ impl GeneratedImage {
             other if other.starts_with("text/") => "txt",
             _ => "bin",
         };
-        let number = self.chat_asset.unwrap_or(index as u64 + 1);
         format!("asset-{number}.{extension}")
     }
     pub fn bytes(&self) -> Result<Vec<u8>, BlobError> {
@@ -347,12 +351,14 @@ pub struct PostedMessage {
 
 pub struct PostReport {
     pub messages: Vec<PostedMessage>,
+    pub rate_limit_wait: std::time::Duration,
     pub outcome: Result<(), PostError>,
 }
 impl From<PostError> for PostReport {
     fn from(error: PostError) -> Self {
         Self {
             messages: Vec::new(),
+            rate_limit_wait: std::time::Duration::ZERO,
             outcome: Err(error),
         }
     }
@@ -529,13 +535,17 @@ impl ReplyAttachments {
         if images.is_empty() {
             return Ok(());
         }
-        let ids: Vec<_> = images.iter().filter_map(|image| image.chat_asset).collect();
+        let ids: Vec<_> = images
+            .iter()
+            .filter_map(|image| image.chat_asset.as_ref().map(AssetSend::id))
+            .collect();
         self.registrar.leaving_queue(&ids).map_err(|error| {
             dekopon_core::warn_event!(target: "dekopon_agent::audit", { audit.event = "agent.asset.upload_stopped", transport = self.transport, error = %error }, "agent.asset.upload_stopped");
             PostError::Stopped
         })
     }
-    fn admit(&self, id: u64) -> Result<SendOutcome, SendRefusal> {
+    fn admit(&self, send: AssetSend) -> Result<SendOutcome, SendRefusal> {
+        let id = send.id();
         // Concurrent commands must not see the store's sent flag before this reply records the ID.
         let mut queued = self.queued.lock();
         if queued.files.iter().any(|file| file.id == id) {
@@ -570,7 +580,7 @@ impl ReplyAttachments {
                 queued.bytes = size;
             }
         }
-        image.chat_asset = Some(id);
+        image.chat_asset = Some(send);
         let name = image.filename(queued.files.len());
         queued.files.push(QueuedFile { id, name });
         queued.images.push(image);
@@ -580,7 +590,7 @@ impl ReplyAttachments {
         &self,
         attached: impl IntoIterator<Item = (NewAsset, OwnedFd)>,
         removed: Vec<u64>,
-        sent: Vec<u64>,
+        sent: Vec<AssetSend>,
         (capability, invocation): (&str, &str),
         job_assets: Option<&dekopon_process::JobAssets>,
     ) -> String {
@@ -597,8 +607,9 @@ impl ReplyAttachments {
                 }
             }
         }
-        for id in sent {
-            match self.admit(id) {
+        for send in sent {
+            let id = send.id();
+            match self.admit(send) {
                 Ok(SendOutcome::Queued(position)) if self.post.is_some() => note.push_str(&format!(
                     "[gateway: chat-asset:{id} queued ({position} of {}), pending the next `chat slack message post` or final answer]\n",
                     self.limit.count
@@ -1226,7 +1237,7 @@ mod tests {
             );
             assert!(queue.take().is_empty(), "attachment alone is not a send");
             assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-            queue.receive([], vec![], vec![7], ("", ""), None);
+            queue.receive([], vec![], vec![AssetSend::Unnamed(7)], ("", ""), None);
             let images = queue.take();
             assert_eq!(images[0].filename(0), "asset-7.mp4");
             assert_eq!(images[0].media_type(), "video/mp4");
@@ -1237,7 +1248,7 @@ mod tests {
                 store,
                 "local".into(),
             );
-            cancelled.receive([], vec![], vec![7], ("", ""), None);
+            cancelled.receive([], vec![], vec![AssetSend::Unnamed(7)], ("", ""), None);
             cancelled.finish(AssetDeliveryDisposition::Abandoned);
         }
         assert_eq!(
@@ -1290,11 +1301,17 @@ mod tests {
             Arc::new(Store),
             "discord".into(),
         );
-        assert_eq!(queue.admit(1), Ok(SendOutcome::Queued(1)));
-        assert_eq!(queue.admit(1), Ok(SendOutcome::AlreadyQueued));
+        assert_eq!(
+            queue.admit(AssetSend::Unnamed(1)),
+            Ok(SendOutcome::Queued(1))
+        );
+        assert_eq!(
+            queue.admit(AssetSend::Unnamed(1)),
+            Ok(SendOutcome::AlreadyQueued)
+        );
         assert_eq!(queue.remaining(), 9);
         assert_eq!(
-            queue.admit(2),
+            queue.admit(AssetSend::Unnamed(2)),
             Err(SendRefusal::ByteBudget {
                 size: 12,
                 limit: 10

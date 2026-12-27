@@ -733,7 +733,6 @@ impl Jobs {
             run: JobRun {
                 jobs: Arc::clone(self),
                 id,
-                _owed: anchor.owe(),
                 keeper,
                 anchor,
                 starter: trace,
@@ -1196,11 +1195,6 @@ impl Jobs {
                 in_scope && report.is_stopped_by(request)
             });
             stopped.extend(withdrawn.into_iter().filter_map(|report| {
-                if let JobReport::Finished(job) = &report {
-                    for file in job.files() {
-                        file.remove();
-                    }
-                }
                 Some(StoppedJob {
                     id: report.id(),
                     was_ending: false,
@@ -1743,6 +1737,12 @@ impl FinishedJob {
         &self.withdrawal
     }
 
+    pub(crate) fn invitation_ended(&self) -> bool {
+        self.invitation
+            .as_ref()
+            .is_some_and(|invitation| invitation.signal.is_cancelled())
+    }
+
     pub(crate) const fn anchor(&self) -> &Anchor {
         &self.anchor
     }
@@ -1954,8 +1954,6 @@ pub(crate) struct JobRun {
     permit: Option<Permit>,
     completed_trace: Option<TraceParent>,
     completed_span: Option<tracing::Span>,
-    // Held until the notice, which holds its own, has been sent.
-    _owed: Option<crate::transport::local::Owed>,
 }
 
 impl JobRun {

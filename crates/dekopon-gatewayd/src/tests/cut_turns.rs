@@ -6,12 +6,20 @@ const SEND_AGAIN: &str = "A restart cut this off. Please send it again.";
 const STEP: &str = "echo first-step-$((40 + 2))";
 const CUT: &str = "echo second-$((40 + 3)); sleep 60; echo third-$((40 + 4))";
 const NOTE: &str = "[gateway: this request began at ";
-const BEFORE_ANSWER: &str = " and cut it here, before you answered. Nothing was run again, and your files are still there.]";
+const BEFORE_ANSWER: &str =
+    " and cut it here, before you answered. Nothing was run again, and your files are still there.";
 const GO_ON: &str = "[gateway: go on with the request above.";
 
 impl World {
     fn running(&self) -> Vec<PathBuf> {
         files_in(&self.directory.path().join("state").join("running"))
+    }
+
+    async fn turn_closed(&self) {
+        self.until("the turn and job files are gone", |world| {
+            world.running().is_empty()
+        })
+        .await;
     }
 
     fn written(&self) -> String {
@@ -555,7 +563,7 @@ async fn a_turn_that_ends_leaves_no_file() {
         world.say(&said(CHANNEL, None, user, "<@U0BOTBOT> what is new"));
         posts += 1;
         world.answers(posts).await;
-        assert!(world.running().is_empty(), "{user}");
+        world.turn_closed().await;
     }
     let journal = world.directory.path().join("journal");
     let sealed = |mode| {
@@ -569,11 +577,7 @@ async fn a_turn_that_ends_leaves_no_file() {
     world.say(&said(CHANNEL, None, ASKER, "<@U0BOTBOT> what else"));
     posts += 1;
     world.answers(posts).await;
-    world
-        .until("the failed save is over", |world| {
-            world.running().is_empty()
-        })
-        .await;
+    world.turn_closed().await;
     sealed(0o700);
     gateway.stop().await;
 }
@@ -613,7 +617,7 @@ async fn a_request_nothing_kept_is_asked_for_again() {
 
 #[tokio::test]
 async fn a_picture_the_cut_turn_made_is_still_there_to_send() {
-    let mut world = World::granted(Grant::Pictures).await;
+    let mut world = World::granted(Grant::PicturesWithPost).await;
     let first = world.begin(End::Kill).await;
     dekopon_test_support::supply_worker();
     let (draw, send) = (
@@ -693,7 +697,7 @@ async fn a_part_of_the_answer_on_the_screen_is_finished_below_it() {
         &[
             "file the release notes",
             "The first half",
-            " and cut it here while your answer was being posted. The person sees the part above. Nothing was run again, and your files are still there.]",
+            " and cut it here while your answer was being posted. The person sees the part above. Nothing was run again, and your files are still there.",
             "[gateway: finish the answer above. What you write next is a new message below that part.]",
         ],
     );
@@ -774,9 +778,7 @@ async fn a_persons_stop_ends_the_turn_that_went_on_for_good() {
         .await;
     world.settled().await;
     world.say(&said(DIRECT, Some(ts(&request)), ASKER, "stop"));
-    world
-        .until("the turn is over", |world| world.running().is_empty())
-        .await;
+    world.turn_closed().await;
     second.stop().await;
     let third = world.start().await;
     world.settled().await;
@@ -788,30 +790,77 @@ async fn a_persons_stop_ends_the_turn_that_went_on_for_good() {
     third.stop().await;
 }
 
+const QUEUE_NOTE: &str = "The previous reply's attachment queue is empty after restart. Queue a retained, unsent file again if still needed. An earlier upload may have succeeded.]";
+const SEND_PICTURE: &str = "gpt-image send chat-asset:1";
+
+async fn cut_queued_picture(how: End, grant: Grant) -> World {
+    let world = World::granted(grant).await;
+    let first = world.begin(how).await;
+    dekopon_test_support::supply_worker();
+    world.see(|chats| {
+        chats.scripted.extend([
+            script_call("gpt-image edit --prompt bars"),
+            script_call(SEND_PICTURE),
+            script_call(CUT),
+        ])
+    });
+    world.say(&said(DIRECT, None, ASKER, "draw the bars"));
+    world.asleep(3).await;
+    assert!(
+        world.shown().contains("chat-asset:1 queued"),
+        "{}",
+        world.shown()
+    );
+    first.end().await;
+    assert!(world.see(|chats| chats.uploads.is_empty()));
+    world
+}
+
+#[tokio::test]
+async fn a_resumed_reply_explains_the_empty_queue_and_does_not_start_an_upload() {
+    for how in [End::Kill, End::Stop] {
+        for (grant, promise) in [
+            (
+                Grant::PicturesWithPost,
+                "pending the next `chat slack message post` or final answer",
+            ),
+            (
+                Grant::PicturesOnly,
+                "it is delivered after your final answer",
+            ),
+        ] {
+            let world = cut_queued_picture(how, grant).await;
+            let before = world.shown();
+            let receipt = before
+                .lines()
+                .find(|line| line.contains("chat-asset:1 queued"))
+                .unwrap();
+            assert!(receipt.contains(promise), "{receipt}");
+            let second = world.start().await;
+            world.answers(2).await;
+            second.stop().await;
+            assert_eq!(world.posted(), [GOES_ON, "answer 4"]);
+            world.see(|chats| {
+                in_order(
+                    &shown(&chats.asked[3]),
+                    &[receipt, "sleep 60", NOTE, BEFORE_ANSWER, QUEUE_NOTE, GO_ON],
+                );
+                assert!(
+                    !chats
+                        .calls
+                        .iter()
+                        .any(|(method, _)| method == "files.getUploadURLExternal")
+                );
+            });
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_queued_picture_can_be_sent_once_after_a_cut() {
     for how in [End::Kill, End::Stop] {
-        let world = World::granted(Grant::Pictures).await;
-        let first = world.begin(how).await;
-        dekopon_test_support::supply_worker();
-        let send = "gpt-image send chat-asset:1";
-        world.see(|chats| {
-            chats.scripted.extend([
-                script_call("gpt-image edit --prompt bars"),
-                script_call(send),
-                script_call(CUT),
-                script_call(send),
-            ])
-        });
-        world.say(&said(DIRECT, None, ASKER, "draw the bars"));
-        world.asleep(3).await;
-        assert!(
-            world.shown().contains("chat-asset:1 queued"),
-            "{}",
-            world.shown()
-        );
-        first.end().await;
-        assert!(world.see(|chats| chats.uploads.is_empty()));
+        let world = cut_queued_picture(how, Grant::PicturesWithPost).await;
+        world.see(|chats| chats.scripted.push_back(script_call(SEND_PICTURE)));
         let second = world.start().await;
         world.answers(2).await;
         second.stop().await;
@@ -826,7 +875,7 @@ async fn a_queued_picture_can_be_sent_once_after_a_cut() {
 #[tokio::test]
 async fn a_picture_is_marked_sent_before_the_first_upload_request() {
     for delivery in [answer("here"), script_call("chat slack message post bars")] {
-        let world = World::granted(Grant::Pictures).await;
+        let world = World::granted(Grant::PicturesWithPost).await;
         let first = world.begin(End::Kill).await;
         let describe = "files.getUploadURLExternal";
         world.see(|chats| {
@@ -1044,7 +1093,7 @@ async fn a_restart_returns_both_jobs_to_the_cut_turn_without_running_them_again(
             world.posted(),
             [GOES_ON, "only the second check needs work"]
         );
-        assert!(world.running().is_empty(), "{:?}", world.running());
+        world.turn_closed().await;
         second.stop().await;
     }
 }
@@ -1100,6 +1149,11 @@ async fn a_nested_job_keeps_complete_lines_and_an_old_cut_expires() {
     world.say(&said(DIRECT, None, ASKER, "start a nested check"));
     world
         .until("nested output", |world| {
+            assert!(
+                world.see(|chats| chats.asked.len()) <= 1,
+                "script returned before nested output:\n{}",
+                world.shown()
+            );
             world.written().contains("nested-42")
         })
         .await;
@@ -1216,12 +1270,11 @@ async fn a_second_restart_reoffers_the_cut_report_in_a_shared_chat() {
             second.end().await;
             world.see(|chats| chats.scripted.push_back(answer("read the report")));
             let third = world.start().await;
-            world.settled().await;
+            world.answers(3).await;
             assert_eq!(world.asked().len(), 8, "{}", world.logs.events_text());
-            assert_eq!(world.posted().len(), 3);
             assert_eq!(world.posted().last().unwrap(), "read the report");
             assert!(world.shown().contains("job 1, ended before that"));
-            assert!(world.running().is_empty());
+            world.turn_closed().await;
             third.stop().await;
         }
     }

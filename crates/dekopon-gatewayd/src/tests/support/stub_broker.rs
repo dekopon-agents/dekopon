@@ -262,7 +262,7 @@ pub(crate) fn queued_response(id: u64) -> (ResponseEnvelope, Vec<std::os::fd::Ow
         record_success(),
         Vec::new(),
         Vec::new(),
-        vec![id],
+        vec![dekopon_broker_protocol::AssetSend::Unnamed(id)],
     ))
 }
 

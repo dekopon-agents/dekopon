@@ -815,7 +815,7 @@ pub enum RunOutcome {
         #[serde(default)]
         removed: Vec<u64>,
         #[serde(default)]
-        sent: Vec<u64>,
+        sent: Vec<AssetSend>,
     },
 }
 
@@ -1038,6 +1038,85 @@ pub struct NewAsset {
     pub derivation: Option<Derivation>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum AssetSend {
+    Unnamed(u64),
+    Named { id: u64, name: AssetFilename },
+}
+
+impl AssetSend {
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Unnamed(id) | Self::Named { id, .. } => *id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub struct AssetFilename(String);
+
+impl AssetFilename {
+    const MAX_BYTES: usize = 255;
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Error)]
+enum FilenameProblem {
+    #[error("Use a nonempty file name other than '.' or '..'.")]
+    Missing,
+    #[error("Remove slashes and backslashes from the file name.")]
+    Separator,
+    #[error("Remove control characters from the file name.")]
+    Control,
+    #[error("Shorten the file name to at most {} bytes.", AssetFilename::MAX_BYTES)]
+    TooLong,
+}
+
+#[derive(Debug, Error)]
+pub struct InvalidFilename(Vec<FilenameProblem>);
+
+impl fmt::Display for InvalidFilename {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, problem) in self.0.iter().enumerate() {
+            if index != 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{problem}")?;
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<String> for AssetFilename {
+    type Error = InvalidFilename;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        let mut problems = Vec::new();
+        if matches!(name.as_str(), "" | "." | "..") {
+            problems.push(FilenameProblem::Missing);
+        }
+        if name.contains(['/', '\\']) {
+            problems.push(FilenameProblem::Separator);
+        }
+        if name.chars().any(char::is_control) {
+            problems.push(FilenameProblem::Control);
+        }
+        if name.len() > Self::MAX_BYTES {
+            problems.push(FilenameProblem::TooLong);
+        }
+        if problems.is_empty() {
+            Ok(Self(name))
+        } else {
+            Err(InvalidFilename(problems))
+        }
+    }
+}
+
 #[cfg(unix)]
 #[derive(Debug, Default)]
 pub struct InvokeAssets {
@@ -1053,7 +1132,7 @@ pub struct AssetInvocationOutcome {
     pub result: InvocationResult,
     pub attached: Vec<NewAsset>,
     pub removed: Vec<u64>,
-    pub sent: Vec<u64>,
+    pub sent: Vec<AssetSend>,
     pub descriptors: Vec<OwnedFd>,
 }
 
@@ -1196,7 +1275,7 @@ impl ResponseEnvelope {
         result: InvocationResult,
         attached: Vec<NewAsset>,
         removed: Vec<u64>,
-        sent: Vec<u64>,
+        sent: Vec<AssetSend>,
     ) -> Self {
         Self {
             api_version: ProtocolVersion::V1Alpha2,
@@ -1312,7 +1391,7 @@ pub enum BrokerResponse {
         #[serde(default)]
         removed: Vec<u64>,
         #[serde(default)]
-        sent: Vec<u64>,
+        sent: Vec<AssetSend>,
     },
     Upcall {
         parent: InvocationId,

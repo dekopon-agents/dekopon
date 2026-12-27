@@ -33,7 +33,7 @@ use crate::{
         DurableStore, JobPhase, JobRow, Owed, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed,
         WaitLine, WakeRow, WakeRowKind, WatchRow, millis,
     },
-    transport::{InboundMessage, ReplyTarget, local},
+    transport::{InboundMessage, ReplyTarget},
 };
 
 const REOFFER: Duration = Duration::from_secs(30);
@@ -87,7 +87,6 @@ struct Wake {
     kind: WakeKind,
     run_as: Option<RunAs>,
     pending: Option<Pending>,
-    _owed: Option<Arc<local::Owed>>,
 }
 
 #[derive(Clone, Debug)]
@@ -552,7 +551,6 @@ impl Wake {
                 offer,
                 turn: WakeTurn::default(),
             }),
-            _owed: None,
         };
         if wake.run_as.is_some() {
             let space = wake.anchor.as_space()?;
@@ -620,7 +618,7 @@ impl Anchor {
             origin: crate::session::JobOrigin::Restored,
             transport: row.transport,
             reply: match row.reply {
-                ReplyTarget::Local { .. } | ReplyTarget::Check => return None,
+                ReplyTarget::Check => return None,
                 reply @ (ReplyTarget::Slack { .. }
                 | ReplyTarget::Fauxlack { .. }
                 | ReplyTarget::Discord { .. }
@@ -948,7 +946,6 @@ struct EndedJob {
     due: CameDue,
     owes: Owed,
     offer: Offer,
-    _owed: Option<local::Owed>,
 }
 
 impl EndedJob {
@@ -1066,7 +1063,6 @@ impl WakeStore {
                 owes: row.owed.clone(),
                 report: JobReport::restored(rooms.remove(&row.id), row),
                 offer: Offer::InFlight,
-                _owed: None,
             })
             .collect();
         let (stop, stopping) = CancelSignal::pair();
@@ -1196,7 +1192,6 @@ impl WakeStore {
     pub(crate) fn hold_report(&self, job: FinishedJob, due: CameDue, owes: Owed) -> JobNotice {
         let held = EndedJob {
             key: job.key(),
-            _owed: job.anchor().owe(),
             due,
             owes,
             report: JobReport::Finished(Box::new(job)),
@@ -1227,13 +1222,20 @@ impl WakeStore {
     }
 
     pub(crate) fn withdraw_jobs(&self, withdrawn: impl Fn(&JobReport) -> bool) -> Vec<JobReport> {
-        let state = self.state.lock();
-        let reports = state.jobs.iter().map(|job| &job.report);
-        reports
+        let reports: Vec<_> = self
+            .state
+            .lock()
+            .jobs
+            .iter()
+            .map(|job| &job.report)
             .filter(|report| !report.withdrawal().is_withdrawn() && withdrawn(report))
             .inspect(|report| report.withdrawal().withdraw())
             .cloned()
-            .collect()
+            .collect();
+        for file in reports.iter().flat_map(JobReport::files) {
+            file.remove();
+        }
+        reports
     }
 
     fn retire_jobs(
@@ -1303,7 +1305,6 @@ impl WakeStore {
                 }
                 let wake = Wake {
                     id: next_id.take(),
-                    _owed: anchor.owe().map(Arc::new),
                     anchor,
                     note,
                     next_at: now + expiry,
@@ -1490,7 +1491,6 @@ impl WakeStore {
                 }
                 let wake = Wake {
                     id: next_id.take(),
-                    _owed: anchor.owe().map(Arc::new),
                     anchor,
                     note,
                     next_at,
@@ -1815,7 +1815,13 @@ impl WakeStore {
                     .jobs
                     .iter()
                     .find(|job| matches(job))
-                    .filter(|job| lost.is_some() || job.owes != Owed::Turn)
+                    .filter(|job| match &job.report {
+                        // The cancelled turn can settle before the stop withdraws its report.
+                        JobReport::Finished(report) => {
+                            lost.is_some() || job.owes != Owed::Turn || report.invitation_ended()
+                        }
+                        JobReport::Restored(_) => false,
+                    })
                     .map(|job| job.report.files().to_vec())
                     .unwrap_or_default();
                 self.retire_jobs(&mut state, matches)?;

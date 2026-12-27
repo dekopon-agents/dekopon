@@ -1782,12 +1782,21 @@ impl Stop<'_> {
             Self::Person { request, scope } => {
                 use crate::transport::OwnerStop;
                 let reaches = match scope {
-                    // A typed stop ends the follow, and the lines that waited because of it go then.
-                    OwnerStop::Through(_) | OwnerStop::ExplicitThrough(_) if entry.untagged() => {
-                        false
+                    OwnerStop::DiscordThrough { id, .. }
+                        if entry.message.message_id.resumed().is_some() =>
+                    {
+                        entry.message.discord_id().is_some_and(|asked| asked < id)
                     }
-                    OwnerStop::All | OwnerStop::Through(_) | OwnerStop::ExplicitThrough(_) => {
-                        scope.includes(entry.message.asked_at().into_std(), entry.plan.following())
+                    OwnerStop::All => true,
+                    // A typed stop ends the follow, and the lines that waited because of it go then.
+                    OwnerStop::Through(_)
+                    | OwnerStop::DiscordThrough { .. }
+                    | OwnerStop::ExplicitThrough(_) => {
+                        !entry.untagged()
+                            && scope.includes(
+                                entry.message.asked_at().into_std(),
+                                entry.plan.following(),
+                            )
                     }
                 };
                 reaches
@@ -3058,6 +3067,14 @@ async fn work_on(runner: &SessionRunner, driver: &Arc<dyn ChatDriver>, work: Wor
     }
 }
 
+pub(crate) fn leave_for_readback(message: &InboundMessage) -> bool {
+    let deferred = message.tracking.leave_for_readback();
+    if deferred && let Some(resumed) = message.message_id.resumed() {
+        resumed.file.keep();
+    }
+    deferred
+}
+
 async fn turn_away(
     runner: &SessionRunner,
     driver: &Arc<dyn ChatDriver>,
@@ -3682,6 +3699,7 @@ struct SessionSteers {
     previews: Mutex<slack_history::Previews>,
     room_posts: Mutex<slack_history::Posts>,
     questions: Arc<TurnQuestions>,
+    wakes: Option<Arc<SessionWakes>>,
     jobs: Arc<crate::jobs::Jobs>,
     listening: overheard::Listening,
     turn: Arc<TurnFile>,
@@ -3977,6 +3995,9 @@ impl SessionSteers {
         };
         if Attendance::of(&steer) == Attendance::Person {
             self.turn.person_wrote();
+            if let Some(wakes) = &self.wakes {
+                wakes.person_wrote(steer.subject.name());
+            }
         }
         let optional = answer_is_optional(&steer);
         let words = steer.tracking.time_line(steer.text.clone());
@@ -5184,41 +5205,6 @@ async fn session_turn(
             | MessageId::Resumed(_) => OpeningJobs::Paired(files),
         };
     }
-    let steers = Arc::new(SessionSteers {
-        helper_access: turn_calls.clone().map(|calls| HelperAccess {
-            broker: runner.broker.clone(),
-            route: route.clone(),
-            calls,
-        }),
-        listening,
-        turn: Arc::clone(&turn),
-        runtime: tokio::runtime::Handle::current(),
-        questions,
-        jobs: Arc::clone(&runner.jobs),
-        spools: Arc::clone(&deferred.spools),
-        tracking: message.tracking.clone(),
-        inventory,
-        gate: runner.gate.clone(),
-        key: admission_key(message),
-        cancellation: cancellation.clone(),
-        store: Arc::clone(&runner.assets),
-        access: asset_access,
-        native_inputs,
-        text_reader,
-        listing,
-        delivery_notice,
-        stop_notice,
-        catchup_note: std::sync::atomic::AtomicBool::new(missed.is_some()),
-        participant: participant.clone(),
-        participants: participant_drain,
-        mail,
-        received_at: message.received_at,
-        raw_texts: Mutex::new("session.raw_texts", Vec::new()),
-        opening: message.message_id.native_id().map(str::to_owned),
-        previews: Mutex::new("session.previews", opening_previews),
-        room_posts: Mutex::new("session.room_posts", room_posts),
-    });
-    let session_steers = Arc::clone(&steers);
     let shell = ShellLimits {
         max_capability_calls: limits.max_capability_calls,
         timeout: route.script_timeout,
@@ -5335,8 +5321,7 @@ async fn session_turn(
             | ReplyTarget::Telegram { .. }
             | ReplyTarget::WhatsApp { .. }
             | ReplyTarget::GithubTrace
-            | ReplyTarget::Check
-            | ReplyTarget::Local { .. } => AnswerPlace::Progress,
+            | ReplyTarget::Check => AnswerPlace::Progress,
         },
         sign,
         turn: Arc::clone(&turn),
@@ -5504,6 +5489,42 @@ async fn session_turn(
             .with_calls(turn_calls.clone().map(|calls| (calls, route.clone())))
         })
         .map(Arc::new);
+    let steers = Arc::new(SessionSteers {
+        helper_access: turn_calls.clone().map(|calls| HelperAccess {
+            broker: runner.broker.clone(),
+            route: route.clone(),
+            calls,
+        }),
+        listening,
+        turn: Arc::clone(&turn),
+        runtime: tokio::runtime::Handle::current(),
+        questions,
+        wakes: wakes.clone(),
+        jobs: Arc::clone(&runner.jobs),
+        spools: Arc::clone(&deferred.spools),
+        tracking: message.tracking.clone(),
+        inventory,
+        gate: runner.gate.clone(),
+        key: admission_key(message),
+        cancellation: cancellation.clone(),
+        store: Arc::clone(&runner.assets),
+        access: asset_access,
+        native_inputs,
+        text_reader,
+        listing,
+        delivery_notice,
+        stop_notice,
+        catchup_note: std::sync::atomic::AtomicBool::new(missed.is_some()),
+        participant: participant.clone(),
+        participants: participant_drain,
+        mail,
+        received_at: message.received_at,
+        raw_texts: Mutex::new("session.raw_texts", Vec::new()),
+        opening: message.message_id.native_id().map(str::to_owned),
+        previews: Mutex::new("session.previews", opening_previews),
+        room_posts: Mutex::new("session.room_posts", room_posts),
+    });
+    let session_steers = Arc::clone(&steers);
     let questions = accept_questions.then(|| Arc::new(dekopon_shell::Questions::default()));
     let follow_ticket = (route.supports_follow(&message.conversation) || is_follow)
         .then(|| {
@@ -6575,7 +6596,7 @@ async fn session_turn(
                 | ReplyTarget::Discord { .. }
                 | ReplyTarget::Telegram { .. }
                 | ReplyTarget::WhatsApp { .. } => sink.take_footer(),
-                ReplyTarget::GithubTrace | ReplyTarget::Check | ReplyTarget::Local { .. } => None,
+                ReplyTarget::GithubTrace | ReplyTarget::Check => None,
             };
             let terminal = match question {
                 Some(participants::Asked { question, joined }) => {

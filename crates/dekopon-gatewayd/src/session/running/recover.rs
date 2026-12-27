@@ -15,7 +15,6 @@ pub(crate) struct CutTurns {
     pub(crate) going_on: Vec<GoesOn>,
     pub(crate) job_rooms: BTreeMap<dekopon_process::JobId, SlackRoom>,
     pub(crate) told: Vec<Telling>,
-    pub(crate) posts: Vec<(dekopon_core::TransportId, Post)>,
     cut: usize,
     unread: usize,
     expired: usize,
@@ -197,7 +196,7 @@ impl Cut {
             Shown::Part(_) | Shown::Unknown => " ",
         };
         format!(
-            "[gateway: this request began at {}. dekopon restarted at {} and cut it here{separator}{how} Nothing was run again, and your files are still there.]",
+            "[gateway: this request began at {}. dekopon restarted at {} and cut it here{separator}{how} Nothing was run again, and your files are still there. The previous reply's attachment queue is empty after restart. Queue a retained, unsent file again if still needed. An earlier upload may have succeeded.]",
             humantime::format_rfc3339_seconds(self.began()),
             humantime::format_rfc3339_seconds(now),
         )
@@ -319,18 +318,38 @@ struct Saving<'a> {
 }
 
 impl Start<'_> {
-    pub(crate) fn recover(&self) -> CutTurns {
+    pub(crate) fn recover(
+        &self,
+        marks: &BTreeMap<String, Arc<crate::transport::marks::Marks>>,
+    ) -> Result<CutTurns, crate::GatewaydError> {
         let mut turns = CutTurns::default();
         let Some(dir) = &self.folder.dir else {
-            return turns;
+            return Ok(turns);
         };
         let mut found = match self.read(dir, &mut turns) {
             Ok(found) => found,
             Err(error) => {
                 failed("read", &error);
-                return turns;
+                return Ok(turns);
             }
         };
+        // A second cut can retire the first file before read-back reaches its posts.
+        for (_, _, cut) in &mut found {
+            let anchor = &cut.opening.anchor;
+            if let Some(chat) = marks.get(anchor.transport.as_str()) {
+                for post in cut.opening.posts.drain(..) {
+                    chat.hold_cut(&anchor.conversation, post);
+                }
+            }
+        }
+        for (transport, chat) in marks {
+            if let Err(crate::store::StoreFailed) = chat.flush() {
+                self.folder.leave_files();
+                return Err(crate::GatewaydError::CatchupMarks {
+                    transport: transport.clone(),
+                });
+            }
+        }
         let taken_up: BTreeSet<_> = found
             .iter()
             .filter_map(|(_, _, cut)| cut.opening.resumes.clone())
@@ -344,7 +363,7 @@ impl Start<'_> {
         for (file, written, cut) in found {
             self.settle(&mut turns, file, written, cut);
         }
-        turns
+        Ok(turns)
     }
 
     fn read(
@@ -403,11 +422,6 @@ impl Start<'_> {
 
     fn settle(&self, turns: &mut CutTurns, file: CutFile, written: SystemTime, mut cut: Cut) {
         let transport = cut.opening.anchor.transport.clone();
-        turns.posts.extend(
-            std::mem::take(&mut cut.opening.posts)
-                .into_iter()
-                .map(|post| (transport.clone(), post)),
-        );
         let saved = if cut.saved {
             Saved::InItsChat
         } else {

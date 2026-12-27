@@ -116,12 +116,6 @@ pub(crate) enum AssetSourceRef {
     Telegram {
         file_id: String,
     },
-    Local {
-        // Registration moves this into the store: a copy left here would pin the file against
-        // eviction.
-        #[serde(skip)]
-        arriving: Option<DiskBlob>,
-    },
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -145,18 +139,6 @@ struct StoredDerivation {
 impl AssetSourceRef {
     fn refill(&self) -> storage::Refill {
         storage::Refill::of(self)
-    }
-
-    pub(crate) fn arriving(&mut self) -> Option<DiskBlob> {
-        match self {
-            Self::Local { arriving } => arriving.take(),
-            Self::Fauxlack { .. }
-            | Self::Generated { .. }
-            | Self::Slack { .. }
-            | Self::Discord { .. }
-            | Self::WhatsApp { .. }
-            | Self::Telegram { .. } => None,
-        }
     }
 }
 
@@ -185,7 +167,6 @@ impl fmt::Debug for AssetSourceRef {
                 .debug_struct("Telegram")
                 .field("file_id", file_id)
                 .finish(),
-            Self::Local { .. } => formatter.write_str("Local"),
         }
     }
 }
@@ -612,23 +593,13 @@ impl AssetStore {
                         .entry(state_key.clone())
                         .or_insert_with(|| ConversationAssets::new(access.weak_fence(), now));
                     entry.touched = now;
-                    for mut pending in arriving {
+                    for pending in arriving {
                         let Ok(id) = access.allocate_id(&self.next_one_shot_id) else {
                             break;
                         };
-                        let bytes = pending.source.as_mut().and_then(AssetSourceRef::arriving);
                         let asset = pending.registered(id, SystemTime::now());
                         arrived.push(asset.id);
-                        let state = match bytes {
-                            None => Attachment::Registered,
-                            Some(bytes) => match retention
-                                .check_size(asset.id, bytes.len())
-                                .and_then(|()| retention.store(state_key, &asset, bytes))
-                            {
-                                Ok(digest) => Attachment::Resident(digest),
-                                Err(error) => retention.record_failure(state_key, &asset, error),
-                            },
-                        };
+                        let state = Attachment::Registered;
                         entry.assets.push(Row { asset, state });
                     }
                 }
@@ -1188,8 +1159,7 @@ impl AssetRef {
                 | AssetSourceRef::Slack { .. }
                 | AssetSourceRef::Discord { .. }
                 | AssetSourceRef::WhatsApp { .. }
-                | AssetSourceRef::Telegram { .. }
-                | AssetSourceRef::Local { .. },
+                | AssetSourceRef::Telegram { .. },
             ) => true,
             Some(AssetSourceRef::Generated { .. }) | None => false,
         }
@@ -1272,8 +1242,7 @@ impl AssetRef {
                     | AssetSourceRef::Slack { .. }
                     | AssetSourceRef::Discord { .. }
                     | AssetSourceRef::WhatsApp { .. }
-                    | AssetSourceRef::Telegram { .. }
-                    | AssetSourceRef::Local { .. },
+                    | AssetSourceRef::Telegram { .. },
                 )
                 | None => "chat".to_owned(),
             },
@@ -3127,6 +3096,7 @@ mod resolve_tests;
 #[cfg(test)]
 pub(crate) mod retention_tests {
     use super::*;
+    use dekopon_broker_protocol::AssetSend;
     use parking_lot::Mutex;
 
     fn inventory_rows(session: &SessionAssets) -> Vec<AssetRow> {
@@ -5343,7 +5313,13 @@ pub(crate) mod retention_tests {
         for bytes in [b"abc", b"def"] {
             let (fd, metadata) = received(bytes, "image/png", AssetEncoding::Identity);
             let id = turn.register(fd, &metadata, "image.edit", "draw").unwrap();
-            queue.receive([], vec![], vec![id], ("image.send", "send"), None);
+            queue.receive(
+                [],
+                vec![],
+                vec![AssetSend::Unnamed(id)],
+                ("image.send", "send"),
+                None,
+            );
             assert!(turn.send(id).unwrap().is_none());
         }
         assert_eq!(queue.remaining(), 0);
@@ -6899,7 +6875,13 @@ pub(crate) mod retention_tests {
             let id = session
                 .register(fd, &metadata, "asset.attach", "invocation")
                 .unwrap();
-            let note = slot.receive([], vec![], vec![id], ("asset.send", "send"), None);
+            let note = slot.receive(
+                [],
+                vec![],
+                vec![AssetSend::Unnamed(id)],
+                ("asset.send", "send"),
+                None,
+            );
             let expected = if index <= 10 {
                 format!(
                     "[gateway: chat-asset:{id} queued ({index} of 10 for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n"
@@ -6916,7 +6898,13 @@ pub(crate) mod retention_tests {
         slot.finish(dekopon_agent::attachment::AssetDeliveryDisposition::Delivered);
         let next = ReplyAttachments::new(limit, session, "slack".to_owned());
         assert_eq!(next.remaining(), 10);
-        next.receive([], vec![], vec![1], ("asset.send", "again"), None);
+        next.receive(
+            [],
+            vec![],
+            vec![AssetSend::Unnamed(1)],
+            ("asset.send", "again"),
+            None,
+        );
         assert_eq!(next.remaining(), 10);
         assert!(next.take().is_empty());
     }
@@ -6949,7 +6937,13 @@ pub(crate) mod retention_tests {
                 session,
                 "local".to_owned(),
             );
-            slot.receive([], vec![], vec![id], ("asset.send", "send"), None);
+            slot.receive(
+                [],
+                vec![],
+                vec![AssetSend::Unnamed(id)],
+                ("asset.send", "send"),
+                None,
+            );
             if disposition != AssetDeliveryDisposition::Abandoned {
                 drop(slot.take());
             }

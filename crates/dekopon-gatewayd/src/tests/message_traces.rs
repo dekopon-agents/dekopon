@@ -658,32 +658,23 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
 }
 
 #[tokio::test]
-async fn a_local_request_opens_its_trace_on_the_line_it_arrived_on() {
-    use tokio::io::AsyncWriteExt as _;
-
+async fn a_fauxlack_message_opens_its_trace_at_receipt() {
     let (capture, _subscriber) = capture_spans();
-    let directory = temporary();
-    let socket_path = directory.path().join("dev.sock");
-    let mut transport = crate::transport::local::LocalTransport::new(
-        "dev".to_owned(),
-        socket_path.clone(),
-        [subject()].into(),
-        LivenessSettings::default(),
+    let chat =
+        crate::fauxlack::Fauxlack::from_manifest(include_str!("../../tests/gateway/team.yaml"))
+            .unwrap();
+    let server = chat.server("acme");
+    let mut transport = crate::transport::fauxlack::FauxlackTransport::new(
+        "dev".into(),
+        server.clone(),
+        "udekopon".into(),
     );
-    transport
-        .connect()
+    transport.connect().await.unwrap();
+    let post = server
+        .user("ualice")
+        .post("dalice", "a question")
         .await
-        .expect("the development transport binds");
-    let mut client = tokio::net::UnixStream::connect(&socket_path)
-        .await
-        .expect("a local caller connects");
-    let request = json!({"subject": SUBJECT, "text": "a question"});
-    client
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .expect("the request is written");
-
+        .unwrap();
     let message = next_message(&mut transport).await;
-    let message_id = message.message_id.to_string();
-    assert_trace_opens_at_receipt(&capture, message, "local", &message_id).await;
+    assert_trace_opens_at_receipt(&capture, message, "fauxlack", post.id()).await;
 }

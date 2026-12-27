@@ -1409,16 +1409,11 @@ async fn a_subagent_request_without_a_free_thread_is_busy_and_a_cancelled_parent
 
 #[tokio::test]
 async fn check_and_control_start_accept_an_issuer_path_without_contacting_the_key_list() {
-    let directory = crate::tests::temporary();
+    let directory = crate::tests::catalog_root();
     let root = directory.path();
     let tls = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     std::fs::write(root.join("cert.pem"), tls.cert.pem()).unwrap();
     std::fs::write(root.join("key.pem"), tls.signing_key.serialize_pem()).unwrap();
-    std::fs::write(
-        root.join("dekopon.yaml"),
-        crate::tests::catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut document = crate::tests::document(root);

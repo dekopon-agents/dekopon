@@ -269,6 +269,56 @@ async fn slack_tells_the_next_turn_what_became_of_an_answer_it_could_not_confirm
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn five_agent_posts_land_in_order_and_only_the_delayed_post_reports_the_wait() {
+    use super::slack_removals::{Reply, ScriptedSlack};
+
+    let api = ScriptedSlack::start(|method, nth| match (method, nth) {
+        ("chat.postMessage", 1) => {
+            let ready = Arc::new(tokio::sync::Notify::new());
+            ready.notify_one();
+            Reply::ThrottledOnRelease(ready, Duration::from_secs(1))
+        }
+        _ => Reply::Taken,
+    });
+    let texts = ["one", "two", "three", "four", "five"];
+    let tool = slack_pauses::delayed_posts(
+        &slack(&api.base).driver(),
+        "Count to five",
+        &texts.map(|text| ("post", json!({"text": text}))),
+    )
+    .await;
+
+    let attempts = api.of("chat.postMessage");
+    assert_eq!(attempts[0], attempts[1]);
+    let delivered = api.thread();
+    assert_eq!(
+        delivered
+            .iter()
+            .map(|post| &post["text"])
+            .collect::<Vec<_>>(),
+        ["one", "two", "three", "four", "five", "done"]
+    );
+    let mut lines = tool.lines();
+    for n in 101..=105 {
+        let receipt = lines.next().expect("a JSON receipt for each post");
+        assert_eq!(
+            serde_json::from_str::<Value>(receipt).unwrap(),
+            json!({"ts": format!("1700000000.{n:06}"), "permalink": null})
+        );
+        assert_eq!(lines.next(), Some("[gateway: Slack confirmed the post]"));
+        if n == 101 {
+            assert_eq!(
+                lines.next(),
+                Some(
+                    "Slack delayed this post by 1 second. One longer message gets there sooner than several."
+                )
+            );
+        }
+    }
+    assert_eq!(lines.collect::<Vec<_>>(), ["[exit code: 0]"]);
+}
+
 #[tokio::test]
 async fn a_slack_429_delays_the_identical_answer_once_without_reply_failure() {
     use tokio::io::AsyncWriteExt as _;

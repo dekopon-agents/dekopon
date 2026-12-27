@@ -1018,7 +1018,7 @@ async fn participant_broker(
         @id("capability") permit(principal, action == Dekopon::Action::"cli-probe.upper", resource);
     "#;
     let config = json!({
-        "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm")],
+        "providers": [private_provider(directory, "cli-probe-provider.wasm")],
         "principals": {"asker":{"subjects":["drn:slack:user:t0123abc:u9xyz"]},
             "ana":{"subjects":["drn:slack:user:t0123abc:u8xyz"]}, "space":{"subjects":["drn:slack:channel:t0123abc:c0123abc"]}},
         "capabilities":{"cli-probe":{"constraints":{"timeoutMs":30000}, "capabilities":{"cli-probe.upper":{}}}}
@@ -1483,8 +1483,8 @@ async fn chat_action_broker(
         "#
     );
     let config = json!({
-        "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm"),
-            dekopon_test_support::provider_fixture("gateway-actions-provider.wasm")],
+        "providers": [private_provider(directory, "cli-probe-provider.wasm"),
+            private_provider(directory, "gateway-actions-provider.wasm")],
         "principals": {"asker": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]},
             "ana": {"subjects": ["drn:slack:user:t0123abc:u8xyz"]},
             "space": {"subjects": ["drn:slack:channel:t0123abc:c0123abc"]}},

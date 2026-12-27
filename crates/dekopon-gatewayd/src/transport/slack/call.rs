@@ -36,6 +36,7 @@ pub(super) struct Call<'a> {
     pub(super) limit: Duration,
     pub(super) manner: Manner<'a>,
     pub(super) max_bytes: usize,
+    pub(super) rate_limit_wait: Option<&'a mut Duration>,
     // Kept current at every await, for a caller whose deadline may drop the call.
     pub(super) fate: Option<&'a mut PostFate>,
 }
@@ -47,6 +48,7 @@ impl<'a> Call<'a> {
             limit: LIVENESS_REQUEST_TIMEOUT,
             manner: Manner::Now,
             max_bytes: usize::MAX,
+            rate_limit_wait: None,
             fate: None,
         }
     }
@@ -110,15 +112,41 @@ impl Tried {
     }
 }
 
-pub(super) struct Pauses(Mutex<HashMap<String, Instant>>);
+struct Waiting<'a> {
+    started: Instant,
+    total: &'a mut Duration,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        *self.total += self.started.elapsed();
+    }
+}
+
+pub(super) struct Pauses {
+    deadlines: Mutex<HashMap<String, Instant>>,
+    #[cfg(test)]
+    waiting: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl super::SlackReplier {
+    pub(crate) async fn waiting_on_pause(&self) {
+        self.pauses.waiting.notified().await;
+    }
+}
 
 impl Pauses {
     pub(super) fn new() -> Self {
-        Self(Mutex::new("slack.pauses", HashMap::new()))
+        Self {
+            deadlines: Mutex::new("slack.pauses", HashMap::new()),
+            #[cfg(test)]
+            waiting: tokio::sync::Notify::new(),
+        }
     }
 
     pub(super) fn until(&self, method: &str) -> Option<Instant> {
-        let until = *self.0.lock().get(method)?;
+        let until = *self.deadlines.lock().get(method)?;
         (until > Instant::now()).then_some(until)
     }
 
@@ -133,6 +161,7 @@ impl Pauses {
             limit,
             manner,
             max_bytes,
+            mut rate_limit_wait,
             fate,
         } = call;
         let mut unread = PostFate::Refused;
@@ -145,6 +174,12 @@ impl Pauses {
                 Manner::Now => {}
                 Manner::Wait { stop, .. } => {
                     while let Some(until) = self.until(method) {
+                        let _waiting = rate_limit_wait.as_deref_mut().map(|total| Waiting {
+                            started: Instant::now(),
+                            total,
+                        });
+                        #[cfg(test)]
+                        self.waiting.notify_one();
                         wait(until, stop).await?;
                     }
                     if stop.is_cancelled() {
@@ -267,7 +302,7 @@ impl Pauses {
             .unwrap_or(DEFAULT_PROGRESS_COOLDOWN)
             .min(MAX_PROGRESS_COOLDOWN);
         let asked = Instant::now() + pause;
-        self.0
+        self.deadlines
             .lock()
             .entry(method.to_owned())
             .and_modify(|until| *until = asked.max(*until))
@@ -349,4 +384,32 @@ async fn judge(answer: request::Answer, max_bytes: usize) -> Tried {
         }
         None => Tried::Unclear(TransportError::Response),
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_post_counts_the_extension_of_a_pause_already_in_progress() {
+    let pauses = Pauses::new();
+    let method = "chat.postMessage";
+    let start = Instant::now();
+    let pause_until = |seconds| {
+        pauses
+            .deadlines
+            .lock()
+            .insert(method.to_owned(), start + Duration::from_secs(seconds));
+    };
+    pause_until(3);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let stop = CancelSignal::never();
+    let mut waited = Duration::ZERO;
+    let call = Call {
+        rate_limit_wait: Some(&mut waited),
+        ..Call::waiting(method, &stop, Retry::Post)
+    };
+    let (result, ()) = tokio::join!(
+        biased;
+        pauses.send(call, || None),
+        async { pause_until(6) },
+    );
+    assert!(matches!(result, Err(Failed::Stopped)));
+    assert_eq!(waited.as_secs(), 5);
 }

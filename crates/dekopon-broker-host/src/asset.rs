@@ -1,7 +1,7 @@
 use crate::{StoreState, bindings::dekopon::asset::asset as wit};
 use dekopon_broker_protocol::{
-    AssetEncoding, AssetRow, MAX_ASSET_DESCRIPTORS, MAX_ASSET_ROWS, MAX_DECODED_INPUT_BYTES,
-    NewAsset,
+    AssetEncoding, AssetFilename, AssetRow, AssetSend, MAX_ASSET_DESCRIPTORS, MAX_ASSET_ROWS,
+    MAX_DECODED_INPUT_BYTES, NewAsset,
 };
 use dekopon_capability::AssetConstraints;
 use dekopon_concurrency::offload;
@@ -76,8 +76,14 @@ pub struct AssetInputs {
 pub struct AssetOutputs {
     pub attached: Vec<NewAsset>,
     pub removed: Vec<u64>,
-    pub sent: Vec<u64>,
+    pub sent: Vec<AssetSend>,
     pub files: Vec<Arc<AssetFile>>,
+}
+
+impl AssetOutputs {
+    fn has_sent(&self, id: u64) -> bool {
+        self.sent.iter().any(|send| send.id() == id)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -657,7 +663,7 @@ impl wit::HostHandle for StoreState {
         let handle = self.table.get(&resource)?;
         let mut info = handle.info.clone();
         if let Some(id) = info.id {
-            info.sent |= self.assets.outputs.sent.contains(&id);
+            info.sent |= self.assets.outputs.has_sent(id);
         }
         Ok(info)
     }
@@ -972,7 +978,7 @@ impl wit::Host for StoreState {
             .filter(|row| !self.assets.outputs.removed.contains(&row.id))
             .map(|row| {
                 let mut info = row_info(row);
-                info.sent |= self.assets.outputs.sent.contains(&row.id);
+                info.sent |= self.assets.outputs.has_sent(row.id);
                 info
             })
             .collect())
@@ -994,7 +1000,7 @@ impl wit::Host for StoreState {
                 "asset.remove requires an asset in the conversation table",
             )));
         };
-        if info.sent || self.assets.outputs.sent.contains(&id) {
+        if info.sent || self.assets.outputs.has_sent(id) {
             return Ok(self.assets.refuse(error(
                 wit::ErrorCode::AlreadySent,
                 "sent assets cannot be removed",
@@ -1008,6 +1014,26 @@ impl wit::Host for StoreState {
     async fn send(
         &mut self,
         resource: Resource<HandleResource>,
+    ) -> wasmtime::Result<Result<(), wit::Error>> {
+        self.send_asset(resource, None)
+    }
+}
+
+impl crate::bindings::dekopon::asset_send::named::Host for StoreState {
+    async fn send_as(
+        &mut self,
+        resource: Resource<HandleResource>,
+        name: String,
+    ) -> wasmtime::Result<Result<(), wit::Error>> {
+        self.send_asset(resource, Some(name))
+    }
+}
+
+impl StoreState {
+    fn send_asset(
+        &mut self,
+        resource: Resource<HandleResource>,
+        name: Option<String>,
     ) -> wasmtime::Result<Result<(), wit::Error>> {
         self.assets.require_active()?;
         if !self.assets.grant.send {
@@ -1029,7 +1055,18 @@ impl wit::Host for StoreState {
                 "asset.send failed because the asset was removed",
             )));
         }
-        if self.assets.outputs.sent.contains(&id) {
+        let send = match name {
+            Some(name) => match AssetFilename::try_from(name) {
+                Ok(name) => AssetSend::Named { id, name },
+                Err(reason) => {
+                    return Ok(self
+                        .assets
+                        .refuse(error(wit::ErrorCode::Denied, &reason.to_string())));
+                }
+            },
+            None => AssetSend::Unnamed(id),
+        };
+        if self.assets.outputs.has_sent(id) {
             return Ok(Ok(()));
         }
         if !info.sent {
@@ -1041,7 +1078,7 @@ impl wit::Host for StoreState {
             }
             self.assets.sends_remaining -= 1;
         }
-        self.assets.outputs.sent.push(id);
+        self.assets.outputs.sent.push(send);
         Ok(Ok(()))
     }
 }
@@ -2172,7 +2209,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(state.assets.outputs.sent, vec![1]);
+        assert_eq!(state.assets.outputs.sent, [AssetSend::Unnamed(1)]);
         assert_eq!(state.assets.sends_remaining, 0);
         state.assets.grant.remove = true;
         assert_eq!(
@@ -2184,6 +2221,108 @@ mod tests {
                 .code,
             wit::ErrorCode::AlreadySent
         );
+    }
+
+    #[tokio::test]
+    async fn a_bad_name_refuses_the_send_without_marking_the_asset_or_spending_a_slot() {
+        use crate::bindings::dekopon::asset_send::named::Host as _;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let separator = "Remove slashes and backslashes from the file name.";
+        let control = "Remove control characters from the file name.";
+        let size = "Shorten the file name to at most 255 bytes.";
+        let missing = "Use a nonempty file name other than '.' or '..'.";
+        for (name, reason) in [
+            ("".to_owned(), missing),
+            (".".to_owned(), missing),
+            ("..".to_owned(), missing),
+            ("dir/days.txt".to_owned(), separator),
+            ("dir\\days.txt".to_owned(), separator),
+            ("days\n.txt".to_owned(), control),
+            ("days\u{85}.txt".to_owned(), control),
+            ("é".repeat(128), size),
+            (
+                "dir/\0".to_owned(),
+                "Remove slashes and backslashes from the file name. Remove control characters from the file name.",
+            ),
+        ] {
+            let mut state = state(
+                None,
+                AssetConstraints {
+                    send: true,
+                    ..Default::default()
+                },
+                input(File::open(file.path()).unwrap(), 0, false),
+                vec![1],
+            )
+            .await;
+            let handle = state
+                .open("chat-asset:1".to_owned())
+                .await
+                .unwrap()
+                .unwrap();
+            let refusal = state
+                .send_as(Resource::new_borrow(handle.rep()), name)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refusal.code, wit::ErrorCode::Denied);
+            assert_eq!(refusal.message, reason);
+            assert_eq!(state.assets.violation().unwrap().message, reason);
+            assert!(state.assets.outputs.sent.is_empty());
+            assert_eq!(state.assets.sends_remaining, 1);
+            assert!(!state.list().await.unwrap()[0].sent);
+        }
+    }
+
+    #[tokio::test]
+    async fn named_and_unnamed_sends_share_the_grant_and_only_the_first_name_is_queued() {
+        use crate::bindings::dekopon::asset_send::named::Host as _;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut state = state(
+            None,
+            AssetConstraints::default(),
+            input(File::open(file.path()).unwrap(), 0, false),
+            vec![1],
+        )
+        .await;
+        let handle = state
+            .open("chat-asset:1".to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        let borrow = || Resource::new_borrow(handle.rep());
+        assert_eq!(
+            state
+                .send_as(borrow(), "days.txt".into())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .code,
+            wit::ErrorCode::Denied
+        );
+        assert!(state.assets.outputs.sent.is_empty());
+        state.assets.grant.send = true;
+        let name = format!("{}x", "é".repeat(127));
+        state
+            .send_as(borrow(), name.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .send_as(borrow(), "other.txt".into())
+            .await
+            .unwrap()
+            .unwrap();
+        state.send(borrow()).await.unwrap().unwrap();
+        assert_eq!(
+            state.assets.outputs.sent,
+            [AssetSend::Named {
+                id: 1,
+                name: name.try_into().unwrap()
+            }]
+        );
+        assert_eq!(state.assets.sends_remaining, 0);
+        assert!(state.list().await.unwrap()[0].sent);
     }
 
     #[tokio::test]
@@ -2214,7 +2353,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
             }
-            assert_eq!(state.assets.outputs.sent, [1]);
+            assert_eq!(state.assets.outputs.sent, [AssetSend::Unnamed(1)]);
             assert_eq!(state.assets.sends_remaining, remaining);
         }
     }

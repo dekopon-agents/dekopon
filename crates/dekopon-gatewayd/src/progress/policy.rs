@@ -674,6 +674,7 @@ impl ProgressPolicy {
                 }
             });
             coordination.record_post(text, files, &outcome);
+            let rate_limit_wait = sent.rate_limit_wait;
             // The post has landed by now, so running out of time here only leaves it unnamed.
             let mut messages = Vec::new();
             runtime.block_on(async {
@@ -687,7 +688,11 @@ impl ProgressPolicy {
                     () = tree.cancelled() => {}
                 }
             });
-            PostReport { messages, outcome }
+            PostReport {
+                messages,
+                rate_limit_wait,
+                outcome,
+            }
         })
     }
 
@@ -2652,8 +2657,7 @@ impl Live {
             LivenessTarget::Fauxlack { .. }
             | LivenessTarget::Discord { .. }
             | LivenessTarget::Telegram { .. }
-            | LivenessTarget::WhatsApp { .. }
-            | LivenessTarget::Local { .. } => None,
+            | LivenessTarget::WhatsApp { .. } => None,
         }
     }
 

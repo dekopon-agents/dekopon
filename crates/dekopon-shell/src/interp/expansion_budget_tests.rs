@@ -153,6 +153,22 @@ fn quoting_an_array_renders_into_one_buffer() {
 }
 
 #[test]
+fn glob_matches_and_edits_fit_the_expansion_budget() {
+    if ran_alone(
+        module_path!(),
+        "glob_matches_and_edits_fit_the_expansion_budget",
+    ) {
+        return;
+    }
+    let outcome = within_the_bound(&format!(
+        "{}; case $s in *x) [[ $s == x* ]] && echo \"${{s##*x}}${{s//*x/ok}}\" ;; esac",
+        doubled(18),
+    ));
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "ok");
+}
+
+#[test]
 fn stripped_values_keep_no_capacity_of_their_source() {
     if ran_alone(
         module_path!(),

@@ -33,7 +33,6 @@ pub(crate) mod fauxlack;
 pub(crate) mod github;
 mod hydration;
 pub(crate) mod limits;
-pub(crate) mod local;
 pub(crate) mod marks;
 pub(crate) mod recovery;
 pub(crate) mod slack;
@@ -114,6 +113,17 @@ impl InboundMessage {
             Some(slack::SlackTrigger::ThumbsUp(agent)) => Some(agent),
             Some(slack::SlackTrigger::Message(_)) | None => None,
         }
+    }
+
+    pub(crate) fn discord_id(&self) -> Option<u64> {
+        if self.transport_kind != ChatTransportKind::Discord {
+            return None;
+        }
+        let id = match self.message_id.resumed() {
+            Some(resumed) => resumed.origin.delivery(),
+            None => self.message_id.native_id(),
+        };
+        discord::snowflake(id?)
     }
 
     // A job's report arrives when the job ends, but a stop goes by when its work was asked for.
@@ -645,14 +655,26 @@ impl TransportEvent {
 pub(crate) enum OwnerStop {
     All,
     Through(std::time::Instant),
+    DiscordThrough { at: std::time::Instant, id: u64 },
     ExplicitThrough(std::time::Instant),
 }
 
 impl OwnerStop {
+    pub(crate) fn through_message(message: &InboundMessage) -> Self {
+        let at = message.received_at.into_std();
+        if message.tracking.missed().is_some()
+            && let Some(id) = message.discord_id()
+        {
+            Self::DiscordThrough { at, id }
+        } else {
+            Self::Through(at)
+        }
+    }
+
     pub(crate) fn includes(self, asked: std::time::Instant, followed: bool) -> bool {
         match self {
             Self::All => true,
-            Self::Through(cutoff) => asked <= cutoff,
+            Self::Through(cutoff) | Self::DiscordThrough { at: cutoff, .. } => asked <= cutoff,
             Self::ExplicitThrough(cutoff) => !followed && asked <= cutoff,
         }
     }
@@ -838,9 +860,6 @@ pub(crate) enum LivenessTarget {
         recipient: String,
         inbound_message_id: String,
     },
-    Local {
-        connection: u64,
-    },
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -902,7 +921,6 @@ pub(crate) enum AckToken {
     Slack {
         envelope_id: String,
     },
-    Local,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -943,11 +961,6 @@ pub(crate) enum ReplyTarget {
     },
     GithubTrace,
     Check,
-    Local {
-        connection: u64,
-        #[serde(skip)]
-        place: local::Place,
-    },
 }
 
 impl ReplyTarget {
@@ -960,7 +973,6 @@ impl ReplyTarget {
             Self::WhatsApp { .. } => "WhatsApp",
             Self::GithubTrace => "GitHub",
             Self::Check => "the check",
-            Self::Local { .. } => "the terminal",
         }
     }
 
@@ -971,24 +983,11 @@ impl ReplyTarget {
             Self::Discord { .. } => (limits::discord::MAX_DESCRIPTION, TextUnit::Utf16),
             Self::Telegram { .. } => (limits::telegram::MAX_MESSAGE_CHARS, TextUnit::Utf16),
             Self::WhatsApp { .. } => (limits::whatsapp::MAX_WHATSAPP_TEXT_CHARS, TextUnit::Scalar),
-            Self::Fauxlack { .. } | Self::GithubTrace | Self::Check | Self::Local { .. } => {
+            Self::Fauxlack { .. } | Self::GithubTrace | Self::Check => {
                 return bound_outbound(text);
             }
         };
         bound_outbound_to(text, max_units, unit)
-    }
-
-    pub(crate) fn owe(&self) -> Option<local::Owed> {
-        match self {
-            Self::Local { place, .. } => Some(place.owe()),
-            Self::Fauxlack { .. }
-            | Self::Slack { .. }
-            | Self::Discord { .. }
-            | Self::Telegram { .. }
-            | Self::WhatsApp { .. }
-            | Self::GithubTrace
-            | Self::Check => None,
-        }
     }
 }
 
@@ -1435,31 +1434,6 @@ pub(crate) fn asset_buffer(declared: Option<u64>, limit: usize) -> Vec<u8> {
         .unwrap_or(0)
         .min(limit);
     Vec::with_capacity(hint)
-}
-
-pub(crate) fn compact_json<T>(value: &T, suffix: &[u8]) -> Result<Vec<u8>, serde_json::Error>
-where
-    T: serde::Serialize + ?Sized,
-{
-    let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, value)?;
-    let mut buffer = Vec::with_capacity(counter.0.saturating_add(suffix.len()));
-    serde_json::to_writer(&mut buffer, value)?;
-    buffer.extend_from_slice(suffix);
-    Ok(buffer)
-}
-
-struct ByteCounter(usize);
-
-impl std::io::Write for ByteCounter {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buffer.len());
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 pub(crate) fn reserve_for_chunk(buffer: &mut Vec<u8>, chunk: usize, limit: usize) {

@@ -1009,6 +1009,9 @@ impl DiscordTransport {
             self.dropped(received, DropReason::MalformedEnvelope, None);
             return Ok(None);
         };
+        if self.driver.marks.discord_cut(channel_id, id) {
+            return Ok(None);
+        }
         let origin = Some((user_id, channel_id));
         if self.identity.user_id.as_deref() == Some(user_id) {
             self.dropped(received, DropReason::SelfAuthored, origin);
@@ -2310,10 +2313,9 @@ impl DiscordDriver {
                 .ok_or(TransportError::Response)?;
             let accepted_images = response["attachments"].as_array().is_some_and(|accepted| {
                 accepted.len() == attachments.len()
-                    && accepted.iter().zip(&attachments).all(|(value, filename)| {
-                        value["id"].as_str().is_some_and(is_snowflake)
-                            && value["filename"].as_str() == Some(filename.as_str())
-                    })
+                    && accepted
+                        .iter()
+                        .all(|value| value["id"].as_str().is_some_and(is_snowflake))
             });
             if !is_snowflake(response_id) || response_channel != channel_id || !accepted_images {
                 return Err(TransportError::Response);
@@ -2827,7 +2829,7 @@ fn is_snowflake(value: &str) -> bool {
     snowflake(value).is_some()
 }
 
-fn snowflake(value: &str) -> Option<u64> {
+pub(super) fn snowflake(value: &str) -> Option<u64> {
     value
         .parse::<u64>()
         .ok()
@@ -4184,7 +4186,9 @@ mod unit_tests {
         let button = driver.cancel_button().expect("Discord has a stop button");
 
         for ack in [
-            AckToken::Local,
+            AckToken::Slack {
+                envelope_id: "other".into(),
+            },
             AckToken::Telegram {
                 callback_query_id: "9".to_owned(),
             },

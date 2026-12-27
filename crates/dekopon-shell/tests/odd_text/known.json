@@ -1,40 +1,15 @@
 [
   {
-    "reason": "An expanded pattern loses its quoting and the shell refuses the metacharacter.",
-    "cases": [
-      {"texts": ["star", "suffix-star"], "places": ["equal", "list-pattern", "literal", "prefix", "replace", "suffix"], "status": 2, "output": "this pattern expanded to text containing `*`, and patterns are literal; build it without `*` or use `jq`\n"},
-      {"texts": ["question", "query"], "places": ["equal", "list-pattern", "literal", "prefix", "replace", "suffix"], "status": 2, "output": "this pattern expanded to text containing `?`, and patterns are literal; build it without `?` or use `jq`\n"},
-      {"texts": ["brackets", "bracket-name", "slug", "open-bracket", "negated", "escape", "json-array", "json-numbers"], "places": ["equal", "list-pattern", "literal", "prefix", "replace", "suffix"], "status": 2, "output": "this pattern expanded to text containing `[`, and patterns are literal; build it without `[` or use `jq`\n"}
-    ]
-  },
-  {
-    "reason": "tonumber reads no JSON values and silently drops the input.",
-    "cases": [
-      {"texts": ["hash", "only-newline", "empty"], "places": ["jq-number"], "status": 0, "output": ""}
-    ]
-  },
-  {
     "reason": "The JSON stream parser emits the numeric prefix before rejecting the rest.",
     "cases": [
       {"texts": ["percent"], "places": ["jq-json"], "status": 0, "output": "100\n"},
-      {"texts": ["percent"], "places": ["jq-number"], "status": 0, "output": "100\n\"invalid\"\n"},
-      {"texts": ["hex"], "places": ["jq-json"], "status": 0, "output": "0\n"},
-      {"texts": ["hex"], "places": ["jq-number"], "status": 0, "output": "0\n\"invalid\"\n"}
+      {"texts": ["hex"], "places": ["jq-json"], "status": 0, "output": "0\n"}
     ]
   },
   {
     "reason": "The shell writes DEL literally and jq escapes it.",
     "cases": [
       {"texts": ["delete"], "places": ["jq-pass"], "status": 0, "output": "\"a\u007fb\"\n"}
-    ]
-  },
-  {
-    "reason": "The built-in character class recognizes only ASCII letters.",
-    "cases": [
-      {"texts": ["accent", "cjk", "cyrillic", "sharp-s"], "places": ["grep-letter"], "status": 1, "output": ""},
-      {"texts": ["accent", "cjk", "cyrillic", "sharp-s"], "places": ["sed-letter"], "status": 0, "output": "\n"},
-      {"texts": ["accent", "cjk", "cyrillic", "sharp-s"], "places": ["awk-letter"], "status": 0, "output": ""},
-      {"texts": ["dotted-i"], "places": ["grep-letter", "sed-letter"], "status": 0, "output": "i\n"}
     ]
   },
   {
@@ -46,20 +21,10 @@
     ]
   },
   {
-    "reason": "The shell refuses an empty search pattern.",
+    "reason": "The shell preserves the written exponent where jq normalizes it.",
     "cases": [
-      {"texts": ["empty"], "places": ["replace"], "status": 2, "output": "${w/...} needs text to replace; an empty pattern matches everywhere\n"}
-    ]
-  },
-  {
-    "reason": "The shell converts JSON numbers to machine numbers and rewrites them.",
-    "cases": [
-      {"texts": ["negative-zero"], "places": ["jq-pass"], "status": 0, "output": "-0.0\n"},
-      {"texts": ["negative-zero"], "places": ["jq-json", "jq-number"], "status": 0, "output": "0\n"},
-      {"texts": ["scientific"], "places": ["jq-json", "jq-number", "jq-pass"], "status": 0, "output": "1000.0\n"},
-      {"texts": ["price"], "places": ["jq-json", "jq-number", "jq-pass"], "status": 0, "output": "1.1\n"},
-      {"texts": ["big-integer"], "places": ["jq-json", "jq-number", "jq-pass"], "status": 0, "output": "1.2345678901234568e+22\n"},
-      {"texts": ["json-numbers"], "places": ["jq-json", "jq-pass"], "status": 0, "output": "[1.0,100.0,1e+20]\n"}
+      {"texts": ["scientific"], "places": ["jq-json", "jq-number", "jq-pass"], "status": 0, "output": "1e3\n"},
+      {"texts": ["json-numbers"], "places": ["jq-json", "jq-pass"], "status": 0, "output": "[1.0,1e2,100000000000000000001]\n"}
     ]
   }
 ]

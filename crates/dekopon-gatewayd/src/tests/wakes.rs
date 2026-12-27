@@ -677,50 +677,6 @@ fn checks_recipe_waits_on_pending_fires_with_one_word_and_stops_on_errors() {
 }
 
 #[test]
-fn a_local_chats_wakes_stay_in_memory_and_cannot_repeat() {
-    let directory = temporary();
-    let store = wake_store(directory.path());
-    let place = crate::transport::local::Place::default();
-    let mut message = message("later");
-    message.reply = ReplyTarget::Local {
-        connection: 1,
-        place: place.clone(),
-    };
-    let local = Anchor::from_inbound(&message, &journal_route()).expect("an anchor");
-    let now = SystemTime::now();
-    let register = |schedule| store.register(local.clone(), "look again".into(), now, schedule);
-    assert_eq!(
-        register(Schedule::Repeat {
-            every_seconds: 3_600.try_into().unwrap(),
-            first: None,
-            probe: None,
-        }),
-        Err(WakeRefusal::JournalRequired)
-    );
-    assert_eq!(place.owed(), 0);
-    register(Schedule::Once {
-        after: Duration::from_secs(60),
-    })
-    .expect("a reminder");
-    assert!(stored_wakes(&store).is_empty());
-    assert_eq!(place.owed(), 1);
-    let fired = store
-        .take_due(now + Duration::from_secs(60))
-        .expect("readable")
-        .fired
-        .pop()
-        .expect("due");
-    let inbound = fired.fired.into_inbound();
-    fired
-        .ticket
-        .settle(crate::wake::DeliveryDisposition::Handled)
-        .expect("settled");
-    assert_eq!(place.owed(), 1);
-    drop(inbound);
-    assert_eq!(place.owed(), 0);
-}
-
-#[test]
 fn a_check_turn_cannot_anchor_a_wake() {
     let mut check = message("later");
     check.reply = ReplyTarget::Check;
@@ -2830,8 +2786,8 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
         "#,
         json!({
             "providers": [
-                dekopon_test_support::provider_fixture("cli-probe-provider.wasm"),
-                dekopon_test_support::provider_fixture("gateway-actions-provider.wasm"),
+                private_provider(directory.path(), "cli-probe-provider.wasm"),
+                private_provider(directory.path(), "gateway-actions-provider.wasm"),
             ],
             "principals": {"alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
             "capabilities": {

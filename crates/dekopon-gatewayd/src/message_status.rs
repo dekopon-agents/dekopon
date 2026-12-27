@@ -6,7 +6,7 @@ use dekopon_agent::CancelSource;
 use dekopon_concurrency::Mutex;
 use tokio::sync::oneshot;
 
-use crate::{session::MessageOutcome, transport::local::Owed};
+use crate::session::MessageOutcome;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TurnEnd {
@@ -47,7 +47,7 @@ impl TurnWatch {
 #[derive(Default)]
 struct Watchers {
     turn: Option<TurnWatch>,
-    owed: Vec<Owed>,
+    posts: Vec<Arc<()>>,
     line: Option<Arc<marks::Line>>,
     joined: Vec<Arc<marks::Line>>,
     missed: Option<marks::Missed>,
@@ -73,18 +73,10 @@ impl Tracking {
         Self(Arc::new(Mutex::new("status.watchers", watchers)))
     }
 
-    pub(crate) fn watched(turn: TurnWatch, owed: Option<Owed>) -> Self {
+    pub(crate) fn watched(turn: TurnWatch, post: Option<Arc<()>>) -> Self {
         Self::new(Watchers {
             turn: Some(turn),
-            owed: owed.into_iter().collect(),
-            ..Watchers::default()
-        })
-    }
-
-    pub(crate) fn owing(owed: Option<Owed>) -> Self {
-        Self::new(Watchers {
-            turn: None,
-            owed: owed.into_iter().collect(),
+            posts: post.into_iter().collect(),
             ..Watchers::default()
         })
     }
@@ -125,10 +117,7 @@ impl Tracking {
     }
 
     pub(crate) fn posts(&self) -> Vec<marks::Post> {
-        self.lines()
-            .iter()
-            .filter_map(|line| line.slack_post())
-            .collect()
+        self.lines().iter().map(|line| line.post()).collect()
     }
 
     pub(crate) async fn checkpoint(&self) -> Result<(), crate::store::StoreFailed> {
@@ -157,7 +146,7 @@ impl Tracking {
     pub(crate) fn absorb(&self, other: Self) {
         let incoming = std::mem::take(&mut *other.0.lock());
         let mut watchers = self.0.lock();
-        watchers.owed.extend(incoming.owed);
+        watchers.posts.extend(incoming.posts);
         watchers.joined.extend(incoming.line);
         watchers.joined.extend(incoming.joined);
         let joined = if watchers.turn.is_none() {
@@ -175,13 +164,13 @@ impl Tracking {
     pub(crate) fn finished(&self, end: impl Into<TurnEnd>) {
         self.taken();
         let end = end.into();
-        let (turn, owed) = {
+        let (turn, posts) = {
             let mut watchers = self.0.lock();
-            (watchers.turn.take(), std::mem::take(&mut watchers.owed))
+            (watchers.turn.take(), std::mem::take(&mut watchers.posts))
         };
         if let Some(turn) = turn {
             turn.end(end);
         }
-        drop(owed);
+        drop(posts);
     }
 }

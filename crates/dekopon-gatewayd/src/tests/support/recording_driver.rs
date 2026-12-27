@@ -325,7 +325,6 @@ pub(crate) fn rendered_target(target: &LivenessTarget) -> String {
             recipient,
             inbound_message_id,
         } => format!("whatsapp:{recipient}:{inbound_message_id}"),
-        LivenessTarget::Local { connection } => format!("local:{connection}"),
     }
 }
 
@@ -348,7 +347,7 @@ impl ChatDriver for RecordingDriver {
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
         match target {
-            ReplyTarget::GithubTrace | ReplyTarget::Check | ReplyTarget::Local { .. } => {
+            ReplyTarget::GithubTrace | ReplyTarget::Check => {
                 assert!(reply.footer.is_none());
             }
             ReplyTarget::Slack { .. }

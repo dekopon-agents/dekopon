@@ -177,7 +177,7 @@ fn a_followup_gets_fresh_cancellation_and_is_stopped_as_its_own_subject() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() {
-    for (seen, master_off, subject, connection) in [
+    for (seen, master_off, subject, post) in [
         (true, false, SUBJECT, Some(2)),
         (true, false, "drn:tel:number::999", Some(3)),
         (true, false, SUBJECT, None),
@@ -208,8 +208,13 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
         });
         let mut route = route(model_config());
         route.steering = Steering::Boundary;
-        if !seen {
-            let config = load(directory.path(), &document(directory.path()))
+        if !master_off {
+            let mut config = document(directory.path());
+            if seen {
+                config["routes"][0]["indicators"] =
+                    json!({"mode": "native", "reaction": {"seen": "on"}});
+            }
+            let config = load(directory.path(), &config)
                 .await
                 .expect("default gateway config resolves");
             let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning")))
@@ -220,9 +225,11 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
                 .clone();
             route.steering = Steering::Boundary;
             let defaults = &route.indicators[&ConversationKind::DirectMessage].settings;
-            assert_eq!(defaults.mode, LivenessMode::Off);
-            assert_eq!(defaults.working, WorkingReaction::Off);
-            assert_eq!(defaults.seen, SeenReaction::Off);
+            if !seen {
+                assert_eq!(defaults.mode, LivenessMode::Off);
+                assert_eq!(defaults.working, WorkingReaction::Off);
+                assert_eq!(defaults.seen, SeenReaction::Off);
+            }
         }
         if master_off {
             let indicators = route
@@ -237,7 +244,7 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
             });
         }
         let mut first = message("first");
-        first.liveness = Some(LivenessTarget::Local { connection: 1 });
+        first.liveness = Some(pretend_target(1));
         let held = tokio::spawn(run_session(
             Arc::clone(&runner),
             route.clone(),
@@ -246,7 +253,7 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
         ));
         model.wait_until_entered().await;
         let mut next = message_from(subject, "next");
-        next.liveness = connection.map(|connection| LivenessTarget::Local { connection });
+        next.liveness = post.map(pretend_target);
         run_session(
             runner,
             route,
@@ -254,10 +261,10 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
-        let expected = connection
+        let expected = post
             .filter(|_| seen && !master_off)
-            .map(|connection| DriverCall::Seen {
-                target: format!("local:{connection}"),
+            .map(|post| DriverCall::Seen {
+                target: format!("fauxlack:acme:dev:None:m{post}"),
             })
             .into_iter()
             .collect::<Vec<_>>();

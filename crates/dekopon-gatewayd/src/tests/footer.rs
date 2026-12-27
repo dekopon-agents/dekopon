@@ -166,20 +166,14 @@ async fn whatsapp_posts_the_exact_italic_footer_and_the_next_prompt_has_none() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn github_webhook_and_local_answers_carry_no_footer() {
+async fn github_and_check_webhook_answers_carry_no_footer() {
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([answer("Webhook answer."), answer("Local answer.")]);
+    let models = ModelScript::new([answer("Webhook answer."), answer("Check answer.")]);
     let runner = runner(broker, models, 4);
     let driver = Arc::new(RecordingDriver::default());
-    for target in [
-        ReplyTarget::GithubTrace,
-        ReplyTarget::Local {
-            connection: 1,
-            place: Default::default(),
-        },
-    ] {
+    for target in [ReplyTarget::GithubTrace, ReplyTarget::Check] {
         let mut incoming = message("answer");
         incoming.reply = target;
         run_session(
@@ -190,7 +184,7 @@ async fn github_webhook_and_local_answers_carry_no_footer() {
         )
         .await;
     }
-    assert_eq!(driver.replies(), ["Webhook answer.", "Local answer."]);
+    assert_eq!(driver.replies(), ["Webhook answer.", "Check answer."]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

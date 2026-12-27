@@ -37,7 +37,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  LAB_HARNESS_SHA: 5467bbd6c390517a16286dcee30c9ffb19cd2b89
+  LAB_HARNESS_SHA: b1ca949baf529eb2a2866c42f6c9979bb8d0ac72
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: always
 
@@ -109,9 +109,6 @@ jobs:
           test "$(git rev-parse HEAD)" = "$LAB_HARNESS_SHA"
           git fetch --no-tags origin "$CANDIDATE"
           test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
-          if git grep -q 'allowed_subjects:' "$CANDIDATE" -- crates/dekopon-gatewayd/src/config.rs; then
-            sed -i 's/"kind": "local",/& "allowedSubjects": [SUBJECT],/' lab/memory/lab.py
-          fi
           if git grep -Fq 'sessions.memory.path' "$CANDIDATE" -- crates/dekopon-gatewayd/src/config.rs; then
             sed -i \
               -e 's/"sessions": {"journal":/"sessions": {"memory":/' \

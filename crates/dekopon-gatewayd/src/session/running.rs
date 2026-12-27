@@ -915,10 +915,6 @@ impl Opening {
         may_follow: MayFollow,
         history: Option<History>,
     ) -> Option<Self> {
-        if message.transport_kind == ChatTransportKind::Discord && message.tracking.line().is_some()
-        {
-            return None;
-        }
         let anchor = Anchor::for_job(message, route)?;
         Some(Self {
             began_ms: journal::millis(SystemTime::now()),
@@ -941,7 +937,7 @@ impl Opening {
 
     fn has_address(&self) -> bool {
         match &self.anchor.reply {
-            ReplyTarget::Local { .. } | ReplyTarget::Check => false,
+            ReplyTarget::Check => false,
             ReplyTarget::Slack { .. }
             | ReplyTarget::Fauxlack { .. }
             | ReplyTarget::Discord { .. }

@@ -39,7 +39,6 @@ mod threads;
 mod transport;
 mod wake;
 
-pub mod chat;
 pub mod cli;
 
 use std::{
@@ -87,7 +86,6 @@ use crate::{
         AssetFetcher, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
         discord::{DiscordTransport, MessageContent},
         github::GithubTransport,
-        local::LocalTransport,
         slack::SlackTransport,
         telegram::TelegramTransport,
         whatsapp::WhatsappTransport,
@@ -272,6 +270,10 @@ async fn run_with_service(
     // Before a chat is read, so what is read finds the marks past a cut turn's own messages, and
     // before the assets are attached, which deletes every file that no saved turn names.
     let mut cut = {
+        let marks = drivers
+            .iter()
+            .filter_map(|(name, driver)| Some((name.clone(), Arc::clone(driver.catchup_marks()?))))
+            .collect();
         let (running, journal) = (Arc::clone(&running), journal.clone());
         let (follow, serving) = (follow.clone(), generation.load());
         offload(move || {
@@ -282,20 +284,12 @@ async fn run_with_service(
                 routes: &serving.routes,
                 now: SystemTime::now(),
             }
-            .recover()
+            .recover(&marks)
         })
         .await
-        .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))?
+        .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))??
     };
     cut.report();
-    for (transport, post) in &cut.posts {
-        if let Some(slack) = drivers
-            .get(transport.as_str())
-            .and_then(|driver| driver.slack())
-        {
-            slack.hold_cut(vec![post.clone()]);
-        }
-    }
 
     for transport in transports {
         readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
@@ -358,7 +352,7 @@ async fn run_with_service(
                 .map_err(|error| GatewaydError::Journal {
                     kind: match error {
                         journal::JournalError::Io { kind } => kind,
-                        journal::JournalError::Corrupt => std::io::ErrorKind::InvalidData,
+                        journal::JournalError::Corrupt(_) => std::io::ErrorKind::InvalidData,
                     },
                 })?;
         }
@@ -455,8 +449,10 @@ async fn run_with_service(
     let runner_threads = runner.shell_threads.clone();
     let live_calls = Arc::new(calls::LiveCalls::default());
     let children = Arc::new(children::Children::new(Arc::clone(&live_calls), &runner));
-    fauxlack::socket::listen(config, &mut owned_tasks).map_err(GatewaydError::Fauxlack)?;
-    let _command_sockets = chat::gateways::open_command_sockets(config);
+    fauxlack::socket::listen(config, &mut owned_tasks)
+        .await
+        .map_err(GatewaydError::Fauxlack)?;
+    let _discovery = fauxlack::gateways::announce(config.fauxlack_socket.as_deref());
     let gateway = gateway::Gateway::serving(
         runner,
         generation.clone(),
@@ -797,7 +793,7 @@ async fn open_journal(
     .map_err(|error| GatewaydError::Journal {
         kind: match error {
             journal::JournalError::Io { kind } => kind,
-            journal::JournalError::Corrupt => std::io::ErrorKind::InvalidData,
+            journal::JournalError::Corrupt(_) => std::io::ErrorKind::InvalidData,
         },
     })?;
     Ok(Some((Arc::new(journal.0), journal.1)))
@@ -1656,8 +1652,7 @@ fn prepare(config: &ResolvedConfig, routes: &RoutingTable) -> Result<Prepared, G
             | TransportConfig::CheckWebhook { .. }
             | TransportConfig::SlackSocketMode { .. }
             | TransportConfig::DiscordGateway { .. }
-            | TransportConfig::TelegramLongPoll { .. }
-            | TransportConfig::Local { .. } => None,
+            | TransportConfig::TelegramLongPoll { .. } => None,
         })
         .collect::<std::collections::HashSet<_>>();
     let mut github_mounts = HashMap::new();
@@ -1709,10 +1704,6 @@ pub(crate) struct Prepared {
     generation: gateway::CurrentGeneration,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one constructor arm per transport kind"
-)]
 fn build_transport(
     spec: &TransportConfig,
     config: &ResolvedConfig,
@@ -1863,17 +1854,6 @@ fn build_transport(
             transport::read_credential(bot_token_env)?,
             surface(liveness),
         )?),
-        TransportConfig::Local {
-            name,
-            socket_path,
-            allowed_subjects,
-            liveness,
-        } => Box::new(LocalTransport::new(
-            name.clone(),
-            socket_path.clone(),
-            allowed_subjects.clone(),
-            surface(liveness),
-        )),
     })
 }
 

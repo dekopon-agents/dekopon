@@ -287,9 +287,8 @@ async fn yaml_mapping_key_order_does_not_publish_a_new_gateway_generation() {
     };
     use dekopon_test_support::BrokerFixture;
 
-    let root = temporary();
+    let root = catalog_root();
     let catalog = root.path().join("dekopon.yaml");
-    fs::write(&catalog, catalog_text(true, Some("reasoning"))).unwrap();
     let mut document = document(root.path());
     document["broker"]["serverUid"] = json!(crate::current_uid());
     let path = root.path().join("gateway.yaml");
@@ -468,7 +467,7 @@ async fn each_daemon_applies_its_own_half_while_the_other_refuses_a_bad_edit() {
         broker_root.path(),
         prompt,
         json!({
-            "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm")],
+            "providers": [private_provider(broker_root.path(), "cli-probe-provider.wasm")],
             "principals": {"alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
             "capabilities": {"cli-probe": {"constraints": {"timeoutMs": 30_000},
                 "capabilities": {"cli-probe.upper": {}}}}

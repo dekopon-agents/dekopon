@@ -222,17 +222,15 @@ pub(crate) fn suggest_improvement() -> AssistantTurn {
 
 pub(crate) fn mounted_skill(root: &Path, name: &str) -> dekopon_config::Skill {
     let directory = root.join(name);
-    fs::create_dir_all(directory.join("references")).expect("skill directory");
-    fs::write(
+    create_source_dir(directory.join("references"));
+    write_source(
         directory.join("SKILL.md"),
         format!(
             "---\nname: {name}\ndescription: Counts things carefully.\n---\n\
              # Counting\n\nAlways count twice.\n"
         ),
-    )
-    .expect("skill file writes");
-    fs::write(directory.join("references/table.md"), "one two three\n")
-        .expect("skill resource writes");
+    );
+    write_source(directory.join("references/table.md"), "one two three\n");
     dekopon_config::load_skill(&directory).expect("skill loads")
 }
 

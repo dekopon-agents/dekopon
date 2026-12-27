@@ -182,7 +182,7 @@ impl Room {
 
     fn say(&self, inbound: InboundMessage) {
         self.people
-            .try_send(Ok(inbound))
+            .try_send(Ok(TransportEvent::Message(Box::new(inbound))))
             .expect("the connection is open");
     }
 

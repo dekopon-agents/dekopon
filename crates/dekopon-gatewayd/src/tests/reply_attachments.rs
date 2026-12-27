@@ -1,4 +1,5 @@
 use super::*;
+use dekopon_broker_protocol::AssetSend;
 use dekopon_process::CancelSignal;
 use dekopon_test_support::CaptureLayer;
 
@@ -22,7 +23,7 @@ fn queued_response_of(ids: Vec<u64>) -> (ResponseEnvelope, Vec<std::os::fd::Owne
         record_success(),
         Vec::new(),
         Vec::new(),
-        ids,
+        ids.into_iter().map(AssetSend::Unnamed).collect(),
     ))
 }
 
@@ -178,6 +179,212 @@ fn shared_answer(share: &Value) -> Value {
 
 fn ids(range: impl IntoIterator<Item = u64>) -> Vec<String> {
     range.into_iter().map(|id| id.to_string()).collect()
+}
+
+const DELIVERY_NAMES: [&str; 3] = ["days.txt", "asset-2.txt", "chart.txt"];
+
+async fn send_named_files(
+    inbound: InboundMessage,
+    driver: Arc<dyn ChatDriver>,
+    post: Option<&str>,
+) {
+    let directory = temporary();
+    let mut replies = vec![
+        plain_response(post_listing()),
+        plain_response(upper_proposal("days")),
+        asset_response(b"Monday", "text/plain"),
+        plain_response(upper_proposal("more")),
+        asset_response(b"Tuesday", "text/plain"),
+        plain_response(upper_proposal("chart")),
+        asset_response(b"<svg/>", "image/svg+xml"),
+        plain_response(upper_proposal("send")),
+        plain_response(ResponseEnvelope::invocation(
+            record_success(),
+            vec![],
+            vec![],
+            vec![
+                AssetSend::Named {
+                    id: 1,
+                    name: "days.txt".to_owned().try_into().unwrap(),
+                },
+                AssetSend::Unnamed(2),
+                AssetSend::Named {
+                    id: 3,
+                    name: "chart.txt".to_owned().try_into().unwrap(),
+                },
+            ],
+        )),
+    ];
+    let mut send = "probe upper --text send".to_owned();
+    if let Some(text) = post {
+        send.push_str(&format!("; chat slack message post {text}"));
+        replies.push(plain_response(post_proposal(text)));
+        replies.push(queued_response_of(vec![]));
+    }
+    let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+    let model = ModelScript::new([
+        script_call("probe upper --text days; probe upper --text more; probe upper --text chart"),
+        script_call(&send),
+        answer("Done."),
+    ]);
+    run_session(
+        runner(broker, model, 4),
+        route(model_config()),
+        inbound,
+        driver,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_uses_each_send_name_for_upload_and_title_on_posts_and_final_replies() {
+    for post in [None, Some("Files")] {
+        let service = SlackStandIn::start(None);
+        send_named_files(slack_inbound(), slack(&service.mock.base).driver(), post).await;
+        assert_eq!(
+            service.calls_to("/api/files.getUploadURLExternal"),
+            [
+                "filename=days.txt&length=6",
+                "filename=asset-2.txt&length=7",
+                "filename=chart.txt&length=6",
+            ]
+        );
+        assert_eq!(service.calls_to("/upload"), ["Monday", "Tuesday", "<svg/>"]);
+        let shares = service.completions();
+        assert_eq!(shares.len(), 1);
+        match post {
+            Some(text) => assert_eq!(shares[0]["initial_comment"], text),
+            None => assert_eq!(shared_answer(&shares[0]), "Done."),
+        }
+        let files = shares[0]["files"].as_array().unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file["title"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            DELIVERY_NAMES
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discord_uses_each_send_name_in_the_payload_and_multipart_upload() {
+    let (capture, _guard) = capture_spans();
+    let http = spawn_http_mock(|_, _| {
+        json!({
+            "id": "444444444444444444",
+            "channel_id": DISCORD_CHANNEL,
+            "attachments": DELIVERY_NAMES.map(|name| json!({"id": "555555555555555555", "filename": name})),
+        })
+    });
+    let mut inbound = message("Send files");
+    inbound.reply = ReplyTarget::Discord {
+        channel_id: DISCORD_CHANNEL.to_owned(),
+        reply_to: None,
+    };
+    send_named_files(inbound, discord(&http.base).driver(), None).await;
+    let calls = http.calls();
+    let uploads: Vec<_> = calls
+        .iter()
+        .filter(|(_, body)| body.contains("name=\"files["))
+        .collect();
+    let [(_, body)] = uploads.as_slice() else {
+        panic!("expected one Discord upload: {calls:?}")
+    };
+    let mut payload =
+        serde_json::Deserializer::from_str(&body[body.find('{').unwrap()..]).into_iter::<Value>();
+    let payload = payload.next().unwrap().unwrap();
+    assert_eq!(
+        payload["attachments"].as_array().unwrap().len(),
+        DELIVERY_NAMES.len()
+    );
+    for (index, name) in DELIVERY_NAMES.iter().enumerate() {
+        assert_eq!(payload["attachments"][index]["filename"], *name);
+        assert!(
+            body.contains(&format!("name=\"files[{index}]\"; filename=\"{name}\"")),
+            "{body}"
+        );
+    }
+    assert!(body.contains("image/svg+xml"));
+    assert_eq!(dispatched(&capture, "true"), ids(1..=3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discord_delivers_the_whole_answer_when_it_rewrites_a_filename() {
+    let (capture, _guard) = capture_spans();
+    let http = spawn_http_mock(|_, body| {
+        if body.contains("name=\"files[0]\"") {
+            json!({
+                "id": "444444444444444444",
+                "channel_id": DISCORD_CHANNEL,
+                "attachments": [{"id": "555555555555555555", "filename": "June_notes.txt"}],
+            })
+        } else {
+            json!({"id": "444444444444444445", "channel_id": DISCORD_CHANNEL})
+        }
+    });
+    let directory = temporary();
+    let (broker, _) = stub_broker_assets(
+        directory.path(),
+        vec![
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("create")),
+            asset_response(b"notes", "text/plain"),
+            plain_response(upper_proposal("send")),
+            plain_response(ResponseEnvelope::invocation(
+                record_success(),
+                vec![],
+                vec![],
+                vec![AssetSend::Named {
+                    id: 1,
+                    name: "June notes.txt".to_owned().try_into().unwrap(),
+                }],
+            )),
+        ],
+    )
+    .await;
+    let report = format!("{}End.", "notes ".repeat(800));
+    let model = ModelScript::new([
+        script_call("probe upper --text create"),
+        script_call("probe upper --text send"),
+        answer(&report),
+    ]);
+    let mut inbound = message("Send notes");
+    inbound.reply = ReplyTarget::Discord {
+        channel_id: DISCORD_CHANNEL.to_owned(),
+        reply_to: None,
+    };
+    run_session(
+        runner(broker, model, 4),
+        route(model_config()),
+        inbound,
+        discord(&http.base).driver(),
+    )
+    .await;
+
+    let calls = http.calls();
+    let posts: Vec<_> = calls
+        .iter()
+        .filter(|(path, _)| path.ends_with("/messages"))
+        .collect();
+    assert_eq!(posts.len(), 2);
+    assert!(
+        posts[0]
+            .1
+            .contains("name=\"files[0]\"; filename=\"June notes.txt\"")
+    );
+    assert!(!posts[1].1.contains("name=\"files["));
+    let text: String = posts
+        .iter()
+        .filter_map(|(_, body)| answer_text(body))
+        .collect();
+    assert_eq!(text, report);
+    assert_eq!(dispatched(&capture, "true"), ids([1]));
+    let delivered = capture.events_where(
+        "dekopon_gatewayd::audit",
+        &[("audit.event", "reply.delivered"), ("outcome", "answered")],
+    );
+    assert_eq!(delivered.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -574,7 +781,7 @@ async fn a_send_the_broker_denies_is_never_queued() {
         record_result(InvocationOutcome::Denied, Some("asset.send is not granted")),
         Vec::new(),
         Vec::new(),
-        vec![1],
+        vec![AssetSend::Unnamed(1)],
     )));
     let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
     let models = five_image_models(Some("No kittens."));
@@ -1598,7 +1805,7 @@ async fn each_chat_driver_declares_its_attachments_per_reply() {
     use dekopon_agent::attachment::{AttachmentLimit, Holding};
     let endpoint = "http://127.0.0.1:9";
     let one_at_a_time = |count| AttachmentLimit::new(count, Holding::OneAtATime);
-    let cases: [(&str, Arc<dyn ChatDriver>, AttachmentLimit); 5] = [
+    let cases: [(&str, Arc<dyn ChatDriver>, AttachmentLimit); 4] = [
         ("slack", slack(endpoint).driver(), one_at_a_time(10)),
         (
             "discord",
@@ -1618,98 +1825,10 @@ async fn each_chat_driver_declares_its_attachments_per_reply() {
             .driver(),
             one_at_a_time(4),
         ),
-        (
-            "local",
-            crate::transport::local::LocalTransport::new(
-                "dev".to_owned(),
-                temporary().path().join("dev.sock"),
-                [subject()].into(),
-                LivenessSettings::default(),
-            )
-            .driver(),
-            AttachmentLimit::new(10, HELD_REPLY),
-        ),
     ];
     for (name, driver, limit) in cases {
         assert_eq!(driver.attachments_per_reply(), limit, "{name}");
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_terminal_saves_the_file_an_agent_sends_whole() {
-    let (code, files, png) = plot_in_a_terminal(false).await;
-    assert_eq!(code, 0);
-    assert_eq!(files.len(), 1);
-    assert!(files[0] == png, "the file arrived whole");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_file_the_terminal_cannot_save_fails_the_command() {
-    let (code, files, _) = plot_in_a_terminal(true).await;
-    assert_eq!(code, 1);
-    assert!(files.is_empty());
-}
-
-async fn plot_in_a_terminal(read_only: bool) -> (u8, Vec<Vec<u8>>, Vec<u8>) {
-    let directory = temporary();
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    png.extend((0..300_000_u32).map(|byte| byte as u8));
-    let (broker, _) = stub_broker_assets(
-        directory.path(),
-        vec![
-            plain_response(probe_listing()),
-            plain_response(upper_proposal("plot")),
-            asset_response(&png, "image/png"),
-            plain_response(upper_proposal("send")),
-            queued_response_of(vec![1]),
-        ],
-    )
-    .await;
-    let model = ModelScript::new([
-        script_call("probe upper --text plot"),
-        script_call("probe upper --text send"),
-        answer("Here it is."),
-    ]);
-    let socket = directory.path().join("dev.sock");
-    let mut transport = crate::transport::local::LocalTransport::new(
-        "dev".to_owned(),
-        socket.clone(),
-        [subject()].into(),
-        LivenessSettings::default(),
-    );
-    transport.connect().await.unwrap();
-    let saved = directory.path().join("out");
-    let args = crate::cli::ChatArgs {
-        subject: Some(subject()),
-        conversation: "review".to_owned(),
-        files: Vec::new(),
-        out: Some(saved.clone()),
-        json: false,
-        listen: false,
-        stop: false,
-        pipe: false,
-        socket: Some(socket),
-        message: Some("plot it".to_owned()),
-    };
-    let chat = tokio::spawn(async move { crate::chat::run(&args).await });
-    let inbound = next_message(&mut transport).await;
-    if read_only {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o500)).unwrap();
-    }
-    run_session(
-        runner(broker, model, 4),
-        route(model_config()),
-        inbound,
-        transport.driver(),
-    )
-    .await;
-    let code = chat.await.unwrap();
-    let files: Vec<_> = std::fs::read_dir(saved)
-        .unwrap()
-        .map(|file| std::fs::read(file.unwrap().path()).unwrap())
-        .collect();
-    (code, files, png)
 }
 
 fn receipts(tool: &str) -> Vec<Value> {
@@ -1730,7 +1849,7 @@ fn message_proposal(verb: &str, input: &Value) -> ResponseEnvelope {
     invoked(&format!("chat.slack.message.{verb}"), input.clone())
 }
 
-async fn act(
+pub(super) async fn act(
     driver: &Arc<dyn ChatDriver>,
     inbound: InboundMessage,
     calls: &[(&str, Value)],

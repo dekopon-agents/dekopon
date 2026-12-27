@@ -521,14 +521,6 @@ pub enum TransportConfig {
         #[serde(default)]
         endpoint: Option<String>,
     },
-    Local {
-        name: String,
-        socket_path: PathBuf,
-        #[serde(default, deserialize_with = "null_as_default")]
-        allowed_subjects: BTreeSet<Subject>,
-        #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
-        liveness: LivenessConfig,
-    },
 }
 
 const fn default_check_limit_ms() -> u32 {
@@ -566,8 +558,7 @@ impl TransportConfig {
             | Self::WhatsappCloudApi { name, .. }
             | Self::GithubWebhook { name, .. }
             | Self::CheckWebhook { name, .. }
-            | Self::TelegramLongPoll { name, .. }
-            | Self::Local { name, .. } => name,
+            | Self::TelegramLongPoll { name, .. } => name,
         }
     }
 
@@ -581,7 +572,6 @@ impl TransportConfig {
             Self::GithubWebhook { .. } => ChatTransportKind::Github,
             Self::CheckWebhook { .. } => ChatTransportKind::Local,
             Self::TelegramLongPoll { .. } => ChatTransportKind::Telegram,
-            Self::Local { .. } => ChatTransportKind::Local,
         }
     }
 
@@ -595,20 +585,6 @@ impl TransportConfig {
             Self::GithubWebhook { .. } => "githubWebhook",
             Self::CheckWebhook { .. } => "checkWebhook",
             Self::TelegramLongPoll { .. } => "telegramLongPoll",
-            Self::Local { .. } => "local",
-        }
-    }
-
-    pub(crate) fn local_socket(&self) -> Option<&Path> {
-        match self {
-            Self::Local { socket_path, .. } => Some(socket_path),
-            Self::Fauxlack { .. }
-            | Self::SlackSocketMode { .. }
-            | Self::DiscordGateway { .. }
-            | Self::TelegramLongPoll { .. }
-            | Self::WhatsappCloudApi { .. }
-            | Self::GithubWebhook { .. }
-            | Self::CheckWebhook { .. } => None,
         }
     }
 
@@ -666,12 +642,6 @@ impl TransportConfig {
                 liveness: _,
                 endpoint: _,
             } => vec![bot_token_env],
-            Self::Local {
-                name: _,
-                socket_path: _,
-                allowed_subjects: _,
-                liveness: _,
-            } => Vec::new(),
         }
     }
 
@@ -681,8 +651,7 @@ impl TransportConfig {
             | Self::SlackSocketMode { liveness, .. }
             | Self::DiscordGateway { liveness, .. }
             | Self::TelegramLongPoll { liveness, .. }
-            | Self::WhatsappCloudApi { liveness, .. }
-            | Self::Local { liveness, .. } => Some(liveness),
+            | Self::WhatsappCloudApi { liveness, .. } => Some(liveness),
             Self::GithubWebhook { .. } | Self::CheckWebhook { .. } => None,
         }
     }
@@ -695,10 +664,7 @@ impl TransportConfig {
             Self::WhatsappCloudApi { graph_endpoint, .. } => {
                 Some((graph_endpoint, WHATSAPP_GRAPH_ENDPOINT))
             }
-            Self::Fauxlack { .. }
-            | Self::GithubWebhook { .. }
-            | Self::CheckWebhook { .. }
-            | Self::Local { .. } => None,
+            Self::Fauxlack { .. } | Self::GithubWebhook { .. } | Self::CheckWebhook { .. } => None,
         }
     }
 }
@@ -2558,9 +2524,6 @@ fn resolve_with_service(
                         .push(ConfigProblem::InvalidWhatsappGraphVersion { name: name.clone() });
                 }
             }
-            TransportConfig::Local { socket_path, .. } => {
-                *socket_path = resolve_path(std::mem::take(socket_path));
-            }
             TransportConfig::Fauxlack { .. }
             | TransportConfig::SlackSocketMode { .. }
             | TransportConfig::DiscordGateway { .. }
@@ -4057,6 +4020,7 @@ mod tests {
         ProgressSurface, SeenReaction, resolve,
     };
     use crate::progress::{DEFAULT_KEEP_ALIVE_MAX, KeepAlive};
+    use crate::tests::{create_source_dir, write_source};
 
     const PREAMBLE: &str = "apiVersion: dekopon.dev/gatewayd/v1alpha1\n\
          catalogPath: dekopon.yaml\n\
@@ -4177,7 +4141,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("gateway.yaml");
         let directory = root.path().join("fragments");
-        std::fs::create_dir(&directory).unwrap();
+        create_source_dir(&directory);
         let absent = root.path().join("missing.pem");
         for path in [config, directory] {
             let file = if path.is_dir() {
@@ -4189,11 +4153,10 @@ mod tests {
                 (absent.as_path(), true),
                 (std::path::Path::new("relative.pem"), false),
             ] {
-                std::fs::write(
+                write_source(
                     &file,
                     format!("{PREAMBLE}{TAIL}extraCABundles: [{}]\n", bundle.display()),
-                )
-                .unwrap();
+                );
                 let (resolved, errors) =
                     super::load_reporting(&path, crate::current_uid(), LoadMode::Check).await;
                 if accepted {
@@ -4223,9 +4186,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("gateway.yaml");
         let directory = root.path().join("fragments");
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::write(&file, document).unwrap();
-        std::fs::write(directory.join("gateway.yaml"), document).unwrap();
+        create_source_dir(&directory);
+        write_source(&file, document);
+        write_source(directory.join("gateway.yaml"), document);
         [
             super::load_reporting(&file, crate::current_uid(), LoadMode::Check).await,
             super::load_reporting(&directory, crate::current_uid(), LoadMode::Check).await,
@@ -4926,8 +4889,9 @@ routes:
         };
         const TRANSPORTS: &str = "transports:
   - name: dev
-    kind: local
-    socketPath: dev.sock
+    kind: fauxlack
+    server: acme
+    bot: udekopon
   - name: slack
     kind: slackSocketMode
     appTokenEnv: SLACK_APP
@@ -4961,7 +4925,7 @@ routes:
         assert!(matches!(
             config.transports.as_slice(),
             [
-                TransportConfig::Local { socket_path, .. },
+                TransportConfig::Fauxlack { .. },
                 TransportConfig::SlackSocketMode { endpoint: Some(slack), .. },
                 TransportConfig::DiscordGateway {
                     endpoint: Some(discord),
@@ -4972,8 +4936,7 @@ routes:
                 TransportConfig::TelegramLongPoll { endpoint: Some(telegram), .. },
                 TransportConfig::WhatsappCloudApi { graph_endpoint: Some(graph), .. },
                 TransportConfig::GithubWebhook { .. },
-            ] if socket_path == std::path::Path::new("/tmp/dev.sock")
-                && slack == SLACK_ENDPOINT
+            ] if slack == SLACK_ENDPOINT
                 && discord == DISCORD_ENDPOINT
                 && telegram == TELEGRAM_ENDPOINT
                 && graph == WHATSAPP_GRAPH_ENDPOINT

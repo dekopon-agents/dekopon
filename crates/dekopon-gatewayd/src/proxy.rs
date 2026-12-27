@@ -758,12 +758,11 @@ pub(crate) mod tests {
             "[directMessage]}, agent: gylmar, model: glm-flash}",
         );
         let path = directory.join("gatewayd.yaml");
-        std::fs::write(&path, config).unwrap();
-        std::fs::write(
+        crate::tests::write_source(&path, config);
+        crate::tests::write_source(
             directory.join("dekopon.yaml"),
             crate::tests::catalog_text(true, None).replace("reviewer", "gylmar"),
-        )
-        .unwrap();
+        );
         let report = crate::check(&path, None, None).await;
         assert!(report.problems.is_empty(), "{:?}", report.problems);
         let deprecated = report

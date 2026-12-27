@@ -1385,7 +1385,7 @@ async fn a_non_invoke_frame_with_descriptors_is_refused_without_a_broker_decisio
 #[expect(clippy::too_many_lines, reason = "one long test scenario")]
 async fn successful_asset_descriptors_and_send_effects_cross_the_real_server_with_ordinary_audit() {
     dekopon_broker_host::enable_test_component_memoization();
-    use dekopon_broker_protocol::{AssetEncoding, AssetRow, InvokeAssets};
+    use dekopon_broker_protocol::{AssetEncoding, AssetRow, AssetSend, InvokeAssets};
     use dekopon_capability::AssetConstraints;
     use dekopon_http_host::asset::AssetDirectory;
     use std::os::unix::fs::FileExt as _;
@@ -1503,6 +1503,7 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
                     dekopon_broker_protocol::Arg::Asset(
                         dekopon_broker_protocol::AssetIndex::try_from(0).unwrap(),
                     ),
+                    dekopon_broker_protocol::Arg::Text("days.txt".to_owned()),
                 ],
             },
             InvokeAssets {
@@ -1525,7 +1526,7 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
         .unwrap();
     let dekopon_broker_protocol::RunOutcome::Invoked {
         result,
-        sent: sent_ids,
+        sent: sends,
         ..
     } = sent.outcome
     else {
@@ -1533,7 +1534,13 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
     };
     assert_eq!(result.outcome, InvocationOutcome::Succeeded);
     assert!(!sent_stdout.join().unwrap().is_empty());
-    assert_eq!(sent_ids, vec![1]);
+    assert_eq!(
+        sends,
+        [AssetSend::Named {
+            id: 1,
+            name: "days.txt".to_owned().try_into().unwrap()
+        }]
+    );
     assert!(sent.descriptors.is_empty());
     let records = audit_records(("authorized.by", "broker-asset-descriptors"));
     assert_eq!(records.len(), 4);

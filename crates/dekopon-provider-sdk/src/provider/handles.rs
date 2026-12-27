@@ -462,6 +462,13 @@ impl Assets {
     pub fn send(&self, handle: &crate::asset::Handle) -> Result<(), crate::asset::AssetError> {
         crate::asset::send(handle)
     }
+    pub fn send_as(
+        &self,
+        handle: &crate::asset::Handle,
+        name: &str,
+    ) -> Result<(), crate::asset::AssetError> {
+        crate::asset::send_as(handle, name)
+    }
 }
 impl sealed::Needs for Assets {
     fn grant() -> Result<Self, SdkFailure> {
