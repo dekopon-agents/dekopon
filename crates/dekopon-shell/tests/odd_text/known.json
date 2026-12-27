@@ -8,18 +8,10 @@
     ]
   },
   {
-    "reason": "tonumber reads no JSON values and silently drops the input.",
-    "cases": [
-      {"texts": ["hash", "only-newline", "empty"], "places": ["jq-number"], "status": 0, "output": ""}
-    ]
-  },
-  {
     "reason": "The JSON stream parser emits the numeric prefix before rejecting the rest.",
     "cases": [
       {"texts": ["percent"], "places": ["jq-json"], "status": 0, "output": "100\n"},
-      {"texts": ["percent"], "places": ["jq-number"], "status": 0, "output": "100\n\"invalid\"\n"},
-      {"texts": ["hex"], "places": ["jq-json"], "status": 0, "output": "0\n"},
-      {"texts": ["hex"], "places": ["jq-number"], "status": 0, "output": "0\n\"invalid\"\n"}
+      {"texts": ["hex"], "places": ["jq-json"], "status": 0, "output": "0\n"}
     ]
   },
   {
@@ -52,14 +44,10 @@
     ]
   },
   {
-    "reason": "The shell converts JSON numbers to machine numbers and rewrites them.",
+    "reason": "The shell preserves the written exponent where jq normalizes it.",
     "cases": [
-      {"texts": ["negative-zero"], "places": ["jq-pass"], "status": 0, "output": "-0.0\n"},
-      {"texts": ["negative-zero"], "places": ["jq-json", "jq-number"], "status": 0, "output": "0\n"},
-      {"texts": ["scientific"], "places": ["jq-json", "jq-number", "jq-pass"], "status": 0, "output": "1000.0\n"},
-      {"texts": ["price"], "places": ["jq-json", "jq-number", "jq-pass"], "status": 0, "output": "1.1\n"},
-      {"texts": ["big-integer"], "places": ["jq-json", "jq-number", "jq-pass"], "status": 0, "output": "1.2345678901234568e+22\n"},
-      {"texts": ["json-numbers"], "places": ["jq-json", "jq-pass"], "status": 0, "output": "[1.0,100.0,1e+20]\n"}
+      {"texts": ["scientific"], "places": ["jq-json", "jq-number", "jq-pass"], "status": 0, "output": "1e3\n"},
+      {"texts": ["json-numbers"], "places": ["jq-json", "jq-pass"], "status": 0, "output": "[1.0,1e2,100000000000000000001]\n"}
     ]
   }
 ]

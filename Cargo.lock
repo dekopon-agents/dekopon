@@ -1859,6 +1859,7 @@ dependencies = [
  "dekopon-process",
  "dekopon-test-support",
  "getrandom 0.4.4",
+ "hifijson",
  "humantime",
  "indexmap 2.15.0",
  "jaq-core",
@@ -2838,7 +2839,6 @@ dependencies = [
  "num-traits",
  "ryu",
  "self_cell",
- "serde_core",
 ]
 
 [[package]]
