@@ -101,8 +101,23 @@ pub(crate) struct AssetRow {
     pub mime: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "stored_source",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub source: Option<AssetSourceRef>,
+}
+
+fn stored_source<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AssetSourceRef>, D::Error> {
+    let source = serde_value::Value::deserialize(deserializer)?;
+    match source.deserialize_into::<Option<AssetSourceRef>>() {
+        Ok(source) => Ok(source),
+        Err(serde_value::DeserializerError::UnknownVariant(kind, _)) if kind == "local" => Ok(None),
+        Err(error) => Err(error.into_error()),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

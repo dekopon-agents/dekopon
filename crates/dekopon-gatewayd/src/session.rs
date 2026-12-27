@@ -5239,8 +5239,7 @@ async fn session_turn(
             | ReplyTarget::Telegram { .. }
             | ReplyTarget::WhatsApp { .. }
             | ReplyTarget::GithubTrace
-            | ReplyTarget::Check
-            | ReplyTarget::Local { .. } => AnswerPlace::Progress,
+            | ReplyTarget::Check => AnswerPlace::Progress,
         },
         sign,
         turn: Arc::clone(&turn),
@@ -6506,7 +6505,7 @@ async fn session_turn(
                 | ReplyTarget::Discord { .. }
                 | ReplyTarget::Telegram { .. }
                 | ReplyTarget::WhatsApp { .. } => sink.take_footer(),
-                ReplyTarget::GithubTrace | ReplyTarget::Check | ReplyTarget::Local { .. } => None,
+                ReplyTarget::GithubTrace | ReplyTarget::Check => None,
             };
             let terminal = match question {
                 Some(participants::Asked { question, joined }) => {

@@ -256,10 +256,7 @@ impl Anchor {
             reply: message.reply.clone(),
             agent: route.agent.clone(),
             scheduled_in: current_trace_parent(),
-            // A local connection is gone after a restart, and so is what it was owed.
-            durability: if route.stores_memory()
-                && !matches!(message.reply, ReplyTarget::Local { .. })
-            {
+            durability: if route.stores_memory() {
                 Durability::Durable
             } else {
                 Durability::Memory
@@ -474,12 +471,8 @@ impl Anchor {
             receive_span: span,
             received_at: tokio::time::Instant::now(),
             arrival: None,
-            tracking: Tracking::owing(self.owe()),
+            tracking: Tracking::default(),
         }
-    }
-
-    pub(crate) fn owe(&self) -> Option<crate::transport::local::Owed> {
-        self.reply.owe()
     }
 
     fn probe_leg(

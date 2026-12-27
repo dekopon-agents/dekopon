@@ -26,7 +26,7 @@ impl Refill {
             | AssetSourceRef::Discord { .. }
             | AssetSourceRef::Telegram { .. }
             | AssetSourceRef::WhatsApp { .. } => Self::Platform,
-            AssetSourceRef::Generated { .. } | AssetSourceRef::Local { .. } => Self::None,
+            AssetSourceRef::Generated { .. } => Self::None,
         }
     }
 }

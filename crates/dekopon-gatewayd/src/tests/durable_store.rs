@@ -1795,11 +1795,8 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();
-    let mut local = job(&anchor(), 31, crate::store::millis(now));
-    local.anchor.reply = ReplyTarget::Local {
-        connection: 0,
-        place: Default::default(),
-    };
+    let mut check = job(&anchor(), 31, crate::store::millis(now));
+    check.anchor.reply = ReplyTarget::Check;
     let key = anchor().key();
     let other = anchor_in("d0456abc");
     let other_key = other.key();
@@ -1807,7 +1804,7 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
         let acquired = acquire(&path);
         acquired
             .store
-            .commit(vec![(key.clone(), Change::JobStarted(local))])
+            .commit(vec![(key.clone(), Change::JobStarted(check))])
             .unwrap();
         let (store, _replay) = restored(&acquired, now);
         once(&store, other, "replayed", now);

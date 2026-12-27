@@ -1190,6 +1190,67 @@ fn only_relaxed_replay_keeps_another_grants_transcript_and_files() {
 }
 
 #[test]
+fn boot_keeps_both_turns_when_a_retired_upload_is_in_the_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    let source = AssetSourceRef::Telegram {
+        file_id: "upload".into(),
+    };
+    let inventory = [PendingAsset {
+        name: "notes.txt".into(),
+        mime: "text/plain".into(),
+        size: Some(12),
+        source: Some(source.clone()),
+    }
+    .registered(1, now)];
+    for (user, arrivals) in [("upload", vec![vec![1]]), ("later", vec![])] {
+        journal
+            .append(
+                STEM,
+                &Entry {
+                    at: now,
+                    grant: &grant(),
+                    captured: &captured(user, Some("answer")),
+                    room_message: None,
+                    plan: None,
+                    attachments: Default::default(),
+                    arrivals: &arrivals,
+                    inventory: &inventory,
+                    next_asset_id: 2,
+                },
+            )
+            .unwrap()
+            .unwrap();
+    }
+    let path = journal.path(STEM);
+    drop(journal);
+    let data = fs::read_to_string(&path).unwrap();
+    let marker = serde_json::to_string(&source).unwrap();
+    assert_eq!(data.matches(&marker).count(), 2);
+    fs::write(&path, data.replace(&marker, r#"{"kind":"local"}"#)).unwrap();
+
+    let (journal, boot) = Journal::boot(
+        dir.path(),
+        Limits::of_age(RETENTION),
+        RETENTION,
+        NonZeroUsize::MIN,
+        now,
+    )
+    .unwrap();
+    assert_eq!(boot.reset, 0);
+    assert_eq!(users(&path), ["upload", "later"]);
+    let recalled = journal
+        .recall(STEM, &Audience::Grant(grant()), window(), now)
+        .unwrap();
+    assert_eq!(recalled.snapshot.unwrap().records.len(), 2);
+    assert_eq!(recalled.assets.len(), 1);
+    assert_eq!(recalled.assets[0].name, "notes.txt");
+    assert_eq!(recalled.assets[0].source, None);
+    assert_eq!(recalled.next_asset_id, 2);
+}
+
+#[test]
 fn a_source_less_row_survives_two_append_reopen_cycles() {
     let key = ConversationKey::private(
         &"reviewer".parse().unwrap(),

@@ -9,7 +9,7 @@ const TYPING: Duration = Duration::from_secs(5);
 
 fn sent(conversation: &str, text: &str) -> InboundMessage {
     let mut inbound = message_in(conversation, text);
-    inbound.liveness = Some(LivenessTarget::Local { connection: 1 });
+    inbound.liveness = Some(pretend_target(1));
     inbound
 }
 
@@ -917,7 +917,7 @@ fn shared_history(threads: [&str; 2]) -> (crate::routes::BoundRoute, [InboundMes
     let inbound = threads.map(|thread| {
         let mut inbound = group_turn("u1", thread);
         inbound.assets.clear();
-        inbound.liveness = Some(LivenessTarget::Local { connection: 1 });
+        inbound.liveness = Some(pretend_target(1));
         inbound
     });
     (route, inbound)
@@ -1076,7 +1076,7 @@ async fn a_sign_on_a_message_its_sender_stopped_comes_down_when_another_sender_i
     until("the sign is up", || posts(&driver).len() == 1).await;
     let mut other = sent("second", "two");
     other.subject = message_from(OTHER, "").subject;
-    other.liveness = Some(LivenessTarget::Local { connection: 2 });
+    other.liveness = Some(pretend_target(2));
     finished(start(&runner, &route, other, &driver)).await;
     let mut request = cancel(SUBJECT, CancelVia::StopReply);
     request.place = crate::transport::StopPlace::Conversation(sent("second", "").conversation);
@@ -1091,7 +1091,10 @@ async fn a_sign_on_a_message_its_sender_stopped_comes_down_when_another_sender_i
     }
     assert_eq!(
         reacted,
-        BTreeMap::from([("local:1".to_owned(), false), ("local:2".to_owned(), false)])
+        BTreeMap::from([
+            ("fauxlack:acme:dev:None:m1".to_owned(), false),
+            ("fauxlack:acme:dev:None:m2".to_owned(), false)
+        ])
     );
 }
 

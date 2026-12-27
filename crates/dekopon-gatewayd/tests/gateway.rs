@@ -788,31 +788,6 @@ impl ModelHold {
 }
 
 #[derive(Default)]
-enum Indicators {
-    #[default]
-    Transport,
-    RouteSeenOnly,
-    Off,
-}
-
-impl Indicators {
-    fn configure(&self, config: &mut Value) {
-        match self {
-            Self::Transport => return,
-            Self::RouteSeenOnly => {
-                config["routes"][0]["indicators"] =
-                    json!({"mode": "native", "reaction": {"seen": "on"}});
-            }
-            Self::Off => {}
-        }
-        config["transports"][0]
-            .as_object_mut()
-            .expect("transport")
-            .remove("indicators");
-    }
-}
-
-#[derive(Default)]
 struct Timing {
     subscriptions: Option<subscriptions::Settings>,
     wakes: Option<Vec<Value>>,
@@ -822,16 +797,13 @@ struct Timing {
     fauxlack_memory: bool,
     asset_grant: Option<dekopon_capability::AssetConstraints>,
     jobs: bool,
-    local_subjects: Option<&'static [&'static str]>,
     spawn_provider: Option<PathBuf>,
     route_conversation: Option<Value>,
     grant_progress: Option<bool>,
-    indicators: Indicators,
     fetch_host: Option<String>,
     script_timeout_ms: Option<u64>,
     steering: Option<&'static str>,
     shutdown_grace_ms: Option<u64>,
-    keep_alive: Option<Value>,
     max_concurrent_sessions: Option<usize>,
     token_budget: Option<u64>,
     max_duration_ms: Option<u64>,
@@ -918,9 +890,6 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
         broker_document["providers"][0] = json!(component);
         broker_document["capabilities"]["cli-probe"]["capabilities"]["cli-probe.write"] = json!({});
         policies = policies.replace("cli-probe.upper", "cli-probe.write");
-    }
-    if timing.local_subjects.is_some() {
-        local::configure_broker(&mut broker_document);
     }
     if !timing.fauxlack_servers.is_empty() {
         fauxlack::configure_broker(
@@ -1074,9 +1043,6 @@ async fn boot_with(
             "meters": [{"kind": "rolling", "limit": limit, "period": "5h"}]
         }}});
     }
-    if let Some(subjects) = timing.local_subjects {
-        local::configure_gateway(&directory.path().join(SOCKET), subjects, &mut config);
-    }
     if timing.fauxlack.is_some() {
         undeclare_fauxlack(&mut config);
     }
@@ -1097,14 +1063,10 @@ async fn boot_with(
             config["sessions"]["wakes"]["minWatchIntervalMs"] = json!(4_000);
         }
     }
-    if let Some(keep_alive) = &timing.keep_alive {
-        config["transports"][0]["indicators"]["keepAlive"] = keep_alive.clone();
-    }
-    if timing.grant_progress.is_some() {
+    if progress_detail == "off" {
         config["transports"][0]["indicators"]["progress"] = json!("off");
     }
     configure_limits(&mut config["routes"][0], timing);
-    timing.indicators.configure(&mut config);
     write_owner_only(
         &gateway_path,
         &serde_json::to_vec(&config).expect("gateway config serializes"),
@@ -1761,17 +1723,14 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
 #[path = "gateway/budgets.rs"]
 mod budgets;
 
-#[path = "gateway/chat.rs"]
-mod chat;
-
 #[path = "gateway/env_file.rs"]
 mod env_file;
 
 #[path = "gateway/fauxlack.rs"]
 mod fauxlack;
 
-#[path = "gateway/local.rs"]
-mod local;
+#[path = "gateway/progress.rs"]
+mod progress;
 
 #[path = "gateway/pretend.rs"]
 mod pretend;

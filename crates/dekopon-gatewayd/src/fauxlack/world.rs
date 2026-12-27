@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use crate::{
     config::ConfigProblem,
     message_status::Tracking,
-    transport::{CallLine, TransportIdentity, local::Place},
+    transport::{CallLine, TransportIdentity},
 };
 
 pub(crate) const KEPT_MESSAGES: usize = 512;
@@ -97,14 +97,14 @@ struct Row {
     state: MessageState,
     steps: Option<Sender<Step, Refuse>>,
     // Owes something while a turn or a command still works on the post this is or answers.
-    asked: Place,
+    asked: Weak<()>,
 }
 impl Row {
     fn bytes(&self) -> usize {
         self.message.text.len() + file_bytes(&self.message.files)
     }
     fn needed(&self) -> bool {
-        self.asked.owed() > 0
+        self.asked.strong_count() > 0
             || match self.state {
                 MessageState::Progress => true,
                 MessageState::Posted | MessageState::Final(_) => false,
@@ -133,7 +133,7 @@ pub(crate) struct Step {
 pub(crate) struct Watch {
     pub arrivals: BTreeMap<String, Arrival>,
     pub steps: Option<Sender<Step, Refuse>>,
-    pub asked: Place,
+    pub asked: Weak<()>,
 }
 enum MessageState {
     Posted,
@@ -515,7 +515,7 @@ impl Server {
             let asked = answers
                 .and_then(number)
                 .and_then(|number| state.messages.get(&number))
-                .map_or(asked, |row| row.asked.clone());
+                .map_or(asked, |row| Weak::clone(&row.asked));
             state.next_message += 1;
             let number = state.next_message;
             let id = format!("m{number}");

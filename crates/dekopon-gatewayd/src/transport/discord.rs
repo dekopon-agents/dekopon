@@ -4187,7 +4187,9 @@ mod unit_tests {
         let button = driver.cancel_button().expect("Discord has a stop button");
 
         for ack in [
-            AckToken::Local,
+            AckToken::Slack {
+                envelope_id: "other".into(),
+            },
             AckToken::Telegram {
                 callback_query_id: "9".to_owned(),
             },

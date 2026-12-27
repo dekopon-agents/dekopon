@@ -2657,8 +2657,7 @@ impl Live {
             LivenessTarget::Fauxlack { .. }
             | LivenessTarget::Discord { .. }
             | LivenessTarget::Telegram { .. }
-            | LivenessTarget::WhatsApp { .. }
-            | LivenessTarget::Local { .. } => None,
+            | LivenessTarget::WhatsApp { .. } => None,
         }
     }
 

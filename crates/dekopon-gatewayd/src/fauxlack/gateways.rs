@@ -7,40 +7,27 @@ use std::{
 
 use tokio::net::UnixStream;
 
-use crate::{ResolvedConfig, TransportConfig, current_uid};
+use crate::current_uid;
 
 pub(super) const GATEWAYS: &str = "/tmp";
-const CHAT_LINK: &str = "chat-";
-const FAUXLACK_LINK: &str = "fauxlack-";
+const LINK: &str = "fauxlack-0.sock";
 
 fn prefix() -> String {
     format!("dekopon-gatewayd-{}-", current_uid())
 }
 
-pub(crate) fn open_command_sockets(config: &ResolvedConfig) -> Option<tempfile::TempDir> {
-    let chats: Vec<_> = config
-        .transports
-        .iter()
-        .filter_map(TransportConfig::local_socket)
-        .collect();
-    if chats.is_empty() && config.fauxlack_socket.is_none() {
-        return None;
-    }
+pub(crate) fn announce(socket: Option<&Path>) -> Option<tempfile::TempDir> {
+    let socket = socket?;
     let opened = directory().and_then(|directory| {
-        link_chats(directory.path(), chats.into_iter())?;
-        link(
-            directory.path(),
-            FAUXLACK_LINK,
-            config.fauxlack_socket.as_deref().into_iter(),
-        )?;
+        link(directory.path(), socket)?;
         Ok(directory)
     });
     match opened {
         Ok(directory) => Some(directory),
-        // `chat --socket` still reaches this gateway.
+        // `fauxlack post --socket` still reaches this gateway.
         Err(error) => {
             dekopon_core::warn_event!(
-                event: "gateway_chat_discovery_failed",
+                event: "gateway_fauxlack_discovery_failed",
                 class: error.kind(),
                 error: &error
             );
@@ -57,22 +44,8 @@ fn directory() -> io::Result<tempfile::TempDir> {
         .tempdir_in(GATEWAYS)
 }
 
-fn link_chats<'a>(directory: &Path, sockets: impl Iterator<Item = &'a Path>) -> io::Result<()> {
-    link(directory, CHAT_LINK, sockets)
-}
-
-fn link<'a>(
-    directory: &Path,
-    name: &str,
-    sockets: impl Iterator<Item = &'a Path>,
-) -> io::Result<()> {
-    for (index, socket) in sockets.enumerate() {
-        std::os::unix::fs::symlink(
-            std::path::absolute(socket)?,
-            directory.join(format!("{name}{index}.sock")),
-        )?;
-    }
-    Ok(())
+fn link(directory: &Path, socket: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(std::path::absolute(socket)?, directory.join(LINK))
 }
 
 async fn running(directory: &Path) -> io::Result<Vec<PathBuf>> {
@@ -104,7 +77,7 @@ async fn reach(socket: &Path, owner: u32) -> io::Result<Option<UnixStream>> {
                 io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
             ) =>
         {
-            tracing::debug!(%error, "gateway.chat.stale_socket");
+            tracing::debug!(%error, "gateway.fauxlack.stale_socket");
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -112,41 +85,22 @@ async fn reach(socket: &Path, owner: u32) -> io::Result<Option<UnixStream>> {
     match stream.peer_cred() {
         Ok(peer) if peer.uid() == owner => Ok(Some(stream)),
         Ok(peer) => {
-            tracing::debug!(peer.uid = peer.uid(), "gateway.chat.foreign_socket");
+            tracing::debug!(peer.uid = peer.uid(), "gateway.fauxlack.foreign_socket");
             Ok(None)
         }
         Err(error) => {
-            tracing::debug!(%error, "gateway.chat.unidentified_socket");
+            tracing::debug!(%error, "gateway.fauxlack.unidentified_socket");
             Ok(None)
         }
     }
 }
 
-pub(super) async fn chats(directory: &Path) -> io::Result<BTreeMap<PathBuf, UnixStream>> {
-    linked(directory, CHAT_LINK).await
-}
-
 pub(super) async fn fauxlacks(directory: &Path) -> io::Result<BTreeMap<PathBuf, UnixStream>> {
-    linked(directory, FAUXLACK_LINK).await
-}
-
-async fn linked(directory: &Path, name: &str) -> io::Result<BTreeMap<PathBuf, UnixStream>> {
     let mut found = BTreeMap::new();
     for gateway in running(directory).await? {
-        let mut links = tokio::fs::read_dir(gateway).await?;
-        while let Some(link) = links.next_entry().await? {
-            if !link
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(name.as_bytes())
-            {
-                continue;
-            }
-            // A socket path can be longer than the kernel accepts for a direct connection, and the
-            // short link to it is not.
-            if let Some(stream) = reach(&link.path(), current_uid()).await? {
-                found.insert(tokio::fs::read_link(link.path()).await?, stream);
-            }
+        let link = gateway.join(LINK);
+        if let Some(stream) = reach(&link, current_uid()).await? {
+            found.insert(tokio::fs::read_link(link).await?, stream);
         }
     }
     Ok(found)
@@ -158,7 +112,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     #[tokio::test]
-    async fn chat_reaches_a_socket_only_when_the_kernel_says_its_user_holds_it() {
+    async fn fauxlack_reaches_a_socket_only_when_the_kernel_says_its_user_holds_it() {
         let sockets = crate::tests::temporary();
         let socket = sockets.path().join("dev.sock");
         let _listener = UnixListener::bind(&socket).unwrap();
@@ -172,7 +126,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_finds_each_running_gateway_once_and_skips_a_dead_one() {
+    async fn fauxlack_finds_each_running_gateway_once_and_skips_a_dead_one() {
         let directory = crate::tests::temporary();
         let sockets = crate::tests::temporary();
         let live = sockets.path().join("dev.sock");
@@ -182,24 +136,22 @@ mod tests {
         for (pid, socket) in [(1, &live), (2, &live), (3, &dead)] {
             let gateway = directory.path().join(format!("{}{pid}-", prefix()));
             std::fs::create_dir(&gateway).unwrap();
-            link_chats(&gateway, [socket.as_path()].into_iter()).unwrap();
+            link(&gateway, socket).unwrap();
         }
-        let found = chats(directory.path()).await.unwrap();
+        let found = fauxlacks(directory.path()).await.unwrap();
         assert_eq!(found.into_keys().collect::<Vec<_>>(), [live]);
     }
 
     #[tokio::test]
-    async fn chat_and_fauxlack_each_find_only_their_own_socket_of_one_gateway() {
+    async fn fauxlack_ignores_other_links_in_the_gateway_directory() {
         let directory = crate::tests::temporary();
         let sockets = crate::tests::temporary();
         let [chat, pretend] = ["dev.sock", "pretend.sock"].map(|name| sockets.path().join(name));
         let _listeners = [&chat, &pretend].map(|path| UnixListener::bind(path).unwrap());
         let gateway = directory.path().join(format!("{}1-", prefix()));
         std::fs::create_dir(&gateway).unwrap();
-        link_chats(&gateway, [chat.as_path()].into_iter()).unwrap();
-        link(&gateway, FAUXLACK_LINK, [pretend.as_path()].into_iter()).unwrap();
-        let found = chats(directory.path()).await.unwrap();
-        assert_eq!(found.into_keys().collect::<Vec<_>>(), [chat]);
+        std::os::unix::fs::symlink(chat, gateway.join("other.sock")).unwrap();
+        link(&gateway, &pretend).unwrap();
         let found = fauxlacks(directory.path()).await.unwrap();
         assert_eq!(found.into_keys().collect::<Vec<_>>(), [pretend]);
     }

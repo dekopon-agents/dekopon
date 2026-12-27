@@ -4,14 +4,20 @@ use tokio::io::AsyncWriteExt as _;
 
 use super::wire::FileHeader;
 use crate::{
-    asset::{AssetSourceRef, HEAD_BYTES, PendingAsset, media_type},
-    transport::{floor_boundary, limits::shared::byte_limit},
+    asset::{HEAD_BYTES, media_type},
+    transport::floor_boundary,
 };
+
+pub(super) struct Uploaded {
+    pub name: String,
+    pub mime: String,
+    pub blob: DiskBlob,
+}
 
 const MAX_NAME_BYTES: usize = 128;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum UploadError {
+pub(super) enum UploadError {
     #[error("{name} is {bytes} bytes; a file of this type may be at most {limit}.")]
     TooLarge {
         name: String,
@@ -36,10 +42,10 @@ pub(crate) enum UploadError {
     Spool { name: String, source: BlobError },
 }
 
-pub(crate) struct Upload {
+pub(super) struct Upload {
     waiting: std::vec::IntoIter<FileHeader>,
     current: Option<Spool>,
-    done: Vec<PendingAsset>,
+    done: Vec<Uploaded>,
 }
 
 struct Spool {
@@ -53,7 +59,7 @@ struct Spool {
 }
 
 impl Upload {
-    pub(crate) fn new(files: Vec<FileHeader>) -> Result<Self, Vec<UploadError>> {
+    pub(super) fn new(files: Vec<FileHeader>) -> Result<Self, Vec<UploadError>> {
         let files: Vec<_> = files
             .into_iter()
             .map(|file| FileHeader {
@@ -81,14 +87,14 @@ impl Upload {
         })
     }
 
-    pub(crate) async fn write(&mut self, encoded: &str) -> Result<(), UploadError> {
+    pub(super) async fn write(&mut self, encoded: &str) -> Result<(), UploadError> {
         match &mut self.current {
             Some(spool) => spool.write(encoded).await,
             None => Ok(()),
         }
     }
 
-    pub(crate) async fn complete(&mut self) -> Result<Option<Vec<PendingAsset>>, UploadError> {
+    pub(super) async fn complete(&mut self) -> Result<Option<Vec<Uploaded>>, UploadError> {
         loop {
             match self.current.take() {
                 Some(spool) if spool.written < spool.bytes => {
@@ -110,12 +116,12 @@ impl Upload {
         })
     }
 
-    pub(crate) fn unfinished(self) -> UploadError {
+    pub(super) fn unfinished(self) -> UploadError {
         let (name, missing) = self.missing();
         UploadError::Unfinished { name, missing }
     }
 
-    pub(crate) fn interrupted(self, source: serde_json::Error) -> UploadError {
+    pub(super) fn interrupted(self, source: serde_json::Error) -> UploadError {
         let (name, missing) = self.missing();
         UploadError::Interrupted {
             name,
@@ -176,17 +182,8 @@ impl Spool {
         }
     }
 
-    async fn finish(mut self) -> Result<PendingAsset, UploadError> {
+    async fn finish(mut self) -> Result<Uploaded, UploadError> {
         let mime = media_type(&self.name, &self.head);
-        let source = AssetSourceRef::Local { arriving: None };
-        let limit = byte_limit(&mime, Some(&source));
-        if self.bytes > limit {
-            return Err(UploadError::TooLarge {
-                name: self.name,
-                bytes: self.bytes,
-                limit,
-            });
-        }
         if let Err(error) = self.file.flush().await {
             return Err(self.spool_error(error));
         }
@@ -196,13 +193,10 @@ impl Spool {
                 source,
             },
         )?;
-        Ok(PendingAsset {
+        Ok(Uploaded {
             name: self.name,
             mime,
-            size: Some(self.bytes),
-            source: Some(AssetSourceRef::Local {
-                arriving: Some(blob),
-            }),
+            blob,
         })
     }
 }

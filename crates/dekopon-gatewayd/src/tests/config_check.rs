@@ -373,3 +373,15 @@ async fn fauxlack_config_parses_but_check_refuses_it_without_a_service_in_every_
             .unwrap();
     assert_eq!(serde_json::to_value(asset).unwrap()["kind"], "fauxlack");
 }
+
+#[tokio::test]
+async fn the_retired_socket_transport_is_an_unknown_kind() {
+    let root = temporary();
+    let mut config = document(root.path());
+    config["transports"][0] = json!({"kind":"local","name":"dev","socketPath":"dev.sock"});
+    let report = crate::check(&write_config(root.path(), &config), None, None).await;
+    assert!(matches!(
+        report.problems.as_slice(),
+        [crate::GatewaydError::Config(ConfigError::Decode { .. })]
+    ));
+}
