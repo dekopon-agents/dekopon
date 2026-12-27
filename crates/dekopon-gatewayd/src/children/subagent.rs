@@ -21,8 +21,17 @@ use crate::session::{MAILBOX_CAPACITY, MAX_INTERRUPTS};
 enum State {
     Open { waiting: Vec<Shown>, interrupts: u8 },
     LastCall,
-    Sealed,
-    Stopped,
+    Sealed(Vec<Shown>),
+    Stopped(Vec<Shown>, Option<Duration>),
+}
+
+impl State {
+    fn pending(&mut self) -> Vec<Shown> {
+        match self {
+            Self::Open { waiting, .. } => std::mem::take(waiting),
+            Self::Sealed(_) | Self::Stopped(..) | Self::LastCall => Vec::new(),
+        }
+    }
 }
 
 pub(crate) enum Refused {
@@ -31,7 +40,7 @@ pub(crate) enum Refused {
 }
 
 pub(crate) struct Subagent {
-    model: String,
+    pub(super) model: String,
     cutoff: Instant,
     budget: Duration,
     span: tracing::Span,
@@ -103,7 +112,7 @@ impl Subagent {
                 model: self.model.clone(),
                 remaining: self.cutoff.saturating_duration_since(now),
             }),
-            State::Sealed | State::Stopped => None,
+            State::Sealed(_) | State::Stopped(..) => None,
         }
     }
 
@@ -124,7 +133,7 @@ impl Subagent {
                 waiting,
                 interrupts,
             } => (waiting, interrupts),
-            State::LastCall | State::Sealed | State::Stopped => {
+            State::LastCall | State::Sealed(_) | State::Stopped(..) => {
                 return Err(Refused::Finished);
             }
         };
@@ -140,16 +149,40 @@ impl Subagent {
         Ok(())
     }
 
+    pub(super) fn unread(&self) -> (Vec<String>, Option<Duration>) {
+        let mut state = self.state.lock();
+        let (messages, deadline) = match &mut *state {
+            State::Sealed(messages) => (messages, None),
+            State::Stopped(messages, deadline) => (messages, *deadline),
+            State::Open { .. } | State::LastCall => return (Vec::new(), None),
+        };
+        (
+            messages
+                .drain(..)
+                .map(|shown| shown.text().to_owned())
+                .collect(),
+            deadline,
+        )
+    }
+
     pub(crate) fn stop(&self) {
+        self.cancel(None);
+    }
+
+    pub(super) fn expire(&self) {
+        self.cancel(Some(self.budget));
+    }
+
+    fn cancel(&self, deadline: Option<Duration>) {
         let mut state = self.state.lock();
         match *state {
             State::Open { .. } | State::LastCall => {
-                *state = State::Stopped;
+                *state = State::Stopped(state.pending(), deadline);
                 self.stop.cancel();
                 self.end.cancel();
                 self.interrupt.send_replace(true);
             }
-            State::Stopped | State::Sealed => {}
+            State::Stopped(..) | State::Sealed(_) => {}
         }
     }
 
@@ -162,10 +195,10 @@ impl Subagent {
         let leftover = match state {
             State::Open { waiting, .. } => waiting.len(),
             State::LastCall => 0,
-            State::Sealed => return Seal::Sealed { leftover: 0 },
-            State::Stopped => return Seal::Stopped,
+            State::Sealed(_) => return Seal::Sealed { leftover: 0 },
+            State::Stopped(..) => return Seal::Stopped,
         };
-        *state = State::Sealed;
+        *state = State::Sealed(state.pending());
         self.end.cancel();
         Seal::Sealed { leftover }
     }
@@ -175,7 +208,7 @@ impl ArrivalSource for Subagent {
     fn take(&self) -> Vec<Shown> {
         match &mut *self.state.lock() {
             State::Open { waiting, .. } => self.drain(waiting),
-            State::LastCall | State::Sealed | State::Stopped => Vec::new(),
+            State::LastCall | State::Sealed(_) | State::Stopped(..) => Vec::new(),
         }
     }
 
@@ -185,7 +218,7 @@ impl ArrivalSource for Subagent {
             State::Open { waiting, .. } if !waiting.is_empty() => {
                 Handoff::Steers(self.drain(waiting))
             }
-            State::Open { .. } | State::LastCall | State::Sealed | State::Stopped => {
+            State::Open { .. } | State::LastCall | State::Sealed(_) | State::Stopped(..) => {
                 Handoff::Sealed(self.close(&mut state))
             }
         }
@@ -200,7 +233,7 @@ impl ArrivalSource for Subagent {
                 self.end.cancel();
                 accepted
             }
-            State::LastCall | State::Sealed | State::Stopped => Vec::new(),
+            State::LastCall | State::Sealed(_) | State::Stopped(..) => Vec::new(),
         }
     }
 
@@ -212,8 +245,8 @@ impl ArrivalSource for Subagent {
 impl CancellationProbe for Subagent {
     fn is_cancelled(&self) -> bool {
         match *self.state.lock() {
-            State::Stopped => true,
-            State::Open { .. } | State::LastCall | State::Sealed => false,
+            State::Stopped(..) => true,
+            State::Open { .. } | State::LastCall | State::Sealed(_) => false,
         }
     }
 

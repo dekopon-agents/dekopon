@@ -579,21 +579,52 @@ pub enum DeclineOffer {
 }
 
 #[derive(serde::Serialize)]
-pub struct FailedRequest {
+pub struct HelperRequest {
     model: dekopon_model::model::ModelKey,
     tools: Vec<ModelTool>,
     messages: Vec<ModelMessage>,
     completed_turns: u32,
 }
 
-impl FailedRequest {
+impl HelperRequest {
+    pub fn append_unread(&mut self, text: String) {
+        self.messages.push(ModelMessage::user(text));
+    }
+
     pub fn messages(&self) -> &[ModelMessage] {
         &self.messages
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HelperRun {
+    pub id: u64,
+    pub number: usize,
+}
+
+impl std::fmt::Display for HelperRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "s{} run {}", self.id, self.number)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ScriptNotes {
+    pub helpers: Vec<HelperRun>,
+    pub private: Option<std::collections::BTreeSet<u64>>,
+}
+
+impl ScriptNotes {
+    pub fn omission(&self) -> Option<&'static str> {
+        self.private
+            .as_ref()
+            .map(|_| "[gateway: private helper history omitted. Use dekopon agent history]")
+    }
+}
+
 pub struct SessionInputs<'a> {
-    checkpoint: Option<&'a mut Option<FailedRequest>>,
+    notes: Option<&'a dekopon_concurrency::Mutex<ScriptNotes>>,
+    checkpoint: Option<&'a mut Option<HelperRequest>>,
     prompt: &'a str,
     receipt: Option<ReadReceipt>,
     earlier: &'a [String],
@@ -628,7 +659,16 @@ pub struct SessionInputs<'a> {
 
 impl<'a> SessionInputs<'a> {
     #[must_use]
-    pub fn with_checkpoint(mut self, checkpoint: &'a mut Option<FailedRequest>) -> Self {
+    pub const fn with_script_notes(
+        mut self,
+        notes: Option<&'a dekopon_concurrency::Mutex<ScriptNotes>>,
+    ) -> Self {
+        self.notes = notes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_checkpoint(mut self, checkpoint: &'a mut Option<HelperRequest>) -> Self {
         self.checkpoint = Some(checkpoint);
         self
     }
@@ -643,6 +683,7 @@ impl<'a> SessionInputs<'a> {
     pub const fn new(prompt: &'a str, limits: PromptLimits) -> Self {
         Self {
             prompt,
+            notes: None,
             checkpoint: None,
             receipt: None,
             earlier: &[],
@@ -894,7 +935,8 @@ impl ReplyNotice {
 }
 
 struct SessionExtensions<'a> {
-    checkpoint: Option<&'a mut Option<FailedRequest>>,
+    notes: Option<&'a dekopon_concurrency::Mutex<ScriptNotes>>,
+    checkpoint: Option<&'a mut Option<HelperRequest>>,
     receipt: Option<ReadReceipt>,
     record: &'a mut RecordBuilder,
     options: &'a CompletionOptions,
@@ -929,6 +971,7 @@ where
     R: ScriptRuntime + ?Sized,
 {
     let SessionInputs {
+        notes,
         checkpoint,
         prompt,
         receipt,
@@ -1051,6 +1094,7 @@ where
         messages,
         limits,
         SessionExtensions {
+            notes,
             checkpoint,
             receipt,
             record: &mut record,
@@ -1163,6 +1207,7 @@ where
     R: ScriptRuntime + ?Sized,
 {
     let SessionExtensions {
+        notes,
         mut checkpoint,
         receipt: _,
         record,
@@ -1271,6 +1316,19 @@ where
         messages.push(direction);
         completed_turns = saved.completed_turns;
     }
+    let started_at = completed_turns;
+    let mut unused = 0;
+    let (messages, resume_at) = if let Some(slot) = checkpoint {
+        let saved = slot.insert(HelperRequest {
+            model: model.model_key(),
+            tools: model_tools.clone(),
+            messages,
+            completed_turns: 0,
+        });
+        (&mut saved.messages, &mut saved.completed_turns)
+    } else {
+        (&mut messages, &mut unused)
+    };
     let ran = |removals: u32| {
         runtime
             .capability_calls_used()
@@ -1291,13 +1349,13 @@ where
             progress.tools_done();
         }
         // What arrived at the last seal counts before a limit asks whether the turn may stay silent.
-        reply_mode = lease.read_into(reply_mode, &mut reply_notice, &mut messages, record);
+        reply_mode = lease.read_into(reply_mode, &mut reply_notice, messages, record);
         if closing.is_none() && reached.is_none() {
             if completed_turns == limits.max_steps {
                 reached = Some(Closing::at(Limit::Steps {
                     maximum: limits.max_steps,
                 }));
-            } else if completed_turns > 0
+            } else if completed_turns > started_at
                 && let Some(allowed) = cancellation.and_then(CancellationProbe::out_of_time)
             {
                 reached = Some(Closing::at(Limit::Time { allowed }));
@@ -1309,7 +1367,7 @@ where
                 AtLimit::Stop => return Err(now.unanswered),
                 AtLimit::Answer => {}
             }
-            lease.begin_last_call(&mut messages, record, progress, model_turns);
+            lease.begin_last_call(messages, record, progress, model_turns);
             let may_decline =
                 decline_offered && lease.permits_decline(reply_mode, to_report(removals));
             messages.push(ModelMessage::user(now.limit.closing_note(may_decline)));
@@ -1318,8 +1376,8 @@ where
         check_cancelled(cancellation)?;
         // What arrives now runs as its own turn, because this one can no longer act on it.
         if closing.is_none() {
-            lease.take(&mut messages, record, progress, model_turns);
-            reply_mode = lease.read_into(reply_mode, &mut reply_notice, &mut messages, record);
+            lease.take(messages, record, progress, model_turns);
+            reply_mode = lease.read_into(reply_mode, &mut reply_notice, messages, record);
         }
         lease.enter_request();
         let model_span = tracing::info_span!(
@@ -1348,16 +1406,6 @@ where
         if !models.contains(&upstream) {
             models.push(upstream);
         }
-        let save = |messages, tools, completed_turns| {
-            if let Some(slot) = checkpoint.as_deref_mut() {
-                *slot = Some(FailedRequest {
-                    model: key,
-                    tools,
-                    messages,
-                    completed_turns,
-                });
-            }
-        };
         let completion = {
             let mut on_event = |event| stream.observe(event);
             model.complete(
@@ -1473,12 +1521,10 @@ where
                     },
                     "accounting.model.turn"
                 );
-                if completed_turns == 0 {
-                    if let Some(prefix) = pickup_prefix
-                        && refusal.retry_after().is_some()
-                    {
+                if completed_turns == started_at {
+                    if let Some(prefix) = pickup_prefix {
                         messages.truncate(prefix);
-                        save(messages, model_tools, completed_turns);
+                        *resume_at = started_at;
                     }
                     return Err(InferenceError::OverBudget(refusal).into());
                 }
@@ -1506,7 +1552,7 @@ where
                     "accounting.model.turn"
                 );
                 if closing.is_none() {
-                    save(request_messages, model_tools, completed_turns);
+                    *resume_at = completed_turns;
                 }
                 return Err(closing.map_or_else(|| error.into(), |closing| closing.unanswered));
             }
@@ -1653,7 +1699,7 @@ where
             {
                 let mut rejection = ToolRejection::from(error);
                 rejection.feedback.push_str(". No calls in this batch ran.");
-                rejections.answer(&mut messages, record, &others, rejection)?;
+                rejections.answer(messages, record, &others, rejection)?;
                 continue;
             }
             // The calls beside a decline never run, and one of them can be the subagent's answer.
@@ -1719,7 +1765,7 @@ where
                     call.id.clone(),
                     reply_mode.refusal().to_owned(),
                 ));
-                record.result(call, &messages, RecordedOutcome::Refused);
+                record.result(call, messages, RecordedOutcome::Refused);
             }
             continue;
         }
@@ -1737,7 +1783,7 @@ where
                 && let Some(config) = agent_config
             {
                 inspect_agent_config_into(
-                    &mut messages,
+                    messages,
                     config,
                     call,
                     model_turns,
@@ -1750,7 +1796,7 @@ where
                 )
                 .map_err(ToolRejection::from)
             } else if name == SKILL_TOOL_NAME && !skills.is_empty() {
-                skills::read_skill_into(&mut messages, skills, &mut skill_reads, call, model_turns)
+                skills::read_skill_into(messages, skills, &mut skill_reads, call, model_turns)
             } else if name == DROP_REPLY_TOOL_NAME && drop_offered {
                 no_reply_arguments(call)
                     .map(|()| {
@@ -1760,17 +1806,12 @@ where
                     })
                     .map_err(ToolRejection::from)
             } else if name == IMPROVEMENT_TOOL_NAME {
-                improvement::suggest_improvement_into(
-                    &mut messages,
-                    &mut suggestions,
-                    call,
-                    model_turns,
-                )
+                improvement::suggest_improvement_into(messages, &mut suggestions, call, model_turns)
             } else if name == ASSET_TOOL_NAME
                 && let Some(source) = assets
             {
                 match fetch_asset_into(
-                    &mut messages,
+                    messages,
                     &media,
                     AssetFetch { source, runtime },
                     call,
@@ -1789,7 +1830,7 @@ where
             } else if name == LISTEN_TOOL_NAME
                 && let Some((source, listener)) = listener
             {
-                let heard = listen_into(&mut messages, &media, source, listener, call, model_turns);
+                let heard = listen_into(messages, &media, source, listener, call, model_turns);
                 check_cancelled(cancellation)?;
                 heard.map_err(ToolRejection::from)
             } else if name == SCRIPT_TOOL_NAME {
@@ -1798,7 +1839,7 @@ where
                     Err(error) => {
                         let rejection =
                             ToolRejection::new(error, BAD_SCRIPT_ARGUMENTS_FEEDBACK.to_owned());
-                        rejections.answer(&mut messages, record, &[call], rejection)?;
+                        rejections.answer(messages, record, &[call], rejection)?;
                         continue;
                     }
                 };
@@ -1866,7 +1907,13 @@ where
                 script_calls = script_calls.saturating_add(1);
                 let mut outcome = outcome;
                 let exit = RecordedOutcome::Exit(outcome.exit_code.get());
-                let text = if let Some(whole) = outcome.whole.take() {
+                let notes = notes
+                    .map(|notes| std::mem::take(&mut *notes.lock()))
+                    .unwrap_or_default();
+                let mut text = if let Some(reference) = notes.omission() {
+                    record.exchange(call, reference, exit);
+                    format_script_outcome(&outcome)
+                } else if let Some(whole) = outcome.whole.take() {
                     let kept = if whole.copy().is_none() {
                         Kept::Nowhere
                     } else if stopped.is_err() {
@@ -1885,16 +1932,27 @@ where
                     record.exchange(call, &text, exit);
                     text
                 };
+                if !notes.helpers.is_empty() {
+                    text.push_str(&format!(
+                        "\n[gateway: {}]",
+                        notes
+                            .helpers
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
                 if stopped.is_err() {
                     record.script_interrupted();
                 }
-                stopped?;
                 messages.push(ModelMessage::tool(call.id.clone(), text));
+                stopped?;
                 continue;
             } else {
                 use crate::memory_tools::Dispatched;
                 match memory_tools.map_or(Ok(Dispatched::NotMemory), |memory| {
-                    crate::memory_tools::dispatch(&mut messages, memory, call)
+                    crate::memory_tools::dispatch(messages, memory, call)
                 }) {
                     Ok(Dispatched::Served) => Ok(RecordedOutcome::Exit(0)),
                     Ok(Dispatched::QuotedRead) => {
@@ -1923,9 +1981,9 @@ where
             match result {
                 Ok(outcome) => {
                     rejections.accept(record);
-                    record.result(call, &messages, outcome);
+                    record.result(call, messages, outcome);
                 }
-                Err(rejection) => rejections.answer(&mut messages, record, &[call], rejection)?,
+                Err(rejection) => rejections.answer(messages, record, &[call], rejection)?,
             }
         }
         messages.extend(media);
@@ -1956,8 +2014,7 @@ where
                 (None, Some(_) | None) => Ending::Empty,
             };
             let (seal, ending) = if closing.is_none() && model_turns < limits.max_steps {
-                let sealed =
-                    lease.seal_or_take(ending, &mut messages, record, progress, model_turns);
+                let sealed = lease.seal_or_take(ending, messages, record, progress, model_turns);
                 let Some(sealed) = sealed else {
                     drop(questions.and_then(Questions::take));
                     continue;
@@ -1991,8 +2048,9 @@ where
                     )
                 }
                 None => {
+                    messages.pop();
                     if closing.is_none() && completed_turns < limits.max_steps {
-                        save(request_messages, model_tools, completed_turns);
+                        *resume_at = completed_turns;
                     }
                     return Err(
                         closing.map_or(PromptError::EmptyAnswer, |closing| closing.unanswered)

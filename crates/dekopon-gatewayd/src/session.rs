@@ -3633,7 +3633,34 @@ impl Endings {
     }
 }
 
+struct HelperAccess {
+    broker: ResolvedBroker,
+    route: BoundRoute,
+    calls: crate::calls::TurnCalls,
+}
+
+impl HelperAccess {
+    async fn permits(&self, job: &crate::jobs::JobNotice, notice: &InboundMessage) -> bool {
+        if !job.permits(Some(&self.calls)) {
+            return false;
+        }
+        let leg = match connect_through(&self.broker, &self.route, notice).await {
+            Ok(leg) => leg,
+            Err(error) => {
+                dekopon_core::warn_event!(event: "gateway_helper_notice_failed", class: "broker", error: &error);
+                return false;
+            }
+        };
+        let current = crate::children::Authority::of(&leg, self.calls.invitation);
+        if let Some(claim) = leg.attestation() {
+            self.calls.live.histories.recheck(claim, current.as_ref());
+        }
+        current.as_ref() == self.calls.authority.as_deref() && job.permits(Some(&self.calls))
+    }
+}
+
 struct SessionSteers {
+    helper_access: Option<HelperAccess>,
     spools: Arc<crate::spools::Live>,
     tracking: Tracking,
     opening: Option<String>,
@@ -3814,7 +3841,37 @@ impl SessionSteers {
                     shown.push(Shown::new(message.text).with_receipt(receipt));
                 }
                 participants::Authorized::Notice(notice, deliveries) => {
-                    if let MessageId::Job { id, .. } = &notice.message_id {
+                    if let MessageId::Job {
+                        id,
+                        receipt,
+                        withdrawn,
+                        ..
+                    } = &notice.message_id
+                    {
+                        if let Some(job) = receipt
+                            && !job.helpers.is_empty()
+                        {
+                            let Some(access) = &self.helper_access else {
+                                continue;
+                            };
+                            let signal = self.cancellation.signal();
+                            let allowed = self.runtime.block_on(async {
+                                tokio::select! {
+                                    biased;
+                                    () = signal.cancelled() => false,
+                                    () = withdrawn.cancelled() => false,
+                                    allowed = access.permits(job, &notice) => allowed,
+                                }
+                            });
+                            if !allowed {
+                                tracing::info!(job.id = %id, "gateway.job.notice.unavailable");
+                                continue;
+                            }
+                        }
+                        if withdrawn.is_cancelled() {
+                            tracing::info!(job.id = %id, "gateway.job.notice.withdrawn");
+                            continue;
+                        }
                         self.jobs.report_taken(*id);
                         let ended = deliveries.into_iter().map(|ticket| JoinedEnding {
                             id: *id,
@@ -3848,14 +3905,17 @@ impl SessionSteers {
 
     fn observer(
         self: &Arc<Self>,
-        failures: Option<Arc<crate::children::Failures>>,
+        history: Option<(
+            Arc<crate::calls::LiveCalls>,
+            dekopon_broker_protocol::Attestation,
+        )>,
     ) -> dekopon_agent::memory::TurnObserver {
         let steers = Arc::clone(self);
         Arc::new(move |line| {
             if let dekopon_agent::memory::TurnLine::Forgot = line
-                && let Some(failures) = &failures
+                && let Some((calls, claim)) = &history
             {
-                failures.clear();
+                calls.histories.forget(claim);
             }
             let began = matches!(line, dekopon_agent::memory::TurnLine::Began { .. });
             let files = steers.store.inventory(&steers.access);
@@ -4262,6 +4322,12 @@ async fn session_turn(
                 SessionRefusal::UnmappedSubject | SessionRefusal::AgentDenied { .. } => true,
                 SessionRefusal::Other => false,
             };
+            if lost_access
+                && let Some(calls) = &turn_calls
+                && let Ok(claim) = chat_claim(route, message)
+            {
+                calls.live.histories.recheck(&claim, None);
+            }
             let refused = || Ended {
                 delivery: if lost_access {
                     DeliveryDisposition::Refused
@@ -4468,6 +4534,30 @@ async fn session_turn(
         leg
     };
 
+    let mut turn_calls = turn_calls;
+    if let Some(calls) = &mut turn_calls {
+        calls.invitation = invitation.as_ref().map(|invitation| invitation.id);
+        calls.authority = crate::children::Authority::of(&leg, calls.invitation).map(Arc::new);
+        if let Some(claim) = leg.attestation() {
+            calls
+                .live
+                .histories
+                .recheck(claim, calls.authority.as_deref());
+        }
+    }
+    if let MessageId::Job {
+        receipt: Some(job),
+        withdrawn,
+        ..
+    } = &message.message_id
+        && (withdrawn.is_cancelled() || !job.permits(turn_calls.as_ref()))
+    {
+        tracing::info!("gateway.job.notice.withdrawn");
+        return Ended {
+            delivery: DeliveryDisposition::Refused,
+            ..MessageOutcome::Unauthorized.into()
+        };
+    }
     let space_grants = if shared_state {
         leg.space_grants()
     } else {
@@ -5103,6 +5193,11 @@ async fn session_turn(
         };
     }
     let steers = Arc::new(SessionSteers {
+        helper_access: turn_calls.clone().map(|calls| HelperAccess {
+            broker: runner.broker.clone(),
+            route: route.clone(),
+            calls,
+        }),
         listening,
         turn: Arc::clone(&turn),
         runtime: tokio::runtime::Handle::current(),
@@ -5344,7 +5439,6 @@ async fn session_turn(
     let session_attachments = Arc::clone(&attachments);
     let progress_sink = Arc::clone(&sink) as Arc<dyn ProgressSink>;
     let calls = CallBudget::new(limits.max_capability_calls);
-    let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
         let running = if chain.is_some() {
             Some(calls.track(&model_config))
@@ -5510,7 +5604,11 @@ async fn session_turn(
             participants::Table::new(message.subject.name().clone(), Arc::clone(&leg)),
         ))
     });
-    let failures = turn_calls.as_ref().map(|calls| Arc::clone(&calls.failures));
+    let history = turn_calls
+        .as_ref()
+        .zip(leg.attestation())
+        .map(|(calls, claim)| (Arc::clone(&calls.live), claim.clone()));
+    let script_notes = turn_calls.as_ref().map(|calls| Arc::clone(&calls.notes));
     let participant_worker = participants::Worker::start(
         participant_requests,
         participants::Inputs {
@@ -5954,7 +6052,8 @@ async fn session_turn(
                 .with_reply_assets(&session_attachments)
                 .with_cancellation(&prompt_cancellation)
                 .with_steering(session_steers.as_ref())
-                .with_observer(Some(SessionSteers::observer(&session_steers, failures)))
+                .with_observer(Some(SessionSteers::observer(&session_steers, history)))
+                .with_script_notes(script_notes.as_deref())
                 .with_progress(Arc::clone(&progress_sink));
             if shows_card && detail == crate::progress::ProgressDetail::Plain {
                 inputs = inputs.with_step_words();

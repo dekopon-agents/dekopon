@@ -390,10 +390,6 @@ fn pickup_counts_an_empty_completion_against_the_step_limit() {
             &[],
         );
         assert!(matches!(failed, Err(PromptError::EmptyAnswer)));
-        if maximum == 1 {
-            assert!(checkpoint.is_none());
-            continue;
-        }
         assert!(checkpoint.is_some());
         let (resumed, _) = run_prompt_session(
             &model,
@@ -401,7 +397,7 @@ fn pickup_counts_an_empty_completion_against_the_step_limit() {
             SessionInputs::new("finish", limits(maximum, 1)).with_checkpoint(&mut checkpoint),
             &[],
         );
-        assert_eq!(resumed.unwrap().model_turns, 2);
+        assert_eq!(resumed.unwrap().model_turns, maximum);
         let seen = model.observed_messages.lock();
         let mut expected = seen[0].clone();
         expected.push(ModelMessage::user("finish"));

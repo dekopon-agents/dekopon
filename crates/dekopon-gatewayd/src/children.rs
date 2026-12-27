@@ -94,8 +94,9 @@ pub(crate) enum ModelFailure {
 }
 
 mod pickup;
-use pickup::Saved;
-pub(crate) use pickup::{Assignment, Failures, HelperId, Unavailable};
+pub(crate) use pickup::{
+    Assignment, Authority, Destination, HelperId, Histories, PageError, Query, Unavailable,
+};
 
 mod subagent;
 pub(crate) use subagent::{Refused, Subagent};
@@ -177,7 +178,10 @@ impl Children {
         tokio::select! {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
-            () = tokio::time::sleep_until(cutoff) => Err(ChildRefusal::Deadline(budget)),
+            () = tokio::time::sleep_until(cutoff) => {
+                running.child.expire();
+                Err(ChildRefusal::Deadline(budget))
+            },
             answer = self.child(&parent, config, task, ticket, &running) => answer,
         }
     }
@@ -192,7 +196,7 @@ impl Children {
 
     async fn child(
         &self,
-        parent: &ParentCall,
+        parent: &Arc<ParentCall>,
         config: Arc<ModelConfig>,
         task: Assignment,
         ticket: Ticket,
@@ -206,6 +210,11 @@ impl Children {
             .caller
             .child(|job| self.jobs.number_subagent(job))
             .ok_or(ChildRefusal::Cancelled)?;
+        let id = task.id()?;
+        let notes = Arc::new(dekopon_concurrency::Mutex::new(
+            "child.notes",
+            Default::default(),
+        ));
         let leg = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
@@ -215,7 +224,8 @@ impl Children {
                 Arc::clone(&self.calls),
                 Arc::new(Origin {
                     caller,
-                    failures: Arc::default(),
+                    parent: Some(id),
+                    notes: Arc::clone(&notes),
                     tally: Arc::clone(&helper.tally),
                     ..(*parent.origin).clone()
                 }),
@@ -265,63 +275,66 @@ impl Children {
         };
         let jobs = Arc::clone(&self.jobs);
         let child = Arc::clone(&running.child);
-        let failures = Arc::clone(&parent.origin.failures);
-        let retained = Arc::clone(&self.calls.retained);
+        let live = Arc::clone(&self.calls);
+        let owner = Arc::clone(parent);
         let result = ticket
-            .spawn(Work::Turn, move || {
-                // A stopped helper's last call reports after its caller has given up, so its thread holds this.
-                let _helper = helper;
-                span.in_scope(|| {
-                    let model = models
-                        .client_bound(&config, model_runtime, child.model_watch())
-                        .map_err(failed)?;
-                    let model = ChatProviderGovernor::wrap(
-                        model,
-                        &metering,
-                        &agent,
-                        &config,
-                        Some(reports),
-                    );
-                    let upstream = model.model_key().upstream().to_owned();
-                    let answers = jobs.attach(caller, &child, &may_ask);
-                    let mut attempt =
-                        task.open(config.name(), &runtime.invoker, answers, &failures)?;
-                    let options = options
-                        .with_effort(attempt.spawn.effort)
-                        .with_prompt_cache_key(&attempt.spawn.cache_key);
-                    let inputs = SessionInputs::new(&attempt.prompt, limits)
-                        .with_system(instructions.as_deref())
-                        .with_skills(&skills)
-                        .with_steering(child.as_ref())
-                        .with_observer(jobs.steps(caller))
-                        .with_cancellation(child.as_ref())
-                        .with_options(&options);
-                    let inputs = if caller.job().is_none() {
-                        inputs
-                            .with_checkpoint(&mut attempt.checkpoint)
-                            .with_receipt(attempt.receipt)
-                    } else {
-                        inputs
-                    };
-                    let (outcome, _captured) =
-                        run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
-                    let history = attempt.checkpoint.map(|request| {
-                        Saved::new(
+            .spawn_then(
+                Work::Turn,
+                move || {
+                    // A stopped helper's last call reports after its caller has given up, so its thread holds this.
+                    let _helper = helper;
+                    span.in_scope(|| {
+                        let model = models
+                            .client_bound(&config, model_runtime, child.model_watch())
+                            .map_err(failed)?;
+                        let model = ChatProviderGovernor::wrap(
+                            model,
+                            &metering,
+                            &agent,
+                            &config,
+                            Some(reports),
+                        );
+                        let upstream = model.model_key().upstream().to_owned();
+                        let answers = jobs.attach(caller, &child, &may_ask);
+                        let mut attempt = live.histories.open(
+                            task,
+                            id,
+                            &owner,
                             &runtime.invoker,
-                            &retained,
-                            attempt.spawn,
-                            request,
-                            attempt.charge,
-                        )
-                    });
-                    Ok::<_, ChildRefusal>(Finished {
-                        outcome,
-                        upstream,
-                        effort: options.effort,
-                        history,
+                            (&child, answers),
+                        )?;
+                        let options = options
+                            .with_effort(attempt.spawn.effort)
+                            .with_prompt_cache_key(&attempt.spawn.cache_key);
+                        let inputs = SessionInputs::new(&attempt.prompt, limits)
+                            .with_system(instructions.as_deref())
+                            .with_skills(&skills)
+                            .with_steering(child.as_ref())
+                            .with_observer(jobs.steps(caller))
+                            .with_cancellation(child.as_ref())
+                            .with_options(&options)
+                            .with_script_notes(Some(&notes))
+                            .with_checkpoint(&mut attempt.checkpoint)
+                            .with_receipt(attempt.receipt.take());
+                        let (outcome, _captured) =
+                            run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
+                        let pending = attempt.finish(&runtime.invoker, child, &outcome);
+                        Ok::<_, ChildRefusal>(move || {
+                            let history = live.histories.publish(pending);
+                            if let Err(error) = &history {
+                                dekopon_core::warn_event!(event: "helper_history_unavailable", class: "history", error: error);
+                            }
+                            Finished {
+                                outcome,
+                                upstream,
+                                effort: options.effort,
+                                history,
+                            }
+                        })
                     })
-                })
-            })
+                },
+                |result| result.map(|publish| publish()),
+            )
             .map_err(|error| {
                 ChildRefusal::Failed(format!(
                     "the child's thread could not start: {}",
@@ -331,12 +344,9 @@ impl Children {
             .await
             .map_err(|_closed| ChildRefusal::Failed("the child's thread ended".to_owned()))?
             .map_err(failed)??;
-        let outcome = result.outcome.map_err(|error| {
-            let pickup = result
-                .history
-                .map(|history| history.map(|saved| parent.origin.failures.keep(saved)));
-            refusal(error, result.effort, pickup)
-        })?;
+        let outcome = result
+            .outcome
+            .map_err(|error| refusal(error, result.effort, Some(result.history)))?;
         if let Some(progress) = &parent.origin.progress {
             progress.child_answered(&result.upstream);
         }
@@ -348,7 +358,7 @@ struct Finished {
     outcome: Result<PromptOutcome, PromptError>,
     upstream: String,
     effort: Option<Effort>,
-    history: Option<Result<Box<Saved>, Unavailable>>,
+    history: Result<HelperId, Unavailable>,
 }
 
 fn failed(error: impl std::fmt::Display) -> ChildRefusal {
@@ -585,6 +595,12 @@ pub(crate) mod tests {
                     }],
                     usage,
                 ))
+            } else if prompt.contains("[long failure]") {
+                let mut error = ProviderFailure::new(503, "");
+                error.diagnostic = RemoteText::new("one💡\n".repeat(1800));
+                Err(error.into())
+            } else if prompt.contains("[login]") {
+                Err(ProviderFailure::new(401, "login refused").into())
             } else if prompt.contains("[fail]")
                 && !prompt.contains("[message from your parent agent]")
             {
@@ -745,7 +761,7 @@ pub(crate) mod tests {
                                 }
                             } else if !run {
                                 ResponseEnvelope::chat_capabilities(
-                                    [(workspace, "fs.read"), (messaging, MESSAGE_CAPABILITY)]
+                                    [(workspace, "fs.read"), (messaging, MESSAGE_CAPABILITY), (messaging, dekopon_broker_protocol::gateway_control::HISTORY_CAPABILITY)]
                                         .into_iter()
                                         .filter(|(granted, _)| *granted)
                                         .map(|(_, id)| crate::tests::capability(id))
@@ -1087,7 +1103,7 @@ pub(crate) mod tests {
             let (caller, running) = attached(&self.children.jobs, call.origin.caller);
             let origin = Origin {
                 caller,
-                failures: Arc::default(),
+                parent: Some(HelperId(getrandom::u64().unwrap())),
                 ..(*call.origin).clone()
             };
             let identifiers = origin.identifiers.clone();
@@ -1191,7 +1207,7 @@ pub(crate) mod tests {
             ),
             "{result:?}"
         );
-        assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture.live.histories.retained.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1238,12 +1254,20 @@ pub(crate) mod tests {
         }
     }
 
+    fn follow_up(fixture: &Fixture, parent: &ParentCall) -> Assignment {
+        let id = HelperId(parent.origin.notes.lock().helpers[0].id);
+        let Destination::Ended(spawn) = fixture.live.histories.lookup(id, parent).unwrap() else {
+            panic!("the first run is still live");
+        };
+        Assignment::Continue(spawn, "Which file?".into(), None)
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_that_runs_out_of_tokens_hands_its_parent_the_findings() {
-        let spends = |turn: AssistantTurn| {
+        let spends = |turn: AssistantTurn, output| {
             let usage = Some(ModelUsage {
                 input_tokens: Some(1_000),
-                output_tokens: Some(989_000),
+                output_tokens: Some(output),
                 ..ModelUsage::default()
             });
             AssistantTurn::new(turn.content.clone(), turn.tool_calls.clone(), usage)
@@ -1258,15 +1282,23 @@ pub(crate) mod tests {
             (Metering::system_clock())(),
         );
         let mut fixture = Fixture::new(false, vec![budget], 1).await;
+        fixture.broker.messaging.store(true, Ordering::Release);
         let model = crate::tests::ModelScript::new([
-            spends(crate::tests::script_call("true")),
-            crate::tests::answer("two files read"),
+            spends(crate::tests::script_call("true"), 989_000),
+            spends(crate::tests::answer("two files read"), 9_000),
         ]);
         Arc::get_mut(&mut fixture.children).unwrap().models =
             Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
 
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
         let answer = fixture
-            .writer(Duration::from_secs(60), task("count the files"))
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("count the files"))
             .await
             .unwrap();
 
@@ -1275,14 +1307,23 @@ pub(crate) mod tests {
             "{answer}"
         );
         assert_eq!(model.requests(), 2);
+        let next = follow_up(&fixture, &parent);
+        let result = fixture.children.run(parent, "local-qwen", next).await;
+        assert!(
+            matches!(result, Err(ChildRefusal::OverBudget(_))),
+            "{result:?}"
+        );
+        assert_eq!(model.requests(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_with_little_time_left_hands_its_parent_the_findings() {
         let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        fixture.broker.messaging.store(true, Ordering::Release);
         let model = crate::tests::ModelScript::new([
             crate::tests::script_call("echo the first file"),
             crate::tests::answer("one file read"),
+            crate::tests::answer("the first file"),
         ]);
         Arc::get_mut(&mut fixture.children).unwrap().models =
             Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
@@ -1311,8 +1352,20 @@ pub(crate) mod tests {
             "one file read\n\nStopped at its limit of 265 seconds before finishing."
         );
         assert_eq!(model.requests(), 2);
+        let next = follow_up(&fixture, &parent);
+        assert_eq!(
+            fixture
+                .children
+                .run(parent, "local-qwen", next)
+                .await
+                .unwrap(),
+            "the first file"
+        );
+        assert_eq!(model.requests(), 3);
         let prompts = model.prompts.lock();
         let text = |index: usize| serde_json::to_string(&prompts[index]).unwrap();
+        assert_eq!(text(2).matches("echo the first file").count(), 1);
+        assert!(text(2).find("one file read").unwrap() < text(2).find("Which file?").unwrap());
         assert!(!text(0).contains("time limit"));
         assert!(text(1).contains("the first file\\n[exit code: 0]"));
         assert!(text(1).contains("You have reached your time limit of 265 seconds"));

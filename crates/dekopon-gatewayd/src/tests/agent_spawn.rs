@@ -12,8 +12,9 @@ use crate::{
 };
 use axum::{body::Body, http::Request, middleware};
 use dekopon_broker_protocol::gateway_control::{
-    ConfigFile, INSPECT_OPERATION, INSPECT_PATH, MESSAGE_OPERATION, MESSAGE_PATH, MODELS_OPERATION,
-    SPAWN_OPERATION, SUBAGENTS_PATH,
+    ConfigFile, HISTORY_CAPABILITY, HISTORY_OPERATION, HISTORY_PATH, INSPECT_OPERATION,
+    INSPECT_PATH, MESSAGE_OPERATION, MESSAGE_PATH, MODELS_OPERATION, SPAWN_OPERATION,
+    SUBAGENTS_PATH,
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_model_token_governor::{Cost, ModelUsage, Tokens};
@@ -374,7 +375,7 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
         tool_message(&reviewer, 1),
         "local-qwen  qwen3 [you]\n[exit code: 0]"
     );
-    assert_eq!(tool_message(&writer, 2), "No issues found.\n[exit code: 0]");
+    assert!(tool_message(&writer, 2).starts_with("No issues found.\n[exit code: 0]\n[gateway: s"));
     assert_eq!(
         tool_message(&writer, 3),
         format!(
@@ -655,6 +656,12 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
     .unwrap();
     binding["allowedHosts"] = json!([authority]);
     assert_eq!(binding["operation"], MESSAGE_OPERATION);
+    let mut history: Value = serde_yaml::from_str(include_str!(
+        "../../../../examples/providers/gateway-control/history-binding.yaml"
+    ))
+    .unwrap();
+    history["allowedHosts"] = json!([authority]);
+    assert_eq!(history["operation"], HISTORY_OPERATION);
     let secrets = json!({
         "apiVersion": dekopon_brokerd::SECRET_MAP_API_VERSION,
         "mapRevision": "spawn-fixture",
@@ -673,7 +680,7 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
                 "id": "spawn", "operation": SPAWN_OPERATION, "capabilities": [ACTION], "sink": "httpBearer",
                 "allowedHosts": [authority], "allowedMethods": ["POST"],
                 "allowedPaths": [{"match": "segmentPrefix", "path": SUBAGENTS_PATH}],
-            }, binding, {
+            }, binding, history, {
                 "id": "inspect", "operation": INSPECT_OPERATION, "capabilities": [INSPECT], "sink": "httpBearer",
                 "allowedHosts": [authority], "allowedMethods": ["GET"],
                 "allowedPaths": [{"match": "exact", "path": INSPECT_PATH}],
@@ -705,7 +712,7 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
                 "allowedHosts": [authority], "allowedMethods": ["POST","GET"], "maxRequests": 1,
                 "maxRequestBytes": 16384, "maxResponseBytes": 4096, "propagateTrace": true,
             }},
-            "capabilities": {(ACTION): {}, (INSPECT): {}, (MODELS): {}, (MESSAGE): {}},
+            "capabilities": {(ACTION): {}, (INSPECT): {}, (MODELS): {}, (MESSAGE): {}, (HISTORY_CAPABILITY): {}},
         }},
     })
 }
@@ -933,9 +940,10 @@ const QUEUED_FOR_NEXT_TURN: &str = "question queued for your parent agent's next
 
 fn asking_policy() -> String {
     format!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         control_policy(),
         include_str!("../../../../examples/providers/gateway-control/message.cedar"),
+        include_str!("../../../../examples/providers/gateway-control/history.cedar"),
     )
 }
 
@@ -2268,9 +2276,13 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
     )
     .await;
     runner.thread_owner.drain().await;
-    assert_eq!(writer.last(2), "all done\n[exit code: 0]");
+
     let failure = writer.last(1);
     let id = failed_helper(&failure);
+    assert_eq!(
+        writer.last(2),
+        format!("all done\n[exit code: 0]\n[gateway: {id} run 2]")
+    );
     serving
         .finish(&[
             ("POST", "/v1/subagents/local-qwen"),
@@ -2298,7 +2310,7 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
             .0
             >= 355
     );
-    assert_eq!(calls.retained.load(Ordering::Relaxed), 0);
+    assert!(calls.histories.retained.load(Ordering::Relaxed) > 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2384,4 +2396,192 @@ async fn forgetting_a_record_drops_pickup_before_the_parent_turn_ends() {
         writer.last(5)
     );
     assert_eq!(reviewer.requests(), 1);
+}
+
+fn run_id(text: &str) -> &str {
+    let (_, line) = text
+        .rsplit_once("[gateway: s")
+        .unwrap_or_else(|| panic!("missing helper in {text}"));
+    let number = line.split_once(" run ").unwrap().0;
+    assert!(number.parse::<u64>().unwrap() > 0);
+    let at = text.len() - line.len() - 1;
+    &text[at..=at + number.len()]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waited_helper_answers_a_follow_up_and_history_stays_out_of_recall() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review the fixture.").await;
+    writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen 'Read the fixture.' & wait"))
+        .then(|prompt| {
+            let text = &prompt.last().unwrap().1;
+            assert!(
+                text.contains("Checked.") && !text.contains("private-fixture"),
+                "{text}"
+            );
+            script_call("jobs --result 1")
+        })
+        .then(|prompt| {
+            let text = &prompt.last().unwrap().1;
+            assert!(text.contains("Checked."), "{text}");
+            script_call(&format!(
+                "dekopon agent history {} --step 1 | cat",
+                run_id(text)
+            ))
+        })
+        .then(|prompt| {
+            assert!(prompt.last().unwrap().1.contains("private-fixture"));
+            let id = run_id(
+                &prompt
+                    .iter()
+                    .find(|(_, text)| text.contains("[gateway: s") && text.contains(" run 1]"))
+                    .unwrap()
+                    .1,
+            );
+            script_call(&format!("dekopon agent history {id} --step 1 & wait"))
+        })
+        .then(|prompt| {
+            assert!(prompt.last().unwrap().1.contains("private-fixture"));
+            let id = run_id(
+                &prompt
+                    .iter()
+                    .find(|(_, text)| text.contains("[gateway: s") && text.contains(" run 1]"))
+                    .unwrap()
+                    .1,
+            );
+            script_call(&format!("dekopon agent message {id} 'What color?' | cat"))
+        })
+        .then(|_| answer("Green."))
+        .then(|_| answer("Ready."));
+    reviewer
+        .then(|_| script_call("echo private-fixture-green"))
+        .then(|_| answer("Checked."))
+        .then(|prompt| {
+            assert_eq!(
+                prompt
+                    .iter()
+                    .filter(|(role, text)| role == "tool" && text.contains("private-fixture-green"))
+                    .count(),
+                1
+            );
+            assert!(prompt.last().unwrap().1.ends_with("What color?"));
+            answer("green")
+        });
+    let mut bound = route(&room.routes, "writer");
+    bound.memory = MemoryPolicy::Persistent(window());
+    bound.memory_knobs = Some(knobs(window()));
+    bound.limits.max_steps = 8;
+    bound.limits.max_capability_calls = 10;
+    for text in ["Review the fixture.", "Next task"] {
+        let mut inbound = message_from(SUBJECT, text);
+        inbound.conversation = direct("second");
+        run_session_serving(
+            Arc::clone(&room.runner),
+            bound.clone(),
+            (inbound, Default::default()),
+            Arc::clone(&room.driver) as Arc<dyn ChatDriver>,
+            room.generation.load().serving(Some(&room.calls)),
+            |_, _| None,
+        )
+        .await;
+    }
+    room.runner.thread_owner.drain().await;
+    let first = writer.last(1);
+    let id = run_id(&first);
+    assert_eq!(run_id(&writer.last(2)), id);
+    assert_eq!(
+        writer.last(5),
+        format!("green\n[exit code: 0]\n[gateway: {id} run 2]")
+    );
+    assert_eq!(room.driver.replies(), ["Green.", "Ready."]);
+    assert_eq!(reviewer.asked(), 3);
+    let recall = writer.prompt(6);
+    assert!(
+        recall
+            .iter()
+            .any(|(_, text)| text.contains("private helper history omitted")),
+        "{recall:?}"
+    );
+    assert!(
+        !recall
+            .iter()
+            .any(|(_, text)| text.contains("private-fixture"))
+    );
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", HISTORY_PATH),
+            ("POST", HISTORY_PATH),
+            ("POST", &format!("{MESSAGE_PATH}/{id}")),
+        ])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncollected_answer_delivers_its_helper_id_once_to_the_later_turn() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review the fixture.").await;
+    let settled = room.settled();
+    writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen 'Review the fixture.' &"))
+        .then(|_| answer("Started."))
+        .then(|prompt| {
+            let notice = &prompt
+                .iter()
+                .find(|(_, text)| text.contains("Checked."))
+                .unwrap()
+                .1;
+            assert_eq!(notice.matches("Checked.").count(), 1);
+            assert!(!notice.contains("one-read"));
+            script_call(&format!(
+                "dekopon agent message 1 late; dekopon agent message 1.7 late; dekopon agent message {} 'Which detail?'",
+                run_id(notice)
+            ))
+        })
+        .then(|_| answer("Green."));
+    reviewer
+        .then(move |_| {
+            settled(1);
+            script_call("echo one-read-green")
+        })
+        .then(|_| answer("Checked."))
+        .then(|prompt| {
+            assert!(
+                prompt
+                    .iter()
+                    .any(|(role, text)| role == "tool" && text.contains("one-read-green"))
+            );
+            assert!(prompt.last().unwrap().1.ends_with("Which detail?"));
+            answer("green")
+        });
+    room.converse(2).await;
+    assert_eq!(writer.asked(), 4);
+    assert_eq!(reviewer.asked(), 3);
+    let result = writer.last(3);
+    let id = run_id(&result);
+    assert!(
+        result.contains("green") && result.ends_with("run 2]"),
+        "{result}"
+    );
+    assert!(
+        result.contains("job 1 has finished") && result.contains("job 1 has no subagent 1.7"),
+        "{result}"
+    );
+    assert!(
+        writer
+            .prompt(2)
+            .iter()
+            .any(|(_, text)| text.contains(&format!("{id} run 1]")))
+    );
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", &format!("{MESSAGE_PATH}/1")),
+            ("POST", &format!("{MESSAGE_PATH}/1.7")),
+            ("POST", &format!("{MESSAGE_PATH}/{id}")),
+        ])
+        .await;
 }

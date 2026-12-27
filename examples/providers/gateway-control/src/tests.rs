@@ -599,3 +599,50 @@ fn native_message_preserves_the_refusal_or_reports_uncertain_delivery() {
         assert_eq!(result.stderr, format!("{expected}\n"));
     }
 }
+
+#[test]
+fn history_is_a_paged_read_and_takes_one_view_at_a_time() {
+    let capability = manifest::<Control>()
+        .unwrap()
+        .capabilities
+        .into_iter()
+        .find(|item| item.id.as_str() == "gateway-control.agent.history")
+        .unwrap();
+    assert_eq!(capability.effect, EffectKind::ReadOnly);
+    for (args, expected) in [
+        (vec![], json!({"calls":false})),
+        (vec!["s7", "--calls"], json!({"id":"s7","calls":true})),
+        (
+            vec!["s7", "--step", "2", "--next", "abc"],
+            json!({"id":"s7","calls":false,"step":2,"next":"abc"}),
+        ),
+    ] {
+        let mut command = vec!["agent", "history"];
+        command.extend(args);
+        assert_eq!(
+            propose(&command, false),
+            CommandRunOutcome::Proposed {
+                capability: capability.id.clone(),
+                input: expected,
+                memory: None,
+                secret_use: None,
+            }
+        );
+    }
+    assert!(matches!(
+        propose(&["agent", "history", "s7", "--calls", "--step", "1"], false),
+        CommandRunOutcome::Rendered { status: 2, .. }
+    ));
+    let CommandRunOutcome::Rendered {
+        stdout, status: 0, ..
+    } = propose(&["agent", "history", "--help"], false)
+    else {
+        panic!("expected help")
+    };
+    assert!(stdout.contains("4 KiB") && stdout.contains("--next"));
+    let mut rendered = Vec::new();
+    let page = format!("{}\n--next abc", "x".repeat(4095 - "\n--next abc".len()));
+    render(Reply::Json, page.as_bytes(), &mut rendered).unwrap();
+    assert_eq!(rendered.len(), 4096);
+    assert_eq!(rendered, format!("{page}\n").as_bytes());
+}

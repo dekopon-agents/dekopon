@@ -16,8 +16,8 @@ use dekopon_broker_host::{
 use dekopon_broker_protocol::{
     ChatScopeClaim, ChatTransportKind, CommandRunOutcome, Conversation, ConversationKind, Trigger,
     gateway_control::{
-        ConfirmedKey, ControlKey, MESSAGE_OPERATION, MODELS_OPERATION, SPAWN_OPERATION,
-        SUBAGENT_MAX_REQUEST_BYTES, Scope, thumbprint,
+        ConfirmedKey, ControlKey, HISTORY_OPERATION, MESSAGE_OPERATION, MODELS_OPERATION,
+        SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES, Scope, thumbprint,
     },
 };
 use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
@@ -911,6 +911,23 @@ impl Subagents {
             .await
             .unwrap();
         (response.status().as_u16(), response.text().await.unwrap())
+    }
+
+    async fn history(&self, scope: &Scope, body: serde_json::Value) -> (u16, String) {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let response = self
+            .client
+            .post(format!("{}{HISTORY_PATH}", self.origin))
+            .bearer_auth(self.token(HISTORY_OPERATION, scope.clone(), &bytes))
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap();
+        assert!(text.len() < 4096);
+        (status, text)
     }
 
     async fn message(&self, scope: &Scope, job: &str, body: serde_json::Value) -> (u16, String) {
@@ -2526,7 +2543,7 @@ async fn pickup_after_a_token_refusal_keeps_stdin_and_only_the_admitted_directio
         serde_json::from_str::<Vec<serde_json::Value>>(&prompts[1]).unwrap(),
         expected
     );
-    assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+    assert!(fixture.live.histories.retained.load(Ordering::Relaxed) > 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2564,17 +2581,34 @@ async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
         fixture.broker.deny_spawn.store(true, Ordering::Release);
         assert_eq!(send(&parent.scope).await.0, 403);
         fixture.broker.deny_spawn.store(false, Ordering::Release);
-        let (a, b) = tokio::join!(send(&parent.scope), send(&parent.scope));
-        let (winner, loser) = if a.0 == 200 { (a, b) } else { (b, a) };
-        assert_eq!(winner, (200, "child answer".into()));
-        assert_eq!(loser, unknown);
-        assert_eq!(send(&parent.scope).await, unknown);
+        let race = || {
+            let bytes = serde_json::to_vec(&json!({"text":"Finish."})).unwrap();
+            let token = listener.token(MESSAGE_OPERATION, parent.scope.clone(), &bytes);
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("{MESSAGE_PATH}/{id}"))
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(bytes))
+                .unwrap();
+            tower_service::Service::call(&mut listener.router.clone(), request)
+        };
+        let (a, b) = tokio::join!(race(), race());
+        let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+        statuses.sort();
+        assert_eq!(statuses, [200, 404]);
+        assert_eq!(send(&parent.scope).await, (200, "child answer".into()));
+        let (_, history) = listener.history(&parent.scope, json!({"id":id})).await;
+        assert!(
+            history.contains("run 3") && history.contains("answered"),
+            "{history}"
+        );
     }
-    assert_eq!(fixture.script.calls(), 4);
+    assert_eq!(fixture.script.calls(), 6);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pickup_refuses_changed_tool_access_and_forgets_the_record_with_its_parent() {
+async fn pickup_refuses_changed_tool_access_but_survives_the_parent_call() {
     let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
     fixture.broker.messaging.store(true, Ordering::Release);
     let listener = Subagents::serve(&fixture).await;
@@ -2591,24 +2625,32 @@ async fn pickup_refuses_changed_tool_access_and_forgets_the_record_with_its_pare
             "the helper's access changed. Check its work before starting again".into()
         )
     );
-    assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.live.histories.retained.load(Ordering::Relaxed), 0);
     let (_, ended) = fail().await;
     let scope = parent.scope.clone();
-    assert!(fixture.live.retained.load(Ordering::Relaxed) > 0);
+    assert!(fixture.live.histories.retained.load(Ordering::Relaxed) > 0);
     drop(parent);
-    assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+    assert!(fixture.live.histories.retained.load(Ordering::Relaxed) > 0);
     let id = helper_failure(&ended).0;
-    let later = fixture.register(&local_claim("writer"), &tree);
-    for caller in [&scope, &later.scope] {
-        assert_eq!(
-            listener
-                .message(caller, id, json!({"text":"Finish."}))
-                .await
-                .0,
-            404
-        );
-    }
-    assert_eq!(fixture.script.calls(), 2);
+    let mut claim = local_claim("writer");
+    let chat = claim.scope.as_mut().unwrap();
+    chat.trigger = Trigger::Job;
+    chat.delivery = Some(dekopon_broker_protocol::DeliveryIdentity::new("later"));
+    let later = fixture.register(&claim, &tree);
+    assert_eq!(
+        listener
+            .message(&scope, id, json!({"text":"Finish."}))
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        listener
+            .message(&later.scope, id, json!({"text":"Finish."}))
+            .await,
+        (200, "child answer".into())
+    );
+    assert_eq!(fixture.script.calls(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2640,7 +2682,15 @@ async fn stop_cancels_a_pickup_and_prevents_another_one() {
     assert_eq!(send(&second).await.0, 404);
     assert_eq!(fixture.script.calls(), 3);
     drop(parent);
-    assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+    fixture.owner.drain().await;
+    assert!(fixture.live.histories.retained.load(Ordering::Relaxed) > 0);
+    let next = fixture.tree(Duration::from_secs(60));
+    let later = fixture.register(&local_claim("writer"), &next);
+    let (_, page) = listener
+        .history(&later.scope, json!({"id":helper_failure(&first).0}))
+        .await;
+    assert!(page.contains("stopped"), "{page}");
+    assert_eq!(fixture.script.calls(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2681,4 +2731,328 @@ async fn a_signed_pickup_with_spawn_access_still_needs_the_message_grant() {
         .await;
     assert_eq!(refused.0, 403);
     assert_eq!(fixture.script.calls(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_pages_the_complete_error_only_for_the_same_owner_run_and_view() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 2).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let claim = local_claim("writer");
+    let parent = fixture.register(&claim, &tree);
+    let mut other = claim.clone();
+    other.subjects =
+        AttestedSubject::one("drn:slack:user:t0123abc:u8xyz".parse().unwrap()).unwrap();
+    let foreign = fixture.register(&other, &tree);
+    let (_, line) = listener
+        .spawn(parent.scope.clone(), "local-qwen", "[long failure]")
+        .await;
+    let id = helper_failure(&line).0;
+    assert!(line.len() <= 512);
+    let (_, list) = listener.history(&parent.scope, json!({})).await;
+    assert!(list.starts_with(id) && !list.contains("💡"));
+    let mut query = json!({"id":id,"step":1});
+    let mut output = String::new();
+    let mut pages = 0;
+    loop {
+        let (status, page) = listener.history(&parent.scope, query.clone()).await;
+        assert_eq!(status, 200, "{page}");
+        pages += 1;
+        let Some((part, next)) = page.rsplit_once("\n--next ") else {
+            output.push_str(&page);
+            break;
+        };
+        output.push_str(part);
+        query["next"] = json!(next);
+    }
+    assert!(pages >= 4);
+    let tag = query["next"].as_str().unwrap().split_once('.').unwrap().0;
+    assert_eq!(
+        listener
+            .history(
+                &parent.scope,
+                json!({"id":id,"step":1,"next": format!("{tag}.1")})
+            )
+            .await
+            .0,
+        400
+    );
+    assert!(
+        output.ends_with(&format!(
+            "model request failed: HTTP 503: {}",
+            "one💡\n".repeat(1800)
+        )),
+        "{output}"
+    );
+    assert_eq!(listener.history(&foreign.scope, query.clone()).await.0, 404);
+    assert_eq!(
+        listener
+            .message(&foreign.scope, id, json!({"text":"Finish."}))
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        listener
+            .history(&parent.scope, json!({"id":id,"next":query["next"]}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(fixture.script.calls(), 1);
+    assert_eq!(
+        listener
+            .message(&parent.scope, id, json!({"text":"Finish."}))
+            .await
+            .0,
+        502
+    );
+    assert_eq!(listener.history(&parent.scope, query).await.0, 400);
+    fixture.broker.workspace.store(true, Ordering::Release);
+    assert_eq!(
+        listener.history(&parent.scope, json!({"id":id})).await.0,
+        404
+    );
+    fixture.broker.workspace.store(false, Ordering::Release);
+    assert_eq!(
+        listener.history(&parent.scope, json!({"id":id})).await.0,
+        404
+    );
+    assert_eq!(fixture.script.calls(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_helper_accepts_in_order_then_only_an_explicit_direction_reopens_it() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 2).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let during = async {
+        fixture.script.entered().await;
+        let (status, list) = listener.history(&parent.scope, json!({})).await;
+        assert_eq!(status, 200);
+        let id = list.split_whitespace().next().unwrap();
+        for word in ["first note", "second note"] {
+            assert_eq!(
+                listener
+                    .message(&parent.scope, id, json!({"text":word}))
+                    .await,
+                (200, format!("{id} accepted · run 1"))
+            );
+        }
+        fixture.script.release.notify_one();
+        id.to_owned()
+    };
+    let (answer, id) = tokio::join!(
+        listener.spawn(parent.scope.clone(), "local-qwen", "[pause]"),
+        during
+    );
+    assert_eq!(answer.0, 200);
+    let seen = fixture.script.prompts.lock()[1].clone();
+    assert!(seen.find("first note").unwrap() < seen.find("second note").unwrap());
+    assert_eq!(
+        listener
+            .message(&parent.scope, &id, json!({"text":"late","steer":true}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(fixture.script.calls(), 2);
+    assert_eq!(
+        listener
+            .message(&parent.scope, &id, json!({"text":"Which test?"}))
+            .await,
+        (200, "child answer".into())
+    );
+    assert_eq!(fixture.script.calls(), 3);
+    let seen = fixture.script.prompts.lock()[2].clone();
+    assert_eq!(seen.matches("first note").count(), 1);
+    assert!(seen.find("child answer").unwrap() < seen.find("Which test?").unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_worker_holds_the_id_until_exit_and_never_wakes_on_unread_mail() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 2).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let (stop, signal) = dekopon_process::CancelSignal::pair();
+    let tree = fixture
+        .tree(Duration::from_secs(60))
+        .with_cancel(vec![signal]);
+    let first = fixture.register(&local_claim("writer"), &tree);
+    let next = fixture.tree(Duration::from_secs(60));
+    let later = fixture.register(&local_claim("writer"), &next);
+    let during = async {
+        fixture.script.entered().await;
+        let (_, list) = listener.history(&later.scope, json!({})).await;
+        let id = list.split_whitespace().next().unwrap();
+        assert_eq!(
+            listener
+                .message(&later.scope, id, json!({"text":"not yet read"}))
+                .await
+                .0,
+            200
+        );
+        stop.cancel();
+        id.to_owned()
+    };
+    let (answer, id) = tokio::join!(
+        listener.spawn(
+            first.scope.clone(),
+            "local-qwen",
+            "[wait] [hold cancellation]"
+        ),
+        during
+    );
+    assert_eq!(answer.0, 502);
+    let send = || listener.message(&later.scope, &id, json!({"text":"next direction"}));
+    assert_eq!(send().await.0, 409);
+    fixture.script.release.notify_one();
+    fixture.owner.drain().await;
+    let (_, page) = listener.history(&later.scope, json!({"id":id})).await;
+    assert!(
+        page.contains("stopped") && page.contains("unread:") && page.contains("not yet read"),
+        "{page}"
+    );
+    assert_eq!(fixture.script.calls(), 1);
+    let (_, step) = listener
+        .history(&later.scope, json!({"id":id,"step":1}))
+        .await;
+    assert_eq!(step.lines().last(), Some("stopped"));
+    assert_eq!(send().await, (200, "child answer".into()));
+    let seen = fixture.script.prompts.lock()[1].clone();
+    assert_eq!(seen.matches("not yet read").count(), 1);
+    assert!(seen.find("not yet read").unwrap() < seen.find("next direction").unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_login_stays_refused_on_an_explicit_follow_up() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 2).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let (status, line) = listener
+        .spawn(parent.scope.clone(), "local-qwen", "[login]")
+        .await;
+    assert_eq!(status, 502);
+    let id = helper_failure(&line).0;
+    assert!(line.contains("401") && line.contains("login refused"));
+    let (_, page) = listener.history(&parent.scope, json!({"id":id})).await;
+    assert!(page.contains("login refused"));
+    assert_eq!(fixture.script.calls(), 1);
+    assert_eq!(
+        listener
+            .message(&parent.scope, id, json!({"text":"What did you learn?"}))
+            .await,
+        (502, line)
+    );
+    assert_eq!(fixture.script.calls(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_distinguishes_commands_results_and_the_last_three_steps() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 2).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let scope = &parent.scope;
+    for (operation, signed) in [
+        (MESSAGE_OPERATION, "{}"),
+        (HISTORY_OPERATION, r#"{"id":"s7"}"#),
+    ] {
+        let result = listener
+            .client
+            .post(format!("{}{HISTORY_PATH}", listener.origin))
+            .bearer_auth(listener.token(operation, scope.clone(), signed.as_bytes()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status().as_u16(), 401);
+    }
+    assert_eq!(
+        listener
+            .spawn(scope.clone(), "local-qwen", "[two steps]")
+            .await
+            .0,
+        200
+    );
+    let (_, list) = listener.history(scope, json!({})).await;
+    let id = list.split_whitespace().next().unwrap();
+    assert_eq!(
+        listener
+            .message(scope, id, json!({"text":"Which part?"}))
+            .await
+            .0,
+        200
+    );
+    let (_, latest) = listener.history(scope, json!({"id":id})).await;
+    assert!(
+        latest.starts_with(&format!("{id} run 2 · local-qwen · answered")),
+        "{latest}"
+    );
+    assert_eq!(
+        latest
+            .lines()
+            .skip(1)
+            .map(|line| line.split_once(" · ").unwrap().0)
+            .collect::<Vec<_>>(),
+        ["step 2", "step 3", "step 4"]
+    );
+    let (_, calls) = listener.history(scope, json!({"id":id,"calls":true})).await;
+    assert_eq!(calls.lines().count(), 2);
+    assert!(
+        calls.contains("echo part-$((1 + 40))")
+            && calls.contains("[exit code: 0]")
+            && !calls.contains("part-41"),
+        "{calls}"
+    );
+    let (_, step) = listener.history(scope, json!({"id":id,"step":1})).await;
+    assert!(
+        step.contains("input: ")
+            && step.contains("[two steps]")
+            && step.contains("part-41")
+            && !step.contains("part-42"),
+        "{step}"
+    );
+    assert_eq!(
+        listener.history(scope, json!({"id":id,"step":5})).await.0,
+        400
+    );
+    assert_eq!(fixture.script.calls(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_a_live_helper_prevents_its_worker_restoring_the_record() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 2).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let claim = local_claim("writer");
+    let parent = fixture.register(&claim, &tree);
+    let forget = async {
+        fixture.script.entered().await;
+        let (_, list) = listener.history(&parent.scope, json!({})).await;
+        assert!(list.contains("running"));
+        fixture.live.histories.forget(&claim);
+        fixture.script.release.notify_one();
+    };
+    let (result, ()) = tokio::join!(
+        listener.spawn(parent.scope.clone(), "local-qwen", "[pause]"),
+        forget
+    );
+    assert_eq!(result.0, 200);
+    assert!(
+        listener
+            .history(&parent.scope, json!({}))
+            .await
+            .1
+            .starts_with("No recent helpers")
+    );
+    assert_eq!(fixture.live.histories.retained.load(Ordering::Acquire), 0);
 }

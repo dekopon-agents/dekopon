@@ -12,22 +12,30 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use dekopon_agent::receipt::{Sent, message_id};
+use dekopon_agent::{
+    BrokerLeg,
+    arrival::{AnswerBy, Cause, RunsAs},
+};
 use dekopon_broker_protocol::{
     AskedRequest, ClientError, TraceParent,
     gateway_control::{
-        MESSAGE_OPERATION, MESSAGE_PATH, MODELS_OPERATION, Refusal, RequestBody, SPAWN_CAPABILITY,
-        SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES, SUBAGENTS_PATH, Scope, SubagentListing,
-        SubagentModel,
+        HISTORY_CAPABILITY, HISTORY_OPERATION, MESSAGE_CAPABILITY, MESSAGE_OPERATION, MESSAGE_PATH,
+        MODELS_OPERATION, Refusal, RequestBody, SPAWN_CAPABILITY, SPAWN_OPERATION,
+        SUBAGENT_MAX_REQUEST_BYTES, SUBAGENTS_PATH, Scope, SubagentListing, SubagentModel,
     },
 };
 use dekopon_core::strict_json;
 use dekopon_process::{CallBudget, JobId, SubagentId};
+use dekopon_shell::CapabilityInvoker as _;
 use sha2::{Digest as _, Sha256};
 use tracing::Instrument as _;
 
 use crate::{
     calls::ParentCall,
-    children::{Assignment, ChildRefusal, HelperId, MODEL_NAME_BYTES, ModelFailure, Task, named},
+    children::{
+        Assignment, Authority, ChildRefusal, Destination, HelperId, MODEL_NAME_BYTES, ModelFailure,
+        PageError, Query, Task, named,
+    },
     config::ModelConfig,
 };
 
@@ -262,9 +270,9 @@ struct Taken {
     report: String,
 }
 
-const UNAVAILABLE: &str = "helper unavailable. Use the ID from a foreground failure in this turn";
-
 enum Unsent {
+    Finishing,
+    Full,
     Unavailable,
     SteeredHelper,
     SpawnDenied,
@@ -285,6 +293,8 @@ impl From<MessageRefusal> for Unsent {
 impl Unsent {
     const fn name(&self) -> &'static str {
         match self {
+            Self::Finishing => "finishing",
+            Self::Full => "full",
             Self::Unavailable => "unavailable",
             Self::SteeredHelper => "steered-helper",
             Self::SpawnDenied => "spawn-denied",
@@ -301,7 +311,16 @@ impl Unsent {
 impl IntoResponse for Unsent {
     fn into_response(self) -> Response {
         match self {
-            Self::Unavailable => text(StatusCode::NOT_FOUND, UNAVAILABLE.to_owned()),
+            Self::Finishing => text(
+                StatusCode::CONFLICT,
+                "the helper is finishing. Check dekopon agent history before sending again"
+                    .to_owned(),
+            ),
+            Self::Full => text(
+                StatusCode::TOO_MANY_REQUESTS,
+                "the helper’s queue is full. Wait for its next step".to_owned(),
+            ),
+            Self::Unavailable => text(StatusCode::NOT_FOUND, PageError::Unavailable.to_string()),
             Self::SteeredHelper => {
                 usage("the helper has stopped. Send the message without --steer")
             }
@@ -318,7 +337,7 @@ impl IntoResponse for Unsent {
             }
             Self::Child(status, line) => text(status, line),
             Self::Address => usage(
-                "use a foreground failure ID such as s7, a job number from jobs, the number a subagent's question shows, or 0 for the agent that started you",
+                "use a helper ID from dekopon agent history such as s7, a job number from jobs, the number a subagent's question shows, or 0 for the agent that started you",
             ),
             Self::Body => usage(r#"send {"text": string} with an optional boolean "steer""#),
             Self::TooLong => usage("the message is over 8192 bytes as JSON; shorten it"),
@@ -436,15 +455,40 @@ impl Sending {
         message: Message,
         sent: Option<Sent>,
     ) -> Result<Taken, Unsent> {
-        if let When::Interrupt = message.steer {
-            return Err(Unsent::SteeredHelper);
-        }
         if message.text.trim().is_empty() {
             return Err(MessageRefusal::MissingText.into());
         }
         let parent = state.calls.parent(&self.scope).ok_or(Unsent::Unavailable)?;
-        let failures = &parent.origin.failures;
-        let spawn = failures.lookup(id, &parent).ok_or(Unsent::Unavailable)?;
+        let histories = &state.calls.histories;
+        let spawn = match histories.lookup(id, &parent).ok_or(Unsent::Unavailable)? {
+            Destination::Live(spawn) => {
+                let current = current(state, &parent, &self.scope, MESSAGE_CAPABILITY).await?;
+                let arrival = crate::session::FromParent {
+                    who: RunsAs {
+                        person: self.scope.subject.clone(),
+                        agent: self.scope.agent.clone(),
+                        cause: Cause::Asked,
+                    },
+                    text: message.text,
+                    when: message.steer,
+                    answers: AnswerBy::FinalAnswer,
+                };
+                let run = histories
+                    .deliver(&spawn, &current, arrival, sent.as_ref())
+                    .map_err(|reason| match reason {
+                        crate::children::Refused::Full => Unsent::Full,
+                        crate::children::Refused::Finished => Unsent::Finishing,
+                    })?;
+                return Ok(Taken {
+                    receivers: 1,
+                    report: format!("{id} accepted · run {run}"),
+                });
+            }
+            Destination::Ended(spawn) => spawn,
+        };
+        if let When::Interrupt = message.steer {
+            return Err(Unsent::SteeredHelper);
+        }
         let check = async {
             let question = Question {
                 client: state.children.client()?,
@@ -453,7 +497,7 @@ impl Sending {
                 invocation: self.scope.invocation.clone(),
                 provider: "gateway-control".parse()?,
             };
-            let request = spawn_request(state, &spawn.model, spawn.body.to_string());
+            let request = spawn_request(state, spawn.model.name(), spawn.body.to_string());
             question
                 .passes(&SPAWN_CAPABILITY.parse()?, &[request])
                 .await
@@ -480,7 +524,7 @@ impl Sending {
             state,
             parent,
             &self.scope,
-            &spawn.model,
+            spawn.model.name(),
             task,
             self.asked_in,
         )
@@ -518,6 +562,80 @@ impl Sending {
             .await
             .map_err(|_untaken| MessageRefusal::ParentBusy)
     }
+}
+
+async fn current(
+    state: &Control,
+    parent: &Arc<ParentCall>,
+    scope: &Scope,
+    capability: &str,
+) -> Result<Authority, Unsent> {
+    let client = state
+        .children
+        .client()
+        .map_err(|error| Unsent::Check(Unlisted::Broker(error)))?;
+    let leg = tokio::select! {
+        biased;
+        () = parent.tree.cancelled() => return Err(Unsent::Unavailable),
+        () = tokio::time::sleep(parent.tree.remaining()) => return Err(Unsent::Unavailable),
+        result = BrokerLeg::connect(client, parent.claim.clone()) => result.map_err(|error| {
+            dekopon_core::warn_event!(event: "gateway_helper_lookup_failed", class: "broker", error: &error);
+            Unsent::Unavailable
+        })?,
+    };
+    if !state
+        .calls
+        .parent(scope)
+        .is_some_and(|call| Arc::ptr_eq(&call, parent))
+    {
+        return Err(Unsent::Unavailable);
+    }
+    let owner = Authority::of(&leg, parent.origin.invitation);
+    if let Some(claim) = leg.attestation() {
+        state.calls.histories.recheck(claim, owner.as_ref());
+    }
+    owner
+        .filter(|_| leg.is_granted(capability))
+        .ok_or(Unsent::Unavailable)
+}
+
+pub(super) async fn history(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    let (scope, bytes) = match signed_body(&state, request, HISTORY_OPERATION, 4096).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Some(parent) = state.calls.parent(&scope) else {
+        return Unsent::Unavailable.into_response();
+    };
+    let query = match decode::<Query>(&bytes) {
+        Ok(query) => query,
+        Err(error) => {
+            tracing::debug!(%error, "history.query.invalid");
+            return text(StatusCode::BAD_REQUEST, PageError::Usage.to_string());
+        }
+    };
+    let authority = match current(&state, &parent, &scope, HISTORY_CAPABILITY).await {
+        Ok(current) => current,
+        Err(error) => return error.into_response(),
+    };
+    match state.calls.histories.page(&parent, &authority, &query) {
+        Ok(body) => text(StatusCode::OK, body),
+        Err(PageError::Unavailable) => Unsent::Unavailable.into_response(),
+        Err(error @ (PageError::Usage | PageError::Step | PageError::Cursor)) => {
+            text(StatusCode::BAD_REQUEST, error.to_string())
+        }
+    }
+}
+
+pub(super) fn history_openapi() -> serde_json::Value {
+    serde_json::json!({"post":{
+        "operationId": "helperHistory",
+        "summary": "Read one page of this parent's helper history",
+        "description": format!("Sign as {HISTORY_OPERATION}. Give an ID for the last three steps, calls for commands or step for details. Repeat the same view with next to continue."),
+        "security": [{"brokerAssertion": []}],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":super::inline_schema::<Query>()}}},
+        "responses":{"200":plain("At most 4 KiB including the next cursor"),"400":plain("Invalid view, step or cursor"), "401":plain("Invalid assertion"), "404":plain("Helper unavailable")}
+    }})
 }
 
 pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
@@ -647,7 +765,9 @@ async fn run_child(
     };
     let (status, line) = match outcome {
         Ok(answer) => return Ok(answer),
-        Err(ChildRefusal::Unavailable) => (StatusCode::NOT_FOUND, UNAVAILABLE.to_owned()),
+        Err(ChildRefusal::Unavailable) => {
+            (StatusCode::NOT_FOUND, PageError::Unavailable.to_string())
+        }
         Err(ChildRefusal::AccessChanged) => (
             StatusCode::FORBIDDEN,
             "the helper's access changed. Check its work before starting again".to_owned(),
@@ -774,12 +894,12 @@ pub(super) fn message_openapi() -> serde_json::Value {
     serde_json::json!({
         "post": {
             "operationId": "messageSubagents",
-            "summary": "Continue a failed foreground helper this turn or message running subagents or your parent",
+            "summary": "Message a live helper, continue an ended helper or ask your parent",
             "description": format!("Sign as {MESSAGE_OPERATION}. Text must be nonblank and at most {} bytes as a JSON string. Set steer to interrupt a subagent's model reply. Scripts finish first. A message to 0 starts a turn when none is running.", Message::MAX_JSON_BYTES),
             "security": [{"brokerAssertion": []}],
             "parameters": [{
                 "name": "job", "in": "path", "required": true,
-                "description": "s7 continues a failed foreground helper without steer, 3 is every running subagent of job 3, 3.482913 is one of them",
+                "description": "s7 messages a helper or starts its next turn without steer, 3 is every running subagent of job 3, 3.482913 is one of them",
                 "schema": {"type": "string", "pattern": r"^(0|s[1-9][0-9]*|[1-9][0-9]*(\.[1-9][0-9]*)?)$"}
             }],
             "requestBody": {
@@ -791,7 +911,7 @@ pub(super) fn message_openapi() -> serde_json::Value {
                 "400": plain("Invalid address or message"),
                 "401": {"description": "Missing, invalid, or mismatched broker assertion"},
                 "403": plain("Helper access refused, subagents cannot message jobs, or the invitation has ended"),
-                "404": plain("No such failed helper this turn, job for this person and conversation, subagent or parent agent"),
+                "404": plain("No such helper, job for this person and conversation, subagent or parent agent"),
                 "409": plain("The job or its subagent is not running, or the parent agent is waiting for it"),
                 "429": plain("No free helper thread, all running subagents have full queues, or the parent agent takes no messages"),
                 "502": plain("Helper or authorization check failed"),

@@ -23,7 +23,7 @@ use axum::{
     routing::{get, post},
 };
 use dekopon_broker_protocol::gateway_control::{
-    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, MAIL_PATH, MAIL_READ_PATH,
+    AgentInspection, HISTORY_PATH, INSPECT_OPERATION, INSPECT_PATH, MAIL_PATH, MAIL_READ_PATH,
     MAIL_SEND_ACROSS_PATH, MAIL_SEND_PATH, MAIL_WHO_PATH, MESSAGE_PATH, Refusal, RequestBody,
     SETTINGS_PATH, SUBAGENTS_PATH, VerifiedAssertion, Verifier,
     jwks::{Location, PublishedKeys, valid_issuer},
@@ -168,6 +168,7 @@ pub fn openapi() -> serde_json::Value {
         },
         "paths": {
             (SETTINGS_PATH): settings_openapi(),
+            (HISTORY_PATH): subagents::history_openapi(),
             (MAIL_PATH): mail::list_openapi(),
             (MAIL_WHO_PATH): mail::who::describe(),
             (format!("{MAIL_READ_PATH}/{{id}}")): mail::read_openapi(),
@@ -273,6 +274,7 @@ pub(crate) fn router(
 ) -> Router {
     Router::new()
         .route(INSPECT_PATH, get(inspect))
+        .route(HISTORY_PATH, post(subagents::history))
         .route(&format!("{MESSAGE_PATH}/{{job}}"), post(subagents::message))
         .route(SUBAGENTS_PATH, get(subagents::models))
         .route(SETTINGS_PATH, get(settings::read).patch(settings::patch))

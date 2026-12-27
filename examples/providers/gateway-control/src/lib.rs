@@ -20,7 +20,7 @@ use spawn::{Spawn, SpawnInput};
 
 const MODELS_HINT: &str = "run `dekopon agent models` to see what you can use";
 
-const PICKUP: &str = "If a foreground helper’s model fails, run `dekopon agent message s7 \"Finish.\"` with the ID shown before this turn ends. It uses the same model and remaining budget.";
+const PICKUP: &str = "Find your helpers with dekopon agent history. Use dekopon agent message s7 'Finish.' to join a live run or start its next turn on the same model with your remaining budget. Job numbers and --steer never restart a helper.";
 
 struct Control;
 
@@ -64,9 +64,14 @@ enum AgentOperation {
         "Example: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  To message it while it runs, start it with & and find its number with jobs.\n  A subagent that runs out of time answers with what it has, and its last line says so.\n\n{MODELS_HINT}"
     ))]
     Spawn(SpawnInput),
-    /// Continue a failed foreground helper, message a running subagent or ask your parent
+    /// List your helpers here. Give an ID to see why it stopped and its last three steps.
     #[command(
-        after_help = format!("{PICKUP} Its answer prints here. Leave out --steer.\n\nA running subagent reads the message at its next step. A script it is running finishes first.\nMessaging a running subagent costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message 3.482913 \"r-7313\"  # answer the one that asked; its question shows this number\n  dekopon agent message 3 \"wrap it up\"  # tell every subagent in job 3\n  dekopon agent message 0 \"which release?\"")
+        after_help = "One request per page, at most 4 KiB. Kept for up to 24 hours after the last run or until restart.\n  dekopon agent history\n  dekopon agent history s7 --step 2\nRepeat the same command with --next CURSOR to read more."
+    )]
+    History(HistoryInput),
+    /// Message a helper or ask your parent. An ended helper starts its next turn and prints its answer.
+    #[command(
+        after_help = format!("{PICKUP} Old commands never run on their own. Add & to work after your reply. The result comes back like any other job.\n\nA running subagent reads the message at its next step. A script it is running finishes first.\nMessaging a running subagent costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message 3.482913 \"r-7313\"  # answer the one that asked; its question shows this number\n  dekopon agent message 3 \"wrap it up\"  # tell every subagent in job 3\n  dekopon agent message 0 \"which release?\"")
     )]
     Message(MessageInput),
 }
@@ -97,6 +102,7 @@ impl Provider for Control {
         PatchSettings,
         Spawn,
         models::Models,
+        History,
         Message,
     );
 
@@ -105,6 +111,9 @@ impl Provider for Control {
             Resource::Agent {
                 operation: AgentOperation::Spawn(input),
             } => return Ok(Proposal::to::<Spawn>(input)),
+            Resource::Agent {
+                operation: AgentOperation::History(input),
+            } => Proposal::to::<History>(input),
             Resource::Agent {
                 operation: AgentOperation::Message(input),
             } => Proposal::to::<Message>(input),
@@ -175,6 +184,48 @@ impl Capability for Inspect {
             },
             out,
         )
+    }
+}
+
+#[derive(Args, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HistoryInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    /// List commands in order
+    #[arg(long, requires = "id", conflicts_with = "step")]
+    #[serde(default)]
+    calls: bool,
+    /// Show one step with its input and result
+    #[arg(long, requires = "id", value_name = "N")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<std::num::NonZeroUsize>,
+    /// Read the next page
+    #[arg(long, value_name = "CURSOR")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
+}
+
+struct History;
+
+impl Capability for History {
+    type Provider = Control;
+    const NAME: &'static str = "agent.history";
+    const DESCRIPTION: &'static str = "Read your helpers' recent runs, commands and results";
+    const EFFECT: EffectKind = EffectKind::ReadOnly;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = HistoryInput;
+    type Needs = (Http, Settings<Endpoint>);
+    type Error = ControlError;
+
+    fn run(
+        input: HistoryInput,
+        (http, settings): Self::Needs,
+        out: &mut Stdout,
+    ) -> Result<(), ControlError> {
+        let body = serde_json::to_vec(&input).map_err(ControlError::Encode)?;
+        let request = json_request("POST", "/v1/agent/history", settings, body)?;
+        send(&http, request, Reply::Json, out)
     }
 }
 
