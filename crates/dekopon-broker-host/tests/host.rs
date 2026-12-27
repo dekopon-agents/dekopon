@@ -161,6 +161,24 @@ fn http_constraints(authority: String, method: &str) -> ExecutionConstraints {
     }
 }
 
+#[tokio::test]
+async fn the_host_links_the_checked_in_probes() {
+    for name in [
+        "cli-probe-provider.wasm",
+        "clock-probe-provider.wasm",
+        "clock-raw-probe-provider.wasm",
+        "http-probe-provider.wasm",
+        "http-raw-probe-provider.wasm",
+        "storage-probe-provider.wasm",
+    ] {
+        let registry =
+            BrokerProviderRegistry::load([provider_fixture(name)], BrokerHostLimits::default())
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(registry.manifests().count(), 1, "{name}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::wildcard_enum_match_arm,

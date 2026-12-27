@@ -5,7 +5,7 @@ use std::{
 
 use dekopon_broker_host::{
     AskedLogin, HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, RequestDenial,
-    SECRET_DENIED, SECRET_UNBOUND, UnusableLogin, WorkByHost,
+    SECRET_DENIED, SECRET_UNBOUND, UnusableLogin,
 };
 use dekopon_broker_protocol::pre_execution_denial;
 use dekopon_concurrency::Receiver;
@@ -99,7 +99,6 @@ pub(crate) struct LoginDesk<'a> {
     pub(crate) defaults: &'a [&'a SecretUseBinding],
     pub(crate) listed: &'a BTreeSet<SecretDrn>,
     pub(crate) egress_profile: Option<&'a SecretDrn>,
-    pub(crate) work: WorkByHost,
 }
 
 impl LoginDesk<'_> {
@@ -161,20 +160,6 @@ impl LoginDesk<'_> {
                     picked.insert(binding.binding_id.clone(), login.clone());
                 })?
         };
-        let work_login = binding.secret.clone();
-        // A job starts only once the gateway can match a Stop to it.
-        self.work.settle(work_login).await.map_err(|error| {
-            tracing::debug!(
-                event = "broker_work_undeclared",
-                invocation = %self.invocation,
-                %error,
-                "broker.work.undeclared"
-            );
-            LoginRefusal::Failed(UnusableLogin {
-                code: "work-undeclared",
-                detail: None,
-            })
-        })?;
         Ok(login)
     }
 
@@ -427,7 +412,6 @@ impl Broker {
         (CommandLogin::NeedsRunner { listed, open }, None)
     }
 
-    // Stop names the `sink: none` entry a job started under, and that name never takes a login.
     fn named_anonymous(
         &self,
         context: &AuthenticatedContext,
@@ -450,16 +434,6 @@ impl Broker {
                 bindings: vec![binding],
                 listed: &list.default,
             })
-    }
-
-    // Stop always names the login the work started with: an unnamed cancel could take whichever
-    // login is open by then, and end another account's job of the same name.
-    #[must_use]
-    pub fn stop_login(&self, cancel: &CapabilityId, started: SecretDrn) -> SecretUseProposal {
-        self.secrets
-            .http_binding(cancel, &started)
-            .and_then(SecretUseBinding::proposal)
-            .unwrap_or(SecretUseProposal::HttpBearer { secret: started })
     }
 
     fn login_when_unnamed(

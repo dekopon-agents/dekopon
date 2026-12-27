@@ -728,7 +728,6 @@ async fn a_reader_stop_at_the_last_write_keeps_only_the_preview_and_sends_no_fil
                 via: CancelVia::NativeStop
             })
         );
-        assert!(turn.cancellation.cancelled_by_owner());
         assert_eq!(
             delivery,
             crate::progress::Delivery::Stopped {

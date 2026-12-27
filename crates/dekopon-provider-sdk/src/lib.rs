@@ -27,7 +27,6 @@ pub mod provider;
 mod random;
 pub mod signed_download;
 mod spawn;
-mod stop;
 mod storage;
 
 pub use provider::{

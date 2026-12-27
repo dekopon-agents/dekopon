@@ -62,12 +62,11 @@ mod settings;
 pub mod skills;
 mod spawn;
 mod stdio;
-mod stop;
 mod storage;
 mod test_component_memo;
 pub use allowance::{CallAllowance, OpenCall};
 use clock::ClockState;
-pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
+pub use dekopon_broker_protocol::{Streams, UpcallStdin, UpcallStreams};
 pub use dekopon_http_host::{
     AskedLogin, AssertionScope, Header as HttpHeader, HostLogin, HostLogins, HttpHostCeilings,
     HttpRequestFacts, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, PolicyViolation,
@@ -77,7 +76,7 @@ pub use dekopon_http_host::{
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,
-    LoginsByHost, NonPublicHttpsAuthority, PlaintextHostError, PlaintextHosts, destinations_cover,
+    NonPublicHttpsAuthority, PlaintextHostError, PlaintextHosts, destinations_cover,
 };
 use http::{HttpCeilings, HttpState};
 pub use metadata::LoadedProviderMetadata;
@@ -85,12 +84,11 @@ use metadata::identify_bytes;
 #[cfg(feature = "native-test")]
 pub use native_workspace::{TestWorkspace, TestWorkspaceSession};
 use settings::SettingsState;
-pub use spawn::{ScriptRequest, UpcallRequest};
+pub use spawn::ScriptRequest;
 pub use stdio::{
     MAX_READ_BYTES, MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER, StdioAdmissionError, StdioTrap,
     ZERO_FAILURE_STATUS_NOTE,
 };
-pub use stop::{ConversationClosed, WorkByHost};
 pub use test_component_memo::{TestComponentMemoization, enable_test_component_memoization};
 
 pub(crate) mod bindings {
@@ -585,7 +583,6 @@ impl Runtime {
                 assets: asset::AssetState::disabled(),
                 stdio: stdio::StdioState::none(),
                 spawn: spawn::SpawnState::default(),
-                stop: stop::StopState::default(),
                 table: storage::new_table(),
                 instantiations: 0,
             },
@@ -625,7 +622,6 @@ struct StoreState {
     settings: SettingsState,
     stdio: stdio::StdioState,
     spawn: spawn::SpawnState,
-    stop: stop::StopState,
     table: wasmtime::component::ResourceTable,
     instantiations: u64,
 }
@@ -1407,11 +1403,6 @@ impl BrokerWasmProvider {
         };
         let reused = derivable.as_ref().and_then(derivation::Derivable::retained);
 
-        let work_login = match (&http.logins, &constraints.secret_use) {
-            (Some(logins), _) => stop::WorkIdentity::ByHost(logins.work.clone()),
-            (None, Some(grant)) => stop::WorkIdentity::Bound(grant.secret.clone()),
-            (None, None) => stop::WorkIdentity::Anonymous,
-        };
         let operation_timeout = Duration::from_millis(constraints.timeout_ms);
         let mut ceilings = self.runtime.http_ceilings();
         if let Some(pin) = test_imports.and_then(|imports| imports.loopback_https_pin.as_ref()) {
@@ -1463,7 +1454,6 @@ impl BrokerWasmProvider {
             .map_err(|source| BrokerHostError::StdioAdmission { source })?;
         store.data_mut().spawn =
             spawn::SpawnState::invoke(assets.upcalls.take(), self.runtime.limits.max_input_bytes);
-        store.data_mut().stop = stop::StopState::invoke(&self.manifest.capabilities, work_login);
         store.data_mut().assets = asset::AssetState::invoke(
             assets,
             constraints.asset.clone().unwrap_or_default(),

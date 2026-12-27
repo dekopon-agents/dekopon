@@ -12,8 +12,8 @@ use std::{
 
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerInvocationFailure, BrokerProviderRegistry,
-    HostCallRejection, LeftWork, ScriptRequest, TestImports, TestWorkspace, TestWorkspaceSession,
-    UpcallRequest, UpcallStdin, WorkPhase,
+    HostCallRejection, ScriptRequest, TestImports, TestWorkspace, TestWorkspaceSession,
+    UpcallStdin,
 };
 use dekopon_broker_protocol::{ChildUsage, UpcallExit};
 use dekopon_capability::{
@@ -507,10 +507,7 @@ impl<P: Provider> Run<P> {
         if fed.is_some_and(|result| result.is_err()) {
             return Err(HarnessError::Fixture("stdin feeder"));
         }
-        let Answered {
-            children,
-            left_work,
-        } = answered?;
+        let children = answered?;
         let stdout = captured.map_err(|_error| HarnessError::Fixture("stdout capture"))??;
         if stdout.len() > 16 * 1024 * 1024 {
             return Err(HarnessError::Fixture("stdout exceeds capture limit"));
@@ -538,7 +535,6 @@ impl<P: Provider> Run<P> {
             http_request: http_request?,
             assets,
             children,
-            left_work,
         })
     }
 }
@@ -573,33 +569,18 @@ fn capture_stdout(
     (capture, ready)
 }
 
-#[derive(Default)]
-struct Answered {
-    children: Vec<ChildRun>,
-    left_work: Vec<LeftWork>,
-}
-
 async fn answer_upcalls(
-    mut upcalls: dekopon_concurrency::Receiver<UpcallRequest>,
+    mut upcalls: dekopon_concurrency::Receiver<ScriptRequest>,
     mut scripts: VecDeque<ChildScript>,
-) -> Result<Answered, HarnessError> {
-    let mut answered = Answered::default();
+) -> Result<Vec<ChildRun>, HarnessError> {
+    let mut children = Vec::new();
     while let Some(request) = upcalls.recv().await {
         let ScriptRequest {
             script,
             stdin,
             streams,
             reply,
-        } = match request {
-            UpcallRequest::Script(request) => request,
-            UpcallRequest::LeftWork {
-                work, delivered, ..
-            } => {
-                answered.left_work.push(work);
-                delivered.send(()).ok();
-                continue;
-            }
-        };
+        } = request;
         let Some(expected) = scripts.pop_front().filter(|next| next.script == script) else {
             return Err(HarnessError::Fixture(UNEXPECTED_CHILD));
         };
@@ -616,7 +597,7 @@ async fn answer_upcalls(
                 input.extend_from_slice(&chunk[..size.min(remaining)]);
             }
         }
-        answered.children.push(ChildRun {
+        children.push(ChildRun {
             script,
             stdin: match stdin {
                 UpcallStdin::None => ChildInput::None,
@@ -642,7 +623,7 @@ async fn answer_upcalls(
     if !scripts.is_empty() {
         return Err(HarnessError::Fixture("expected child not run"));
     }
-    Ok(answered)
+    Ok(children)
 }
 
 fn async_stream(fd: OwnedFd) -> std::io::Result<tokio::net::UnixStream> {
@@ -660,7 +641,6 @@ pub struct ComponentOutput {
     pub http_request: Option<Request>,
     pub assets: dekopon_broker_host::asset::AssetOutputs,
     pub children: Vec<ChildRun>,
-    pub left_work: Vec<LeftWork>,
 }
 
 struct Exchanges {
@@ -974,7 +954,6 @@ pub struct Native<P: Provider> {
     requests: Arc<Mutex<Vec<Request>>>,
     scripts: VecDeque<ChildScript>,
     children: Arc<Mutex<Vec<ChildRun>>>,
-    left_work: Arc<Mutex<Vec<LeftWork>>>,
     workspace: Option<(Workspace, StorageAccess)>,
     _provider: PhantomData<P>,
 }
@@ -992,7 +971,6 @@ impl<P: Provider> Default for Native<P> {
             requests: Arc::new(Mutex::new(Vec::new())),
             scripts: VecDeque::new(),
             children: Arc::new(Mutex::new(Vec::new())),
-            left_work: Arc::default(),
             workspace: None,
             _provider: PhantomData,
         }
@@ -1070,10 +1048,6 @@ impl<P: Provider> Native<P> {
         self.children.lock().clone()
     }
     #[must_use]
-    pub fn left_work(&self) -> Vec<LeftWork> {
-        self.left_work.lock().clone()
-    }
-    #[must_use]
     pub fn call(&self, capability: &str, input: &str) -> NativeOutput {
         let scripts = Arc::new(Mutex::new(self.scripts.clone()));
         let finished = Arc::new(Mutex::new(None));
@@ -1098,7 +1072,6 @@ impl<P: Provider> Native<P> {
             requests: Arc::clone(&self.requests),
             scripts: Arc::clone(&scripts),
             children: Arc::clone(&self.children),
-            left_work: Arc::clone(&self.left_work),
         };
         let stdout = Captured::default();
         let stdio = NativeStdio {
@@ -1174,7 +1147,6 @@ struct FakePort {
     requests: Arc<Mutex<Vec<Request>>>,
     scripts: Arc<Mutex<VecDeque<ChildScript>>>,
     children: Arc<Mutex<Vec<ChildRun>>>,
-    left_work: Arc<Mutex<Vec<LeftWork>>>,
 }
 
 impl FakePort {
@@ -1291,16 +1263,6 @@ impl Port for FakePort {
             },
             stdout: Box::new(std::io::Cursor::new(expected.stdout)),
         }
-    }
-    fn declare_work(&mut self, phase: WorkPhase, capability: &str, input_json: &str) {
-        self.left_work.lock().push(LeftWork {
-            phase,
-            capability: capability
-                .parse()
-                .unwrap_or_else(|error| panic!("{}", HarnessError::Identifier(error))),
-            input: serde_json::from_str(input_json)
-                .unwrap_or_else(|error| panic!("the input that ends the work: {error}")),
-        });
     }
     fn now_unix_millis(&mut self) -> u64 {
         self.clock

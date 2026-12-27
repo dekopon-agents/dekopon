@@ -128,7 +128,6 @@ mod journal_sharing;
 mod journaled_window;
 #[path = "tests/late_forward.rs"]
 mod late_forward;
-mod left_work;
 mod liveness;
 mod local_transport;
 #[path = "tests/lost_task.rs"]

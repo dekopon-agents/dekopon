@@ -107,7 +107,6 @@ fn declared_imports(set: ImportSet) -> BTreeSet<String> {
         (ImportSet::WORKSPACE, "dekopon:storage/workspace@0.2.0"),
         (ImportSet::ASSETS, ASSET_IMPORT),
         (ImportSet::SPAWN, "dekopon:spawn/run@0.2.0"),
-        (ImportSet::STOP, "dekopon:stop/work@0.1.0"),
     ]
     .into_iter()
     .filter_map(|(bit, name)| set.contains(bit).then_some(name.to_owned()))
