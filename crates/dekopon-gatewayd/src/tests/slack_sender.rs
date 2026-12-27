@@ -3,7 +3,7 @@ use crate::{
     follow::{FollowHome, FollowTable},
     gateway::{CurrentGeneration, Gateway},
 };
-use dekopon_test_support::{CaptureLayer, provider_fixture, shutdown_on};
+use dekopon_test_support::{CaptureLayer, shutdown_on};
 use std::os::unix::fs::OpenOptionsExt as _;
 use tracing::instrument::WithSubscriber as _;
 
@@ -129,7 +129,7 @@ async fn start_broker(
     let config = json!({
         "apiVersion": dekopon_brokerd::CONFIG_API_VERSION,
         "socketPath": socket_path, "policiesPath": policy_path, "secretMapPath": secret_map_path,
-        "providers": [provider_fixture("http-probe-provider.wasm"), provider_fixture("follow-provider.wasm")],
+        "providers": [private_provider(directory, "http-probe-provider.wasm"), private_provider(directory, "follow-provider.wasm")],
         "identities": [{"uid": uid, "principal": "gateway",
             "actor": {"type": "service", "principal": "gateway"},
             "attestor": {"namespaces": [format!("drn:slack:user:{TEAM}:*")]}}],

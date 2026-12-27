@@ -61,7 +61,7 @@ async fn the_first_request_bounds_each_grants_page_and_a_typed_help_prints_it_wh
     let directory = temporary();
     let root = directory.path().canonicalize().unwrap();
     let component = root.join("fs.wasm");
-    fs::write(&component, fs_component()).unwrap();
+    write_source(&component, fs_component());
     let config = json!({
         "providers": [component],
         "principals": {
@@ -148,9 +148,9 @@ async fn a_turn_sends_the_consoles_tool_text_and_adds_only_status_words() {
     let directory = temporary();
     let root = directory.path().canonicalize().unwrap();
     let component = root.join("fs.wasm");
-    fs::write(&component, fs_component()).unwrap();
+    write_source(&component, fs_component());
     let config = json!({
-        "providers": [component, dekopon_test_support::provider_fixture("gateway-actions-provider.wasm")],
+        "providers": [component, private_provider(&root, "gateway-actions-provider.wasm")],
         "principals": {"alice":{"subjects":["drn:slack:user:t0123abc:u9xyz"]}},
         "capabilities":{
             "fs":{"constraints":{"timeoutMs":30000},
@@ -231,7 +231,7 @@ async fn two_speakers_share_one_tool_page_and_each_types_help_for_their_own_logi
         &serde_json::to_vec(&map).unwrap(),
     );
     let config = json!({
-        "providers": [dekopon_test_support::provider_fixture("http-probe-provider.wasm")],
+        "providers": [private_provider(&root, "http-probe-provider.wasm")],
         "secretMapPath": root.join("secrets.json"),
         "principals": {
             "alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]},
@@ -356,7 +356,7 @@ async fn check_workspace_hold(session: Session) {
     let directory = temporary();
     let root = directory.path().canonicalize().unwrap();
     let component = root.join("fs.wasm");
-    fs::write(&component, fs_component()).unwrap();
+    write_source(&component, fs_component());
     let mut storage = json!(dekopon_storage_host::StorageLimits::default());
     storage["rootPath"] = json!(root.join("storage"));
     storage["fs"]["reclaimBudgetBytes"] = json!(2);
@@ -508,7 +508,7 @@ fn check_startup_sweep(root: &Path) {
 async fn a_refused_command_lists_only_the_speakers_grants_and_the_next_command_runs() {
     let directory = temporary();
     let config = json!({
-        "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm")],
+        "providers": [private_provider(directory.path(), "cli-probe-provider.wasm")],
         "principals": {
             "alice":{"subjects":["drn:slack:user:t0123abc:u9xyz"]},
             "bob":{"subjects":["drn:slack:user:t0123abc:u8xyz"]}

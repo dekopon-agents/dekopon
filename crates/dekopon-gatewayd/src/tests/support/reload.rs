@@ -13,11 +13,10 @@ pub(crate) fn broker_generation(
 
 pub(crate) fn catalog_root() -> tempfile::TempDir {
     let root = temporary();
-    fs::write(
+    write_source(
         root.path().join("dekopon.yaml"),
         catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    );
     root
 }
 

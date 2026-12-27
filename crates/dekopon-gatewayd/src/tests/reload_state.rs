@@ -13,13 +13,12 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     let root = temporary();
     let other = catalog_text(true, Some("reasoning")).replace("name: reviewer", "name: other");
     let catalog = root.path().join("catalog");
-    fs::create_dir(&catalog).unwrap();
-    fs::write(
+    create_source_dir(&catalog);
+    write_source(
         catalog.join("reviewer.yaml"),
         catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
-    fs::write(catalog.join("other.yaml"), other).unwrap();
+    );
+    write_source(catalog.join("other.yaml"), other);
     let mut document = document(root.path());
     document["catalogPath"] = json!(catalog);
     document["broker"]["serverUid"] = json!(crate::current_uid());

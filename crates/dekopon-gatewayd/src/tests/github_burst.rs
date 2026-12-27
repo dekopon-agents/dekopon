@@ -69,12 +69,7 @@ async fn fixture_with_runs(models: Arc<dyn ModelFactory>, runs: &str) -> Fixture
 }
 
 async fn fixture_on(models: Arc<dyn ModelFactory>, maximum: usize, runs: Option<&str>) -> Fixture {
-    let directory = temporary();
-    fs::write(
-        directory.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let directory = catalog_root();
     let mut doc = document(directory.path());
     doc["transports"][0] =
         json!({"kind":"githubWebhook","name":"github","bind":"127.0.0.1:9080","secretEnv":"PATH"});

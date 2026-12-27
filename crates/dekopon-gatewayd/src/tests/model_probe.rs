@@ -620,9 +620,8 @@ async fn catalog_rebinding_uses_the_active_routes_and_refuses_the_reload() {
         openrouter_endpoint: Some(vendor.endpoint.clone()),
         environment: |variable| (variable == "PATH").then(|| PROBE_KEY.into()),
     };
-    let root = temporary();
+    let root = catalog_root();
     let catalog = root.path().join("dekopon.yaml");
-    fs::write(&catalog, catalog_text(true, Some("reasoning"))).unwrap();
     let mut document = document(root.path());
     let mut first = openrouter_model("first", "vendor/first", 5_000);
     first["apiKeyEnv"] = json!("PATH");
@@ -709,7 +708,7 @@ async fn a_candidate_catalog_override_does_not_rebind_the_against_baseline() {
     let vendor = spawn_fake_vendor();
     let root = catalog_root();
     let candidate_catalog = root.path().join("candidate-agents.yaml");
-    fs::write(&candidate_catalog, catalog_text(true, Some("vision"))).unwrap();
+    write_source(&candidate_catalog, catalog_text(true, Some("vision")));
     let mut document = document(root.path());
     let mut first = openrouter_model("first", "vendor/first", 5_000);
     first["classes"] = json!(["reasoning"]);

@@ -255,11 +255,6 @@ impl World {
     async fn new(connections: Vec<Vec<Value>>) -> Self {
         let (logs, guard) = capture_spans();
         let directory = catalog_root();
-        fs::set_permissions(
-            directory.path().join("dekopon.yaml"),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
         let socket = spawn_discord_connections_mock(connections, None, 60_000, true);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

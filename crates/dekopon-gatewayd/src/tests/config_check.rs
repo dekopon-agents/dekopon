@@ -224,7 +224,7 @@ async fn check_reports_an_unknown_route_agent_beside_a_fragment_collision() {
 async fn malformed_single_file_names_the_file_without_model_or_route_diagnostics() {
     let root = temporary();
     let path = root.path().join("gateway.yaml");
-    fs::write(&path, "models: [\n").unwrap();
+    write_source(&path, "models: [\n");
     let report = crate::check(&path, None, Some(&crate::ProbeScope::Every)).await;
     assert!(
         matches!(report.problems.as_slice(), [crate::GatewaydError::Config(
@@ -269,7 +269,7 @@ async fn malformed_fragment_reports_only_its_file_without_inventing_model_or_rou
     let root = temporary();
     let directory = check_fixture(root.path(), "reviewer", &[]);
     let path = directory.join("broken.yaml");
-    fs::write(&path, "models: [\n").expect("malformed fragment");
+    write_source(&path, "models: [\n");
     let report = crate::check(&directory, None, Some(&crate::ProbeScope::Every)).await;
     assert!(
         matches!(report.problems.as_slice(), [crate::GatewaydError::Config(
@@ -296,12 +296,7 @@ async fn malformed_fragment_reports_only_its_file_without_inventing_model_or_rou
 
 #[tokio::test]
 async fn check_takes_a_declared_fauxlack_world_and_reports_every_fault_in_one() {
-    let directory = temporary();
-    fs::write(
-        directory.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let directory = catalog_root();
     let mut config = document(directory.path());
     let socket = directory.path().join("fauxlack.sock");
     config["fauxlack"] = json!({"socketPath": socket, "servers": [{
