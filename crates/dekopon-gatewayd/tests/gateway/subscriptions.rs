@@ -893,7 +893,17 @@ when { context has event
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_denied_closing_ends_silently_even_when_restored_under_another_agent() {
-    for agent in [AGENT, "previous-agent"] {
+    let withhold_closure = r#"@id("withhold-closure")
+forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", resource)
+when { context has event && context.event.repo == "widget"
+    && context.event has number && context.event.number == 781 };"#;
+    let withhold_all = r#"@id("withhold-all")
+forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", resource);"#;
+    for (agent, policy) in [
+        (AGENT, withhold_all),
+        (AGENT, withhold_closure),
+        ("previous-agent", withhold_closure),
+    ] {
         let audit = Audit::exclusive().await;
         let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
         let root = anchored(&chat).await;
@@ -903,10 +913,7 @@ async fn a_denied_closing_ends_silently_even_when_restored_under_another_agent()
         row["kind"]["told"] = json!(1);
         row["pending"] = json!({"text":"merged","notice":"acme/widget#781 merged"});
         let mut settings = Settings::new(vec![row]);
-        settings.policy = r#"@id("withhold-closure")
-forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", resource)
-when { context has event && context.event.repo == "widget"
-    && context.event has number && context.event.number == 781 };"#;
+        settings.policy = policy;
         let fixture = boot_subscriptions(
             &chat,
             temporary(),
