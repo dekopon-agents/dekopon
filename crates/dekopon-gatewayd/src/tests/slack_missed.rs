@@ -568,7 +568,12 @@ impl World {
 
     async fn granted(grant: Grant) -> Self {
         let (logs, guard) = capture_spans();
-        let directory = temporary();
+        let directory = catalog_root();
+        fs::set_permissions(
+            directory.path().join("dekopon.yaml"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         let sockets = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", http.local_addr().unwrap());
@@ -585,11 +590,6 @@ impl World {
             .fallback(fake_http)
             .with_state(Arc::clone(&slack));
         tokio::spawn(async move { axum::serve(http, service).await.unwrap() });
-        fs::write(
-            directory.path().join("dekopon.yaml"),
-            catalog_text(true, Some("reasoning")),
-        )
-        .unwrap();
         let broker = brokered(directory.path(), grant);
         let mut config = document(directory.path());
         config["broker"]["serverUid"] = json!(crate::current_uid());
