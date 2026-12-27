@@ -173,13 +173,15 @@ pub enum GrantRefusal {
         identities: usize,
     },
     Refused {
+        denial: Option<Box<dekopon_broker::PolicyDenial>>,
         reason: &'static str,
-        policy_ids: Vec<String>,
+        policy_ids: Box<[String]>,
     },
     Login {
+        denial: Option<Box<dekopon_broker::PolicyDenial>>,
         logins: Vec<SecretDrn>,
         reason: &'static str,
-        policy_ids: Vec<String>,
+        policy_ids: Box<[String]>,
         detail: Option<Box<ProviderFailureDetail>>,
     },
 }
@@ -235,13 +237,21 @@ impl fmt::Display for Refused {
                     "{identities} candidate identities have principal {via}"
                 )
             }
-            Self::Grant(GrantRefusal::Refused { reason, policy_ids }) if policy_ids.is_empty() => {
-                formatter.write_str(reason)
-            }
-            Self::Grant(GrantRefusal::Refused { reason, policy_ids }) => {
-                write!(formatter, "{reason} by {}", policy_ids.join(", "))
+            Self::Grant(GrantRefusal::Refused {
+                reason,
+                denial,
+                policy_ids,
+            }) => {
+                formatter.write_str(reason)?;
+                if let Some(denial) = denial {
+                    write!(formatter, ": {denial}")?;
+                } else if !policy_ids.is_empty() {
+                    write!(formatter, " by {}", policy_ids.join(", "))?;
+                }
+                Ok(())
             }
             Self::Grant(GrantRefusal::Login {
+                denial,
                 logins,
                 reason,
                 policy_ids,
@@ -255,6 +265,9 @@ impl fmt::Display for Refused {
                     }
                     Some(detail) => write!(formatter, ": {detail}")?,
                     None => {}
+                }
+                if let Some(denial) = denial {
+                    write!(formatter, ": {denial}")?;
                 }
                 write!(
                     formatter,
@@ -454,9 +467,10 @@ async fn run_step(
             .check_login(&context, &step.capability, named, &mut decision)
             .map_err(|refusal| {
                 Refused::Grant(GrantRefusal::Login {
+                    denial: refusal.policy_denial().cloned().map(Box::new),
                     logins: refusal.secrets,
                     reason: refusal.reason,
-                    policy_ids: refusal.policy_ids,
+                    policy_ids: refusal.policy_ids.into_boxed_slice(),
                     detail: refusal.detail,
                 })
             })?;
@@ -493,8 +507,9 @@ fn attesting_peer<'ready>(
 
 fn grant(refusal: dekopon_broker::Refusal) -> Refused {
     Refused::Grant(GrantRefusal::Refused {
+        denial: refusal.policy_denial().cloned().map(Box::new),
         reason: refusal.reason,
-        policy_ids: refusal.policy_ids,
+        policy_ids: refusal.policy_ids.into_boxed_slice(),
     })
 }
 
