@@ -231,12 +231,12 @@ enum Phase {
     Live {
         child: Weak<Subagent>,
         answers: AnswerBy,
-        run: Arc<HelperRun>,
     },
     Ended(Box<Saved>),
 }
 
 struct Record {
+    run: Arc<HelperRun>,
     owner: Arc<Authority>,
     parent: Option<HelperId>,
     spawn: Arc<Spawn>,
@@ -271,7 +271,6 @@ type Records = HashMap<HelperId, Record>;
 struct Delivery {
     run: Weak<HelperRun>,
     owner: Arc<Authority>,
-    model: Arc<crate::config::ModelConfig>,
 }
 
 #[derive(Default)]
@@ -309,30 +308,20 @@ impl Assignment {
 }
 
 impl Histories {
-    pub(crate) fn permits(
+    pub(crate) fn permits<'a>(
         &self,
         owner: &Authority,
-        routes: &crate::routes::RoutingTable,
-        helpers: &[Arc<HelperRun>],
-        mut private: impl Iterator<Item = u64>,
+        mut runs: impl Iterator<Item = &'a Arc<HelperRun>>,
     ) -> bool {
         let store = self.store.lock();
-        helpers.iter().all(|run| {
+        runs.all(|run| {
             store
                 .deliveries
                 .get(&(HelperId(run.id), run.number))
                 .is_some_and(|delivery| {
                     delivery.run.ptr_eq(&Arc::downgrade(run))
                         && delivery.owner.still_allowed_by(owner)
-                        && routes.models.get(delivery.model.name()) == Some(&delivery.model)
                 })
-        }) && private.all(|id| {
-            store.records.get(&HelperId(id)).is_some_and(|record| {
-                record.parent.is_none()
-                    && record.owner.as_ref() == owner
-                    && record.same_model(routes)
-                    && record.fresh(Instant::now())
-            })
         })
     }
 
@@ -391,18 +380,14 @@ impl Histories {
             return Err(Refused::Finished);
         }
         match &record.phase {
-            Phase::Live {
-                child,
-                answers,
-                run,
-            } => {
+            Phase::Live { child, answers } => {
                 let child = child.upgrade().ok_or(Refused::Finished)?;
                 message.answers = *answers;
                 let lands = message.lands();
                 let text = message.words().at_arrival().ok_or(Refused::Finished)?;
                 child.arrive(&lands, &Shown::new(text), sent)?;
                 child.answered();
-                Ok(run.number)
+                Ok(record.run.number)
             }
             Phase::Ended(_) => Err(Refused::Finished),
         }
@@ -511,13 +496,13 @@ impl Histories {
         records.insert(
             id,
             Record {
+                run: Arc::clone(&run),
                 owner: Arc::clone(&owner),
                 parent: parent.origin.parent,
                 spawn: Arc::clone(&attempt.spawn),
                 phase: Phase::Live {
                     child: Arc::downgrade(child),
                     answers,
-                    run: Arc::clone(&run),
                 },
                 updated: started,
                 charge,
@@ -532,7 +517,6 @@ impl Histories {
                 Delivery {
                     run: Arc::downgrade(&run),
                     owner,
-                    model: Arc::clone(&attempt.spawn.model),
                 },
             );
         }
@@ -586,12 +570,8 @@ impl Histories {
         let Pending { id, child, saved } = pending;
         let mut store = self.store.lock();
         let records = &mut store.records;
-        let run = match &records.get(&id).ok_or(Unavailable::Incomplete)?.phase {
-            Phase::Live {
-                child: running,
-                run,
-                ..
-            } if running.ptr_eq(&Arc::downgrade(&child)) => Arc::clone(run),
+        match &records.get(&id).ok_or(Unavailable::Incomplete)?.phase {
+            Phase::Live { child: running, .. } if running.ptr_eq(&Arc::downgrade(&child)) => {}
             Phase::Live { .. } | Phase::Ended(_) => return Err(Unavailable::Incomplete),
         };
         let mut record = records.remove(&id).ok_or(Unavailable::Incomplete)?;
@@ -602,7 +582,7 @@ impl Histories {
                 Ok((saved, reserve(records, &self.retained, bytes)?))
             })
             .inspect_err(|error| {
-                run.unavailable.get_or_init(|| error.to_string());
+                record.run.unavailable.get_or_init(|| error.to_string());
             })?;
         record.charge = charge;
         record.updated = saved.ended;

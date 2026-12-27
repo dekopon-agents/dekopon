@@ -102,7 +102,7 @@ impl Histories {
         owned.sort_unstable_by_key(|r| std::cmp::Reverse((r.updated, r.spawn.id.0)));
         let mut body = String::new();
         let mut sequence = String::new();
-        let mut ids = Vec::new();
+        let mut reads = Vec::new();
         for record in owned {
             let id = record.spawn.id;
             if query
@@ -112,10 +112,10 @@ impl Histories {
             {
                 continue;
             }
-            ids.push(id.0);
+            let number = record.run.number;
+            reads.push(((id.0, number), Arc::clone(&record.run)));
             match &record.phase {
-                Phase::Live { run, .. } => {
-                    let number = run.number;
+                Phase::Live { .. } => {
                     sequence.push_str(&format!("{id}.{number}.live\n"));
                     body.push_str(&format!(
                         "{id} run {number} · {} · running\n",
@@ -147,7 +147,7 @@ impl Histories {
             .lock()
             .private
             .get_or_insert_default()
-            .extend(ids);
+            .extend(reads);
         Ok(page)
     }
 }

@@ -263,7 +263,8 @@ impl Row {
             if notes.private.is_some() || !notes.helpers.is_empty() {
                 let reader = calls
                     .filter(|calls| {
-                        calls.permits(&notes.helpers, notes.private.iter().flatten().copied())
+                        let reads = notes.private.iter().flat_map(BTreeMap::values);
+                        calls.permits(notes.helpers.iter().chain(reads))
                     })
                     .ok_or(JobRefusal::NotYours(self.id))?;
                 let mut report = reader.notes.lock();
@@ -671,7 +672,7 @@ impl Jobs {
         let slot = self.reserve(&starter, &owner.0)?;
         self.admit_to(
             (slot, starter.tree.remaining()),
-            starter,
+            (starter, None),
             owner,
             anchor,
             printed,
@@ -688,12 +689,17 @@ impl Jobs {
             },
             limit,
         ): (Slot, Duration),
-        starter: Starter<'_>,
+        (starter, calls): (Starter<'_>, Option<&mut TurnCalls>),
         (owner, turn_received_at): (JobOwner, Instant),
         anchor: Anchor,
         (text, progress): (Arc<str>, JobProgress),
     ) -> Result<Admitted, JobRefusal> {
         let id = self.table.lock().allocate()?;
+        let notes = calls.map(|calls| {
+            calls.freeze_for_job(id);
+            Arc::clone(&calls.notes)
+        });
+        let text = job_label(text, notes.as_deref());
         let (handle, signal) = CancelSignal::pair();
         let file = JobFile::start(&self.folder, id, &anchor, (&text, &progress), limit)?;
         let mut table = self.table.lock();
@@ -723,6 +729,7 @@ impl Jobs {
                 progress,
             },
         );
+        row.notes = notes;
         row.file.clone_from(&file);
         row.starter = job;
         row.history = history;
@@ -813,7 +820,7 @@ impl Jobs {
                 .as_ref()
                 .map(|notes| notes.lock().clone())
                 .unwrap_or_default();
-            let result = for_notice(result, notes.omission());
+            let result = for_notice(id, result, &notes);
             if let Some(completion) = &run.completion {
                 completion.publish(&result);
             }
@@ -1667,8 +1674,7 @@ pub(crate) struct JobNotice {
 
 impl JobNotice {
     pub(crate) fn permits(&self, calls: Option<&TurnCalls>) -> bool {
-        self.helpers.is_empty()
-            || calls.is_some_and(|calls| calls.permits(&self.helpers, std::iter::empty()))
+        self.helpers.is_empty() || calls.is_some_and(|calls| calls.permits(self.helpers.iter()))
     }
 }
 
@@ -1786,14 +1792,23 @@ impl FinishedJob {
     }
 }
 
-fn for_notice(result: Arc<JobResult>, private: Option<&str>) -> Arc<JobResult> {
-    if let Some(reference) = private {
+fn job_label(text: Arc<str>, notes: Option<&Mutex<ScriptNotes>>) -> Arc<str> {
+    notes
+        .and_then(|notes| notes.lock().omission())
+        .map_or(text, Arc::from)
+}
+
+fn for_notice(id: JobId, result: Arc<JobResult>, notes: &ScriptNotes) -> Arc<JobResult> {
+    if notes.private.is_some() {
+        let reference =
+            format!("[gateway: private helper history omitted. Use jobs --result {id}]");
+        let bytes = reference.len() as u64;
         Arc::new(JobResult {
             output: JobOutput::inline(
-                reference.into(),
+                reference,
                 Receipt {
                     lines: 1,
-                    bytes: reference.len() as u64,
+                    bytes,
                     copy: CopyStatus::NotKept {
                         reason: "private history".into(),
                     },
@@ -2366,14 +2381,15 @@ impl JobControl for JobContext {
         let tree = self.tree(&seed);
         let started =
             Interpreter::new(self.limits, tree.shell_threads().clone()).start_seed(seed, &tree)?;
-        let text = &Arc::clone(started.seed().text());
+        let text = started.seed().text();
+        let mut context = self.clone();
         let Admitted {
             mut run,
             signal,
             thread,
         } = self.jobs.admit_to(
             (slot, tree.remaining()),
-            starter,
+            (starter, context.calls.as_mut().map(|(calls, _)| calls)),
             (self.owner.clone(), self.turn_received_at),
             self.anchor.clone(),
             (Arc::clone(text), started.seed().progress()),
@@ -2389,22 +2405,8 @@ impl JobControl for JobContext {
             conversation.id = %self.anchor.conversation().key(),
             subject = %self.anchor.subject().canonical(),
         }, "job.started");
-        let mut context = self.clone();
         context.job = Some(id);
         context.recording = run.file.clone().map_or(Recording::None, Recording::Job);
-        if let Some((calls, _)) = &mut context.calls {
-            calls.freeze_for_job(id);
-            if let Some(row) = self
-                .jobs
-                .table
-                .lock()
-                .rows
-                .iter_mut()
-                .find(|row| row.id == id)
-            {
-                row.notes = Some(Arc::clone(&calls.notes));
-            }
-        }
         let started = Started {
             context,
             run,
@@ -2456,6 +2458,11 @@ impl JobControl for JobContext {
         started: Instant,
         result: Arc<JobResult>,
     ) -> Result<JobId, JobRefusal> {
+        let notes = self
+            .calls
+            .as_ref()
+            .map(|(calls, _)| Arc::new(Mutex::new("job.notes", calls.notes.lock().clone())));
+        let text = job_label(text, notes.as_deref());
         let mut table = self.jobs.table.lock();
         let ended = Instant::now();
         let id = table.allocate()?;
@@ -2470,12 +2477,7 @@ impl JobControl for JobContext {
                 ended,
             },
         );
-        if let Some((calls, _)) = &self.calls {
-            row.notes = Some(Arc::new(Mutex::new(
-                "job.notes",
-                calls.notes.lock().clone(),
-            )));
-        }
+        row.notes = notes;
         table.trim_results();
         drop(table);
         record_finish(
@@ -2638,7 +2640,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let notice = JobNotice {
-            helpers: parent.origin.notes.lock().helpers.clone(),
+            helpers: std::mem::take(&mut parent.origin.notes.lock().helpers),
             result: Arc::new(JobResult {
                 outcome: JobOutcome::Failed,
                 exit: ExitCode::FAILURE,
@@ -2658,27 +2660,64 @@ pub(crate) mod tests {
             reader
         };
         let owner = reader(original.clone()).await;
-        assert!(notice.permits(Some(&owner)));
+        let page = fixture
+            .live
+            .histories
+            .page(
+                &parent,
+                owner.authority.as_ref().unwrap(),
+                &serde_json::from_str("{}").unwrap(),
+            )
+            .unwrap();
+        assert!(page.contains("run 1"));
+        let jobs = &fixture.children.jobs;
+        let (anchor, message) = asked(SUBJECT);
+        let starter = JobOwner::of(&message);
+        let admitted = jobs
+            .admit(
+                (starter.clone(), Instant::now()),
+                anchor,
+                None,
+                "dekopon agent history &".into(),
+                tree.shell_threads(),
+            )
+            .unwrap();
+        let id = admitted.run.id;
+        jobs.table.lock().owned(&starter, id).unwrap().notes =
+            Some(Arc::clone(&parent.origin.notes));
+        admitted
+            .run
+            .finish_with_trace(Ended::abandoned(&page), None, tracing::Span::none());
+        let check = |reader: &TurnCalls, allowed| {
+            assert_eq!(notice.permits(Some(reader)), allowed);
+            let result = jobs.result_in(&starter, id, None, Some(reader));
+            if allowed {
+                assert!(matches!(result, Ok(JobRead::Finished(_))), "{result:?}");
+            } else {
+                assert_eq!(result, Err(JobRefusal::NotYours(id)));
+            }
+        };
+        check(&owner, true);
         let mut other = original.clone();
         other.subjects =
             dekopon_core::AttestedSubject::one("drn:slack:user:t0123abc:u8xyz".parse().unwrap())
                 .unwrap();
-        assert!(!notice.permits(Some(&reader(other).await)));
+        check(&reader(other).await, false);
         fixture.broker.workspace.store(true, Ordering::Release);
         let expanded = reader(original.clone()).await;
         fixture
             .live
             .histories
             .recheck(&original, expanded.authority.as_deref());
-        assert!(notice.permits(Some(&expanded)));
+        check(&expanded, true);
         fixture.broker.messaging.store(false, Ordering::Release);
         let reduced = reader(original.clone()).await;
-        assert!(!notice.permits(Some(&reduced)));
+        check(&reduced, false);
         fixture
             .live
             .histories
             .recheck(&original, reduced.authority.as_deref());
-        assert!(!notice.permits(Some(&owner)));
+        check(&owner, false);
     }
 
     #[test]
@@ -3079,7 +3118,7 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert!(Arc::strong_count(strategy) > before);
-            notes.private = Some(BTreeSet::new());
+            notes.private = Some(BTreeMap::new());
             read
         };
         assert_eq!(read.await.unwrap(), Err(JobRefusal::NotYours(id)));

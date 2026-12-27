@@ -232,16 +232,13 @@ impl TurnCalls {
         }
     }
 
-    pub(crate) fn permits(
+    pub(crate) fn permits<'a>(
         &self,
-        helpers: &[Arc<dekopon_agent::prompt::HelperRun>],
-        private: impl Iterator<Item = u64>,
+        runs: impl Iterator<Item = &'a Arc<dekopon_agent::prompt::HelperRun>>,
     ) -> bool {
-        self.authority.as_ref().is_some_and(|auth| {
-            self.live
-                .histories
-                .permits(auth, &self.routes, helpers, private)
-        })
+        self.authority
+            .as_ref()
+            .is_some_and(|auth| self.live.histories.permits(auth, runs))
     }
 
     pub(crate) fn tally(&self) -> Arc<Tally> {

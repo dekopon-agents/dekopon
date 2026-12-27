@@ -619,7 +619,7 @@ impl std::fmt::Display for HelperRun {
 #[derive(Clone, Default)]
 pub struct ScriptNotes {
     pub helpers: Vec<Arc<HelperRun>>,
-    pub private: Option<std::collections::BTreeSet<u64>>,
+    pub private: Option<BTreeMap<(u64, usize), Arc<HelperRun>>>,
 }
 
 impl ScriptNotes {
