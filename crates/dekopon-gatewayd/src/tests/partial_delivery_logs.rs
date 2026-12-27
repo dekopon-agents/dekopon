@@ -10,6 +10,7 @@ async fn partial_reply_event(
 
     let (capture, _guard) = capture_spans();
     let (mut policy, _sink) = ProgressPolicy::start(ProgressInputs {
+        turn: std::sync::Arc::default(),
         driver,
         target: None,
         reply,

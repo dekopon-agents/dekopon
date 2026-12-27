@@ -131,6 +131,7 @@ pub(crate) fn runner_tracking(
         metering: unmetered(),
         shell_threads: serving_threads(),
         thread_owner,
+        running: crate::session::Folder::new(None),
     })
 }
 

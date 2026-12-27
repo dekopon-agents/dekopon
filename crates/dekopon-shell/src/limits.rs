@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use crate::job::{Channels, JobRouting};
 use crate::script_process::worker::Control;
 use crate::window::{Counts, Window, ceiling};
 use dekopon_concurrency::{Mutex, MutexGuard};
@@ -92,7 +93,7 @@ impl Budget {
 
     // The gateway shows what a job prints while it runs, so a job's process keeps none of it back.
     pub(crate) fn job_output(&self, progress: JobProgress) -> OutputBuffer {
-        let mut output = OutputBuffer::for_job(progress);
+        let mut output = OutputBuffer::over(progress.0);
         if let Some(gateway) = &self.gateway {
             output.copy = Spill::Disabled;
             output.gateway = Some(Arc::clone(gateway));
@@ -165,16 +166,26 @@ const MAX_STOPPED_CALL_BYTES: usize = 1024;
 pub struct OutputBuffer {
     whole: Arc<Mutex<Capture>>,
     copy: Spill,
+    channels: Channels<Capture>,
     previewed: usize,
     child: Option<ChildOutput>,
     gateway: Option<Arc<Control>>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+pub(crate) enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
 // What a script's process did to its output, for the gateway to do to its own.
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Printed {
-    Bytes(#[serde(with = "crate::script_process::bytes")] Vec<u8>),
-    Omitted(Counts),
+    Bytes(
+        OutputStream,
+        #[serde(with = "crate::script_process::bytes")] Vec<u8>,
+    ),
+    Omitted(OutputStream, Counts),
     Preview(JobId),
     ShowPreviews,
     Reserve(usize),
@@ -203,7 +214,7 @@ impl ChildOutput {
 }
 
 // Raw bytes as the script wrote them, before the display cut or lossy decoding touches them.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Capture {
     strategy: Arc<Strategy>,
     total: Counts,
@@ -216,7 +227,7 @@ struct Capture {
     stopped: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct JobPreview {
     at: usize,
     id: JobId,
@@ -330,6 +341,11 @@ impl Capture {
         &bytes[n..]
     }
 
+    fn preview(&mut self, id: JobId, result: Arc<crate::JobResult>) {
+        let at = self.head.len();
+        self.previews.push(JobPreview { at, id, result });
+    }
+
     fn expand_previews(&mut self) {
         if let Some(expanded) = self.expanded() {
             *self = expanded;
@@ -425,6 +441,31 @@ impl Capture {
             &self.tail,
         )
         .with_stopped(&self.stopped)
+    }
+
+    fn job_view(&self, reason: &str) -> crate::JobOutput {
+        let receipt = Receipt {
+            bytes: self.total.bytes,
+            lines: self.total.lines(),
+            copy: CopyStatus::NotKept {
+                reason: reason.into(),
+            },
+        };
+        match self.bound {
+            Some(bound) => crate::JobOutput::cut(self.window(bound), receipt),
+            None => crate::JobOutput::inline(
+                self.render(None),
+                receipt,
+                Some(Arc::clone(&self.strategy)),
+            ),
+        }
+    }
+
+    fn omit(&mut self, omitted: Counts) {
+        self.total.append(omitted);
+        self.bound.get_or_insert(Unit::Bytes);
+        self.gap = true;
+        self.tail.clear();
     }
 
     fn render(&self, path: Option<&str>) -> String {
@@ -544,21 +585,7 @@ impl JobProgress {
         let capture = self.0.lock();
         let expanded = capture.expanded();
         let capture = expanded.as_ref().unwrap_or(&capture);
-        let receipt = Receipt {
-            bytes: capture.total.bytes,
-            lines: capture.total.lines(),
-            copy: CopyStatus::NotKept {
-                reason: "job still running".into(),
-            },
-        };
-        match capture.bound {
-            Some(bound) => crate::JobOutput::cut(capture.window(bound), receipt),
-            None => crate::JobOutput::inline(
-                capture.render(None),
-                receipt,
-                Some(Arc::clone(&capture.strategy)),
-            ),
-        }
+        capture.job_view("job still running")
     }
 }
 
@@ -575,14 +602,40 @@ impl OutputBuffer {
         Self::over(shared(Capture::new(strategy)))
     }
 
-    pub(crate) fn for_job(progress: JobProgress) -> Self {
-        Self::over(progress.0)
+    pub(crate) fn for_job(progress: JobProgress, routing: JobRouting) -> Self {
+        let mut output = Self::over(progress.0);
+        output.channels = match routing {
+            JobRouting::Combined => Channels::Combined,
+            JobRouting::Separate => Channels::Stdout,
+        };
+        output
+    }
+
+    fn channel(&mut self, stream: OutputStream) -> Option<&mut Capture> {
+        if let Channels::Stdout = self.channels
+            && stream == OutputStream::Stderr
+        {
+            let stdout = self.whole.lock().clone();
+            let stderr = Capture::new(Arc::clone(&stdout.strategy));
+            self.channels = Channels::Separate {
+                stdout: Box::new(stdout),
+                stderr: Box::new(stderr),
+            };
+        }
+        match &mut self.channels {
+            Channels::Combined | Channels::Stdout => None,
+            Channels::Separate { stdout, stderr } => Some(match stream {
+                OutputStream::Stdout => stdout,
+                OutputStream::Stderr => stderr,
+            }),
+        }
     }
 
     fn over(whole: Arc<Mutex<Capture>>) -> Self {
         Self {
             whole,
             copy: Spill::Held,
+            channels: Channels::Combined,
             previewed: 0,
             child: None,
             gateway: None,
@@ -605,7 +658,21 @@ impl OutputBuffer {
     }
 
     pub(crate) fn capture(&mut self, bytes: &[u8]) {
-        self.relay_bytes(bytes);
+        self.write(OutputStream::Stdout, bytes);
+    }
+
+    pub(crate) fn diagnostic(&mut self, line: &str) {
+        self.write(OutputStream::Stderr, line.as_bytes());
+        self.write(OutputStream::Stderr, b"\n");
+    }
+
+    pub(crate) fn write(&mut self, stream: OutputStream, bytes: &[u8]) {
+        for part in crate::script_process::bytes::parts(bytes) {
+            self.relay(|| Printed::Bytes(stream, part.to_vec()));
+        }
+        if let Some(channel) = self.channel(stream) {
+            channel.push(bytes);
+        }
         if let Some(child) = &mut self.child {
             child.push(bytes);
             return;
@@ -617,8 +684,8 @@ impl OutputBuffer {
         }
     }
 
-    pub(crate) fn omitted(&mut self, omitted: Counts) {
-        self.relay(|| Printed::Omitted(omitted));
+    pub(crate) fn omitted(&mut self, stream: OutputStream, omitted: Counts) {
+        self.relay(|| Printed::Omitted(stream, omitted));
         if let Some(child) = &mut self.child {
             child.dropped = child.dropped.saturating_add(omitted.bytes);
             return;
@@ -626,11 +693,11 @@ impl OutputBuffer {
         if omitted.bytes == 0 {
             return;
         }
+        if let Some(channel) = self.channel(stream) {
+            channel.omit(omitted);
+        }
         let mut capture = self.whole.lock();
-        capture.total.append(omitted);
-        capture.bound.get_or_insert(Unit::Bytes);
-        capture.gap = true;
-        capture.tail.clear();
+        capture.omit(omitted);
         self.copy.spill(capture, &[], &[]);
     }
 
@@ -656,13 +723,17 @@ impl OutputBuffer {
     pub(crate) fn show_previews(&mut self) {
         self.relay(|| Printed::ShowPreviews);
         self.whole.lock().expand_previews();
+        if let Channels::Separate { stdout, .. } = &mut self.channels {
+            stdout.expand_previews();
+        }
     }
 
     pub(crate) fn push_preview(&mut self, id: JobId, result: Arc<crate::JobResult>) {
         self.relay(|| Printed::Preview(id));
-        let mut capture = self.whole.lock();
-        let at = capture.head.len();
-        capture.previews.push(JobPreview { at, id, result });
+        if let Channels::Separate { stdout, .. } = &mut self.channels {
+            stdout.preview(id, Arc::clone(&result));
+        }
+        self.whole.lock().preview(id, result);
     }
 
     pub(crate) fn fit_job_metadata(&mut self, bytes: usize) {
@@ -707,9 +778,9 @@ impl OutputBuffer {
             None => self.whole.lock().total.open,
         };
         if open {
-            self.push_block("");
+            self.diagnostic("");
         }
-        self.push_block(&calls.join("\n"));
+        self.diagnostic(&calls.join("\n"));
         let stopped = calls
             .iter()
             .map(|call| clamp_line(call, MAX_STOPPED_CALL_BYTES))
@@ -723,13 +794,10 @@ impl OutputBuffer {
         self.whole.lock().stopped = stopped;
     }
 
-    fn relay_bytes(&self, bytes: &[u8]) {
-        for part in crate::script_process::bytes::parts(bytes) {
-            self.relay(|| Printed::Bytes(part.to_vec()));
-        }
-    }
-
     pub fn finish(&mut self) {
+        if let Channels::Separate { stdout, .. } = &mut self.channels {
+            stdout.expand_previews();
+        }
         let mut capture = self.whole.lock();
         capture.expand_previews();
         if capture.bound.is_some()
@@ -750,27 +818,26 @@ impl OutputBuffer {
     }
 
     pub fn settle_job(mut self, keep: impl FnOnce(&WholeOutput) -> Kept) -> crate::JobOutput {
-        if let Some(whole) = self.take_whole() {
+        let mut result = if let Some(whole) = self.take_whole() {
             let kept = if whole.copy().is_some() {
                 keep(&whole)
             } else {
                 Kept::Nowhere
             };
             let (window, receipt) = whole.settle_window(kept);
-            return crate::JobOutput::cut(window, receipt);
-        }
-        let capture = self.whole.lock();
-        crate::JobOutput::inline(
-            capture.render(None),
-            Receipt {
-                bytes: capture.total.bytes,
-                lines: capture.total.lines(),
-                copy: CopyStatus::NotKept {
-                    reason: "within the spool threshold".into(),
-                },
+            crate::JobOutput::cut(window, receipt)
+        } else {
+            self.whole.lock().job_view("within the spool threshold")
+        };
+        result.channels = match self.channels {
+            Channels::Combined => Channels::Combined,
+            Channels::Stdout => Channels::Stdout,
+            Channels::Separate { stdout, stderr } => Channels::Separate {
+                stdout: Box::new(stdout.job_view("job output is kept together")),
+                stderr: Box::new(stderr.job_view("job output is kept together")),
             },
-            Some(Arc::clone(&capture.strategy)),
-        )
+        };
+        result
     }
 
     pub(crate) fn take_whole(&mut self) -> Option<WholeOutput> {
@@ -877,7 +944,7 @@ fn clamp_line(line: &str, maximum: usize) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{Budget, Kept, OutputBuffer, WholeOutput};
+    use super::{Budget, Kept, OutputBuffer, OutputStream, WholeOutput};
     use dekopon_process::{LimitExceeded, Limits};
     use std::{io::Read as _, num::NonZeroUsize};
 
@@ -1100,7 +1167,7 @@ mod tests {
     fn a_gap_below_the_spool_ceiling_stops_the_copy_but_not_the_counts() {
         let mut buffer = spooling();
         buffer.push_fragment("first\n");
-        buffer.omitted(omitted(b"lost\npart"));
+        buffer.omitted(OutputStream::Stdout, omitted(b"lost\npart"));
         buffer.push_fragment("last\n");
         let whole = buffer.take_whole().unwrap();
         assert_eq!(copied(&whole), b"first\n");
@@ -1122,9 +1189,9 @@ mod tests {
     fn the_preview_resumes_after_each_gap_but_the_copy_stops_at_the_first() {
         let mut buffer = spooling();
         buffer.push_fragment("first\n");
-        buffer.omitted(omitted(b"gap\n"));
+        buffer.omitted(OutputStream::Stdout, omitted(b"gap\n"));
         buffer.push_fragment("middle\n");
-        buffer.omitted(omitted(b"lost\n"));
+        buffer.omitted(OutputStream::Stdout, omitted(b"lost\n"));
         buffer.push_fragment("error\n");
         buffer.push_fragment("details\n");
         let whole = buffer.take_whole().unwrap();
@@ -1270,7 +1337,7 @@ mod tests {
         for strategy in dekopon_core::tool_output::builtins().into_values() {
             let mut buffer = OutputBuffer::styled(std::sync::Arc::new(strategy));
             buffer.push_fragment(&"a".repeat(70_000));
-            buffer.omitted(omitted(&[b'x'; 1000]));
+            buffer.omitted(OutputStream::Stdout, omitted(&[b'x'; 1000]));
             buffer.push_fragment("last");
             let (text, receipt) = buffer.take_whole().unwrap().settle(Kept::Spooled {
                 id: "sample".into(),

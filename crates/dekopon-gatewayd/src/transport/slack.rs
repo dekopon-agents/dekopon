@@ -16,8 +16,8 @@ use call::{Call, Failed, Pauses, Retry};
 pub(crate) use message::Sent;
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
-pub(crate) use removal::WorkingCard;
 use removal::{Again, Mark, Removals, WorkingCards, request_error, timed_out};
+pub(crate) use removal::{Removal, WorkingCard};
 use stream::ReaderStop;
 pub(crate) use stream::StreamFailure;
 
@@ -1134,7 +1134,10 @@ impl SlackTransport {
         let team = self.team_id.as_deref().ok_or(TransportError::Response)?;
         Ok(CancelRequest {
             transport: self.name.clone(),
-            place: StopPlace::Key(stop.conversation_id.clone()),
+            place: StopPlace::Stream {
+                key: stop.conversation_id.clone(),
+                through: stop.through.into_std(),
+            },
             subject: Subject::slack_user(team, &stop.user_id)
                 .map_err(TransportError::Subject)?
                 .to_string(),
@@ -1990,6 +1993,12 @@ fn delimiter_columns(line: &str) -> Option<Vec<Align>> {
         });
     }
     Some(columns)
+}
+
+impl SlackReplier {
+    pub(crate) fn hold_cut(&self, posts: Vec<marks::Post>) {
+        self.marks.hold_cut(posts);
+    }
 }
 
 #[async_trait]
@@ -4708,7 +4717,7 @@ const SLACK_ERRORS: &[&str] = &[
     "restricted_action_read_only_channel",
     "restricted_action_thread_only_channel",
     "service_unavailable",
-    "stopped_by_user",
+    stream::STOPPED_BY_USER,
     "streaming_mode_mismatch",
     "streaming_state_conflict",
     "team_access_not_granted",
@@ -5341,6 +5350,7 @@ mod driver_tests {
             conversation_id: CONVERSATION.to_owned(),
         };
         ProgressInputs {
+            turn: std::sync::Arc::default(),
             driver: Arc::clone(&transport.replier) as Arc<dyn ChatDriver>,
             target: Some(target),
             reply: ReplyTarget::Slack {

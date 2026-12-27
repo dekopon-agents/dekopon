@@ -199,7 +199,16 @@ struct State {
     rooms: BTreeMap<(String, String), Room>,
     looking: BTreeMap<ChatKey, tokio::time::Instant>,
     held: BTreeSet<ChatKey>,
+    cut: BTreeSet<Post>,
     dirty: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Post {
+    pub(crate) channel: String,
+    pub(crate) root: String,
+    pub(crate) ts: String,
 }
 
 pub(crate) struct Marks {
@@ -312,7 +321,34 @@ impl Marks {
         chats
     }
 
-    pub(crate) fn open_chat(&self, chat: &ChatKey, opened: tokio::time::Instant) {
+    // A cut turn's file already holds these posts, so a look passes over them.
+    pub(super) fn hold_cut(&self, posts: impl IntoIterator<Item = Post>) {
+        self.state.lock().cut.extend(posts);
+    }
+
+    // Older posts of the chat wait in line by now, so moving the mark can't pass one of them.
+    fn pass_cut(self: &Arc<Self>, chat: &ChatKey) {
+        let passed: Vec<_> = {
+            let state = self.state.lock();
+            let kind = match state.saved.get(&chat.channel).map(|chat| &chat.kind) {
+                Some(Kind::Slack(kind)) => *kind,
+                Some(Kind::Discord(_)) | None => return,
+            };
+            state
+                .cut
+                .iter()
+                .filter(|post| ChatKey::slack(&post.channel, kind, &post.root) == *chat)
+                .filter_map(|post| self.slack_line(&post.channel, kind, &post.root, &post.ts))
+                .collect()
+        };
+        for line in passed {
+            line.arrive(true);
+            line.taken();
+        }
+    }
+
+    pub(crate) fn open_chat(self: &Arc<Self>, chat: &ChatKey, opened: tokio::time::Instant) {
+        self.pass_cut(chat);
         let mut state = self.state.lock();
         if state.looking.get(chat).is_none_or(|since| *since == opened) {
             state.looking.remove(chat);
@@ -325,12 +361,16 @@ impl Marks {
     }
 
     pub(in crate::transport) fn covered(&self, channel: &str, root: &str, ts: &str) -> bool {
-        self.state
-            .lock()
-            .boot
-            .get(channel)
-            .and_then(|chat| chat.threads.get(root))
-            .is_some_and(|mark| ts <= mark.as_str())
+        let state = self.state.lock();
+        state
+            .cut
+            .iter()
+            .any(|post| post.channel == channel && post.ts == ts)
+            || state
+                .boot
+                .get(channel)
+                .and_then(|chat| chat.threads.get(root))
+                .is_some_and(|mark| ts <= mark.as_str())
     }
 
     pub(in crate::transport) fn thread_gone(&self, channel: &str, root: &str) {
@@ -525,6 +565,17 @@ impl Line {
 
     pub(in crate::transport) fn chat(&self) -> &ChatKey {
         &self.chat
+    }
+
+    pub(crate) fn slack_post(&self) -> Option<Post> {
+        match self.kind {
+            Kind::Slack(_) => Some(Post {
+                channel: self.chat.channel.clone(),
+                root: self.root.clone(),
+                ts: self.ts.clone(),
+            }),
+            Kind::Discord(_) => None,
+        }
     }
 
     pub(crate) fn in_chat(&self, chat: &ChatKey) -> bool {

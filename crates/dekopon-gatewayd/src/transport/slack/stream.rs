@@ -12,7 +12,7 @@ use super::{
     DEFAULT_PROGRESS_COOLDOWN, PostFailure, SlackReplier, Tables, TextPosts, answer_blocks,
     call::{Call, Failed, Retry},
     footer_uuid, notification_text,
-    removal::{Mark, StreamRemoval},
+    removal::{Mark, Removal, StreamRemoval},
 };
 use crate::transport::{
     LivenessTarget, MessageRef, OutboundReply, PostFate, ReplyTarget, TransportError,
@@ -27,9 +27,12 @@ pub(crate) enum StreamFailure {
     Refused(TransportError),
 }
 
+pub(super) const STOPPED_BY_USER: &str = "stopped_by_user";
+
 pub(super) struct ReaderStop {
     pub(super) user_id: String,
     pub(super) conversation_id: String,
+    pub(super) through: Instant,
 }
 
 #[derive(Debug, Error)]
@@ -217,7 +220,7 @@ impl SlackReplier {
     pub(crate) fn withdraw_stream(
         &self,
         message: &MessageRef,
-    ) -> Result<oneshot::Receiver<Result<(), TransportError>>, TransportError> {
+    ) -> Result<oneshot::Receiver<Result<Removal, TransportError>>, TransportError> {
         let body = message_body(message)?;
         let mut still_working = body.clone();
         still_working["session_status"] = json!("processing");
@@ -234,7 +237,11 @@ impl SlackReplier {
     }
 
     // Slack takes the Stop inside a stream itself, and only its next answer to a call says so.
-    pub(crate) fn reader_stopped(&self, target: &LivenessTarget) -> Result<(), StopNotPassedOn> {
+    pub(crate) fn reader_stopped(
+        &self,
+        target: &LivenessTarget,
+        through: Instant,
+    ) -> Result<(), StopNotPassedOn> {
         let LivenessTarget::Slack {
             initiator_user_id,
             conversation_id,
@@ -247,6 +254,7 @@ impl SlackReplier {
             .try_send(ReaderStop {
                 user_id: initiator_user_id.clone(),
                 conversation_id: conversation_id.clone(),
+                through,
             })
             .map_err(|error| match error {
                 TrySendError::Full(_) => StopNotPassedOn::Full,
@@ -283,7 +291,7 @@ impl SlackReplier {
                 if let TransportError::Service { code } = &error {
                     match code.as_str() {
                         "ratelimited" => held(),
-                        "stopped_by_user" => StreamFailure::StoppedByReader,
+                        STOPPED_BY_USER => StreamFailure::StoppedByReader,
                         "message_not_in_streaming_state" => StreamFailure::Closed,
                         _ => StreamFailure::Refused(error),
                     }

@@ -21,7 +21,7 @@ pub(crate) mod stage_out;
 mod unset;
 use ifs::{Action, Boundary, Ifs, Kind};
 use several_files::{Reading, Several, status_of};
-use stage_out::{Destination, OutputMode, StageOut, WriteTarget};
+use stage_out::{Destination, JobDestinations, OutputMode, StageOut, WriteTarget};
 
 use std::{
     borrow::Cow,
@@ -54,10 +54,10 @@ use crate::{
         Resolution, xargs,
     },
     job::{
-        Change, Collection, Definition, Files, FinishedFile, FinishedFiles, JobPart, LocalJobs,
-        ReturnedFile, ReturnedFiles, ScriptJobs, Started, Stored, Writer, WrittenFiles,
+        Change, Collection, Definition, Files, FinishedFile, FinishedFiles, JobPart, JobRouting,
+        LocalJobs, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Stored, Writer, WrittenFiles,
     },
-    limits::{Budget, OutputBuffer},
+    limits::{Budget, OutputBuffer, OutputStream},
     parser::{
         ParseError, Refusal, Script, arithmetic_integer, expanded_pattern, parse_subscript,
         pattern_metacharacter,
@@ -629,20 +629,31 @@ impl CapturedBytes {
             capture.push_bytes(&self.prefix);
             capture.omitted.append(self.omitted);
         } else {
-            output.capture(&self.prefix);
-            output.omitted(self.omitted);
+            self.write_to(output, OutputStream::Stderr);
         }
+    }
+
+    fn write_to(&self, output: &mut OutputBuffer, stream: OutputStream) {
+        output.write(stream, &self.prefix);
+        output.omitted(stream, self.omitted);
     }
 }
 
 #[derive(Debug)]
 struct StderrCapture {
     destination: Destination,
+    flush: Flush,
     held: Vec<u8>,
     lines: usize,
     hold: Hold,
     omitted: Omitted,
     truncated: bool,
+}
+
+#[derive(Debug)]
+enum Flush {
+    OnClose,
+    WithStdout { depth: usize },
 }
 
 #[derive(Debug)]
@@ -662,6 +673,7 @@ impl StderrCapture {
         };
         Self {
             destination,
+            flush: Flush::OnClose,
             held: Vec::new(),
             lines: 0,
             hold,
@@ -707,6 +719,18 @@ impl StderrCapture {
                 return;
             }
             self.lines += usize::from(part.ends_with(b"\n"));
+        }
+    }
+
+    fn take(&mut self) -> CapturedBytes {
+        let remaining = match &mut self.hold {
+            Hold::Shown { max_bytes, .. } => max_bytes,
+            Hold::Bytes { maximum } => maximum,
+        };
+        *remaining = remaining.saturating_sub(self.held.len());
+        CapturedBytes {
+            prefix: std::mem::take(&mut self.held),
+            omitted: std::mem::take(&mut self.omitted),
         }
     }
 
@@ -882,6 +906,7 @@ pub(crate) enum CopyError {
 }
 
 pub(crate) struct JobCopy {
+    routing: JobRouting,
     script: Arc<Script>,
     statement: Arc<Statement>,
     scope: JobScope,
@@ -909,6 +934,7 @@ impl JobCopy {
             return Err(CopyError::Command);
         };
         Ok(Self {
+            routing: part.routing,
             scope: JobScope {
                 functions,
                 variables: variables.read()?,
@@ -948,6 +974,7 @@ fn evaluate_job(
     execution: Execution,
 ) -> (JobRan, Option<LimitExceeded>) {
     let JobCopy {
+        routing,
         script,
         statement,
         scope,
@@ -963,7 +990,7 @@ fn evaluate_job(
         Execution::Foreground(depth, local) => (
             depth.fork(),
             Arc::clone(local),
-            OutputBuffer::for_job(progress),
+            OutputBuffer::for_job(progress, routing),
         ),
     };
     let Variables {
@@ -1004,6 +1031,7 @@ fn evaluate_job(
         last_status,
         last_substitution_status: ExitCode::SUCCESS,
         jobs: ScriptJobs {
+            routing,
             local,
             ..Default::default()
         },
@@ -1013,7 +1041,7 @@ fn evaluate_job(
         evaluator.execute_statement(&statement)
     });
     let files = evaluator.finished_files().unwrap_or_else(|error| {
-        evaluator.output.push_block(&format!(
+        evaluator.output.diagnostic(&format!(
             "dekopon-shell: this job's files could not be handed back: {error}"
         ));
         if exit_code == ExitCode::SUCCESS {
@@ -1227,7 +1255,7 @@ pub(crate) fn fatal_message(fatal: &FatalError) -> String {
 
 impl<'a> Evaluator<'a> {
     fn report_fatal(&mut self, fatal: &FatalError) -> ExitCode {
-        self.output.push_block(&fatal_message(fatal));
+        self.output.diagnostic(&fatal_message(fatal));
         telemetry::fatal_exit_code(fatal)
     }
 
@@ -1236,7 +1264,7 @@ impl<'a> Evaluator<'a> {
             capture.push(line);
             return;
         }
-        self.output.push_block(line);
+        self.output.diagnostic(line);
     }
 
     fn active_buffer_name(&self) -> Option<&str> {
@@ -1254,6 +1282,26 @@ impl<'a> Evaluator<'a> {
         StderrCapture::new(&self.limits, &self.budget, destination)
     }
 
+    fn redirect_stderr(&mut self, stdout: &Sink, stderr: &Sink) -> bool {
+        if *stderr == Sink::Diagnostics {
+            return false;
+        }
+        let mut capture = self.capture_stderr(stderr);
+        if stdout == stderr {
+            capture.flush = match Destination::resolve(self, stdout, OutputMode::Value) {
+                Destination::Terminal
+                | Destination::Buffer(..)
+                | Destination::Pipe
+                | Destination::Capture => Flush::WithStdout {
+                    depth: self.captures.len(),
+                },
+                Destination::Discard | Destination::Diagnostics => Flush::OnClose,
+            };
+        }
+        self.stderr_capture.push(capture);
+        true
+    }
+
     fn output_discarded(&self) -> bool {
         self.discard_capture_depth
             .is_some_and(|depth| self.captures.len() <= depth)
@@ -1265,7 +1313,21 @@ impl<'a> Evaluator<'a> {
     }
 
     fn emit(&mut self, result: CommandResult) -> Result<(), FatalError> {
-        self.emit_to(result, &Sink::Value)
+        self.emit_to(result, &Sink::Value)?;
+        self.flush_shared_stderr()
+    }
+
+    fn flush_shared_stderr(&mut self) -> Result<(), FatalError> {
+        if let Some(capture) = self.stderr_capture.last_mut()
+            && let Flush::WithStdout { depth } = capture.flush
+            && depth == self.captures.len()
+            && !capture.held.is_empty()
+        {
+            let output = StageOut::at(capture.destination.clone());
+            let bytes = capture.take();
+            output.merged(self, bytes)?;
+        }
+        Ok(())
     }
 
     fn emit_to(&mut self, mut result: CommandResult, sink: &Sink) -> Result<(), FatalError> {
@@ -2102,9 +2164,11 @@ impl<'a> Evaluator<'a> {
                 let status = status.and_then(|status| stage.wait_for_writers().map(|()| status));
                 let mut targets = std::mem::take(&mut stage.jobs.targets);
                 if let Err(FatalError::Limit(_)) = &status {
-                    stage.collect_finished_jobs(
-                        targets.extract_if(.., |_, job| job.output == Some(Destination::Pipe)),
-                    );
+                    stage.collect_finished_jobs(targets.extract_if(.., |_, job| {
+                        job.output
+                            .as_ref()
+                            .is_some_and(JobDestinations::writes_pipe)
+                    }));
                 }
                 stage.stdout = None;
                 let enclosing = if inherited { stage.stdin.pop() } else { None };
@@ -2115,7 +2179,7 @@ impl<'a> Evaluator<'a> {
                     .unwrap_or_default();
                 targets.retain(|_, target| {
                     if let Some(output) = &mut target.output {
-                        output.close_pipe();
+                        output.each_mut(Destination::close_pipe);
                         true
                     } else {
                         false
@@ -2210,6 +2274,7 @@ impl<'a> Evaluator<'a> {
         background: &Background,
         files: &Arc<ReturnedFiles>,
         completion: &crate::JobCompletion,
+        routing: JobRouting,
     ) -> Result<JobSeed, JobRefusal> {
         let JobScope {
             functions,
@@ -2250,6 +2315,7 @@ impl<'a> Evaluator<'a> {
             completion: completion.clone(),
             text: Arc::clone(&background.text),
             part: JobPart {
+                routing,
                 texts: scripts
                     .iter()
                     .map(|script| Arc::clone(&script.text))
@@ -2268,21 +2334,22 @@ impl<'a> Evaluator<'a> {
         let control = self.invoker.job_control().unwrap_or(local.as_ref());
         let files = Arc::default();
         let completion = crate::JobCompletion::default();
+        let output = self.job_destinations(&background.statement);
+        let routing = output.routing();
         let started = self
-            .seed(background, &files, &completion)
+            .seed(background, &files, &completion, routing)
             .and_then(|seed| control.start(seed))
             .map(|id| (id, None))
             .or_else(|error| {
                 let reason = error.foreground_reason().ok_or(error)?;
                 self.write_line(&format!("{reason}, so this job runs in the foreground"));
                 self.nested(|evaluator| {
-                    evaluator.run_foreground(control, background, &files, &completion)
+                    evaluator.run_foreground(control, background, &files, &completion, routing)
                 })
             });
         Ok(match started {
             Ok((id, limit)) => {
                 self.write_line(&format!("[{id}]"));
-                let output = self.job_destination(&background.statement);
                 self.jobs.targets.insert(
                     id,
                     Started {
@@ -2315,8 +2382,10 @@ impl<'a> Evaluator<'a> {
         background: &Background,
         files: &ReturnedFiles,
         completion: &crate::JobCompletion,
+        routing: JobRouting,
     ) -> Result<(JobId, Option<LimitExceeded>), JobRefusal> {
         let job = JobCopy {
+            routing,
             script: Arc::clone(&self.script),
             statement: Arc::clone(&background.statement),
             scope: self.scope(),
@@ -2376,31 +2445,45 @@ impl<'a> Evaluator<'a> {
 
     fn adopt_jobs(&mut self, jobs: BTreeMap<JobId, Started>) {
         for (id, mut job) in jobs {
-            if job.output == Some(Destination::Diagnostics) {
-                job.output = Some(Destination::for_job(self, &Sink::Diagnostics));
+            if let Some(output) = &mut job.output {
+                output.each_mut(|destination| {
+                    if *destination == Destination::Diagnostics {
+                        *destination = Destination::for_job(self, &Sink::Diagnostics);
+                    }
+                });
             }
             self.jobs.targets.insert(id, job);
         }
     }
 
-    fn job_destination(&self, statement: &Statement) -> Destination {
+    fn job_destinations(&self, statement: &Statement) -> JobDestinations {
         let stdout = Destination::for_job(self, &Sink::Value);
         let stderr = Destination::for_job(self, &Sink::Diagnostics);
-        if !stdout.reaches_a_pipe() && !stderr.reaches_a_pipe() {
-            return stdout;
+        if self.stdout.is_none() && self.jobs.at_join.is_none() {
+            if self.jobs.routing == JobRouting::Combined {
+                return JobDestinations::Combined(stdout);
+            }
+        } else if stdout.reaches_a_pipe() || stderr.reaches_a_pipe() {
+            let held = held_streams(statement);
+            if !held.contains(&Sink::Value) {
+                if !held.contains(&Sink::Diagnostics) && stderr.reaches_a_pipe() {
+                    return JobDestinations::Combined(Destination::Terminal);
+                }
+                return JobDestinations::Combined(stderr);
+            }
+            if !held.contains(&Sink::Diagnostics) && stderr.reaches_a_pipe() && stdout != stderr {
+                return JobDestinations::Combined(stdout);
+            }
         }
-        let held = held_streams(statement);
-        if held.contains(&Sink::Value) {
-            return stdout;
+        if let (Destination::Buffer(out, _), Destination::Buffer(err, _)) = (&stdout, &stderr)
+            && out == err
+        {
+            return JobDestinations::Combined(stdout);
         }
-        if held.contains(&Sink::Diagnostics) {
-            return stderr;
-        }
-        // The job holds no pipe, so all it can still print, a redirect's own error, goes to the script.
-        if stderr.reaches_a_pipe() {
-            Destination::Terminal
+        if stdout == stderr {
+            JobDestinations::Combined(stdout)
         } else {
-            stderr
+            JobDestinations::Separate { stdout, stderr }
         }
     }
 
@@ -2409,7 +2492,11 @@ impl<'a> Evaluator<'a> {
             .jobs
             .targets
             .iter()
-            .filter(|(_, job)| job.output == Some(Destination::Pipe))
+            .filter(|(_, job)| {
+                job.output
+                    .as_ref()
+                    .is_some_and(JobDestinations::writes_pipe)
+            })
             .map(|(id, _)| id.to_string())
             .collect();
         if !writers.is_empty() {
@@ -2453,7 +2540,12 @@ impl<'a> Evaluator<'a> {
 
     fn collect_job(&mut self, (id, collection): crate::job::Waited) -> Result<(), FatalError> {
         if let Collection::Collected { files, terminal } = collection {
-            return self.collect_local(id, files, Destination::Terminal, terminal);
+            return self.collect_local(
+                id,
+                files,
+                JobDestinations::Combined(Destination::Terminal),
+                terminal,
+            );
         }
         let started = self.jobs.targets.remove(&id);
         if started.is_none() {
@@ -2497,7 +2589,7 @@ impl<'a> Evaluator<'a> {
         if let Collection::Exited(result) = collection
             && self.jobs.printed.insert(id)
         {
-            StageOut::job(output).wait_output(self, id, &result)?;
+            StageOut::at(output).wait_output(self, id, &result)?;
         }
         Ok(())
     }
@@ -2506,12 +2598,12 @@ impl<'a> Evaluator<'a> {
         &mut self,
         id: JobId,
         files: Arc<ReturnedFiles>,
-        output: Destination,
+        output: JobDestinations,
         mut result: Option<Arc<crate::JobResult>>,
     ) -> Result<(), FatalError> {
         let first = self.jobs.printed.insert(id);
         if let Some(forwarded) = &mut self.jobs.forwarded {
-            let terminal = if let Destination::Terminal = output {
+            let terminal = if let JobDestinations::Combined(Destination::Terminal) = output {
                 result.take()
             } else {
                 None
@@ -2526,7 +2618,7 @@ impl<'a> Evaluator<'a> {
         }
         self.publish_job_files(id, &files)?;
         if first && let Some(result) = result {
-            StageOut::job(output).wait_output(self, id, &result)?;
+            output.deliver(self, id, &result)?;
         }
         Ok(())
     }
@@ -2661,10 +2753,7 @@ impl<'a> Evaluator<'a> {
         if let Err(failure) = self.open_buffers(&[&stdout, &stderr]) {
             return self.failed(failure);
         }
-        let capturing = stderr != Sink::Diagnostics;
-        if capturing {
-            self.stderr_capture.push(self.capture_stderr(&stderr));
-        }
+        let capturing = self.redirect_stderr(&stdout, &stderr);
         let previous_buffer = match &stdout {
             Sink::Buffer { name, .. } => self
                 .active_buffer
@@ -2713,29 +2802,18 @@ impl<'a> Evaluator<'a> {
         let status = match flow {
             Flow::Normal => self.last_status,
             Flow::Break(_) | Flow::Continue(_) | Flow::Return(_) | Flow::Exit(_) => {
-                self.route_flow_diagnostics(diagnostics, &stdout, &stderr)?;
+                self.route_flow_diagnostics(diagnostics, &stderr)?;
                 return Ok(Executed::Flow(flow));
             }
         };
 
         let mut result = CommandResult::status(status);
         if stderr == Sink::Value {
-            if let Sink::Buffer { name, .. } = &stdout {
-                self.append_buffer(name, diagnostics);
-            } else {
-                merge_diagnostics(&mut result, diagnostics);
-            }
+            merge_diagnostics(&mut result, diagnostics);
         } else {
             self.route_diagnostics(diagnostics, &stderr);
         }
-
-        match stdout {
-            Sink::Value => Ok(Executed::Result(result)),
-            Sink::Diagnostics => self.redirect_result(result, &stdout),
-            Sink::Discard | Sink::Buffer { .. } => {
-                Ok(Executed::Result(CommandResult::status(result.status)))
-            }
-        }
+        Ok(Executed::Result(result))
     }
 
     fn expand_command_argv(&mut self, words: &[Word]) -> Result<Vec<crate::Arg>, CommandFailure> {
@@ -2843,10 +2921,7 @@ impl<'a> Evaluator<'a> {
             return Ok(Executed::Result(CommandResult::status(substitution_status)));
         }
 
-        let capturing = stderr != Sink::Diagnostics;
-        if capturing {
-            self.stderr_capture.push(self.capture_stderr(&stderr));
-        }
+        let capturing = self.redirect_stderr(&stdout, &stderr);
         let redirected = self.stdout_redirected;
         self.stdout_redirected |= stdout != Sink::Value;
         let active_buffer = (stdout != Sink::Value)
@@ -2871,35 +2946,24 @@ impl<'a> Evaluator<'a> {
         self.restore_all(restore);
         let executed = executed?;
         let Executed::Result(mut result) = executed else {
-            self.route_flow_diagnostics(diagnostics, &stdout, &stderr)?;
+            self.route_flow_diagnostics(diagnostics, &stderr)?;
             return Ok(executed);
         };
 
+        if let Err(failure) = self.write_declared(lists) {
+            return self.failed(failure);
+        }
+        if stdout != Sink::Value {
+            let status = result.status;
+            self.emit_to(result, &stdout)?;
+            result = CommandResult::status(status);
+        }
         if stderr == Sink::Value {
             merge_diagnostics(&mut result, diagnostics);
         } else {
             self.route_diagnostics(diagnostics, &stderr);
         }
-
-        if let Err(failure) = self.write_declared(lists) {
-            return self.failed(failure);
-        }
-        self.redirect_result(result, &stdout)
-    }
-
-    fn redirect_result(
-        &mut self,
-        result: CommandResult,
-        sink: &Sink,
-    ) -> Result<Executed, FatalError> {
-        match sink {
-            Sink::Value => Ok(Executed::Result(result)),
-            Sink::Discard | Sink::Diagnostics | Sink::Buffer { .. } => {
-                let status = result.status;
-                self.emit_to(result, sink)?;
-                Ok(Executed::Result(CommandResult::status(status)))
-            }
-        }
+        Ok(Executed::Result(result))
     }
 
     fn open_buffers(&mut self, sinks: &[&Sink]) -> Result<(), CommandFailure> {
@@ -2941,15 +3005,10 @@ impl<'a> Evaluator<'a> {
     fn route_flow_diagnostics(
         &mut self,
         diagnostics: CapturedBytes,
-        stdout: &Sink,
         stderr: &Sink,
     ) -> Result<(), FatalError> {
         if *stderr != Sink::Value || diagnostics.is_empty() {
             self.route_diagnostics(diagnostics, stderr);
-            return Ok(());
-        }
-        if *stdout != Sink::Value {
-            self.route_diagnostics(diagnostics, stdout);
             return Ok(());
         }
         let mut result = CommandResult::status(ExitCode::SUCCESS);
@@ -2983,9 +3042,7 @@ impl<'a> Evaluator<'a> {
             if let Destination::Buffer(target, _) = &capture.destination
                 && target == name
             {
-                let next =
-                    StderrCapture::new(&self.limits, &self.budget, capture.destination.clone());
-                let pending = std::mem::replace(capture, next).finish();
+                let pending = capture.take();
                 self.append_buffer(name, pending);
             }
         }
@@ -5022,6 +5079,7 @@ impl<'a> Evaluator<'a> {
         self.status_origin = origin;
         let (flow, captured) = nested?;
         flow.map_err(CommandFailure::Fatal)?;
+        self.flush_shared_stderr().map_err(CommandFailure::Fatal)?;
 
         let mut text = captured_text(captured);
         text.truncate(text.trim_end_matches('\n').len());
@@ -5332,7 +5390,7 @@ fn push_diagnostic_bytes(bytes: &[u8], captures: &mut [StderrCapture], output: &
     if let Some(capture) = captures.last_mut() {
         capture.push_bytes(bytes);
     } else {
-        output.capture(bytes);
+        output.write(OutputStream::Stderr, bytes);
     }
 }
 

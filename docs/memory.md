@@ -8,12 +8,12 @@ and tool exchanges. File lists stay with their messages even after files expire.
 Each turn records stops and failed or uncertain delivery for the next request, even across restarts.
 Slack room records keep authored text, delivered replies, tool exchanges and room notices.
 They exclude unsent drafts and keep messages as sent only without forwarded text.
-Records are unencrypted files under the gateway's UID, removed whole by age, per-agent size or
+Records and running turns are unencrypted files under the gateway's UID, removed whole by age, per-agent size or
 [forgetting](#reading-back-and-pinning).
 
 `summaries: {}` on the route or agent enables background summaries.
 The gateway writes each record's summary parts through the route's model or `summaries.model`.
-Neither replies nor turns wait. Failed parts stay failed, never faked.
+Neither replies nor turns wait. Failed parts stay failed.
 Summary calls are metered outside the agent's token budget.
 
 ## The ladder

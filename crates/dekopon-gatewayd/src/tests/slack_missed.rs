@@ -13,6 +13,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
 
+#[path = "cut_turns.rs"]
+mod cut_turns;
+
 const WORKSPACE: &str = "T0123ABC";
 const BOT: &str = "U0BOTBOT";
 const ASKER: &str = "U9XYZ";
@@ -85,6 +88,8 @@ struct Chats {
     parked: HashSet<(&'static str, &'static str)>,
     calls: Vec<(String, HashMap<String, String>)>,
     posts: Vec<Value>,
+    uploads: Vec<Value>,
+    upload_url: String,
     acks: Vec<String>,
     line: Option<mpsc::UnboundedSender<Push>>,
     connections: usize,
@@ -199,6 +204,22 @@ impl Chats {
             }
             "conversations.history" => self.history(query),
             "conversations.replies" => self.thread(query),
+            "files.getUploadURLExternal" => {
+                json!({"ok": true, "file_id": "F1", "upload_url": self.upload_url})
+            }
+            "files.completeUploadExternal" => {
+                let upload: Value = serde_json::from_str(body).unwrap();
+                let reply = json!({"ok": true, "files": upload["files"]});
+                self.posts
+                    .push(json!({"text": upload["initial_comment"].as_str().unwrap_or_default()}));
+                self.uploads.push(upload);
+                reply
+            }
+            "files.info" => {
+                let share =
+                    json!({"ts": ago(0), "thread_ts": self.uploads.last().unwrap()["thread_ts"]});
+                json!({"ok": true, "file": {"shares": {"private": {DIRECT: [share]}}}})
+            }
             "chat.postMessage" => {
                 let post: Value = serde_json::from_str(body).unwrap();
                 let channel = post["channel"].as_str().unwrap().to_ascii_uppercase();
@@ -355,7 +376,14 @@ impl FakeSlack {
     }
 }
 
-fn brokered(directory: &Path, grant_follow: bool) -> BrokerFixture {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Grant {
+    Nothing,
+    Follow,
+    Pictures,
+}
+
+fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
     let mut run = VecDeque::new();
     BrokerFixture::scripted(directory, move |request, _| {
         let response = match &request.request {
@@ -372,15 +400,19 @@ fn brokered(directory: &Path, grant_follow: bool) -> BrokerFixture {
                         ResponseEnvelope::session_refused(&SessionRefusal::UnmappedSubject)
                     }
                     who => ResponseEnvelope::chat_capabilities(
-                        vec![capability(if grant_follow {
-                            STAY
-                        } else {
-                            "cli-probe.upper"
-                        })],
-                        if grant_follow {
-                            vec!["follow".to_owned()]
-                        } else {
-                            Vec::new()
+                        match grant {
+                            Grant::Nothing => vec![capability("cli-probe.upper")],
+                            Grant::Follow => vec![capability(STAY)],
+                            Grant::Pictures => vec![
+                                capability("gpt-image.edit"),
+                                capability("gpt-image.send"),
+                                capability("chat.slack.message.post"),
+                            ],
+                        },
+                        match grant {
+                            Grant::Nothing => Vec::new(),
+                            Grant::Follow => vec!["follow".to_owned()],
+                            Grant::Pictures => vec!["gpt-image".to_owned(), "chat".to_owned()],
                         },
                         BTreeMap::new(),
                         who.map(|who| {
@@ -400,13 +432,31 @@ fn brokered(directory: &Path, grant_follow: bool) -> BrokerFixture {
                 dekopon_broker_protocol::ERROR_STORAGE_ABSENT,
                 "no workspace is stored",
             ),
+            BrokerRequest::Run { word, .. } if grant == Grant::Pictures && word == "chat" => {
+                super::reply_attachments::post_proposal("bars")
+            }
+            BrokerRequest::Run { argv, .. }
+                if grant == Grant::Pictures
+                    && argv.contains(&dekopon_broker_protocol::Arg::Text("send".into())) =>
+            {
+                run.extend([
+                    plain_response(invoked("gpt-image.send", json!({}))),
+                    queued_response(1),
+                ]);
+                return dekopon_test_support::next_broker_reply(request, &mut run);
+            }
             BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::WouldPass { .. } => {
-                if run.is_empty() {
+                if run.is_empty() && grant == Grant::Pictures {
+                    run.extend([
+                        plain_response(invoked("gpt-image.edit", json!({}))),
+                        asset_response(b"\x89PNG\r\n\x1a\nbars", "image/png"),
+                    ]);
+                } else if run.is_empty() {
                     run.extend([
                         (invoked(STAY, json!({})), Vec::new()),
                         (
@@ -464,6 +514,29 @@ impl Running {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Kill,
+    Stop,
+}
+
+enum Gateway {
+    Child(GatewayChild),
+    Here(Running),
+}
+
+impl Gateway {
+    async fn end(self) {
+        match self {
+            Self::Here(running) => running.stop().await,
+            Self::Child(child) => {
+                use std::os::unix::process::ExitStatusExt as _;
+                assert_eq!(child.terminate().unwrap().signal(), Some(9));
+            }
+        }
+    }
+}
+
 async fn stopped(task: tokio::task::JoinHandle<Result<(), crate::GatewaydError>>) {
     tokio::time::timeout(Duration::from_secs(20), task)
         .await
@@ -483,17 +556,20 @@ struct World {
 
 impl World {
     async fn new() -> Self {
-        Self::with_follow_grant(true).await
+        Self::granted(Grant::Follow).await
     }
 
-    async fn with_follow_grant(grant_follow: bool) -> Self {
+    async fn granted(grant: Grant) -> Self {
         let (logs, guard) = capture_spans();
         let directory = temporary();
         let sockets = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", http.local_addr().unwrap());
         let slack = Arc::new(FakeSlack {
-            chats: Mutex::default(),
+            chats: Mutex::new(Chats {
+                upload_url: format!("{base}/upload"),
+                ..Default::default()
+            }),
             changed: Notify::new(),
             socket: format!("ws://{}", sockets.local_addr().unwrap()),
         });
@@ -507,7 +583,7 @@ impl World {
             catalog_text(true, Some("reasoning")),
         )
         .unwrap();
-        let broker = brokered(directory.path(), grant_follow);
+        let broker = brokered(directory.path(), grant);
         let mut config = document(directory.path());
         config["broker"]["serverUid"] = json!(crate::current_uid());
         // Cargo sets both variables, so they stand in for tokens.
@@ -601,6 +677,13 @@ impl World {
         running
     }
 
+    async fn begin(&self, how: End) -> Gateway {
+        match how {
+            End::Kill => Gateway::Child(self.start_child().await),
+            End::Stop => Gateway::Here(self.start().await),
+        }
+    }
+
     fn events(&self, name: &str) -> usize {
         self.logs
             .events_where("dekopon_gatewayd", &[("event", name)])
@@ -688,8 +771,9 @@ impl World {
         assert_eq!(
             self.see(|chats| chats.posts.len()),
             count,
-            "{:#?}",
-            self.asked()
+            "{:#?}\n{:#?}",
+            self.asked(),
+            self.see(|chats| chats.posts.clone())
         );
     }
 
@@ -888,7 +972,7 @@ async fn a_missed_stop_withdraws_what_its_sender_had_missed_before_it() {
 
 #[tokio::test]
 async fn a_reply_missed_in_a_thread_its_asker_owns_is_answered() {
-    let world = World::with_follow_grant(false).await;
+    let world = World::granted(Grant::Nothing).await;
     let first = world.start().await;
     let mut roots = Vec::new();
     for (count, text) in ["<@U0BOTBOT> one", "<@U0BOTBOT> two"].iter().enumerate() {
@@ -1220,18 +1304,10 @@ async fn a_stopped_look_leaves_its_mark_for_the_next_gateway() {
 
 #[tokio::test]
 async fn a_waiting_slack_request_and_followed_line_survive_shutdown_and_sigkill() {
-    enum Stop {
-        Graceful(Running),
-        Kill(GatewayChild),
-    }
-    for kill in [false, true] {
+    for how in [End::Stop, End::Kill] {
         let mut world = World::new().await;
         world.config["routes"][0]["steering"] = json!("queue");
-        let first = if kill {
-            Stop::Kill(world.start_child().await)
-        } else {
-            Stop::Graceful(world.start().await)
-        };
+        let first = world.begin(how).await;
         let root = world.followed(ROOM).await;
         world.see(|chat| chat.parked.insert(("model", "")));
         let cut = said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> this turn may be cut");
@@ -1255,25 +1331,22 @@ async fn a_waiting_slack_request_and_followed_line_survive_shutdown_and_sigkill(
             world.acknowledged(line).await;
         }
         world.settled().await;
-        match first {
-            Stop::Graceful(first) => first.stop().await,
-            Stop::Kill(child) => {
-                use std::os::unix::process::ExitStatusExt as _;
-                assert_eq!(child.terminate().unwrap().signal(), Some(9));
-            }
-        }
-        let posts = world.see(|chat| chat.posts.len());
-        assert!(posts <= 2);
+        first.end().await;
         world.see(|chat| chat.parked.clear());
         let second = world.start().await;
-        world.answers(posts + 1).await;
+        world.answers(4).await;
         let turns = world.turns_since(2);
-        assert_eq!(turns.len(), 1);
+        assert_eq!(turns.len(), 2, "{turns:#?}");
+        assert!(turns[0].contains("[gateway: go on with the request above."));
+        assert!(!turns[0].contains("answer what was queued"));
+        assert!(turns[1].contains("answer what was queued"));
+        assert_eq!(turns.concat().matches("carry this detail too").count(), 1);
+        let posts = world.see(|chats| chats.posts.clone());
         assert!(
-            turns[0].contains("answer what was queued")
-                && turns[0].contains("carry this detail too")
+            posts
+                .iter()
+                .all(|post| !post["text"].as_str().unwrap().starts_with("Stopped."))
         );
-        assert!(!turns[0].contains("this turn may be cut"));
         second.stop().await;
     }
 }
@@ -1394,11 +1467,11 @@ async fn the_first_tag_waiting_for_a_place_is_read_back_after_shutdown() {
     let posts = world.see(|chats| chats.posts.len());
     world.see(|chats| chats.parked.clear());
     let second = world.start().await;
-    world.answers(posts + 1).await;
+    world.answers(posts + 2).await;
     let turns = world.turns_since(1);
-    assert_eq!(turns.len(), 1, "{turns:#?}");
+    assert_eq!(turns.len(), 2, "{turns:#?}");
     in_order(
-        &turns[0],
+        &turns[1],
         &[
             "Slack couldn't reach me until",
             "the first thing in this thread",
@@ -1408,7 +1481,7 @@ async fn the_first_tag_waiting_for_a_place_is_read_back_after_shutdown() {
 }
 
 #[tokio::test]
-async fn a_cut_turn_and_the_steer_it_took_do_not_run_again() {
+async fn a_cut_turn_and_the_steer_it_took_go_on_as_one_turn() {
     let mut world = World::new().await;
     world.config["routes"][0]["steering"] = json!("abort");
     let first = world.start().await;
@@ -1439,7 +1512,18 @@ async fn a_cut_turn_and_the_steer_it_took_do_not_run_again() {
     world.see(|chats| chats.parked.clear());
     let second = world.start().await;
     world.caught_up(2).await;
-    assert!(world.turns_since(before).is_empty());
+    let turns = world.turns_since(before);
+    assert_eq!(turns.len(), 1, "{turns:#?}");
+    assert!(turns[0].contains("[gateway: go on with the request above."));
+    let request = world.see(|chats| json!(chats.asked.last().unwrap()).to_string());
+    in_order(
+        &request,
+        &[
+            "cut the long turn",
+            "add this to the long turn",
+            "[gateway: go on",
+        ],
+    );
     second.stop().await;
 }
 
@@ -1530,6 +1614,7 @@ async fn slack_gateway_subprocess() {
     let Some(path) = std::env::var_os("DEKOPON_SLACK_TEST_CONFIG") else {
         return;
     };
+    dekopon_test_support::supply_worker();
     crate::run(path, futures_util::stream::pending(), Duration::ZERO, 32)
         .await
         .unwrap();

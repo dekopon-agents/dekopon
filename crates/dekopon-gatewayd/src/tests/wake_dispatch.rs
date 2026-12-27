@@ -8,6 +8,8 @@ use tokio::{sync::oneshot, task::JoinHandle};
 mod agent_change;
 #[path = "wake_budget.rs"]
 mod budget;
+#[path = "wake_cut.rs"]
+mod cut;
 #[path = "wake_posts.rs"]
 mod posts;
 
@@ -73,6 +75,14 @@ impl Serving {
         let config = resolved(directory, input).await;
         let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
         let gate = runner.gate.clone();
+        let cut = crate::session::Start {
+            folder: &runner.running,
+            journal: runner.journal.as_deref(),
+            follow: runner.follow.as_ref(),
+            routes: &routes,
+            now: SystemTime::now(),
+        }
+        .recover();
         let gateway = Gateway::new(
             runner,
             Arc::new(routes),
@@ -80,7 +90,8 @@ impl Serving {
             Arc::new(BTreeMap::from([("dev".to_owned(), driver)])),
             Arc::default(),
         )
-        .with_durable(None, None, Some(replay));
+        .with_durable(None, None, Some(replay))
+        .with_cut_turns(cut);
         let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
         let (shutdown, stopped) = oneshot::channel::<oneshot::Sender<()>>();
         let task = tokio::spawn(gateway.serve(
@@ -127,6 +138,14 @@ impl Serving {
         self.shutdown.send(starting).unwrap();
         started.await.unwrap();
         self.task
+    }
+
+    async fn stop_past_its_grace(self) {
+        tokio::time::pause();
+        let task = self.drain().await;
+        tokio::time::advance(Duration::from_millis(4500)).await;
+        finished(task).await;
+        tokio::time::resume();
     }
 
     async fn stop(self) {
@@ -363,13 +382,13 @@ async fn shutdown_answers_the_active_and_queued_requests_once_without_a_second_t
     assert_eq!(model.requests(), 1);
     let replies = driver.0.lock();
     assert_eq!(replies.len(), 2);
-    for connection in [1, 2] {
+    for (connection, told) in [(1, crate::session::PickUp::NothingKept.line()), (2, HALTED)] {
         assert!(replies.contains(&(
             ReplyTarget::Local {
                 connection,
                 place: Default::default()
             },
-            HALTED.to_owned()
+            told.to_owned()
         )));
     }
 }
@@ -454,11 +473,8 @@ async fn a_durable_wake_and_an_interrupted_job_held_through_shutdown_replay_and_
             tokio::time::pause();
             let task = serving.drain().await;
             tokio::time::advance(Duration::from_millis(4500)).await;
-            wait_until(|| !driver.replies().is_empty()).await;
-            assert_eq!(model.interrupted.load(Ordering::SeqCst), 0);
-            assert!(!task.is_finished());
-            tokio::time::sleep(Duration::from_millis(500)).await;
             finished(task).await;
+            assert_eq!(model.interrupted.load(Ordering::SeqCst), 1);
             tokio::time::resume();
             assert_eq!(driver.replies(), [HALTED]);
         }
@@ -2113,10 +2129,10 @@ async fn a_script_that_waits_for_both_jobs_shows_each_result_once() {
 }
 
 #[tokio::test]
-async fn a_followed_turn_at_work_when_the_gateway_stops_is_told_in_a_group_and_kept_in_both() {
-    for (kind, told) in [
-        (ConversationKind::GroupDirectMessage, vec![HALTED]),
-        (ConversationKind::Thread, vec![]),
+async fn a_followed_turn_at_work_when_the_gateway_stops_posts_nothing() {
+    for kind in [
+        ConversationKind::GroupDirectMessage,
+        ConversationKind::Thread,
     ] {
         let directory = temporary();
         let broker = broker_back(directory.path(), Vec::new());
@@ -2128,10 +2144,10 @@ async fn a_followed_turn_at_work_when_the_gateway_stops_is_told_in_a_group_and_k
         let serving = room
             .serve_with(Arc::clone(&driver) as Arc<dyn ChatDriver>)
             .await;
-        serving.send(ambient.clone()).await;
+        serving.send(ambient).await;
         model.wait_until_entered().await;
         tokio::time::pause();
-        if !told.is_empty() {
+        if kind == ConversationKind::GroupDirectMessage {
             let shown = || driver.status_object().unwrap().calls() > 0;
             for _ in 0..50 {
                 if !shown() {
@@ -2144,29 +2160,6 @@ async fn a_followed_turn_at_work_when_the_gateway_stops_is_told_in_a_group_and_k
         tokio::time::advance(Duration::from_millis(4500)).await;
         finished(task).await;
         tokio::time::resume();
-        assert_eq!(driver.replies(), told, "{kind}");
-        let directory = room.into_directory();
-
-        let broker = socket(directory.path());
-        let models = ModelScript::new([answer("it is green")]);
-        let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
-        room.remembers();
-        let mut next = ambient;
-        next.message_id = MessageId::Native("1700000000.000009".to_owned());
-        next.text = "go on".to_owned();
-        next.slack_room_text = Some(crate::transport::SlackRoomText::Authored("go on".into()));
-        next.addressed = Some(true);
-        next.slack_private_follow = kind == ConversationKind::Thread;
-        let serving = room.serve().await;
-        serving.send(next).await;
-        room.posted_once_and_settled(&["it is green"]).await;
-        let prompt = models.prompt(0);
-        for kept in ["is the build green?", "halfway"] {
-            assert!(
-                prompt.iter().any(|(_, text)| text.contains(kept)),
-                "{kind} {prompt:?}"
-            );
-        }
-        serving.stop().await;
+        assert!(driver.replies().is_empty(), "{kind}");
     }
 }
