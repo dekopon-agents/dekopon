@@ -13,7 +13,13 @@ use super::{
     canonical_timestamp, json, push_decoded, record_conversation,
     removal::already_gone,
 };
-use crate::{collection::disposition, settings::RepeatChoice, transport::Answer};
+use crate::{
+    collection::disposition,
+    routes::{BoundRoute, RoutingTable},
+    session::{self, SessionRunner},
+    settings::{Patch, RepeatChoice},
+    store::SettingsWriteError,
+};
 
 const ACTION: &str = "dekopon-answer-";
 const CANCELLED: &str = "Question cancelled.";
@@ -458,7 +464,7 @@ impl SlackReplier {
     pub(crate) fn answer_question(
         &self,
         press: Press,
-        routes: &crate::routes::RoutingTable,
+        routes: &RoutingTable,
     ) -> Option<Resolution> {
         let known = {
             let mut questions = self.questions.lock();
@@ -487,6 +493,7 @@ impl SlackReplier {
                         key: press.key,
                         edit: closed(&press.channel, &press.timestamp, CANCELLED),
                         message: None,
+                        choice: None,
                     });
                 }
                 Some(
@@ -514,10 +521,10 @@ impl SlackReplier {
                 }
             }
         };
-        let Some(task) = task.filter(|task| {
-            routes
-                .find(&press.transport, &task.conversation, press.subject.name())
-                .is_some_and(|(_, route)| route.agent == task.agent)
+        let Some((task, route)) = task.and_then(|task| {
+            let (_, route) =
+                routes.find(&press.transport, &task.conversation, press.subject.name())?;
+            (route.agent == task.agent).then_some((task, route))
         }) else {
             return Some(Resolution {
                 key: press.key,
@@ -527,6 +534,7 @@ impl SlackReplier {
                     "This question has lapsed.",
                 ),
                 message: None,
+                choice: None,
             });
         };
         let label = task.question.choices.get(press.index)?;
@@ -565,10 +573,7 @@ impl SlackReplier {
             transport_kind: ChatTransportKind::Slack,
             subject: press.subject,
             conversation,
-            message_id: MessageId::QuestionAnswer(Answer {
-                id: press.action_ts.clone(),
-                repeating_wakes: choice,
-            }),
+            message_id: MessageId::QuestionAnswer(press.action_ts.clone()),
             slack_room_text: room.then_some(crate::transport::SlackRoomText::Authored(answer)),
             slack_private_follow: private_follow,
             text,
@@ -601,6 +606,10 @@ impl SlackReplier {
             key: press.key,
             edit,
             message: Some(message),
+            choice: choice.map(|choice| RepeatDecision {
+                choice,
+                route: route.clone(),
+            }),
         })
     }
 
@@ -611,8 +620,22 @@ impl SlackReplier {
         key: String,
         edit: Value,
         message: InboundMessage,
+        choice: Option<RepeatDecision>,
+        runner: &SessionRunner,
     ) -> Shown {
-        let edited = self.edit_question(&edit).await;
+        // A full queue can turn away the next turn after Slack has removed the buttons.
+        let edited = if let Some(choice) = choice
+            && let Err(error) = save_choice(runner, &message, choice).await
+        {
+            dekopon_core::warn_event!(
+                event: "repeat_choice_write_failed",
+                class: "settings",
+                error: &error
+            );
+            Edited::Unsaved
+        } else {
+            self.edit_question(&edit).await
+        };
         Shown {
             key,
             edit,
@@ -628,13 +651,14 @@ impl SlackReplier {
             message,
             edited,
         } = shown;
-        let refused = match edited {
-            Edited::Refused => true,
-            Edited::MayShow => false,
+        let refusal = match edited {
+            Edited::Refused => Some("question-edit-refused"),
+            Edited::Unsaved => Some("repeat-choice-unsaved"),
+            Edited::MayShow => None,
         };
         let stopped = {
             let mut questions = self.questions.lock();
-            match (questions.take(&key), refused) {
+            match (questions.take(&key), refusal.is_some()) {
                 (Some(State::Stopped | State::AnswerStopped), _) => {
                     questions.insert(key, State::Closed);
                     true
@@ -667,8 +691,8 @@ impl SlackReplier {
                 received: message.receive_span,
             };
         }
-        if refused {
-            disposition(&message.receive_span, "question-edit-refused");
+        if let Some(reason) = refusal {
+            disposition(&message.receive_span, reason);
             return Settled::Refused;
         }
         Settled::Start(Box::new(message))
@@ -720,6 +744,7 @@ pub(crate) enum Settled {
 }
 
 enum Edited {
+    Unsaved,
     MayShow,
     Refused,
 }
@@ -728,6 +753,48 @@ pub(crate) struct Resolution {
     pub key: String,
     pub edit: Value,
     pub message: Option<InboundMessage>,
+    pub choice: Option<RepeatDecision>,
+}
+
+pub(crate) struct RepeatDecision {
+    choice: RepeatChoice,
+    route: BoundRoute,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum SaveError {
+    #[error("the gateway has no settings store")]
+    NoStore,
+    #[error("the broker supplied no principal for the answer")]
+    NoPrincipal,
+    #[error(transparent)]
+    Session(#[from] Box<session::SessionError>),
+    #[error(transparent)]
+    Task(#[from] dekopon_concurrency::OffloadError),
+    #[error(transparent)]
+    Settings(#[from] SettingsWriteError),
+}
+
+async fn save_choice(
+    runner: &SessionRunner,
+    message: &InboundMessage,
+    RepeatDecision { choice, route }: RepeatDecision,
+) -> Result<(), SaveError> {
+    let store = runner.durable.clone().ok_or(SaveError::NoStore)?;
+    let leg = session::connect(runner, &route, message)
+        .await
+        .map_err(Box::new)?;
+    let principal = leg
+        .participant()
+        .ok_or(SaveError::NoPrincipal)?
+        .principal
+        .clone();
+    let agent = route.agent;
+    dekopon_concurrency::offload(move || {
+        store.patch_settings(&principal, &agent, Patch::repeating_wakes(choice))
+    })
+    .await??;
+    Ok(())
 }
 
 fn closed(channel: impl Serialize, timestamp: impl Serialize, text: &str) -> Value {

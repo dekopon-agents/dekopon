@@ -257,15 +257,9 @@ impl InputRefusal {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Answer {
-    pub id: String,
-    pub repeating_wakes: Option<crate::settings::RepeatChoice>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MessageId {
     Native(String),
-    QuestionAnswer(Answer),
+    QuestionAnswer(String),
     Github(Box<dekopon_core::github::GithubBatch>),
     Follow(String, u64),
     // Nobody has decided yet whether the agent listens to this one.
@@ -420,7 +414,7 @@ impl MessageId {
     pub(crate) fn room_id(&self) -> Option<String> {
         match self {
             Self::Native(id)
-            | Self::QuestionAnswer(Answer { id, .. })
+            | Self::QuestionAnswer(id)
             | Self::Follow(id, _)
             | Self::Untagged(id) => Some(id.clone()),
             Self::Subagent { asker, asked, .. } => Some(unposted_room_id(
@@ -437,7 +431,7 @@ impl MessageId {
     pub(crate) fn native_id(&self) -> Option<&str> {
         match self {
             Self::Native(id)
-            | Self::QuestionAnswer(Answer { id, .. })
+            | Self::QuestionAnswer(id)
             | Self::Follow(id, _)
             | Self::Untagged(id) => Some(id),
             Self::Github(_)
@@ -553,7 +547,7 @@ impl fmt::Display for MessageId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Native(id)
-            | Self::QuestionAnswer(Answer { id, .. })
+            | Self::QuestionAnswer(id)
             | Self::Follow(id, _)
             | Self::Untagged(id) => formatter.write_str(id),
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),

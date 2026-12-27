@@ -941,3 +941,179 @@ async fn a_different_jobs_cut_report_does_not_restore_the_room() {
     assert!(!shown.contains("first-step-42"), "{shown}");
     second.stop().await;
 }
+
+impl World {
+    async fn with_repeats() -> Self {
+        let mut world = Self::granted(Grant::Repeat).await;
+        world.config["sessions"]["wakes"] = json!({});
+        world.config["sessions"]["maxConcurrent"] = json!(1);
+        world
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_chat_can_set_a_requested_repeat_and_offer_another() {
+    for how in [End::Kill, End::Stop] {
+        let world = World::with_repeats().await;
+        world
+            .cut_in(
+                how,
+                &said(
+                    DIRECT,
+                    None,
+                    ASKER,
+                    "File the notes, then remind me daily to check them.",
+                ),
+            )
+            .await;
+        world.see(|chats| {
+            chats.scripted.extend([
+                script_call("wake every 1d 'Check the notes.' --asked"),
+                script_call("wake every 1d 'Review the build.' --from 'in 2h'"),
+            ])
+        });
+        let second = world.start().await;
+        world.answers(2).await;
+        second.stop().await;
+        assert!(
+            world.shown().contains("Repeating until cancelled."),
+            "{}",
+            world.shown()
+        );
+        let posts = world.posted();
+        assert!(
+            posts[1].contains("Review the build.")
+                && posts[1].contains("2h after you agree")
+                && posts[1].contains("Just this once"),
+            "{posts:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_finished_jobs_report_can_set_a_requested_repeat() {
+    dekopon_test_support::supply_worker();
+    let world = World::with_repeats().await;
+    world.see(|chats| {
+        chats.scripted.extend([
+            script_call("sleep 1 && echo built-$((20 + 3)) &"),
+            answer("started"),
+            script_call("wake every 1d 'Check the build.' --asked"),
+        ])
+    });
+    let gateway = world.start().await;
+    world.say(&said(
+        DIRECT,
+        None,
+        ASKER,
+        "Build it, then remind me daily to check it.",
+    ));
+    world.answers(2).await;
+    gateway.stop().await;
+    in_order(&world.shown(), &["built-23", "Repeating until cancelled."]);
+}
+
+impl World {
+    async fn offer_repeat(&self) -> GatewayChild {
+        let gateway = self.start_child().await;
+        self.see(|chats| {
+            chats
+                .scripted
+                .push_back(script_call("wake every 1d review"))
+        });
+        self.say(&said(DIRECT, None, ASKER, "Review the work"));
+        self.answers(1).await;
+        gateway
+    }
+
+    fn press_never(&self) {
+        let question = self.see(|chats| {
+            chats
+                .messages
+                .iter()
+                .find(|msg| msg["blocks"][1]["elements"][3]["text"]["text"] == "Never")
+                .unwrap()
+                .clone()
+        });
+        let mut button = question["blocks"][1]["elements"][3].clone();
+        button["action_ts"] = json!(ago(0));
+        let frame = json!({"type": "interactive", "envelope_id": "press", "payload": {
+            "type": "block_actions", "team": {"id": WORKSPACE}, "user": {"id": ASKER},
+            "channel": {"id": DIRECT}, "message": question, "actions": [button],
+        }});
+        self.see(|chats| {
+            chats
+                .line
+                .as_ref()
+                .unwrap()
+                .send(Push::Frame(frame))
+                .unwrap()
+        });
+    }
+
+    fn check_never(&self) {
+        let saved = durable_store(self.directory.path())
+            .settings(&"alice".parse().unwrap(), &"reviewer".parse().unwrap())
+            .unwrap();
+        assert_eq!(
+            saved.repeating_wakes(SystemTime::now()),
+            crate::settings::RepeatPolicy::Never
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_repeat_choice_is_durable_before_slack_takes_the_buttons_away() {
+    let world = World::with_repeats().await;
+    let gateway = world.offer_repeat().await;
+    world.see(|chats| {
+        chats.parked.insert(("chat.update", ""));
+        chats.calls.clear();
+    });
+    world.press_never();
+    world
+        .until("Slack receives the edit", |w| {
+            w.see(|chats| {
+                chats
+                    .calls
+                    .iter()
+                    .any(|(method, _)| method == "chat.update")
+            })
+        })
+        .await;
+    gateway.terminate().unwrap();
+    assert_eq!(world.asked().len(), 1);
+    world.check_never();
+}
+
+#[tokio::test]
+async fn a_repeat_choice_survives_a_full_queue_and_a_killed_gateway() {
+    let world = World::with_repeats().await;
+    let gateway = world.offer_repeat().await;
+    world.see(|chats| chats.parked.insert(("model", "")));
+    world.say(&said(CHANNEL, None, ASKER, "<@U0BOTBOT> working"));
+    world
+        .until("the only slot is busy", |w| w.asked().len() == 2)
+        .await;
+    let waiting = said(ROOM, None, ASKER, "<@U0BOTBOT> waiting");
+    world.say(&waiting);
+    world.acknowledged(&waiting).await;
+    world.settled().await;
+    world.press_never();
+    world
+        .until("the press cannot start a turn", |w| {
+            w.posted()
+                .iter()
+                .any(|text| text == crate::session::CAPACITY_REPLY)
+        })
+        .await;
+    gateway.terminate().unwrap();
+    assert_eq!(world.asked().len(), 2);
+    assert!(world.see(|chats| chats.messages.iter().any(|message| {
+        message["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Selected: Never")
+    })));
+    world.check_never();
+}

@@ -8,7 +8,7 @@ use dekopon_agent::{
     receipt::{ReadReceipt, Sent},
     wake::{
         CancelledWake, Subscribed, SubscriptionSummary, WakeId, WakeList, WakeRefusal,
-        WakeRegistrar, WakeRequest, WakeSummary,
+        WakeRegistrar, WakeRequest, WakeSummary, When,
     },
 };
 use dekopon_broker_protocol::{
@@ -736,7 +736,16 @@ impl SessionWakes {
         message: &InboundMessage,
         principal: Option<&PrincipalId>,
     ) -> Self {
-        self.audience = if message.message_id.native_id().is_some() {
+        let attended = match &message.message_id {
+            MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
+            | MessageId::Follow(..)
+            | MessageId::Untagged(_)
+            | MessageId::Job { .. } => true,
+            MessageId::Resumed(resumed) => resumed.may_ask_to_follow(),
+            MessageId::Wake { .. } | MessageId::Subagent { .. } | MessageId::Github(_) => false,
+        };
+        self.audience = if attended {
             Audience::Chat(principal.cloned())
         } else {
             Audience::Unattended
@@ -993,12 +1002,16 @@ impl WakeRegistrar for SessionWakes {
                             _ => humantime::format_duration(Duration::from_secs(seconds.into()))
                                 .to_string(),
                         };
-                        let start = first
-                            .and_then(|after| now.checked_add(after))
-                            .map(|at| {
+                        let start = match from {
+                            Some(When::In(delay)) => format!(
+                                ", starting {} after you agree",
+                                humantime::format_duration(delay)
+                            ),
+                            Some(When::At(at)) => {
                                 format!(", starting {}", humantime::format_rfc3339_seconds(at))
-                            })
-                            .unwrap_or_default();
+                            }
+                            None => String::new(),
+                        };
                         let action = if script.is_some() {
                             "Check for changes and report new findings here"
                         } else {

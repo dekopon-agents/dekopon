@@ -7187,25 +7187,7 @@ async fn personal_settings(
     ) {
         return Ok(Default::default());
     }
-    let choice = match &message.message_id {
-        MessageId::QuestionAnswer(answer) => answer.repeating_wakes,
-        MessageId::Native(_)
-        | MessageId::Untagged(_)
-        | MessageId::Follow(..)
-        | MessageId::Job { .. }
-        | MessageId::Subagent { .. }
-        | MessageId::Wake { .. }
-        | MessageId::Github(_)
-        | MessageId::Resumed(_) => None,
-    };
     let (Some(store), Some(principal)) = (&runner.durable, principal) else {
-        if choice.is_some() {
-            dekopon_core::warn_event!(
-                event: "repeat_choice_unavailable",
-                class: if principal.is_none() { "no-principal" } else { "no-store" }
-            );
-            return Err(crate::store::StoreFailed);
-        }
         return Ok(Default::default());
     };
     let private = message.transport_kind == ChatTransportKind::Slack
@@ -7242,32 +7224,10 @@ async fn personal_settings(
     let principal = principal.clone();
     let agent = route.agent.clone();
     let result = offload(move || {
-        let saved = choice
-            .map(|choice| {
-                store.patch_settings(
-                    &principal,
-                    &agent,
-                    crate::settings::Patch::repeating_wakes(choice),
-                )
-            })
-            .transpose()
-            .map_err(|error| {
-                if let crate::store::SettingsWriteError::Patch(error) = error {
-                    dekopon_core::warn_event!(
-                        event: "repeat_choice_write_failed",
-                        class: "settings",
-                        error: &error
-                    );
-                }
-                crate::store::StoreFailed
-            })?;
         if let Some(thread) = thread {
             return store.thread_settings(&principal, &agent, &thread);
         }
-        let mut overrides = match saved {
-            Some(overrides) => overrides,
-            None => store.settings(&principal, &agent)?,
-        };
+        let mut overrides = store.settings(&principal, &agent)?;
         if !private {
             overrides.retain_footer();
         }
@@ -7281,7 +7241,7 @@ async fn personal_settings(
         );
         Err(crate::store::StoreFailed)
     });
-    if threaded || choice.is_some() {
+    if threaded {
         let (overrides, model) = result?;
         Ok((
             overrides,
@@ -7482,7 +7442,7 @@ fn chat_claim_for(
                     Some(DeliveryIdentity::new(batch.lead().delivery.as_str()))
                 }
                 MessageId::Native(id)
-                | MessageId::QuestionAnswer(crate::transport::Answer { id, .. })
+                | MessageId::QuestionAnswer(id)
                 | MessageId::Follow(id, _)
                 | MessageId::Untagged(id) => Some(DeliveryIdentity::new(id)),
                 MessageId::Resumed(resumed) => resumed.origin.delivery().map(DeliveryIdentity::new),

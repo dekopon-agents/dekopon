@@ -1124,10 +1124,7 @@ async fn only_a_delivered_answer_to_a_persons_tag_starts_a_follow() {
         ),
         (
             "pressed choice",
-            from(MessageId::QuestionAnswer(crate::transport::Answer {
-                id: SECOND.to_owned(),
-                repeating_wakes: None,
-            })),
+            from(MessageId::QuestionAnswer(SECOND.to_owned())),
             ok(),
             false,
         ),

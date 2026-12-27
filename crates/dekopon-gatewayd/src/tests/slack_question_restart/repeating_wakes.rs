@@ -5,6 +5,7 @@ use crate::{
         slack_room_journal::mapped,
         wakes::{stored_wakes, wake_store},
     },
+    transport::slack::question::Settled,
 };
 use std::time::SystemTime;
 
@@ -78,8 +79,29 @@ async fn turn(
     }
 }
 
-async fn press(routes: &RoutingTable, post: Value, index: usize) -> InboundMessage {
-    let posted = as_slack_returns(post);
+async fn settle(
+    driver: &Arc<dyn ChatDriver>,
+    resolution: Resolution,
+    store: Arc<crate::store::DurableStore>,
+) -> Settled {
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
+    let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+    runner.durable = Some(store);
+    let slack = driver.slack().unwrap();
+    let shown = slack
+        .show_answer(
+            resolution.key,
+            resolution.edit,
+            resolution.message.unwrap(),
+            resolution.choice,
+            &runner,
+        )
+        .await;
+    slack.settle_answer(shown)
+}
+
+async fn press(path: &Path, routes: &RoutingTable, posted: Value, index: usize) -> InboundMessage {
     let mut restarted = gateway(vec![
         press_frame("U2", &posted, (index + 1) % 4),
         press_frame("U1", &posted, index),
@@ -88,10 +110,19 @@ async fn press(routes: &RoutingTable, post: Value, index: usize) -> InboundMessa
     .await;
     let driver = restarted.driver();
     let resolution = resolve(&driver, next_press(&mut restarted).await, routes).unwrap();
-    let message = resolution.message.unwrap();
+    let store = wake_store(path);
+    let Settled::Start(message) = settle(
+        &driver,
+        resolution,
+        Arc::clone(store.durable_for_test().unwrap()),
+    )
+    .await
+    else {
+        panic!("a saved decision starts the next turn");
+    };
     assert_eq!(message.subject, inbound(Chat::Group, "").subject);
     assert!(resolve(&driver, next_press(&mut restarted).await, routes).is_none());
-    message
+    *message
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -125,7 +156,7 @@ async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_c
         ] {
             assert!(text.contains(detail), "{text}");
         }
-        let message = press(&routes, post.clone(), index).await;
+        let message = press(path, &routes, as_slack_returns(post.clone()), index).await;
         assert!(message.text.contains(&format!("Selected: {label}")));
         let command = match index {
             0 => REPEAT.to_owned(),
@@ -252,20 +283,15 @@ async fn an_ordinary_question_with_the_same_buttons_never_changes_repeat_setting
         },
     )
     .await;
-    let mut restarted = gateway(vec![press_frame("U1", &shown, 0)]).await;
-    let press = next_press(&mut restarted).await;
-    let message = resolve(&restarted.driver(), press, &routes)
-        .unwrap()
-        .message
-        .unwrap();
     let directory = temporary();
+    let message = press(directory.path(), &routes, shown, 0).await;
     let offer = turn(directory.path(), &routes, "alice", message, REPEAT).await;
     assert_eq!(offer.posts.len(), 1);
     assert!(stored_wakes(&wake_store(directory.path())).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_follow_press_saves_only_the_speakers_choice_even_if_the_turn_stops_before_scheduling() {
+async fn a_follow_press_saves_only_the_speakers_choice_and_its_turn_respects_a_later_edit() {
     let routes = routes().await;
     let directory = temporary();
     let path = directory.path();
@@ -288,8 +314,13 @@ async fn a_follow_press_saves_only_the_speakers_choice_even_if_the_turn_stops_be
             serde_json::from_value(json!({"set":{"progressDetail":"off"}})).unwrap(),
         )
         .unwrap();
-    let message = press(&routes, offer.posts.into_iter().next().unwrap(), 0).await;
-    turn(path, &routes, "alice", message, "wake list").await;
+    let message = press(
+        path,
+        &routes,
+        as_slack_returns(offer.posts.into_iter().next().unwrap()),
+        0,
+    )
+    .await;
     {
         let store = wake_store(path);
         assert!(stored_wakes(&store).is_empty());
@@ -307,7 +338,17 @@ async fn a_follow_press_saves_only_the_speakers_choice_even_if_the_turn_stops_be
                 .repeating_wakes(SystemTime::now()),
             RepeatPolicy::Ask
         );
+        durable
+            .patch_settings(
+                &alice,
+                agent,
+                serde_json::from_value(json!({"set":{"repeatingWakes":"never"}})).unwrap(),
+            )
+            .unwrap();
     }
+    let delayed = turn(path, &routes, "alice", message, FOLLOW).await;
+    let result = tool_message(&delayed.model, 1);
+    assert!(result.contains("chose Never"), "{result}");
     let mut second = inbound(Chat::Group, "Review the work");
     second.subject = group_turn("u2", PRESSED).subject;
     second.message_id = MessageId::Native("1700000000.000300".into());
@@ -325,7 +366,7 @@ async fn a_follow_press_saves_only_the_speakers_choice_even_if_the_turn_stops_be
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_choice_write_stops_before_the_model_and_a_restart_asks_again() {
+async fn a_failed_choice_write_leaves_the_buttons_for_a_retry_after_restart() {
     use crate::store::{DurableSettings, DurableStore, StoreError, SyncMode};
     let routes = routes().await;
     let directory = temporary();
@@ -338,10 +379,15 @@ async fn a_failed_choice_write_stops_before_the_model_and_a_restart_asks_again()
         REPEAT,
     )
     .await;
-    let message = press(&routes, initial.posts[0].clone(), 0).await;
-    assert!(
-        matches!(&message.message_id, MessageId::QuestionAnswer(answer) if answer.repeating_wakes.is_some())
-    );
+    let posted = as_slack_returns(initial.posts[0].clone());
+    let mut transport = gateway(vec![
+        press_frame("U1", &posted, 0),
+        press_frame("U1", &posted, 0),
+    ])
+    .await;
+    let http = spawn_http_mock(slack_handler(Vec::new()));
+    let driver = slack(&http.base).driver();
+    let resolution = resolve(&driver, next_press(&mut transport).await, &routes).unwrap();
     let mut acquired = DurableStore::acquire(&DurableSettings {
         path: path.join("wakes/state.sqlite"),
         sync: SyncMode::Normal,
@@ -355,44 +401,26 @@ async fn a_failed_choice_write_stops_before_the_model_and_a_restart_asks_again()
              BEGIN SELECT RAISE(ABORT, 'denied'); END;",
         )
         .unwrap();
-    let (broker, _) = host_action_responses(
-        path,
-        vec![mapped("alice", "cli-probe.upper")],
-        FIXTURE_WAKE_ACTIONS,
-    )
-    .await;
-    let models = ModelScript::new([answer("unexpected")]);
-    let mut runner = Arc::into_inner(journaled_runner(
-        broker,
-        Arc::new(Arc::clone(&models)),
-        &path.join("journal"),
-    ))
-    .unwrap();
-    runner.durable = Some(Arc::clone(&acquired.store));
-    let http = spawn_http_mock(slack_handler(Vec::new()));
-    run_session(
-        Arc::new(runner),
-        routes.routes()[0].clone(),
-        message,
-        slack(&http.base).driver(),
-    )
-    .await;
+    assert!(matches!(
+        settle(&driver, resolution, Arc::clone(&acquired.store)).await,
+        Settled::Refused
+    ));
+    assert!(http.calls().is_empty());
+    assert!(resolve(&driver, next_press(&mut transport).await, &routes).is_some());
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(5), acquired.fatal.failed())
             .await
             .unwrap(),
         StoreError::Sqlite { code: Some(_), .. }
     ));
-    assert_eq!(models.requests(), 0);
     drop(acquired);
-    let next = turn(
-        path,
-        &routes,
-        "alice",
-        inbound(Chat::Direct, "Try again"),
-        REPEAT,
-    )
-    .await;
-    assert_eq!(next.posts.len(), 1);
-    assert!(stored_wakes(&wake_store(path)).is_empty());
+    drop(press(path, &routes, posted, 0).await);
+    let store = wake_store(path);
+    let saved = store
+        .durable_for_test()
+        .unwrap()
+        .settings(&"alice".parse().unwrap(), &routes.routes()[0].agent)
+        .unwrap();
+    assert_eq!(saved.repeating_wakes(SystemTime::now()), RepeatPolicy::Yes);
+    assert!(stored_wakes(&store).is_empty());
 }
