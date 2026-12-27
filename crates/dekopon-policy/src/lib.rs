@@ -210,7 +210,7 @@ impl PolicyWorld {
         groups
     }
 
-    fn action_groups(&self) -> BTreeMap<String, BTreeSet<&CapabilityId>> {
+    pub fn action_groups(&self) -> BTreeMap<String, BTreeSet<&CapabilityId>> {
         let mut groups = BTreeMap::<String, BTreeSet<&CapabilityId>>::new();
         for (capability, provider) in &self.capabilities {
             for group in self.action_groups_of(capability, provider) {
@@ -559,7 +559,7 @@ pub struct UnresolvedName {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Handling {
+pub enum Handling {
     Refuse,
     Tolerate,
 }
@@ -627,7 +627,7 @@ struct PreparedPolicies {
 
 impl PolicyEngine {
     pub fn new(policy_text: &str, world: &PolicyWorld) -> Result<Self, PolicyBuildError> {
-        let (engine, unresolved) = Self::build(policy_text, world, Handling::Refuse)?;
+        let (engine, unresolved) = Self::build(policy_text, "", world, Handling::Refuse)?;
         debug_assert!(
             unresolved.is_empty(),
             "Handling::Refuse returns an error rather than tolerating a name"
@@ -639,13 +639,17 @@ impl PolicyEngine {
         policy_text: &str,
         world: &PolicyWorld,
     ) -> Result<(Self, Vec<UnresolvedName>), PolicyBuildError> {
-        Self::build(policy_text, world, Handling::Tolerate)
+        Self::build(policy_text, "", world, Handling::Tolerate)
     }
 
-    fn prepare_source(policy_text: &str) -> Result<PreparedPolicies, PolicyBuildError> {
-        if policy_text.len() > MAX_POLICY_BYTES {
+    fn prepare_source(
+        policy_text: &str,
+        generated: &str,
+    ) -> Result<PreparedPolicies, PolicyBuildError> {
+        let length = policy_text.len() + generated.len();
+        if length > MAX_POLICY_BYTES {
             return Err(PolicyBuildError::PolicyTooLarge {
-                length: policy_text.len(),
+                length,
                 maximum: MAX_POLICY_BYTES,
             });
         }
@@ -671,8 +675,14 @@ impl PolicyEngine {
         }
         let mut policies = apply_annotated_ids(&policies)?;
         refuse_non_canonical_literals(&policies)?;
-        let policy_count = policies.num_of_policies();
-        add_default_secret_use_permit(&mut policies)?;
+        add_broker_permits(&mut policies, generated)?;
+        let policy_count = policies.num_of_policies() - 1;
+        if policy_count > MAX_POLICIES {
+            return Err(PolicyBuildError::TooManyPolicies {
+                count: policy_count,
+                maximum: MAX_POLICIES,
+            });
+        }
         let (ordinary_policies, invalid_request_shapes) = inspect_request_shapes(&policies)?;
         if !invalid_request_shapes.is_empty() {
             return Err(PolicyBuildError::InvalidRequestShapes {
@@ -686,8 +696,9 @@ impl PolicyEngine {
         })
     }
 
-    fn build(
+    pub fn build(
         policy_text: &str,
+        generated: &str,
         world: &PolicyWorld,
         handling: Handling,
     ) -> Result<(Self, Vec<UnresolvedName>), PolicyBuildError> {
@@ -695,7 +706,7 @@ impl PolicyEngine {
             policies,
             ordinary_policies,
             policy_count,
-        } = Self::prepare_source(policy_text)?;
+        } = Self::prepare_source(policy_text, generated)?;
 
         // Classification must run before schema generation; a tolerated name needs to already be in
         // the schema before Cedar's strict validator runs.
@@ -1163,7 +1174,7 @@ fn apply_annotated_ids(policies: &PolicySet) -> Result<PolicySet, PolicyBuildErr
     Ok(renamed)
 }
 
-fn add_default_secret_use_permit(policies: &mut PolicySet) -> Result<(), PolicyBuildError> {
+fn add_broker_permits(policies: &mut PolicySet, generated: &str) -> Result<(), PolicyBuildError> {
     if let Some(policy) = policies.policies().find(|policy| {
         policy
             .id()
@@ -1178,7 +1189,7 @@ fn add_default_secret_use_permit(policies: &mut PolicySet) -> Result<(), PolicyB
         messages,
         offsets: Vec::new(),
     };
-    let builtin = PolicySet::from_str(DEFAULT_SECRET_USE_POLICY)
+    let builtin = PolicySet::from_str(&format!("{DEFAULT_SECRET_USE_POLICY}\n{generated}"))
         .map_err(|source| parse(source.iter().map(ToString::to_string).collect()))?;
     for policy in apply_annotated_ids(&builtin)?.policies() {
         policies

@@ -861,3 +861,5 @@ async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed()
         assert!(table.contains(&row), "{row}: {table}");
     }
 }
+
+mod tool_lists;

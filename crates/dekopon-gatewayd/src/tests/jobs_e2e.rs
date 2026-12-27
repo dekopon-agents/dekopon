@@ -2274,10 +2274,10 @@ async fn a_job_a_check_leaves_running_stops_with_it_starts_no_turn_and_is_not_st
         answer("watching"),
     ]);
     let store = super::wakes::wake_store(directory.path());
-    let durable = Arc::clone(store.durable_for_test().expect("durable"));
+    let folder = crate::session::Folder::beside(&directory.path().join("state.sqlite"));
     let mut runner = Arc::into_inner(watching(broker, &models, &store)).unwrap();
     runner.jobs =
-        Arc::new(Jobs::new(3, Arc::clone(&runner.thread_owner)).with_durable(Some(durable), None));
+        Arc::new(Jobs::new(3, Arc::clone(&runner.thread_owner)).with_folder(folder, None));
     let runner = Arc::new(runner);
     let mut notices = runner.jobs.take_notices();
     let mut inbound = super::wakes::slack_message("watch it");
@@ -2286,13 +2286,9 @@ async fn a_job_a_check_leaves_running_stops_with_it_starts_no_turn_and_is_not_st
     route.memory = journal_route().memory;
     route.memory_knobs = journal_route().memory_knobs;
     let stored = || {
-        let store = store.durable_for_test().expect("durable");
-        store
-            .records_for_test()
-            .iter()
-            .filter_map(|key| store.snapshot_for_test(key))
-            .map(|snapshot| snapshot.jobs.len())
-            .sum::<usize>()
+        std::fs::read_dir(directory.path().join("running"))
+            .unwrap()
+            .count()
     };
     tool_output_of(&runner, &models, route, inbound).await;
     let ended = |count| {
@@ -2311,6 +2307,8 @@ async fn a_job_a_check_leaves_running_stops_with_it_starts_no_turn_and_is_not_st
     until(Duration::from_secs(5), || ended(2)).await;
     assert_eq!(stored(), 1, "only the person's own job");
     assert!(notices.try_recv().is_err());
+    runner.jobs.seal();
+    runner.thread_owner.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3307,10 +3305,13 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
         let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
         let limits = dekopon_process::Limits::default();
         let context = JobContext::for_turn(Arc::clone(&jobs), &inbound, anchor, broker, limits)
-            .with_history(crate::jobs::History {
-                key: key.clone(),
-                access,
-            })
+            .with_history(
+                crate::jobs::History {
+                    key: key.clone(),
+                    access,
+                },
+                Arc::default(),
+            )
             .within(run.as_ref());
         let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
         tokio::task::block_in_place(|| shell.run("sleep 3600 &", &ProbeInvoker(context)));

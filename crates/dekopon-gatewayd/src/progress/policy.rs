@@ -1822,6 +1822,17 @@ impl Live {
     }
 
     async fn terminal(mut self, terminal: Terminal) -> Delivery {
+        let timed_out = matches!(
+            terminal,
+            Terminal::Stopped(StopCause::Cancelled(CancelSource::Budget {
+                limit: BudgetLimit::WallClock
+            }))
+        );
+        let terminal = if timed_out && self.turn.repeats_timeout() {
+            Terminal::Silent
+        } else {
+            terminal
+        };
         let failure = terminal.failure(&self.liveness.templates);
         let reminder = failure.and_then(|reason| self.coordination.take_failure_line(&reason));
         let terminal = match terminal {
@@ -1874,6 +1885,10 @@ impl Live {
             | Terminal::Silent => None,
         };
         let delivered = self.deliver_terminal(terminal).await;
+        if timed_out && delivered.accepted() {
+            let said = self.coordination.accepted.lock().clone();
+            self.turn.timeout_posted(said).await;
+        }
         if let Some(cause) = &cause
             && delivered.accepted()
         {

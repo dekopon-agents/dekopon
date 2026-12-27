@@ -317,6 +317,8 @@ identifier!(
     "principal",
     "A validated authenticated principal identifier."
 );
+identifier!(ToolSetName, "tool set", "A named set of tools.");
+identifier!(RoomName, "room", "A named conversation.");
 identifier!(GroupId, "group", "A validated principal group identifier.");
 identifier!(MemoryName, "memory", "A validated memory name.");
 

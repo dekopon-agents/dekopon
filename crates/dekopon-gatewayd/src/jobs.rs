@@ -43,6 +43,9 @@ use crate::{
     wake::{Anchor, JobReport},
 };
 
+mod files;
+pub(crate) use files::JobFile;
+
 const WAIT_SLICE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -250,6 +253,8 @@ struct Row {
     stopped_by_owner: bool,
     waiters: usize,
     report: Report,
+    file: Option<Arc<JobFile>>,
+    recovered: Option<Duration>,
 }
 
 impl Row {
@@ -280,6 +285,9 @@ impl Row {
         // The store may not hold this job's notice yet, so `announce` reads the stop here.
         self.report.is_owed().then(|| {
             self.report = Report::NotOwed;
+            if let Some(file) = &self.file {
+                file.remove();
+            }
             Caught::Unreported
         })
     }
@@ -291,7 +299,11 @@ impl Row {
                     child.stop();
                 }
                 self.stopped_by_owner |= by_owner;
-                self.stop.get_or_insert(stop);
+                if *self.stop.get_or_insert(stop) != Stop::Shutdown
+                    && let Some(file) = &self.file
+                {
+                    file.remove();
+                }
                 if let Some(handle) = &self.cancel {
                     handle.cancel();
                 }
@@ -355,7 +367,9 @@ impl Row {
                 RowState::Finished { result, ended, .. } => JobState::Finished {
                     outcome: result.outcome,
                     exit: result.exit,
-                    after: ended.saturating_duration_since(self.started),
+                    after: self
+                        .recovered
+                        .unwrap_or_else(|| ended.saturating_duration_since(self.started)),
                 },
             },
             text: Arc::clone(&self.text),
@@ -374,16 +388,20 @@ struct Table {
 }
 
 impl Table {
+    fn allocate(&mut self) -> Result<JobId, JobRefusal> {
+        let id = JobId::new(self.next);
+        self.next = self.next.checked_add(1).ok_or(JobRefusal::Unserved)?;
+        Ok(id)
+    }
+
     fn insert(
         &mut self,
+        (id, text): (JobId, Arc<str>),
         (owner, turn_received_at): (JobOwner, Instant),
         anchor: &Anchor,
-        text: Arc<str>,
         started: Instant,
         state: RowState,
     ) -> &mut Row {
-        let id = JobId::new(self.next);
-        self.next += 1;
         self.rows.push_back_mut(Row {
             id,
             starter: None,
@@ -403,6 +421,8 @@ impl Table {
             stopped_by_owner: false,
             waiters: 0,
             report: Report::NotOwed,
+            file: None,
+            recovered: None,
         })
     }
 
@@ -460,7 +480,7 @@ pub(crate) struct Jobs {
     pub(crate) thread_owner: Arc<crate::threads::Owner>,
     notices: Sender<Arrived, Refuse>,
     notice_receiver: Mutex<Option<dekopon_concurrency::Receiver<Arrived>>>,
-    durable: Option<Arc<crate::store::DurableStore>>,
+    folder: Arc<crate::session::Folder>,
     ended_jobs: Option<Arc<crate::wake::WakeStore>>,
     pub(crate) left_work: Arc<LeftWork>,
     untold_stops: Mutex<BTreeMap<JobId, Untold>>,
@@ -520,19 +540,19 @@ impl Jobs {
             thread_owner,
             notices,
             notice_receiver: Mutex::new("jobs.notice_receiver", Some(receiver)),
-            durable: None,
+            folder: crate::session::Folder::new(None),
             ended_jobs: None,
             left_work: Arc::default(),
             untold_stops: Mutex::new("jobs.untold_stops", BTreeMap::new()),
         }
     }
 
-    pub(crate) fn with_durable(
+    pub(crate) fn with_folder(
         mut self,
-        durable: Option<Arc<crate::store::DurableStore>>,
+        folder: Arc<crate::session::Folder>,
         after: Option<JobId>,
     ) -> Self {
-        self.durable = durable;
+        self.folder = folder;
         if let Some(after) = after {
             self.table.get_mut().next = after.get().saturating_add(1);
         }
@@ -546,18 +566,6 @@ impl Jobs {
 
     pub(crate) const fn ended_jobs(&self) -> Option<&Arc<crate::wake::WakeStore>> {
         self.ended_jobs.as_ref()
-    }
-
-    fn record(&self, anchor: &Anchor, change: impl FnOnce() -> crate::store::Change) {
-        let durable = match anchor.durability() {
-            crate::store::Durability::Durable => self.durable.as_ref(),
-            crate::store::Durability::Memory => None,
-        };
-        if let Some(store) = durable
-            && let Err(crate::store::StoreFailed) = store.commit(vec![(anchor.key(), change())])
-        {
-            dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
-        }
     }
 
     #[expect(
@@ -643,24 +651,40 @@ impl Jobs {
         printed: (Arc<str>, JobProgress),
     ) -> Result<Admitted, JobRefusal> {
         let slot = self.reserve(&starter, &owner.0)?;
-        self.admit_to(slot, starter, owner, anchor, printed)
+        self.admit_to(
+            (slot, starter.tree.remaining()),
+            starter,
+            owner,
+            anchor,
+            printed,
+        )
     }
 
     fn admit_to(
         self: &Arc<Self>,
-        Slot {
-            permit,
-            thread,
-            started,
-        }: Slot,
+        (
+            Slot {
+                permit,
+                thread,
+                started,
+            },
+            limit,
+        ): (Slot, Duration),
         starter: Starter<'_>,
         (owner, turn_received_at): (JobOwner, Instant),
         anchor: Anchor,
         (text, progress): (Arc<str>, JobProgress),
     ) -> Result<Admitted, JobRefusal> {
+        let id = self.table.lock().allocate()?;
+        let (handle, signal) = CancelSignal::pair();
+        let file = JobFile::start(&self.folder, id, &anchor, (&text, &progress), limit)?;
         let mut table = self.table.lock();
         // A stop cancels the starter before it takes this lock, so a job it doesn't find is refused here.
         if let Some(refusal) = Self::refusal(&table, &starter, &owner) {
+            drop(table);
+            if let Some(file) = file {
+                file.remove();
+            }
             return Err(refusal);
         }
         let Starter {
@@ -670,23 +694,22 @@ impl Jobs {
             invitation,
             history,
         } = starter;
-        let (handle, signal) = CancelSignal::pair();
         let keeper = owner.keeper;
         let row = table.insert(
+            (id, text),
             (owner, turn_received_at),
             &anchor,
-            text,
             started,
             RowState::Running {
                 subagents: Vec::new(),
                 progress,
             },
         );
+        row.file.clone_from(&file);
         row.starter = job;
         row.history = history;
         row.invitation = invitation.cloned();
         row.cancel = Some(handle);
-        let id = row.id;
         drop(table);
         Ok(Admitted {
             run: JobRun {
@@ -696,6 +719,7 @@ impl Jobs {
                 keeper,
                 anchor,
                 starter: trace,
+                file,
                 completion: None,
                 permit: Some(permit),
                 completed_trace: None,
@@ -712,22 +736,31 @@ impl Jobs {
         let mut table = self.table.lock();
         let finished = table.rows.iter_mut().find(|row| row.id == id).map(|row| {
             if row.stop.is_none() && row.invitation_ended() {
-                row.stop = Some(Stop::Cancelled);
+                row.stop_running(Stop::Cancelled, false);
                 row.ended_by_invitation = true;
                 // Who ended the invitation, and where, arrives with `cancel_invitation`.
                 row.unstopped_work.clone_from(&run.left_work);
             }
             let outcome = match (row.stop, ended.ending) {
                 (Some(Stop::Killed), _) => JobOutcome::Killed,
-                (Some(Stop::Cancelled | Stop::Shutdown), _) => JobOutcome::Cancelled,
+                (Some(Stop::Cancelled), _) => JobOutcome::Cancelled,
+                (Some(Stop::Shutdown), _) if row.file.is_none() => JobOutcome::Cancelled,
+                (Some(Stop::Shutdown), Ending::Abandoned) => JobOutcome::Interrupted,
+                (Some(Stop::Shutdown), Ending::Ran { .. }) if ended.exit == ExitCode::CANCELLED => {
+                    JobOutcome::Interrupted
+                }
                 (None, Ending::Abandoned) => JobOutcome::Failed,
-                (None, Ending::Ran { .. }) if ended.exit == ExitCode::SUCCESS => {
+                (None | Some(Stop::Shutdown), Ending::Ran { .. })
+                    if ended.exit == ExitCode::SUCCESS =>
+                {
                     JobOutcome::Succeeded
                 }
-                (None, Ending::Ran { expired: true }) if ended.exit == ExitCode::TIMEOUT => {
+                (None | Some(Stop::Shutdown), Ending::Ran { expired: true, .. })
+                    if ended.exit == ExitCode::TIMEOUT =>
+                {
                     JobOutcome::Deadline
                 }
-                (None, Ending::Ran { .. }) => JobOutcome::Failed,
+                (None | Some(Stop::Shutdown), Ending::Ran { .. }) => JobOutcome::Failed,
             };
             let now = Instant::now();
             let (scope, assets) = ended.assets.unzip();
@@ -759,12 +792,13 @@ impl Jobs {
                     | JobOutcome::Failed
                     | JobOutcome::Deadline
                     | JobOutcome::Cancelled
-                    | JobOutcome::Killed,
+                    | JobOutcome::Killed
+                    | JobOutcome::Interrupted,
                 )
                 | (Keeper::Run(_), _) => Report::NotOwed,
             };
             (
-                (row.stop == Some(Stop::Shutdown), row.stopped_by_owner),
+                row.stopped_by_owner,
                 result,
                 (waited, row.report.is_owed()),
                 Arc::clone(&row.text),
@@ -778,15 +812,15 @@ impl Jobs {
         table.trim_results();
         drop(permit);
         drop(table);
-        let (shutdown, by_owner) = finished.as_ref().map_or((false, false), |(stop, ..)| *stop);
+        let by_owner = finished.as_ref().is_some_and(|(by_owner, ..)| *by_owner);
         if by_owner && let Some(scope) = &run.left_work {
             scope.stop();
         }
         let noticed = finished
             .as_ref()
             .is_some_and(|(_, _, (_, noticed), ..)| *noticed);
-        if !shutdown && !(noticed && self.ended_jobs.is_some()) {
-            self.record(&run.anchor, || crate::store::Change::JobEnded(id));
+        if let (Some(file), Some((_, result, _, _, after, _))) = (&run.file, &finished) {
+            file.end(result, *after);
         }
         self.ended.notify_all();
         if let Some((_, result, (waited, _), text, after, (turn_received_at, invitation))) =
@@ -815,14 +849,16 @@ impl Jobs {
                 self.announce(FinishedJob {
                     id,
                     anchor: run.anchor.clone(),
-                    body,
+                    announcement: Announcement::Live {
+                        body,
+                        receipt: JobNotice { result, metadata },
+                    },
                     trace: run.completed_trace,
-                    receipt: JobNotice { result, metadata },
                     ended: std::time::SystemTime::now(),
                     withdrawal: Withdrawal::default(),
                     turn_received_at,
                     invitation,
-                    script_head: dekopon_core::bounded_display(&text).text().to_owned(),
+                    files: run.file.iter().cloned().collect(),
                 });
             }
         }
@@ -831,10 +867,7 @@ impl Jobs {
     fn announce(&self, job: FinishedJob) {
         let message = job.message("");
         let id = job.id;
-        let ticket = self.ended_jobs.as_ref().map(|store| {
-            self.record(&job.anchor, || crate::store::Change::JobStarted(job.row()));
-            store.hold_job(job)
-        });
+        let ticket = self.ended_jobs.as_ref().map(|store| store.hold_job(job));
         // A wait or a stop can come after the row finished and before the store held its notice.
         if self.table.lock().no_longer_owes(id) {
             self.collected(&[id]);
@@ -905,7 +938,9 @@ impl Jobs {
         reader: Option<&SessionAssets>,
     ) -> Result<JobRead, JobRefusal> {
         let mut table = self.table.lock();
-        let (mut result, scope) = match &table.owned(owner, id)?.state {
+        let row = table.owned(owner, id)?;
+        let script = row.recovered.map(|_| Arc::clone(&row.text));
+        let (mut result, scope) = match &row.state {
             RowState::Running { progress, .. } => {
                 let progress = progress.clone();
                 drop(table);
@@ -934,14 +969,28 @@ impl Jobs {
                 }
             });
         }
-        Ok(JobRead::Finished(result))
+        Ok(match script {
+            Some(script) => JobRead::Recovered { script, result },
+            None => JobRead::Finished(result),
+        })
     }
 
+    #[cfg(test)]
     pub(crate) fn wait(
         &self,
         owner: &JobOwner,
         ids: &[JobId],
         keep_waiting: &dyn Fn() -> bool,
+    ) -> Vec<Result<JobWait, JobRefusal>> {
+        self.wait_in(owner, ids, keep_waiting, &Recording::None)
+    }
+
+    fn wait_in(
+        &self,
+        owner: &JobOwner,
+        ids: &[JobId],
+        keep_waiting: &dyn Fn() -> bool,
+        recording: &Recording,
     ) -> Vec<Result<JobWait, JobRefusal>> {
         let mut answers = Vec::with_capacity(ids.len());
         let mut held = Vec::with_capacity(ids.len());
@@ -962,6 +1011,7 @@ impl Jobs {
             ids: held,
         };
         let mut interrupted = false;
+        let mut collected = Vec::new();
         loop {
             let mut pending = false;
             for (answer, &id) in answers.iter_mut().zip(ids) {
@@ -971,7 +1021,19 @@ impl Jobs {
                 match waiters.table.owned(owner, id) {
                     Ok(row) => match &row.state {
                         RowState::Finished { result, .. } => {
-                            row.report = Report::NotOwed;
+                            if row.report != Report::WithTurn
+                                && let Some(file) = row.file.take()
+                            {
+                                match recording {
+                                    Recording::Turn(turn) => turn.told_jobs(&[file]),
+                                    Recording::Job(parent) => parent.waited_for(&file),
+                                    Recording::None => file.remove(),
+                                }
+                            }
+                            if row.report != Report::WithTurn {
+                                collected.push(id);
+                                row.report = Report::NotOwed;
+                            }
                             *answer = Some(Ok(JobWait::Exited(Arc::clone(result))));
                         }
                         RowState::Running { .. } => pending = true,
@@ -990,14 +1052,6 @@ impl Jobs {
             }
         }
         drop(waiters);
-        let collected: Vec<_> = answers
-            .iter()
-            .zip(ids)
-            .filter_map(|(answer, id)| match answer {
-                Some(Ok(JobWait::Exited(_))) => Some(*id),
-                Some(Ok(JobWait::Interrupted) | Err(_)) | None => None,
-            })
-            .collect();
         self.collected(&collected);
         answers
             .into_iter()
@@ -1105,6 +1159,11 @@ impl Jobs {
                 in_scope && report.is_stopped_by(request)
             });
             stopped.extend(withdrawn.into_iter().filter_map(|report| {
+                if let JobReport::Finished(job) = &report {
+                    for file in job.files() {
+                        file.remove();
+                    }
+                }
                 Some(StoppedJob {
                     id: report.id(),
                     was_ending: false,
@@ -1602,17 +1661,22 @@ impl Withdrawal {
 }
 
 #[derive(Clone)]
+enum Announcement {
+    Live { body: String, receipt: JobNotice },
+    Restart(std::time::SystemTime),
+}
+
+#[derive(Clone)]
 pub(crate) struct FinishedJob {
     id: JobId,
     anchor: Anchor,
-    body: String,
+    announcement: Announcement,
     trace: Option<TraceParent>,
-    receipt: JobNotice,
     ended: std::time::SystemTime,
     withdrawal: Withdrawal,
     turn_received_at: Instant,
     invitation: Option<crate::follow::RunningInvitation>,
-    script_head: String,
+    files: Vec<Arc<JobFile>>,
 }
 
 impl FinishedJob {
@@ -1624,11 +1688,8 @@ impl FinishedJob {
         self.anchor.key()
     }
 
-    pub(crate) const fn durable(&self) -> bool {
-        match self.anchor.durability() {
-            crate::store::Durability::Durable => true,
-            crate::store::Durability::Memory => false,
-        }
+    pub(crate) fn files(&self) -> &[Arc<JobFile>] {
+        &self.files
     }
 
     pub(crate) const fn withdrawal(&self) -> &Withdrawal {
@@ -1643,29 +1704,33 @@ impl FinishedJob {
         self.ended
     }
 
-    pub(crate) fn row(&self) -> crate::store::JobRow {
-        crate::store::JobRow {
-            id: self.id,
-            anchor: self.anchor.row(),
-            script_head: self.script_head.clone(),
-            deadline_ms: crate::store::millis(self.ended),
-            phase: crate::store::JobPhase::Ended,
-            due: None,
-            owed: crate::store::Owed::Turn,
+    pub(crate) fn collect(&mut self, id: JobId) {
+        self.files.retain(|file| file.id != id);
+    }
+
+    pub(crate) fn next_report(&mut self) {
+        if let Some(first) = self.files.first() {
+            self.id = first.id;
         }
     }
 
     pub(crate) fn message(&self, late: &str) -> InboundMessage {
-        let mut notice = self.receipt.clone();
-        let mut body = self.body.clone();
+        let (mut body, mut notice) = match &self.announcement {
+            Announcement::Live { body, receipt } => (body.clone(), Some(receipt.clone())),
+            Announcement::Restart(at) => (files::notice(*at, &self.files), None),
+        };
         if !late.is_empty() {
-            body.truncate(notice.metadata);
-            body.insert_str(0, late);
-            notice.metadata = fit_notice(&mut body, &notice.result.output);
+            if let Some(notice) = &mut notice {
+                body.truncate(notice.metadata);
+                body.insert_str(0, late);
+                notice.metadata = fit_notice(&mut body, &notice.result.output);
+            } else {
+                body.insert_str(0, late);
+            }
         }
         let mut message = self.anchor.job_inbound(self.id, body, self.trace);
         if let MessageId::Job { receipt, ended, .. } = &mut message.message_id {
-            *receipt = Some(notice);
+            *receipt = notice;
             // A room knows a notice offered again by this time.
             *ended = self.ended;
         }
@@ -1816,6 +1881,7 @@ pub(crate) struct JobRun {
     keeper: Keeper,
     anchor: Anchor,
     starter: Option<TraceParent>,
+    file: Option<Arc<JobFile>>,
     completion: Option<dekopon_shell::JobCompletion>,
     permit: Option<Permit>,
     completed_trace: Option<TraceParent>,
@@ -1891,9 +1957,17 @@ enum Origin {
 }
 
 #[derive(Clone)]
+enum Recording {
+    None,
+    Turn(Arc<crate::session::TurnFile>),
+    Job(Arc<JobFile>),
+}
+
+#[derive(Clone)]
 pub(crate) struct JobContext {
     turn_received_at: Instant,
     job: Option<JobId>,
+    recording: Recording,
     history: Option<History>,
     jobs: Arc<Jobs>,
     owner: JobOwner,
@@ -1924,6 +1998,7 @@ impl JobContext {
             owner: JobOwner::of(message),
             turn_received_at: message.asked_at().into_std(),
             job: None,
+            recording: Recording::None,
             history: None,
             anchor,
             broker,
@@ -1949,7 +2024,12 @@ impl JobContext {
         self
     }
 
-    pub(crate) fn with_history(mut self, history: History) -> Self {
+    pub(crate) fn with_history(
+        mut self,
+        history: History,
+        turn: Arc<crate::session::TurnFile>,
+    ) -> Self {
+        self.recording = Recording::Turn(turn);
         self.history = Some(history);
         self
     }
@@ -2001,6 +2081,7 @@ impl JobContext {
             owner,
             turn_received_at,
             job: None,
+            recording: Recording::None,
             history: None,
             anchor: anchor.unstored(),
             broker,
@@ -2212,6 +2293,13 @@ impl Started {
 }
 
 impl JobControl for JobContext {
+    fn printed(&self, print: dekopon_shell::limits::JobPrint) {
+        match &self.recording {
+            Recording::Job(file) => file.print(print),
+            Recording::None | Recording::Turn(_) => {}
+        }
+    }
+
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal> {
         let starter_tree = seed.tree().clone();
         let starter = Starter {
@@ -2231,7 +2319,7 @@ impl JobControl for JobContext {
             signal,
             thread,
         } = self.jobs.admit_to(
-            slot,
+            (slot, tree.remaining()),
             starter,
             (self.owner.clone(), self.turn_received_at),
             self.anchor.clone(),
@@ -2239,17 +2327,6 @@ impl JobControl for JobContext {
         )?;
         run.completion = Some(started.seed().completion.clone());
         let id = run.id;
-        self.jobs.record(&self.anchor, || {
-            crate::store::Change::JobStarted(crate::store::JobRow {
-                id,
-                anchor: self.anchor.row(),
-                script_head: dekopon_core::bounded_display(text).text().to_owned(),
-                deadline_ms: crate::store::millis(std::time::SystemTime::now() + tree.remaining()),
-                phase: crate::store::JobPhase::Running,
-                due: None,
-                owed: crate::store::Owed::Turn,
-            })
-        });
         tracing::info!(name: "job.started", target: "job", {
             job.id = %id,
             job.deadline_ms = tree.remaining().as_millis() as u64,
@@ -2261,6 +2338,7 @@ impl JobControl for JobContext {
         }, "job.started");
         let mut context = self.clone();
         context.job = Some(id);
+        context.recording = run.file.clone().map_or(Recording::None, Recording::Job);
         if let Some((calls, _)) = &mut context.calls {
             calls.freeze_for_job(id);
         }
@@ -2310,19 +2388,18 @@ impl JobControl for JobContext {
     ) -> Result<JobId, JobRefusal> {
         let mut table = self.jobs.table.lock();
         let ended = Instant::now();
-        let id = table
-            .insert(
-                (self.owner.clone(), self.turn_received_at),
-                &self.anchor,
-                text,
-                started,
-                RowState::Finished {
-                    result: Arc::clone(&result),
-                    scope: self.asset_scope(&result.assets),
-                    ended,
-                },
-            )
-            .id;
+        let id = table.allocate()?;
+        table.insert(
+            (id, text),
+            (self.owner.clone(), self.turn_received_at),
+            &self.anchor,
+            started,
+            RowState::Finished {
+                result: Arc::clone(&result),
+                scope: self.asset_scope(&result.assets),
+                ended,
+            },
+        );
         table.trim_results();
         drop(table);
         record_finish(
@@ -2366,7 +2443,8 @@ impl JobControl for JobContext {
         ids: &[JobId],
         keep_waiting: &dyn Fn() -> bool,
     ) -> Vec<Result<JobWait, JobRefusal>> {
-        self.jobs.wait(&self.owner, ids, keep_waiting)
+        self.jobs
+            .wait_in(&self.owner, ids, keep_waiting, &self.recording)
     }
 
     fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
@@ -2566,7 +2644,17 @@ pub(crate) mod tests {
             dispatch: tracing::Dispatch,
             context: impl FnOnce(JobContext) -> JobContext,
         ) -> Self {
-            let fixture = Fixture::new(false, Vec::new(), 2).await;
+            Self::start_in(dispatch, context, crate::session::Folder::new(None)).await
+        }
+
+        async fn start_in(
+            dispatch: tracing::Dispatch,
+            context: impl FnOnce(JobContext) -> JobContext,
+            folder: Arc<crate::session::Folder>,
+        ) -> Self {
+            let mut fixture = Fixture::new(false, Vec::new(), 2).await;
+            let children = Arc::get_mut(&mut fixture.children).unwrap();
+            Arc::get_mut(&mut children.jobs).unwrap().folder = folder;
             let directory = crate::tests::temporary();
             let broker = Broker::serve(directory.path(), true);
             let jobs = Arc::clone(&fixture.children.jobs);
@@ -2649,6 +2737,79 @@ pub(crate) mod tests {
 
     fn quiet() -> tracing::Dispatch {
         tracing::dispatcher::get_default(Clone::clone)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_helpers_steps_are_readable_only_by_its_job_owner() {
+        let directory = crate::tests::temporary();
+        let folder = crate::session::Folder::beside(&directory.path().join("state.sqlite"));
+        let job = Job::start_in(quiet(), |context| context, Arc::clone(&folder)).await;
+        let (claim, invocation) = job.run();
+        let parent = job.parent(&claim, &invocation);
+        let children = Arc::clone(&job.fixture.children);
+        let child = tokio::spawn(async move {
+            children
+                .run(parent, "local-qwen", task("[two steps] [wait]"))
+                .await
+        });
+        job.fixture.script.entered().await;
+        job.jobs.seal();
+        assert!(matches!(child.await.unwrap(), Err(ChildRefusal::Cancelled)));
+        job.fixture.drain().await;
+        job.jobs.thread_owner.shutdown().await;
+
+        let mut document = crate::tests::document(directory.path());
+        document["routes"][0]["agent"] = serde_json::json!("writer");
+        document["routes"][0]["memory"] =
+            serde_json::json!({"mode": "persistent", "summaries": "off"});
+        document["sessions"] = serde_json::json!({"memory":{"path":directory.path().join("journal")},"assets":{"path":directory.path().join("assets")}});
+        let config = crate::tests::resolved(directory.path(), &document).await;
+        let catalog = crate::tests::catalog_text(true, Some("reasoning"))
+            .replace("name: reviewer", "name: writer");
+        let catalog =
+            dekopon_config::LocalCatalog::from_str(std::path::Path::new("catalog.yaml"), &catalog)
+                .unwrap();
+        let routes = crate::routes::RoutingTable::bind(&config, &catalog).unwrap();
+        let jobs = Jobs::new(1, crate::threads::Owner::new(1))
+            .with_folder(folder, None)
+            .with_ended_jobs(crate::wake::WakeStore::in_memory(
+                crate::config::WakeBounds::default(),
+            ));
+        let reports = jobs.read_files(&routes, std::time::SystemTime::now(), &BTreeMap::new());
+        assert_eq!(reports.len(), 1);
+        let id = JobId::new(1);
+        let JobRead::Recovered { result, .. } = jobs.result(&job.owner, id, None).unwrap() else {
+            panic!("missing helper")
+        };
+        assert_eq!(result.outcome, JobOutcome::Interrupted);
+        let (text, _) = result.output.fit(|_| true).unwrap();
+        let mut remaining = text.as_str();
+        for part in [
+            "checking part 1",
+            "echo part-$((1 + 40))",
+            "part-41",
+            "checking part 2",
+            "echo part-$((2 + 40))",
+            "part-42",
+        ] {
+            remaining = remaining
+                .split_once(part)
+                .unwrap_or_else(|| panic!("{part} missing in {text}"))
+                .1;
+        }
+        for other in [
+            JobOwner {
+                subject: "another".into(),
+                ..job.owner.clone()
+            },
+            JobOwner {
+                conversation: "another".into(),
+                ..job.owner.clone()
+            },
+        ] {
+            assert!(jobs.list(&other).is_empty());
+            assert_eq!(jobs.result(&other, id, None), Err(JobRefusal::NotYours(id)));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

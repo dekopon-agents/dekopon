@@ -30,6 +30,7 @@ mod self_reload;
 mod server;
 mod socket;
 mod token_issuer;
+mod tools;
 mod workflows;
 pub use workflows::sample_conversation;
 
@@ -1021,7 +1022,6 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let storage = runtime.storage.clone();
     let assets = runtime.assets.clone();
     let fingerprint = runtime.fingerprint.take();
-    let snapshot = config.snapshot.clone();
     let files = std::mem::take(&mut config.files);
     let provider_count = config.providers.len();
     let resident_registry = match residents {
@@ -1040,13 +1040,13 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     )
     .await;
     drop(scratch);
-    if let (Ok(ready), Residents::Check(CheckStorage::Scratch)) = (&prepared, residents) {
+    if let (Ok((ready, _)), Residents::Check(CheckStorage::Scratch)) = (&prepared, residents) {
         report
             .credential_access
             .clone_from(&ready.credential_access);
     }
     match (&prepared, &essential) {
-        (Ok(ready), Some(files)) => {
+        (Ok((ready, _)), Some(files)) => {
             let started = Instant::now();
             let versions = workflows::versions(provider_lock_file.as_deref(), uid).await;
             let problems = workflows::run(ready, files, &versions).await;
@@ -1089,7 +1089,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         }
     }
     match prepared {
-        Ok(ready) if report.problems.is_empty() => {
+        Ok((ready, snapshot)) if report.problems.is_empty() => {
             let digest = match digest {
                 Ok(digest) => digest,
                 Err(source) => {
@@ -1644,7 +1644,7 @@ async fn prepare(
     report: &mut CheckReport,
     resident_registry: Option<BrokerProviderRegistry>,
     storage_unopened: bool,
-) -> Result<Ready, Vec<BrokerdError>> {
+) -> Result<(Ready, config::ConfigSnapshot), Vec<BrokerdError>> {
     #[cfg(test)]
     let _hook_ran = BEFORE_BROKER_PREPARE.try_with(|hook| hook()).is_ok();
     #[cfg(test)]
@@ -1777,11 +1777,21 @@ async fn prepare(
         Secrets::Unchecked => (None, None),
     };
     let identity_digest = world.as_ref().map(PolicyWorld::identity_digest);
+    let mut snapshot = config.snapshot;
     let policy = world.and_then(|world| {
+        let generated = keep(
+            &mut problems,
+            tools::permits(&config.principals, &config.tool_sets, &config.rooms, &world)
+                .map_err(BrokerdError::from),
+        )?;
+        if !generated.is_empty() {
+            snapshot.record_policies(&config.policies, &generated);
+        }
         keep(
             &mut problems,
             build_policy(
                 &config.policies,
+                &generated,
                 world,
                 config.strict,
                 secrets_unchecked,
@@ -1934,7 +1944,7 @@ async fn prepare(
     } else {
         Some(broker.credential_access())
     };
-    Ok(Ready {
+    let ready = Ready {
         people,
         github_logins,
         identity_digest,
@@ -1945,7 +1955,8 @@ async fn prepare(
         registry: shared_registry,
         credential_access,
         secrets_unchecked,
-    })
+    };
+    Ok((ready, snapshot))
 }
 
 fn keep<T>(problems: &mut Vec<BrokerdError>, result: Result<T, BrokerdError>) -> Option<T> {
@@ -2009,18 +2020,20 @@ fn listed_secrets(
 
 fn build_policy(
     policies: &str,
+    generated: &str,
     mut world: PolicyWorld,
     strict: bool,
     secrets_unchecked: bool,
     warnings: &mut Vec<StartupWarning>,
 ) -> Result<PolicyEngine, PolicyBuildError> {
     let mut admitted = BTreeSet::new();
+    let handling = if strict {
+        dekopon_broker::Handling::Refuse
+    } else {
+        dekopon_broker::Handling::Tolerate
+    };
     loop {
-        let built = if strict {
-            PolicyEngine::new(policies, &world).map(|policy| (policy, Vec::new()))
-        } else {
-            PolicyEngine::new_lenient(policies, &world)
-        };
+        let built = PolicyEngine::build(policies, generated, &world, handling);
         let source = match built {
             Ok((policy, unresolved)) => {
                 warnings.extend(unresolved.into_iter().map(|entry| {

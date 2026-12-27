@@ -269,6 +269,7 @@ pub(super) enum Line {
     Asked,
     MayFollow(MayFollow),
     File(AssetRow),
+    Jobs(Vec<dekopon_process::JobId>),
     Follow(String),
     Leave(String),
     Pin(RecordTurn, PinLine),
@@ -301,6 +302,7 @@ impl Line {
             | Self::Interrupted
             | Self::Forgot
             | Self::Took(_)
+            | Self::Jobs(_)
             | Self::File(_)
             | Self::Follow(_)
             | Self::Leave(_)
@@ -316,7 +318,6 @@ impl Line {
 pub(crate) struct Folder {
     dir: Option<PathBuf>,
     leaving: AtomicBool,
-    cut_wakes: Mutex<BTreeSet<WakeId>>,
 }
 
 impl Folder {
@@ -324,7 +325,6 @@ impl Folder {
         Arc::new(Self {
             dir,
             leaving: AtomicBool::new(false),
-            cut_wakes: Mutex::new("running.cut_wakes", BTreeSet::new()),
         })
     }
 
@@ -342,6 +342,8 @@ impl Folder {
                 .resumed()
                 .map(|resumed| Arc::clone(&resumed.file)),
             tracking: message.tracking.clone(),
+            endings: Mutex::new("session.endings", Endings::default()),
+            jobs: Mutex::new("turn.jobs", Vec::new()),
             state: Mutex::new("running.file", State::Waiting(None, Vec::new())),
         })
     }
@@ -350,8 +352,8 @@ impl Folder {
         self.leaving.store(true, Ordering::Release);
     }
 
-    pub(super) fn take_cut_wake(&self, id: WakeId) -> bool {
-        self.cut_wakes.lock().remove(&id)
+    pub(crate) fn directory(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
     fn path(&self, name: &str) -> Option<PathBuf> {
@@ -422,6 +424,7 @@ pub(crate) struct Resumed {
     pub(super) may_follow: MayFollow,
     pub(super) file: Arc<CutFile>,
     pub(super) owes_line: bool,
+    jobs: Option<String>,
     // The cut turn itself, when its chat keeps no history to find it in.
     carried: Vec<Item>,
     cut_in: CutIn,
@@ -437,6 +440,14 @@ enum CutIn {
 
 impl Resumed {
     pub(crate) fn note(&self, told: bool) -> String {
+        let note = self.continuation(told);
+        match &self.jobs {
+            Some(jobs) => format!("{note}\n{jobs}"),
+            None => note,
+        }
+    }
+
+    fn continuation(&self, told: bool) -> String {
         let mut note = "[gateway: go on with the request above.".to_owned();
         match self.cut_in {
             CutIn::BetweenScripts => {}
@@ -630,6 +641,8 @@ pub(crate) struct TurnFile {
     resumes: Option<Arc<CutFile>>,
     tracking: Tracking,
     state: Mutex<State>,
+    pub(super) endings: Mutex<Endings>,
+    jobs: Mutex<Vec<Arc<crate::jobs::JobFile>>>,
 }
 
 // The file of a turn that no restart will take up.
@@ -642,11 +655,49 @@ impl Default for TurnFile {
             resumes: None,
             tracking: Tracking::default(),
             state: Mutex::new("running.file", State::Ended),
+            endings: Mutex::new("session.endings", Endings::default()),
+            jobs: Mutex::new("turn.jobs", Vec::new()),
         }
     }
 }
 
 impl TurnFile {
+    pub(crate) fn repeats_timeout(&self) -> bool {
+        self.endings.lock().repeats_failure()
+    }
+
+    pub(crate) async fn timeout_posted(self: &Arc<Self>, said: Option<String>) {
+        let missed: Vec<_> = self.endings.lock().files().cloned().collect();
+        if !missed.is_empty() {
+            let turn = Arc::clone(self);
+            in_file(move || {
+                for file in missed {
+                    file.mark_failure_posted();
+                }
+                turn.over(true, said);
+            })
+            .await;
+        }
+    }
+
+    pub(crate) fn told_jobs(&self, files: &[Arc<crate::jobs::JobFile>]) {
+        if files.is_empty() {
+            return;
+        }
+        let mut ids = Vec::new();
+        for file in files {
+            file.ids(&mut ids);
+        }
+        self.write(Line::Jobs(ids));
+        self.jobs.lock().extend_from_slice(files);
+    }
+
+    pub(super) fn saved(&self) {
+        for file in std::mem::take(&mut *self.jobs.lock()) {
+            file.remove();
+        }
+    }
+
     pub(super) fn opens_with(&self, opening: Opening) {
         if let State::Waiting(first, _) = &mut *self.state.lock() {
             *first = Some(Box::new(opening));

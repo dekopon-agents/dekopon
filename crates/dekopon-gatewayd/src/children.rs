@@ -277,6 +277,7 @@ impl Children {
                         .with_system(instructions.as_deref())
                         .with_skills(&skills)
                         .with_steering(child.as_ref())
+                        .with_observer(jobs.steps(caller))
                         .with_cancellation(child.as_ref())
                         .with_options(&options);
                     let (outcome, _captured) =
@@ -505,7 +506,26 @@ pub(crate) mod tests {
                 | ModelMessage::Assistant { .. }
                 | ModelMessage::Journal { .. } => None,
             });
-            if prompt.contains("[fail]") {
+            let steps = messages
+                .iter()
+                .filter(|message| matches!(message, ModelMessage::ToolResults { .. }))
+                .count();
+            if prompt.contains("[two steps]") && steps < 2 {
+                let step = steps + 1;
+                Ok(AssistantTurn::new(
+                    Some(format!("checking part {step}")),
+                    vec![ModelToolCall {
+                        id: format!("check-{step}").into(),
+                        kind: "function".to_owned(),
+                        function: ModelFunctionCall {
+                            name: "bash".to_owned(),
+                            arguments: json!({"command": format!("echo part-$(({step} + 40))")})
+                                .to_string(),
+                        },
+                    }],
+                    usage,
+                ))
+            } else if prompt.contains("[fail]") {
                 Err(InferenceError::DeadlineExceeded)
             } else if prompt.contains("[big]") {
                 Ok(AssistantTurn::new(

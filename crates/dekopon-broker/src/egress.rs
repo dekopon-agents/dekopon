@@ -276,6 +276,7 @@ impl crate::Broker {
             self.identities.principal_kind(context.principal()),
             decision.space.clone(),
         );
+        authority.denial = decision.denial.clone();
         authority.github_denial = decision.github_denial.clone();
         crate::emit_audit_event(&crate::AuditEvent::Decision {
             authority,

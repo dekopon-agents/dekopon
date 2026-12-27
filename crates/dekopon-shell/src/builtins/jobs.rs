@@ -71,12 +71,14 @@ pub(crate) fn jobs(
             };
             let (outcome, finished) = match &result {
                 JobRead::Running(_) => ("running", None),
-                JobRead::Finished(job) => (job.outcome.as_str(), Some(job)),
+                JobRead::Finished(job) | JobRead::Recovered { result: job, .. } => {
+                    (job.outcome.as_str(), Some(job))
+                }
             };
             let mut value = serde_json::json!({
                 "id": id.get(),
                 "outcome": outcome,
-                "exit": finished.map(|job| job.exit.get()),
+                "exit": finished.filter(|job| job.outcome != dekopon_process::JobOutcome::Interrupted).map(|job| job.exit.get()),
                 "output": "",
                 "bytes": receipt.bytes,
                 "lines": receipt.lines,
@@ -84,6 +86,9 @@ pub(crate) fn jobs(
                 "truncated": false,
                 "assets": finished.into_iter().flat_map(|job| &job.assets).map(|id| format!("chat-asset:{id}")).collect::<Vec<_>>(),
             });
+            if let JobRead::Recovered { script, .. } = &result {
+                value["script"] = serde_json::json!(script);
+            }
             if let Some(job) = finished
                 && !job.asset_errors.is_empty()
             {
@@ -116,6 +121,11 @@ pub(crate) fn jobs(
                     }
                     format!("{line} {text}")
                 }
+                JobState::Finished {
+                    outcome: dekopon_process::JobOutcome::Interrupted,
+                    after,
+                    ..
+                } => format!("[{}] interrupted {}s {text}", row.id, after.as_secs()),
                 JobState::Finished {
                     outcome,
                     exit,

@@ -99,7 +99,10 @@ use dekopon_core::{
     SecretSinkKind, SecretUse, SecretUseForm, SecretUseProposal, Subject, SubjectKind,
     SubjectScope,
 };
-pub use dekopon_policy::{AGENT_PROMPT_ACTION, PolicyBuildError, PolicyEngine, PolicyWorld};
+pub use dekopon_policy::{
+    AGENT_PROMPT_ACTION, Handling, PolicyBuildError, PolicyEngine, PolicyWorld,
+    RESERVED_POLICY_ID_PREFIX,
+};
 use dekopon_policy::{
     PolicyContext, PolicyConversation, PolicyDecision, PolicyRequest, PolicyTarget, SecretSelection,
 };
@@ -1658,16 +1661,7 @@ impl Broker {
         let opened = self.named_memory(context, capability, &set, memory)?;
         let decision = self.authorize_capability(context, set.policy_target(capability, memory));
         if !decision.allowed {
-            let reason = denial_reason(&decision, "policy-denied");
-            let refusal = Refusal {
-                evaluation: Some(Box::new(PolicyEvaluation {
-                    errors_present: decision.policy.errors_present,
-                    cause: decision.policy.refusal,
-                    space: decision.space,
-                    github_denial: decision.github_denial,
-                })),
-                ..determined_refusal(reason, decision.policy.determining_policy_ids)
-            };
+            let refusal = decided_refusal(decision, "policy-denied");
             return Err(match opened {
                 Some(_) => self.memory_closed(context, capability, memory, refusal),
                 None => refusal,
@@ -1704,6 +1698,7 @@ impl Broker {
             span.record("secret.selection", selected.selection.as_str());
         }
         let mut denied = None;
+        let mut denial = None;
         let mut closed = BTreeSet::new();
         let mut check = |selected: Option<&credentials::SelectedSecret<'_>>| {
             let Some(selected) = selected else {
@@ -1726,6 +1721,7 @@ impl Broker {
                 return LoginAccess::Open;
             }
             denied = Some(evaluated.github_denial);
+            PolicyDenial::merge(&mut denial, evaluated.denial);
             closed.insert(binding.secret.clone());
             LoginAccess::Refused
         };
@@ -1780,6 +1776,7 @@ impl Broker {
             secrets: closed.into_iter().collect(),
             evaluation: denied.map(|github_denial| {
                 Box::new(PolicyEvaluation {
+                    denial,
                     errors_present: decision.errors_present,
                     cause: None,
                     space: decision.space.clone(),
@@ -1846,6 +1843,7 @@ impl Broker {
             Ok(contexts) => contexts,
             Err(denial) => {
                 return EvaluatedDecision {
+                    denial: None,
                     policy: PolicyDecision {
                         errors_present: true,
                         refusal: Some("github-context".to_owned()),
@@ -1857,6 +1855,7 @@ impl Broker {
             }
         };
         let mut result = EvaluatedDecision {
+            denial: None,
             policy: PolicyDecision {
                 allowed: true,
                 ..PolicyDecision::default()
@@ -1871,6 +1870,7 @@ impl Broker {
             };
             let asker = evaluate(request.clone(), facts.clone());
             let mut pass = EvaluatedDecision {
+                denial: PolicyDenial::of(&asker),
                 policy: asker,
                 space: None,
                 github_denial: None,
@@ -1891,6 +1891,7 @@ impl Broker {
                     },
                     facts.clone(),
                 );
+                PolicyDenial::merge(&mut pass.denial, PolicyDenial::of(&verdict));
                 pass.space = Some(SpaceDecision {
                     id: id.clone(),
                     asker_allowed: Some(pass.policy.allowed),
@@ -1903,6 +1904,7 @@ impl Broker {
             if !pass.policy.allowed && result.github_denial.is_none() {
                 result.github_denial = coordinate;
             }
+            PolicyDenial::merge(&mut result.denial, pass.denial);
             merge_policy_decision(&mut result.policy, pass.policy);
             merge_space_decision(&mut result.space, pass.space);
         }
@@ -2814,6 +2816,8 @@ impl Broker {
                     event: "broker_capabilities_refused",
                     class: refusal.reason,
                     policy_ids = ?refusal.policy_ids,
+                    policy.denial = refusal.policy_denial().map(PolicyDenial::label),
+                    policy.forbid_ids = refusal.policy_denial().and_then(PolicyDenial::forbids),
                     subject = %subject,
                     agent = %agent,
                     via = %peer.principal()
@@ -3114,6 +3118,9 @@ impl Broker {
                 .as_ref()
                 .and_then(|evaluation| evaluation.space.clone()),
         );
+        authority.denial = evaluation
+            .as_ref()
+            .and_then(|evaluation| evaluation.denial.clone());
         authority.github_denial = evaluation
             .as_ref()
             .and_then(|evaluation| evaluation.github_denial.clone());
@@ -3360,6 +3367,7 @@ impl Broker {
                 let result = policy.decide(policy_facts(facts));
                 let mut authority = authority.clone();
                 authority.space = result.space.clone();
+                authority.denial = result.denial.clone();
                 authority.github_denial = result.github_denial.clone();
                 if result.errors_present
                     && let Some(opaque) = result.opaque_body
@@ -3882,7 +3890,62 @@ fn merge_policy_decision(previous: &mut PolicyDecision, next: PolicyDecision) {
     previous.opaque_body = previous.opaque_body.take().or(next.opaque_body);
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PolicyDenial {
+    NoPermit,
+    Forbid(Vec<String>),
+}
+
+impl PolicyDenial {
+    fn of(decision: &PolicyDecision) -> Option<Self> {
+        if decision.allowed || decision.errors_present {
+            None
+        } else if decision.determining_policy_ids.is_empty() {
+            Some(Self::NoPermit)
+        } else {
+            Some(Self::Forbid(decision.determining_policy_ids.clone()))
+        }
+    }
+
+    fn merge(previous: &mut Option<Self>, next: Option<Self>) {
+        match (&mut *previous, next) {
+            (_, None) | (Some(_), Some(Self::NoPermit)) => {}
+            (Some(Self::Forbid(ids)), Some(Self::Forbid(more))) => {
+                ids.extend(more);
+                ids.sort();
+                ids.dedup();
+            }
+            (None | Some(Self::NoPermit), next) => *previous = next,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::NoPermit => "no permit matched",
+            Self::Forbid(_) => "forbid",
+        }
+    }
+
+    fn forbids(&self) -> Option<String> {
+        match self {
+            Self::NoPermit => None,
+            Self::Forbid(ids) => joined(ids),
+        }
+    }
+}
+
+impl fmt::Display for PolicyDenial {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.label())?;
+        if let Self::Forbid(ids) = self {
+            write!(formatter, " {}", ids.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
 struct EvaluatedDecision {
+    denial: Option<PolicyDenial>,
     github_denial: Option<GithubDenial>,
     policy: PolicyDecision,
     space: Option<SpaceDecision>,
@@ -3967,6 +4030,7 @@ fn merge_space_decision(previous: &mut Option<SpaceDecision>, next: Option<Space
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DecisionAuthority {
+    denial: Option<PolicyDenial>,
     github_denial: Option<GithubDenial>,
     principal_kind: PrincipalKind,
     started_by: Option<TurnStartedBy>,
@@ -3980,6 +4044,7 @@ fn decision_authority(
     space: Option<SpaceDecision>,
 ) -> Box<DecisionAuthority> {
     Box::new(DecisionAuthority {
+        denial: None,
         github_denial: None,
         principal_kind: kind,
         started_by: turn_started_by(context),
@@ -4006,7 +4071,9 @@ pub struct Refusal {
     evaluation: Option<Box<PolicyEvaluation>>,
 }
 
+#[derive(Default)]
 struct PolicyEvaluation {
+    denial: Option<PolicyDenial>,
     github_denial: Option<GithubDenial>,
     errors_present: bool,
     cause: Option<String>,
@@ -4076,6 +4143,11 @@ pub struct CapabilityDecision {
 }
 
 impl Refusal {
+    #[must_use]
+    pub fn policy_denial(&self) -> Option<&PolicyDenial> {
+        self.evaluation.as_ref()?.denial.as_ref()
+    }
+
     fn opaque(mut self) -> Self {
         self.wire = CHAT_REFUSAL;
         self
@@ -4122,7 +4194,8 @@ fn decided_refusal(decision: EvaluatedDecision, denied: &'static str) -> Refusal
     let reason = denial_reason(&decision, denied);
     Refusal {
         evaluation: Some(Box::new(PolicyEvaluation {
-            errors_present: decision.errors_present,
+            denial: decision.denial,
+            errors_present: decision.policy.errors_present,
             cause: decision.policy.refusal,
             space: decision.space,
             github_denial: decision.github_denial,
@@ -4251,6 +4324,8 @@ fn emit_audit_event_record(event: &AuditEvent) {
                 provider = provider.as_ref().map(ToString::to_string),
                 authorized.by = authorized_by.as_ref().map(ToString::to_string),
                 policy.ids = joined(policy_ids),
+                policy.denial = authority.denial.as_ref().map(PolicyDenial::label),
+                policy.forbid_ids = authority.denial.as_ref().and_then(PolicyDenial::forbids),
                 policy.error_ids = joined(policy_error_ids),
                 policy.errors_present = policy_errors_present,
                 decision.point = decision_point.as_str(),
@@ -4333,9 +4408,7 @@ fn emit_audit_event_record(event: &AuditEvent) {
                         .iter()
                         .find_map(|call| call.vm_session.as_ref())
                         .map(dekopon_core::VmSession::as_str),
-                    storage.scope_commitment = storage_scope_commitment
-                        .as_ref()
-                        .map(StorageScopeCommitment::as_str),
+                    storage.scope_commitment = storage_scope_commitment.as_ref().map(StorageScopeCommitment::as_str),
                     storage.evidence = storage.as_ref().and_then(rendered),
                 },
                 "broker.execution"
