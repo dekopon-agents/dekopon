@@ -123,15 +123,30 @@ impl Drop for Waiting<'_> {
     }
 }
 
-pub(super) struct Pauses(Mutex<HashMap<String, Instant>>);
+pub(super) struct Pauses {
+    deadlines: Mutex<HashMap<String, Instant>>,
+    #[cfg(test)]
+    waiting: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl super::SlackReplier {
+    pub(crate) async fn waiting_on_pause(&self) {
+        self.pauses.waiting.notified().await;
+    }
+}
 
 impl Pauses {
     pub(super) fn new() -> Self {
-        Self(Mutex::new("slack.pauses", HashMap::new()))
+        Self {
+            deadlines: Mutex::new("slack.pauses", HashMap::new()),
+            #[cfg(test)]
+            waiting: tokio::sync::Notify::new(),
+        }
     }
 
     pub(super) fn until(&self, method: &str) -> Option<Instant> {
-        let until = *self.0.lock().get(method)?;
+        let until = *self.deadlines.lock().get(method)?;
         (until > Instant::now()).then_some(until)
     }
 
@@ -163,6 +178,8 @@ impl Pauses {
                             started: Instant::now(),
                             total,
                         });
+                        #[cfg(test)]
+                        self.waiting.notify_one();
                         wait(until, stop).await?;
                     }
                     if stop.is_cancelled() {
@@ -285,7 +302,7 @@ impl Pauses {
             .unwrap_or(DEFAULT_PROGRESS_COOLDOWN)
             .min(MAX_PROGRESS_COOLDOWN);
         let asked = Instant::now() + pause;
-        self.0
+        self.deadlines
             .lock()
             .entry(method.to_owned())
             .and_modify(|until| *until = asked.max(*until))
@@ -376,7 +393,7 @@ async fn a_post_counts_the_extension_of_a_pause_already_in_progress() {
     let start = Instant::now();
     let pause_until = |seconds| {
         pauses
-            .0
+            .deadlines
             .lock()
             .insert(method.to_owned(), start + Duration::from_secs(seconds));
     };
