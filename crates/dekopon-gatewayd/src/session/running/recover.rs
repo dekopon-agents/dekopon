@@ -196,7 +196,7 @@ impl Cut {
             Shown::Part(_) | Shown::Unknown => " ",
         };
         format!(
-            "[gateway: this request began at {}. dekopon restarted at {} and cut it here{separator}{how} Nothing was run again, and your files are still there.]",
+            "[gateway: this request began at {}. dekopon restarted at {} and cut it here{separator}{how} Nothing was run again, and your files are still there. The previous reply's attachment queue is empty after restart. Queue a retained, unsent file again if still needed. An earlier upload may have succeeded.]",
             humantime::format_rfc3339_seconds(self.began()),
             humantime::format_rfc3339_seconds(now),
         )

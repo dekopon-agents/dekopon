@@ -395,11 +395,13 @@ enum Grant {
     Nothing,
     Follow,
     Repeat,
-    Pictures,
+    PicturesWithPost,
+    PicturesOnly,
 }
 
 fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
     let mut run = VecDeque::new();
+    let pictures = grant == Grant::PicturesWithPost || grant == Grant::PicturesOnly;
     BrokerFixture::scripted(directory, move |request, _| {
         let response = match &request.request {
             BrokerRequest::ObserveGeneration => ResponseEnvelope {
@@ -419,7 +421,10 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
                             Grant::Nothing => vec![capability("cli-probe.upper")],
                             Grant::Follow => vec![capability(STAY)],
                             Grant::Repeat => vec![capability("gateway-actions.repeat")],
-                            Grant::Pictures => vec![
+                            Grant::PicturesOnly => {
+                                vec![capability("gpt-image.edit"), capability("gpt-image.send")]
+                            }
+                            Grant::PicturesWithPost => vec![
                                 capability("gpt-image.edit"),
                                 capability("gpt-image.send"),
                                 capability("chat.slack.message.post"),
@@ -428,7 +433,10 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
                         match grant {
                             Grant::Nothing | Grant::Repeat => Vec::new(),
                             Grant::Follow => vec!["follow".to_owned()],
-                            Grant::Pictures => vec!["gpt-image".to_owned(), "chat".to_owned()],
+                            Grant::PicturesOnly => vec!["gpt-image".to_owned()],
+                            Grant::PicturesWithPost => {
+                                vec!["gpt-image".to_owned(), "chat".to_owned()]
+                            }
                         },
                         BTreeMap::new(),
                         who.map(|who| {
@@ -454,11 +462,13 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
             {
                 ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new())
             }
-            BrokerRequest::Run { word, .. } if grant == Grant::Pictures && word == "chat" => {
+            BrokerRequest::Run { word, .. }
+                if grant == Grant::PicturesWithPost && word == "chat" =>
+            {
                 super::reply_attachments::post_proposal("bars")
             }
             BrokerRequest::Run { argv, .. }
-                if grant == Grant::Pictures
+                if pictures
                     && argv.contains(&dekopon_broker_protocol::Arg::Text("send".into())) =>
             {
                 run.extend([
@@ -473,7 +483,7 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::WouldPass { .. } => {
-                if run.is_empty() && grant == Grant::Pictures {
+                if run.is_empty() && pictures {
                     run.extend([
                         plain_response(invoked("gpt-image.edit", json!({}))),
                         asset_response(b"\x89PNG\r\n\x1a\nbars", "image/png"),
