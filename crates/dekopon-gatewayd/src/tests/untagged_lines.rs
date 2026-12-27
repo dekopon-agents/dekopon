@@ -1126,7 +1126,10 @@ async fn a_request_from_before_its_private_thread_was_followed_hears_it_as_a_roo
         let mut early = next_message(&mut chat.transport).await;
         early.slack_private_follow = false;
         if button {
-            early.message_id = MessageId::QuestionAnswer("1700000000.000004".into());
+            early.message_id = MessageId::QuestionAnswer(crate::transport::Answer {
+                id: "1700000000.000004".into(),
+                repeating_wakes: None,
+            });
             early.thread_continuation = None;
             early.control_text = None;
         }
@@ -1183,7 +1186,10 @@ async fn leaving_from_a_buttons_answer_ends_what_made_it_the_askers_thread() {
         )
         .await;
         let mut pressed = next_message(&mut chat.transport).await;
-        pressed.message_id = MessageId::QuestionAnswer("1700000000.000002".into());
+        pressed.message_id = MessageId::QuestionAnswer(crate::transport::Answer {
+            id: "1700000000.000002".into(),
+            repeating_wakes: None,
+        });
         pressed.thread_continuation = None;
         pressed.control_text = None;
         chat.gateway.dispatch(&mut chat.sessions, pressed.clone());

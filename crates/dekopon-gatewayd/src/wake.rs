@@ -15,8 +15,7 @@ use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, ClientError, Conversation,
     ERROR_UNAUTHENTICATED, TraceParent, Trigger,
 };
-use dekopon_core::github::PullRequestRef;
-use dekopon_core::{AgentId, AttestedSubject, Subject, SubjectKind, TransportId};
+use dekopon_core::{AgentId, AttestedSubject, PrincipalId, Subject, SubjectKind, TransportId};
 use dekopon_process::Limits as ShellLimits;
 use dekopon_process::{CancelSignal, ExitCode, TreeContext};
 use dekopon_shell::{CapabilityInvoker, HostActionAnswer, Interpreter, ProbeRun, ScriptOutcome};
@@ -27,6 +26,7 @@ use crate::{
     message_status::Tracking,
     routes::{BoundRoute, RoutingTable},
     session::TurnParticipation,
+    settings::{RepeatChoice, RepeatPolicy},
     store::{CameDue, CheckOutput, CheckState, Durability},
     transport::{InboundMessage, LivenessTarget, MessageId, ReplyTarget, receive_span},
 };
@@ -672,7 +672,21 @@ impl From<ScriptOutcome> for Verdict {
 }
 
 #[derive(Clone)]
+enum Audience {
+    Unattended,
+    Chat(Option<PrincipalId>),
+}
+
+pub(crate) const REPEAT_ANSWERS: [(&str, Option<RepeatChoice>); 4] = [
+    ("Yes", Some(RepeatChoice::Yes)),
+    ("Just this once", None),
+    ("Not for 30 days", Some(RepeatChoice::NotFor30Days)),
+    ("Never", Some(RepeatChoice::Never)),
+];
+
+#[derive(Clone)]
 pub(crate) struct SessionWakes {
+    audience: Audience,
     anchor: Anchor,
     turn_received_at: std::time::Instant,
     identifiers: IdSequence,
@@ -699,6 +713,7 @@ impl SessionWakes {
         job_control: Option<(Arc<crate::jobs::Jobs>, ShellLimits)>,
     ) -> Self {
         Self {
+            audience: Audience::Unattended,
             job_control,
             turn_received_at,
             identifiers,
@@ -713,6 +728,42 @@ impl SessionWakes {
             routes,
             invitation: None,
             calls: None,
+        }
+    }
+
+    pub(crate) fn with_speaker(
+        mut self,
+        message: &InboundMessage,
+        principal: Option<&PrincipalId>,
+    ) -> Self {
+        self.audience = if message.message_id.native_id().is_some() {
+            Audience::Chat(principal.cloned())
+        } else {
+            Audience::Unattended
+        };
+        self
+    }
+
+    fn consent(&self, proposal: impl FnOnce() -> String) -> Result<(), WakeRefusal> {
+        let principal = match &self.audience {
+            Audience::Chat(Some(principal)) => principal,
+            Audience::Unattended | Audience::Chat(None) => return Err(WakeRefusal::NoButtons),
+        };
+        let policy = self.store.repeat_policy(principal, self.anchor.agent())?;
+        match policy {
+            RepeatPolicy::Yes => Ok(()),
+            RepeatPolicy::Never => Err(WakeRefusal::Never),
+            RepeatPolicy::NotUntil(date) => Err(WakeRefusal::Paused(date)),
+            RepeatPolicy::Ask => Err(WakeRefusal::Offer(Box::new(dekopon_shell::Question {
+                kind: dekopon_shell::QuestionKind::RepeatingWakes,
+                question: format!(
+                    "{}\n\nYes also lets me set future repeating reminders and pull request watches for you across chats. Just this once allows only this one. The other choices skip this and stop suggestions for 30 days or forever.",
+                    proposal()
+                ),
+                choices: REPEAT_ANSWERS.map(|(label, _)| label.to_owned()).into(),
+                snippet: None,
+                diff_url: None,
+            }))),
         }
     }
 
@@ -852,13 +903,23 @@ impl SessionWakes {
 impl WakeRegistrar for SessionWakes {
     fn subscribe(
         &self,
-        pull_request: PullRequestRef,
-        note: String,
+        request: dekopon_agent::wake::SubscriptionRequest,
     ) -> Result<Subscribed, WakeRefusal> {
+        let dekopon_agent::wake::SubscriptionRequest {
+            pull_request,
+            note,
+            asked,
+        } = request;
+        if let Audience::Unattended = self.audience {
+            return Err(WakeRefusal::NoButtons);
+        }
         let anchor = self.scheduling_anchor()?;
         self.check(&note, Duration::ZERO)?;
         if !self.routes.hears_runs(&pull_request.repository) {
             return Err(WakeRefusal::RunsNotRouted(pull_request));
+        }
+        if !asked {
+            self.consent(|| format!("Follow {pull_request} here each time a workflow run finishes, until it closes or the watch expires?\n{note}"))?;
         }
         self.store.subscribe(
             anchor,
@@ -886,6 +947,9 @@ impl WakeRegistrar for SessionWakes {
         request: WakeRequest,
         tree: &TreeContext,
     ) -> Result<WakeSummary, WakeRefusal> {
+        if let (WakeRequest::Repeat { .. }, Audience::Unattended) = (&request, &self.audience) {
+            return Err(WakeRefusal::NoButtons);
+        }
         let anchor = self.scheduling_anchor()?;
         let now = SystemTime::now();
         let digest = match &request {
@@ -909,6 +973,7 @@ impl WakeRegistrar for SessionWakes {
         }
         let summary = match request {
             WakeRequest::Repeat {
+                asked,
                 note,
                 script,
                 post: _,
@@ -918,6 +983,30 @@ impl WakeRegistrar for SessionWakes {
                 self.store.check_repeat(&anchor, every_seconds)?;
                 let first = from.map(|from| from.delay(now)).transpose()?;
                 self.check(&note, first.unwrap_or_default())?;
+                if !asked {
+                    self.consent(|| {
+                        let seconds = every_seconds.get();
+                        let interval = match seconds {
+                            60 => "minute".to_owned(),
+                            3600 => "hour".to_owned(),
+                            86400 => "day".to_owned(),
+                            _ => humantime::format_duration(Duration::from_secs(seconds.into()))
+                                .to_string(),
+                        };
+                        let start = first
+                            .and_then(|after| now.checked_add(after))
+                            .map(|at| {
+                                format!(", starting {}", humantime::format_rfc3339_seconds(at))
+                            })
+                            .unwrap_or_default();
+                        let action = if script.is_some() {
+                            "Check for changes and report new findings here"
+                        } else {
+                            "Remind you here"
+                        };
+                        format!("{action} every {interval}{start} until cancelled?\n{note}")
+                    })?;
+                }
                 let probe = script
                     .map(|script| self.baseline(&anchor, script, Baseline::Recurring, tree))
                     .transpose()?

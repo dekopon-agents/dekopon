@@ -114,7 +114,7 @@ mod parser;
 mod proposal;
 pub use proposal::CommandProposal;
 mod question;
-pub use question::{Asked, Question, Questions};
+pub use question::{Asked, Question, QuestionKind, Questions};
 pub mod value;
 pub mod wake;
 

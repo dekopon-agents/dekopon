@@ -51,6 +51,7 @@ fn pending(channel: &str) -> Box<Pending> {
     asked.conversation.id = channel.to_owned();
     Box::new(Pending {
         question: dekopon_agent::prompt::Question {
+            kind: dekopon_shell::QuestionKind::Ask,
             question: channel.to_owned(),
             choices: vec!["Text".to_owned(), "JSON".to_owned()],
             snippet: None,

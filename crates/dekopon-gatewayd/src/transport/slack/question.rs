@@ -2,6 +2,7 @@ use dekopon_agent::prompt::Question;
 use dekopon_broker_protocol::ConversationKind;
 use dekopon_core::AgentId;
 use dekopon_process::{CancelHandle, CancelSignal};
+use dekopon_shell::QuestionKind;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -12,7 +13,7 @@ use super::{
     canonical_timestamp, json, push_decoded, record_conversation,
     removal::already_gone,
 };
-use crate::collection::disposition;
+use crate::{collection::disposition, settings::RepeatChoice, transport::Answer};
 
 const ACTION: &str = "dekopon-answer-";
 const CANCELLED: &str = "Question cancelled.";
@@ -28,6 +29,32 @@ pub(crate) struct Pending {
     pub user_id: Option<String>,
     pub room: bool,
     pub private_follow: bool,
+}
+
+impl Pending {
+    fn decision(&self, index: usize, label: &str) -> Option<(Option<RepeatChoice>, &'static str)> {
+        match self.question.kind {
+            QuestionKind::Ask => Some((None, "")),
+            QuestionKind::RepeatingWakes => {
+                let &(expected, choice) = crate::wake::REPEAT_ANSWERS.get(index)?;
+                if label != expected {
+                    return None;
+                }
+                let instruction = match choice {
+                    Some(RepeatChoice::Yes) => {
+                        "\nSet the proposed reminder or watch now. The gateway saved Yes."
+                    }
+                    None => {
+                        "\nRun the proposed wake command now with --asked for this one only. No preference was saved."
+                    }
+                    Some(RepeatChoice::NotFor30Days | RepeatChoice::Never) => {
+                        "\nThe gateway saved this choice. Go on without setting the reminder or watch."
+                    }
+                };
+                Some((choice, instruction))
+            }
+        }
+    }
 }
 
 pub(super) enum State {
@@ -54,6 +81,8 @@ pub(super) enum State {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Origin {
+    #[serde(default)]
+    question_kind: QuestionKind,
     agent: AgentId,
     kind: ConversationKind,
     room: bool,
@@ -196,7 +225,7 @@ fn pending(
         return Err(Unreadable::NoButtons);
     }
     let origin: Origin = serde_json::from_str(origin.ok_or(Unreadable::NoOrigin)?)?;
-    let question = shown_question(blocks)
+    let question = shown_question(blocks, origin.question_kind)
         .filter(|question| index < question.choices.len())
         .ok_or(Unreadable::Blocks)?;
     Ok(Box::new(Pending {
@@ -220,11 +249,12 @@ fn plain_text(holder: &Value) -> Option<String> {
     Some(text)
 }
 
-fn shown_question(blocks: &Value) -> Option<Question> {
+fn shown_question(blocks: &Value, kind: QuestionKind) -> Option<Question> {
     let [question, extras @ .., buttons] = blocks.as_array()?.as_slice() else {
         return None;
     };
     let mut shown = Question {
+        kind,
         question: plain_text(question)?,
         choices: buttons["elements"]
             .as_array()?
@@ -296,6 +326,7 @@ impl SlackReplier {
         };
         let user = task.user_id.as_deref().unwrap_or(initiator_user_id);
         let origin = json!(Origin {
+            question_kind: task.question.kind,
             agent: task.agent.clone(),
             kind: task.conversation.kind,
             room: task.room,
@@ -499,6 +530,7 @@ impl SlackReplier {
             });
         };
         let label = task.question.choices.get(press.index)?;
+        let (choice, instruction) = task.decision(press.index, label)?;
         let answer = format!("Selected: {label}");
         let mut content = blocks(&task.question);
         content.push(section(&answer));
@@ -510,6 +542,7 @@ impl SlackReplier {
             "Continue the original task with this decision.\nQuestion: {}\n{answer}",
             task.question.text()
         );
+        text.push_str(instruction);
         if !task.request.is_empty() {
             text.push_str("\nOriginal request:\n");
             text.push_str(&task.request);
@@ -532,7 +565,10 @@ impl SlackReplier {
             transport_kind: ChatTransportKind::Slack,
             subject: press.subject,
             conversation,
-            message_id: MessageId::QuestionAnswer(press.action_ts.clone()),
+            message_id: MessageId::QuestionAnswer(Answer {
+                id: press.action_ts.clone(),
+                repeating_wakes: choice,
+            }),
             slack_room_text: room.then_some(crate::transport::SlackRoomText::Authored(answer)),
             slack_private_follow: private_follow,
             text,

@@ -486,7 +486,10 @@ async fn a_stop_while_waiting_answers_stopped_without_a_model_call() {
         })
     };
     let mut choice = sent("dev", "Deploy it");
-    choice.message_id = MessageId::QuestionAnswer("native-id".into());
+    choice.message_id = MessageId::QuestionAnswer(crate::transport::Answer {
+        id: "native-id".into(),
+        repeating_wakes: None,
+    });
     let asked = sent("dev", "two");
     for (waiting, stop) in [
         (asked.clone(), typed()),
@@ -629,7 +632,10 @@ fn another_thread_of_a_busy_group_dm_waits_for_its_own_place() {
 #[test]
 fn a_stop_takes_out_a_waiting_choice_or_reaction_and_leaves_a_job_notice() {
     let mut choice = message("Deploy it");
-    choice.message_id = MessageId::QuestionAnswer("native-id".into());
+    choice.message_id = MessageId::QuestionAnswer(crate::transport::Answer {
+        id: "native-id".into(),
+        repeating_wakes: None,
+    });
     let mut reaction = message("");
     reaction.trigger_instructions = Some(crate::transport::slack::SlackTrigger::ThumbsUp(
         route(model_config()).agent,

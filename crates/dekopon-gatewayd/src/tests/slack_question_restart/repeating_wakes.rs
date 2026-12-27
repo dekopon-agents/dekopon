@@ -1,0 +1,398 @@
+use super::*;
+use crate::{
+    settings::RepeatPolicy,
+    tests::{
+        slack_room_journal::mapped,
+        wakes::{stored_wakes, wake_store},
+    },
+};
+use std::time::SystemTime;
+
+const REPEAT: &str = "wake every 1d 'Look at the open pull requests.'";
+const FOLLOW: &str = "wake pr acme/widget#42 'Report the checks.'";
+
+async fn routes() -> Arc<RoutingTable> {
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    let transport = inbound(Chat::Group, "").transport;
+    doc["transports"] = json!([
+        {"name":transport,"kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"},
+        {"name":"github","kind":"githubWebhook","bind":"127.0.0.1:9080","secretEnv":"PATH"}
+    ]);
+    doc["routes"] = json!([
+        {"agent":"reviewer","transport":transport,"conversation":{"kind":"any"},"memory":{"mode":"persistent"}},
+        {"agent":"reviewer","transport":"github","conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget"]},"githubEvents":["workflow_run"],"memory":{"mode":"oneShot"}}
+    ]);
+    doc["sessions"] = json!({"memory":{"path":directory.path().join("journal")},"assets":{"path":directory.path().join("assets")}});
+    Arc::new(
+        RoutingTable::bind(
+            &resolved(directory.path(), &doc).await,
+            &catalog(true, Some("reasoning")),
+        )
+        .unwrap(),
+    )
+}
+
+struct Turn {
+    posts: Vec<Value>,
+    model: Arc<ModelScript>,
+}
+
+async fn turn(
+    directory: &Path,
+    routes: &Arc<RoutingTable>,
+    person: &str,
+    mut message: InboundMessage,
+    command: &str,
+) -> Turn {
+    let socket = temporary();
+    let (broker, _) = host_action_responses(
+        socket.path(),
+        vec![mapped(person, "cli-probe.upper")],
+        FIXTURE_WAKE_ACTIONS,
+    )
+    .await;
+    let model = ModelScript::new([script_call(command), answer("Done.")]);
+    let journal = directory.join("journal");
+    let mut runner = Arc::into_inner(journaled_runner(
+        broker,
+        Arc::new(Arc::clone(&model)),
+        &journal,
+    ))
+    .unwrap();
+    let store = wake_store(directory);
+    runner.durable = store.durable_for_test().cloned();
+    runner.wakes = Some(store);
+    let runner = Arc::new(runner);
+    let http = spawn_http_mock(slack_handler(Vec::new()));
+    let mut dispatcher = Dispatcher::new(&runner, routes).with_drivers(BTreeMap::from([(
+        message.transport.clone(),
+        slack(&http.base).driver(),
+    )]));
+    message.addressed = Some(true);
+    dispatcher.dispatch(NO_STOP_WORDS, message);
+    dispatcher.finish_sessions().await;
+    Turn {
+        posts: question_posts(&http),
+        model,
+    }
+}
+
+async fn press(routes: &RoutingTable, post: Value, index: usize) -> InboundMessage {
+    let posted = as_slack_returns(post);
+    let mut restarted = gateway(vec![
+        press_frame("U2", &posted, (index + 1) % 4),
+        press_frame("U1", &posted, index),
+        press_frame("U1", &posted, index),
+    ])
+    .await;
+    let driver = restarted.driver();
+    let resolution = resolve(&driver, next_press(&mut restarted).await, routes).unwrap();
+    let message = resolution.message.unwrap();
+    assert_eq!(message.subject, inbound(Chat::Group, "").subject);
+    assert!(resolve(&driver, next_press(&mut restarted).await, routes).is_none());
+    message
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_chat() {
+    let routes = routes().await;
+    for (index, label) in ["Yes", "Just this once", "Not for 30 days", "Never"]
+        .into_iter()
+        .enumerate()
+    {
+        let directory = temporary();
+        let path = directory.path();
+        let offer = turn(
+            path,
+            &routes,
+            "alice",
+            inbound(Chat::Group, "Review the work"),
+            REPEAT,
+        )
+        .await;
+        assert_eq!(offer.model.requests(), 1);
+        assert!(stored_wakes(&wake_store(path)).is_empty());
+        let [post] = offer.posts.as_slice() else {
+            panic!("expected one offer: {:?}", offer.posts)
+        };
+        let text = post["text"].as_str().unwrap();
+        for detail in [
+            "every day",
+            "Look at the open pull requests.",
+            "across chats",
+            "Yes / Just this once / Not for 30 days / Never",
+        ] {
+            assert!(text.contains(detail), "{text}");
+        }
+        let message = press(&routes, post.clone(), index).await;
+        assert!(message.text.contains(&format!("Selected: {label}")));
+        let command = match index {
+            0 => REPEAT.to_owned(),
+            1 => {
+                assert!(message.text.contains("--asked"));
+                format!("{REPEAT} --asked")
+            }
+            _ => {
+                assert!(message.text.contains("Go on without setting"));
+                REPEAT.to_owned()
+            }
+        };
+        let resumed = turn(path, &routes, "alice", message, &command).await;
+        assert!(resumed.posts.is_empty());
+        if index == 1 {
+            let prompt = resumed.model.prompt(0);
+            assert!(
+                prompt.iter().any(
+                    |(role, text)| role == "user" && text.contains("--asked for this one only")
+                ),
+                "{prompt:?}"
+            );
+        }
+        let store = wake_store(path);
+        assert_eq!(
+            stored_wakes(&store).len(),
+            usize::from(index < 2),
+            "{label}"
+        );
+        let saved = store
+            .durable_for_test()
+            .unwrap()
+            .settings(&"alice".parse().unwrap(), &"reviewer".parse().unwrap())
+            .unwrap();
+        let now = SystemTime::now();
+        let expected = match index {
+            0 => RepeatPolicy::Yes,
+            1 => RepeatPolicy::Ask,
+            2 => {
+                let RepeatPolicy::NotUntil(date) = saved.repeating_wakes(now) else {
+                    panic!("no expiry")
+                };
+                assert!(tool_message(&resumed.model, 1).contains(&date));
+                assert_eq!(
+                    saved.repeating_wakes(humantime::parse_rfc3339(&date).unwrap()),
+                    RepeatPolicy::Ask
+                );
+                assert_eq!(
+                    saved.repeating_wakes(now + Duration::from_secs(31 * 86400)),
+                    RepeatPolicy::Ask
+                );
+                RepeatPolicy::NotUntil(date)
+            }
+            _ => RepeatPolicy::Never,
+        };
+        assert_eq!(
+            saved.repeating_wakes(now + Duration::from_secs(29 * 86400)),
+            expected
+        );
+        drop(store);
+        let another = turn(
+            path,
+            &routes,
+            "alice",
+            inbound(Chat::Direct, "Check the build"),
+            FOLLOW,
+        )
+        .await;
+        assert_eq!(another.posts.len(), usize::from(index == 1), "{label}");
+        if index == 1 {
+            let question = another.posts[0]["text"].as_str().unwrap();
+            assert!(
+                question.contains("acme/widget#42")
+                    && question.contains("each time a workflow run finishes")
+                    && question.contains("Report the checks."),
+                "{question}"
+            );
+        } else {
+            let result = tool_message(&another.model, 1);
+            if index == 0 {
+                assert!(result.contains("Following acme/widget#42"), "{result}");
+            } else {
+                assert!(
+                    result.contains(label) && result.contains("Go on without it"),
+                    "{result}"
+                );
+            }
+        }
+        let explicit = turn(
+            path,
+            &routes,
+            "alice",
+            inbound(Chat::Direct, "Set both"),
+            &format!("{REPEAT} --asked; {FOLLOW} --asked"),
+        )
+        .await;
+        assert!(explicit.posts.is_empty());
+        let result = tool_message(&explicit.model, 1);
+        assert!(
+            result.contains("Repeating until cancelled.")
+                && result.contains("Following acme/widget#42"),
+            "{result}"
+        );
+        assert_eq!(
+            stored_wakes(&wake_store(path)).len(),
+            2 + usize::from(index < 2)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_question_with_the_same_buttons_never_changes_repeat_settings() {
+    let routes = routes().await;
+    let (_, shown) = asked(
+        Chat::Direct,
+        Question {
+            kind: dekopon_shell::QuestionKind::Ask,
+            question: "Keep checking?".into(),
+            choices: ["Yes", "Just this once", "Not for 30 days", "Never"]
+                .map(str::to_owned)
+                .into(),
+            snippet: None,
+            diff_url: None,
+        },
+    )
+    .await;
+    let mut restarted = gateway(vec![press_frame("U1", &shown, 0)]).await;
+    let press = next_press(&mut restarted).await;
+    let message = resolve(&restarted.driver(), press, &routes)
+        .unwrap()
+        .message
+        .unwrap();
+    let directory = temporary();
+    let offer = turn(directory.path(), &routes, "alice", message, REPEAT).await;
+    assert_eq!(offer.posts.len(), 1);
+    assert!(stored_wakes(&wake_store(directory.path())).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_press_saves_only_the_speakers_choice_even_if_the_turn_stops_before_scheduling() {
+    let routes = routes().await;
+    let directory = temporary();
+    let path = directory.path();
+    let offer = turn(
+        path,
+        &routes,
+        "alice",
+        inbound(Chat::Group, "Check the build"),
+        FOLLOW,
+    )
+    .await;
+    let alice = "alice".parse::<dekopon_core::PrincipalId>().unwrap();
+    let agent = &routes.routes()[0].agent;
+    wake_store(path)
+        .durable_for_test()
+        .unwrap()
+        .patch_settings(
+            &alice,
+            agent,
+            serde_json::from_value(json!({"set":{"progressDetail":"off"}})).unwrap(),
+        )
+        .unwrap();
+    let message = press(&routes, offer.posts.into_iter().next().unwrap(), 0).await;
+    turn(path, &routes, "alice", message, "wake list").await;
+    {
+        let store = wake_store(path);
+        assert!(stored_wakes(&store).is_empty());
+        let durable = store.durable_for_test().unwrap();
+        let saved = durable.settings(&alice, agent).unwrap();
+        assert_eq!(saved.repeating_wakes(SystemTime::now()), RepeatPolicy::Yes);
+        assert_eq!(
+            saved.progress_detail(),
+            Some(crate::progress::ProgressDetail::Off)
+        );
+        assert_eq!(
+            durable
+                .settings(&alice, &"writer".parse().unwrap())
+                .unwrap()
+                .repeating_wakes(SystemTime::now()),
+            RepeatPolicy::Ask
+        );
+    }
+    let mut second = inbound(Chat::Group, "Review the work");
+    second.subject = group_turn("u2", PRESSED).subject;
+    second.message_id = MessageId::Native("1700000000.000300".into());
+    let Some(LivenessTarget::Slack {
+        initiator_user_id, ..
+    }) = &mut second.liveness
+    else {
+        panic!("Slack turn")
+    };
+    *initiator_user_id = "U2".into();
+    let other = turn(path, &routes, "bob", second, REPEAT).await;
+    let button = &other.posts[0]["blocks"][1]["elements"][0];
+    assert!(button["value"].as_str().unwrap().starts_with("U2:"));
+    assert!(stored_wakes(&wake_store(path)).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_choice_write_stops_before_the_model_and_a_restart_asks_again() {
+    use crate::store::{DurableSettings, DurableStore, StoreError, SyncMode};
+    let routes = routes().await;
+    let directory = temporary();
+    let path = directory.path();
+    let initial = turn(
+        path,
+        &routes,
+        "alice",
+        inbound(Chat::Direct, "Review"),
+        REPEAT,
+    )
+    .await;
+    let message = press(&routes, initial.posts[0].clone(), 0).await;
+    assert!(
+        matches!(&message.message_id, MessageId::QuestionAnswer(answer) if answer.repeating_wakes.is_some())
+    );
+    let mut acquired = DurableStore::acquire(&DurableSettings {
+        path: path.join("wakes/state.sqlite"),
+        sync: SyncMode::Normal,
+    })
+    .unwrap();
+    acquired
+        .store
+        .hold_for_test()
+        .execute_batch(
+            "CREATE TEMP TRIGGER deny_choice BEFORE INSERT ON personal_settings
+             BEGIN SELECT RAISE(ABORT, 'denied'); END;",
+        )
+        .unwrap();
+    let (broker, _) = host_action_responses(
+        path,
+        vec![mapped("alice", "cli-probe.upper")],
+        FIXTURE_WAKE_ACTIONS,
+    )
+    .await;
+    let models = ModelScript::new([answer("unexpected")]);
+    let mut runner = Arc::into_inner(journaled_runner(
+        broker,
+        Arc::new(Arc::clone(&models)),
+        &path.join("journal"),
+    ))
+    .unwrap();
+    runner.durable = Some(Arc::clone(&acquired.store));
+    let http = spawn_http_mock(slack_handler(Vec::new()));
+    run_session(
+        Arc::new(runner),
+        routes.routes()[0].clone(),
+        message,
+        slack(&http.base).driver(),
+    )
+    .await;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), acquired.fatal.failed())
+            .await
+            .unwrap(),
+        StoreError::Sqlite { code: Some(_), .. }
+    ));
+    assert_eq!(models.requests(), 0);
+    drop(acquired);
+    let next = turn(
+        path,
+        &routes,
+        "alice",
+        inbound(Chat::Direct, "Try again"),
+        REPEAT,
+    )
+    .await;
+    assert_eq!(next.posts.len(), 1);
+    assert!(stored_wakes(&wake_store(path)).is_empty());
+}

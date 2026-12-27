@@ -6138,6 +6138,7 @@ mod driver_tests {
             installed.get_or_init(|| Arc::new(replier(&mock.base, SlackExperience::Classic)));
         let task = super::question::Pending {
             question: dekopon_agent::prompt::Question {
+                kind: dekopon_shell::QuestionKind::Ask,
                 question: "Which format?".to_owned(),
                 choices: vec!["Text".to_owned(), "JSON".to_owned()],
                 snippet: None,
@@ -6168,6 +6169,7 @@ mod driver_tests {
     fn which_format() -> Box<super::question::Pending> {
         Box::new(super::question::Pending {
             question: dekopon_agent::prompt::Question {
+                kind: dekopon_shell::QuestionKind::Ask,
                 question: "Which format?".to_owned(),
                 choices: vec!["Text".to_owned(), "JSON".to_owned()],
                 snippet: None,
