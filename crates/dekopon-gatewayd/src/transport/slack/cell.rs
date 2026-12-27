@@ -458,6 +458,14 @@ mod tests {
                 ]),
             ),
             (
+                "See http://example.test/a for details.",
+                json!([
+                    {"type": "text", "text": "See "},
+                    {"type": "link", "url": "http://example.test/a", "text": "http://example.test/a"},
+                    {"type": "text", "text": " for details."},
+                ]),
+            ),
+            (
                 "[https://example.com](https://example.com/y) <mailto:a@example.com>",
                 json!([
                     {"type": "link", "url": "https://example.com/y", "text": "https://example.com"},
