@@ -1863,11 +1863,11 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
     for (landed, report) in [
         (
             Landed::NextStep,
-            "your parent agent reads this when any script it is running ends; if no answer comes, put this in your final answer",
+            "question queued for your parent agent's next step (after any running script ends). If you finish before your parent reads it, the question is withdrawn. Put anything unresolved in your final answer.",
         ),
         (
             Landed::NextTurn,
-            "your parent agent reads this in its next turn",
+            "question queued for your parent agent's next turn. If you finish before your parent reads it, the question is withdrawn. Put anything unresolved in your final answer.",
         ),
         (
             Landed::NewTurn,

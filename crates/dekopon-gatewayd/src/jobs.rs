@@ -1593,9 +1593,11 @@ impl Landed {
     pub(crate) const fn report(self) -> &'static str {
         match self {
             Self::NextStep => {
-                "your parent agent reads this when any script it is running ends; if no answer comes, put this in your final answer"
+                "question queued for your parent agent's next step (after any running script ends). If you finish before your parent reads it, the question is withdrawn. Put anything unresolved in your final answer."
             }
-            Self::NextTurn => "your parent agent reads this in its next turn",
+            Self::NextTurn => {
+                "question queued for your parent agent's next turn. If you finish before your parent reads it, the question is withdrawn. Put anything unresolved in your final answer."
+            }
             Self::NewTurn => "your parent agent is starting a turn with this",
         }
     }
