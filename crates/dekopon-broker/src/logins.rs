@@ -620,6 +620,7 @@ impl Broker {
         decision: &CapabilityDecision,
     ) -> Result<(), Refusal> {
         let mut policy_ids = decision.policy_ids.clone();
+        let mut evaluation = crate::PolicyEvaluation::default();
         for binding in bindings {
             let evaluated = self.authorize_secret_sink(
                 context,
@@ -631,6 +632,11 @@ impl Broker {
             if evaluated.allowed {
                 return Ok(());
             }
+            evaluation.errors_present |= evaluated.errors_present;
+            crate::PolicyDenial::merge(&mut evaluation.denial, evaluated.denial);
+            crate::merge_space_decision(&mut evaluation.space, evaluated.space);
+            evaluation.github_denial = evaluation.github_denial.or(evaluated.github_denial);
+            evaluation.cause = evaluation.cause.or(evaluated.policy.refusal);
             policy_ids.extend(evaluated.policy.determining_policy_ids);
         }
         policy_ids.sort();
@@ -645,6 +651,7 @@ impl Broker {
                 .iter()
                 .map(|binding| binding.secret.clone())
                 .collect(),
+            evaluation: Some(Box::new(evaluation)),
             ..determined_refusal(SECRET_DENIED, policy_ids)
         })
     }
@@ -746,6 +753,7 @@ impl Broker {
             self.identities.principal_kind(context.principal()),
             decision.and_then(|decision| decision.space.clone()),
         );
+        authority.denial = decision.and_then(|decision| decision.denial.clone());
         authority.github_denial = decision.and_then(|decision| decision.github_denial.clone());
         let reason = match outcome {
             LoginOutcome::Unbound => Some(SECRET_UNBOUND),

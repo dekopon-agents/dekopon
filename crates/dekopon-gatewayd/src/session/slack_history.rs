@@ -52,8 +52,8 @@ pub(super) async fn record_refusal(
     message: &InboundMessage,
     participant: Option<&SessionParticipant>,
 ) {
-    // Nobody posted a wake's words, and its news may be more than the chat may see once its person lost access.
-    if message.message_id.wake_id().is_some() {
+    // Only a refused post is kept. Nobody posted a wake's words, or a job's.
+    if message.message_id.native_id().is_none() {
         return;
     }
     let room = Room {
@@ -322,7 +322,6 @@ async fn record_message(
             };
             attributed_prompt(Some(participant), authored)
         }
-        None if message.message_id.native_id().is_none() => return,
         None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
     };
     let stem = key

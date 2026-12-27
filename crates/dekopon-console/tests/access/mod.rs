@@ -443,3 +443,34 @@ fn providers_that_were_never_synced_point_to_the_store_flag() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(stderr(&output).contains("--store"), "{output:?}");
 }
+
+#[test]
+fn access_splits_a_room_from_a_wildcard_only_for_the_person_with_an_exception() {
+    let mut config: serde_json::Value = serde_yaml::from_str(BROKER).unwrap();
+    config["toolSets"] = json!({"read":{"agents":["tracker-bot"],"actions":["cli-probe.upper"]}});
+    for person in ["ana", "ben"] {
+        config["principals"][person]["use"] = json!(["read"]);
+    }
+    config["rooms"] = json!({"team":{"transport":"discord","id":"42","use":{"ana":[]}}});
+    let policy = r#"@id("prompt") permit(principal in Dekopon::Group::"people", action == Dekopon::Action::"agent.prompt", resource);"#;
+    let deployment = Deployment::new(policy, &config.to_string(), SECRET_MAP);
+    let output = deployment.check();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout(&output);
+    for kind in ["channel", "thread"] {
+        for (chat, person, tools) in [
+            ("42", "ana", "none"),
+            ("42", "ben", "cli-probe.upper"),
+            ("*", "ana", "cli-probe.upper"),
+        ] {
+            assert!(
+                report
+                    .lines()
+                    .any(|line| line.contains(&format!("{kind} */{chat}  "))
+                        && line.contains(&format!(" -> {person} via "))
+                        && line.ends_with(&format!("tools={tools}"))),
+                "{report}"
+            );
+        }
+    }
+}

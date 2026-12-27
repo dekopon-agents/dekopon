@@ -390,6 +390,7 @@ pub(super) fn channel(
 }
 
 pub(super) struct Inputs {
+    pub turn: Arc<TurnFile>,
     pub broker: ResolvedBroker,
     pub route: BoundRoute,
     pub gate: SessionGate,
@@ -665,10 +666,13 @@ fn with_jobs(
                 inputs.broker.clone(),
                 inputs.route.job_limits(),
             )
-            .with_history(crate::jobs::History {
-                key: inputs.conversation.of_speaker(message.subject.name()),
-                access: inputs.assets.access().clone(),
-            })
+            .with_history(
+                crate::jobs::History {
+                    key: inputs.conversation.of_speaker(message.subject.name()),
+                    access: inputs.assets.access().clone(),
+                },
+                Arc::clone(&inputs.turn),
+            )
             .with_assets(
                 Arc::clone(&inputs.assets),
                 inputs.thread_asset_import.clone(),
@@ -775,6 +779,7 @@ mod tests {
             crate::asset::NativeInputs::ALL,
         ));
         let inputs = Inputs {
+            turn: Arc::default(),
             broker: resolved(&broker),
             route: route.clone(),
             gate: SessionGate::new(1),

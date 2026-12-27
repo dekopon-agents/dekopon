@@ -10,6 +10,8 @@ const KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Default)]
 pub(crate) struct CutTurns {
+    pub(crate) wakes: BTreeSet<WakeId>,
+    pub(crate) delivered: BTreeSet<WakeId>,
     pub(crate) going_on: Vec<GoesOn>,
     pub(crate) job_rooms: BTreeMap<dekopon_process::JobId, SlackRoom>,
     pub(crate) told: Vec<Telling>,
@@ -39,6 +41,14 @@ pub(crate) struct GoesOn {
 }
 
 impl GoesOn {
+    pub(crate) const fn anchor(&self) -> &Anchor {
+        &self.anchor
+    }
+
+    pub(crate) fn include_jobs(&mut self, note: String) {
+        self.resumed.jobs = Some(note);
+    }
+
     pub(crate) fn inbound(self) -> InboundMessage {
         self.anchor.cut_inbound(self.resumed, self.trigger)
     }
@@ -75,6 +85,7 @@ struct Cut {
     forgot: bool,
     took: Vec<Took>,
     files: Vec<AssetRow>,
+    jobs: Vec<dekopon_process::JobId>,
     follow: Option<String>,
     leave: Option<String>,
     pins: Vec<(RecordTurn, PinLine)>,
@@ -111,6 +122,7 @@ impl Cut {
             forgot: false,
             took: Vec::new(),
             files: Vec::new(),
+            jobs: Vec::new(),
             follow: None,
             leave: None,
             pins: Vec::new(),
@@ -154,6 +166,7 @@ impl Cut {
             Line::Asked => self.opening.asked = true,
             Line::MayFollow(may) => self.opening.may_follow = may,
             Line::File(file) => self.files.push(file),
+            Line::Jobs(ids) => self.jobs.extend(ids),
             Line::Follow(key) => self.follow = Some(key),
             Line::Leave(key) => self.leave = Some(key),
             Line::Pin(turn, pin) => self.pins.push((turn, pin)),
@@ -202,7 +215,7 @@ impl Cut {
         {
             self.script_cut = true;
             let text = format!(
-                "[gateway: dekopon restarted at {} and cut this script. Any of its commands may have taken effect.]",
+                "[gateway: dekopon restarted at {} and cut this script. Any of its commands may have taken effect. Helpers it waited for in the foreground stopped with it.]",
                 humantime::format_rfc3339_seconds(now)
             );
             original.push(Item::Exchange(Exchange {
@@ -400,7 +413,18 @@ impl Start<'_> {
         } else {
             self.save(&mut cut)
         };
-        if cut.over.is_some() {
+        if let Some((delivered, _)) = cut.over {
+            if delivered && let Origin::Wake { id } = cut.opening.origin {
+                turns.delivered.insert(id);
+            }
+            if delivered
+                && let Saved::InItsChat = saved
+                && let Some(dir) = self.folder.directory()
+            {
+                for id in cut.jobs {
+                    crate::jobs::JobFile::retire(dir, id);
+                }
+            }
             return;
         }
         let (kept, carried) = match saved {
@@ -415,7 +439,7 @@ impl Start<'_> {
         }
         let own_row = match &cut.opening.origin {
             Origin::Wake { id } => {
-                self.folder.cut_wakes.lock().insert(*id);
+                turns.wakes.insert(*id);
                 true
             }
             Origin::Job { id } => {
@@ -441,6 +465,7 @@ impl Start<'_> {
                         asked: cut.opening.asked,
                         may_follow: cut.opening.may_follow,
                         file: Arc::new(file),
+                        jobs: None,
                         owes_line: cut.opening.asked && cut.told.is_none(),
                         carried,
                         cut_in: match cut.shown {

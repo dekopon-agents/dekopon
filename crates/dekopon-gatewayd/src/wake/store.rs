@@ -101,6 +101,7 @@ impl Pending {
     fn new(due: SystemTime, id: WakeId, note: &str, reason: &str, output: Option<&str>) -> Self {
         Self {
             delivery: PendingDelivery {
+                cut: None,
                 text: fired_text(id, note, reason, output),
                 notice: match output {
                     Some(output) => format!("{note}\n\n{output}"),
@@ -232,6 +233,7 @@ impl Wake {
             None => {
                 self.pending = Some(Pending {
                     delivery: PendingDelivery {
+                        cut: None,
                         text: words.text,
                         notice: words.notice,
                         digest_check: CheckState::Ready,
@@ -284,6 +286,14 @@ impl Wake {
             WakeKind::Repeat(_) => Some("repeating wake"),
             WakeKind::Subscription(_) => Some("subscription"),
             WakeKind::Once | WakeKind::Watch { .. } => None,
+        }
+    }
+
+    fn cut_jobs(&self) -> Option<&[JobId]> {
+        let pending = &self.pending.as_ref()?.delivery;
+        match pending.owed {
+            Owed::Turn => pending.cut.as_deref(),
+            Owed::Post(_) | Owed::Finding(_) => None,
         }
     }
 
@@ -593,6 +603,7 @@ impl WakeRow {
         };
         self.kind = WakeRowKind::Once;
         self.pending = Some(PendingDelivery {
+            cut: None,
             text: post.clone(),
             notice,
             digest_check: CheckState::Ready,
@@ -660,6 +671,37 @@ impl Anchor {
     }
 }
 
+pub(crate) struct CutWake {
+    pub(crate) jobs: Option<(String, DeliveryTicket)>,
+}
+
+impl CutWake {
+    pub(crate) async fn settle(self, delivery: &DeliveryDisposition) {
+        let Some((_, ticket)) = self.jobs else { return };
+        let disposition = match delivery {
+            DeliveryDisposition::Rejected | DeliveryDisposition::OverBudget { .. } => {
+                ticket.park();
+                return;
+            }
+            DeliveryDisposition::Unposted(_) | DeliveryDisposition::Handled => {
+                DeliveryDisposition::Handled
+            }
+            DeliveryDisposition::Unread
+            | DeliveryDisposition::Orphaned
+            | DeliveryDisposition::Refused => delivery.clone(),
+        };
+        match dekopon_concurrency::offload(move || ticket.settle(disposition)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(StoreFailed)) => {
+                dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed")
+            }
+            Err(error) => {
+                dekopon_core::warn_event!(event: "gateway_job_record_failed", class: dekopon_core::TaskOutcome::from(error).category())
+            }
+        }
+    }
+}
+
 pub(crate) struct Fired {
     anchor: Anchor,
     id: WakeId,
@@ -673,6 +715,10 @@ pub(crate) struct Fired {
 }
 
 impl Fired {
+    pub(crate) fn owes_turn(&self) -> bool {
+        self.owed == Owed::Turn
+    }
+
     pub(crate) const fn id(&self) -> WakeId {
         self.id
     }
@@ -906,16 +952,22 @@ struct EndedJob {
 }
 
 impl EndedJob {
-    fn id(&self) -> JobId {
-        self.report.id()
+    fn paired_with(&self, anchor: &Anchor, ids: &[JobId]) -> bool {
+        !self.withdrawn()
+            && self.owes == Owed::Turn
+            && self
+                .report
+                .anchor()
+                .is_some_and(|job| anchor.same_thread(job))
+            && self
+                .report
+                .files()
+                .iter()
+                .any(|file| ids.contains(&file.id))
     }
 
-    fn row(&self) -> JobRow {
-        JobRow {
-            due: Some(self.due),
-            owed: self.owes.clone(),
-            ..self.report.row()
-        }
+    fn id(&self) -> JobId {
+        self.report.id()
     }
 
     fn withdrawn(&self) -> bool {
@@ -1076,37 +1128,102 @@ impl WakeStore {
     }
 
     fn job_notice(&self, job: &EndedJob) -> JobNotice {
+        let mut ticket =
+            DeliveryTicket::issue(job.key.clone(), Delivered::Job(job.id()), self.me.upgrade());
+        if job.owes == Owed::Turn {
+            ticket.files.extend_from_slice(job.report.files());
+        }
         JobNotice {
             report: job.report.clone(),
             due: job.due,
             owed: job.owes.clone(),
-            ticket: DeliveryTicket::issue(
-                job.key.clone(),
-                Delivered::Job(job.id()),
-                self.me.upgrade(),
-            ),
+            ticket,
         }
     }
 
+    pub(crate) fn pair_cut_wake(
+        &self,
+        id: WakeId,
+        jobs: Option<DeliveryTicket>,
+    ) -> Result<(), StoreFailed> {
+        let ids = jobs.map_or_else(Vec::new, |ticket| {
+            let ids = ticket.files().iter().map(|file| file.id).collect();
+            ticket.park();
+            ids
+        });
+        self.amend(
+            Delivered::Wake(id),
+            |pending| pending.cut = Some(ids),
+            |_| {},
+        )
+    }
+
+    pub(crate) fn paired_jobs(&self) -> BTreeMap<JobId, WakeId> {
+        let state = self.state.lock();
+        state
+            .wakes
+            .iter()
+            .filter_map(|wake| Some((wake.id, wake.cut_jobs()?)))
+            .flat_map(|(wake, ids)| ids.iter().map(move |id| (*id, wake)))
+            .collect()
+    }
+
+    pub(crate) fn cut_wake(&self, id: WakeId) -> Option<CutWake> {
+        let mut state = self.state.lock();
+        let State { jobs, wakes, .. } = &mut *state;
+        let wake = wakes.iter().find(|wake| wake.id == id)?;
+        let ids = wake.cut_jobs()?;
+        let job = jobs
+            .iter_mut()
+            .find(|job| job.paired_with(&wake.anchor, ids));
+        let notice = job.map(|job| {
+            if let JobReport::Finished(report) = &mut job.report {
+                report.next_report();
+            }
+            self.job_notice(job)
+        });
+        drop(state);
+        Some(CutWake {
+            jobs: notice.and_then(JobNotice::into_note),
+        })
+    }
+
     pub(crate) fn hold_job(&self, job: FinishedJob) -> DeliveryTicket {
+        let due = CameDue::at(job.ended());
+        self.hold_report(job, due, Owed::Turn).ticket
+    }
+
+    pub(crate) fn hold_report(&self, job: FinishedJob, due: CameDue, owes: Owed) -> JobNotice {
         let held = EndedJob {
             key: job.key(),
             _owed: job.anchor().owe(),
-            due: CameDue::at(job.ended()),
-            owes: Owed::Turn,
+            due,
+            owes,
             report: JobReport::Finished(Box::new(job)),
             offer: Offer::InFlight,
         };
-        let ticket = self.job_notice(&held).ticket;
+        let notice = self.job_notice(&held);
         self.state.lock().jobs.push(held);
-        ticket
+        notice
     }
 
     pub(crate) fn collected_job(&self, id: JobId) -> Result<(), StoreFailed> {
-        self.withdraw_jobs(|job| job.id() == id);
-        self.retire_jobs(&mut self.state.lock(), |job| {
-            job.id() == id && job.withdrawn()
-        })
+        let mut state = self.state.lock();
+        let Some(job) = state.jobs.iter_mut().find(|job| match job.report.files() {
+            [] => job.id() == id,
+            files => files.iter().any(|file| file.id == id),
+        }) else {
+            return Ok(());
+        };
+        if let JobReport::Finished(report) = &mut job.report
+            && report.files().len() > 1
+        {
+            report.collect(id);
+            return Ok(());
+        }
+        let report = job.id();
+        job.report.withdrawal().withdraw();
+        self.retire_jobs(&mut state, |job| job.id() == report)
     }
 
     pub(crate) fn withdraw_jobs(&self, withdrawn: impl Fn(&JobReport) -> bool) -> Vec<JobReport> {
@@ -1127,7 +1244,7 @@ impl WakeStore {
         let ended: Vec<_> = state
             .jobs
             .iter()
-            .filter(|job| retired(job) && job.report.durable())
+            .filter(|job| retired(job) && matches!(job.report, JobReport::Restored(_)))
             .map(|job| (job.key.clone(), Change::JobEnded(job.id())))
             .collect();
         if !ended.is_empty()
@@ -1457,8 +1574,18 @@ impl WakeStore {
         )?;
         let wake = removed.ok_or(WakeRefusal::NotFound)?;
         // Only after the save, so a cancel that failed leaves the turn in line.
-        Ok(match wake.pending.map(|pending| pending.turn.cancel()) {
-            None | Some(TurnState::Waiting | TurnState::Cancelled) => CancelledWake::BeforeItsTurn,
+        let state = wake.pending.as_ref().map(|pending| pending.turn.cancel());
+        Ok(match state {
+            None | Some(TurnState::Waiting | TurnState::Cancelled) => {
+                if let Some(ids) = wake.cut_jobs() {
+                    for job in &mut self.state.lock().jobs {
+                        if job.paired_with(&wake.anchor, ids) {
+                            job.offer = Offer::At(SystemTime::now());
+                        }
+                    }
+                }
+                CancelledWake::BeforeItsTurn
+            }
             Some(TurnState::Started) => match wake.anchor.subject().principal_kind() {
                 PrincipalKind::Person => CancelledWake::DuringAPersonsTurn,
                 PrincipalKind::Space | PrincipalKind::Repository | PrincipalKind::Service => {
@@ -1562,11 +1689,15 @@ impl WakeStore {
         let jobs = {
             let mut state = self.state.lock();
             self.retire_jobs(&mut state, |job| {
-                job.withdrawn() && job.offer.at().is_some()
+                job.withdrawn() && (job.offer.at().is_some() || !job.report.files().is_empty())
             })?;
             let mut due = Vec::new();
             for job in &mut state.jobs {
                 if job.offer.due(now) {
+                    // A ticket already in flight still settles under the old number.
+                    if let JobReport::Finished(report) = &mut job.report {
+                        report.next_report();
+                    }
                     job.offer = Offer::InFlight;
                     due.push(self.job_notice(job));
                 }
@@ -1615,6 +1746,13 @@ impl WakeStore {
         let now = SystemTime::now();
         let lost = match disposition {
             DeliveryDisposition::Handled => None,
+            DeliveryDisposition::Unread => match delivered {
+                Delivered::Wake(_) => None,
+                Delivered::Job(_) => {
+                    self.reoffer(delivered, now);
+                    return Ok(None);
+                }
+            },
             DeliveryDisposition::Orphaned => Some("its agent no longer answers here"),
             DeliveryDisposition::Refused => {
                 Some("the person or channel it ran for no longer has access here")
@@ -1670,11 +1808,23 @@ impl WakeStore {
                     format!("I removed {what} {id}, because {reason}.")
                 }))
             }
-            Delivered::Job(id) => self
-                .retire_jobs(&mut self.state.lock(), |job| {
-                    job.id() == id && job.key == conversation
-                })
-                .map(|()| None),
+            Delivered::Job(id) => {
+                let mut state = self.state.lock();
+                let matches = |job: &EndedJob| job.id() == id && job.key == conversation;
+                let files = state
+                    .jobs
+                    .iter()
+                    .find(|job| matches(job))
+                    .filter(|job| lost.is_some() || job.owes != Owed::Turn)
+                    .map(|job| job.report.files().to_vec())
+                    .unwrap_or_default();
+                self.retire_jobs(&mut state, matches)?;
+                drop(state);
+                for file in files {
+                    file.remove();
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -1725,10 +1875,22 @@ impl WakeStore {
                     return Ok(());
                 };
                 ended(job);
-                if !job.report.durable() {
-                    return Ok(());
+                match &job.report {
+                    JobReport::Restored(legacy) => {
+                        let row = JobRow {
+                            due: Some(job.due),
+                            owed: job.owes.clone(),
+                            ..legacy.row.clone()
+                        };
+                        vec![(job.key.clone(), Change::JobStarted(row))]
+                    }
+                    JobReport::Finished(report) => {
+                        for file in report.files() {
+                            file.pending(job.id(), job.due, &job.owes);
+                        }
+                        return Ok(());
+                    }
                 }
-                vec![(job.key.clone(), Change::JobStarted(job.row()))]
             }
         };
         match &self.durable {
@@ -1818,7 +1980,7 @@ impl WakeStore {
 }
 
 impl CameDue {
-    fn at(at: SystemTime) -> Self {
+    pub(crate) fn at(at: SystemTime) -> Self {
         Self {
             at_ms: millis(at),
             waited: None,

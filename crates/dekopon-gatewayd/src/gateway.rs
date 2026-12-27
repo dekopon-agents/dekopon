@@ -746,11 +746,53 @@ impl Gateway {
                 sessions.spawn(session::tell(Arc::clone(driver), telling));
             }
         }
-        for turn in cut.going_on {
-            self.start_notice(&mut sessions, turn.inbound(), None);
+        let routes = Arc::clone(&self.active.load().routes);
+        let mut paired = self
+            .runner
+            .offers()
+            .map_or_else(BTreeMap::new, |store| store.paired_jobs());
+        paired.retain(|_, wake| !cut.delivered.contains(wake) && !cut.wakes.contains(wake));
+        let mut reports = self.runner.jobs.recover(routes, paired).await;
+        let mut matching = |anchor: &wake::Anchor| {
+            let index = reports.iter().position(|notice| {
+                notice.owed == wake::Owed::Turn
+                    && notice
+                        .report
+                        .anchor()
+                        .is_some_and(|job| anchor.same_thread(job))
+            })?;
+            Some(reports.remove(index))
+        };
+        for mut turn in cut.going_on {
+            let ticket = matching(turn.anchor())
+                .and_then(wake::JobNotice::into_note)
+                .map(|(note, ticket)| {
+                    turn.include_jobs(note);
+                    ticket
+                });
+            self.start_notice(&mut sessions, turn.inbound(), ticket);
         }
         if let Some(replay) = self.replay.take() {
             for delivery in replay.wakes {
+                let fired = &delivery.fired;
+                let id = fired.id();
+                if fired.owes_turn() && cut.delivered.contains(&id) {
+                    record_wake(move || {
+                        delivery
+                            .ticket
+                            .settle(wake::DeliveryDisposition::Handled)
+                            .map(drop)
+                    })
+                    .await;
+                    continue;
+                }
+                if fired.owes_turn()
+                    && cut.wakes.contains(&id)
+                    && let Some(store) = self.runner.offers().cloned()
+                {
+                    let jobs = matching(fired.anchor()).map(|notice| notice.ticket);
+                    record_wake(move || store.pair_cut_wake(id, jobs)).await;
+                }
                 self.start_wake(&mut sessions, delivery);
             }
             for notice in replay.jobs {
@@ -758,6 +800,9 @@ impl Gateway {
             }
         }
 
+        for notice in reports {
+            self.start_job_notice(&mut sessions, notice);
+        }
         loop {
             tokio::select! {
                 biased;
@@ -1991,6 +2036,18 @@ impl Gateway {
             sessions.spawn(async move {
                 drop(offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await);
             });
+        }
+    }
+}
+
+async fn record_wake(work: impl FnOnce() -> Result<(), StoreFailed> + Send + 'static) {
+    match offload(work).await {
+        Ok(Ok(())) => {}
+        Ok(Err(StoreFailed)) => {
+            dekopon_core::warn_event!(event: "gateway_wake_record_failed", class: "store-failed")
+        }
+        Err(error) => {
+            dekopon_core::warn_event!(event: "gateway_wake_record_failed", class: dekopon_core::TaskOutcome::from(error).category())
         }
     }
 }

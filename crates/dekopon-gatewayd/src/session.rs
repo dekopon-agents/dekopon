@@ -54,7 +54,7 @@ use crate::{
         Window,
     },
     gateway::quiet::Activity,
-    jobs::{JobContext, TurnQuestions},
+    jobs::{JobContext, JobFile, TurnQuestions},
     journal::{self, Journal},
     left_work::{TurnWork, WorkScope},
     memory::{
@@ -1915,7 +1915,23 @@ impl SessionGate {
     }
 }
 
+fn job_reports<'a>(
+    receipts: &'a Dispositions,
+    cut_wake: Option<&'a crate::wake::store::CutWake>,
+) -> impl Iterator<Item = &'a crate::wake::DeliveryTicket> {
+    receipts
+        .deliveries
+        .iter()
+        .chain(
+            cut_wake
+                .and_then(|wake| wake.jobs.as_ref())
+                .map(|(_, ticket)| ticket),
+        )
+        .filter(|ticket| ticket.reports_jobs())
+}
+
 struct TurnStart<'a> {
+    cut_wake: Option<&'a crate::wake::store::CutWake>,
     receipts: &'a mut Dispositions,
     timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
@@ -3181,6 +3197,12 @@ struct Admitting {
 
 // The store keeps a fired wake pending, so the next start gives it a whole turn instead of one the stop can cut.
 fn withholds(runner: &SessionRunner, message: &InboundMessage) -> bool {
+    if let MessageId::Job { id, .. } = message.message_id {
+        return runner
+            .offers()
+            .is_some_and(|store| store.stopping().is_cancelled())
+            && runner.jobs.file_for(id).is_some();
+    }
     let Some(id) = message.message_id.wake_id() else {
         return false;
     };
@@ -3363,6 +3385,10 @@ async fn run_admitted(
     );
     let arriving = std::mem::take(&mut message.assets);
     let timing = crate::progress::TurnTiming::start(admission.admitted_at, message.arrival);
+    let cut_wake = message
+        .message_id
+        .wake_id()
+        .and_then(|id| runner.offers()?.cut_wake(id));
     let Ended {
         outcome,
         failure,
@@ -3376,6 +3402,7 @@ async fn run_admitted(
         &mut message,
         driver,
         TurnStart {
+            cut_wake: cut_wake.as_ref(),
             receipts: &mut receipts,
             cancellation,
             timing,
@@ -3406,18 +3433,32 @@ async fn run_admitted(
     if !outcome.is_answer() {
         questions.tell_unanswered();
     }
-    if let MessageId::Job { id, .. } = &message.message_id {
-        match delivery {
-            DeliveryDisposition::Rejected
-            | DeliveryDisposition::Unposted(_)
-            | DeliveryDisposition::OverBudget { .. } => {
+    let delivery = if delivery == DeliveryDisposition::Handled
+        && deferred.record.is_none()
+        && !turn.began()
+        && job_reports(&receipts, cut_wake.as_ref()).next().is_some()
+    {
+        DeliveryDisposition::Rejected
+    } else {
+        delivery
+    };
+    if let Some(wake) = cut_wake {
+        wake.settle(&delivery).await;
+    }
+    let handled = match delivery {
+        DeliveryDisposition::Handled => true,
+        DeliveryDisposition::Unposted(_) if message.message_id.wake_id().is_some() => true,
+        DeliveryDisposition::Unposted(_)
+        | DeliveryDisposition::Unread
+        | DeliveryDisposition::OverBudget { .. }
+        | DeliveryDisposition::Rejected => {
+            if let MessageId::Job { id, .. } = &message.message_id {
                 runner.jobs.report_refused(*id);
             }
-            DeliveryDisposition::Handled
-            | DeliveryDisposition::Orphaned
-            | DeliveryDisposition::Refused => {}
+            false
         }
-    }
+        DeliveryDisposition::Orphaned | DeliveryDisposition::Refused => false,
+    };
     for removal in receipts.settle(delivery).await {
         if answer(driver, &message, &removal).await {
             reply_delivered(outcome);
@@ -3445,8 +3486,14 @@ async fn run_admitted(
         span.record("error.type", span_failure.or(failure));
     }
     receipts.finish(outcome);
-    crate::memory::generation::drain(runner, deferred).await;
-    running::in_file(move || turn.close()).await;
+    let saved = crate::memory::generation::drain(runner, deferred).await;
+    running::in_file(move || {
+        if saved && handled {
+            turn.saved();
+        }
+        turn.close();
+    })
+    .await;
     if let Some(table) = &runner.follow {
         for (line, why) in runner.gate.decide(&admission.lease.key, table) {
             if let Some(permit) = refuse_input(&runner.gate, &line, why) {
@@ -3573,26 +3620,46 @@ struct JoinedEnding {
     ticket: crate::wake::DeliveryTicket,
 }
 
-// Until a model has answered, the budget can still refuse this turn and every job's ending in it.
-enum Endings {
-    Unread(Vec<JoinedEnding>),
-    Read,
+#[derive(Default)]
+enum OpeningJobs {
+    #[default]
+    None,
+    Alone(Vec<Arc<JobFile>>),
+    Paired(Vec<Arc<JobFile>>),
 }
 
-impl Endings {
-    fn read(&mut self) -> Vec<JoinedEnding> {
-        match std::mem::replace(self, Self::Read) {
-            Self::Unread(joined) => joined,
-            Self::Read => Vec::new(),
+impl OpeningJobs {
+    fn files(&self) -> &[Arc<JobFile>] {
+        match self {
+            Self::None => &[],
+            Self::Alone(files) | Self::Paired(files) => files,
+        }
+    }
+
+    fn alone(&self) -> bool {
+        match self {
+            Self::Alone(_) => true,
+            Self::None | Self::Paired(_) => false,
         }
     }
 }
 
-fn settle_read(joined: impl IntoIterator<Item = JoinedEnding>) {
-    for ending in joined {
-        if let Err(crate::store::StoreFailed) = ending.ticket.settle(DeliveryDisposition::Handled) {
-            dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
-        }
+#[derive(Default)]
+struct Endings {
+    opening: OpeningJobs,
+    joined: Vec<JoinedEnding>,
+}
+
+impl Endings {
+    fn files(&self) -> impl Iterator<Item = &Arc<JobFile>> {
+        self.opening
+            .files()
+            .iter()
+            .chain(self.joined.iter().flat_map(|job| job.ticket.files()))
+    }
+
+    fn repeats_failure(&self) -> bool {
+        self.opening.alone() && self.files().all(|file| file.failure_posted())
     }
 }
 
@@ -3617,7 +3684,6 @@ struct SessionSteers {
     received_at: tokio::time::Instant,
     inventory: Arc<Mutex<asset::InventoryUsage>>,
     raw_texts: Mutex<Vec<TakenSteer>>,
-    endings: Mutex<Endings>,
     previews: Mutex<slack_history::Previews>,
     room_posts: Mutex<slack_history::Posts>,
     questions: Arc<TurnQuestions>,
@@ -3643,8 +3709,16 @@ impl SessionSteers {
 
 impl ModelUsageObserver for SessionSteers {
     fn observe(&self, _usage: Option<dekopon_model_token_governor::ModelUsage>) {
-        let joined = self.endings.lock().read();
-        settle_read(joined);
+        let Endings { opening, joined } = std::mem::take(&mut *self.turn.endings.lock());
+        self.turn.told_jobs(opening.files());
+        for ending in joined {
+            self.turn.told_jobs(ending.ticket.files());
+            if let Err(crate::store::StoreFailed) =
+                ending.ticket.settle(DeliveryDisposition::Handled)
+            {
+                dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
+            }
+        }
     }
 }
 
@@ -3777,14 +3851,7 @@ impl SessionSteers {
                             reply: notice.reply.clone(),
                             ticket,
                         });
-                        let read = match &mut *self.endings.lock() {
-                            Endings::Unread(joined) => {
-                                joined.extend(ended);
-                                None
-                            }
-                            Endings::Read => Some(ended),
-                        };
-                        settle_read(read.into_iter().flatten());
+                        self.turn.endings.lock().joined.extend(ended);
                     }
                     self.tracking.absorb(notice.tracking);
                     self.raw_texts.lock().push(TakenSteer::Notice);
@@ -4037,9 +4104,14 @@ async fn session(
         let note = resumed.note(told);
         message.replace_words(note);
     } else if let Some(id) = message.message_id.wake_id()
-        && runner.running.take_cut_wake(id)
-        && let Some(words) = crate::wake::due_again(id, &message.text)
+        && let Some(wake) = start.cut_wake
     {
+        let mut words = crate::wake::due_again(id, &message.text)
+            .unwrap_or_else(|| std::mem::take(&mut message.text));
+        if let Some((note, _)) = &wake.jobs {
+            words.push('\n');
+            words.push_str(note);
+        }
         message.replace_words(words);
     }
     let cancellation = start.cancellation.clone();
@@ -4084,6 +4156,7 @@ async fn session_turn(
     message: &InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     TurnStart {
+        cut_wake,
         receipts,
         timing,
         cancellation,
@@ -4200,6 +4273,7 @@ async fn session_turn(
     } else {
         None
     };
+    let reporting_jobs = job_reports(receipts, cut_wake).next().is_some();
     let leg = match connect(runner, route, message).await {
         Ok(leg) => leg,
         Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::SessionRefused(
@@ -4222,7 +4296,11 @@ async fn session_turn(
                 .message_id
                 .wake_origin()
                 .is_some_and(crate::wake::WakeOrigin::repeats);
-            let quiet = lost_access && (repeats || message.trigger_instructions.is_some());
+            let quiet = if lost_access {
+                repeats || message.trigger_instructions.is_some()
+            } else {
+                reporting_jobs
+            };
             let reply = match refusal {
                 SessionRefusal::UnmappedSubject => {
                     tracing::info!(
@@ -4322,7 +4400,11 @@ async fn session_turn(
                 reason = "attestation-refused",
                 "gateway.session.rejected"
             );
-            if !is_follow && !is_space_wake && answer(driver, message, UNAUTHORIZED_REPLY).await {
+            if !reporting_jobs
+                && !is_follow
+                && !is_space_wake
+                && answer(driver, message, UNAUTHORIZED_REPLY).await
+            {
                 reply_delivered(MessageOutcome::Unauthorized);
             }
             return MessageOutcome::Unauthorized.into();
@@ -4361,6 +4443,8 @@ async fn session_turn(
         let threads = runner.shell_threads.clone();
         let delivery = if leg.granted().is_empty() {
             DeliveryDisposition::Refused
+        } else if reporting_jobs {
+            DeliveryDisposition::Unread
         } else {
             DeliveryDisposition::Handled
         };
@@ -4442,7 +4526,10 @@ async fn session_turn(
     // about.
     if shared_room && leg.participant().is_none() {
         slack_history::record_refusal(runner, route, &key, message, None).await;
-        return MessageOutcome::Unauthorized.into();
+        return Ended {
+            delivery: DeliveryDisposition::Refused,
+            ..MessageOutcome::Unauthorized.into()
+        };
     }
     if granted.is_empty() {
         if shared_room {
@@ -4473,7 +4560,10 @@ async fn session_turn(
         if !is_follow && !is_space_wake && answer(driver, message, UNAUTHORIZED_REPLY).await {
             reply_delivered(MessageOutcome::Unauthorized);
         }
-        return MessageOutcome::Unauthorized.into();
+        return Ended {
+            delivery: DeliveryDisposition::Refused,
+            ..MessageOutcome::Unauthorized.into()
+        };
     }
     match message.message_id.owed() {
         Some(Owed::Post(text)) => {
@@ -4606,12 +4696,12 @@ async fn session_turn(
                     if let Some((incoming, authored)) = &mut room_message
                         && recalled.contains_message(incoming)
                     {
-                        // Slack repeats a post it already sent; the store offers a wake again only while its turn is owed.
-                        let Some(ran_again) = &ran_again else {
+                        if let Some(ran_again) = &ran_again {
+                            *authored = ran_again;
+                        } else if !matches!(message.message_id, MessageId::Job { .. }) {
                             tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
                             return MessageOutcome::Declined.into();
-                        };
-                        *authored = ran_again;
+                        }
                     }
                     recalled_notice = recalled.next_notice;
                     recalled_journal = recalled.snapshot;
@@ -5030,6 +5120,22 @@ async fn session_turn(
         }
     }
     earlier.extend(asker_join);
+    if reporting_jobs {
+        let files = job_reports(receipts, cut_wake)
+            .flat_map(|ticket| ticket.files().iter().cloned())
+            .collect();
+        turn.endings.lock().opening = match message.message_id {
+            MessageId::Job { .. } => OpeningJobs::Alone(files),
+            MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
+            | MessageId::Github(_)
+            | MessageId::Follow(..)
+            | MessageId::Untagged(_)
+            | MessageId::Wake { .. }
+            | MessageId::Subagent { .. }
+            | MessageId::Resumed(_) => OpeningJobs::Paired(files),
+        };
+    }
     let steers = Arc::new(SessionSteers {
         listening,
         turn: Arc::clone(&turn),
@@ -5055,7 +5161,6 @@ async fn session_turn(
         mail,
         received_at: message.received_at,
         raw_texts: Mutex::new("session.raw_texts", Vec::new()),
-        endings: Mutex::new("session.endings", Endings::Unread(Vec::new())),
         opening: message.message_id.native_id().map(str::to_owned),
         previews: Mutex::new("session.previews", opening_previews),
         room_posts: Mutex::new("session.room_posts", room_posts),
@@ -5296,10 +5401,13 @@ async fn session_turn(
                 runner.broker.clone(),
                 route.job_limits(),
             )
-            .with_history(crate::jobs::History {
-                key: key.clone(),
-                access: assets.access().clone(),
-            })
+            .with_history(
+                crate::jobs::History {
+                    key: key.clone(),
+                    access: assets.access().clone(),
+                },
+                Arc::clone(&turn),
+            )
             .within(read_only_run.as_ref())
             .with_invitation(invitation.clone())
             .with_assets(Arc::clone(&assets), thread_asset_import.clone())
@@ -5439,6 +5547,7 @@ async fn session_turn(
     let participant_worker = participants::Worker::start(
         participant_requests,
         participants::Inputs {
+            turn: Arc::clone(&turn),
             broker: runner.broker.clone(),
             route: route.clone(),
             gate: runner.gate.clone(),
@@ -6067,7 +6176,7 @@ async fn session_turn(
                             participant: participant.as_ref(),
                             posts: steers.posts(),
                             deferred,
-                            delivery: unposted_reminder(&progress),
+                            delivery: stop_delivery(runner, &turn, by, &progress),
                         },
                     )
                     .await;
@@ -6157,11 +6266,6 @@ async fn session_turn(
         }
         Ok(_) | Err(_) => None,
     };
-    let mut joined = steers.endings.lock().read();
-    if refused.is_none() && !joined.is_empty() {
-        let read = std::mem::take(&mut joined);
-        drop(offload(move || settle_read(read)).await);
-    }
     if !cancelled && let Some(chain) = &route.failover {
         match &outcome {
             Ok(_) if step != 0 => chain.remember(journal_key.journal_stem(), step),
@@ -6310,8 +6414,13 @@ async fn session_turn(
         }
     };
 
+    let resumed_with_input =
+        message.message_id.resumed().is_some() && !steers.raw_texts.lock().is_empty();
     if let Some(by) = stopped_by {
-        commit_turn(&mut deferred, captured, stop_reply.as_deref());
+        let delivery = stop_delivery(runner, &turn, by, &progress);
+        if delivery != DeliveryDisposition::Unread || resumed_with_input {
+            commit_turn(&mut deferred, captured, stop_reply.as_deref());
+        }
         return stopped(
             runner,
             route,
@@ -6323,7 +6432,7 @@ async fn session_turn(
                 participant: participant.as_ref(),
                 posts: steers.posts(),
                 deferred,
-                delivery: unposted_reminder(&progress),
+                delivery,
             },
         )
         .await;
@@ -6353,10 +6462,14 @@ async fn session_turn(
         };
     }
 
+    let endings = std::mem::take(&mut *turn.endings.lock());
+    let repeated_failure = refused.is_none() && endings.repeats_failure();
     let postponed = match (receipts.deliveries.first(), &refused) {
         (Some(ticket), Some(refused)) => postponed(ticket, refused).await,
         (None, _) | (_, None) => None,
     };
+    let terminal_refusal = endings.opening.alone() && matches!(postponed, Some(Postponed::Ends(_)));
+    let unread = !endings.opening.files().is_empty() && !terminal_refusal;
     let text_answer = images.is_empty() && outcome.is_ok();
     let (terminal, completed_outcome, failure) = match &outcome {
         Ok(outcome) => {
@@ -6505,6 +6618,13 @@ async fn session_turn(
                 provider.error_type = upstream.error_type
             );
             let terminal = match error {
+                SessionError::Model(_)
+                | SessionError::Prompt(_)
+                | SessionError::ModelCredential(_)
+                    if repeated_failure =>
+                {
+                    Terminal::Silent
+                }
                 SessionError::Model(InferenceError::OverBudget(_)) => {
                     Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY)))
                 }
@@ -6570,10 +6690,9 @@ async fn session_turn(
             (terminal, MessageOutcome::Failed, Some(error.category()))
         }
     };
-    // Nothing is recorded: a room skips a message its journal holds, and that would drop the late turn.
     if let Some(Postponed::Waits { until, line }) = postponed {
         let posted = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
-        settle_refused(runner, driver, joined, refused.as_ref()).await;
+        settle_refused(runner, driver, endings.joined, refused.as_ref()).await;
         if posted.accepted() {
             reply_delivered(completed_outcome);
         }
@@ -6582,6 +6701,9 @@ async fn session_turn(
         } else {
             (WaitLine::Owed, MessageOutcome::ReplyFailed)
         };
+        if resumed_with_input {
+            commit_turn(&mut deferred, captured, None);
+        }
         return Ended {
             span_failure: posted.failure(),
             deferred,
@@ -6647,9 +6769,24 @@ async fn session_turn(
     {
         let (file, delivered) = (Arc::clone(&turn), delivery.accepted());
         let said = progress.accepted_text();
-        running::in_file(move || file.over(delivered, said)).await;
+        let missed: Vec<_> = if delivered && refused.is_none() {
+            endings.files().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let opening = endings.opening;
+        running::in_file(move || {
+            if delivered && terminal_refusal {
+                file.told_jobs(opening.files());
+            }
+            for job in missed {
+                job.mark_failure_posted();
+            }
+            file.over(delivered, said);
+        })
+        .await;
     }
-    settle_refused(runner, driver, joined, refused.as_ref()).await;
+    settle_refused(runner, driver, endings.joined, refused.as_ref()).await;
     // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
     let notice = match &delivery {
         Delivery::Undelivered { answer, .. } => match asked {
@@ -6756,7 +6893,11 @@ async fn session_turn(
         ) => AssetDeliveryDisposition::Failed,
         (Err(_), _) => AssetDeliveryDisposition::Abandoned,
     });
-    let disposition = if delivered {
+    let disposition = if unread && (delivered || repeated_failure) {
+        DeliveryDisposition::Unread
+    } else if unread {
+        DeliveryDisposition::Rejected
+    } else if delivered {
         DeliveryDisposition::Handled
     } else {
         match reminder {
@@ -6770,7 +6911,9 @@ async fn session_turn(
         }
     };
     // Every offer of a wake that reached neither its model nor its chat would add the note again.
-    if !shared_room || disposition != DeliveryDisposition::Rejected {
+    if (!unread && (!shared_room || disposition != DeliveryDisposition::Rejected))
+        || resumed_with_input
+    {
         commit_turn(&mut deferred, captured, answer);
     }
     slack_history::keep_reply(
@@ -7086,8 +7229,9 @@ async fn settle_refused(
     joined: Vec<JoinedEnding>,
     refused: Option<&Refused<'_>>,
 ) {
-    let Some(refused) = refused else { return };
     for JoinedEnding { id, reply, ticket } in joined {
+        runner.jobs.report_refused(id);
+        let Some(refused) = refused else { continue };
         let delivery = match postponed(&ticket, refused).await {
             Some(Postponed::Waits { until, line }) => {
                 let said = match &line {
@@ -7102,11 +7246,32 @@ async fn settle_refused(
             // The whole turn was too big; alone, this ending may fit.
             Some(Postponed::Ends(_)) | None => DeliveryDisposition::Rejected,
         };
-        runner.jobs.report_refused(id);
         if let Ok(Err(crate::store::StoreFailed)) = offload(move || ticket.settle(delivery)).await {
             dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
         }
     }
+}
+
+fn stop_delivery(
+    runner: &SessionRunner,
+    turn: &TurnFile,
+    by: CancelSource,
+    progress: &ProgressPolicy,
+) -> DeliveryDisposition {
+    if let CancelSource::Budget { .. } = by {
+        let Endings { opening, joined } = std::mem::take(&mut *turn.endings.lock());
+        for job in joined {
+            runner.jobs.report_refused(job.id);
+        }
+        if !opening.files().is_empty() {
+            return if opening.alone() || progress.shown_answer().is_some() {
+                DeliveryDisposition::Unread
+            } else {
+                DeliveryDisposition::Rejected
+            };
+        }
+    }
+    unposted_reminder(progress)
 }
 
 fn unposted_reminder(progress: &ProgressPolicy) -> DeliveryDisposition {
@@ -7144,8 +7309,8 @@ async fn stopped(
         progress.accepted_text().as_deref(),
     )
     .await;
-    crate::memory::generation::drain(runner, deferred).await;
     Ended {
+        deferred,
         stopped_by: Some(by),
         delivery,
         ..MessageOutcome::Cancelled.into()

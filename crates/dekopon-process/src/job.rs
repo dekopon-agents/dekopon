@@ -59,6 +59,7 @@ pub enum JobOutcome {
     Cancelled,
     Deadline,
     Killed,
+    Interrupted,
 }
 
 impl JobOutcome {
@@ -70,6 +71,7 @@ impl JobOutcome {
             Self::Cancelled => "cancelled",
             Self::Deadline => "deadline",
             Self::Killed => "killed",
+            Self::Interrupted => "interrupted",
         }
     }
 }

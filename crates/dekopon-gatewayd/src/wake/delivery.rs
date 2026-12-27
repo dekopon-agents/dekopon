@@ -119,6 +119,7 @@ pub(crate) struct DeliveryTicket {
     conversation: ConversationKey,
     delivered: Delivered,
     store: Option<Arc<WakeStore>>,
+    pub(super) files: Vec<Arc<crate::jobs::JobFile>>,
 }
 
 impl std::fmt::Debug for DeliveryTicket {
@@ -143,6 +144,16 @@ pub(crate) struct JobNotice {
     pub(crate) due: CameDue,
     pub(crate) owed: Owed,
     pub(crate) ticket: DeliveryTicket,
+}
+
+impl JobNotice {
+    pub(crate) fn into_note(self) -> Option<(String, DeliveryTicket)> {
+        let late = super::late_note(Some(self.due), SystemTime::now());
+        match self.report {
+            JobReport::Finished(job) => Some((job.message(&late).text, self.ticket)),
+            JobReport::Restored(_) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -192,17 +203,10 @@ impl JobReport {
         }
     }
 
-    pub(super) fn row(&self) -> JobRow {
+    pub(super) fn files(&self) -> &[Arc<crate::jobs::JobFile>] {
         match self {
-            Self::Restored(job) => job.row.clone(),
-            Self::Finished(job) => job.row(),
-        }
-    }
-
-    pub(super) fn durable(&self) -> bool {
-        match self {
-            Self::Restored(_) => true,
-            Self::Finished(job) => job.durable(),
+            Self::Restored(_) => &[],
+            Self::Finished(job) => job.files(),
         }
     }
 
@@ -215,6 +219,7 @@ impl JobReport {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DeliveryDisposition {
     Handled,
+    Unread,
     Orphaned,
     Refused,
     Rejected,
@@ -294,7 +299,20 @@ impl DeliveryTicket {
             conversation,
             delivered,
             store,
+            files: Vec::new(),
         }
+    }
+
+    pub(crate) fn reports_jobs(&self) -> bool {
+        !self.files.is_empty()
+    }
+
+    pub(crate) fn files(&self) -> &[Arc<crate::jobs::JobFile>] {
+        &self.files
+    }
+
+    pub(crate) fn park(mut self) {
+        self.store = None;
     }
 
     pub(super) fn settled(mut self) -> (ConversationKey, Delivered) {

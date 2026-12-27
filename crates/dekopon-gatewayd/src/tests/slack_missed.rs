@@ -341,6 +341,10 @@ impl FakeSlack {
             Some(reply) => reply,
             None => {
                 self.unparked("model", "").await;
+                if let Some(Refusal::Once(error)) = self.chats.lock().refused.remove(&("model", ""))
+                {
+                    return answered(401, &json!({"error": {"message": error}}));
+                }
                 answer(&format!("answer {turn}"))
             }
         };
@@ -1458,6 +1462,179 @@ async fn a_live_message_waits_thirty_seconds_for_a_stuck_look_then_opens_the_cha
 }
 
 #[tokio::test]
+async fn queued_tags_survive_restart_in_an_old_channel_thread() {
+    queued_tags_in_an_old_thread(CHANNEL, Delivery::InOrder).await;
+}
+
+#[tokio::test]
+async fn queued_tags_survive_restart_under_a_root_outside_direct_history() {
+    queued_tags_in_an_old_thread(DIRECT, Delivery::InOrder).await;
+}
+
+#[tokio::test]
+async fn restart_does_not_revive_a_tag_cancelled_by_its_sender() {
+    queued_tags_in_an_old_thread(CHANNEL, Delivery::StopSecond).await;
+}
+
+#[tokio::test]
+async fn restart_recovers_an_earlier_tag_delivered_after_reconnect() {
+    for channel in [CHANNEL, DIRECT] {
+        queued_tags_in_an_old_thread(channel, Delivery::Reversed).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    InOrder,
+    Reversed,
+    StopSecond,
+}
+
+async fn queued_tags_in_an_old_thread(channel: &str, delivery: Delivery) {
+    let mut world = World::new().await;
+    world.config["sessions"]["maxConcurrent"] = json!(1);
+    let first = world.start().await;
+    let idle = said_at(channel, None, ASKER, INVITE, &ago(90_001));
+    let old = said_at(
+        channel,
+        None,
+        ASKER,
+        "<@U0BOTBOT> yesterday's request",
+        &ago(90_000),
+    );
+    for (count, root) in [(1, &idle), (2, &old)] {
+        world.post(root);
+        world.deliver(root);
+        world.answers(count).await;
+    }
+
+    world.see(|chats| chats.parked.insert(("model", "")));
+    let working = said(PRIVATE, None, ASKER, "<@U0BOTBOT> hold the only place");
+    world.post(&working);
+    world.deliver(&working);
+    world
+        .until("the only place is taken", |world| world.asked().len() == 3)
+        .await;
+    let question =
+        |user, text, seconds| said_at(channel, Some(ts(&old)), user, text, &ago(seconds));
+    let earlier = question(ASKER, "<@U0BOTBOT> first question", 2);
+    let sender = if delivery == Delivery::StopSecond {
+        COLLEAGUE
+    } else {
+        ASKER
+    };
+    let later = question(sender, "<@U0BOTBOT> second question", 1);
+    let queue = async |tag: &Value, count| {
+        world.post(tag);
+        world.deliver(tag);
+        world.acknowledged(tag).await;
+        world
+            .until("the tag waits for a place", |world| {
+                world
+                    .logs
+                    .events_where(
+                        "dekopon_gatewayd::audit",
+                        &[("audit.event", "gateway.admission"), ("outcome", "queued")],
+                    )
+                    .len()
+                    == count
+            })
+            .await;
+    };
+    match delivery {
+        Delivery::InOrder | Delivery::StopSecond => {
+            queue(&earlier, 1).await;
+            queue(&later, 2).await;
+        }
+        Delivery::Reversed => {
+            queue(&later, 1).await;
+            world.lose_connection(Loss::Refreshed, &[]).await;
+            world.caught_up(2).await;
+            queue(&earlier, 2).await;
+        }
+    }
+    if delivery == Delivery::StopSecond {
+        let stop = json!({"type": "agent_session_stopped", "channel": channel,
+            "thread_ts": ts(&old), "user": COLLEAGUE, "ts": ago(0), "text": ""});
+        world.deliver(&stop);
+        world.acknowledged(&stop).await;
+        world.answers(3).await;
+        assert_eq!(
+            world.see(|chats| chats.posts[2]["text"].clone()),
+            crate::session::STOPPED_REPLY
+        );
+    }
+    first.stop().await;
+    assert_eq!(world.asked().len(), 3);
+    let saved = || {
+        durable_store(world.directory.path())
+            .read_meta::<Value>("slack-marks/fixture-slack")
+            .unwrap()
+            .unwrap()
+    };
+    let before = saved();
+    assert!(!before.to_string().contains("question"));
+    assert_eq!(
+        before["chats"][channel]["threads"].get(ts(&idle)).is_some(),
+        delivery != Delivery::Reversed
+    );
+    let posts = world.see(|chats| {
+        chats.calls.clear();
+        chats.parked.clear();
+        chats.posts.len()
+    });
+
+    let looks = world.events("gateway_slack_catchup");
+    let second = world.start().await;
+    world.caught_up(looks + 1).await;
+    world.see(|chats| {
+        let roots: Vec<_> = chats
+            .calls
+            .iter()
+            .filter(|(method, query)| {
+                method == "conversations.replies"
+                    && query["channel"] == channel
+                    && query.contains_key("oldest")
+            })
+            .map(|(_, query)| query["ts"].as_str())
+            .collect();
+        assert_eq!(roots, [ts(&old)]);
+    });
+    world.answers(posts + 2).await;
+    second.stop().await;
+    let after = saved();
+    let chat = &after["chats"][channel];
+    assert!(chat["threads"].get(ts(&idle)).is_none());
+    assert_eq!(chat["threads"][ts(&old)], ts(&later));
+    assert!(chat.get("slack_waiting").is_none());
+    let turns = world.turns_since(3);
+    assert_eq!(turns.len(), 2, "{turns:#?}");
+    let fresh = turns
+        .iter()
+        .find(|turn| turn.contains("Slack couldn't reach me until"))
+        .unwrap();
+    match delivery {
+        Delivery::InOrder | Delivery::Reversed => {
+            in_order(fresh, &["first question", "second question"]);
+            assert_eq!(fresh.matches("question").count(), 2);
+        }
+        Delivery::StopSecond => {
+            assert!(fresh.contains("first question"));
+            assert!(!turns.concat().contains("second question"), "{turns:#?}");
+        }
+    }
+    assert!(!turns.concat().contains("yesterday's request"));
+    world.see(|chats| {
+        assert!(
+            chats
+                .posts
+                .iter()
+                .all(|post| post["text"] != crate::session::RESTARTING_REPLY)
+        );
+    });
+}
+
+#[tokio::test]
 async fn the_first_tag_waiting_for_a_place_is_read_back_after_shutdown() {
     let mut world = World::new().await;
     world.config["sessions"]["maxConcurrent"] = json!(1);
@@ -2055,11 +2232,11 @@ async fn a_live_stop_leaves_the_notices_of_jobs_cut_by_a_restart(jobs: usize) {
     world.see(|chats| chats.parked.remove(&("apps.connections.open", "")));
     world.caught_up(2).await;
     world.see(|chats| chats.parked.clear());
-    world.answers(posts + 1 + jobs).await;
+    world.answers(posts + 2).await;
     let turns = world.turns_since(before);
-    assert_eq!(turns.len(), jobs, "{turns:#?}");
+    assert_eq!(turns.len(), 1, "{turns:#?}");
     for job in 1..=jobs {
-        let notice = format!("[gateway: job {job} was running when the gateway restarted");
+        let notice = format!("job {job}, cut after");
         assert!(
             turns.iter().any(|turn| turn.contains(&notice)),
             "{turns:#?}"

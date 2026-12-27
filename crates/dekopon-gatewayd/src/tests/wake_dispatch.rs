@@ -806,6 +806,7 @@ fn room_document(directory: &Path) -> Value {
     });
     input["routes"][0]["conversation"] =
         json!({"kind": ["directMessage", "channel", "groupDirectMessage"]});
+    input["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
     input["sessions"] = json!({
         "memory": {"path": directory.join("journal")},
         "assets": {"path": directory.join("assets")},
@@ -982,7 +983,10 @@ impl Room {
         runner.wakes = Some(Arc::clone(&store));
         runner.jobs = Arc::new(
             crate::jobs::Jobs::new(4, Arc::clone(&runner.thread_owner))
-                .with_durable(Some(Arc::clone(&durable)), store.reserved_job_ids())
+                .with_folder(
+                    crate::session::Folder::beside(&directory.path().join("state.sqlite")),
+                    store.reserved_job_ids(),
+                )
                 .with_ended_jobs(Arc::clone(&store)),
         );
         Self {
@@ -1109,11 +1113,25 @@ impl Room {
     }
 
     fn owed_jobs(&self) -> usize {
-        self.durable
-            .restore(SystemTime::now())
-            .unwrap()
-            .interrupted_jobs
-            .len()
+        assert!(
+            self.durable
+                .restore(SystemTime::now())
+                .unwrap()
+                .interrupted_jobs
+                .is_empty()
+        );
+        fs::read_dir(self.directory.path().join("running"))
+            .into_iter()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("job-")
+            })
+            .count()
     }
 }
 
@@ -1521,6 +1539,7 @@ async fn a_job_that_ends_while_the_gateway_is_full_is_announced_once_a_place_fre
     let broker = broker_back(directory.path(), Vec::new());
     let model = InterruptibleModel::new([answer("held"), answer("the build ended")]);
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&model)), (1, 16));
+    room.remembers();
     let serving = room.serve().await;
     serving.send(elsewhere("hold the only place")).await;
     model.wait_until_entered().await;
@@ -1533,7 +1552,7 @@ async fn a_job_that_ends_while_the_gateway_is_full_is_announced_once_a_place_fre
         .await;
     let (_, notice) = model.prompt(1).pop().unwrap();
     assert!(notice.contains("make build"), "{notice}");
-    assert_eq!(room.owed_jobs(), 0);
+    room.until(|| room.owed_jobs() == 0).await;
     serving.stop().await;
 }
 
@@ -1613,16 +1632,15 @@ async fn a_job_notice_still_waiting_at_shutdown_is_announced_after_the_restart()
     let models = ModelScript::new([answer("the build ended"), answer("twice")]);
     let broker = socket(directory.path());
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+    room.remembers();
     let serving = room.serve().await;
     room.posted_once_and_settled(&["the build ended"]).await;
     let (_, notice) = models.prompt(0).pop().unwrap();
     assert!(
-        notice.contains(
-            "[gateway: job 1 ended, but the gateway restarted before it could tell you; its output is gone]\nmake build"
-        ),
+        notice.contains("job 1, ended before that: `jobs --result 1`"),
         "{notice}"
     );
-    assert_eq!(room.owed_jobs(), 0);
+    room.until(|| room.owed_jobs() == 0).await;
     serving.stop().await;
 }
 
@@ -2116,6 +2134,7 @@ async fn a_script_that_waits_for_both_jobs_shows_each_result_once() {
         answer("both done"),
     ]);
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+    room.remembers();
     let serving = room.serve().await;
     serving.send(wakes::slack_message("run both")).await;
     room.posted_once_and_settled(&["both done"]).await;
@@ -2164,5 +2183,114 @@ async fn a_followed_turn_at_work_when_the_gateway_stops_posts_nothing() {
         finished(task).await;
         tokio::time::resume();
         assert!(driver.replies().is_empty(), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn a_job_report_waits_for_attestation_but_a_terminal_denial_retires_it() {
+    use dekopon_broker_protocol::{ERROR_UNAUTHENTICATED, SessionRefusal};
+    for (response, retry) in [
+        (
+            ResponseEnvelope::session_refused(&SessionRefusal::AgentDenied {
+                principal: "alice".parse().unwrap(),
+            }),
+            false,
+        ),
+        (
+            ResponseEnvelope::session_refused(&SessionRefusal::Other),
+            true,
+        ),
+        (
+            ResponseEnvelope::error(ERROR_UNAUTHENTICATED, "refused"),
+            true,
+        ),
+    ] {
+        let directory = temporary();
+        let broker = socket(directory.path());
+        let room = Room::new(
+            directory,
+            broker,
+            Arc::new(ModelScript::forbidden()),
+            (4, 16),
+        );
+        room.ends("make build");
+        let directory = room.into_directory();
+        let mut replies = vec![response];
+        replies.extend(listings(1, &["cli-probe.upper"]));
+        let (broker, _requests) = stub_broker(directory.path(), replies).await;
+        let models = ModelScript::new([answer("build read")]);
+        let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+        room.remembers();
+        let serving = room.serve().await;
+        room.until(|| !room.chat.posted().is_empty()).await;
+        room.until(|| room.owed_jobs() == 0).await;
+        assert_eq!(room.chat.posted().len(), 1);
+        assert_eq!(models.requests(), usize::from(retry));
+        if retry {
+            assert!(
+                models
+                    .prompt(0)
+                    .last()
+                    .unwrap()
+                    .1
+                    .contains("job 1, ended before that")
+            );
+            assert_eq!(room.chat.posted().last().unwrap(), "build read");
+        }
+        serving.stop().await;
+        assert_eq!(room.owed_jobs(), 0);
+    }
+}
+
+#[tokio::test]
+async fn waiting_for_one_recovered_job_withdraws_only_its_part_of_the_report() {
+    let directory = temporary();
+    let broker = socket(directory.path());
+    let room = Room::new(
+        directory,
+        broker,
+        Arc::new(ModelScript::forbidden()),
+        (4, 16),
+    );
+    let inbound = room.ends("make one");
+    room.ends("make two");
+    let directory = room.into_directory();
+    let broker = socket(directory.path());
+    let room = Room::new(
+        directory,
+        broker,
+        Arc::new(ModelScript::forbidden()),
+        (4, 16),
+    );
+    let config = resolved(room.directory.path(), &room.document).await;
+    let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
+    let reports = room
+        .runner
+        .jobs
+        .recover(Arc::new(routes), BTreeMap::new())
+        .await;
+    assert_eq!(reports.len(), 1);
+    drop(reports);
+    let owner = crate::jobs::JobOwner::of(&inbound);
+    for id in [1, 2] {
+        let waited = room
+            .runner
+            .jobs
+            .wait(&owner, &[dekopon_process::JobId::new(id)], &|| true);
+        assert!(waited[0].is_ok());
+        let mut due = room.store.take_due(SystemTime::now() + GRACE).unwrap().jobs;
+        if id == 1 {
+            assert_eq!(due.len(), 1);
+            let crate::wake::JobReport::Finished(job) = due.remove(0).report else {
+                panic!("expected a file-backed report");
+            };
+            let text = job.message("").text;
+            assert!(!text.contains("job 1,"), "{text}");
+            assert!(text.contains("job 2, ended before that"), "{text}");
+            assert!(text.contains("1 had ended"), "{text}");
+        } else {
+            assert!(due.is_empty());
+            assert!(room.store.next_at().is_none());
+        }
     }
 }

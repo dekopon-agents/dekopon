@@ -408,6 +408,7 @@ struct Connection {
 
 #[derive(Clone, Copy)]
 struct Host<'env> {
+    job: Option<&'env dyn crate::JobControl>,
     invoker: &'env dyn CapabilityInvoker,
     limits: Limits,
     tree: &'env TreeContext,
@@ -575,11 +576,31 @@ impl<'env> Host<'env> {
     }
 
     fn print(self, printed: Printed, output: &mut OutputBuffer) {
+        use crate::limits::JobPrint;
         match printed {
-            Printed::Bytes(stream, bytes) => output.write(stream, &bytes),
-            Printed::Omitted(stream, counts) => output.omitted(stream, counts),
+            Printed::Bytes(stream, bytes) => {
+                output.write(stream, &bytes);
+                if let Some(jobs) = self.job {
+                    jobs.printed(JobPrint::bytes(bytes));
+                }
+            }
+            Printed::Omitted(stream, counts) => {
+                output.omitted(stream, counts);
+                if counts.bytes != 0
+                    && let Some(jobs) = self.job
+                {
+                    jobs.printed(JobPrint::omitted(counts));
+                }
+            }
             Printed::Preview(id) => {
                 if let Some(result) = self.desk.result(id) {
+                    if let Some(jobs) = self.job {
+                        let text = match result.output.fit_for(Some(id), |_| true) {
+                            Ok((text, _)) => text,
+                            Err(error) => error.minimum,
+                        };
+                        jobs.printed(JobPrint::bytes(text.into_bytes()));
+                    }
                     output.push_preview(id, result);
                 }
             }
@@ -897,7 +918,7 @@ impl Script<'_> {
         stdin: Option<UnixStream>,
     ) -> (OutputBuffer, ExitCode) {
         let mut output = self.budget.output();
-        let (exit_code, _) = self.supervised(&mut output, |script, tree| {
+        let (exit_code, _) = self.supervised(&mut output, None, |script, tree| {
             let start = script.start(text, prev, tree);
             let connection = connect(&start, stdin.map(OwnedFd::from), tree)?;
             tree.process = Some(connection.link.clone());
@@ -913,7 +934,7 @@ impl Script<'_> {
         stdin: Option<UnixStream>,
     ) -> (OutputBuffer, ExitCode) {
         let mut output = self.budget.output();
-        let (exit_code, _) = self.supervised(&mut output, |script, tree| {
+        let (exit_code, _) = self.supervised(&mut output, None, |script, tree| {
             let start = script.start(text, None, tree);
             let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
             let link = linked(&ours)?;
@@ -942,6 +963,7 @@ impl Script<'_> {
     fn supervised(
         self,
         output: &mut OutputBuffer,
+        job: Option<&dyn crate::JobControl>,
         connect: impl FnOnce(&Self, &mut TreeContext) -> Result<Connection, ProcessError>,
     ) -> (ExitCode, Returned) {
         let (over, signal) = CancelSignal::pair();
@@ -955,6 +977,7 @@ impl Script<'_> {
         let mut replay = Replay::default();
         let mut returned = Returned::default();
         let host = Host {
+            job,
             invoker: self.invoker,
             limits: self.budget.limits,
             tree: &tree,
@@ -1099,7 +1122,7 @@ impl StartedSeed {
             budget: Budget::start_tree(limits, tree.clone()),
         };
         let (exit_code, Returned { assets, files }) =
-            script.supervised(&mut output, |script, tree| {
+            script.supervised(&mut output, invoker.job_control(), |script, tree| {
                 // Never its starter's process, which it outlives.
                 tree.process = Some(connection.link.clone());
                 let surface = Reply {

@@ -20,8 +20,7 @@ their jobs may only read because they run unattended. Storage needs a chat scope
 requires a mapped channel. Agent and instance storage are unavailable in mapped channels and their
 wakes, except as a named memory. What a turn reads there stays in the room's history.
 
-The broker rejects undeclared principals, groups, secrets and memories. The gateway owns the
-catalog, so a misspelled agent loads and matches nothing.
+The gateway owns the catalog. Misspelled agents match nothing.
 
 ## Subjects, attestation and principals
 
@@ -35,12 +34,21 @@ nothing. Every action requires both. A direct peer lacks `via` and fails Cedar's
 A channel subject may map to a principal of kind `space`. Then each decision in that channel must
 allow both the person and the space, and a wake created in the space runs as the space alone.
 
-## `agent.prompt`
+## Tool lists
 
-Driving an agent is its own statement: action `Dekopon::Action::"agent.prompt"` on resource
-`Dekopon::Agent::"<id>"`. The broker checks it on every attested request, so a sender the owner
-never allowed is refused before the gateway calls a model. Capabilities imply no session, and a
-session no capabilities.
+Grant `agent.prompt` separately. Lists add Cedar permits. In `team` and its threads,
+`[read]` replaces Alice's list. Bob keeps his. `[]` grants nothing.
+
+```yaml
+toolSets:
+  read:    {agents: [reviewer], actions: ["gh:read-only"], login: drn:secret:github/public}
+  comment: {agents: [reviewer], actions: [gh.issue.comment]}
+principals:
+  alice: {subjects: ["drn:slack:user:t0123abc:ualice"], use: [read, comment]}
+  bob:   {subjects: ["drn:slack:user:t0123abc:ubob"], use: [read]}
+rooms:
+  team: {transport: work, id: c0123abcd, use: {alice: [read]}}
+```
 
 ## Conversation attributes
 
@@ -185,7 +193,7 @@ it and the `secretMapPath` line. Delete `api-key` and revoke the key.
 
 ## `secret.use` and public DRNs
 
-The broker's own `secret.use` permit covers listed defaults alone.
+Listed defaults have a built-in permit.
 
 List one default per host. Once an agent lists a login, a host none binds is refused. Where none is
 needed, list a secret-map entry with `sink: none` and no `source`.

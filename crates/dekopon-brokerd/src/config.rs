@@ -22,7 +22,7 @@ use dekopon_broker_protocol::{
 use dekopon_concurrency::offload;
 use dekopon_core::{
     Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId, MemoryName,
-    PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, Subject,
+    PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, RoomName, Subject, ToolSetName,
     fragments::{self, FragmentError, MergeRules, Selection},
     projection::{Projection, ProjectionError},
     read_trusted_file,
@@ -37,6 +37,7 @@ use crate::{
     capabilities::ProviderCapabilities,
     decode_refusal::{self, DecodeRefusal},
     lock_watch::LoadedLock,
+    tools::{Room, ToolProblem, ToolSet},
 };
 use thiserror::Error;
 use url::{Position, Url};
@@ -77,6 +78,10 @@ pub struct BrokerdConfig {
     pub identities: Vec<PeerIdentity>,
     #[serde(default)]
     pub principals: BTreeMap<PrincipalId, PrincipalConfig>,
+    #[serde(default, deserialize_with = "strict_tools")]
+    pub(crate) tool_sets: BTreeMap<ToolSetName, ToolSet>,
+    #[serde(default, deserialize_with = "strict_tools")]
+    pub(crate) rooms: BTreeMap<RoomName, Room>,
     #[serde(default)]
     pub agents: BTreeMap<AgentId, AgentBindingConfig>,
     #[serde(default)]
@@ -341,6 +346,15 @@ pub struct PrincipalConfig {
     pub github_login: Option<dekopon_core::github::GithubLogin>,
     pub subjects: Vec<Subject>,
     pub groups: BTreeSet<GroupId>,
+    #[serde(rename = "use", deserialize_with = "strict_tools")]
+    pub(crate) tools: Vec<ToolSetName>,
+}
+
+// YAML can coerce null to an empty list, which would revoke every listed tool in a room.
+fn strict_tools<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    input: D,
+) -> Result<T, D::Error> {
+    serde_json::from_value(serde_json::Value::deserialize(input)?).map_err(serde::de::Error::custom)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -484,6 +498,8 @@ impl ConfigSnapshot {
             "strict",
             "identities",
             "principals",
+            "toolSets",
+            "rooms",
             "agents",
             "policiesPath",
             "capabilities",
@@ -505,6 +521,21 @@ impl ConfigSnapshot {
         )
     }
 
+    pub(crate) fn record_policies(&mut self, policies: &str, generated: &str) {
+        use sha2::{Digest as _, Sha256};
+        let policy_hash = Sha256::new()
+            .chain_update(policies)
+            .chain_update(generated)
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        self.0.insert(
+            "policies".to_owned(),
+            (Disposition::Swap, serde_yaml::Value::String(policy_hash)),
+        );
+    }
+
     pub(crate) async fn record_sources(
         &mut self,
         policies: &str,
@@ -515,14 +546,7 @@ impl ConfigSnapshot {
         use sha2::{Digest as _, Sha256};
         use tokio::io::AsyncReadExt as _;
 
-        let policy_hash = Sha256::digest(policies.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        self.0.insert(
-            "policies".to_owned(),
-            (Disposition::Swap, serde_yaml::Value::String(policy_hash)),
-        );
+        self.record_policies(policies, "");
         let mut digests = Vec::with_capacity(providers.len());
         for path in providers.iter().skip(locked_prefix) {
             let mut file =
@@ -752,6 +776,8 @@ pub struct ResolvedConfig {
     pub(crate) credential_files: CredentialFiles,
     pub policies_path: Option<PathBuf>,
     pub policies: String,
+    pub(crate) tool_sets: BTreeMap<ToolSetName, ToolSet>,
+    pub(crate) rooms: BTreeMap<RoomName, Room>,
     pub capabilities: BTreeMap<ProviderId, ProviderCapabilities>,
     pub memories: BTreeMap<MemoryName, MemoryConfig>,
     pub host_limits: BrokerHostLimits,
@@ -928,6 +954,8 @@ pub async fn load_in(
 const MERGE_RULES: MergeRules = MergeRules {
     merged_by_name: &[
         "principals",
+        "toolSets",
+        "rooms",
         "agents",
         "capabilities",
         "memories",
@@ -1672,6 +1700,8 @@ async fn resolve(
         strict: config.strict,
         identities: config.identities,
         principals: config.principals,
+        tool_sets: config.tool_sets,
+        rooms: config.rooms,
         agents: config.agents,
         credential_files: CredentialFiles::default(),
         policies_path,
@@ -1769,6 +1799,8 @@ fn managed_artifacts_absent(lock_path: &Path, store_path: &Path) -> Result<bool,
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("invalid tool lists: {}", dekopon_core::bounded_problems(.problems.iter().map(ToString::to_string)))]
+    Tools { problems: Vec<ToolProblem> },
     #[error(transparent)]
     Projection(#[from] ProjectionError),
     #[error("could not determine the current directory")]

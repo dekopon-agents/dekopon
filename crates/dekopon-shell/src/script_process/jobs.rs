@@ -409,6 +409,7 @@ mod tests {
         let stopped_calls = Mutex::new("shell.stopped_calls", Vec::new());
         let desk = Desk::new();
         let host = Host {
+            job: None,
             invoker: &NoCapabilities,
             limits,
             tree: &tree,
