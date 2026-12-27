@@ -1,21 +1,26 @@
+use std::cell::Cell;
+
 use crate::interp::telemetry::StageObservation;
 use dekopon_process::pipe::{PipeReader, ReadOutcome};
 
 use clap::{Arg, ArgAction, Command as ClapCommand};
 use hifijson::{
     IterLexer, Read, SliceLexer,
+    escape::Lex as _,
     num::{self, LexWrite},
-    token::Lex,
+    str::LexWrite as _,
+    token::{Expect, Lex},
     value::{Value, parse_bounded},
 };
 use jaq_core::{
     Compiler, Ctx, Exn, Vars, data,
     load::{
         self, Arena, File, Loader,
-        lex::{Lexer, StrPart, Tok, Token},
-        parse::{BinaryOp, Def, Term},
+        lex::StrPart,
+        parse::{BinaryOp, Def, Pattern, Term},
     },
-    native::{bome, run, unary, v},
+    native::{bome, run, v},
+    path::Part,
 };
 use jaq_json::{Num, Rc, Val};
 use serde::{
@@ -130,11 +135,18 @@ const MAX_DEPTH: usize = 128;
 fn documents(
     reader: &mut PipeReader<StageObservation>,
     mut budget: Budget,
+    position: &Cell<(usize, usize)>,
 ) -> impl Iterator<Item = Result<Val, CommandFailure>> {
     let mut chunk = Vec::new().into_iter();
     let bytes = std::iter::from_fn(move || {
         loop {
             if let Some(byte) = chunk.next() {
+                let (line, column) = position.get();
+                position.set(if byte == b'\n' {
+                    (line + 1, 0)
+                } else {
+                    (line, column + 1)
+                });
                 return Some(Ok(byte));
             }
             match reader.read(budget.tree()) {
@@ -167,11 +179,12 @@ fn documents(
         if let Some(limit) = lexer.error.take() {
             return Some(Err(CommandFailure::from(limit)));
         }
-        Some(
-            parsed?
-                .map(input_value)
-                .map_err(|error| CommandFailure::usage(format!("jq: invalid JSON input: {error}"))),
-        )
+        Some(parsed?.map(input_value).map_err(|error| {
+            let (line, column) = position.get();
+            CommandFailure::usage(format!(
+                "jq: invalid JSON input: {error} at line {line} column {column}"
+            ))
+        }))
     })
 }
 
@@ -194,12 +207,99 @@ fn input_value<N: Into<String>, S: Into<String>>(value: Value<N, S>) -> Val {
 fn written_number(text: String, parts: num::Parts) -> Val {
     if parts.is_int()
         && text != "-0"
-        && let Ok(integer) = text.parse::<i128>()
-        && (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&integer)
+        && let Some(integer) = Num::from_str_radix(&text, 10)
     {
-        return Val::Num(Num::from_integral(integer));
+        return Val::Num(integer);
     }
     Val::Num(Num::Dec(Rc::new(text)))
+}
+
+fn unpadded(text: &str) -> &str {
+    let digits = text.trim_start_matches('0');
+    if digits.starts_with(|c: char| c.is_ascii_digit()) {
+        digits
+    } else {
+        &text[(text.len() - digits.len()).saturating_sub(1)..]
+    }
+}
+
+fn text_number(lexer: &mut SliceLexer<'_>) -> Result<Val, num::Error> {
+    let sign = match lexer.peek_next() {
+        Some(b'+' | b'-') => lexer.take_next(),
+        _ => None,
+    };
+    let (digits, parts) = lexer
+        .num_string_with(num::Num::unsigned_digits())
+        .validated()?;
+    let digits = unpadded(digits);
+    let text = if sign == Some(b'-') {
+        format!("-{digits}")
+    } else {
+        digits.into()
+    };
+    Ok(written_number(text, parts))
+}
+
+fn next_token(lexer: &mut SliceLexer<'_>) -> Option<u8> {
+    while lexer.ws_peek() == Some(b'#') {
+        lexer.skip_until(|c| c == b'\n');
+    }
+    lexer.peek_next()
+}
+
+fn json_text(next: u8, lexer: &mut SliceLexer<'_>, depth: usize) -> Result<Val, hifijson::Error> {
+    let remaining = depth.checked_sub(1).ok_or(hifijson::Error::Depth)?;
+    match next {
+        b'[' => {
+            let mut array = Vec::new();
+            lexer.discarded().seq(b']', next_token, |next, lexer| {
+                array.push(json_text(next, lexer, remaining)?);
+                Ok::<_, hifijson::Error>(())
+            })?;
+            Ok(Val::Arr(Rc::new(array)))
+        }
+        b'{' => {
+            let mut object = jaq_json::Map::default();
+            lexer.discarded().seq(b'}', next_token, |next, lexer| {
+                let key = json_text(next, lexer, remaining)?;
+                lexer.expect(next_token, b':').ok_or(Expect::Colon)?;
+                let next = next_token(lexer).ok_or(Expect::Value)?;
+                object.insert(key, json_text(next, lexer, remaining)?);
+                Ok::<_, hifijson::Error>(())
+            })?;
+            Ok(Val::obj(object))
+        }
+        b'I' | b'+' if lexer.strip_prefix(b"Infinity") || lexer.strip_prefix(b"+Infinity") => {
+            Ok(Val::from(f64::INFINITY))
+        }
+        b'-' if lexer.strip_prefix(b"-Infinity") => Ok(Val::from(f64::NEG_INFINITY)),
+        b'N' if lexer.strip_prefix(b"NaN") => Ok(Val::from(f64::NAN)),
+        b'0'..=b'9' | b'+' | b'-' => Ok(text_number(lexer)?),
+        b'b' if lexer.strip_prefix(b"b\"") => {
+            let bytes = lexer.str_fold(
+                Vec::new(),
+                |part, bytes| {
+                    bytes.extend_from_slice(part);
+                    Ok::<_, hifijson::str::Error>(())
+                },
+                |lexer, bytes| {
+                    use hifijson::escape::Error;
+                    let escape = lexer.take_next().ok_or(Error::Eof)?;
+                    match escape {
+                        b'x' => bytes.push(lexer.hex()?),
+                        b'u' => return Err(Error::InvalidKind(escape).into()),
+                        c => bytes.extend_from_slice(
+                            lexer.escape(c)?.encode_utf8(&mut [0; 4]).as_bytes(),
+                        ),
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(Val::byte_str(bytes))
+        }
+        b'"' | b'n' | b't' | b'f' => parse_bounded(depth, next, lexer).map(input_value),
+        _ => Err(Expect::Value.into()),
+    }
 }
 
 fn fromjson<'a>(value: Val) -> jaq_core::ValXs<'a, Val> {
@@ -209,27 +309,14 @@ fn fromjson<'a>(value: Val) -> jaq_core::ValXs<'a, Val> {
     };
     let results = jaq_json::bytes_valrs(bytes, |text| {
         let mut lexer = SliceLexer::new(text);
-        let mut extended = None;
         Box::new(std::iter::from_fn(move || {
-            if extended.is_none() {
-                let next = lexer.ws_peek()?;
-                let rest = lexer.as_slice();
-                match parse_bounded(MAX_DEPTH, next, &mut lexer) {
-                    Ok(value) if !matches!(lexer.peek_next(), Some(b'0'..=b'9')) => {
-                        return Some(Ok(input_value(value)));
-                    }
-                    Err(hifijson::Error::Depth) => {
-                        return Some(Err(jaq_json::Error::str(hifijson::Error::Depth)));
-                    }
-                    // jaq also accepts comments, leading zeroes and byte strings.
-                    Ok(_) | Err(_) => extended = Some(jaq_json::read::parse_many(rest)),
-                }
-            }
-            extended.as_mut()?.next().map(|result| {
-                result.map_err(|error| {
-                    jaq_json::Error::str(format_args!("cannot parse as JSON: {error}"))
-                })
-            })
+            let next = next_token(&mut lexer)?;
+            Some(json_text(next, &mut lexer, MAX_DEPTH).map_err(|error| {
+                let offset = text.len() - lexer.as_slice().len();
+                jaq_json::Error::str(format_args!(
+                    "cannot parse {value} as JSON: byte offset {offset}: {error}"
+                ))
+            }))
         }))
     });
     Box::new(results.map(|result| result.map_err(Exn::from)))
@@ -242,12 +329,11 @@ fn tonumber(value: Val) -> jaq_json::ValR {
     let bytes = value.try_as_utf8_bytes_owned()?;
     let mut lexer = SliceLexer::new(&bytes);
     lexer.eat_whitespace();
-    let number = lexer.num_string_with(num::Num::signed_digits());
-    match number.validated() {
-        Ok((text, parts)) if lexer.ws_peek().is_none() => Ok(written_number(text.into(), parts)),
-        Ok(_) | Err(num::Error::ExpectedDigit) => Err(jaq_json::Error::str(
-            "tonumber expects one number, for example 1.10",
-        )),
+    match text_number(&mut lexer) {
+        Ok(number) if lexer.ws_peek().is_none() => Ok(number),
+        Ok(_) | Err(num::Error::ExpectedDigit) => Err(jaq_json::Error::str(format_args!(
+            "tonumber expects one number, for example 1.10, got {value}"
+        ))),
     }
 }
 
@@ -264,7 +350,8 @@ pub(crate) fn stream(
         null_input,
         slurp,
     } = opts;
-    let documents = documents(reader, budget.fork());
+    let position = Cell::new((1, 0));
+    let documents = documents(reader, budget.fork(), &position);
     let inputs: Box<dyn Iterator<Item = Result<Val, CommandFailure>>> = if null_input {
         Box::new(std::iter::once(Ok(Val::Null)))
     } else if slurp {
@@ -285,14 +372,10 @@ pub(crate) fn stream(
         )
         .chain([
             run(("fromjson", v(0), |(_, value)| fromjson(value))),
-            run((LITERAL, v(1), |cv| {
-                unary(cv, |_, value| {
-                    let Val::Num(n @ (Num::Int(_) | Num::BigInt(_))) = value else {
-                        return Err(jaq_json::Error::typ(value, "integer"));
-                    };
-                    Ok(Val::Num(Num::Dec(Rc::new(n.to_string()))))
-                })
+            run((NEGATIVE_ZERO, v(0), |_| {
+                bome(Ok(Val::Num(Num::Dec(Rc::new("-0".into())))))
             })),
+            run((CALCULATED, v(0), |(_, value)| bome(Ok(calculated(value))))),
             run(("tonumber", v(0), |(_, value)| bome(tonumber(value)))),
             run((SHORTEN, v(0), |(_, mut value)| {
                 shorten(&mut value);
@@ -301,11 +384,25 @@ pub(crate) fn stream(
         ]);
 
     let arena = Arena::default();
-    let load = |code| Loader::new(definitions()).load(&arena, File { code, path: () });
-    let formatted = format_literals(&filter);
-    let modules = load(&formatted)
-        // The filter as it was written fails the same way, and its error quotes what was written.
-        .or_else(|_rewritten| load(&filter))
+    let main = load::parse(&filter, |parser| parser.term()).map(|mut body| {
+        format_numbers(&mut body);
+        // Only the loader may call the entry point, or an undefined _main would recurse.
+        [
+            Def {
+                name: "!filter",
+                args: Vec::new(),
+                body,
+            },
+            Def {
+                name: "_main",
+                args: Vec::new(),
+                body: Term::Call("!filter", Vec::new()),
+            },
+        ]
+    });
+    let code = if main.is_some() { "_main" } else { &filter };
+    let modules = Loader::new(definitions().chain(main.into_iter().flatten()))
+        .load(&arena, File { code, path: () })
         .map_err(|errors| {
             CommandFailure::failed(format!(
                 "jq: invalid filter: {}",
@@ -356,7 +453,7 @@ pub(crate) fn stream(
 const SHORTEN: &str = "_shorten";
 const WRITE_JSON: &str = "_tojson";
 
-fn definitions() -> impl Iterator<Item = Def<&'static str>> {
+fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
     let call = |name| Box::new(Term::Call(name, Vec::new()));
     let shortened = move |body| Term::BinOp(call(SHORTEN), BinaryOp::Pipe(None), Box::new(body));
     let write_json = Def {
@@ -369,6 +466,10 @@ fn definitions() -> impl Iterator<Item = Def<&'static str>> {
         .chain(jaq_std::defs())
         .chain(jaq_json::defs().filter(|def| def.name != "tonumber"))
         .map(move |def| match def.name {
+            "abs" | "add" => Def {
+                body: calculation(def.body),
+                ..def
+            },
             "tostring" | TEXT_FORMAT | "@sh" => Def {
                 body: shortened(def.body),
                 ..def
@@ -378,61 +479,129 @@ fn definitions() -> impl Iterator<Item = Def<&'static str>> {
 }
 
 const TEXT_FORMAT: &str = "@text";
-const LITERAL: &str = "_literal";
+const NEGATIVE_ZERO: &str = "!negative_zero";
+const CALCULATED: &str = "!calculated";
 
-// jaq formats `"\(…)"` with a step of its own that no definition replaces, while `@text "\(…)"`,
-// which means the same, calls the definition above.
-fn format_literals(filter: &str) -> String {
-    let mut formatted = String::with_capacity(filter.len());
-    let mut copied = 0;
-    if let Ok(tokens) = Lexer::new(filter).lex() {
-        literal_edits(&tokens, &mut |token, replacement| {
-            let span = load::span(filter, token);
-            formatted.push_str(&filter[copied..span.start]);
-            formatted.push_str(replacement);
-            copied = span.end;
-        });
+fn calculated(value: Val) -> Val {
+    if let Val::Num(Num::Dec(text)) = &value {
+        return Val::Num(Num::from_dec_str(text));
     }
-    formatted + &filter[copied..]
+    if let Val::Num(Num::BigInt(integer)) = &value
+        && i64::try_from(integer.as_ref()).is_err()
+        && u64::try_from(integer.as_ref()).is_err()
+    {
+        return Val::Num(Num::from_dec_str(&integer.to_string()));
+    }
+    value
 }
 
-fn literal_edits(tokens: &[Token<&str>], edit: &mut impl FnMut(&str, &str)) {
-    let mut previous: Option<&Token<&str>> = None;
-    let mut unary_minus = false;
-    for token @ Token(text, kind) in tokens {
-        match kind {
-            Tok::Str(parts) => {
-                let mut plain = !matches!(previous, Some(Token(_, Tok::Fmt)));
-                for part in parts {
-                    if let StrPart::Term(term) = part {
-                        if std::mem::take(&mut plain) {
-                            edit(&text[..0], TEXT_FORMAT);
-                        }
-                        literal_edits(std::slice::from_ref(term), edit);
-                    }
+fn calculation(term: Term<&str>) -> Term<&str> {
+    Term::BinOp(
+        Box::new(term),
+        BinaryOp::Pipe(None),
+        Box::new(Term::Call(CALCULATED, Vec::new())),
+    )
+}
+
+fn format_numbers(term: &mut Term<&str>) {
+    use Term::*;
+    match term {
+        Id | Recurse | Break(_) | Var(_) | Arr(None) => {}
+        Num(n) => *n = unpadded(n),
+        Neg(inner) => {
+            format_numbers(inner);
+            if matches!(**inner, Num("0")) {
+                *term = Call(NEGATIVE_ZERO, Vec::new());
+            } else if !matches!(**inner, Num(_)) {
+                *term = calculation(std::mem::take(term));
+            }
+        }
+        Str(format, parts) => {
+            for part in parts {
+                if let StrPart::Term(inner) = part {
+                    format.get_or_insert(TEXT_FORMAT);
+                    format_numbers(inner);
                 }
             }
-            Tok::Block(tokens) => literal_edits(tokens, edit),
-            Tok::Num
-                if (unary_minus && *text == "0")
-                    || (text.bytes().all(|c| c.is_ascii_digit())
-                        && text.parse::<u64>().is_err()) =>
-            {
-                edit(text, &format!("{LITERAL}({text})"));
-            }
-            Tok::Word | Tok::Var | Tok::Fmt | Tok::Num | Tok::Sym => {}
         }
-        unary_minus = *text == "-"
-            && match previous {
-                None => true,
-                Some(Token(symbol, Tok::Sym)) => !symbol.starts_with('.') && *symbol != "?",
-                Some(Token(
-                    "then" | "else" | "try" | "catch" | "if" | "elif" | "and" | "or",
-                    Tok::Word,
-                )) => true,
-                Some(_) => false,
+        Arr(Some(inner)) | Label(_, inner) => format_numbers(inner),
+        Obj(entries) => {
+            for (key, value) in entries {
+                format_numbers(key);
+                value.iter_mut().for_each(format_numbers);
+            }
+        }
+        BinOp(left, op, right) => {
+            format_numbers(left);
+            format_numbers(right);
+            match op {
+                BinaryOp::Math(_) => *term = calculation(std::mem::take(term)),
+                BinaryOp::UpdateMath(math) => {
+                    // Evaluate the right side once on the original input, as jaq does for += and its siblings.
+                    let rhs = "$!rhs";
+                    let update = calculation(BinOp(
+                        Box::default(),
+                        BinaryOp::Math(*math),
+                        Box::new(Var(rhs)),
+                    ));
+                    let assign = BinOp(std::mem::take(left), BinaryOp::Update, Box::new(update));
+                    *term = BinOp(
+                        std::mem::take(right),
+                        BinaryOp::Pipe(Some(Pattern::Var(rhs))),
+                        Box::new(assign),
+                    );
+                }
+                BinaryOp::Pipe(_)
+                | BinaryOp::Comma
+                | BinaryOp::Alt
+                | BinaryOp::Or
+                | BinaryOp::And
+                | BinaryOp::Cmp(_)
+                | BinaryOp::Assign
+                | BinaryOp::Update
+                | BinaryOp::UpdateAlt => {}
+            }
+        }
+        Fold(_, inner, _, args) => {
+            format_numbers(inner);
+            args.iter_mut().for_each(format_numbers);
+        }
+        TryCatch(inner, catch) => {
+            format_numbers(inner);
+            if let Some(catch) = catch {
+                format_numbers(catch);
+            }
+        }
+        IfThenElse(branches, fallback) => {
+            for (condition, branch) in branches {
+                format_numbers(condition);
+                format_numbers(branch);
+            }
+            if let Some(fallback) = fallback {
+                format_numbers(fallback);
+            }
+        }
+        Def(defs, inner) => {
+            for def in defs {
+                format_numbers(&mut def.body);
+            }
+            format_numbers(inner);
+        }
+        Call(_, args) => args.iter_mut().for_each(format_numbers),
+        Path(inner, path) => {
+            format_numbers(inner);
+            let format_index = |index: &mut Term<&str>| {
+                if !matches!(index, Neg(n) if matches!(**n, Num("0"))) {
+                    format_numbers(index);
+                }
             };
-        previous = Some(token);
+            for (part, _) in &mut path.0 {
+                match part {
+                    Part::Index(index) => format_index(index),
+                    Part::Range(start, end) => start.iter_mut().chain(end).for_each(format_index),
+                }
+            }
+        }
     }
 }
 
@@ -509,11 +678,9 @@ impl Serialize for Output<'_> {
                         Err(not_json(&number.to_string()))
                     }
                 }
-                Num::BigInt(integer) => {
-                    serde_json::from_str::<serde_json::Number>(&integer.to_string())
-                        .map_err(S::Error::custom)?
-                        .serialize(serializer)
-                }
+                Num::BigInt(integer) => serde_json::from_str::<&RawValue>(&integer.to_string())
+                    .map_err(S::Error::custom)?
+                    .serialize(serializer),
                 Num::Dec(text) => serde_json::from_str::<&RawValue>(text)
                     .map_err(S::Error::custom)?
                     .serialize(serializer),
