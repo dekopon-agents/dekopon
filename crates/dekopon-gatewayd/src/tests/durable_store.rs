@@ -863,12 +863,10 @@ fn a_recurring_wake_holds_at_most_one_pending_delivery() {
 fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
-    let now = SystemTime::now();
     {
-        let acquired = acquire(&path);
         let jobs = Arc::new(
             crate::jobs::Jobs::new(1, crate::threads::Owner::new(4))
-                .with_durable(Some(Arc::clone(&acquired.store)), None),
+                .with_folder(crate::session::Folder::beside(&path), None),
         );
         let message = wakes::slack_message("anchor");
         let admitted = jobs
@@ -883,13 +881,6 @@ fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
                 &dekopon_test_support::shell_threads(),
             )
             .expect("the job is admitted");
-        acquired
-            .store
-            .commit(vec![(
-                anchor().key(),
-                Change::JobStarted(job(&anchor(), 1, crate::store::millis(now) + 60_000)),
-            )])
-            .unwrap();
         if owner_stops_first {
             let request = crate::transport::CancelRequest {
                 transport: message.transport.clone(),
@@ -903,9 +894,9 @@ fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
         jobs.seal();
         drop(admitted);
     }
-    let acquired = acquire(&path);
-    let (_store, replay) = restored(&acquired, now);
-    replay.jobs.len()
+    fs::read_dir(directory.path().join("running"))
+        .unwrap()
+        .count()
 }
 
 #[test]
@@ -1433,7 +1424,7 @@ fn an_orphaned_or_rejected_wake_delivery_settles_by_its_disposition() {
 }
 
 #[test]
-fn an_interrupted_job_notice_replays_after_a_crash_before_its_acknowledgement() {
+fn legacy_running_and_ended_job_notices_replay_only_until_acknowledged() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();
@@ -1441,23 +1432,36 @@ fn an_interrupted_job_notice_replays_after_a_crash_before_its_acknowledgement() 
         let acquired = acquire(&path);
         acquired
             .store
-            .commit(vec![(
-                anchor().key(),
-                Change::JobStarted(job(&anchor(), 2, crate::store::millis(now))),
-            )])
+            .commit(vec![
+                (
+                    anchor().key(),
+                    Change::JobStarted(job(&anchor(), 1, crate::store::millis(now))),
+                ),
+                (
+                    anchor().key(),
+                    Change::JobStarted(JobRow {
+                        phase: crate::store::JobPhase::Ended,
+                        owed: crate::wake::Owed::Post("result ready".into()),
+                        ..job(&anchor(), 2, crate::store::millis(now))
+                    }),
+                ),
+            ])
             .unwrap();
     }
     {
         let acquired = acquire(&path);
         let (store, replay) = restored(&acquired, now);
-        assert_eq!(replay.jobs.len(), 1);
+        assert_eq!(replay.jobs.len(), 2);
         assert_eq!(store.reserved_job_ids(), Some(JobId::new(2)));
         drop(replay);
     }
     {
         let acquired = acquire(&path);
         let (_store, replay) = restored(&acquired, now);
-        assert_eq!(replay.jobs.len(), 1);
+        assert_eq!(replay.jobs.len(), 2);
+        assert!(replay.jobs.iter().any(|notice| restored_row(notice).phase
+            == crate::store::JobPhase::Ended
+            && notice.owed == crate::wake::Owed::Post("result ready".into())));
         for notice in replay.jobs {
             notice.ticket.settle(DeliveryDisposition::Handled).unwrap();
         }

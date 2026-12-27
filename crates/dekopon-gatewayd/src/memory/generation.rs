@@ -88,11 +88,12 @@ fn pin_dropped(record: RecordId, subject: super::record::Subject, reason: &'stat
     );
 }
 
-pub(crate) async fn drain(runner: &SessionRunner, deferred: Deferred) {
-    drain_turn(runner, deferred)
+pub(crate) async fn drain(runner: &SessionRunner, deferred: Deferred) -> bool {
+    let saved = drain_turn(runner, deferred)
         .instrument(tracing::info_span!("memory.persist"))
         .await;
     runner.assets.finish_publications().await;
+    saved
 }
 
 struct Persisted {
@@ -157,7 +158,7 @@ pub(crate) fn maintain(
     }
 }
 
-async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
+async fn drain_turn(runner: &SessionRunner, deferred: Deferred) -> bool {
     let Deferred {
         spools,
         corrupt,
@@ -268,15 +269,22 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
         })
     })
     .await;
-    match written {
-        Ok(Some(written)) => written.finish(runner),
-        Ok(None) => {}
-        Err(error) => dekopon_core::warn_event!(
-            event: "gateway_journal_append_failed",
-            class: "task",
-            failure = dekopon_core::TaskOutcome::from(error).category()
-        ),
-    }
+    let saved = match written {
+        Ok(Some(written)) => {
+            let saved = written.appended.is_some();
+            written.finish(runner);
+            saved
+        }
+        Ok(None) => false,
+        Err(error) => {
+            dekopon_core::warn_event!(
+                event: "gateway_journal_append_failed",
+                class: "task",
+                failure = dekopon_core::TaskOutcome::from(error).category()
+            );
+            false
+        }
+    };
     if !follows.is_empty() {
         let written = offload(move || {
             for follow in follows {
@@ -293,4 +301,5 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
             );
         }
     }
+    saved
 }

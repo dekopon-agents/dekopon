@@ -229,13 +229,17 @@ pub struct JobResult {
 pub enum JobRead {
     Running(Box<JobOutput>),
     Finished(Arc<JobResult>),
+    Recovered {
+        script: Arc<str>,
+        result: Arc<JobResult>,
+    },
 }
 
 impl JobRead {
     pub(crate) fn output(&self) -> &JobOutput {
         match self {
             Self::Running(output) => output,
-            Self::Finished(result) => &result.output,
+            Self::Finished(result) | Self::Recovered { result, .. } => &result.output,
         }
     }
 }
@@ -248,6 +252,8 @@ pub enum JobWait {
 
 pub trait JobControl: Send + Sync {
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal>;
+
+    fn printed(&self, _print: crate::limits::JobPrint) {}
 
     fn refresh(&self, _ids: &[JobId]) {}
 

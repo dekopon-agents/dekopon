@@ -265,6 +265,8 @@ pub(crate) struct WatchRow {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PendingDelivery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cut: Option<Vec<JobId>>,
     pub(crate) text: String,
     pub(crate) notice: String,
     #[serde(default, skip_serializing_if = "CheckState::is_ready")]
