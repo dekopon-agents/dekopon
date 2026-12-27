@@ -917,7 +917,9 @@ const OFFER: &str = "The agent that started you can answer a question: `dekopon 
 
 const NO_FILES: &str = "You can't see this chat's files, and a picture or file a command makes for the chat is lost, so leave those to the agent that started you";
 
-const READ_AFTER_THE_SCRIPT: &str = "your parent agent reads this when any script it is running ends; if no answer comes, put this in your final answer\n[exit code: 0]";
+const QUEUED_FOR_NEXT_STEP: &str = "question queued for your parent agent's next step (after any running script ends). If you finish before your parent reads it, the question is withdrawn. Put anything unresolved in your final answer.\n[exit code: 0]";
+
+const QUEUED_FOR_NEXT_TURN: &str = "question queued for your parent agent's next turn. If you finish before your parent reads it, the question is withdrawn. Put anything unresolved in your final answer.\n[exit code: 0]";
 
 fn asking_policy() -> String {
     format!(
@@ -962,7 +964,7 @@ fn script_a_question(
                 script_call("true")
             });
             reviewer.then(|_| script_call("dekopon agent message 0 'which release?'"));
-            READ_AFTER_THE_SCRIPT
+            QUEUED_FOR_NEXT_STEP
         }
         ParentTurn::Ended => {
             writer.then(|_| answer("Started."));
@@ -1498,7 +1500,7 @@ async fn a_question_sent_while_the_script_waits_for_another_subagent_is_read_aft
     });
     room.converse(2).await;
 
-    assert_eq!(reviewer.last(2), READ_AFTER_THE_SCRIPT);
+    assert_eq!(reviewer.last(2), QUEUED_FOR_NEXT_STEP);
     let after = writer.prompt(1);
     let ended = after
         .iter()
@@ -1651,9 +1653,7 @@ async fn assert_a_waiting_question_goes() {
             .lock()
             .iter()
             .flatten()
-            .any(|(role, text)| {
-                role == "tool" && text.starts_with("your parent agent reads this in its next turn")
-            }),
+            .any(|(role, text)| role == "tool" && text == QUEUED_FOR_NEXT_TURN),
         "the question waited"
     );
     {
