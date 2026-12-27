@@ -31,11 +31,7 @@ use crate::{
     config::ModelConfig,
 };
 
-use super::{
-    Control, Refused, clock,
-    question::{Question, unavailable},
-    refuse, text, verify, verify_get,
-};
+use super::{Control, Refused, clock, question::Question, refuse, text, verify, verify_get};
 
 const REFUSAL_BYTES: usize = 512;
 
@@ -54,7 +50,11 @@ pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<B
         Ok(startable) => startable,
         Err(error) => {
             dekopon_core::warn_event!(event: "gateway_agent_models_failed", class: "broker", error: &error);
-            return unavailable("the models you can start");
+            // The provider reads every 503 as the verifier's and drops its text.
+            return text(
+                StatusCode::BAD_GATEWAY,
+                "the models you can start could not be checked; try again later".to_owned(),
+            );
         }
     };
     let mut you = None;

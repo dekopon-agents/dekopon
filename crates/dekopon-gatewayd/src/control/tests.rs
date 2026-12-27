@@ -1196,6 +1196,13 @@ async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
         );
     }
     assert!(openapi()["paths"][SUBAGENTS_PATH]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["models"].is_object());
+    std::fs::remove_file(&fixture.broker.socket).unwrap();
+    let unasked = get().send().await.unwrap();
+    assert_eq!(unasked.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        unasked.text().await.unwrap(),
+        "the models you can start could not be checked; try again later"
+    );
     drop(reviewer);
     let missing = get().send().await.unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);

@@ -19,7 +19,7 @@ use crate::store::MailAddress;
 use super::{REQUEST_BYTES, UNSIGNED};
 use crate::control::{
     Control, inline_schema,
-    question::{Question, unavailable},
+    question::Question,
     subagents::{decode, plain, signed_body, usage},
     text,
 };
@@ -57,8 +57,6 @@ struct Reachable {
     #[serde(skip_serializing_if = "Option::is_none")]
     about: Option<String>,
 }
-
-const CHECKED: &str = "who you can write to";
 
 struct Ask<'a> {
     question: Question<'a>,
@@ -153,7 +151,7 @@ pub(in crate::control) async fn who(
     };
     let (Some(claim), Some(provider)) = (&call.claim, scope.provider.clone()) else {
         dekopon_core::warn_event!(event: "gateway_mail_who_failed", class: "unnamed-provider");
-        return unavailable(CHECKED);
+        return unavailable();
     };
     let Sends {
         same_person,
@@ -203,7 +201,7 @@ pub(in crate::control) async fn who(
                 class: "broker",
                 error: &error
             );
-            return unavailable(CHECKED);
+            return unavailable();
         }
     };
     tracing::info!(
@@ -222,6 +220,13 @@ pub(in crate::control) async fn who(
         })
         .collect::<Vec<_>>();
     Json(reachable).into_response()
+}
+
+fn unavailable() -> Response {
+    text(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "who you can write to could not be checked; try again later".to_owned(),
+    )
 }
 
 pub(in crate::control) fn describe() -> serde_json::Value {

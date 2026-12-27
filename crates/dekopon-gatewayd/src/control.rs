@@ -188,7 +188,8 @@ pub fn openapi() -> serde_json::Value {
                         "400": {"description": "Unexpected request input"},
                         "401": {"description": "Missing, invalid, or mismatched broker assertion"},
                         "404": {"description": "No live call for the assertion's invocation"},
-                        "503": {"description": "The broker or the verifier clock is unavailable"}
+                        "502": {"description": "The broker could not be asked"},
+                        "503": {"description": "The verifier clock is unavailable"}
                     }
                 }
             },
