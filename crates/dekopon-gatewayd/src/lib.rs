@@ -272,6 +272,10 @@ async fn run_with_service(
     // Before a chat is read, so what is read finds the marks past a cut turn's own messages, and
     // before the assets are attached, which deletes every file that no saved turn names.
     let mut cut = {
+        let marks = drivers
+            .iter()
+            .filter_map(|(name, driver)| Some((name.clone(), Arc::clone(driver.catchup_marks()?))))
+            .collect();
         let (running, journal) = (Arc::clone(&running), journal.clone());
         let (follow, serving) = (follow.clone(), generation.load());
         offload(move || {
@@ -282,20 +286,12 @@ async fn run_with_service(
                 routes: &serving.routes,
                 now: SystemTime::now(),
             }
-            .recover()
+            .recover(&marks)
         })
         .await
-        .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))?
+        .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))??
     };
     cut.report();
-    for (transport, post) in &cut.posts {
-        if let Some(slack) = drivers
-            .get(transport.as_str())
-            .and_then(|driver| driver.slack())
-        {
-            slack.hold_cut(vec![post.clone()]);
-        }
-    }
 
     for transport in transports {
         readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));

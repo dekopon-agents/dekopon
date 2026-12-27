@@ -1782,12 +1782,21 @@ impl Stop<'_> {
             Self::Person { request, scope } => {
                 use crate::transport::OwnerStop;
                 let reaches = match scope {
-                    // A typed stop ends the follow, and the lines that waited because of it go then.
-                    OwnerStop::Through(_) | OwnerStop::ExplicitThrough(_) if entry.untagged() => {
-                        false
+                    OwnerStop::DiscordThrough { id, .. }
+                        if entry.message.message_id.resumed().is_some() =>
+                    {
+                        entry.message.discord_id().is_some_and(|asked| asked < id)
                     }
-                    OwnerStop::All | OwnerStop::Through(_) | OwnerStop::ExplicitThrough(_) => {
-                        scope.includes(entry.message.asked_at().into_std(), entry.plan.following())
+                    OwnerStop::All => true,
+                    // A typed stop ends the follow, and the lines that waited because of it go then.
+                    OwnerStop::Through(_)
+                    | OwnerStop::DiscordThrough { .. }
+                    | OwnerStop::ExplicitThrough(_) => {
+                        !entry.untagged()
+                            && scope.includes(
+                                entry.message.asked_at().into_std(),
+                                entry.plan.following(),
+                            )
                     }
                 };
                 reaches
@@ -3056,6 +3065,14 @@ async fn work_on(runner: &SessionRunner, driver: &Arc<dyn ChatDriver>, work: Wor
             Done::Over
         }
     }
+}
+
+pub(crate) fn leave_for_readback(message: &InboundMessage) -> bool {
+    let deferred = message.tracking.leave_for_readback();
+    if deferred && let Some(resumed) = message.message_id.resumed() {
+        resumed.file.keep();
+    }
+    deferred
 }
 
 async fn turn_away(

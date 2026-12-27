@@ -1995,12 +1995,6 @@ fn delimiter_columns(line: &str) -> Option<Vec<Align>> {
     Some(columns)
 }
 
-impl SlackReplier {
-    pub(crate) fn hold_cut(&self, posts: Vec<marks::Post>) {
-        self.marks.hold_cut(posts);
-    }
-}
-
 #[async_trait]
 impl ChatDriver for SlackReplier {
     fn catchup_marks(&self) -> Option<&Arc<marks::Marks>> {
