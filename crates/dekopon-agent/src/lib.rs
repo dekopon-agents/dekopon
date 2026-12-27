@@ -16,7 +16,7 @@ use std::{
     collections::BTreeSet,
     collections::hash_map::RandomState,
     hash::{BuildHasher as _, Hasher as _},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -253,6 +253,7 @@ pub struct BrokerLeg {
     notes_enabled: bool,
     notes: AtomicU32,
     reported: AtomicU32,
+    uncertain: AtomicBool,
     calls: CallBudget,
     jobs: Option<Arc<dyn JobControl>>,
     wakes: Option<Arc<dyn wake::WakeRegistrar>>,
@@ -310,6 +311,7 @@ impl BrokerLeg {
             notes_enabled: false,
             notes: AtomicU32::new(0),
             reported: AtomicU32::new(0),
+            uncertain: AtomicBool::new(false),
             calls: CallBudget::new(0),
             jobs: None,
             wakes: None,
@@ -438,6 +440,11 @@ impl BrokerLeg {
 
     fn next_call(&self) -> CallId {
         CallId::new(self.reported.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    #[must_use]
+    pub fn has_uncertain_call(&self) -> bool {
+        self.uncertain.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -682,7 +689,10 @@ impl CapabilityInvoker for BrokerLeg {
                     tree.calls().record_read_only();
                 }
             }
-            dekopon_shell::RunResult::Uncertain(_) => self.work_started(),
+            dekopon_shell::RunResult::Uncertain(_) => {
+                self.uncertain.store(true, Ordering::Release);
+                self.work_started();
+            }
             dekopon_shell::RunResult::Returned(_) | dekopon_shell::RunResult::NotRun(_) => {}
         }
         if let dekopon_shell::RunResult::Invoked {
@@ -797,6 +807,9 @@ impl BrokerLeg {
             let mut result = self.submit(capability, input, secret_use, streams, tree);
             if let Some(input) = note {
                 self.progress_note(capability, &input, &mut result);
+            }
+            if matches!(result, CapabilityCallResult::Unanswered { .. }) {
+                self.uncertain.store(true, Ordering::Release);
             }
             let outcome = call_outcome(&result);
             let exit = ExitCode::from(&result);
@@ -2507,6 +2520,7 @@ mod tests {
                 },
             );
             BrokerLeg {
+                uncertain: Default::default(),
                 workspace_lease: None,
                 client: BrokerClient::new(socket, server_uid(), FrameLimits::default())
                     .expect("stub broker client"),

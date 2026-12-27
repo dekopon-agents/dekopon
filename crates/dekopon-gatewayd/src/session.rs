@@ -3846,9 +3846,17 @@ impl SessionSteers {
         shown
     }
 
-    fn observer(self: &Arc<Self>) -> dekopon_agent::memory::TurnObserver {
+    fn observer(
+        self: &Arc<Self>,
+        failures: Option<Arc<crate::children::Failures>>,
+    ) -> dekopon_agent::memory::TurnObserver {
         let steers = Arc::clone(self);
         Arc::new(move |line| {
+            if let dekopon_agent::memory::TurnLine::Forgot = line
+                && let Some(failures) = &failures
+            {
+                failures.clear();
+            }
             let began = matches!(line, dekopon_agent::memory::TurnLine::Began { .. });
             let files = steers.store.inventory(&steers.access);
             steers.turn.observe(line, &files);
@@ -5502,6 +5510,7 @@ async fn session_turn(
             participants::Table::new(message.subject.name().clone(), Arc::clone(&leg)),
         ))
     });
+    let failures = turn_calls.as_ref().map(|calls| Arc::clone(&calls.failures));
     let participant_worker = participants::Worker::start(
         participant_requests,
         participants::Inputs {
@@ -5945,7 +5954,7 @@ async fn session_turn(
                 .with_reply_assets(&session_attachments)
                 .with_cancellation(&prompt_cancellation)
                 .with_steering(session_steers.as_ref())
-                .with_observer(Some(SessionSteers::observer(&session_steers)))
+                .with_observer(Some(SessionSteers::observer(&session_steers, failures)))
                 .with_progress(Arc::clone(&progress_sink));
             if shows_card && detail == crate::progress::ProgressDetail::Plain {
                 inputs = inputs.with_step_words();
@@ -6621,6 +6630,7 @@ async fn session_turn(
                 | SessionError::ModelCredential(_)
                 | SessionError::Prompt(
                     PromptError::Cancelled
+                    | PromptError::IncompatibleHistory
                     | PromptError::ZeroSteps
                     | PromptError::UnknownTool(_)
                     | PromptError::EmptyToolCallId
