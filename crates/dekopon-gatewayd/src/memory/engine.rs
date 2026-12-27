@@ -1030,7 +1030,7 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
             let offset = head
                 .body_at
                 .checked_add(span.rel_offset)
-                .ok_or(JournalError::Corrupt)?;
+                .ok_or(JournalError::DAMAGED)?;
             if offset
                 .checked_add(span.len)
                 .is_none_or(|end| end > file_len)
@@ -1132,7 +1132,7 @@ fn fail(
 fn io_failure(error: JournalError) -> SummaryFailure {
     match error {
         JournalError::Io { kind } => SummaryFailure::Io { kind },
-        JournalError::Corrupt => SummaryFailure::Io {
+        JournalError::Corrupt(_) => SummaryFailure::Io {
             kind: std::io::ErrorKind::InvalidData,
         },
     }
@@ -1164,8 +1164,8 @@ fn mark_later(
             continue;
         }
         let part =
-            NonZeroU8::new(u8::try_from(part + 1).map_err(|_invalid| JournalError::Corrupt)?)
-                .ok_or(JournalError::Corrupt)?;
+            NonZeroU8::new(u8::try_from(part + 1).map_err(|_invalid| JournalError::DAMAGED)?)
+                .ok_or(JournalError::DAMAGED)?;
         let later = SlotTask {
             part,
             ..task.clone()

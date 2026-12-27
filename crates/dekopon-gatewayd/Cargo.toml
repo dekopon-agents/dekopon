@@ -52,6 +52,7 @@ rustix = { workspace = true, features = ["event"] }
 rustls.workspace = true
 schemars.workspace = true
 serde.workspace = true
+serde-value = "0.7.0"
 serde_json.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true

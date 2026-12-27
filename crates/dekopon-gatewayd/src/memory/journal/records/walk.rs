@@ -55,7 +55,7 @@ pub(crate) fn window(file: File, limit: NonZeroUsize) -> Result<Snapshot, Journa
         };
         let mut tag = [0; 5];
         if len < tag.len() as u64 {
-            return Err(JournalError::Corrupt);
+            return Err(JournalError::DAMAGED);
         }
         file.read_exact_at(&mut tag, at)?;
         match &tag {
@@ -69,10 +69,10 @@ pub(crate) fn window(file: File, limit: NonZeroUsize) -> Result<Snapshot, Journa
                 continue;
             }
             b"{\"h\":" => {}
-            _ => return Err(JournalError::Corrupt),
+            _ => return Err(JournalError::DAMAGED),
         }
         above = true;
-        let mut raw = vec![0; usize::try_from(len).map_err(|_invalid| JournalError::Corrupt)?];
+        let mut raw = vec![0; usize::try_from(len).map_err(|_invalid| JournalError::DAMAGED)?];
         file.read_exact_at(&mut raw, at)?;
         let header = decode_line::<HeaderLine>(&raw)?.h;
         validate_header(&header, header.body_len)?;
@@ -80,14 +80,14 @@ pub(crate) fn window(file: File, limit: NonZeroUsize) -> Result<Snapshot, Journa
             .last()
             .is_some_and(|newer: &Head| header.next_record_id != newer.header.id.0)
         {
-            return Err(JournalError::Corrupt);
+            return Err(JournalError::DAMAGED);
         }
         let body_at = at
             .checked_sub(header.body_len)
-            .ok_or(JournalError::Corrupt)?;
+            .ok_or(JournalError::DAMAGED)?;
         file.read_exact_at(&mut tag, body_at)?;
         if &tag != b"{\"b\":" {
-            return Err(JournalError::Corrupt);
+            return Err(JournalError::DAMAGED);
         }
         let arrived_raw = decode_line::<RawHeaderLine>(&raw)?.h.arrived;
         lines.end = body_at;
@@ -127,7 +127,7 @@ pub(crate) fn window(file: File, limit: NonZeroUsize) -> Result<Snapshot, Journa
                 .first()
                 .is_none_or(|head| side.record() >= head.header.id)
             {
-                return Err(JournalError::Corrupt);
+                return Err(JournalError::DAMAGED);
             }
         }
         if let Some(end) = header_ends.get(index) {

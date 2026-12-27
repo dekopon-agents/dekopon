@@ -154,7 +154,7 @@ fn a_torn_tail_is_skipped_by_an_unlocked_reader() {
     assert_eq!(std::fs::read(path).unwrap(), before);
     assert!(matches!(
         journal.record_snapshot("reviewer/record", true),
-        Err(JournalError::Corrupt)
+        Err(JournalError::Corrupt(_))
     ));
 }
 
@@ -522,7 +522,7 @@ fn an_unknown_tag_is_refused_before_reading_its_large_payload() {
     let reader = probe.try_clone().unwrap();
     assert!(matches!(
         scan(reader, true, None),
-        Err(JournalError::Corrupt)
+        Err(JournalError::Corrupt(_))
     ));
     assert!(probe.stream_position().unwrap() <= BUFFER as u64);
 }
@@ -989,7 +989,7 @@ fn an_asset_number_zero_is_refused_at_decode() {
         std::fs::write(&path, &changed).unwrap();
         assert!(matches!(
             journal.record_snapshot(STEM, true),
-            Err(JournalError::Corrupt)
+            Err(JournalError::Corrupt(_))
         ));
     }
 }
@@ -1072,7 +1072,7 @@ fn only_one_trailing_body_is_an_append_in_flight() {
         file.write_all(tail).unwrap();
         let window = journal.record_window("agent/hash", 4.try_into().unwrap());
         if tail.starts_with(b"{\"b\":[]}\n{\"b\":") {
-            assert!(matches!(window, Err(JournalError::Corrupt)));
+            assert!(matches!(window, Err(JournalError::Corrupt(_))));
         } else {
             assert_eq!(window.unwrap().unwrap().records.len(), 1);
         }
@@ -1087,7 +1087,7 @@ fn only_one_trailing_body_is_an_append_in_flight() {
         .unwrap();
     assert!(matches!(
         journal.record_window("agent/hash", 4.try_into().unwrap()),
-        Err(JournalError::Corrupt)
+        Err(JournalError::Corrupt(_))
     ));
 }
 
