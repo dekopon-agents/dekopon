@@ -494,7 +494,7 @@ async fn unread_report(in_turn: ReportIn, how: End) {
     let result: Value = serde_json::from_str(result.lines().next().unwrap()).unwrap();
     assert_eq!(result["script"], BUILD);
     assert!(result["output"].as_str().unwrap().starts_with("built-23"));
-    assert_eq!(room.owed_jobs(), 0);
+    room.until(|| room.owed_jobs() == 0).await;
     serving.stop().await;
 }
 
