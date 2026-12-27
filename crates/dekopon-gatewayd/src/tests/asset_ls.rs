@@ -259,20 +259,26 @@ async fn a_subagent_has_no_files_to_list() {
         Children,
         tests::{Fixture, claim, direct, task},
     };
-    let directory = temporary();
-    let (broker, _) = stub_broker(
-        directory.path(),
-        vec![listing(&["asset.ls"]), proposal("asset.ls"), success()],
-    )
-    .await;
-    let models = ModelScript::new([script_call("asset ls"), answer("Done.")]);
-    let runner = runner(broker, Arc::clone(&models), 1);
     let fixture = Fixture::new(false, vec![], 1).await;
     let tree = fixture.tree(Duration::from_secs(30));
     let parent = fixture.register(
         &claim("writer", ChatTransportKind::Local, direct("second"), None),
         &tree,
     );
+    let listing = ResponseEnvelope::chat_capabilities(
+        vec![capability("asset.ls")],
+        vec!["asset".into()],
+        BTreeMap::new(),
+        Some(parent.scope.principal.clone()),
+    );
+    let directory = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![listing, proposal("asset.ls"), success()],
+    )
+    .await;
+    let models = ModelScript::new([script_call("asset ls"), answer("Done.")]);
+    let runner = runner(broker, Arc::clone(&models), 1);
     let children = Children::new(Arc::clone(&fixture.live), &runner);
     children
         .run(fixture.call(&parent), "local-qwen", task("List files"))
