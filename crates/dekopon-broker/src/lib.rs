@@ -78,7 +78,9 @@ use dekopon_broker_host::{
     HttpCallEvidence, LoginsByHost, ProviderCapability, ProviderManifest, StorageRejection,
     UnusableLogin, WorkByHost,
 };
-use dekopon_broker_protocol::gateway_control::{ConfirmedKey, MAIL_WHO_OPERATION, Scope};
+use dekopon_broker_protocol::gateway_control::{
+    ConfirmedKey, MAIL_WHO_OPERATION, MODELS_OPERATION, Scope,
+};
 pub use dekopon_broker_protocol::{
     Attestation, AvailableCapability, ChatScopeClaim, ChatTransportKind, Conversation,
     ConversationKind, ConversationKindMatch, ConversationMatch, ConversationMatchProblem,
@@ -3165,7 +3167,8 @@ impl Broker {
     ) -> Option<(Arc<str>, Scope)> {
         let operation = Arc::clone(operations.get(&grant.binding_id)?);
         let (chat, agent) = signed_login::chat_agent(context)?;
-        let provider = (*operation == *MAIL_WHO_OPERATION)
+        let provider = [MAIL_WHO_OPERATION, MODELS_OPERATION]
+            .contains(&&*operation)
             .then(|| self.constraints.get(capability))
             .flatten()
             .map(|set| set.provider.clone());

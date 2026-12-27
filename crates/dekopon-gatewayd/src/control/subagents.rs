@@ -13,10 +13,11 @@ use axum::{
 };
 use dekopon_agent::receipt::{Sent, message_id};
 use dekopon_broker_protocol::{
-    TraceParent,
+    AskedRequest, ClientError, TraceParent,
     gateway_control::{
-        MESSAGE_OPERATION, MESSAGE_PATH, MODELS_OPERATION, Refusal, RequestBody, SPAWN_OPERATION,
-        SUBAGENT_MAX_REQUEST_BYTES, SUBAGENTS_PATH, Scope, SubagentListing, SubagentModel,
+        MESSAGE_OPERATION, MESSAGE_PATH, MODELS_OPERATION, Refusal, RequestBody, SPAWN_CAPABILITY,
+        SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES, SUBAGENTS_PATH, Scope, SubagentListing,
+        SubagentModel,
     },
 };
 use dekopon_core::strict_json;
@@ -24,9 +25,13 @@ use dekopon_process::{CallBudget, JobId, SubagentId};
 use sha2::{Digest as _, Sha256};
 use tracing::Instrument as _;
 
-use crate::children::{ChildRefusal, MODEL_NAME_BYTES, Task, named};
+use crate::{
+    calls::ParentCall,
+    children::{ChildRefusal, MODEL_NAME_BYTES, Task, named},
+    config::ModelConfig,
+};
 
-use super::{Control, Refused, clock, refuse, text, verify, verify_get};
+use super::{Control, Refused, clock, question::Question, refuse, text, verify, verify_get};
 
 const REFUSAL_BYTES: usize = 512;
 
@@ -41,10 +46,20 @@ pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<B
             "list models from a turn or a job".to_owned(),
         );
     };
+    let startable = match startable(&state, &parent, &scope).await {
+        Ok(startable) => startable,
+        Err(error) => {
+            dekopon_core::warn_event!(event: "gateway_agent_models_failed", class: "broker", error: &error);
+            // The provider reads every 503 as the verifier's and drops its text.
+            return text(
+                StatusCode::BAD_GATEWAY,
+                "the models you can start could not be checked; try again later".to_owned(),
+            );
+        }
+    };
     let mut you = None;
-    let models = state
-        .children
-        .available(&parent)
+    let models = startable
+        .into_iter()
         .map(|model| {
             let name = model.name();
             if name == parent.model.name() {
@@ -58,6 +73,52 @@ pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<B
         })
         .collect();
     axum::Json(SubagentListing { you, models }).into_response()
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Unlisted {
+    #[error("the assertion names no provider or the call no person")]
+    Unnamed,
+    #[error("the broker could not be asked")]
+    Broker(#[from] ClientError),
+}
+
+async fn startable<'a>(
+    state: &Control,
+    parent: &'a ParentCall,
+    scope: &Scope,
+) -> Result<Vec<&'a ModelConfig>, Unlisted> {
+    let (Some(claim), Some(provider)) = (&parent.claim, &scope.provider) else {
+        return Err(Unlisted::Unnamed);
+    };
+    let models: Vec<_> = state.children.available(parent).collect();
+    let requests: Vec<_> = models
+        .iter()
+        .map(|model| AskedRequest {
+            method: "POST".to_owned(),
+            url: format!(
+                "{}{SUBAGENTS_PATH}/{}",
+                state.verifier.audience(),
+                model.name()
+            ),
+            headers: [("content-type".to_owned(), "application/json".to_owned())].into(),
+            body: r#"{"task":"","input":""}"#.to_owned(),
+        })
+        .collect();
+    let question = Question {
+        client: state.children.client()?,
+        claim,
+        trace_parent: parent.origin.identifiers.trace_parent(),
+        invocation: scope.invocation.clone(),
+        provider: provider.clone(),
+    };
+    let spawn = SPAWN_CAPABILITY.parse().expect("a capability name");
+    let passes = question.passes(&spawn, &requests).await?;
+    Ok(models
+        .into_iter()
+        .zip(passes)
+        .filter_map(|(model, passes)| passes.then_some(model))
+        .collect())
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
