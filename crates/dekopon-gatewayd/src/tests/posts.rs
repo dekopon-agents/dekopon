@@ -1,0 +1,650 @@
+use super::*;
+use dekopon_agent::attachment::PostService::{self, Discord, Slack, WhatsApp};
+use dekopon_broker_protocol::ChatTransportKind;
+
+const ALL: [PostService; 3] = [Slack, Discord, WhatsApp];
+
+fn listing(services: &[PostService]) -> ResponseEnvelope {
+    let mut grants = vec![capability("cli-probe.upper")];
+    grants.extend(services.iter().map(|service| {
+        capability_with(
+            service.capability(),
+            dekopon_broker_protocol::EffectKind::ExternalWrite,
+        )
+    }));
+    ResponseEnvelope::capabilities(grants, vec!["probe".into(), "chat".into()], BTreeMap::new())
+}
+
+fn ask(service: PostService, kind: ConversationKind) -> InboundMessage {
+    let mut inbound = message("Send an update");
+    inbound.conversation.kind = kind;
+    match service {
+        Discord => {
+            inbound.transport_kind = ChatTransportKind::Discord;
+            inbound.conversation.id = DISCORD_CHANNEL.into();
+            inbound.message_id = MessageId::Native(DISCORD_MESSAGE.into());
+            if kind != ConversationKind::DirectMessage {
+                inbound.conversation.container = Some(DISCORD_GUILD.into());
+            }
+            if kind == ConversationKind::Thread {
+                inbound.conversation.thread = Some(DISCORD_CHANNEL.into());
+                inbound.conversation.id = "123456789012345678".into();
+            }
+            inbound.reply = ReplyTarget::Discord {
+                channel_id: DISCORD_CHANNEL.into(),
+                reply_to: (kind != ConversationKind::DirectMessage).then(|| DISCORD_MESSAGE.into()),
+            };
+        }
+        WhatsApp => {
+            inbound.transport_kind = ChatTransportKind::Whatsapp;
+            inbound.conversation.id = "1603".into();
+            inbound.reply = ReplyTarget::WhatsApp {
+                recipient: "1603".into(),
+            };
+        }
+        Slack => {
+            inbound.transport_kind = ChatTransportKind::Slack;
+            inbound.reply = ReplyTarget::Slack {
+                channel: "d0123abc".into(),
+                thread_ts: None,
+            };
+        }
+    }
+    inbound
+}
+
+fn driver(service: PostService, base: &str) -> Arc<dyn ChatDriver> {
+    match service {
+        Discord => discord(base).driver(),
+        WhatsApp => whatsapp_transport(
+            "wa",
+            "127.0.0.1:0".parse().unwrap(),
+            base,
+            "test",
+            LivenessSettings::default(),
+        )
+        .driver(),
+        Slack => slack(base).driver(),
+    }
+}
+
+fn accepted(path: &str, body: &str) -> Value {
+    if path.contains("/channels/") {
+        let attachments = if body.contains("name=\"files[0]\"") {
+            json!([{"id": "555555555555555555"}])
+        } else {
+            json!([])
+        };
+        json!({"channel_id": DISCORD_CHANNEL, "id": "444444444444444444", "attachments": attachments})
+    } else if path.ends_with("/media") {
+        json!({"id": "1234567890"})
+    } else if path.starts_with("/api/chat.") {
+        json!({"ok":true,"channel":"d0123abc","ts":"1700000000.000100"})
+    } else {
+        json!({"messaging_product": "whatsapp", "messages": [{"id": "wamid.sent"}]})
+    }
+}
+
+fn payload(body: &str) -> Value {
+    serde_json::Deserializer::from_str(&body[body.find('{').unwrap()..])
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap()
+}
+
+fn command(service: PostService) -> &'static str {
+    match service {
+        Discord => "chat discord message post",
+        WhatsApp => "chat whatsapp message post",
+        Slack => "chat slack message post",
+    }
+}
+
+fn proposal(service: PostService, text: &str) -> ResponseEnvelope {
+    invoked(&command(service).replace(' ', "."), json!({"text": text}))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_posts_reach_the_asking_conversation_before_the_answer_and_take_the_file_once() {
+    use ConversationKind::{Channel, DirectMessage, Thread};
+    for (service, kind) in [
+        (Discord, DirectMessage),
+        (Discord, Channel),
+        (Discord, Thread),
+        (WhatsApp, DirectMessage),
+    ] {
+        let http = spawn_http_mock(accepted);
+        let directory = temporary();
+        let long = match service {
+            Discord => format!("{}{}", "😀".repeat(2000), "x".repeat(97)),
+            WhatsApp => "x".repeat(4097),
+            Slack => unreachable!(),
+        };
+        let (broker, _) = stub_broker_assets(
+            directory.path(),
+            vec![
+                plain_response(listing(&[service])),
+                plain_response(upper_proposal("create")),
+                asset_response(b"\x89PNG\r\n\x1a\nphoto", "image/png"),
+                plain_response(upper_proposal("send")),
+                queued_response(1),
+                plain_response(proposal(service, &long)),
+                plain_response(proposal(service, "first")),
+                plain_response(proposal(service, "second")),
+            ],
+        )
+        .await;
+        let post = command(service);
+        let model = InterruptibleModel::at_request(
+            [
+                script_call(&format!(
+                    "probe upper --text create; probe upper --text send; {post} long; {post} first; {post} second"
+                )),
+                answer("last"),
+            ],
+            2,
+        );
+        let running = tokio::spawn(run_session(
+            runner_with(broker, Arc::new(Arc::clone(&model)), 1),
+            route(model_config()),
+            ask(service, kind),
+            driver(service, &http.base),
+        ));
+        model.wait_until_entered().await;
+        let tool: String = model
+            .prompt(1)
+            .into_iter()
+            .filter_map(|(role, text)| (role == "tool").then_some(text))
+            .collect();
+        assert!(
+            tool.contains(&format!("pending the next `{post}` or final answer")),
+            "{tool}"
+        );
+        assert!(
+            tool.contains("the post is too long for one message"),
+            "{tool}"
+        );
+        let receipt = match service {
+            Discord => "Discord confirmed the post",
+            WhatsApp => "WhatsApp accepted the post",
+            Slack => unreachable!(),
+        };
+        assert_eq!(tool.matches(receipt).count(), 2, "{tool}");
+        assert_eq!(
+            http.calls()
+                .iter()
+                .filter(|(path, _)| path.ends_with("/messages"))
+                .count(),
+            2
+        );
+        model.release();
+        running.await.unwrap();
+        let calls = http.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(_, body)| body.contains("photo"))
+                .count(),
+            1
+        );
+        let mut messages = calls.as_slice();
+        if service == WhatsApp {
+            assert_eq!(calls[0].0, "/v23.0/456/media");
+            assert!(calls[0].1.contains("photo"));
+            messages = &calls[1..];
+        }
+        assert_eq!(messages.len(), 3, "{calls:?}");
+        for ((path, body), expected) in messages.iter().zip(["first", "second", "last"]) {
+            let sent = payload(body);
+            let text = match service {
+                Discord => {
+                    assert_eq!(
+                        path,
+                        &format!("/api/v10/channels/{DISCORD_CHANNEL}/messages")
+                    );
+                    assert_eq!(
+                        sent["message_reference"]["message_id"].as_str(),
+                        (kind != DirectMessage).then_some(DISCORD_MESSAGE)
+                    );
+                    assert_eq!(body.contains("name=\"files[0]\""), expected == "first");
+                    assert_eq!(sent["allowed_mentions"]["parse"], json!([]));
+                    &sent["content"]
+                }
+                WhatsApp => {
+                    assert_eq!(path, "/v23.0/456/messages");
+                    assert_eq!(sent["to"], "1603");
+                    if expected == "first" {
+                        assert_eq!(sent["image"]["id"], "1234567890");
+                        &sent["image"]["caption"]
+                    } else {
+                        &sent["text"]["body"]
+                    }
+                }
+                Slack => unreachable!(),
+            };
+            assert_eq!(
+                text.as_str().unwrap().lines().next(),
+                Some(expected),
+                "{sent}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_needs_the_matching_grant_and_broker_success_even_when_all_commands_are_visible() {
+    for service in ALL {
+        let http = spawn_http_mock(accepted);
+        let others: Vec<_> = ALL.into_iter().filter(|other| *other != service).collect();
+        for grants in [&[][..], &others, ALL.as_slice()] {
+            let directory = temporary();
+            let mut replies = vec![listing(grants)];
+            let mut script = String::new();
+            for invoked in ALL {
+                script.push_str(&format!("{} private\n", command(invoked)));
+                replies.push(proposal(invoked, "private"));
+                if invoked == service && grants.contains(&service) {
+                    replies.push(ResponseEnvelope::invocation(
+                        record_result(InvocationOutcome::Denied, Some("posting denied")),
+                        vec![],
+                        vec![],
+                        vec![],
+                    ));
+                }
+            }
+            let (broker, _) = stub_broker(directory.path(), replies).await;
+            let model = ModelScript::new([script_call(&script), answer("done")]);
+            run_session(
+                runner(broker, Arc::clone(&model), 1),
+                route(model_config()),
+                ask(service, ConversationKind::DirectMessage),
+                driver(service, &http.base),
+            )
+            .await;
+            let tool = tool_message(&model, 1);
+            let expected = if grants.contains(&service) { 2 } else { 3 };
+            assert_eq!(
+                tool.matches("posting is unavailable in this conversation")
+                    .count(),
+                expected,
+                "{service:?}: {tool}"
+            );
+        }
+        let calls = http.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .all(|(_, body)| body.contains("done") && !body.contains("private"))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_refusal_reaches_the_command_once_with_its_code() {
+    for (service, failure, reason) in [
+        (Discord, json!({"code":50013}), "Discord said 50013"),
+        (
+            WhatsApp,
+            json!({"error":{"code":131047}}),
+            "WhatsApp said 131047, the 24-hour reply window has closed",
+        ),
+    ] {
+        let directory = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            vec![listing(&[service]), proposal(service, "first")],
+        )
+        .await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let base = serve_http(move |path, _, body| {
+            seen.lock().push(body.to_owned());
+            let (status, response) = if body.contains("first") {
+                ("400 Bad Request", failure.clone())
+            } else {
+                ("200 OK", accepted(path, body))
+            };
+            format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{response}").into_bytes()
+        });
+        let model = ModelScript::new([
+            script_call(&format!("{} first", command(service))),
+            answer("last"),
+        ]);
+        run_session(
+            runner(broker, Arc::clone(&model), 1),
+            route(model_config()),
+            ask(service, ConversationKind::DirectMessage),
+            driver(service, &base),
+        )
+        .await;
+        let tool = tool_message(&model, 1);
+        assert!(tool.contains(&format!("Post refused ({reason})")), "{tool}");
+        let calls = calls.lock();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("first") && calls[1].contains("last"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_discord_post_leaves_the_live_answer_to_finish_in_place() {
+    let directory = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![listing(&[Discord]), proposal(Discord, "update")],
+    )
+    .await;
+    let (shown, showing) = std::sync::mpsc::channel();
+    let model = super::slack_stream::PostsThenStreams {
+        script: ModelScript::new([
+            script_call("chat discord message post update"),
+            answer("finished"),
+        ]),
+        written: BTreeMap::from([(0, vec!["Working".to_owned()])]),
+        showing: Arc::new(Mutex::new(showing)),
+    };
+    let http = spawn_http_mock(move |path, body| {
+        if body.contains("Working") {
+            shown.send(()).unwrap();
+        }
+        let mut reply = accepted(path, body);
+        if body.contains("update") {
+            reply["id"] = json!("555555555555555555");
+        }
+        reply
+    });
+    let mut inbound = ask(Discord, ConversationKind::Channel);
+    inbound.liveness = Some(LivenessTarget::Discord {
+        channel_id: DISCORD_CHANNEL.into(),
+        message_id: DISCORD_MESSAGE.into(),
+        conversation_id: inbound.conversation.key(),
+    });
+    run_session(
+        runner_with(broker, Arc::new(model), 1),
+        route(model_config()),
+        inbound,
+        driver(Discord, &http.base),
+    )
+    .await;
+    let calls = http.calls();
+    let messages = format!("/api/v10/channels/{DISCORD_CHANNEL}/messages");
+    let edits = format!("{messages}/444444444444444444");
+    let writes: Vec<_> = calls
+        .iter()
+        .zip(http.headers())
+        .filter(|((path, _), _)| path.starts_with(&messages))
+        .collect();
+    let mut created = Vec::new();
+    let mut final_edits = 0;
+    for ((path, body), headers) in writes {
+        if headers.starts_with("POST ") {
+            assert_eq!(path, &messages);
+            created.push(body);
+        } else {
+            assert!(headers.starts_with("PATCH "), "{calls:?}");
+            assert_eq!(path, &edits);
+            final_edits += usize::from(body.contains("finished"));
+        }
+    }
+    assert_eq!(created.len(), 2, "{calls:?}");
+    assert!(created[0].contains("Working"), "{calls:?}");
+    assert_eq!(payload(created[1])["content"], "update");
+    assert_eq!(final_edits, 1, "{calls:?}");
+}
+
+#[tokio::test]
+async fn a_timeout_or_stop_after_dispatch_never_repeats_a_post() {
+    use tokio::io::AsyncWriteExt as _;
+    for service in [Discord, WhatsApp] {
+        for stop in [false, true] {
+            let (capture, _guard) = capture_spans();
+            let directory = temporary();
+            let (broker, _) = stub_broker(
+                directory.path(),
+                vec![listing(&[service]), proposal(service, "first")],
+            )
+            .await;
+            let model = ModelScript::new([
+                script_call(&format!("{} first", command(service))),
+                answer("last"),
+            ]);
+            let runner = runner(broker, Arc::clone(&model), 1);
+            let inbound = ask(service, ConversationKind::DirectMessage);
+            let cancel = crate::transport::CancelRequest::of(&inbound);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let session = run_session(
+                Arc::clone(&runner),
+                route(model_config()),
+                inbound,
+                driver(service, &base),
+            );
+            let mut replies = Vec::new();
+            let stall = async {
+                let (mut first, _) = listener.accept().await.unwrap();
+                let (_, _, body) = read_http_request_parts(&mut first).await.unwrap();
+                assert!(body.contains("first"));
+                if stop {
+                    assert_eq!(
+                        runner.gate.cancel(&cancel).running,
+                        CancelOutcome::Cancelled
+                    );
+                } else {
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(31)).await;
+                    tokio::time::resume();
+                }
+                loop {
+                    let (mut last, _) = listener.accept().await.unwrap();
+                    let (path, _, body) = read_http_request_parts(&mut last).await.unwrap();
+                    assert!(!body.contains("first"), "{body}");
+                    let response = accepted(&path, &body);
+                    replies.push(body);
+                    last.write_all(
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{response}")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(45), async {
+                tokio::select! {
+                    () = session => {}
+                    () = stall => unreachable!(),
+                }
+            })
+            .await
+            .expect("turn ends");
+            if stop {
+                assert!(!replies.iter().any(|body| body.contains("last")));
+                assert_eq!(model.requests(), 1);
+                let output = capture.events_where(
+                    "dekopon_agent::audit",
+                    &[("audit.event", "agent.tool.output")],
+                );
+                assert!(
+                    output
+                        .iter()
+                        .any(|event| event.field("output").is_some_and(|text| text
+                            .contains("Stopped while sending. Delivery unclear. Do not retry."))),
+                    "{output:?}"
+                );
+            } else {
+                assert_eq!(replies.len(), 1);
+                assert!(replies[0].contains("last"));
+                let tool = tool_message(&model, 1);
+                assert!(
+                    tool.contains("timed out). Do not retry this post."),
+                    "{tool}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_alone_needs_no_placeholder_and_an_empty_post_sends_nothing() {
+    for service in [Discord, WhatsApp] {
+        let directory = temporary();
+        let http = spawn_http_mock(accepted);
+        let (broker, _) = stub_broker_assets(
+            directory.path(),
+            vec![
+                plain_response(listing(&[service])),
+                plain_response(upper_proposal("create")),
+                asset_response(b"audio sample", "audio/mpeg"),
+                plain_response(upper_proposal("send")),
+                queued_response(1),
+                plain_response(proposal(service, "")),
+                plain_response(proposal(service, "")),
+            ],
+        )
+        .await;
+        let post = command(service);
+        let model = ModelScript::new([
+            script_call(&format!(
+                "probe upper --text create; probe upper --text send; {post}; {post}"
+            )),
+            answer("last"),
+        ]);
+        run_session(
+            runner(broker, Arc::clone(&model), 1),
+            route(model_config()),
+            ask(service, ConversationKind::DirectMessage),
+            driver(service, &http.base),
+        )
+        .await;
+        let tool = tool_message(&model, 1);
+        assert_eq!(
+            tool.matches("a post needs text or queued files").count(),
+            1,
+            "{tool}"
+        );
+        let calls = http.calls();
+        assert!(calls[0].1.contains("audio sample"), "{calls:?}");
+        let messages: Vec<_> = calls
+            .iter()
+            .filter(|(path, _)| path.ends_with("/messages"))
+            .collect();
+        assert_eq!(messages.len(), 2, "{calls:?}");
+        assert!(!messages[0].1.contains("[empty response]"));
+        assert!(messages[1].1.contains("last"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_before_broker_success_prevents_dispatch() {
+    for service in [Discord, WhatsApp] {
+        let directory = temporary();
+        let held = Arc::new(HeldRun::default());
+        let (broker, _) = scripted_broker(
+            directory.path(),
+            vec![
+                plain_response(listing(&[service])),
+                plain_response(proposal(service, "unsent")),
+            ],
+            &[],
+            Some(Arc::clone(&held)),
+        )
+        .await;
+        let model = ModelScript::new([script_call(&format!("{} unsent", command(service)))]);
+        let runner = runner(broker, Arc::clone(&model), 1);
+        let inbound = ask(service, ConversationKind::DirectMessage);
+        let stop = crate::transport::CancelRequest::of(&inbound);
+        let http = spawn_http_mock(accepted);
+        let running = tokio::spawn(run_session(
+            Arc::clone(&runner),
+            route(model_config()),
+            inbound,
+            driver(service, &http.base),
+        ));
+        tokio::time::timeout(Duration::from_secs(10), held.reached.notified())
+            .await
+            .unwrap();
+        assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
+        held.release.notify_one();
+        running.await.unwrap();
+        assert_eq!(model.requests(), 1);
+        assert!(
+            http.calls()
+                .iter()
+                .all(|(_, body)| !body.contains("unsent"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn whatsapp_keeps_the_accepted_caption_and_marks_only_the_uncertain_file_unclear() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let (broker, _) = stub_broker_assets(
+        directory.path(),
+        vec![
+            plain_response(listing(&[WhatsApp])),
+            plain_response(upper_proposal("create")),
+            asset_response(b"first file", "image/png"),
+            plain_response(upper_proposal("more")),
+            asset_response(b"second file", "image/png"),
+            plain_response(upper_proposal("send")),
+            plain_response(ResponseEnvelope::invocation(
+                record_success(),
+                vec![],
+                vec![],
+                vec![
+                    dekopon_broker_protocol::AssetSend::Unnamed(1),
+                    dekopon_broker_protocol::AssetSend::Unnamed(2),
+                ],
+            )),
+            plain_response(proposal(WhatsApp, "caption")),
+            plain_response(listing(&[WhatsApp])),
+        ],
+    )
+    .await;
+    let messages = AtomicUsize::new(0);
+    let http = spawn_http_mock(move |path, body| {
+        if path.ends_with("/messages") && messages.fetch_add(1, Ordering::SeqCst) == 1 {
+            json!({})
+        } else {
+            accepted(path, body)
+        }
+    });
+    let model = ModelScript::new([
+        script_call(
+            "probe upper --text create; probe upper --text more; probe upper --text send; chat whatsapp message post caption",
+        ),
+        answer("last"),
+        answer("next"),
+    ]);
+    let runner = runner(broker, Arc::clone(&model), 1);
+    let mut inbound = ask(WhatsApp, ConversationKind::DirectMessage);
+    let driver = driver(WhatsApp, &http.base);
+    run_session(
+        Arc::clone(&runner),
+        journal_route(),
+        inbound.clone(),
+        Arc::clone(&driver),
+    )
+    .await;
+    assert!(tool_message(&model, 1).contains("WhatsApp accepted part of the post"));
+    assert_eq!(http.calls().len(), 5);
+    inbound.message_id = MessageId::Native("next".into());
+    run_session(runner, journal_route(), inbound, driver).await;
+    assert!(
+        model
+            .prompt(2)
+            .iter()
+            .any(|(role, text)| role == "assistant"
+                && text == "caption\n[attached chat-asset:1]\n\nlast"),
+        "{:?}",
+        model.prompt(2)
+    );
+    let audit = capture.events_where(
+        "dekopon_agent::audit",
+        &[("audit.event", "agent.asset.send")],
+    );
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0].field("dispatched"), Some("true"));
+    assert_eq!(audit[1].field("error"), Some("delivery unconfirmed"));
+}

@@ -1020,7 +1020,9 @@ impl ChatDriver for WhatsappDriver {
                 confirmed = text.len();
             }
         }
-        if caption_fits && (footer.is_none() || caption.is_some()) {
+        if (caption_fits && (footer.is_none() || caption.is_some()))
+            || (accepted > 0 && text.trim().is_empty() && footer.is_none())
+        {
             return Ok(());
         }
         for chunk in crate::progress::Footer::chunks(

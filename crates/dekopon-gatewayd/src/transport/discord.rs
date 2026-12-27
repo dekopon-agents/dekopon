@@ -2728,6 +2728,12 @@ struct Post {
 fn answer_posts(reply: &OutboundReply) -> Vec<Post> {
     let footer = reply.footer.as_ref();
     if reply.steps.is_none() && reply.text.encode_utf16().count() <= MAX_MESSAGE_CHARS {
+        if footer.is_none() && !reply.images.is_empty() && reply.text.trim().is_empty() {
+            return vec![Post {
+                body: text_body(""),
+                confirms: 0,
+            }];
+        }
         let suffix = footer.map(crate::progress::Footer::discord_suffix);
         let chunks = crate::progress::Footer::chunks(
             &reply.text,

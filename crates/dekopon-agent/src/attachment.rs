@@ -222,7 +222,10 @@ pub enum AssetDeliveryDisposition {
     Failed,
     Unconfirmed,
     Delivered,
-    Partial { failed: Vec<usize> },
+    Partial {
+        failed: Vec<usize>,
+        unconfirmed: Option<usize>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -316,6 +319,29 @@ pub enum PostFate {
     Unconfirmed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostService {
+    Slack,
+    Discord,
+    WhatsApp,
+}
+
+impl PostService {
+    pub fn capability(self) -> &'static str {
+        match self {
+            Self::Slack => "chat.slack.message.post",
+            Self::Discord => "chat.discord.message.post",
+            Self::WhatsApp => "chat.whatsapp.message.post",
+        }
+    }
+
+    pub(crate) fn of(capability: &str) -> Option<Self> {
+        [Self::Slack, Self::Discord, Self::WhatsApp]
+            .into_iter()
+            .find(|service| service.capability() == capability)
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum PostError {
     #[error("posting is unavailable in this conversation")]
@@ -326,6 +352,19 @@ pub enum PostError {
     TooLong,
     #[error("posting stopped before delivery")]
     Stopped,
+    #[error("Post refused ({cause}). Report the refusal.")]
+    Rejected { cause: String },
+    #[error("Delivery unclear ({cause}). Do not retry this post.")]
+    Unconfirmed { cause: String },
+    #[error("Stopped while sending. Delivery unclear. Do not retry.")]
+    Interrupted,
+    #[error("WhatsApp accepted part of the post ({cause}). Do not repeat the post or its files.")]
+    PartlyAccepted {
+        confirmed: usize,
+        failed: Vec<usize>,
+        unconfirmed: Option<usize>,
+        cause: String,
+    },
     #[error("Slack refused the post ({code})")]
     Refused { code: String },
     #[error("Slack delivery unclear ({cause}). Do not retry this post.")]
@@ -402,7 +441,8 @@ type Messages = dyn Fn(MessageAction<'_>, &dekopon_process::TreeContext) -> Resu
     + Sync;
 
 struct Posting {
-    max_text_bytes: usize,
+    service: PostService,
+    fits: Box<dyn Fn(&str) -> bool + Send + Sync>,
     send: Box<Post>,
 }
 
@@ -445,15 +485,31 @@ impl ReplyAttachments {
         }
     }
     pub fn with_post(
-        mut self,
+        self,
         max_text_bytes: usize,
         send: impl Fn(&str, Vec<GeneratedImage>, &dekopon_process::TreeContext) -> PostReport
         + Send
         + Sync
         + 'static,
     ) -> Self {
+        self.with_service_post(
+            PostService::Slack,
+            move |text| text.len() <= max_text_bytes,
+            send,
+        )
+    }
+    pub fn with_service_post(
+        mut self,
+        service: PostService,
+        fits: impl Fn(&str) -> bool + Send + Sync + 'static,
+        send: impl Fn(&str, Vec<GeneratedImage>, &dekopon_process::TreeContext) -> PostReport
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         self.post = Some(Posting {
-            max_text_bytes,
+            service,
+            fits: Box::new(fits),
             send: Box::new(send),
         });
         self
@@ -470,14 +526,25 @@ impl ReplyAttachments {
         let messages = self.messages.as_ref().ok_or(MessageError::Unavailable)?;
         messages(action, tree)
     }
-    pub(crate) fn post(&self, text: &str, tree: &dekopon_process::TreeContext) -> PostReport {
-        let Some(post) = &self.post else {
+    pub(crate) fn post(
+        &self,
+        service: PostService,
+        text: &str,
+        tree: &dekopon_process::TreeContext,
+    ) -> PostReport {
+        let Some(post) = self.post.as_ref().filter(|post| post.service == service) else {
             return PostError::Unavailable.into();
         };
-        if text.len() > post.max_text_bytes {
+        if !(post.fits)(text) {
             return PostError::TooLong.into();
         }
-        let batch = std::mem::take(&mut *self.queued.lock());
+        let batch = {
+            let mut queue = self.queued.lock();
+            if queue.finished {
+                return PostError::Stopped.into();
+            }
+            std::mem::take(&mut *queue)
+        };
         if batch.images.is_empty() && text.trim().is_empty() {
             return PostError::Empty.into();
         }
@@ -490,12 +557,23 @@ impl ReplyAttachments {
             Ok(()) => AssetDeliveryDisposition::Delivered,
             Err(PostError::Partial { failed }) => AssetDeliveryDisposition::Partial {
                 failed: failed.clone(),
+                unconfirmed: None,
+            },
+            Err(PostError::PartlyAccepted {
+                failed,
+                unconfirmed,
+                ..
+            }) => AssetDeliveryDisposition::Partial {
+                failed: failed.clone(),
+                unconfirmed: *unconfirmed,
             },
             Err(
                 PostError::Unclear {
                     files: PostFate::Unconfirmed,
                     ..
                 }
+                | PostError::Unconfirmed { .. }
+                | PostError::Interrupted
                 | PostError::FilesUnclear,
             ) => AssetDeliveryDisposition::Unconfirmed,
             Err(
@@ -503,6 +581,7 @@ impl ReplyAttachments {
                     files: PostFate::Refused,
                     ..
                 }
+                | PostError::Rejected { .. }
                 | PostError::Refused { .. }
                 | PostError::Stopped
                 | PostError::TooLong
@@ -610,9 +689,9 @@ impl ReplyAttachments {
         for send in sent {
             let id = send.id();
             match self.admit(send) {
-                Ok(SendOutcome::Queued(position)) if self.post.is_some() => note.push_str(&format!(
-                    "[gateway: chat-asset:{id} queued ({position} of {}), pending the next `chat slack message post` or final answer]\n",
-                    self.limit.count
+                Ok(SendOutcome::Queued(position)) if let Some(post) = &self.post => note.push_str(&format!(
+                    "[gateway: chat-asset:{id} queued ({position} of {}), pending the next `{}` or final answer]\n",
+                    self.limit.count, post.service.capability().replace('.', " ")
                 )),
                 Ok(SendOutcome::Queued(position)) => note.push_str(&format!(
                     "[gateway: chat-asset:{id} queued ({position} of {} for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n",
@@ -672,7 +751,13 @@ impl ReplyAttachments {
                     Some((&mut undelivered.unconfirmed, "delivery unconfirmed"))
                 }
                 AssetDeliveryDisposition::Delivered => None,
-                AssetDeliveryDisposition::Partial { failed } => failed
+                AssetDeliveryDisposition::Partial {
+                    unconfirmed: Some(unclear),
+                    ..
+                } if index == *unclear => {
+                    Some((&mut undelivered.unconfirmed, "delivery unconfirmed"))
+                }
+                AssetDeliveryDisposition::Partial { failed, .. } => failed
                     .contains(&index)
                     .then_some((&mut undelivered.failed, "upload failed")),
             }
@@ -1275,27 +1360,41 @@ mod tests {
         );
     }
 
+    struct Store;
+    impl GeneratedAssetStore for Store {
+        fn register(&self, _: OwnedFd, _: &NewAsset, _: &str, _: &str) -> Result<u64, BlobError> {
+            unreachable!()
+        }
+        fn remove(&self, _: u64) -> Result<(), BlobError> {
+            unreachable!()
+        }
+        fn send(&self, _: u64) -> Result<Option<GeneratedImage>, BlobError> {
+            GeneratedImage::from_png(b"sixsix".to_vec()).map(Some)
+        }
+        fn delivery_failed(&self, _: UndeliveredFiles) {}
+    }
+    #[test]
+    fn finishing_the_reply_closes_its_post_slot() {
+        let queue = ReplyAttachments::new(AttachmentLimit::NONE, Arc::new(Store), "discord".into())
+            .with_service_post(
+                PostService::Discord,
+                |_| true,
+                |_, _, _| panic!("the turn ended"),
+            );
+        queue.finish(AssetDeliveryDisposition::Abandoned);
+        let tree = dekopon_process::TreeContext::new(
+            dekopon_process::Limits::default(),
+            dekopon_process::CallBudget::new(1),
+            dekopon_test_support::shell_threads(),
+        );
+        assert!(matches!(
+            queue.post(PostService::Discord, "late", &tree).outcome,
+            Err(PostError::Stopped)
+        ));
+    }
+
     #[test]
     fn an_all_at_once_reply_refuses_the_send_that_crosses_its_byte_budget() {
-        struct Store;
-        impl GeneratedAssetStore for Store {
-            fn register(
-                &self,
-                _: OwnedFd,
-                _: &NewAsset,
-                _: &str,
-                _: &str,
-            ) -> Result<u64, BlobError> {
-                unreachable!()
-            }
-            fn remove(&self, _: u64) -> Result<(), BlobError> {
-                unreachable!()
-            }
-            fn send(&self, _: u64) -> Result<Option<GeneratedImage>, BlobError> {
-                GeneratedImage::from_png(b"sixsix".to_vec()).map(Some)
-            }
-            fn delivery_failed(&self, _: UndeliveredFiles) {}
-        }
         let queue = ReplyAttachments::new(
             AttachmentLimit::new(10, Holding::AllAtOnce { bytes: 10 }),
             Arc::new(Store),
