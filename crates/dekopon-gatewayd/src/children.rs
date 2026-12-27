@@ -627,11 +627,12 @@ pub(crate) mod tests {
                                 return;
                             };
                             let run = matches!(request.request, BrokerRequest::Run { .. });
-                            let asked = match &request.request {
-                                BrokerRequest::WouldPass { question, .. } => {
-                                    Some(question.requests.len())
-                                }
-                                _ => None,
+                            let asked = if let BrokerRequest::WouldPass { question, .. } =
+                                &request.request
+                            {
+                                Some(question.requests.len())
+                            } else {
+                                None
                             };
                             requests.lock().push(request);
                             let response = if let Some(asked) = asked {
