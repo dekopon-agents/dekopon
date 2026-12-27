@@ -3096,6 +3096,7 @@ mod resolve_tests;
 #[cfg(test)]
 pub(crate) mod retention_tests {
     use super::*;
+    use dekopon_broker_protocol::AssetSend;
     use parking_lot::Mutex;
 
     fn inventory_rows(session: &SessionAssets) -> Vec<AssetRow> {
@@ -5312,7 +5313,13 @@ pub(crate) mod retention_tests {
         for bytes in [b"abc", b"def"] {
             let (fd, metadata) = received(bytes, "image/png", AssetEncoding::Identity);
             let id = turn.register(fd, &metadata, "image.edit", "draw").unwrap();
-            queue.receive([], vec![], vec![id], ("image.send", "send"), None);
+            queue.receive(
+                [],
+                vec![],
+                vec![AssetSend::Unnamed(id)],
+                ("image.send", "send"),
+                None,
+            );
             assert!(turn.send(id).unwrap().is_none());
         }
         assert_eq!(queue.remaining(), 0);
@@ -6868,7 +6875,13 @@ pub(crate) mod retention_tests {
             let id = session
                 .register(fd, &metadata, "asset.attach", "invocation")
                 .unwrap();
-            let note = slot.receive([], vec![], vec![id], ("asset.send", "send"), None);
+            let note = slot.receive(
+                [],
+                vec![],
+                vec![AssetSend::Unnamed(id)],
+                ("asset.send", "send"),
+                None,
+            );
             let expected = if index <= 10 {
                 format!(
                     "[gateway: chat-asset:{id} queued ({index} of 10 for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n"
@@ -6885,7 +6898,13 @@ pub(crate) mod retention_tests {
         slot.finish(dekopon_agent::attachment::AssetDeliveryDisposition::Delivered);
         let next = ReplyAttachments::new(limit, session, "slack".to_owned());
         assert_eq!(next.remaining(), 10);
-        next.receive([], vec![], vec![1], ("asset.send", "again"), None);
+        next.receive(
+            [],
+            vec![],
+            vec![AssetSend::Unnamed(1)],
+            ("asset.send", "again"),
+            None,
+        );
         assert_eq!(next.remaining(), 10);
         assert!(next.take().is_empty());
     }
@@ -6918,7 +6937,13 @@ pub(crate) mod retention_tests {
                 session,
                 "local".to_owned(),
             );
-            slot.receive([], vec![], vec![id], ("asset.send", "send"), None);
+            slot.receive(
+                [],
+                vec![],
+                vec![AssetSend::Unnamed(id)],
+                ("asset.send", "send"),
+                None,
+            );
             if disposition != AssetDeliveryDisposition::Abandoned {
                 drop(slot.take());
             }

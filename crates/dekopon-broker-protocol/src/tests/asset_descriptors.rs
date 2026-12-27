@@ -312,6 +312,36 @@ async fn descriptor_cap_applies_across_all_reads_of_one_frame() {
 }
 
 #[test]
+fn sends_keep_numeric_ids_and_only_accept_checked_names() {
+    use crate::AssetSend;
+    use serde_json::json;
+    let sends = vec![
+        AssetSend::Unnamed(7),
+        AssetSend::Named {
+            id: 2,
+            name: "days.txt".to_owned().try_into().unwrap(),
+        },
+    ];
+    let reply = ResponseEnvelope::invocation(super::failed_with_detail(), vec![], vec![], sends);
+    let mut wire = serde_json::to_value(&reply).unwrap();
+    assert_eq!(
+        wire["response"]["sent"],
+        json!([7, {"id": 2, "name": "days.txt"}])
+    );
+    assert_eq!(
+        serde_json::from_value::<ResponseEnvelope>(wire.clone()).unwrap(),
+        reply
+    );
+    for invalid in [
+        json!({"id": 2, "name": "a/b"}),
+        json!({"id": 2, "name": "a", "extra": true}),
+    ] {
+        wire["response"]["sent"][1] = invalid;
+        assert!(serde_json::from_value::<ResponseEnvelope>(wire.clone()).is_err());
+    }
+}
+
+#[test]
 fn asset_metadata_is_strict_and_sends_remaining_is_camel_case() {
     let request = RequestEnvelope::invoke(None, super::invocation(), vec![], 4, None);
     let value = serde_json::to_value(request).expect("request JSON");

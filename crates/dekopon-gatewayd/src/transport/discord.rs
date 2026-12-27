@@ -2313,10 +2313,9 @@ impl DiscordDriver {
                 .ok_or(TransportError::Response)?;
             let accepted_images = response["attachments"].as_array().is_some_and(|accepted| {
                 accepted.len() == attachments.len()
-                    && accepted.iter().zip(&attachments).all(|(value, filename)| {
-                        value["id"].as_str().is_some_and(is_snowflake)
-                            && value["filename"].as_str() == Some(filename.as_str())
-                    })
+                    && accepted
+                        .iter()
+                        .all(|value| value["id"].as_str().is_some_and(is_snowflake))
             });
             if !is_snowflake(response_id) || response_channel != channel_id || !accepted_images {
                 return Err(TransportError::Response);

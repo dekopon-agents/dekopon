@@ -1045,6 +1045,7 @@ async fn wait_returns_the_last_jobs_exit_and_bare_wait_covers_all_started_jobs()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn job_results_keep_their_own_images_for_later_provider_inputs() {
+    use dekopon_broker_protocol::AssetSend;
     let directory = temporary();
     let (broker, mut observed) = stub_broker_assets(
         directory.path(),
@@ -1061,7 +1062,7 @@ async fn job_results_keep_their_own_images_for_later_provider_inputs() {
                 record_success(),
                 vec![],
                 vec![],
-                vec![2, 1],
+                vec![AssetSend::Unnamed(2), AssetSend::Unnamed(1)],
             )),
         ],
     )
