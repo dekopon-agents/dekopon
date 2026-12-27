@@ -1440,6 +1440,109 @@ async fn a_live_message_waits_thirty_seconds_for_a_stuck_look_then_opens_the_cha
 }
 
 #[tokio::test]
+async fn queued_tags_survive_restart_in_an_old_channel_thread() {
+    queued_tags_in_an_old_thread(CHANNEL).await;
+}
+
+#[tokio::test]
+async fn queued_tags_survive_restart_under_a_root_outside_direct_history() {
+    queued_tags_in_an_old_thread(DIRECT).await;
+}
+
+async fn queued_tags_in_an_old_thread(channel: &str) {
+    let mut world = World::new().await;
+    world.config["sessions"]["maxConcurrent"] = json!(1);
+    let first = world.start().await;
+    let idle = said_at(channel, None, ASKER, INVITE, &ago(90_001));
+    let old = said_at(
+        channel,
+        None,
+        ASKER,
+        "<@U0BOTBOT> yesterday's request",
+        &ago(90_000),
+    );
+    for (count, root) in [(1, &idle), (2, &old)] {
+        world.post(root);
+        world.deliver(root);
+        world.answers(count).await;
+    }
+
+    world.see(|chats| chats.parked.insert(("model", "")));
+    let working = said(PRIVATE, None, ASKER, "<@U0BOTBOT> hold the only place");
+    world.post(&working);
+    world.deliver(&working);
+    world
+        .until("the only place is taken", |world| world.asked().len() == 3)
+        .await;
+    for text in ["<@U0BOTBOT> first question", "<@U0BOTBOT> second question"] {
+        let tag = said(channel, Some(ts(&old)), ASKER, text);
+        world.post(&tag);
+        world.deliver(&tag);
+        world.acknowledged(&tag).await;
+    }
+    world
+        .until("both tags wait for a place", |world| {
+            world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd::audit",
+                    &[("audit.event", "gateway.admission"), ("outcome", "queued")],
+                )
+                .len()
+                == 2
+        })
+        .await;
+    first.stop().await;
+    assert_eq!(world.asked().len(), 3);
+    let saved: Value = durable_store(world.directory.path())
+        .read_meta("slack-marks/fixture-slack")
+        .unwrap()
+        .unwrap();
+    assert!(!saved.to_string().contains("question"));
+    assert!(saved["chats"][channel]["threads"].get(ts(&idle)).is_some());
+    let posts = world.see(|chats| {
+        chats.calls.clear();
+        chats.parked.clear();
+        chats.posts.len()
+    });
+
+    let second = world.start().await;
+    world.caught_up(2).await;
+    world.see(|chats| {
+        let roots: Vec<_> = chats
+            .calls
+            .iter()
+            .filter(|(method, query)| {
+                method == "conversations.replies"
+                    && query["channel"] == channel
+                    && query.contains_key("oldest")
+            })
+            .map(|(_, query)| query["ts"].as_str())
+            .collect();
+        assert_eq!(roots, [ts(&old)]);
+    });
+    world.answers(posts + 2).await;
+    second.stop().await;
+    let turns = world.turns_since(3);
+    assert_eq!(turns.len(), 2, "{turns:#?}");
+    let fresh = turns
+        .iter()
+        .find(|turn| turn.contains("Slack couldn't reach me until"))
+        .unwrap();
+    in_order(fresh, &["first question", "second question"]);
+    assert_eq!(fresh.matches("question").count(), 2);
+    assert!(!turns.concat().contains("yesterday's request"));
+    world.see(|chats| {
+        assert!(
+            chats
+                .posts
+                .iter()
+                .all(|post| post["text"] != crate::session::RESTARTING_REPLY)
+        );
+    });
+}
+
+#[tokio::test]
 async fn the_first_tag_waiting_for_a_place_is_read_back_after_shutdown() {
     let mut world = World::new().await;
     world.config["sessions"]["maxConcurrent"] = json!(1);
