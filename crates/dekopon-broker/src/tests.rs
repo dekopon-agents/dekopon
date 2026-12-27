@@ -664,7 +664,7 @@ fn sent(
 }
 
 #[test]
-fn a_call_the_broker_ended_names_each_answered_write_and_nothing_else() {
+fn a_call_the_broker_ended_names_the_pending_write_only_on_timeout() {
     let timeout = BrokerHostError::Timeout {
         operation: "invoke http-probe.fetch".to_owned(),
         timeout_ms: 30_000,
@@ -673,24 +673,39 @@ fn a_call_the_broker_ended_names_each_answered_write_and_nothing_else() {
         requested: 2,
         maximum: 1,
     };
-    let get = || sent("GET", "api.example.com:443", Some(200));
-    let head = || sent("HEAD", "api.example.com:443", Some(200));
+    let get = |status| sent("GET", "api.example.com:443", status);
+    let head = |status| sent("HEAD", "api.example.com:443", status);
     let post = |status| sent("POST", "api.example.com:443", status);
     let put = || sent("PUT", "files.example.com:8443", Some(201));
+    let delete = sent("DELETE", "files.example.com:8443", None);
+    let ok = Some(200);
     let one = "The POST to api.example.com was sent and answered, so it may have gone through. \
                Check before trying again.";
     let two = "These were sent and answered, so they may have gone through. Check before trying \
                again: POST to api.example.com, PUT to files.example.com:8443.";
-    for (calls, writes) in [
-        (vec![get(), head()], None),
-        (vec![post(None)], None),
-        (vec![get(), post(Some(200))], Some(one)),
-        (vec![post(None), post(Some(502))], Some(one)),
-        (vec![post(Some(200)), get(), put()], Some(two)),
+    let pending = "The POST to api.example.com got no answer in time, so it may have gone through. \
+                   Check before trying again.";
+    let both = format!(
+        "The DELETE to files.example.com:8443 got no answer in time, so it may have gone through. \
+         Check before trying again. {two}"
+    );
+    for (calls, timed_out, writes) in [
+        (vec![get(ok), head(ok)], None, None),
+        (vec![post(None)], Some(pending), None),
+        (vec![get(None)], None, None),
+        (vec![post(None), head(None)], None, None),
+        (vec![get(ok), post(ok)], Some(one), Some(one)),
+        (vec![post(None), post(Some(502))], Some(one), Some(one)),
+        (vec![post(ok), get(ok), put()], Some(two), Some(two)),
+        (
+            vec![post(ok), put(), delete],
+            Some(both.as_str()),
+            Some(two),
+        ),
     ] {
         assert_eq!(
             provider_failure_detail(&timeout, &calls),
-            writes.map(|writes| ProviderFailureDetail::new("provider-timeout", writes))
+            timed_out.map(|message| ProviderFailureDetail::new("provider-timeout", message))
         );
         let ran_out = "The broker ran out of memory for this call.";
         assert_eq!(

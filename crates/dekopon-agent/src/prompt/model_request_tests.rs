@@ -322,3 +322,89 @@ fn accounting_model_turn_carries_the_calling_agent_when_the_embedder_supplied_on
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].field("agent"), None);
 }
+
+#[test]
+fn pickup_preserves_intervening_directions_and_rejects_a_different_model_or_tools() {
+    use crate::prompt::PromptError;
+    use dekopon_model::model::{Backend, ModelKey};
+
+    let runtime = RecordingRuntime::new(0);
+    let model = ScriptedModel::new([script_call("a", "true")]);
+    let mut checkpoint = None;
+    for (index, direction) in ["work", "check", "finish"].into_iter().enumerate() {
+        let (outcome, _) = run_prompt_session(
+            &model,
+            &runtime,
+            SessionInputs::new(direction, limits(4, 4)).with_checkpoint(&mut checkpoint),
+            &[],
+        );
+        assert!(matches!(outcome, Err(PromptError::Model(_))));
+        let seen = model.observed_messages.lock();
+        if index > 0 {
+            let mut expected = seen[index].clone();
+            expected.push(ModelMessage::user(direction));
+            assert_eq!(seen[index + 1], expected);
+        }
+    }
+    let previous = model.observed_messages.lock().len();
+    let mut changed = ScriptedModel::new([answer("unexpected")]);
+    changed.models = vec![ModelKey::new(Backend::OpenAiCompatible, "other")];
+    let (result, _) = run_prompt_session(
+        &changed,
+        &runtime,
+        SessionInputs::new("finish", limits(4, 4)).with_checkpoint(&mut checkpoint),
+        &[],
+    );
+    assert!(matches!(result, Err(PromptError::IncompatibleHistory)));
+    assert!(changed.observed_messages.lock().is_empty());
+    let (failed, _) = run_prompt_session(
+        &model,
+        &runtime,
+        SessionInputs::new("work", limits(4, 4)).with_checkpoint(&mut checkpoint),
+        &[],
+    );
+    assert!(matches!(failed, Err(PromptError::Model(_))));
+    let (result, _) = run_prompt_session(
+        &model,
+        &runtime,
+        SessionInputs::new("finish", limits(4, 4))
+            .with_step_words()
+            .with_checkpoint(&mut checkpoint),
+        &[],
+    );
+    assert!(matches!(result, Err(PromptError::IncompatibleHistory)));
+    assert_eq!(model.observed_messages.lock().len(), previous + 1);
+}
+
+#[test]
+fn pickup_counts_an_empty_completion_against_the_step_limit() {
+    use super::PromptError;
+    let runtime = RecordingRuntime::new(0);
+    for maximum in [1, 2] {
+        let model = ScriptedModel::new([answer("  "), answer("done")]);
+        let mut checkpoint = None;
+        let (failed, _) = run_prompt_session(
+            &model,
+            &runtime,
+            SessionInputs::new("work", limits(maximum, 1)).with_checkpoint(&mut checkpoint),
+            &[],
+        );
+        assert!(matches!(failed, Err(PromptError::EmptyAnswer)));
+        if maximum == 1 {
+            assert!(checkpoint.is_none());
+            continue;
+        }
+        assert!(checkpoint.is_some());
+        let (resumed, _) = run_prompt_session(
+            &model,
+            &runtime,
+            SessionInputs::new("finish", limits(maximum, 1)).with_checkpoint(&mut checkpoint),
+            &[],
+        );
+        assert_eq!(resumed.unwrap().model_turns, 2);
+        let seen = model.observed_messages.lock();
+        let mut expected = seen[0].clone();
+        expected.push(ModelMessage::user("finish"));
+        assert_eq!(seen[1], expected);
+    }
+}

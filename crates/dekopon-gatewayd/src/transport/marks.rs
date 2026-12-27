@@ -146,6 +146,8 @@ type Saved = BTreeMap<String, ChatMarks>;
 struct SavedMarks {
     team: Option<String>,
     chats: Saved,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    discord_taken: BTreeSet<Post>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -247,9 +249,14 @@ impl Room {
     }
 }
 
+// The same ordered pending set holds Slack timestamps and Discord snowflakes.
+fn discord_stamp(id: u64) -> String {
+    format!("{id:020}")
+}
+
 fn discord_before(stamp: &str) -> Option<String> {
     let id = stamp.parse::<u64>().ok()?;
-    Some(format!("{:020}", id.saturating_sub(1)))
+    Some(discord_stamp(id.saturating_sub(1)))
 }
 
 #[derive(Default)]
@@ -302,6 +309,7 @@ impl Marks {
                 let mut saved: SavedMarks = store.read_meta(&marks.name)?.unwrap_or_default();
                 expire(&mut saved.chats, SystemTime::now());
                 let mut state = marks.state.lock();
+                state.cut = saved.discord_taken;
                 state.boot = saved.chats.clone();
                 state.saved = saved.chats;
                 state.team = saved.team;
@@ -322,13 +330,13 @@ impl Marks {
         (now, opened): (SystemTime, tokio::time::Instant),
     ) -> BTreeMap<ChatKey, LookMark> {
         let mut state = self.state.lock();
-        if state.team.as_deref() != Some(identity) {
-            state.team = Some(identity.to_owned());
+        if state.team.as_deref().is_some_and(|team| team != identity) {
             state.saved.clear();
             state.boot.clear();
             state.rooms.clear();
             state.held.clear();
         }
+        state.team = Some(identity.to_owned());
         expire(&mut state.saved, now);
         expire(&mut state.boot, now);
         let mut chats = BTreeMap::new();
@@ -380,24 +388,43 @@ impl Marks {
         chats
     }
 
-    // A cut turn's file already holds these posts, so a look passes over them.
-    pub(super) fn hold_cut(&self, posts: impl IntoIterator<Item = Post>) {
-        self.state.lock().cut.extend(posts);
+    pub(crate) fn hold_cut(&self, conversation: &Conversation, post: Post) {
+        let mut state = self.state.lock();
+        if self.service == Service::Discord {
+            let chat = state
+                .saved
+                .entry(post.channel.clone())
+                .or_insert_with(|| ChatMarks::new(Kind::Discord(conversation.clone())));
+            chat.threads
+                .entry(post.root.clone())
+                .or_insert_with(|| chat.kind.just_before(&post.ts));
+            state.dirty = true;
+        }
+        state.cut.insert(post);
     }
 
     // Older posts of the chat wait in line by now, so moving the mark can't pass one of them.
     fn pass_cut(self: &Arc<Self>, chat: &ChatKey) {
         let passed: Vec<_> = {
             let state = self.state.lock();
-            let kind = match state.saved.get(&chat.channel).map(|chat| &chat.kind) {
-                Some(Kind::Slack(kind)) => *kind,
-                Some(Kind::Discord(_)) | None => return,
+            let Some(saved) = state.saved.get(&chat.channel) else {
+                return;
             };
             state
                 .cut
                 .iter()
-                .filter(|post| ChatKey::slack(&post.channel, kind, &post.root) == *chat)
-                .filter_map(|post| self.slack_line(&post.channel, kind, &post.root, &post.ts))
+                .filter(|post| post.channel == chat.channel)
+                .filter_map(|post| match &saved.kind {
+                    Kind::Slack(kind) => {
+                        if ChatKey::slack(&post.channel, *kind, &post.root) != *chat {
+                            return None;
+                        }
+                        self.slack_line(&post.channel, *kind, &post.root, &post.ts)
+                    }
+                    Kind::Discord(conversation) => {
+                        Some(self.discord_line_at(conversation, post.ts.clone()))
+                    }
+                })
                 .collect()
         };
         for line in passed {
@@ -468,11 +495,25 @@ impl Marks {
         }))
     }
 
-    pub(in crate::transport) fn discord_line(
+    pub(super) fn discord_cut(&self, channel: &str, id: u64) -> bool {
+        let state = self.state.lock();
+        !state.cut.is_empty()
+            && state.cut.contains(&Post {
+                channel: channel.to_owned(),
+                root: String::new(),
+                ts: discord_stamp(id),
+            })
+    }
+
+    pub(crate) fn discord_line(
         self: &Arc<Self>,
         conversation: &Conversation,
         id: u64,
     ) -> Arc<Line> {
+        self.discord_line_at(conversation, discord_stamp(id))
+    }
+
+    fn discord_line_at(self: &Arc<Self>, conversation: &Conversation, ts: String) -> Arc<Line> {
         Arc::new(Line {
             marks: Arc::clone(self),
             chat: ChatKey::discord(
@@ -480,8 +521,7 @@ impl Marks {
             ),
             kind: Kind::Discord(conversation.clone()),
             root: String::new(),
-            // The same ordered pending set holds Slack timestamps and Discord snowflakes.
-            ts: format!("{id:020}"),
+            ts,
             status: Mutex::new("catchup.line", Status::New),
         })
     }
@@ -522,7 +562,7 @@ impl Marks {
         }
     }
 
-    fn flush(&self) -> Result<(), StoreFailed> {
+    pub(crate) fn flush(&self) -> Result<(), StoreFailed> {
         if let Some(store) = self.store.get() {
             // The store lock orders snapshots even when the caller of an offload was cancelled.
             store.write_meta(&self.name, || {
@@ -530,6 +570,19 @@ impl Marks {
                 std::mem::take(&mut state.dirty).then(|| SavedMarks {
                     team: state.team.clone(),
                     chats: state.saved.clone(),
+                    discord_taken: state
+                        .cut
+                        .iter()
+                        .filter(|post| {
+                            self.service == Service::Discord
+                                && state
+                                    .saved
+                                    .get(&post.channel)
+                                    .and_then(|chat| chat.newest())
+                                    .is_some_and(|mark| mark < post.ts.as_str())
+                        })
+                        .cloned()
+                        .collect(),
                 })
             })?;
         }
@@ -620,14 +673,11 @@ impl Line {
         &self.chat
     }
 
-    pub(crate) fn slack_post(&self) -> Option<Post> {
-        match self.kind {
-            Kind::Slack(_) => Some(Post {
-                channel: self.chat.channel.clone(),
-                root: self.root.clone(),
-                ts: self.ts.clone(),
-            }),
-            Kind::Discord(_) => None,
+    pub(crate) fn post(&self) -> Post {
+        Post {
+            channel: self.chat.channel.clone(),
+            root: self.root.clone(),
+            ts: self.ts.clone(),
         }
     }
 
@@ -885,8 +935,12 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(through(), 8);
+        let cut = marks.discord_line(&conversation, 11);
+        marks.hold_cut(&conversation, cut.post());
+        marks.open_chat(older.chat(), opened.1);
+        assert_eq!(through(), 8);
         older.taken();
-        assert_eq!(through(), 10);
+        assert_eq!(through(), 11);
         assert!(
             marks
                 .snapshot_for_look("2", (now + HORIZON + Duration::from_secs(1), opened.1))

@@ -17,7 +17,7 @@ impl Floor {
     fn leave_slack_waiters(&mut self) {
         for holder in self.holders.values_mut() {
             if let Holder::Session(mailbox) = holder {
-                drop(mailbox.withdraw(|_, entry| entry.message.tracking.leave_for_readback()));
+                drop(mailbox.withdraw(|_, entry| leave_for_readback(&entry.message)));
             }
         }
     }

@@ -65,6 +65,10 @@ foo\>¦afoo⏎foo1⏎¦afoo⏎¦foo⏎¦foo1⏎¦aX⏎foo1⏎
 \Boo¦foo⏎oo⏎¦foo⏎¦oo⏎¦oo⏎¦fX⏎oo⏎
 \w\+\s\w¦ab c⏎ab⏎¦ab c⏎¦ab c⏎¦ab⏎¦X⏎ab⏎
 \W¦a-b⏎ab⏎¦a-b⏎¦-⏎¦ab⏎¦aXb⏎ab⏎
+\b\w\+\b¦Núñez Ж日⏎!⏎¦Núñez Ж日⏎¦Núñez⏎Ж日⏎¦!⏎¦X X⏎!⏎
+\W\+¦é—日⏎Ж⏎¦é—日⏎¦—⏎¦Ж⏎¦éX日⏎Ж⏎
+[^[:alpha:]_]¦é_日!⏎Ж⏎¦é_日!⏎¦!⏎¦Ж⏎¦é_日X⏎Ж⏎
+\bez\b¦Núñez⏎ez⏎¦ez⏎¦ez⏎¦Núñez⏎¦Núñez⏎X⏎
 \S*¦a b⏎⏎¦a b⏎⏎¦a⏎b⏎¦¦X X⏎X⏎
 \`a\'¦a⏎ab⏎¦a⏎¦a⏎¦ab⏎¦X⏎ab⏎
 ....-..-..¦on 2026-01-02⏎2026-1-2⏎¦on 2026-01-02⏎¦2026-01-02⏎¦2026-1-2⏎¦on X⏎2026-1-2⏎
@@ -156,11 +160,7 @@ fn what_a_basic_pattern_cannot_say_is_refused_by_name() {
         ("[z-a]", Refusal::Range),
         ("[[:alpha:]-z]", Refusal::Range),
     ] {
-        assert_eq!(
-            translate(pattern, false, 0).err(),
-            Some(refusal),
-            "{pattern}"
-        );
+        assert_eq!(translate(pattern, 0).err(), Some(refusal), "{pattern}");
     }
     for (command, pattern) in [(Builtin::Grep, r"\(a\)\1"), (Builtin::Sed, r"s/\(a\)\1/x/")] {
         assert_eq!(

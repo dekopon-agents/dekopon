@@ -11,6 +11,7 @@ use super::*;
 #[serde(try_from = "String", into = "String")]
 enum Address {
     Parent,
+    Helper(NonZeroU64),
     Job(NonZeroU64),
     Subagent(NonZeroU64, NonZeroU64),
 }
@@ -29,7 +30,7 @@ impl fmt::Display for AddressError {
             Self::Number(error) => write!(f, "{error}; ")?,
             Self::Respelled => {}
         }
-        f.write_str("copy the number as shown, such as 3, 3.482913 or 0")
+        f.write_str("copy the target as shown, such as s7, 3, 3.482913 or 0")
     }
 }
 
@@ -40,6 +41,7 @@ impl FromStr for Address {
         let number = |text: &str| text.parse().map_err(AddressError::Number);
         let address = match text.split_once('.') {
             None if text == "0" => Self::Parent,
+            None if text.starts_with('s') => Self::Helper(number(&text[1..])?),
             None => Self::Job(number(text)?),
             Some((job, subagent)) => Self::Subagent(number(job)?, number(subagent)?),
         };
@@ -69,6 +71,7 @@ impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parent => f.write_str("0"),
+            Self::Helper(id) => write!(f, "s{id}"),
             Self::Job(job) => write!(f, "{job}"),
             Self::Subagent(job, subagent) => write!(f, "{job}.{subagent}"),
         }
@@ -78,8 +81,9 @@ impl fmt::Display for Address {
 #[derive(Args, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MessageInput {
-    /// 3 is every running subagent in job 3; `jobs` lists the jobs. 3.482913 is only the one whose question shows 3.482913. 0 is the agent that started you
+    /// s7 continues a failed foreground helper. 3 is every running subagent in job 3; `jobs` lists the jobs. 3.482913 is only the one whose question shows 3.482913. 0 is the agent that started you
     #[schemars(with = "String")]
+    #[arg(value_name = "TARGET")]
     job: Address,
     /// Text to send, up to 8 KiB as a JSON string
     text: String,
@@ -119,7 +123,8 @@ pub(super) struct Message;
 impl Capability for Message {
     type Provider = Control;
     const NAME: &'static str = "agent.message";
-    const DESCRIPTION: &'static str = "Send a message to every running subagent of a job, to one of them, or to the agent that started you";
+    const DESCRIPTION: &'static str =
+        "Continue a failed foreground helper or message a running subagent or your parent";
     const EFFECT: EffectKind = EffectKind::ExternalWrite;
     const RISK: RiskLevel = RiskLevel::Medium;
     type Input = MessageInput;
@@ -134,6 +139,7 @@ impl Capability for Message {
         let path = format!("/v1/arrivals/message/{job}");
         let request = json_request("POST", &path, settings, Body { text, steer }.encode()?)?;
         let reply = match job {
+            Address::Helper(_) => Reply::Pickup,
             Address::Parent => Reply::Question,
             Address::Job(_) | Address::Subagent(..) => Reply::Message,
         };

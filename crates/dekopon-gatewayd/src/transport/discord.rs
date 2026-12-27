@@ -1009,6 +1009,9 @@ impl DiscordTransport {
             self.dropped(received, DropReason::MalformedEnvelope, None);
             return Ok(None);
         };
+        if self.driver.marks.discord_cut(channel_id, id) {
+            return Ok(None);
+        }
         let origin = Some((user_id, channel_id));
         if self.identity.user_id.as_deref() == Some(user_id) {
             self.dropped(received, DropReason::SelfAuthored, origin);
@@ -2827,7 +2830,7 @@ fn is_snowflake(value: &str) -> bool {
     snowflake(value).is_some()
 }
 
-fn snowflake(value: &str) -> Option<u64> {
+pub(super) fn snowflake(value: &str) -> Option<u64> {
     value
         .parse::<u64>()
         .ok()

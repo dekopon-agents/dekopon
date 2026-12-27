@@ -347,12 +347,14 @@ pub struct PostedMessage {
 
 pub struct PostReport {
     pub messages: Vec<PostedMessage>,
+    pub rate_limit_wait: std::time::Duration,
     pub outcome: Result<(), PostError>,
 }
 impl From<PostError> for PostReport {
     fn from(error: PostError) -> Self {
         Self {
             messages: Vec::new(),
+            rate_limit_wait: std::time::Duration::ZERO,
             outcome: Err(error),
         }
     }

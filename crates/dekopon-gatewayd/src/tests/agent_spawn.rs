@@ -680,8 +680,18 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
             }],
         }],
     });
+    let providers = [
+        "gateway-control-provider.wasm",
+        "gateway-actions-provider.wasm",
+    ]
+    .map(|name| {
+        let path = root.join(name);
+        fs::copy(provider_fixture(name), &path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    });
     json!({
-        "providers": [provider_fixture("gateway-control-provider.wasm"), provider_fixture("gateway-actions-provider.wasm")],
+        "providers": providers,
         "providerSettings": {"gateway-control": {"origin": audience}},
         "secretMapPath": write(root, "secrets.json", &serde_json::to_vec(&secrets).unwrap()),
         "principals": {"alice": {"subjects": [SUBJECT]}},
@@ -2196,4 +2206,182 @@ async fn inspect_reports_git_blobs_only_for_the_serving_generation() {
     assert_eq!(inspect().await, expected);
     stop.send(()).unwrap();
     task.await.unwrap();
+}
+
+fn failed_helper(failure: &str) -> &str {
+    failure
+        .split_whitespace()
+        .find_map(|word| {
+            let id = word.strip_suffix(':')?;
+            id.strip_prefix('s')?.parse::<u64>().ok().map(|_| id)
+        })
+        .unwrap_or_else(|| panic!("no helper ID in {failure}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
+    let directory = temporary();
+    let mounted = Mounted::with_policy(directory.path(), &asking_policy()).await;
+    let writer = Arc::new(Steps::default());
+    writer
+        .then(|_| {
+            script_call("printf input | dekopon agent spawn --model local-qwen 'read this' | cat")
+        })
+        .then(|prompt| {
+            let failure = &prompt.last().unwrap().1;
+            let helper = failed_helper(failure);
+            assert!(
+                failure.contains("model turn deadline exceeded"),
+                "{failure}"
+            );
+            assert!(!failure.contains("hidden-result"));
+            script_call(&format!("dekopon agent message {helper} 'Finish.' | cat"))
+        })
+        .then(|_| answer("Done."));
+    let reviewer = ModelScript::results([
+        Ok(charged(script_call("echo hidden-result"), 100, 25)),
+        Err(InferenceError::DeadlineExceeded),
+        Ok(charged(answer("all done"), 200, 30)),
+    ]);
+    let models = Arc::new(Models {
+        writer: Arc::new(Arc::clone(&writer)),
+        reviewer: Arc::new(Arc::clone(&reviewer)),
+    });
+    let runner = metered_runner(mounted.broker.clone(), models, "writer", 1_000_000);
+    let calls = Arc::new(LiveCalls::default());
+    let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
+    let routes = routes().await;
+    let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    let serving = mounted.serve(&generation, &calls, children);
+    let mut inbound = message_from(SUBJECT, "Review");
+    inbound.conversation = direct("second");
+    let mut bound = route(&routes, "writer");
+    bound.limits.max_steps = 8;
+    bound.limits.max_capability_calls = 2;
+    run_session_serving(
+        Arc::clone(&runner),
+        bound,
+        (inbound, Default::default()),
+        Arc::new(RecordingDriver::default()),
+        generation.load().serving(Some(&calls)),
+        |_, _| None,
+    )
+    .await;
+    runner.thread_owner.drain().await;
+    assert_eq!(writer.last(2), "all done\n[exit code: 0]");
+    let failure = writer.last(1);
+    let id = failed_helper(&failure);
+    serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", &format!("{MESSAGE_PATH}/{id}")),
+        ])
+        .await;
+    assert_eq!(reviewer.requests(), 3);
+    assert_eq!(reviewer.cache_key(1), reviewer.cache_key(2));
+    assert_eq!(
+        reviewer.prompt(2).last().unwrap().1,
+        "[message from your parent agent]\nFinish."
+    );
+    assert_eq!(tool_message(&reviewer, 1), "hidden-result\n[exit code: 0]");
+    let prompts = reviewer.prompts.lock();
+    assert_eq!(prompts[2][..prompts[1].len()], prompts[1]);
+    let tools = reviewer.tools.lock();
+    assert_eq!(tools[1], tools[2]);
+    assert!(
+        runner
+            .metering
+            .statuses(&"writer".parse().unwrap())
+            .unwrap()[0]
+            .1
+            .used
+            .0
+            >= 355
+    );
+    assert_eq!(calls.retained.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_a_record_drops_pickup_before_the_parent_turn_ends() {
+    use dekopon_agent::memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME, Forgetting};
+
+    let directory = temporary();
+    let journal = temporary();
+    let mounted = Mounted::with_policy(directory.path(), &asking_policy()).await;
+    let writer = Arc::new(Steps::default());
+    writer
+        .then(|_| answer("Noted."))
+        .then(|_| tool_call("find", FIND_TOOL_NAME, json!({"terms":["draft"]})))
+        .then(|_| script_call("dekopon agent spawn --model local-qwen 'review the draft'"))
+        .then(|_| {
+            tool_call(
+                "forget",
+                FORGET_TOOL_NAME,
+                json!({"topic":"the draft","recordIds":[1]}),
+            )
+        })
+        .then(|prompt| {
+            let id = prompt
+                .iter()
+                .rev()
+                .find(|(_, text)| text.contains("model turn deadline exceeded"))
+                .map(|(_, text)| failed_helper(text))
+                .unwrap();
+            script_call(&format!("dekopon agent message {id} 'Finish.'"))
+        })
+        .then(|_| answer("Done."));
+    let reviewer = ModelScript::results([
+        Err(InferenceError::DeadlineExceeded),
+        Ok(answer("unexpected")),
+    ]);
+    let models = Arc::new(Models {
+        writer: Arc::new(Arc::clone(&writer)),
+        reviewer: Arc::new(Arc::clone(&reviewer)),
+    });
+    let runner = journaled_runner(mounted.broker.clone(), models, journal.path());
+    let calls = Arc::new(LiveCalls::default());
+    let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
+    let routes = routes().await;
+    let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    let serving = mounted.serve(&generation, &calls, children);
+    let mut bound = route(&routes, "writer");
+    bound.limits.max_steps = 8;
+    bound.memory = MemoryPolicy::Persistent(window());
+    bound.memory_knobs = Some(crate::config::MemoryKnobs {
+        forgetting: Forgetting::On,
+        ..knobs(window())
+    });
+    for text in ["Here is a draft.", "Review the draft and forget it."] {
+        let mut inbound = message_from(SUBJECT, text);
+        inbound.conversation = direct("second");
+        run_session_serving(
+            Arc::clone(&runner),
+            bound.clone(),
+            (inbound, Default::default()),
+            Arc::new(RecordingDriver::default()),
+            generation.load().serving(Some(&calls)),
+            |_, _| None,
+        )
+        .await;
+    }
+    runner.thread_owner.drain().await;
+    let failure = writer.last(3);
+    let id = failed_helper(&failure);
+    serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", &format!("{MESSAGE_PATH}/{id}")),
+        ])
+        .await;
+    assert!(
+        writer.last(4).contains("Removed 1 records"),
+        "{}",
+        writer.last(4)
+    );
+    assert!(
+        writer.last(5).contains("helper unavailable"),
+        "{}",
+        writer.last(5)
+    );
+    assert_eq!(reviewer.requests(), 1);
 }

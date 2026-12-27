@@ -116,6 +116,17 @@ impl InboundMessage {
         }
     }
 
+    pub(crate) fn discord_id(&self) -> Option<u64> {
+        if self.transport_kind != ChatTransportKind::Discord {
+            return None;
+        }
+        let id = match self.message_id.resumed() {
+            Some(resumed) => resumed.origin.delivery(),
+            None => self.message_id.native_id(),
+        };
+        discord::snowflake(id?)
+    }
+
     // A job's report arrives when the job ends, but a stop goes by when its work was asked for.
     pub(crate) fn asked_at(&self) -> tokio::time::Instant {
         use crate::session::JobOrigin;
@@ -645,14 +656,26 @@ impl TransportEvent {
 pub(crate) enum OwnerStop {
     All,
     Through(std::time::Instant),
+    DiscordThrough { at: std::time::Instant, id: u64 },
     ExplicitThrough(std::time::Instant),
 }
 
 impl OwnerStop {
+    pub(crate) fn through_message(message: &InboundMessage) -> Self {
+        let at = message.received_at.into_std();
+        if message.tracking.missed().is_some()
+            && let Some(id) = message.discord_id()
+        {
+            Self::DiscordThrough { at, id }
+        } else {
+            Self::Through(at)
+        }
+    }
+
     pub(crate) fn includes(self, asked: std::time::Instant, followed: bool) -> bool {
         match self {
             Self::All => true,
-            Self::Through(cutoff) => asked <= cutoff,
+            Self::Through(cutoff) | Self::DiscordThrough { at: cutoff, .. } => asked <= cutoff,
             Self::ExplicitThrough(cutoff) => !followed && asked <= cutoff,
         }
     }

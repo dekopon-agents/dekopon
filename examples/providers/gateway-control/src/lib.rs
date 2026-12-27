@@ -20,6 +20,8 @@ use spawn::{Spawn, SpawnInput};
 
 const MODELS_HINT: &str = "run `dekopon agent models` to see what you can use";
 
+const PICKUP: &str = "If a foreground helper’s model fails, run `dekopon agent message s7 \"Finish.\"` with the ID shown before this turn ends. It uses the same model and remaining budget.";
+
 struct Control;
 
 #[derive(Parser)]
@@ -27,7 +29,7 @@ struct Control;
     name = "dekopon",
     version,
     about = Control::DESCRIPTION,
-    after_help = "Examples:\n  dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n\nTips:\n  A long task: start the subagent with & and end your script. You can reply right away, people can write to you meanwhile, and its answer starts your next turn here.\n    gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &\n  An answer you need in this reply: leave the & out, or end with wait when there are several."
+    after_help = format!("Examples:\n  dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n\nTips:\n  A long task: start the subagent with & and end your script. You can reply right away, people can write to you meanwhile, and its answer starts your next turn here.\n    gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &\n  An answer you need in this reply: leave the & out, or end with wait when there are several.\n  {PICKUP}")
 )]
 struct Command {
     #[command(subcommand)]
@@ -62,9 +64,9 @@ enum AgentOperation {
         "Example: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  To message it while it runs, start it with & and find its number with jobs.\n  A subagent that runs out of time answers with what it has, and its last line says so.\n\n{MODELS_HINT}"
     ))]
     Spawn(SpawnInput),
-    /// Send a message to a running subagent, or to the agent that started you
+    /// Continue a failed foreground helper, message a running subagent or ask your parent
     #[command(
-        after_help = "It reads the message at its next step. A script it is running finishes first.\nA message costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message 3.482913 \"r-7313\"  # answer the one that asked; its question shows this number\n  dekopon agent message 3 \"wrap it up\"  # tell every subagent in job 3\n  dekopon agent message 0 \"which release?\""
+        after_help = format!("{PICKUP} Its answer prints here. Leave out --steer.\n\nA running subagent reads the message at its next step. A script it is running finishes first.\nMessaging a running subagent costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message 3.482913 \"r-7313\"  # answer the one that asked; its question shows this number\n  dekopon agent message 3 \"wrap it up\"  # tell every subagent in job 3\n  dekopon agent message 0 \"which release?\"")
     )]
     Message(MessageInput),
 }
@@ -283,6 +285,7 @@ enum Reply {
     Config,
     Json,
     Answer,
+    Pickup,
     Message,
     Question,
     Models,
@@ -306,6 +309,7 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
                 | HttpErrorCode::ResponseTooLarge
                 | HttpErrorCode::Internal),
             ) => ControlError::UncertainQuestion(code),
+            (Reply::Pickup, code) => ControlError::PickupFailed(code),
             (Reply::Answer, HttpErrorCode::Denied) => ControlError::SpawnDenied,
             (Reply::Message | Reply::Question, HttpErrorCode::Denied) => {
                 ControlError::MessageDenied
@@ -317,9 +321,15 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
             (Reply::Route | Reply::Config, status) | (Reply::Json, status @ 503) => {
                 ControlError::Refused(status)
             }
-            (Reply::Json | Reply::Answer | Reply::Message | Reply::Question | Reply::Models, _) => {
-                spawn::refusal(response)
-            }
+            (
+                Reply::Json
+                | Reply::Answer
+                | Reply::Pickup
+                | Reply::Message
+                | Reply::Question
+                | Reply::Models,
+                _,
+            ) => spawn::refusal(response),
         });
     }
     render(reply, &response.body, out)
@@ -349,7 +359,7 @@ fn render(reply: Reply, body: &[u8], out: &mut impl io::Write) -> Result<(), Con
                 serde_json::from_slice::<models::Listing>(body).map_err(ControlError::Listing)?;
             return write!(out, "{listing}").map_err(output);
         }
-        Reply::Json | Reply::Message | Reply::Question | Reply::Answer => {
+        Reply::Json | Reply::Message | Reply::Question | Reply::Answer | Reply::Pickup => {
             out.write_all(body).map_err(output)?
         }
     }
@@ -365,6 +375,7 @@ enum ControlError {
     InvalidModel,
     SpawnDenied,
     MessageDenied,
+    PickupFailed(HttpErrorCode),
     Listing(serde_json::Error),
     Input(io::ErrorKind),
     TooLarge,
@@ -388,6 +399,7 @@ impl fmt::Display for ControlError {
                 "the broker could not send the gateway control request: {code}"
             ),
             Self::SpawnDenied => f.write_str(MODELS_HINT),
+            Self::PickupFailed(code) => write!(f, "could not get the helper's answer ({code}). Check its work before starting again"),
             Self::MessageDenied => f.write_str(
                 "check a subagent with jobs, or put a question for the agent that started you in your final answer",
             ),
@@ -401,7 +413,7 @@ impl fmt::Display for ControlError {
             }
             Self::Encode(error) => write!(f, "could not encode the gateway request: {error}"),
             Self::EmptyMessage => {
-                f.write_str("the message is empty; include text after the job number")
+                f.write_str("the message is empty; include text after the target")
             }
             Self::LongMessage => f.write_str("the message is over 8192 bytes as JSON; shorten it"),
             Self::Uncertain(code) => write!(
@@ -435,6 +447,7 @@ impl Failure for ControlError {
             | Self::UncertainQuestion(_)
             | Self::Request(_)
             | Self::SpawnDenied
+            | Self::PickupFailed(_)
             | Self::MessageDenied => "http-failed",
             Self::Listing(_) => "invalid-response",
             Self::InvalidModel

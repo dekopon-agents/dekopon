@@ -125,10 +125,7 @@ impl Tracking {
     }
 
     pub(crate) fn posts(&self) -> Vec<marks::Post> {
-        self.lines()
-            .iter()
-            .filter_map(|line| line.slack_post())
-            .collect()
+        self.lines().iter().map(|line| line.post()).collect()
     }
 
     pub(crate) async fn checkpoint(&self) -> Result<(), crate::store::StoreFailed> {

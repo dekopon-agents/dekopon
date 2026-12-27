@@ -2,12 +2,7 @@ use std::str::Chars;
 
 use thiserror::Error;
 
-use super::EXTENDED_PATTERN_MAX_BYTES;
-
-const CLASS_NAMES: &[&str] = &[
-    "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space",
-    "upper", "xdigit",
-];
+use super::{EXTENDED_PATTERN_MAX_BYTES, classes::NAMED};
 
 #[derive(Debug, Error, PartialEq)]
 pub(crate) enum Refusal {
@@ -37,7 +32,7 @@ pub(crate) enum Refusal {
     UnclosedBracket,
     #[error("has `[:{0}:]` outside a bracket; write `[[:{0}:]]`")]
     BareClass(String),
-    #[error("names the class `[:{0}:]`, which does not exist; the classes are {names}", names = CLASS_NAMES.join(" "))]
+    #[error("names the class `[:{0}:]`, which does not exist; the classes are {names}", names = NAMED.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(" "))]
     ClassName(String),
     #[error("uses `[{0}` inside a bracket, which is not supported; name the characters themselves")]
     Collation(char),
@@ -87,7 +82,6 @@ struct Translation {
     extended: String,
     plain: Option<Plain>,
     before: Before,
-    ignore_case: bool,
 }
 
 impl Translation {
@@ -106,14 +100,7 @@ impl Translation {
     }
 
     fn literal(&mut self, character: char) {
-        // The engine folds only ASCII.
-        if self.ignore_case && !character.is_ascii() {
-            self.extended.push('[');
-            push_range(&mut self.extended, character, character, true);
-            self.extended.push(']');
-        } else {
-            push_escaped(&mut self.extended, character);
-        }
+        push_escaped(&mut self.extended, character);
         if let Some(plain) = &mut self.plain {
             plain.needle.push(character);
         }
@@ -121,11 +108,7 @@ impl Translation {
     }
 }
 
-pub(crate) fn translate(
-    pattern: &str,
-    ignore_case: bool,
-    used_bytes: usize,
-) -> Result<Basic, Refusal> {
+pub(crate) fn translate(pattern: &str, used_bytes: usize) -> Result<Basic, Refusal> {
     let fits = used_bytes + pattern.len() <= EXTENDED_PATTERN_MAX_BYTES;
     let mut to = Translation {
         extended: String::with_capacity(pattern.len()),
@@ -135,7 +118,6 @@ pub(crate) fn translate(
             anchored_end: false,
         }),
         before: Before::Start,
-        ignore_case,
     };
     let mut open_groups = 0_usize;
     let mut chars = pattern.chars();
@@ -145,10 +127,9 @@ pub(crate) fn translate(
             '$' if ends_here(chars.as_str()) => to.anchor('$', |plain| plain.anchored_end = true),
             '.' => to.operator(".", Before::Atom),
             '*' if to.before.repeats() => to.operator("*", Before::Atom),
-            // Before the bracket is read: folding the case of many wide ranges is slow.
             '[' if !fits => return Err(Refusal::TooLong),
             '[' => {
-                let class = bracket(&mut chars, ignore_case)?;
+                let class = bracket(&mut chars)?;
                 to.operator(&class, Before::Atom);
             }
             '\\' => match chars.next().ok_or(Refusal::TrailingBackslash)? {
@@ -218,7 +199,7 @@ fn count(chars: &mut Chars<'_>) -> Result<String, Refusal> {
     Ok(extended)
 }
 
-fn bracket(chars: &mut Chars<'_>, ignore_case: bool) -> Result<String, Refusal> {
+fn bracket(chars: &mut Chars<'_>) -> Result<String, Refusal> {
     let body = chars.as_str();
     let mut class = String::from("[");
     if let Some(rest) = body.strip_prefix('^') {
@@ -253,7 +234,11 @@ fn bracket(chars: &mut Chars<'_>, ignore_case: bool) -> Result<String, Refusal> 
                 None | Some(_) => return Err(Refusal::Range),
             },
         };
-        push_range(&mut class, character, end, ignore_case);
+        push_escaped(&mut class, character);
+        if character != end {
+            class.push('-');
+            push_escaped(&mut class, end);
+        }
     }
     let members = &members[..members.len() - chars.as_str().len() - 1];
     if let Some(name) = members
@@ -280,7 +265,7 @@ fn class_name<'a>(opening: char, chars: &mut Chars<'a>) -> Result<Option<&'a str
         return Ok(None);
     };
     let (name, rest) = rest.split_once(":]").ok_or(Refusal::UnclosedBracket)?;
-    if !CLASS_NAMES.contains(&name) {
+    if !NAMED.iter().any(|&(key, _)| name == key) {
         return Err(Refusal::ClassName(name.to_owned()));
     }
     *chars = rest.chars();
@@ -292,49 +277,4 @@ fn push_escaped(extended: &mut String, character: char) {
         extended.push('\\');
     }
     extended.push(character);
-}
-
-fn push_range(class: &mut String, start: char, end: char, ignore_case: bool) {
-    let mut push = |start, end| {
-        push_escaped(class, start);
-        if start != end {
-            class.push('-');
-            push_escaped(class, end);
-        }
-    };
-    push(start, end);
-    if !ignore_case {
-        return;
-    }
-    // No character past this has a case.
-    let cased = start..=end.min('\u{1ffff}');
-    let mut run: Option<(char, char)> = None;
-    for other in cased.flat_map(other_cases) {
-        if (start..=end).contains(&other) {
-            continue;
-        }
-        run = match run {
-            Some((first, last)) if u32::from(last) + 1 == u32::from(other) => Some((first, other)),
-            Some((first, last)) => {
-                push(first, last);
-                Some((other, other))
-            }
-            None => Some((other, other)),
-        };
-    }
-    if let Some((first, last)) = run {
-        push(first, last);
-    }
-}
-
-fn other_cases(character: char) -> impl Iterator<Item = char> {
-    fn single(mut mapped: impl ExactSizeIterator<Item = char>) -> Option<char> {
-        (mapped.len() == 1).then(|| mapped.next()).flatten()
-    }
-    let upper = single(character.to_uppercase());
-    let lower_of_upper = upper.and_then(|upper| single(upper.to_lowercase()));
-    [single(character.to_lowercase()), upper, lower_of_upper]
-        .into_iter()
-        .flatten()
-        .filter(move |other| *other != character)
 }

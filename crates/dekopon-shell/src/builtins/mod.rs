@@ -227,7 +227,10 @@ FILE starts clean: it has its own `$0`, `$1` and `$@`, and none of your variable
 options. `exit` or an error ends only FILE. It sees your `> NAME` files, and you see those it writes.
 Its commands need the same permissions as if you typed them, and share this script's time, output and
 calls. To run it again in a later message, save it to the workspace: `CMD | fs put NAME`.
-There are no flags: put `set -e` in the file. To keep its functions and variables, use `source FILE`.";
+There are no flags: put `set -e` in the file. To keep its functions and variables, use `source FILE`.
+In `case`, `[[ == ]]`, `[[ != ]]`, prefix and suffix removal and substitution, quote literal parts.
+Unquoted `*`, `?` and brackets are globs. `f=a.tar.gz; echo \"${f%.*}\"` prints `a.tar`. Double the
+`#` or `%` for the longest match. `${f/x/y}` replaces the first match, `${f//x/y}` all matches.";
 
 const SOURCE_HELP: &str = "run a script you saved, in this shell: `source FILE [ARG]...` or `. FILE [ARG]...`. Its functions
 and variables stay.

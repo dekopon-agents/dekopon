@@ -2,7 +2,7 @@ use super::*;
 use crate::session::PickUp;
 
 const NOTE: &str =
-    "and cut it here, before you answered. Nothing was run again, and your files are still there.]";
+    "and cut it here, before you answered. Nothing was run again, and your files are still there.";
 const FILED: &str = "echo filed-ticket-$((10 + 2))";
 
 #[derive(Clone, Copy, Debug)]

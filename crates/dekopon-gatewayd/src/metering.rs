@@ -508,14 +508,19 @@ fn json_bytes(messages: &[ModelMessage]) -> usize {
 }
 
 fn serialized_bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
-    let mut count = ByteCount(0);
-    match serde_json::to_writer(&mut count, value) {
-        Ok(()) => count.0,
+    match measure(value) {
+        Ok(bytes) => bytes,
         Err(error) => {
             tracing::debug!(target: "meter", error = %error, "meter.estimate.fallback");
             0
         }
     }
+}
+
+pub(crate) fn measure<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize, serde_json::Error> {
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
 }
 
 fn images(messages: &[ModelMessage]) -> usize {
