@@ -68,7 +68,7 @@ pub struct AssetInputs {
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
     pub call: crate::OpenCall,
     pub upcalls: Option<
-        dekopon_concurrency::Sender<crate::UpcallRequest, dekopon_concurrency::Backpressure>,
+        dekopon_concurrency::Sender<crate::ScriptRequest, dekopon_concurrency::Backpressure>,
     >,
 }
 

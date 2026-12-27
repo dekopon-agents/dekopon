@@ -4,7 +4,6 @@ use dekopon_agent::{
     prompt::{ScriptRuntime, turn_builtin_help},
     wake::WakeRegistrar,
 };
-use dekopon_broker_protocol::WorkSink;
 use dekopon_concurrency::{Backpressure, Sender};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -409,7 +408,6 @@ pub(super) struct Inputs {
     pub turn_calls: Option<TurnCalls>,
     pub wakes: Option<Arc<SessionWakes>>,
     pub questions: Option<Arc<dekopon_shell::Questions>>,
-    pub work: WorkSink,
 }
 
 pub(super) struct Worker {
@@ -637,8 +635,7 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
         .with_chat_asset_inputs(ChatAssetInputs::new(
             Arc::clone(&inputs.assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ))
-        .with_progress(Arc::clone(&inputs.progress), inputs.calls.clone())
-        .with_work_sink(inputs.work.clone());
+        .with_progress(Arc::clone(&inputs.progress), inputs.calls.clone());
     let leg = match &inputs.turn_calls {
         Some(calls) => leg.with_call_watch(calls.bound(
             &inputs.identifiers,
@@ -802,7 +799,6 @@ mod tests {
             turn_calls: Some(TurnCalls::new(Arc::clone(&live), routes)),
             wakes: None,
             questions: None,
-            work: WorkSink::new(|_, _, _| {}),
         };
         let leg = Handle::ALL[1].bind(open(&inputs, &message).await.unwrap());
         dekopon_test_support::supply_worker();

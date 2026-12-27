@@ -1013,12 +1013,6 @@ impl Gateway {
         {
             dekopon_core::warn_event!(event: "gateway_threads_abandoned", class: "shutdown-timeout");
         }
-        if timeout_at(deadline, self.runner.jobs.left_work.drain())
-            .await
-            .is_err()
-        {
-            dekopon_core::warn_event!(event: "gateway_left_work_cancel_abandoned", class: "timeout");
-        }
         for marks in self
             .drivers
             .values()

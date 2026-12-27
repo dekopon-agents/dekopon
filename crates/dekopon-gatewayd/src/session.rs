@@ -56,7 +56,6 @@ use crate::{
     gateway::quiet::Activity,
     jobs::{JobContext, JobFile, TurnQuestions},
     journal::{self, Journal},
-    left_work::{TurnWork, WorkScope},
     memory::{
         generation::{Deferred, PostReply},
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
@@ -2258,10 +2257,7 @@ enum SessionState {
     Streaming,
     Completing(Completion),
     Delivering,
-    Cancelled {
-        source: CancelSource,
-        by_owner: bool,
-    },
+    Cancelled(CancelSource),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2276,15 +2272,6 @@ enum StopBy {
     Other(CancelSource),
     Owner(CancelVia),
     Stream,
-}
-
-impl StopBy {
-    fn is_owner(self) -> bool {
-        match self {
-            Self::Other(_) => false,
-            Self::Owner(_) | Self::Stream => true,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -2318,7 +2305,7 @@ impl SessionCancellation {
         // Serialize with session cancellation so draining can never clear a stop.
         let state = self.state.lock();
         match *state {
-            SessionState::Cancelled { .. } => {}
+            SessionState::Cancelled(_) => {}
             SessionState::Running
             | SessionState::Streaming
             | SessionState::Completing(_)
@@ -2331,9 +2318,9 @@ impl SessionCancellation {
     pub(crate) fn running(&self) -> bool {
         match *self.state.lock() {
             SessionState::Running | SessionState::Streaming => true,
-            SessionState::Completing(_)
-            | SessionState::Delivering
-            | SessionState::Cancelled { .. } => false,
+            SessionState::Completing(_) | SessionState::Delivering | SessionState::Cancelled(_) => {
+                false
+            }
         }
     }
 
@@ -2341,7 +2328,7 @@ impl SessionCancellation {
     pub(crate) fn complete(&self) -> bool {
         let mut state = self.state.lock();
         let completion = match *state {
-            SessionState::Cancelled { .. } => return false,
+            SessionState::Cancelled(_) => return false,
             SessionState::Running | SessionState::Delivering => Completion::Sealed,
             SessionState::Streaming => Completion::Stream,
             SessionState::Completing(_) => return true,
@@ -2360,7 +2347,7 @@ impl SessionCancellation {
             SessionState::Streaming
             | SessionState::Completing(Completion::Stream | Completion::StreamStopRequested)
             | SessionState::Delivering
-            | SessionState::Cancelled { .. } => {}
+            | SessionState::Cancelled(_) => {}
         }
     }
 
@@ -2388,7 +2375,7 @@ impl SessionCancellation {
             SessionState::Delivering | SessionState::Completing(_) => {
                 *state = SessionState::Completing(Completion::Sealed);
             }
-            SessionState::Running | SessionState::Streaming | SessionState::Cancelled { .. } => {}
+            SessionState::Running | SessionState::Streaming | SessionState::Cancelled(_) => {}
         }
     }
 
@@ -2396,7 +2383,6 @@ impl SessionCancellation {
         self.cancel_as(StopBy::Other(source)) == CancelOutcome::Cancelled
     }
 
-    // Only the person whose turn it is ends what it left running, even if it was already stopping.
     pub(crate) fn cancel_for_owner(&self, via: CancelVia) -> bool {
         self.cancel_as(StopBy::Owner(via)) == CancelOutcome::Cancelled
     }
@@ -2409,10 +2395,7 @@ impl SessionCancellation {
     fn cancel_as(&self, by: StopBy) -> CancelOutcome {
         let mut state = self.state.lock();
         match &mut *state {
-            SessionState::Cancelled { by_owner, .. } => {
-                *by_owner |= by.is_owner();
-                return CancelOutcome::AlreadyCancelled;
-            }
+            SessionState::Cancelled(_) => return CancelOutcome::AlreadyCancelled,
             // The socket event stops other work now, but only Slack's refusal can take back the last write.
             SessionState::Completing(completion)
                 if *completion != Completion::Sealed
@@ -2450,28 +2433,15 @@ impl SessionCancellation {
                 via: CancelVia::NativeStop,
             },
         };
-        *state = SessionState::Cancelled {
-            source,
-            by_owner: by.is_owner(),
-        };
+        *state = SessionState::Cancelled(source);
         self.handle.cancel();
         drop(state);
         self.model.send_replace(true);
     }
 
-    pub(crate) fn cancelled_by_owner(&self) -> bool {
-        match *self.state.lock() {
-            SessionState::Cancelled { by_owner, .. } => by_owner,
-            SessionState::Running
-            | SessionState::Streaming
-            | SessionState::Completing(_)
-            | SessionState::Delivering => false,
-        }
-    }
-
     pub(crate) fn source(&self) -> Option<CancelSource> {
         match *self.state.lock() {
-            SessionState::Cancelled { source, .. } => Some(source),
+            SessionState::Cancelled(source) => Some(source),
             SessionState::Running
             | SessionState::Streaming
             | SessionState::Completing(_)
@@ -4434,19 +4404,7 @@ async fn session_turn(
         }
     };
     let identifiers = IdSequence::for_session();
-    let left_work = TurnWork::new(
-        WorkScope::new(
-            Arc::clone(&runner.jobs.left_work),
-            leg.attestation(),
-            runner.broker.clone(),
-            identifiers.clone(),
-            tokio::runtime::Handle::current(),
-        ),
-        cancellation.clone(),
-    );
-    let leg = leg
-        .with_identifiers(identifiers.clone())
-        .with_work_sink(left_work.sink());
+    let leg = leg.with_identifiers(identifiers.clone());
     let leg = if matches!(message.message_id, MessageId::Wake { .. }) {
         let threads = runner.shell_threads.clone();
         let delivery = if leg.granted().is_empty() {
@@ -5575,7 +5533,6 @@ async fn session_turn(
             turn_calls,
             wakes,
             questions,
-            work: left_work.sink(),
         },
     );
     let invoker = crate::follow::FollowInvoker::new(
@@ -6137,7 +6094,6 @@ async fn session_turn(
         .await;
 
     participant_worker.finish().await;
-    left_work.settle();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
     let opens_room = slack_history::opens_private_room(route, message, &deferred);
     let stop_keys: Vec<_> = (!shared_room)

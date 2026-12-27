@@ -2,7 +2,7 @@ use std::marker::PhantomData;
 
 use serde::de::DeserializeOwned;
 
-use super::{Capability, ImportSet, Needs, Provider, SdkFailure, WorkPhase, sealed};
+use super::{ImportSet, Needs, SdkFailure, sealed};
 
 pub struct Http(PhantomData<()>);
 
@@ -160,35 +160,6 @@ impl Needs for Spawn {
     const IMPORTS: ImportSet = ImportSet::SPAWN;
 }
 
-pub struct Stop(PhantomData<()>);
-
-impl Stop {
-    pub fn declare<C: Capability>(
-        &self,
-        phase: WorkPhase,
-        cancel: &C::Input,
-    ) -> Result<(), SdkFailure> {
-        let capability = format!("{}.{}", <C::Provider as Provider>::ID, C::NAME);
-        let input =
-            serde_json::to_string(cancel).map_err(|_invalid| SdkFailure::SerializationFailed)?;
-        #[cfg(target_arch = "wasm32")]
-        crate::stop::declare(phase, &capability, &input);
-        #[cfg(not(target_arch = "wasm32"))]
-        super::port::declare_work(phase, &capability, &input);
-        Ok(())
-    }
-}
-impl sealed::Needs for Stop {
-    fn grant() -> Result<Self, SdkFailure> {
-        #[cfg(not(target_arch = "wasm32"))]
-        super::port::require()?;
-        Ok(Self(PhantomData))
-    }
-}
-impl Needs for Stop {
-    const IMPORTS: ImportSet = ImportSet::STOP;
-}
-
 pub struct Settings<T> {
     value: T,
 }
@@ -228,14 +199,13 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn native_handles_require_a_port_before_dispatch() {
-        use super::{Monotonic, Random, Spawn, Stop, sealed::Needs as _};
+        use super::{Monotonic, Random, Spawn, sealed::Needs as _};
         let missing = Some(SdkFailure::NativePortRequired);
         assert_eq!(Clock::grant().err(), missing);
         assert_eq!(Monotonic::grant().err(), missing);
         assert_eq!(Random::grant().err(), missing);
         assert_eq!(Settings::<String>::grant().err(), missing);
         assert_eq!(Spawn::grant().err(), missing);
-        assert_eq!(Stop::grant().err(), missing);
     }
 
     #[test]

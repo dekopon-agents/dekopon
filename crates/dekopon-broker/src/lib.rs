@@ -75,8 +75,7 @@ pub fn check_secret(
 use async_trait::async_trait;
 use dekopon_broker_host::{
     BoundCredential, BrokerHostError, BrokerProviderRegistry, CommandRunOutcome, HostLogins,
-    HttpCallEvidence, LoginsByHost, ProviderCapability, ProviderManifest, StorageRejection,
-    UnusableLogin, WorkByHost,
+    HttpCallEvidence, ProviderCapability, ProviderManifest, StorageRejection, UnusableLogin,
 };
 use dekopon_broker_protocol::gateway_control::{
     ConfirmedKey, MAIL_WHO_OPERATION, MODELS_OPERATION, Scope,
@@ -96,8 +95,7 @@ use dekopon_concurrency::{Mutex, offload};
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, MemoryName, PrincipalId,
     PrincipalKind, ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn,
-    SecretSinkKind, SecretUse, SecretUseForm, SecretUseProposal, Subject, SubjectKind,
-    SubjectScope,
+    SecretSinkKind, SecretUse, SecretUseForm, Subject, SubjectKind, SubjectScope,
 };
 pub use dekopon_policy::{
     AGENT_PROMPT_ACTION, Handling, PolicyBuildError, PolicyEngine, PolicyWorld,
@@ -572,19 +570,6 @@ impl SecretUseBinding {
             secret: self.secret.clone(),
             form,
         })
-    }
-
-    fn proposal(&self) -> Option<SecretUseProposal> {
-        let SecretUse { secret, form } = self.secret_use()?;
-        match form {
-            SecretUseForm::HttpBearer => Some(SecretUseProposal::HttpBearer { secret }),
-            SecretUseForm::HttpBasic { username } => {
-                Some(SecretUseProposal::HttpBasic { secret, username })
-            }
-            SecretUseForm::HttpBot => Some(SecretUseProposal::HttpBot { secret }),
-            SecretUseForm::HttpHeader => Some(SecretUseProposal::HttpHeader { secret }),
-            SecretUseForm::VmPreconditions { .. } => None,
-        }
     }
 
     const fn sends_nothing(&self) -> bool {
@@ -3565,7 +3550,6 @@ impl Broker {
                         .map(|binding| self.secrets.grant(binding))
                         .collect(),
                 );
-                let work = WorkByHost::default();
                 let desk = LoginDesk {
                     broker: self,
                     context,
@@ -3575,9 +3559,8 @@ impl Broker {
                     defaults: bindings,
                     listed,
                     egress_profile: egress.as_ref().map(|egress| egress.profile),
-                    work: work.clone(),
                 };
-                (Some(LoginsByHost { logins, work }), Some((desk, requests)))
+                (Some(logins), Some((desk, requests)))
             }
             CommandLogin::Named
             | CommandLogin::Anonymous

@@ -1618,35 +1618,6 @@ async fn a_vm_command_naming_a_runner_it_cannot_use_hears_when_to_leave_it_out()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stop_names_the_starting_login_in_the_form_its_cancel_command_binds() {
-    let authority = "127.0.0.1:9";
-    let broker = Setup::new(
-        authority,
-        json!({ "reader": { "http-probe": { "default": [APP_A], "pick": [AUDIT] } } }),
-    )
-    .with_bindings([SecretUseBinding {
-        sink: SecretSinkKind::HttpBasic,
-        basic_username: Some("user-a".to_owned()),
-        ..secret_binding("audit", AUDIT, authority, PATH)
-    }])
-    .build(authority)
-    .await
-    .expect("broker");
-    let fetch = FETCH.parse().expect("capability");
-
-    assert_eq!(
-        broker.stop_login(&fetch, drn(AUDIT)),
-        SecretUseProposal::HttpBasic {
-            secret: drn(AUDIT),
-            username: "user-a".to_owned(),
-        }
-    );
-    for secret in [APP_A, NOWHERE] {
-        assert_eq!(broker.stop_login(&fetch, drn(secret)), bearer(secret));
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_request_outside_a_sink_none_default_is_told_of_the_open_login_that_covers_it() {
     let upstream = LoopbackServer::stalled();
     let authority = upstream.authority().to_owned();

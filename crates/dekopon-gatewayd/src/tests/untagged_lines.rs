@@ -212,6 +212,21 @@ impl Chat {
         message
     }
 
+    async fn hear_after_restart(&mut self, models: &Arc<ModelScript>) {
+        let runner = journaled_runner(
+            self.runner.broker.clone(),
+            Arc::new(Arc::clone(models)),
+            &self._directory.path().join("journal"),
+        );
+        run_session(
+            runner,
+            self.routes.routes()[0].clone(),
+            next_message(&mut self.transport).await,
+            Arc::clone(&self.driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+
     async fn settle(&mut self) {
         while let Some(result) = self.sessions.join_next().await {
             result.expect("the turn completes");
@@ -639,6 +654,71 @@ async fn a_room_quotes_each_waiting_speaker_beside_the_members_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn waiting_and_refused_room_quotes_mark_only_missing_words_across_restart() {
+    let place = Place::Group;
+    let header = "[gateway: untagged room post from u0nemi, not registered here]\n";
+    let warning = "\n[message truncated by the gateway]";
+    let room = MAX_INBOUND_TEXT_BYTES - header.len() - 2;
+    let marked = room - warning.len();
+    let plain = "x".repeat(marked - 1);
+    let exact = "e".repeat(room);
+    for (words, kept) in [
+        (format!("{plain}🛳{}", "x".repeat(200)), plain),
+        ("\"".repeat(room / 2 + 1), "\"".repeat(marked / 2)),
+        (exact.clone(), exact),
+    ] {
+        let suffix = if words == kept { "" } else { warning };
+        let quote = format!("{header}{}{suffix}", json!(kept));
+        let check = |prompt: &[(String, String)]| {
+            assert!(says(prompt, &quote));
+            let count = |part: &str| {
+                prompt
+                    .iter()
+                    .map(|(_, text)| text.matches(part).count())
+                    .sum::<usize>()
+            };
+            assert_eq!(count(header), 1);
+            assert_eq!(count(warning), usize::from(words != kept));
+        };
+        for waiting in [true, false] {
+            let models = ModelScript::new(script(["Noted.", "Next."]));
+            let mut chat = Chat::followed(
+                place,
+                [
+                    place.says(1, "u0nemi", &words),
+                    place.says(2, ALICE, "<@u0botbot> what happened?"),
+                    place.says(3, ALICE, "<@u0botbot> check again"),
+                ],
+                if waiting {
+                    vec![grants("alice"), unknown(), grants("alice")]
+                } else {
+                    vec![unknown(), grants("alice")]
+                },
+                Arc::clone(&models),
+            )
+            .await;
+            let taken = waiting.then(|| chat.take_every_place());
+            chat.hear().await;
+            if waiting {
+                chat.hear().await;
+            }
+            drop(taken);
+            chat.settle().await;
+            if waiting {
+                assert_eq!(chat.driver.replies(), ["409.", "Noted."]);
+                check(&models.prompt(2));
+            } else {
+                assert_eq!(chat.speakers(), [user("u0nemi")]);
+                assert_eq!(chat.driver.replies(), ["409."]);
+                assert_eq!(models.requests(), 2);
+            }
+            chat.hear_after_restart(&models).await;
+            check(&models.prompt(2 + usize::from(waiting)));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_short_capture_keeps_the_quote_whole_and_only_members_reach_the_summarizer() {
     use crate::memory::{
         engine,
@@ -648,13 +728,12 @@ async fn a_short_capture_keeps_the_quote_whole_and_only_members_reach_the_summar
 
     let place = Place::Group;
     let models = ModelScript::new(script(["Noted.", "Next.", "Done."]));
-    let quote =
-        "[gateway: untagged room post from u0nemi, not registered here]\n\"09:20\\n\\\"west\\\"\"";
+    let quote = "[gateway: untagged room post from u0nemi, not registered here]\n\"09:20\\n\\\"west\\\"\"\n[message truncated by the gateway]";
     let cap = quote.len() + 1;
     let mut chat = Chat::with_memory(
         place,
         [
-            place.says(1, "u0nemi", "09:20\n\"west\"🛳later"),
+            place.says(1, "u0nemi", "09:20\n\"west\"🛳later entries from the rest of the day"),
             place.says(2, ALICE, "<@u0botbot> ferry time?"),
             place.says(3, "u0other", "Gate seven"),
             place.says(4, ALICE, "<@u0botbot> remember it"),
@@ -673,8 +752,10 @@ async fn a_short_capture_keeps_the_quote_whole_and_only_members_reach_the_summar
     drop(taken);
     chat.settle().await;
     let other = "[gateway: untagged room post from u0other, not registered here]\n\"Gate seven\"";
+    let live = models.prompt(2);
+    assert!(!says(&live, "[message truncated by the gateway]"));
     heard_once_in_order(
-        &models.prompt(2),
+        &live,
         &["09:20", "🛳later", "ferry time?", other, "remember it"],
         "live",
     );
@@ -735,11 +816,16 @@ async fn a_short_capture_keeps_the_quote_whole_and_only_members_reach_the_summar
     owned.shutdown().await;
     let input = summary.prompt(0);
     heard_once_in_order(&input, &["ferry time?", "remember it"], "summary input");
-    for absent in ["09:20", "Gate seven", "u0nemi", "u0other"] {
+    for absent in [
+        "09:20",
+        "Gate seven",
+        "u0nemi",
+        "u0other",
+        "message truncated",
+    ] {
         assert!(!says(&input, absent), "{input:?}");
     }
-    chat.hear().await;
-    chat.settle().await;
+    chat.hear_after_restart(&models).await;
     let hot = models.prompt(3);
     heard_once_in_order(
         &hot,
@@ -747,8 +833,7 @@ async fn a_short_capture_keeps_the_quote_whole_and_only_members_reach_the_summar
         "captured",
     );
     assert!(!says(&hot, "🛳later"), "{hot:?}");
-    chat.hear().await;
-    chat.settle().await;
+    chat.hear_after_restart(&models).await;
     let older = models.prompt(4);
     assert!(says(&older, "Earlier ferry question"), "{older:?}");
     assert!(!says(&older, "09:20") && !says(&older, "Gate seven"));

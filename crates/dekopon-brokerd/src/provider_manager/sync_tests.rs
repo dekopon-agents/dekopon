@@ -6,6 +6,28 @@ use super::test_support::{
 use super::*;
 
 #[tokio::test]
+async fn sync_names_the_candidate_and_refused_spawn_version_before_activation() {
+    let import = "dekopon:spawn/run@0.1.0";
+    let bytes = wat::parse_str(format!(
+        r#"(component (import "{import}" (instance (export "status" (type (sub resource))))))"#
+    ))
+    .unwrap();
+    let registry = TestRegistry::start(bytes).await;
+    let directory = tempfile::tempdir().unwrap();
+    let source = format!("{}/test/provider:1.0.0", registry.authority);
+    let (manager, paths) = test_manager(
+        directory.path(),
+        &registry.authority,
+        std::slice::from_ref(&source),
+    )
+    .await;
+    let error = manager.sync().await.unwrap_err();
+    registry.stop().await;
+    test_support::assert_refused_import(&error, &source, import);
+    assert!(!paths.lock_file.exists());
+}
+
+#[tokio::test]
 async fn sync_reports_all_fetch_failures_in_provider_set_order() {
     let directory = tempfile::tempdir().expect("manager fixture");
     let registry = TestRegistry::start(cli_probe_component()).await;
