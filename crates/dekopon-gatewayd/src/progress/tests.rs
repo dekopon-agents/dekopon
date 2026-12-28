@@ -88,8 +88,7 @@ struct Recorder {
     hold_status: AtomicU32,
     hold_status_text: AtomicU32,
     hold_reaction: AtomicU32,
-    refuse_finalize: AtomicU32,
-    lose_finalize: AtomicU32,
+    finalize_error: Mutex<Option<TransportError>>,
     stall_progress: AtomicU32,
     stall_finalize: AtomicU32,
     stall_status: AtomicU32,
@@ -148,6 +147,12 @@ impl Recorder {
         if self.counted(counter) {
             tokio::time::sleep(duration).await;
         }
+    }
+
+    async fn finalize(&self, call: Call) -> Result<(), TransportError> {
+        self.push(call);
+        self.stalled(&self.stall_finalize).await;
+        self.finalize_error.lock().take().map_or(Ok(()), Err)
     }
 
     fn writes(&self) -> Vec<Call> {
@@ -226,7 +231,7 @@ impl NativeStatus for Surfaces {
         self.recorder.held(&self.recorder.hold_status)?;
         self.recorder.push(Call::Status(status));
         if self.recorder.counted(&self.recorder.refuse_status) {
-            return Err(TransportError::Response);
+            return Err(refusal());
         }
         Ok(())
     }
@@ -247,7 +252,7 @@ impl StatusText for Surfaces {
         self.recorder
             .push(Call::StatusText(text.as_str().to_owned()));
         if self.recorder.counted(&self.recorder.refuse_status_text) {
-            return Err(TransportError::Response);
+            return Err(refusal());
         }
         Ok(())
     }
@@ -265,7 +270,7 @@ impl InboundReaction for Surfaces {
         self.recorder.push(Call::Reaction(present));
         self.recorder.stalled(&self.recorder.stall_reaction).await;
         if self.recorder.counted(&self.recorder.refuse_reaction) {
-            return Err(TransportError::Response);
+            return Err(refusal());
         }
         Ok(())
     }
@@ -300,7 +305,7 @@ impl ProgressMessage for Surfaces {
         self.recorder.stalled(&self.recorder.stall_progress).await;
         self.recorder.held(&self.recorder.hold_progress)?;
         if self.recorder.counted(&self.recorder.refuse_progress) {
-            return Err(TransportError::Response);
+            return Err(refusal());
         }
         self.recorder.push(Call::Post(text.as_str().to_owned()));
         let posts = self.recorder.posts.fetch_add(1, Ordering::Relaxed);
@@ -319,7 +324,7 @@ impl ProgressMessage for Surfaces {
         self.recorder.stalled(&self.recorder.stall_progress).await;
         self.recorder.held(&self.recorder.hold_progress)?;
         if self.recorder.counted(&self.recorder.refuse_progress) {
-            return Err(TransportError::Response);
+            return Err(refusal());
         }
         self.recorder.push(Call::Edit(text.as_str().to_owned()));
         Ok(())
@@ -335,21 +340,11 @@ impl ProgressMessage for Surfaces {
         _message: &MessageRef,
         reply: &OutboundReply,
     ) -> Result<(), TransportError> {
-        self.recorder.stalled(&self.recorder.stall_finalize).await;
-        if self.recorder.counted(&self.recorder.refuse_finalize) {
-            return Err(TransportError::Response);
-        }
-        if self.recorder.counted(&self.recorder.lose_finalize) {
-            return Err(TransportError::Undelivered {
-                confirmed: 0,
-                fate: crate::transport::PostFate::Unconfirmed,
-                files: crate::transport::PostFate::Refused,
-                source: Box::new(TransportError::Response),
-            });
-        }
         if !self.slack {
-            self.recorder.push(Call::Finalize(reply.text.clone()));
-            return Ok(());
+            return self
+                .recorder
+                .finalize(Call::Finalize(reply.text.clone()))
+                .await;
         }
         let refused = if !reply.images.is_empty() {
             Some("answer-has-attachments")
@@ -362,8 +357,8 @@ impl ProgressMessage for Surfaces {
             return Err(TransportError::Service { code: code.into() });
         }
         self.recorder
-            .push(Call::SlackFinalize(Sent::of(reply, None)));
-        Ok(())
+            .finalize(Call::SlackFinalize(Sent::of(reply, None)))
+            .await
     }
 }
 
@@ -415,11 +410,9 @@ impl TextStream for Surfaces {
         reply: &OutboundReply,
         _generation: u64,
     ) -> Result<(), TransportError> {
-        if self.recorder.counted(&self.recorder.refuse_finalize) {
-            return Err(TransportError::Response);
-        }
-        self.recorder.push(Call::StreamFinalize(reply.text.clone()));
-        Ok(())
+        self.recorder
+            .finalize(Call::StreamFinalize(reply.text.clone()))
+            .await
     }
 }
 
@@ -1169,7 +1162,7 @@ async fn failed_or_exhausted_note_updates_leave_native_working_alone() {
             assert_eq!(degraded.len(), 1);
             assert!(
                 degraded[0].contains("primitive=\"status_text\"")
-                    && degraded[0].contains("category=\"response\"")
+                    && degraded[0].contains("category=\"service\"")
             );
         } else {
             harness.sink.emit(note.clone());
@@ -2285,32 +2278,143 @@ async fn a_steer_after_the_stream_began_discards_it_before_delivering_the_answer
 
 #[tokio::test(start_paused = true)]
 async fn a_refused_finalize_deletes_the_surface_but_one_that_missed_its_deadline_does_not() {
-    let reply = || Call::Reply("the answer".to_owned());
-    for (refused, tail) in [(true, vec![Call::Delete, reply()]), (false, vec![reply()])] {
-        let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
-        harness.sink.emit(started());
-        harness.sink.emit(answered_with_tool(1));
-        settle().await;
+    for error in [
+        Some(refusal()),
+        Some(TransportError::ProgressCooldown),
+        Some(TransportError::Misaddressed),
+        None,
+    ] {
+        let refused = error.is_some();
+        let (delivery, writes) = failed_edit(
+            crate::tests::pretend_target(1),
+            error,
+            Terminal::Answered(OutboundReply::text("the answer")),
+        )
+        .await;
+        assert_eq!(delivery.accepted(), refused, "{delivery:?}");
+        assert_eq!(writes[0], Call::Finalize("the answer".into()));
         if refused {
-            harness.recorder.refuse_finalize.store(1, Ordering::Relaxed);
+            assert_eq!(
+                writes[1..],
+                [Call::Delete, Call::Reply("the answer".into())]
+            );
         } else {
-            harness.recorder.stall_finalize.store(1, Ordering::Relaxed);
+            assert_eq!(delivery.failure(), Some("deadline"));
+            assert_eq!(
+                writes[1..],
+                [Call::Reply("I may not have delivered my answer.".into())]
+            );
         }
-        let delivered = harness
-            .policy
-            .terminal(Terminal::Answered(OutboundReply::text("the answer")))
-            .await;
-        assert!(
-            delivered.accepted(),
-            "refused: {refused}: the fallback is what delivered it"
-        );
-        let writes = harness.recorder.writes();
-        assert!(
-            matches!(writes[0], Call::Post(_)),
-            "refused: {refused}: {writes:?}"
-        );
-        assert_eq!(&writes[1..], tail, "refused: {refused}");
     }
+}
+
+fn refusal() -> TransportError {
+    TransportError::ReplyRefused {
+        status: 403,
+        service_code: None,
+    }
+}
+
+async fn failed_edit(
+    target: LivenessTarget,
+    error: Option<TransportError>,
+    terminal: Terminal,
+) -> (super::Delivery, Vec<Call>) {
+    let (recorder, driver) = test_driver(Offers::default(), Duration::from_secs(3));
+    let mut input = inputs(
+        driver,
+        ProgressDetail::Plain,
+        liveness(false),
+        SessionCancellation::new(),
+        None,
+    );
+    input.target = Some(target);
+    let (mut policy, sink) = ProgressPolicy::start(input);
+    sink.emit(started());
+    sink.emit(answered_with_tool(1));
+    settle().await;
+    if error.is_none() {
+        recorder.stall_finalize.store(1, Ordering::Relaxed);
+    }
+    *recorder.finalize_error.lock() = error;
+    let delivery = policy.terminal(terminal).await;
+    let mut writes = recorder.writes();
+    assert!(matches!(writes.remove(0), Call::Post(_)));
+    (delivery, writes)
+}
+
+fn discord_target() -> LivenessTarget {
+    LivenessTarget::Discord {
+        channel_id: "100".into(),
+        message_id: "200".into(),
+        conversation_id: "100".into(),
+    }
+}
+
+#[tokio::test]
+async fn unusable_edit_ids_and_misdirected_replies_are_refused_before_sending() {
+    use crate::{tests, transport::ChatTransport as _};
+
+    let api = tests::spawn_http_mock(|_, _| serde_json::Value::Null);
+    let answer = || OutboundReply::text("done");
+    for (driver, target, bad_reply) in [
+        (
+            tests::discord(&api.base).driver(),
+            discord_target(),
+            ReplyTarget::Discord {
+                channel_id: "100".into(),
+                reply_to: Some("bad".into()),
+            },
+        ),
+        (
+            tests::telegram(&api.base).driver(),
+            telegram_target(),
+            ReplyTarget::Telegram {
+                chat_id: 42,
+                reply_to: Some(0),
+                message_thread_id: None,
+            },
+        ),
+        (
+            tests::slack(&api.base).driver(),
+            slack_target(),
+            ReplyTarget::Slack {
+                channel: SLACK_CHANNEL.into(),
+                thread_ts: Some("bad".into()),
+            },
+        ),
+    ] {
+        let message = MessageRef {
+            target,
+            id: "bad".into(),
+        };
+        let error = driver
+            .progress()
+            .unwrap()
+            .finalize(&message, &answer())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TransportError::Misaddressed), "{error:?}");
+        for reply in [bad_reply, tests::pretend_reply(1)] {
+            let error = driver.reply(&reply, answer()).await.unwrap_err();
+            assert!(
+                matches!(error, TransportError::Misaddressed),
+                "{reply:?}: {error:?}"
+            );
+        }
+    }
+    let whatsapp =
+        tests::whatsapp_transport("wa", "127.0.0.1:0".parse().unwrap(), &api.base, "test");
+    let recipient = ReplyTarget::WhatsApp {
+        recipient: "bad".into(),
+    };
+    let error = whatsapp
+        .driver()
+        .reply(&recipient, answer())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TransportError::Misaddressed), "{error:?}");
+    assert!(api.calls().is_empty());
 }
 
 fn telegram_target() -> LivenessTarget {
@@ -2574,43 +2678,62 @@ async fn an_uncertain_telegram_stop_edit_still_sends_the_stopped_line() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn discord_and_telegram_final_edits_past_the_deadline_are_unconfirmed() {
+async fn a_telegram_stop_edit_past_its_deadline_posts_the_stopped_line_without_deleting() {
+    let stop = Terminal::Stopped(StopCause::Cancelled(CancelSource::Operator));
+    let (delivery, writes) = failed_edit(telegram_target(), None, stop).await;
+    assert_eq!(delivery, super::Delivery::Delivered);
+    assert_eq!(
+        writes,
+        [
+            Call::Finalize(STOPPED_REPLY.into()),
+            Call::Reply(STOPPED_REPLY.into())
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn uncertain_final_edits_and_missed_deadlines_never_repost_the_answer_on_any_service() {
     for target in [
-        LivenessTarget::Discord {
-            channel_id: "100".into(),
-            message_id: "200".into(),
-            conversation_id: "100".into(),
-        },
+        discord_target(),
         telegram_target(),
+        slack_target(),
+        crate::tests::pretend_target(1),
     ] {
-        let (recorder, driver) = test_driver(Offers::default(), Duration::from_secs(3));
-        let mut input = inputs(
-            driver,
-            ProgressDetail::Plain,
-            liveness(false),
-            SessionCancellation::new(),
-            None,
-        );
-        input.target = Some(target);
-        let (mut policy, sink) = ProgressPolicy::start(input);
-        sink.emit(started());
-        sink.emit(answered_with_tool(1));
-        settle().await;
-        recorder.stall_finalize.store(1, Ordering::Relaxed);
-        let delivery = policy
-            .terminal(Terminal::Answered(OutboundReply::text("the answer")))
+        for (error, cause) in [
+            (
+                Some(TransportError::Request(Box::new(std::io::Error::from(
+                    std::io::ErrorKind::UnexpectedEof,
+                )))),
+                "request",
+            ),
+            (
+                Some(TransportError::Unclear(Box::new(refusal()))),
+                "service",
+            ),
+            (None, "deadline"),
+        ] {
+            let (delivery, writes) = failed_edit(
+                target.clone(),
+                error,
+                Terminal::Answered(OutboundReply::text("the answer")),
+            )
             .await;
-        assert_eq!(delivery.failure(), Some("deadline"));
-        assert_eq!(
-            &recorder.writes()[1..],
-            &[Call::Reply("I may not have delivered my answer.".into())]
-        );
+            assert_eq!(delivery.failure(), Some(cause), "{target:?}: {delivery:?}");
+            assert_eq!(
+                writes,
+                [
+                    Call::Finalize("the answer".into()),
+                    Call::Reply("I may not have delivered my answer.".into()),
+                ],
+                "{target:?}: {cause}"
+            );
+        }
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn two_refusals_or_one_missed_creating_deadline_stop_the_surface_for_the_session() {
-    for (refused, category) in [(true, "response"), (false, "deadline")] {
+    for (refused, category) in [(true, "service"), (false, "deadline")] {
         let (capture, _guard) = capture();
         let harness = start_with(
             Offers::default(),
@@ -3861,6 +3984,17 @@ fn stopped_turns_use_the_failure_template_only_for_causes_without_a_fixed_reply(
     }
 }
 
+fn slack_target() -> LivenessTarget {
+    LivenessTarget::Slack {
+        channel_id: SLACK_CHANNEL.to_owned(),
+        thread_ts: SLACK_THREAD.to_owned(),
+        message_ts: SLACK_THREAD.to_owned(),
+        initiator_user_id: "U9XYZ".to_owned(),
+        initiator_team_id: "T0123ABC".to_owned(),
+        conversation_id: "d0123abc".to_owned(),
+    }
+}
+
 fn start_slack() -> (ProgressPolicy, Arc<ProgressAdapter>, Arc<Recorder>) {
     let offers = Offers {
         slack: true,
@@ -3874,14 +4008,7 @@ fn start_slack() -> (ProgressPolicy, Arc<ProgressAdapter>, Arc<Recorder>) {
         SessionCancellation::new(),
         None,
     );
-    input.target = Some(LivenessTarget::Slack {
-        channel_id: SLACK_CHANNEL.to_owned(),
-        thread_ts: SLACK_THREAD.to_owned(),
-        message_ts: SLACK_THREAD.to_owned(),
-        initiator_user_id: "U9XYZ".to_owned(),
-        initiator_team_id: "T0123ABC".to_owned(),
-        conversation_id: "d0123abc".to_owned(),
-    });
+    input.target = Some(slack_target());
     input.reply = ReplyTarget::Slack {
         channel: SLACK_CHANNEL.to_owned(),
         thread_ts: None,
@@ -3981,9 +4108,9 @@ async fn an_image_answer_whose_edit_is_refused_keeps_its_images_and_a_late_or_lo
         sink.emit(answered_with_tool(1));
         settle().await;
         match case {
-            "refused" => recorder.refuse_finalize.store(1, Ordering::Relaxed),
+            "refused" => *recorder.finalize_error.lock() = Some(refusal()),
             "late" => recorder.stall_finalize.store(1, Ordering::Relaxed),
-            _ => recorder.lose_finalize.store(1, Ordering::Relaxed),
+            _ => *recorder.finalize_error.lock() = Some(TransportError::Response),
         }
 
         let delivered = policy
@@ -4019,7 +4146,8 @@ async fn an_image_answer_whose_edit_is_refused_keeps_its_images_and_a_late_or_lo
         };
         let writes = recorder.writes();
         assert!(matches!(writes[0], Call::Post(_)), "{writes:?}");
-        assert_eq!(writes[1..], tail, "{case}");
+        assert_eq!(writes[1], finalized_text("done"), "{case}");
+        assert_eq!(writes[2..], tail, "{case}");
     }
 }
 

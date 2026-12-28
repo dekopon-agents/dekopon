@@ -1577,6 +1577,10 @@ pub enum TransportError {
         #[source]
         source: Box<TransportError>,
     },
+    #[error("the chat service may have taken this")]
+    Unclear(#[source] Box<TransportError>),
+    #[error("the target belongs to another chat service or has no usable ID, so nothing was sent")]
+    Misaddressed,
     #[error("chat service did not take the media, so its message was not sent")]
     MediaUpload(#[source] Box<TransportError>),
     #[error("chat service accepted only part of the reply")]
@@ -1647,8 +1651,10 @@ impl TransportError {
             | Self::MalformedResponse(_)
             | Self::Io(_)
             | Self::AttachmentsMissing { .. }
-            | Self::AttachmentsUnconfirmed => PostFate::Unconfirmed,
+            | Self::AttachmentsUnconfirmed
+            | Self::Unclear(_) => PostFate::Unconfirmed,
             Self::MediaUpload(_)
+            | Self::Misaddressed
             | Self::Service { .. }
             | Self::RestCooldown
             | Self::ProgressCooldown
@@ -1676,7 +1682,8 @@ impl TransportError {
 
     pub const fn category(&self) -> &'static str {
         match self {
-            Self::MediaUpload(source) => (**source).category(),
+            Self::MediaUpload(source) | Self::Unclear(source) => source.category(),
+            Self::Misaddressed => "misaddressed",
             Self::Attachment(_) => "attachment-storage",
             Self::AttachmentTask { .. } => "attachment-task",
             Self::AssetType { .. } => "asset-type",

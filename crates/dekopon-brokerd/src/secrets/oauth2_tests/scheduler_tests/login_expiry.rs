@@ -1,4 +1,5 @@
 use super::*;
+use crate::secrets::DocumentFormat;
 use dekopon_core::{Redacted, private_file::replace_private_file};
 use dekopon_model_auth::claude::setup_token;
 use time::OffsetDateTime;
@@ -14,12 +15,21 @@ fn mint(path: &Path, suffix: &str, expires: u64) {
     setup_token::store(path, &Redacted::new(format!("{TOKEN}-{suffix}")), issued).unwrap();
 }
 
-fn logins(dir: &Path, names: &[&str]) -> ScheduledCatalog {
+fn plain_projections() -> [Projection; 2] {
+    [DocumentFormat::Raw, DocumentFormat::Utf8].map(|format| Projection {
+        format,
+        ..Projection::default()
+    })
+}
+
+fn logins(dir: &Path, names: &[&str], projection: &Projection) -> ScheduledCatalog {
     let mut map = resolver(dir, "https://login.example.test/token", names);
     for name in names {
-        map.entries.get_mut(&drn(name)).unwrap().source = SecretSource::SecureFile {
+        let entry = map.entries.get_mut(&drn(name)).unwrap();
+        entry.source = SecretSource::SecureFile {
             path: dir.join(name),
         };
+        entry.projection.clone_from(projection);
     }
     ScheduledCatalog {
         resolver: Some(Arc::new(map)),
@@ -34,9 +44,15 @@ fn warnings(capture: &CaptureLayer) -> Vec<Record> {
 async fn the_first_hour_inside_thirty_days_warns_once_across_reload_without_oauth() {
     let dir = tempfile::tempdir().unwrap();
     mint(&dir.path().join("one"), "initial", EXPIRY);
-    let initial = logins(dir.path(), &["one"]);
     mint(&dir.path().join("two"), "second", EXPIRY);
-    let reloaded = logins(dir.path(), &["one", "two"]);
+    for projection in plain_projections() {
+        check_expiry(dir.path(), &projection).await;
+    }
+}
+
+async fn check_expiry(dir: &Path, projection: &Projection) {
+    let initial = logins(dir, &["one"], projection);
+    let reloaded = logins(dir, &["one", "two"], projection);
     let capture = drive_ticks(
         [0, 300, HOUR, HOUR + 300, 3 * HOUR]
             .map(|elapsed| EXPIRY - WINDOW + elapsed)
@@ -52,7 +68,10 @@ async fn the_first_hour_inside_thirty_days_warns_once_across_reload_without_oaut
     )
     .await;
     let boot = capture.events_where("dekopon_brokerd", &[("event", "credential_expiry")]);
-    assert_eq!(boot.len(), 2);
+    assert_eq!(boot.len(), 2, "{projection:?}");
+    assert!(matches!(boot[0], Record::Event { level: "INFO", .. }));
+    assert_eq!(boot[0].field("credential"), Some(drn("one").as_str()));
+    assert_eq!(boot[0].field("expires_at"), Some("2026-01-01T00:00:00Z"));
     assert_eq!(boot[0].field("remaining_seconds"), Some("2592000"));
     let alerts = warnings(&capture);
     assert_eq!(alerts.len(), 2);
@@ -78,11 +97,40 @@ async fn the_first_hour_inside_thirty_days_warns_once_across_reload_without_oaut
     for hidden in [
         "sk-ant-",
         "private-login-sentinel",
-        dir.path().to_str().unwrap(),
+        dir.to_str().unwrap(),
         "sha256",
         "digest",
     ] {
         assert!(!capture.text().contains(hidden));
+    }
+}
+
+#[tokio::test]
+async fn decoded_and_selected_values_do_not_inherit_the_file_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    mint(&dir.path().join("one"), "initial", EXPIRY);
+    for projection in [
+        json!({"format": "raw", "decodeBase64": true}),
+        json!({"format": "utf8", "decodeBase64": true}),
+        json!({"format": "json", "pointer": "/token"}),
+        json!({"format": "yaml"}),
+    ] {
+        let projection = serde_json::from_value(projection).unwrap();
+        let catalog = logins(dir.path(), &["one"], &projection);
+        let capture = drive_ticks([EXPIRY - HOUR].into_iter(), |_| catalog.clone(), |_| {}).await;
+        for event in [
+            "credential_expiry",
+            "credential_expiring",
+            "credential_expiry_unknown",
+        ] {
+            assert!(
+                capture
+                    .events_where("dekopon_brokerd", &[("event", event)])
+                    .is_empty(),
+                "{projection:?}"
+            );
+        }
+        assert!(!capture.text().contains("private-login-sentinel"));
     }
 }
 
@@ -93,7 +141,7 @@ async fn late_start_reports_each_login_and_renewal_gets_a_new_warning() {
     let second = dir.path().join("two");
     mint(&first, "initial", EXPIRY);
     mint(&second, "other", EXPIRY - 2 * HOUR);
-    let catalog = logins(dir.path(), &["one", "two"]);
+    let catalog = logins(dir.path(), &["one", "two"], &Projection::default());
     let capture = drive_ticks(
         [EXPIRY - HOUR, EXPIRY, EXPIRY + HOUR, EXPIRY + 2 * HOUR].into_iter(),
         |_| catalog.clone(),
@@ -121,6 +169,12 @@ async fn late_start_reports_each_login_and_renewal_gets_a_new_warning() {
 
 #[tokio::test]
 async fn replacements_and_removal_cannot_inherit_the_previous_deadline() {
+    for projection in plain_projections() {
+        check_replacements(&projection).await;
+    }
+}
+
+async fn check_replacements(projection: &Projection) {
     let dir = tempfile::tempdir().unwrap();
     let path = |name| dir.path().join(name);
     let names = ["edited", "replaced", "removed", "api", "undated"];
@@ -128,7 +182,7 @@ async fn replacements_and_removal_cannot_inherit_the_previous_deadline() {
         mint(&path(name), name, EXPIRY);
     }
     replace_private_file(&path("undated"), TOKEN.as_bytes()).unwrap();
-    let catalog = logins(dir.path(), &names);
+    let catalog = logins(dir.path(), &names, projection);
     let capture = drive_ticks(
         [EXPIRY - WINDOW, EXPIRY - WINDOW + HOUR, EXPIRY].into_iter(),
         |_| catalog.clone(),

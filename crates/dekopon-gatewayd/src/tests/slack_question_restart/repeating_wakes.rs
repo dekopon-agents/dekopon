@@ -35,6 +35,8 @@ async fn routes() -> Arc<RoutingTable> {
 }
 
 struct Turn {
+    driver: Arc<dyn ChatDriver>,
+    http: HttpMock,
     posts: Vec<Value>,
     model: Arc<ModelScript>,
 }
@@ -66,15 +68,18 @@ async fn turn(
     runner.wakes = Some(store);
     let runner = Arc::new(runner);
     let http = spawn_http_mock(slack_handler(Vec::new()));
+    let driver = slack(&http.base).driver();
     let mut dispatcher = Dispatcher::new(&runner, routes).with_drivers(BTreeMap::from([(
         message.transport.clone(),
-        slack(&http.base).driver(),
+        Arc::clone(&driver),
     )]));
     message.addressed = Some(true);
     dispatcher.dispatch(NO_STOP_WORDS, message);
     dispatcher.finish_sessions().await;
     Turn {
         posts: question_posts(&http),
+        driver,
+        http,
         model,
     }
 }
@@ -101,15 +106,31 @@ async fn settle(
     slack.settle_answer(shown)
 }
 
-async fn press(path: &Path, routes: &RoutingTable, posted: Value, index: usize) -> InboundMessage {
-    let mut restarted = gateway(vec![
-        press_frame("U2", &posted, (index + 1) % 4),
-        press_frame("U1", &posted, index),
-        press_frame("U1", &posted, index),
+fn only_call(http: &HttpMock, method: &str) -> Value {
+    let calls = http.calls();
+    let mut matching = calls.iter().filter(|(path, _)| path == method);
+    let (_, body) = matching
+        .next()
+        .unwrap_or_else(|| panic!("missing {method}"));
+    assert!(matching.next().is_none(), "multiple calls to {method}");
+    serde_json::from_str(body).unwrap()
+}
+
+async fn press(
+    path: &Path,
+    routes: &RoutingTable,
+    posted: &Value,
+    index: usize,
+    driver: Option<Arc<dyn ChatDriver>>,
+) -> InboundMessage {
+    let mut transport = gateway(vec![
+        press_frame("U2", posted, (index + 1) % REPEAT_LABELS.len()),
+        press_frame("U1", posted, index),
+        press_frame("U1", posted, index),
     ])
     .await;
-    let driver = restarted.driver();
-    let resolution = resolve(&driver, next_press(&mut restarted).await, routes).unwrap();
+    let driver = driver.unwrap_or_else(|| transport.driver());
+    let resolution = resolve(&driver, next_press(&mut transport).await, routes).unwrap();
     let store = wake_store(path);
     let Settled::Start(message) = settle(
         &driver,
@@ -121,8 +142,153 @@ async fn press(path: &Path, routes: &RoutingTable, posted: Value, index: usize) 
         panic!("a saved decision starts the next turn");
     };
     assert_eq!(message.subject, inbound(Chat::Group, "").subject);
-    assert!(resolve(&driver, next_press(&mut restarted).await, routes).is_none());
+    assert!(resolve(&driver, next_press(&mut transport).await, routes).is_none());
     *message
+}
+
+async fn resume(
+    path: &Path,
+    routes: &Arc<RoutingTable>,
+    message: InboundMessage,
+    command: &str,
+    index: usize,
+) -> Turn {
+    let instruction = match index {
+        0 => "Set the proposed reminder or watch now",
+        1 => "--asked for this one only",
+        _ => "Go on without setting",
+    };
+    let once;
+    let script = if index == 1 {
+        once = format!("{command} --asked");
+        &once
+    } else {
+        command
+    };
+    let resumed = turn(path, routes, "alice", message, script).await;
+    assert!(resumed.posts.is_empty());
+    let prompt = resumed.model.prompt(0);
+    assert!(
+        prompt
+            .iter()
+            .any(|(role, text)| role == "user" && text.contains(instruction)),
+        "{prompt:?}"
+    );
+    resumed
+}
+
+fn assert_repeat_policy(store: &crate::wake::WakeStore, index: usize, model: &ModelScript) {
+    let saved = store
+        .durable_for_test()
+        .unwrap()
+        .settings(&"alice".parse().unwrap(), &"reviewer".parse().unwrap())
+        .unwrap();
+    let now = SystemTime::now();
+    let expected = match index {
+        0 => RepeatPolicy::Yes,
+        1 => {
+            assert!(!saved.as_value().contains_key("repeatingWakes"));
+            RepeatPolicy::Ask
+        }
+        2 => {
+            let RepeatPolicy::NotUntil(date) = saved.repeating_wakes(now) else {
+                panic!("no expiry")
+            };
+            assert!(tool_message(model, 1).contains(&date));
+            assert_eq!(
+                saved.repeating_wakes(humantime::parse_rfc3339(&date).unwrap()),
+                RepeatPolicy::Ask
+            );
+            assert_eq!(
+                saved.repeating_wakes(now + Duration::from_secs(31 * 86400)),
+                RepeatPolicy::Ask
+            );
+            RepeatPolicy::NotUntil(date)
+        }
+        _ => RepeatPolicy::Never,
+    };
+    assert_eq!(
+        saved.repeating_wakes(now + Duration::from_secs(29 * 86400)),
+        expected
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suggested_sixteen_link_watch_honors_each_slack_choice_with_or_without_restart() {
+    let routes = routes().await;
+    let links: Vec<_> = (1..=16)
+        .map(|id| format!("https://github.com/acme/widget/pull/{id}"))
+        .collect();
+    let command = format!("wake on {} check", links.join(" "));
+    let question = sixteen_link_watch("check");
+    for (index, label) in REPEAT_LABELS.into_iter().enumerate() {
+        let selection = format!("Selected: {label}");
+        let expected = format!(
+            "Question: {question}\n{}\n{selection}",
+            REPEAT_LABELS.join(" / ")
+        );
+        let mut decisions = Vec::new();
+        for restarted in [false, true] {
+            let directory = temporary();
+            let path = directory.path();
+            let offer = turn(
+                path,
+                &routes,
+                "alice",
+                inbound(Chat::Group, "Review the work"),
+                &command,
+            )
+            .await;
+            assert_eq!(offer.model.requests(), 1);
+            assert!(stored_wakes(&wake_store(path)).is_empty());
+            let post = only_call(&offer.http, "/api/chat.postMessage");
+            let sections = assert_repeat_offer(&post, &question);
+            let shown = as_slack_returns(post.clone());
+            let driver = if restarted {
+                drop(offer.driver);
+                slack(&offer.http.base).driver()
+            } else {
+                offer.driver
+            };
+            let message = press(path, &routes, &shown, index, Some(driver)).await;
+            let edit = only_call(&offer.http, "/api/chat.update");
+            assert_eq!(edit["channel"], post["channel"]);
+            assert_eq!(edit["ts"], shown["ts"]);
+            assert_eq!(slack_size_error("chat.update", &edit), None);
+            let (selected, edited) = edit["blocks"].as_array().unwrap().split_last().unwrap();
+            assert_eq!(edited, sections);
+            assert_eq!(selected["type"], "section");
+            assert_eq!(selected["text"]["text"], selection);
+            let decision = if restarted {
+                message.text.as_str()
+            } else {
+                message.text.split_once("\nOriginal request:\n").unwrap().0
+            };
+            assert!(decision.contains(&expected));
+            decisions.push(decision.to_owned());
+            let resumed = resume(path, &routes, message, &command, index).await;
+            assert!(
+                resumed
+                    .model
+                    .prompt(0)
+                    .iter()
+                    .any(|(role, text)| role == "user" && text.contains(&expected))
+            );
+            let store = wake_store(path);
+            assert_repeat_policy(&store, index, &resumed.model);
+            let rows = stored_wakes(&store);
+            assert_eq!(rows.len(), usize::from(index < 2), "{label}");
+            if let [watch] = rows.as_slice() {
+                assert_eq!(watch["note"], "check");
+                assert_eq!(watch["kind"]["target"], json!(links));
+                assert_eq!(
+                    watch["kind"]["conclusions"],
+                    json!(["failure", "timed_out", "startup_failure"])
+                );
+            }
+        }
+        assert_eq!(decisions[0], decisions[1], "{label}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -161,10 +327,7 @@ async fn repeat_reminder_notifications_keep_consent_when_emoji_fill_the_budget()
 #[tokio::test(flavor = "multi_thread")]
 async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_chat() {
     let routes = routes().await;
-    for (index, label) in ["Yes", "Just this once", "Not for 30 days", "Never"]
-        .into_iter()
-        .enumerate()
-    {
+    for (index, label) in REPEAT_LABELS.into_iter().enumerate() {
         let directory = temporary();
         let path = directory.path();
         let offer = turn(
@@ -189,66 +352,16 @@ async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_c
         ] {
             assert!(text.contains(detail), "{text}");
         }
-        let message = press(path, &routes, as_slack_returns(post.clone()), index).await;
+        let message = press(path, &routes, &as_slack_returns(post.clone()), index, None).await;
         assert!(message.text.contains(&format!("Selected: {label}")));
-        let command = match index {
-            0 => REPEAT.to_owned(),
-            1 => {
-                assert!(message.text.contains("--asked"));
-                format!("{REPEAT} --asked")
-            }
-            _ => {
-                assert!(message.text.contains("Go on without setting"));
-                REPEAT.to_owned()
-            }
-        };
-        let resumed = turn(path, &routes, "alice", message, &command).await;
-        assert!(resumed.posts.is_empty());
-        if index == 1 {
-            let prompt = resumed.model.prompt(0);
-            assert!(
-                prompt.iter().any(
-                    |(role, text)| role == "user" && text.contains("--asked for this one only")
-                ),
-                "{prompt:?}"
-            );
-        }
+        let resumed = resume(path, &routes, message, REPEAT, index).await;
         let store = wake_store(path);
         assert_eq!(
             stored_wakes(&store).len(),
             usize::from(index < 2),
             "{label}"
         );
-        let saved = store
-            .durable_for_test()
-            .unwrap()
-            .settings(&"alice".parse().unwrap(), &"reviewer".parse().unwrap())
-            .unwrap();
-        let now = SystemTime::now();
-        let expected = match index {
-            0 => RepeatPolicy::Yes,
-            1 => RepeatPolicy::Ask,
-            2 => {
-                let RepeatPolicy::NotUntil(date) = saved.repeating_wakes(now) else {
-                    panic!("no expiry")
-                };
-                assert!(tool_message(&resumed.model, 1).contains(&date));
-                assert_eq!(
-                    saved.repeating_wakes(humantime::parse_rfc3339(&date).unwrap()),
-                    RepeatPolicy::Ask
-                );
-                assert_eq!(
-                    saved.repeating_wakes(now + Duration::from_secs(31 * 86400)),
-                    RepeatPolicy::Ask
-                );
-                RepeatPolicy::NotUntil(date)
-            }
-            _ => RepeatPolicy::Never,
-        };
-        assert_eq!(
-            saved.repeating_wakes(now + Duration::from_secs(29 * 86400)),
-            expected
-        );
+        assert_repeat_policy(&store, index, &resumed.model);
         drop(store);
         let another = turn(
             path,
@@ -365,7 +478,7 @@ async fn confirm_after_no(
             .collect::<Vec<_>>(),
         ["Yes", "Just this once", "Not for 30 days", "Never"]
     );
-    let message = press(path, routes, as_slack_returns(post.clone()), index).await;
+    let message = press(path, routes, &as_slack_returns(post.clone()), index, None).await;
     assert!(stored_wakes(&wake_store(path)).is_empty());
     let saved = saved_policy(path, routes);
     match index {
@@ -441,9 +554,7 @@ async fn an_ordinary_question_with_the_same_buttons_never_changes_repeat_setting
         Question {
             kind: dekopon_shell::QuestionKind::Ask,
             question: format!("{prefix}\n\nKeep checking?"),
-            choices: ["Yes", "Just this once", "Not for 30 days", "Never"]
-                .map(str::to_owned)
-                .into(),
+            choices: REPEAT_LABELS.map(str::to_owned).into(),
             snippet: None,
             diff_url: None,
         },
@@ -451,7 +562,7 @@ async fn an_ordinary_question_with_the_same_buttons_never_changes_repeat_setting
     .await;
     assert_eq!(shown["text"], prefix);
     let directory = temporary();
-    let message = press(directory.path(), &routes, shown, 0).await;
+    let message = press(directory.path(), &routes, &shown, 0, None).await;
     let offer = turn(directory.path(), &routes, "alice", message, REPEAT).await;
     assert_eq!(offer.posts.len(), 1);
     assert!(stored_wakes(&wake_store(directory.path())).is_empty());
@@ -484,8 +595,9 @@ async fn a_follow_press_saves_only_the_speakers_choice_and_its_turn_respects_a_l
     let message = press(
         path,
         &routes,
-        as_slack_returns(offer.posts.into_iter().next().unwrap()),
+        &as_slack_returns(offer.posts.into_iter().next().unwrap()),
         0,
+        None,
     )
     .await;
     {
@@ -581,7 +693,7 @@ async fn a_failed_choice_write_leaves_the_buttons_for_a_retry_after_restart() {
         StoreError::Sqlite { code: Some(_), .. }
     ));
     drop(acquired);
-    drop(press(path, &routes, posted, 0).await);
+    drop(press(path, &routes, &posted, 0, None).await);
     let store = wake_store(path);
     let saved = store
         .durable_for_test()

@@ -214,7 +214,7 @@ impl Driver {
             | LivenessTarget::Slack { .. }
             | LivenessTarget::Discord { .. }
             | LivenessTarget::Telegram { .. }
-            | LivenessTarget::WhatsApp { .. } => Err(TransportError::Response),
+            | LivenessTarget::WhatsApp { .. } => Err(TransportError::Misaddressed),
         }
     }
     async fn images(
@@ -254,10 +254,10 @@ impl ChatDriver for Driver {
             asked,
         } = target
         else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
-        if server != self.server.id() {
-            return Err(TransportError::Response);
+        if server != self.server.id() || self.server.container(container).is_none() {
+            return Err(TransportError::Misaddressed);
         }
         let context = reply.footer.as_ref().map(|footer| footer.line().to_owned());
         let (text, files) = self.images(reply).await?;
@@ -336,7 +336,7 @@ impl ProgressMessage for Driver {
         {
             Ok(())
         } else {
-            Err(TransportError::Response)
+            Err(TransportError::Misaddressed)
         }
     }
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
@@ -344,7 +344,7 @@ impl ProgressMessage for Driver {
         if self.server.progress(&message.id, "", Progress::Delete) {
             Ok(())
         } else {
-            Err(TransportError::Response)
+            Err(TransportError::Misaddressed)
         }
     }
     async fn finalize(
@@ -368,7 +368,7 @@ impl ProgressMessage for Driver {
         ) {
             Ok(())
         } else {
-            Err(TransportError::Response)
+            Err(TransportError::Misaddressed)
         }
     }
 }
