@@ -3939,10 +3939,8 @@ async fn a_job_delivers_the_answer_and_other_output_when_the_history_is_too_larg
             .then(|prompt| {
                 let job: Value =
                     serde_json::from_str(prompt.last().unwrap().1.lines().next().unwrap()).unwrap();
-                script_call(&format!(
-                    "dekopon agent logs {}",
-                    job["subagents"][0]["id"].as_str().unwrap()
-                ))
+                let id = job["subagents"][0]["id"].as_str().unwrap();
+                script_call(&format!("dekopon agent logs {id}; kill {id}"))
             })
             .then(|_| answer("Done."));
         reviewer
@@ -3986,6 +3984,12 @@ async fn a_job_delivers_the_answer_and_other_output_when_the_history_is_too_larg
         }
         let refusal = writer.last(if via_notice { 4 } else { 3 });
         assert!(refusal.contains("history exceeds 4 MiB"), "{refusal}");
+        assert!(
+            refusal.ends_with(&format!(
+                "subagent {id} already stopped. If its history is available, try `dekopon agent message {id} \"...\"`. If it cannot continue, check its work before starting again.\n[exit code: 1]"
+            )),
+            "{refusal}"
+        );
         assert_eq!(reviewer.asked(), 2);
         room.serving
             .finish(&[("POST", "/v1/subagents/local-qwen"), ("POST", LOGS_PATH)])

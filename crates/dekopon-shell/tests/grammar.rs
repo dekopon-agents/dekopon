@@ -5,7 +5,9 @@
     clippy::unwrap_used,
     reason = "tests spawn, join and build runtimes freely; production sites carry their own expectation"
 )]
-use dekopon_process::{CallBudget, ExitCode, JobId, JobSummary, Limits, TreeContext};
+use dekopon_process::{
+    CallBudget, ExitCode, JobId, JobSummary, Limits, SubagentHandle, TreeContext,
+};
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::mpsc, time::Duration};
 
@@ -3894,6 +3896,7 @@ struct StubJobs {
     waited: Mutex<Vec<JobId>>,
     evicted: Mutex<Vec<JobId>>,
     killed: Mutex<Vec<JobId>>,
+    killed_subagents: Mutex<Vec<SubagentHandle>>,
 }
 
 impl StubJobs {
@@ -4023,16 +4026,42 @@ impl JobControl for StubJobs {
         self.killed.lock().push(id);
         Ok(())
     }
+
+    fn kill_subagent(&self, id: SubagentHandle) -> Result<(), JobRefusal> {
+        self.killed_subagents.lock().push(id);
+        Ok(())
+    }
 }
 
 #[test]
 fn an_invalid_subagent_id_stops_nothing_in_a_mixed_kill() {
     let invoker = WithJobs::default();
     let shell = Interpreter::new(Limits::default(), shell_threads());
-    for id in ["s0", "s07", "s+7", "s3.1"] {
-        let outcome = shell.run(&format!("kill 1 {id}"), &invoker);
-        assert!(outcome.output.contains("`kill s7`"), "{outcome:?}");
+    for id in ["%s7", "3.1", "parent", "s0", "s07", "s+7", "s3.1"] {
+        let outcome = shell.run(&format!("kill 1 s7 {id}"), &invoker);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{id}: {outcome:?}");
+        for hint in [
+            "`jobs`",
+            "`kill s7` stops one subagent and its work",
+            "`kill 4` or `kill %4` stops the whole job and its descendants",
+        ] {
+            assert!(outcome.output.contains(hint), "{id}: {outcome:?}");
+        }
         assert!(invoker.jobs.killed.lock().is_empty());
+        assert!(invoker.jobs.killed_subagents.lock().is_empty());
+    }
+    let outcome = shell.run("kill %4 s7", &invoker);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(*invoker.jobs.killed.lock(), [JobId::new(4)]);
+    assert_eq!(*invoker.jobs.killed_subagents.lock(), [SubagentHandle(7)]);
+}
+
+#[test]
+fn job_only_commands_ask_for_a_job_number() {
+    for script in ["wait s7", "jobs --result s7"] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+        assert_eq!(outcome.output, "expected a job id: %N or N");
     }
 }
 

@@ -1,18 +1,19 @@
 use crate::{JobRead, JobWait, job::Collection};
 use serde_json::Value;
+use std::num::{NonZeroU64, ParseIntError};
 
 use super::{BuiltinContext, CommandFailure, CommandResult};
 use dekopon_process::{ExitCode, JobId, JobState, SubagentHandle};
 
+fn parse_job_id(word: &str) -> Result<JobId, ParseIntError> {
+    word.strip_prefix('%')
+        .unwrap_or(word)
+        .parse::<NonZeroU64>()
+        .map(|number| JobId::new(number.get()))
+}
+
 fn id(word: &str) -> Result<JobId, CommandFailure> {
-    let digits = word.strip_prefix('%').unwrap_or(word);
-    let number = digits
-        .parse::<u64>()
-        .map_err(|_invalid| CommandFailure::usage("expected a job id: %N or N"))?;
-    if number == 0 {
-        return Err(CommandFailure::usage("expected a job id: %N or N"));
-    }
-    Ok(JobId::new(number))
+    parse_job_id(word).map_err(|_invalid| CommandFailure::usage("expected a job id: %N or N"))
 }
 
 fn control<'a>(context: &'a BuiltinContext<'_>) -> &'a dyn crate::JobControl {
@@ -211,15 +212,12 @@ enum Target {
 
 impl Target {
     fn parse(word: &str) -> Result<Self, CommandFailure> {
+        const HINT: &str = "Use `jobs` to find IDs. `kill s7` stops one subagent and its work. `kill 4` or `kill %4` stops the whole job and its descendants.";
+        let invalid = |error| CommandFailure::usage(format!("{error}. {HINT}"));
         let Some(digits) = word.strip_prefix('s') else {
-            return id(word).map(Self::Job);
+            return parse_job_id(word).map(Self::Job).map_err(invalid);
         };
-        const HINT: &str = "use a subagent ID from `jobs`, such as `kill s7`";
-        let handle = SubagentHandle(
-            digits
-                .parse()
-                .map_err(|error| CommandFailure::usage(format!("{error}; {HINT}")))?,
-        );
+        let handle = SubagentHandle(digits.parse().map_err(invalid)?);
         if handle.0 == 0 || handle.to_string() != word {
             return Err(CommandFailure::usage(HINT));
         }

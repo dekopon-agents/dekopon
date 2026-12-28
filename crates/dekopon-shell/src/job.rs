@@ -27,7 +27,9 @@ pub enum JobRefusal {
     Finished(JobId),
     #[error("no subagent {0} of yours in this chat. `jobs` lists them.")]
     NotYourSubagent(SubagentHandle),
-    #[error("subagent {0} already stopped. Use `dekopon agent message {0} \"...\"` to continue.")]
+    #[error(
+        "subagent {0} already stopped. If its history is available, try `dekopon agent message {0} \"...\"`. If it cannot continue, check its work before starting again."
+    )]
     SubagentEnded(SubagentHandle),
     #[error("background jobs are unavailable")]
     Off,
