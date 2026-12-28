@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Arrival, AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
-    LivenessTarget, MessageId, Ordering, PostFailure, PostFate, ReplyTarget, SlackReplier,
-    SlackTransport, Span, Subject, TransportError, Value, arrival, bound_inbound,
+    LivenessTarget, MessageId, NOTIFICATION_MAX_LENGTH, Ordering, PostFailure, PostFate,
+    ReplyTarget, SlackReplier, SlackTransport, Span, Subject, TransportError, Value, arrival,
+    bound_inbound,
     call::{Call, Failed, Retry},
-    canonical_timestamp, json, notification_text, push_decoded, record_conversation,
+    canonical_timestamp, json, notification_length, notification_prefix, notification_text,
+    push_decoded, record_conversation,
     removal::already_gone,
 };
 use crate::{
@@ -311,6 +313,27 @@ fn section(text: &str) -> Value {
     json!({"type":"section", "text":{"type":"plain_text", "text":text, "emoji":false}})
 }
 
+fn notification(kind: QuestionKind, text: &str, answer: Option<&str>) -> String {
+    let selection = answer.map_or_else(String::new, |answer| format!("\n{answer}"));
+    let limit = match kind {
+        QuestionKind::Ask => return format!("{}{selection}", notification_text(text)),
+        QuestionKind::RepeatingWakes => {
+            NOTIFICATION_MAX_LENGTH.saturating_sub(notification_length(&selection))
+        }
+    };
+    let shown = notification_prefix(text, limit);
+    if shown.len() < text.len()
+        && let Some((proposal, consent)) = text.rsplit_once("\n\n")
+    {
+        let tail = format!("\n[Proposal shortened.]\n\n{consent}");
+        if let Some(room) = limit.checked_sub(notification_length(&tail)) {
+            let prefix = notification_prefix(proposal, room);
+            return format!("{prefix}{tail}{selection}");
+        }
+    }
+    format!("{shown}{selection}")
+}
+
 fn blocks(question: &Question) -> Vec<Value> {
     const SECTION_MAX_CHARS: usize = 3_000;
     let mut blocks = Vec::new();
@@ -377,7 +400,8 @@ impl SlackReplier {
             })
             .collect::<Vec<_>>();
         content.push(json!({"type":"actions","elements":buttons}));
-        let mut body = json!({"channel":channel_id,"text":notification_text(&task.question.text()),"blocks":content,
+        let text = notification(task.question.kind, &task.question.text(), None);
+        let mut body = json!({"channel":channel_id,"text":text,"blocks":content,
             "mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
         if let Some(thread) = &task.conversation.thread {
             body["thread_ts"] = json!(thread);
@@ -564,7 +588,7 @@ impl SlackReplier {
         content.push(section(&answer));
         let edit = json!({
             "channel": press.channel, "ts": press.timestamp, "mrkdwn": false,
-            "text": format!("{}\n{answer}", notification_text(&question)), "blocks": content,
+            "text": notification(task.question.kind, &question, Some(&answer)), "blocks": content,
         });
         let mut text = format!(
             "Continue the original task with this decision.\nQuestion: {question}\n{answer}"

@@ -3,7 +3,7 @@ use super::*;
 use crate::transport::{
     SlackRoomText,
     slack::{
-        SlackTransport,
+        SlackTransport, notification_length,
         question::{Pending, Press, Resolution},
     },
 };
@@ -360,6 +360,26 @@ fn sixteen_link_watch() -> String {
     watch
 }
 
+fn assert_repeat_notifications(post: &Value, edit: &Value, question: &str) {
+    let labels = "Yes / Just this once / Not for 30 days / Never";
+    let (proposal, consent) = question.rsplit_once("\n\n").unwrap();
+    for (body, selection) in [(post, ""), (edit, "\nSelected: Just this once")] {
+        let text = body["text"].as_str().unwrap();
+        let full = format!("{question}\n{labels}{selection}");
+        if notification_length(&full) <= 3_000 {
+            assert_eq!(text, full);
+        } else {
+            assert!(text.starts_with(proposal.lines().next().unwrap()));
+            assert!(
+                text.ends_with(&format!("{consent}\n{labels}{selection}")),
+                "missing consent or choices in {text}"
+            );
+            assert!(text.contains("[Proposal shortened.]"));
+            assert!(notification_length(text) <= 3_000);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_repeat_offer_and_its_choice_survive_restart_in_one_message() {
     let routes = any_chat("reviewer").await;
@@ -394,15 +414,7 @@ async fn a_long_repeat_offer_and_its_choice_survive_restart_in_one_message() {
         }
         assert_eq!(shown, question.question);
         assert_eq!(sections.len(), count);
-        if shown.contains('\n') {
-            assert!(
-                sections[0]["text"]["text"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with('\n')
-            );
-        }
-        assert!(post["text"].as_str().unwrap().chars().count() <= 4_000);
+        assert!(notification_length(post["text"].as_str().unwrap()) <= 3_000);
         assert_eq!(actions["type"], "actions");
         let buttons = actions["elements"].as_array().unwrap();
         assert_eq!(buttons.len(), 4);
@@ -431,6 +443,15 @@ async fn a_long_repeat_offer_and_its_choice_survive_restart_in_one_message() {
         assert_eq!(slack_size_error("chat.update", &rebuilt.edit), None);
         let fallback = rebuilt.edit["text"].as_str().unwrap();
         assert!(fallback.ends_with("Selected: Just this once"));
+        if shown.contains('\n') {
+            assert!(
+                sections[0]["text"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with('\n')
+            );
+            assert_repeat_notifications(&post, &rebuilt.edit, &shown);
+        }
         assert_eq!(selected["type"], "section");
         assert_eq!(selected["text"]["text"], "Selected: Just this once");
         let text = rebuilt.message.unwrap().text;
