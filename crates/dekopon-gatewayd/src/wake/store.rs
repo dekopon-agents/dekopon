@@ -1482,8 +1482,13 @@ impl WakeStore {
             .filter(|wake| wake.shown_to(person, space))
             .filter_map(|wake| {
                 let subscription = wake.subscription()?;
-                (wake.follows_on(now).is_some() || subscription.has_news())
-                    .then(|| subscription_summary(wake, subscription, now))
+                (wake.follows_on(now).is_some()
+                    || subscription.has_news()
+                    || wake
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| !pending.consumed()))
+                .then(|| subscription_summary(wake, subscription, now))
             })
             .collect()
     }
@@ -1498,24 +1503,32 @@ impl WakeStore {
         report: &PullRequestReport,
         now: SystemTime,
     ) -> Result<(), StoreFailed> {
+        struct Heard {
+            id: WakeId,
+            anchor: Anchor,
+            links: Vec<GithubLink>,
+        }
         let heard: Vec<_> = self.mutate(
             |_| WakeOperation::Expired,
             |wakes| {
-                wakes
-                    .iter_mut()
-                    .filter(|wake| wake.hears(report, now))
-                    .map(|wake| {
-                        if let WakeKind::Subscription(subscription) = &mut wake.kind {
-                            subscription.hear(report, millis(now));
-                            wake.tell_news(now);
-                        }
-                        wake.clone()
-                    })
-                    .collect()
+                let mut heard = Vec::new();
+                for wake in wakes.iter_mut().filter(|wake| wake.hears(report, now)) {
+                    if let WakeKind::Subscription(subscription) = &mut wake.kind {
+                        heard.push(Heard {
+                            id: wake.id,
+                            anchor: wake.anchor.clone(),
+                            links: subscription.hear(report, millis(now)),
+                        });
+                        wake.tell_news(now);
+                    }
+                }
+                heard
             },
         )?;
         for wake in heard {
-            wake.record_lifecycle(WakeOperation::Fired);
+            for link in &wake.links {
+                record_subscription(wake.id, &wake.anchor, link, WakeOperation::Fired);
+            }
         }
         Ok(())
     }
@@ -1756,7 +1769,7 @@ impl WakeStore {
                     return Err(WakeRefusal::NotFound);
                 }
                 subscription.remove(link);
-                if subscription.end().is_some() && !subscription.has_news() {
+                if subscription.links().is_empty() {
                     return Ok(Some(wakes.remove(index)));
                 }
                 if subscription.has_news() {
@@ -2268,17 +2281,16 @@ fn subscription_summary(
     subscription: &Subscription,
     now: SystemTime,
 ) -> SubscriptionSummary {
+    let mut queued = subscription.queued_links();
     let links = if wake.follows_on(now).is_some() {
+        queued.retain(|link| !subscription.links().contains(link));
         subscription.links().to_vec()
     } else {
+        if queued.is_empty() {
+            queued.extend_from_slice(subscription.links());
+        }
         Vec::new()
     };
-    let mut queued = Vec::new();
-    for link in subscription.queued_links() {
-        if !links.contains(link) && !queued.contains(link) {
-            queued.push(link.clone());
-        }
-    }
     SubscriptionSummary {
         id: wake.id,
         links,

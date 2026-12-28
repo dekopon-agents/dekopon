@@ -441,18 +441,80 @@ fn a_direct_messages_follow_is_the_persons_to_list_and_cancel() {
     assert!(wakes::stored_wakes(&store).is_empty());
 }
 
-fn two_pulls(store: &WakeStore, now: SystemTime) -> SubscriptionSummary {
-    let mut watch = request(subscription_target("acme/widget", 17), "note".into());
+pub(super) fn two_pulls(store: &WakeStore, anchor: Anchor, now: SystemTime) -> SubscriptionSummary {
+    let mut watch = request(
+        subscription_target("acme/widget", 17),
+        "say how it went".into(),
+    );
     watch
         .links
         .push("https://github.com/acme/other/pull/17".parse().unwrap());
-    let Subscribed::New(summary) = store
-        .subscribe(subscription_anchor(), watch, now, FOLLOWED)
-        .unwrap()
-    else {
+    let Subscribed::New(summary) = store.subscribe(anchor, watch, now, FOLLOWED).unwrap() else {
         panic!("new watch")
     };
     summary
+}
+
+#[test]
+fn a_closing_is_recorded_for_the_matched_link_even_if_the_last_live_link_is_removed() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let anchor = subscription_anchor();
+    let now = SystemTime::now();
+    let summary = two_pulls(&store, anchor.clone(), now);
+    store
+        .hear(&report(News::Closed { merged: true }), now)
+        .unwrap();
+    store
+        .cancel_subscription(&anchor, Some(&anchor), summary.id, Some(&summary.links[1]))
+        .unwrap();
+    let (_, ticket) = begun(&store, only(store.take_due(now).unwrap()));
+    ticket.settle(HANDLED).unwrap();
+    for operation in ["fired", "closed"] {
+        let events = capture.events_where(
+            "dekopon_gatewayd::wake::store",
+            &[("subscription.operation", operation)],
+        );
+        assert_eq!(events.len(), 1, "{operation}");
+        assert_eq!(
+            events[0].field("github.link"),
+            Some(summary.links[0].to_string().as_str()),
+            "{operation}"
+        );
+    }
+}
+
+#[test]
+fn an_expired_watch_with_a_pending_post_can_be_found_and_cancelled_after_restart() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let anchor = subscription_anchor();
+    let summary = two_pulls(&store, anchor.clone(), now - FOLLOWED);
+    let delivery = only(store.take_due(now).unwrap());
+    let message = delivery.fired.into_inbound();
+    let admission = crate::wake::store::NewsAdmission::for_message(&store, &message).unwrap();
+    assert!(message.message_id.starts_its_turn());
+    admission.admit().unwrap();
+    delivery
+        .ticket
+        .settle(crate::wake::DeliveryDisposition::Unposted(
+            "undelivered".into(),
+        ))
+        .unwrap();
+    let bounds = store.bounds();
+    drop(admission);
+    drop(store);
+    let restored = wakes::restored_wakes(directory.path(), bounds);
+    let listed = restored.list_subscriptions(&anchor, Some(&anchor), now);
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].links.is_empty());
+    assert_eq!(listed[0].queued, summary.links);
+    restored
+        .cancel_subscription(&anchor, Some(&anchor), listed[0].id, None)
+        .unwrap();
+    assert!(wakes::stored_wakes(&restored).is_empty());
 }
 
 #[test]
@@ -460,7 +522,7 @@ fn queued_news_from_another_pull_prevents_a_single_target_rollback() {
     let directory = temporary();
     let store = wakes::wake_store(directory.path());
     let now = SystemTime::now();
-    let summary = two_pulls(&store, now);
+    let summary = two_pulls(&store, subscription_anchor(), now);
     store.hear(&finished(1, 1), now).unwrap();
     store
         .hear(&report(News::Closed { merged: true }), now)
@@ -503,7 +565,7 @@ fn cancelling_either_closed_pull_keeps_the_other_closing_across_restart() {
         let store = wakes::wake_store(directory.path());
         let anchor = subscription_anchor();
         let now = SystemTime::now();
-        let summary = two_pulls(&store, now);
+        let summary = two_pulls(&store, subscription_anchor(), now);
         let mut closing = report(News::Closed { merged: true });
         store.hear(&closing, now).unwrap();
         let waiting = only(store.take_due(now).unwrap());

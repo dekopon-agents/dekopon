@@ -337,7 +337,7 @@ impl Subscription {
             && self.links().iter().any(|link| self.matches(link, report))
     }
 
-    pub(crate) fn hear(&mut self, report: &PullRequestReport, now_ms: u64) {
+    pub(crate) fn hear(&mut self, report: &PullRequestReport, now_ms: u64) -> Vec<GithubLink> {
         let links = self
             .links()
             .iter()
@@ -369,9 +369,10 @@ impl Subscription {
         }
         self.targets.news.push(Waiting {
             news: report.news.clone(),
-            links,
+            links: links.clone(),
         });
         self.bound();
+        links
     }
 
     pub(crate) fn expire(&mut self) {
@@ -383,19 +384,22 @@ impl Subscription {
         self.bound();
     }
 
-    pub(crate) fn queued_links(&self) -> impl Iterator<Item = &GithubLink> {
-        self.targets.queued_links()
+    pub(crate) fn queued_links(&self) -> Vec<GithubLink> {
+        let mut queued = Vec::new();
+        for link in self.targets.queued_links() {
+            if !queued.contains(link) {
+                queued.push(link.clone());
+            }
+        }
+        queued
     }
 
     pub(crate) fn includes(&self, link: &GithubLink) -> bool {
-        self.targets.links.contains(link) || self.queued_links().any(|other| other == link)
+        self.targets.links.contains(link) || self.targets.queued_links().any(|other| other == link)
     }
 
     pub(crate) fn remove(&mut self, link: &GithubLink) {
         self.targets.links.retain(|other| other != link);
-        if self.targets.links.is_empty() && self.ended.is_none() {
-            self.ended = Some(Ending::Closed);
-        }
         let mut told = self.retained_told();
         self.targets.news.retain_mut(|event| {
             let was_told = told > 0;
@@ -409,6 +413,11 @@ impl Subscription {
         if self.targets.news.is_empty() {
             self.told = 0;
             self.omitted = 0;
+        }
+        if self.targets.links.is_empty() {
+            self.ended.get_or_insert(Ending::Closed);
+            // A refused post still needs authorization after admission consumes the news.
+            self.targets.links = self.queued_links();
         }
     }
 

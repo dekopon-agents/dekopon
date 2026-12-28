@@ -392,6 +392,26 @@ async fn a_person_who_wrote_into_a_cut_watch_turn_can_continue_only_with_history
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closing_owes_only_the_note_and_failure_after_a_refused_answer_or_progress_post() {
+    refused_watch_posts(|room| {
+        watching(room);
+        close_watch(room);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closing_still_owes_its_failure_notice_after_the_last_live_url_is_removed() {
+    refused_watch_posts(|room| {
+        let summary = subscriptions::two_pulls(&room.store, anchor(), SystemTime::now());
+        close_watch(room);
+        room.store
+            .cancel_subscription(&anchor(), None, summary.id, Some(&summary.links[1]))
+            .unwrap();
+    })
+    .await;
+}
+
+async fn refused_watch_posts(prepare: impl Fn(&Room)) {
     use dekopon_model::error::{InferenceError, ProviderFailure};
     for failed in [false, true] {
         let result = if failed {
@@ -401,13 +421,16 @@ async fn a_closing_owes_only_the_note_and_failure_after_a_refused_answer_or_prog
         };
         let models = ModelScript::results([result]);
         let mut room = open(temporary(), Arc::new(Arc::clone(&models)));
-        watching(&room);
-        close_watch(&room);
+        prepare(&room);
         room.chat.refusals.store(usize::MAX, Ordering::SeqCst);
         let serving = room.serve().await;
         room.offered(5).await;
         assert_eq!(models.requests(), 1);
         let row = &wakes::stored_wakes(&room.store)[0];
+        assert_eq!(
+            row["kind"]["target"],
+            json!({"repository":"acme/widget","number":17})
+        );
         let pending = &row["pending"];
         assert_eq!(pending["text"], "");
         assert_eq!(pending["notice"], "say how it went");
