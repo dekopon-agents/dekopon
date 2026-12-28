@@ -3,6 +3,7 @@ use dekopon_core::github::{
     GithubId, GithubLink, GithubNumber, GithubWord, PullRequestRef, RepoFullName, Sha,
 };
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap as _};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const REMEMBERED_RUNS: usize = 256;
 const WAITING_NEWS: usize = 32;
@@ -86,12 +87,75 @@ struct Waiting {
     links: Vec<GithubLink>,
 }
 
+impl Waiting {
+    const fn is_run(&self) -> bool {
+        match self.news {
+            News::RunFinished(_) => true,
+            News::Closed { .. } | News::IssueClosed | News::Expired => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RunCheck {
+    script: String,
+    queued: Vec<Waiting>,
+    current: Vec<Waiting>,
+    omitted: usize,
+    look: Look,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(
+    deny_unknown_fields,
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum Look {
+    First,
+    Again { at_ms: u64 },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum Lease {
+    #[default]
+    Idle,
+    Running,
+    Superseded,
+}
+
+impl RunCheck {
+    fn remove(&mut self, link: &GithubLink) {
+        for events in [&mut self.current, &mut self.queued] {
+            events.retain_mut(|event| {
+                event.links.retain(|other| other != link);
+                !event.links.is_empty()
+            });
+        }
+        if self.current.is_empty() {
+            self.look = Look::First;
+            if self.queued.is_empty() {
+                self.omitted = 0;
+            }
+        }
+    }
+
+    fn links(&self) -> impl Iterator<Item = &GithubLink> {
+        self.current
+            .iter()
+            .chain(&self.queued)
+            .flat_map(|event| &event.links)
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Batch {
     events: Vec<Waiting>,
     earlier: usize,
     ended: bool,
     fallback: Vec<GithubLink>,
+    result: Option<String>,
 }
 
 impl Batch {
@@ -159,6 +223,11 @@ impl Batch {
                 .collect::<Vec<_>>()
                 .join(", ");
             lines.push_str(&format!("\n- {links}: {}", event.news.line()));
+        }
+        if let Some(result) = &self.result
+            && self.events.iter().any(Waiting::is_run)
+        {
+            lines.push_str(result);
         }
         lines
     }
@@ -266,6 +335,12 @@ impl Serialize for Targets {
 pub(crate) struct Subscription {
     #[serde(flatten)]
     targets: Targets,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check: Option<Box<RunCheck>>,
+    #[serde(skip)]
+    lease: Lease,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) conclusions: Vec<GithubWord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -292,6 +367,9 @@ impl Subscription {
                 news: Vec::new(),
                 admitted: Vec::new(),
             },
+            check: None,
+            lease: Lease::Idle,
+            result: None,
             conclusions,
             last_heard_ms: None,
             heard: Vec::new(),
@@ -299,6 +377,106 @@ impl Subscription {
             ended: None,
             told: 0,
         }
+    }
+
+    pub(crate) fn set_script(&mut self, script: Option<String>) {
+        if let Lease::Running = self.lease {
+            self.lease = Lease::Superseded;
+        }
+        self.check = script.map(|script| {
+            Box::new(RunCheck {
+                script,
+                queued: Vec::new(),
+                current: Vec::new(),
+                omitted: 0,
+                look: Look::First,
+            })
+        });
+    }
+
+    pub(crate) fn check_at(&self) -> Option<SystemTime> {
+        let check = self.check.as_ref()?;
+        match self.lease {
+            Lease::Running | Lease::Superseded => None,
+            Lease::Idle if check.current.is_empty() && check.queued.is_empty() => None,
+            Lease::Idle => Some(match check.look {
+                Look::First => UNIX_EPOCH,
+                Look::Again { at_ms } => UNIX_EPOCH + Duration::from_millis(at_ms),
+            }),
+        }
+    }
+
+    pub(crate) fn take_check(&mut self) -> Option<(String, Box<Batch>)> {
+        let check = self.check.as_mut()?;
+        if check.current.is_empty() {
+            check.current = std::mem::take(&mut check.queued);
+        }
+        self.lease = Lease::Running;
+        Some((
+            check.script.clone(),
+            Box::new(Batch {
+                events: check.current.clone(),
+                ..Batch::default()
+            }),
+        ))
+    }
+
+    pub(crate) fn release_check(&mut self) -> bool {
+        match std::mem::take(&mut self.lease) {
+            Lease::Running => true,
+            Lease::Superseded | Lease::Idle => false,
+        }
+    }
+
+    pub(crate) fn finish_check(
+        &mut self,
+        batch: &Batch,
+        verdict: Option<crate::wake::Verdict>,
+        now: SystemTime,
+    ) {
+        use crate::wake::Verdict;
+        if !self.release_check() {
+            return;
+        }
+        let Some(check) = self.check.as_mut() else {
+            return;
+        };
+        let mut events = std::mem::take(&mut check.current);
+        if events.is_empty() {
+            return;
+        }
+        let omitted = std::mem::take(&mut check.omitted);
+        events.retain_mut(|event| {
+            let Some(allowed) = batch.events.iter().find(|other| other.news == event.news) else {
+                return false;
+            };
+            event.links.retain(|link| allowed.links.contains(link));
+            !event.links.is_empty()
+        });
+        let look = std::mem::replace(&mut check.look, Look::First);
+        if events.is_empty() {
+            return;
+        }
+        self.result = Some(match verdict {
+            None => return,
+            Some(Verdict::Wait { .. }) => {
+                if let Look::First = look {
+                    check.current = events;
+                    check.omitted = omitted;
+                    check.look = Look::Again {
+                        at_ms: crate::store::millis(now + Duration::from_secs(60)),
+                    };
+                }
+                return;
+            }
+            Some(Verdict::Fire { output }) => format!("\n[gateway: the probe printed:]\n{output}"),
+            Some(Verdict::Failed { exit, output }) => {
+                format!("\n[gateway: the probe exited {}:]\n{output}", exit.get())
+            }
+        });
+        self.omitted = self.omitted.saturating_add(omitted);
+        self.targets.news.extend(events);
+        self.bound();
     }
 
     pub(crate) fn links(&self) -> &[GithubLink] {
@@ -391,15 +569,26 @@ impl Subscription {
         } else {
             self.targets.links = remain;
         }
-        self.targets.news.push(Waiting {
+        let event = Waiting {
             news: report.news.clone(),
             links: links.clone(),
-        });
+        };
+        match (&mut self.check, &report.news) {
+            (Some(check), News::RunFinished(_)) => check.queued.push(event),
+            (Some(check), News::Closed { .. } | News::IssueClosed | News::Expired) => {
+                for link in &links {
+                    check.remove(link);
+                }
+                self.targets.news.push(event);
+            }
+            (None, _) => self.targets.news.push(event),
+        }
         self.bound();
         links
     }
 
     pub(crate) fn expire(&mut self) {
+        self.set_script(None);
         self.ended = Some(Ending::Expired);
         self.targets.news.push(Waiting {
             news: News::Expired,
@@ -409,19 +598,31 @@ impl Subscription {
     }
 
     pub(crate) fn news_links(&self) -> Vec<GithubLink> {
-        distinct(self.targets.news_links())
+        distinct(self.targets.news_links().chain(self.check_links()))
     }
 
     pub(crate) fn queued_links(&self) -> Vec<GithubLink> {
-        distinct(self.targets.queued_links())
+        distinct(self.targets.queued_links().chain(self.check_links()))
+    }
+
+    fn check_links(&self) -> impl Iterator<Item = &GithubLink> {
+        self.check.iter().flat_map(|check| check.links())
     }
 
     pub(crate) fn includes(&self, link: &GithubLink) -> bool {
-        self.targets.links.contains(link) || self.targets.queued_links().any(|other| other == link)
+        self.targets.links.contains(link)
+            || self
+                .targets
+                .queued_links()
+                .chain(self.check_links())
+                .any(|other| other == link)
     }
 
     pub(crate) fn remove(&mut self, link: &GithubLink) {
         let ended_post = self.end().is_some() && self.has_admitted_links();
+        if let Some(check) = &mut self.check {
+            check.remove(link);
+        }
         self.targets.links.retain(|other| other != link);
         self.targets.admitted.retain(|other| other != link);
         let mut told = self.retained_told();
@@ -434,6 +635,9 @@ impl Subscription {
             }
             !event.links.is_empty()
         });
+        if !self.targets.news.iter().any(Waiting::is_run) {
+            self.result = None;
+        }
         if self.targets.news.is_empty() {
             self.told = 0;
             self.omitted = 0;
@@ -445,10 +649,30 @@ impl Subscription {
     }
 
     pub(crate) fn bound(&mut self) -> bool {
+        let mut omitted = 0;
+        if let Some(check) = &mut self.check {
+            let available = WAITING_NEWS.saturating_sub(self.targets.news.len());
+            omitted = (check.current.len() + check.queued.len()).saturating_sub(available);
+            let current = omitted.min(check.current.len());
+            check.current.drain(..current);
+            check.queued.drain(..omitted - current);
+            check.omitted = check.omitted.saturating_add(omitted);
+            if check.current.is_empty() {
+                check.look = Look::First;
+            }
+        }
         let dropped = self.targets.news.len().saturating_sub(WAITING_NEWS);
         self.targets.news.drain(..dropped);
         self.omitted = self.omitted.saturating_add(dropped);
-        dropped > 0
+        dropped > 0 || omitted > 0
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.end().is_some() && !self.has_waiting()
+    }
+
+    pub(crate) fn has_waiting(&self) -> bool {
+        self.has_news() || self.check_links().next().is_some()
     }
 
     pub(crate) fn has_news(&self) -> bool {
@@ -490,6 +714,9 @@ impl Subscription {
         self.omitted = self.omitted.saturating_sub(told);
         self.ended = self.end();
         self.targets.news.drain(..retained);
+        if !self.targets.news.iter().any(Waiting::is_run) {
+            self.result = None;
+        }
     }
 
     fn batch(&self, events: &[Waiting], earlier: usize) -> Box<Batch> {
@@ -513,6 +740,7 @@ impl Subscription {
             earlier,
             ended: self.end().is_some(),
             fallback,
+            result: self.result.clone(),
         })
     }
 

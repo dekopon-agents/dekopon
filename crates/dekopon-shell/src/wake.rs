@@ -37,7 +37,7 @@ fn checks_watch_for(pull_request: &PullRequestRef) -> String {
 
 pub(crate) const HELP: &str = concat!("wake COMMAND
   at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
-  on URL... [--where conclusion=VALUE[,VALUE]] NOTE [--asked]  Watch 1 to 16 GitHub links together.
+  on URL... [--where conclusion=VALUE[,VALUE]] [--script SCRIPT] NOTE [--asked]  Watch 1 to 16 GitHub links together.
   when SCRIPT --every T --for T [--post] NOTE  Watch until ready or time runs out.
   list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
   cancel ID                           Cancel a pending wake. A turn that has already started goes on.
@@ -49,13 +49,21 @@ pub(crate) const HELP: &str = concat!("wake COMMAND
 Use --asked with wake every or wake on only when this person asked for it in this conversation, e.g. wake every 1d 'Review open pull requests.' --asked
 Otherwise the gateway uses their choice or asks with buttons, ending this turn. Each reminder or batch of GitHub events can cost one turn.
 
-WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:00-05:00. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts are read-only. $PREV holds the previous output.
+WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:00-05:00. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts are read-only. For timers, $PREV holds the previous output.
 
 The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm. A repeat keeps its time in UTC, so it moves an hour when the person's clocks change. Times missed while the gateway was down come once, late, and then it's back on time.
 
     wake on https://github.com/owner/repo/pull/42 'Fix what failed.'
 
-Pull requests wake on failure, timed_out or startup_failure on the current commit and end on closing. Use --where conclusion=success,failure to replace that set. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Comments stay quiet. Give the same links to renew with a new note and filter. For forks and merge queues use a script:
+Pull requests wake on failure, timed_out or startup_failure on the current commit and end on closing. Use --where conclusion=success,failure to replace that set. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Comments stay quiet. Give the same links to replace the note, filter and script. Omit --script to remove it.
+
+With --script, each matching run (including passes unless --where narrows it) triggers a read-only check without a model. $PREV is empty. Exit 1 gets one more look a minute later, then the batch is forgotten. Runs arriving meanwhile share the next check. Each exit 0 costs a turn with the events and output, even for identical results from separate late runs. Closing and expiry wake you directly.
+
+To hear when all checks finish, wait for pending checks even if one has failed:
+
+    ", r#"wake on https://github.com/owner/repo/pull/42 --script 'checks=$(gh pr checks 42 -R owner/repo --json name,bucket); s=$?; case $s in 0|1|8) ;; *) exit $s;; esac; result=$(printf "%s\n" "$checks" | jq -r "if length == 0 or any(.[]; .bucket == \"pending\") then \"pending\" else map(select(.bucket == \"fail\" or .bucket == \"cancel\") | .name) | if length == 0 then \"all passed\" else \"failed: \" + join(\", \") end end") || exit 2; [ -n "$result" ] || exit 2; [ "$result" = pending ] && exit 1; echo "$result"' 'Report the final checks.'"#, "
+
+For forks and merge queues use a timer. This one reports the first failure:
 
     ", checks_watch!(), "
 
@@ -371,7 +379,11 @@ impl WakeRefusal {
 }
 
 pub trait WakeRegistrar: Send + Sync {
-    fn subscribe(&self, request: SubscriptionRequest) -> Result<Subscribed, WakeRefusal>;
+    fn subscribe(
+        &self,
+        request: SubscriptionRequest,
+        tree: &TreeContext,
+    ) -> Result<Subscribed, WakeRefusal>;
 
     fn list_subscriptions(&self) -> Result<Vec<SubscriptionSummary>, WakeRefusal>;
 
@@ -476,6 +488,8 @@ enum WakeCall {
         #[arg(long = "where")]
         filter: Option<String>,
         #[arg(long)]
+        script: Option<String>,
+        #[arg(long)]
         asked: bool,
     },
 }
@@ -497,6 +511,7 @@ enum BasicCall {
 pub struct SubscriptionRequest {
     pub links: Vec<GithubLink>,
     pub conclusions: Vec<GithubWord>,
+    pub script: Option<String>,
     pub note: String,
     pub consent: WatchConsent,
 }
@@ -512,6 +527,7 @@ impl SubscriptionRequest {
     fn read(
         values: Vec<String>,
         filter: Option<&str>,
+        script: Option<String>,
         asked: bool,
     ) -> Result<Self, CommandFailure> {
         let (urls, notes): (Vec<_>, Vec<_>) =
@@ -539,29 +555,41 @@ impl SubscriptionRequest {
         let [note] = notes.try_into().map_err(|notes: Vec<String>| {
             CommandFailure::usage(format!("Got these notes: {notes:?}. {FORMS}"))
         })?;
-        if filter.is_some() && !links.iter().any(|link| matches!(link, GithubLink::Pull(_))) {
+        let recurring = links.iter().any(|link| matches!(link, GithubLink::Pull(_)));
+        if script.is_some() && !recurring {
+            return Err(CommandFailure::usage(
+                "--script needs a pull request. Leave off --script or add a /pull/42 link.",
+            ));
+        }
+        if filter.is_some() && !recurring {
             return Err(CommandFailure::usage(
                 "--where conclusion needs a pull request. Leave off --where or add a /pull/42 link.",
             ));
         }
-        let choices = filter.unwrap_or("conclusion=failure,timed_out,startup_failure");
-        let Some(values) = choices.strip_prefix("conclusion=") else {
-            return Err(CommandFailure::usage(
-                "Use --where conclusion=success,failure.",
-            ));
-        };
         let mut conclusions = Vec::new();
-        for value in values.split(',') {
-            let word = GithubWord::new(value).map_err(|error| {
-                CommandFailure::usage(format!(
-                    "{value:?}: {error}. Use --where conclusion=success,failure."
-                ))
-            })?;
-            conclusions.push(word);
+        if let Some(choices) = filter.or_else(|| {
+            script
+                .is_none()
+                .then_some("conclusion=failure,timed_out,startup_failure")
+        }) {
+            let Some(values) = choices.strip_prefix("conclusion=") else {
+                return Err(CommandFailure::usage(
+                    "Use --where conclusion=success,failure.",
+                ));
+            };
+            for value in values.split(',') {
+                let word = GithubWord::new(value).map_err(|error| {
+                    CommandFailure::usage(format!(
+                        "{value:?}: {error}. Use --where conclusion=success,failure."
+                    ))
+                })?;
+                conclusions.push(word);
+            }
         }
         Ok(Self {
             links,
             conclusions,
+            script,
             note,
             consent: if asked {
                 WatchConsent::Requested
@@ -575,6 +603,10 @@ impl SubscriptionRequest {
         let mut lines = Vec::new();
         for link in &self.links {
             let detail = match link {
+                GithubLink::Pull(pr) if self.conclusions.is_empty() => format!(
+                    "all runs on the current commit, including passes, and closing, which ends this link. Check now: gh pr checks {} -R {}",
+                    pr.number, pr.repository
+                ),
                 GithubLink::Pull(pr) => {
                     let conclusions = self
                         .conclusions
@@ -602,13 +634,21 @@ impl SubscriptionRequest {
                     attempt,
                 } => {
                     let flag = attempt.map_or_else(String::new, |n| format!(" --attempt {n}"));
+                    let action = if self.script.is_some() {
+                        "runs the script"
+                    } else {
+                        "wakes"
+                    };
                     format!(
-                        "completion, even on success, wakes and ends this link. Check now: gh run view {id}{flag} -R {repository}"
+                        "completion, even on success, {action} and ends this link. Check now: gh run view {id}{flag} -R {repository}"
                     )
                 }
                 GithubLink::Discussion(_) => continue,
             };
             lines.push(format!("{link}: {detail}"));
+        }
+        if let Some(script) = &self.script {
+            lines.push(format!("Check finished runs without a model. Exit 1 waits for one more check a minute later. Each ready result or error can cost a turn. Closing and expiry wake directly.\nScript: {script}"));
         }
         lines.join("\n")
     }
@@ -617,13 +657,14 @@ impl SubscriptionRequest {
 fn following(
     registrar: &dyn WakeRegistrar,
     request: SubscriptionRequest,
+    tree: &TreeContext,
 ) -> Result<String, WakeRefusal> {
     let description = request.description();
     let fallback = request.links.iter().find_map(|link| match link {
         GithubLink::Pull(pr) => Some(format!("\nRuns from forks and merge queues name no pull request and aren't heard by its link. Use: {}", checks_watch_for(pr))),
         GithubLink::Issue(_) | GithubLink::Run { .. } | GithubLink::Discussion(_) => None,
     }).unwrap_or_default();
-    let (summary, before) = match registrar.subscribe(request)? {
+    let (summary, before) = match registrar.subscribe(request, tree)? {
         Subscribed::New(summary) => (summary, String::new()),
         Subscribed::Again { now, previous_note } => (
             now,
@@ -814,9 +855,10 @@ pub(crate) fn wake(
         WakeCall::On {
             values,
             filter,
+            script,
             asked,
         } => {
-            let mut request = SubscriptionRequest::read(values, filter.as_deref(), asked)?;
+            let mut request = SubscriptionRequest::read(values, filter.as_deref(), script, asked)?;
             if !asked && context.invoker.questions().is_none() {
                 request.consent = WatchConsent::NoButtons;
             }
@@ -839,6 +881,9 @@ pub(crate) fn wake(
     })?;
     match &action {
         Action::Follow(request) => {
+            if request.script.is_some() {
+                authorize(context, WATCH_CAPABILITY, serde_json::json!({}))?;
+            }
             for link in &request.links {
                 if matches!(link, GithubLink::Discussion(_)) {
                     continue;
@@ -867,7 +912,7 @@ pub(crate) fn wake(
         }
         Recurrence::Other | Recurrence::Requested | Recurrence::Suggested => match action {
             Action::Basic(call) => call.run(registrar, tree),
-            Action::Follow(request) => following(registrar, request),
+            Action::Follow(request) => following(registrar, request, tree),
         },
     };
     let text = match result {
@@ -984,7 +1029,7 @@ mod tests {
             .map(|id| format!("https://github.com/owner/repo/pull/{id}"))
             .collect();
         urls.insert(7, "check".to_owned());
-        let request = super::SubscriptionRequest::read(urls, None, false).unwrap();
+        let request = super::SubscriptionRequest::read(urls, None, None, false).unwrap();
         assert_eq!(request.links.len(), 16);
         assert_eq!(request.note, "check");
         assert_eq!(
@@ -994,6 +1039,35 @@ mod tests {
                 .map(super::GithubWord::as_str)
                 .collect::<Vec<_>>(),
             ["failure", "timed_out", "startup_failure"]
+        );
+    }
+
+    #[test]
+    fn event_scripts_default_to_all_conclusions_unless_filtered() {
+        let issue = "https://github.com/owner/repo/issues/42";
+        let run = "https://github.com/owner/repo/actions/runs/12";
+        let pull = "https://github.com/owner/repo/pull/42";
+        let read = |urls: &[&str], filter| {
+            let values = urls
+                .iter()
+                .copied()
+                .chain(["report"])
+                .map(str::to_owned)
+                .collect();
+            super::SubscriptionRequest::read(values, filter, Some("exit 1".into()), true)
+        };
+        let mixed = read(&[issue, run, pull], None).unwrap();
+        assert!(mixed.conclusions.is_empty());
+        assert!(mixed.description().contains("including passes"));
+        assert!(mixed.description().contains("Script: exit 1"));
+        let filtered = read(&[pull], Some("conclusion=failure")).unwrap();
+        assert_eq!(
+            filtered.conclusions,
+            [super::GithubWord::new("failure").unwrap()]
+        );
+        assert!(
+            WakeCall::try_parse_from(["on", pull, "--script", "exit 1", "--post", "report"])
+                .is_err()
         );
     }
 
@@ -1043,8 +1117,9 @@ mod tests {
                     WakeCall::On {
                         values,
                         filter,
+                        script,
                         asked,
-                    } => super::SubscriptionRequest::read(values, filter.as_deref(), asked)
+                    } => super::SubscriptionRequest::read(values, filter.as_deref(), script, asked)
                         .unwrap()
                         .links[0]
                         .capability(),
