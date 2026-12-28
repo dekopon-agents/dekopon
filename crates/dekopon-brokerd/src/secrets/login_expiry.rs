@@ -1,0 +1,165 @@
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+use dekopon_concurrency::offload;
+use dekopon_core::{FileHygieneError, FileTier, SecretDrn, read_trusted_file_with_handle};
+use dekopon_model_auth::claude::setup_token;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use super::{
+    HARD_MAX_SOURCE_RESPONSE_BYTES, MapResolver, ScheduledCatalog, SecretSource, file_category,
+};
+
+const HOUR: u64 = 3600;
+const WINDOW: i64 = time::Duration::days(30).whole_seconds();
+const KIND: &str = "Claude setup token";
+
+#[derive(Default)]
+pub(crate) struct LoginExpiries {
+    next_check: u64,
+    seen: BTreeMap<SecretDrn, Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    known: Option<OffsetDateTime>,
+    warned: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Unknown {
+    #[error("secureFile unavailable ({})", file_category(.0))]
+    File(#[from] FileHygieneError),
+    #[error("{0}")]
+    Metadata(#[from] setup_token::ExpiryError),
+    #[error("cannot format the expiry")]
+    Date(#[from] time::error::Format),
+}
+
+impl MapResolver {
+    fn login_files(&self) -> impl Iterator<Item = (&SecretDrn, &Path)> {
+        self.entries.iter().filter_map(|(drn, entry)| {
+            if let SecretSource::SecureFile { path } = &entry.source
+                && entry.projection.is_raw()
+            {
+                Some((drn, path.as_path()))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn inspect_logins(&self) -> BTreeMap<SecretDrn, Result<OffsetDateTime, Unknown>> {
+        self.login_files()
+            .filter_map(|(drn, path)| {
+                let expiry = read_trusted_file_with_handle(
+                    path,
+                    self.expected_uid,
+                    FileTier::Private,
+                    HARD_MAX_SOURCE_RESPONSE_BYTES,
+                )
+                .map_err(Unknown::File)
+                .and_then(|(file, bytes)| {
+                    setup_token::expires_at(&file, &bytes).map_err(Unknown::Metadata)
+                });
+                expiry.transpose().map(|date| (drn.clone(), date))
+            })
+            .collect()
+    }
+}
+
+impl LoginExpiries {
+    pub(crate) fn reload(&mut self) {
+        self.next_check = 0;
+    }
+
+    pub(crate) async fn check(
+        &mut self,
+        current: &ScheduledCatalog,
+        active: &impl Fn() -> ScheduledCatalog,
+        clock: impl Fn() -> u64,
+    ) {
+        let Some(resolver) = current
+            .resolver
+            .as_ref()
+            .filter(|r| r.login_files().next().is_some())
+        else {
+            self.seen.clear();
+            return;
+        };
+        let now = clock();
+        if now < self.next_check {
+            return;
+        }
+        let resolver = Arc::clone(resolver);
+        let logins = match offload(move || resolver.inspect_logins()).await {
+            Ok(logins) => logins,
+            Err(error) => {
+                dekopon_core::error_event!(
+                    event: "credential_expiry_inspection_failed",
+                    class: dekopon_core::TaskOutcome::from(error).category()
+                );
+                return;
+            }
+        };
+        if !current.same_generation(&active()) {
+            return;
+        }
+        self.next_check = now.saturating_add(HOUR);
+        self.seen.retain(|drn, _| logins.contains_key(drn));
+        for (drn, expiry) in logins {
+            let previous = self.seen.get(&drn);
+            let report_unknown = previous.is_none_or(|seen| seen.known.is_some());
+            let seen = self.seen.entry(drn.clone()).or_default();
+            if let Err(reason) = expiry.and_then(|date| seen.record(&drn, date, now)) {
+                seen.known = None;
+                if report_unknown {
+                    dekopon_core::info_event!(
+                        event: "credential_expiry_unknown",
+                        class: "unknown-expiry",
+                        credential = %drn,
+                        cause = %reason
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Seen {
+    fn record(&mut self, drn: &SecretDrn, date: OffsetDateTime, now: u64) -> Result<(), Unknown> {
+        let remaining = date
+            .unix_timestamp()
+            .saturating_sub(i64::try_from(now).unwrap_or(i64::MAX));
+        let expiry = date.format(&Rfc3339)?;
+        if self.known != Some(date) {
+            self.known = Some(date);
+            dekopon_core::info_event!(
+                event: "credential_expiry",
+                class: "login",
+                credential = %drn,
+                kind = KIND,
+                expires_at = %expiry,
+                remaining_seconds = remaining
+            );
+        }
+        if remaining < WINDOW && self.warned != Some(date) {
+            self.warned = Some(date);
+            let status = if remaining <= 0 {
+                "overdue".to_owned()
+            } else {
+                let left = std::time::Duration::from_secs(remaining.unsigned_abs());
+                format!("{} remaining", humantime::format_duration(left))
+            };
+            dekopon_core::warn_event!(
+                event: "credential_expiring",
+                class: "expiring",
+                credential = %drn,
+                kind = KIND,
+                expires_at = %expiry,
+                remaining_seconds = remaining,
+                cause = %format_args!("{drn} ({KIND}) expires at {expiry} ({status}). Renew with dekopon-gatewayd auth claude login --token-file PATH using this credential's secureFile path.")
+            );
+        }
+        Ok(())
+    }
+}

@@ -60,9 +60,11 @@ use crate::secret_lints::Finding;
 use crate::token_issuer::{Issuer, JwtSource, SelfSignedIssuer, SignedJwtConfigError};
 
 pub(crate) mod chatgpt;
+mod login_expiry;
 pub(crate) mod oauth2;
 mod slot;
 
+pub(crate) use login_expiry::LoginExpiries;
 pub use slot::{SecretSlot, SecretSlotError};
 
 pub const SECRET_MAP_API_VERSION: &str = "dekopon.dev/secret-map/v1alpha1";

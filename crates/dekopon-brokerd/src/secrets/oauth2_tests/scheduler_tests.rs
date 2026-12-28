@@ -4,6 +4,7 @@ use super::*;
 use crate::{ShutdownDeadline, refresh_scheduler, secrets::ScheduledCatalog};
 
 mod integrate_tests;
+mod login_expiry;
 
 #[tokio::test]
 async fn a_check_passes_only_a_login_its_next_use_could_mint() {

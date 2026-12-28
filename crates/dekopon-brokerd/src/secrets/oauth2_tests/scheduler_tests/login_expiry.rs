@@ -1,0 +1,211 @@
+use super::*;
+use dekopon_core::{Redacted, private_file::replace_private_file};
+use dekopon_model_auth::claude::setup_token;
+use time::OffsetDateTime;
+
+const TOKEN: &str = "sk-ant-oat01-private-login-sentinel";
+const HOUR: u64 = 3600;
+const EXPIRY: u64 = 1_767_225_600;
+const WINDOW: u64 = 30 * 24 * HOUR;
+
+fn mint(path: &Path, suffix: &str, expires: u64) {
+    let issued = OffsetDateTime::from_unix_timestamp(expires.try_into().unwrap()).unwrap()
+        - time::Duration::days(365);
+    setup_token::store(path, &Redacted::new(format!("{TOKEN}-{suffix}")), issued).unwrap();
+}
+
+fn logins(dir: &Path, names: &[&str]) -> ScheduledCatalog {
+    let mut map = resolver(dir, "https://login.example.test/token", names);
+    for name in names {
+        map.entries.get_mut(&drn(name)).unwrap().source = SecretSource::SecureFile {
+            path: dir.join(name),
+        };
+    }
+    ScheduledCatalog {
+        resolver: Some(Arc::new(map)),
+    }
+}
+
+fn warnings(capture: &CaptureLayer) -> Vec<Record> {
+    capture.events_where("dekopon_brokerd", &[("event", "credential_expiring")])
+}
+
+#[tokio::test]
+async fn the_first_hour_inside_thirty_days_warns_once_across_reload_without_oauth() {
+    let dir = tempfile::tempdir().unwrap();
+    mint(&dir.path().join("one"), "initial", EXPIRY);
+    let initial = logins(dir.path(), &["one"]);
+    mint(&dir.path().join("two"), "second", EXPIRY);
+    let reloaded = logins(dir.path(), &["one", "two"]);
+    let capture = drive_ticks(
+        [0, 300, HOUR, HOUR + 300, 3 * HOUR]
+            .map(|elapsed| EXPIRY - WINDOW + elapsed)
+            .into_iter(),
+        |i| {
+            if i < 3 {
+                initial.clone()
+            } else {
+                reloaded.clone()
+            }
+        },
+        |_| {},
+    )
+    .await;
+    let boot = capture.events_where("dekopon_brokerd", &[("event", "credential_expiry")]);
+    assert_eq!(boot.len(), 2);
+    assert_eq!(boot[0].field("remaining_seconds"), Some("2592000"));
+    let alerts = warnings(&capture);
+    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts[1].field("credential"), Some(drn("two").as_str()));
+    assert_eq!(alerts[1].field("remaining_seconds"), Some("2588100"));
+    let alert = &alerts[0];
+    assert!(matches!(alert, Record::Event { level: "WARN", .. }));
+    assert_eq!(alert.field("message"), Some("credential.expiring"));
+    assert_eq!(alert.field("credential"), Some(drn("one").as_str()));
+    assert_eq!(alert.field("kind"), Some("Claude setup token"));
+    assert_eq!(alert.field("expires_at"), Some("2026-01-01T00:00:00Z"));
+    assert_eq!(alert.field("remaining_seconds"), Some("2588400"));
+    let cause = alert.field("cause").unwrap();
+    for detail in [
+        drn("one").as_str(),
+        "Claude setup token",
+        "2026-01-01T00:00:00Z",
+        "29days 23h remaining",
+        "dekopon-gatewayd auth claude login --token-file",
+    ] {
+        assert!(cause.contains(detail), "{detail}");
+    }
+    for hidden in [
+        "sk-ant-",
+        "private-login-sentinel",
+        dir.path().to_str().unwrap(),
+        "sha256",
+        "digest",
+    ] {
+        assert!(!capture.text().contains(hidden));
+    }
+}
+
+#[tokio::test]
+async fn late_start_reports_each_login_and_renewal_gets_a_new_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("one");
+    let second = dir.path().join("two");
+    mint(&first, "initial", EXPIRY);
+    mint(&second, "other", EXPIRY - 2 * HOUR);
+    let catalog = logins(dir.path(), &["one", "two"]);
+    let capture = drive_ticks(
+        [EXPIRY - HOUR, EXPIRY, EXPIRY + HOUR, EXPIRY + 2 * HOUR].into_iter(),
+        |_| catalog.clone(),
+        |i| {
+            if i == 0 {
+                mint(&first, "renewed", EXPIRY + WINDOW);
+                fs::remove_file(&second).unwrap();
+            }
+        },
+    )
+    .await;
+    let alerts = warnings(&capture);
+    assert_eq!(alerts.len(), 3);
+    for (event, name, left) in [
+        (&alerts[0], "one", "3600"),
+        (&alerts[1], "two", "-3600"),
+        (&alerts[2], "one", "2588400"),
+    ] {
+        assert_eq!(event.field("credential"), Some(drn(name).as_str()));
+        assert_eq!(event.field("remaining_seconds"), Some(left));
+    }
+    assert!(alerts[1].field("cause").unwrap().contains("overdue"));
+    assert_eq!(alerts[2].field("expires_at"), Some("2026-01-31T00:00:00Z"));
+}
+
+#[tokio::test]
+async fn replacements_and_removal_cannot_inherit_the_previous_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name| dir.path().join(name);
+    let names = ["edited", "replaced", "removed", "api", "undated"];
+    for name in ["edited", "replaced", "removed", "api"] {
+        mint(&path(name), name, EXPIRY);
+    }
+    replace_private_file(&path("undated"), TOKEN.as_bytes()).unwrap();
+    let catalog = logins(dir.path(), &names);
+    let capture = drive_ticks(
+        [EXPIRY - WINDOW, EXPIRY - WINDOW + HOUR, EXPIRY].into_iter(),
+        |_| catalog.clone(),
+        |i| {
+            if i == 0 {
+                fs::write(path("edited"), format!("{TOKEN}-changed")).unwrap();
+                replace_private_file(&path("replaced"), TOKEN.as_bytes()).unwrap();
+                fs::remove_file(path("removed")).unwrap();
+                fs::write(path("api"), "sk-ant-api03-private-login-sentinel").unwrap();
+            } else if i == 1 {
+                mint(&path("undated"), "fresh", EXPIRY + HOUR);
+            }
+        },
+    )
+    .await;
+    let alerts = warnings(&capture);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].field("credential"), Some(drn("undated").as_str()));
+    assert_eq!(alerts[0].field("remaining_seconds"), Some("3600"));
+    let unknown =
+        capture.events_where("dekopon_brokerd", &[("event", "credential_expiry_unknown")]);
+    assert_eq!(unknown.len(), 4);
+    for name in ["edited", "replaced", "removed", "undated"] {
+        assert!(
+            unknown
+                .iter()
+                .any(|e| e.field("credential") == Some(drn(name).as_str()))
+        );
+    }
+    for name in ["edited", "replaced", "api"] {
+        catalog
+            .resolver
+            .as_ref()
+            .unwrap()
+            .resolve(&drn(name))
+            .await
+            .unwrap();
+    }
+    assert!(!capture.text().contains("private-login-sentinel"));
+    assert!(!capture.text().contains(dir.path().to_str().unwrap()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renewable_access_expiry_only_triggers_the_refresh_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oauth");
+    write_record(&path, 800);
+    let api = TokenApi::serving(|_| ("503 Service Unavailable", "{}".to_owned()));
+    let mut map = resolver(&path, &api.endpoint, &["oauth", "login", "projection"]);
+    let mut source = source_value(&path, &api.endpoint);
+    source["refresh"] = json!("scheduled");
+    map.entries.get_mut(&drn("oauth")).unwrap().source = serde_json::from_value(source).unwrap();
+    let login = dir.path().join("login");
+    mint(&login, "near", 1000);
+    map.entries.get_mut(&drn("projection")).unwrap().source = SecretSource::KubernetesProjection {
+        root: dir.path().to_owned(),
+        key: "login".to_owned(),
+        declared_origin: crate::secrets::KubernetesProjectionOrigin::Secret,
+        acknowledge_non_secret_source: false,
+    };
+    map.entries.get_mut(&drn("login")).unwrap().source = SecretSource::SecureFile { path: login };
+    let catalog = ScheduledCatalog {
+        resolver: Some(Arc::new(map)),
+    };
+    let capture = drive_ticks([400, 700].into_iter(), |_| catalog.clone(), |_| {}).await;
+    assert_eq!(api.requests().len(), 2);
+    let failed = capture.events_where(
+        "dekopon_brokerd",
+        &[("event", "broker_credential_scheduled_failed")],
+    );
+    assert_eq!(failed.len(), 2);
+    assert!(
+        failed
+            .iter()
+            .all(|e| e.field("credential") == Some(drn("oauth").as_str()))
+    );
+    let alerts = warnings(&capture);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].field("credential"), Some(drn("login").as_str()));
+}
