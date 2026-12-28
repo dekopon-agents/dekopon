@@ -566,6 +566,29 @@ fn repeat_offer(post: &Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn repeat_buttons_without_a_proposal_id_still_start_the_answer_turn_after_restart() {
+    let routes = routes().await;
+    for (index, label) in REPEAT_LABELS.into_iter().enumerate().rev() {
+        let directory = temporary();
+        let path = directory.path();
+        let mut shown = offer(path, &routes, inbound(Chat::Group, "Review"), REPEAT).await;
+        for button in shown["blocks"][1]["elements"].as_array_mut().unwrap() {
+            button["value"] = json!(
+                r#"U1:1700000000.000001:0:{"agent":"reviewer","kind":"groupDirectMessage","privateFollow":false,"questionKind":"repeatingWakes","room":true}"#
+            );
+        }
+        let message = press(path, &routes, &shown, index, None).await;
+        assert!(message.text.contains(&format!("Selected: {label}")));
+        assert_eq!(
+            message.message_id,
+            MessageId::question_answer(PRESSED.into(), None)
+        );
+        let resumed = resume(path, &routes, message, REPEAT, index).await;
+        assert_repeat_policy(&wake_store(path), index, &resumed.model);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn just_this_once_honors_a_pending_suggestion_after_another_thread_saves_a_refusal() {
     let routes = routes().await;
     let link = "https://github.com/acme/widget/actions/workflows/ci.yml";

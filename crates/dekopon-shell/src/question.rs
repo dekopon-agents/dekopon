@@ -95,6 +95,7 @@ const MAX_LINK: usize = 1000;
 pub enum QuestionKind {
     #[default]
     Ask,
+    RepeatingWakes,
     ConfirmRepeat([u8; 32]),
 }
 
