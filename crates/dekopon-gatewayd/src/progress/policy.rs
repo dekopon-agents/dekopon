@@ -812,13 +812,9 @@ fn post_failure(error: TransportError, target: &ReplyTarget) -> PostError {
         source,
     } = error
     {
-        let unconfirmed = match source.fate() {
-            PostFate::Unconfirmed => failed_attachments.first().copied(),
-            PostFate::Refused => None,
-        };
         return PostError::PartlyAccepted {
             confirmed,
-            unconfirmed,
+            unconfirmed: UnsentFiles::unconfirmed_index(source.fate(), &failed_attachments),
             failed: failed_attachments,
             cause: reason(&source),
         };
@@ -1010,6 +1006,15 @@ pub(crate) enum UnsentFiles {
     All(PostFate),
     // Part of the reply arrived, all but these files included.
     Only(Vec<usize>),
+}
+
+impl UnsentFiles {
+    pub(crate) fn unconfirmed_index(fate: PostFate, failed: &[usize]) -> Option<usize> {
+        match fate {
+            PostFate::Unconfirmed => failed.first().copied(),
+            PostFate::Refused => None,
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
