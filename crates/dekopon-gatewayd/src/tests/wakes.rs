@@ -136,7 +136,7 @@ fn runner_with_wakes(
     Arc::new(runner)
 }
 
-fn probe_tree() -> dekopon_process::TreeContext {
+pub(super) fn probe_tree() -> dekopon_process::TreeContext {
     dekopon_test_support::supply_worker();
     let limits = dekopon_process::Limits::default();
     dekopon_process::TreeContext::new(
@@ -162,7 +162,9 @@ async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_gran
         "The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm.",
         "Leave clocks and ages out of what the script prints.",
         "wake on https://github.com/owner/repo/tree/main 'Tell me here when the build on main breaks.'",
+        "Discussions can't be followed yet.",
         "Use --asked with wake every or wake on only when this person asked for it in this conversation",
+        r#""Tell me when this is done" is a request. Use --asked."#,
         r#""I keep forgetting to stretch" is a hint. Leave --asked off so the gateway uses their choice or asks with buttons, ending this turn."#,
         "After Never or Not for 30 days, even --asked needs a button press.",
     ] {
@@ -3052,4 +3054,222 @@ async fn a_scheduled_turn_cannot_start_another_repeat_or_follow() {
         "{result}"
     );
     assert!(stored_wakes(&store).is_empty());
+}
+
+fn event_recipe() -> AssistantTurn {
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    let help = tokio::task::block_in_place(|| shell.run("wake --help", &NoProviders));
+    assert_eq!(help.exit_code, ExitCode::SUCCESS);
+    let command = help
+        .output
+        .lines()
+        .find(|line| {
+            line.starts_with("    wake on https://github.com/owner/repo/pull/42 --script ")
+        })
+        .unwrap();
+    script_call(command.trim())
+}
+
+async fn register_event_recipe(directory: &Path, runner: &Arc<SessionRunner>) {
+    use super::slack_question_restart::{Chat, inbound};
+    use crate::settings::{Patch, RepeatChoice};
+
+    let mut message = inbound(Chat::Direct, "Watch the checks.");
+    message.addressed = Some(true);
+    let mut doc = document(directory);
+    doc["transports"] = json!([
+        {"name":message.transport,"kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"},
+        {"name":"github","kind":"githubWebhook","bind":"127.0.0.1:9080","secretEnv":"PATH"}
+    ]);
+    doc["routes"] = json!([
+        {"agent":"reviewer","transport":message.transport,"conversation":{"kind":"any"},"memory":{"mode":"persistent"}},
+        {"agent":"reviewer","transport":"github","conversation":{"kind":["channel"],"container":"owner","ids":["owner.repo"]},"githubEvents":["workflow_run"],"memory":{"mode":"oneShot"}}
+    ]);
+    doc["sessions"] = json!({"memory":{"path":directory.join("journal")},"assets":{"path":directory.join("assets")}});
+    let config = resolved(directory, &doc).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    runner
+        .wakes
+        .as_ref()
+        .unwrap()
+        .durable_for_test()
+        .unwrap()
+        .patch_settings(
+            &"alice".parse().unwrap(),
+            &routes.route(&message).unwrap().agent,
+            Patch::repeating_wakes(RepeatChoice::Yes),
+        )
+        .unwrap();
+    let http = spawn_http_mock(slack_handler(Vec::new()));
+    let mut dispatcher = Dispatcher::new(runner, &routes).with_drivers(BTreeMap::from([(
+        message.transport.clone(),
+        slack(&http.base).driver(),
+    )]));
+    dispatcher.dispatch(NO_STOP_WORDS, message);
+    dispatcher.finish_sessions().await;
+}
+
+const NO_CHECKS: &str = "no checks reported on the 'flag' branch\n";
+
+fn checks_listing() -> ResponseEnvelope {
+    ResponseEnvelope::capabilities(vec![], vec!["gh".to_owned()], BTreeMap::new())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_event_recipe_distinguishes_empty_checks_from_lookup_and_format_errors() {
+    for (response, cause) in [
+        (rendered("[]", "", 0), None),
+        (
+            rendered("", "permission denied", 1),
+            Some("permission denied"),
+        ),
+        (rendered("", NO_CHECKS, 2), Some(NO_CHECKS.trim())),
+        (rendered("not JSON", "", 0), Some("jq: invalid JSON input")),
+        (rendered("[{}]", "", 0), Some("invalid checks")),
+    ] {
+        let directory = temporary();
+        let store = wake_store(directory.path());
+        let replies = vec![
+            slack_room_journal::mapped("alice", "cli-probe.upper"),
+            checks_listing(),
+            response,
+        ];
+        let (broker, mut observed) = host_stub_broker(directory.path(), replies).await;
+        let models = ModelScript::new([event_recipe(), answer("Done.")]);
+        let runner = runner_with_wakes(broker, Arc::clone(&models), &store);
+        register_event_recipe(directory.path(), &runner).await;
+        let result = tool_message(&models, 1);
+        assert_eq!(triggers(&mut observed), [Trigger::Message, Trigger::Probe]);
+        if let Some(cause) = cause {
+            assert!(
+                result.contains("exited 2 on its first run") && result.contains(cause),
+                "{result}"
+            );
+            assert!(stored_wakes(&store).is_empty());
+        } else {
+            assert!(
+                result.contains("Following https://github.com/owner/repo/pull/42"),
+                "{result}"
+            );
+            assert_eq!(stored_wakes(&store).len(), 1);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_event_recipe_waits_for_pending_checks_before_naming_failures() {
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let pending = r#"[{"name":"lint","bucket":"fail"},{"name":"tests","bucket":"pending"},{"name":"build","bucket":"pending"}]"#;
+    let done = r#"[{"name":"lint","bucket":"fail"},{"name":"tests","bucket":"pass"},{"name":"build","bucket":"fail"}]"#;
+    let mut replies = vec![
+        slack_room_journal::mapped("alice", "cli-probe.upper"),
+        checks_listing(),
+        rendered("", NO_CHECKS, 1),
+    ];
+    for status in [0, 0, 1, 8] {
+        replies.extend([checks_listing(), rendered(pending, "", status)]);
+    }
+    for (checks, status) in [
+        (done, 0),
+        (done, 1),
+        (done, 0),
+        (r#"[{"name":"lint","bucket":"pass"}]"#, 0),
+    ] {
+        replies.extend([
+            checks_listing(),
+            rendered(checks, "", status),
+            checks_listing(),
+        ]);
+    }
+    let (broker, mut observed) = host_stub_broker(directory.path(), replies).await;
+    let models = ModelScript::new(
+        [event_recipe(), answer("Watching.")]
+            .into_iter()
+            .chain((0..4).map(|_| answer("Checked."))),
+    );
+    let runner = runner_with_wakes(broker, Arc::clone(&models), &store);
+    register_event_recipe(directory.path(), &runner).await;
+    let result = tool_message(&models, 1);
+    assert!(
+        result.contains("Following https://github.com/owner/repo/pull/42"),
+        "{result}"
+    );
+    assert_eq!(stored_wakes(&store).len(), 1);
+    assert_eq!(triggers(&mut observed), [Trigger::Message, Trigger::Probe]);
+    assert_eq!(models.requests(), 2);
+    let now = SystemTime::now();
+    for id in 1..=6 {
+        let mut event = subscriptions::finished(id, 1);
+        let target = subscriptions::subscription_target("owner/repo", 42);
+        event.repository = target.repository;
+        event.numbers = vec![target.number];
+        let crate::pr_subscription::News::RunFinished(run) = &mut event.news else {
+            panic!("a run")
+        };
+        run.conclusion = dekopon_core::github::GithubWord::new("success").unwrap();
+        store.hear(&event, now).unwrap();
+        if id < 3 {
+            for _ in 0..2 {
+                assert!(run_next_tick(&runner).await.is_none());
+            }
+            assert_eq!(models.requests(), 2);
+            let row = &stored_wakes(&store)[0]["kind"];
+            assert_eq!(
+                row["heard"][usize::try_from(id - 1).unwrap()],
+                json!({"id":id,"attempt":1})
+            );
+            assert!(!row.to_string().contains("ci.yml"), "{row}");
+            assert!(row.get("news").is_none());
+            continue;
+        }
+        let delivery = run_next_tick(&runner).await.expect("completed checks");
+        let inbound = delivery.fired.into_inbound();
+        let reply = if id == 6 {
+            "all passed"
+        } else {
+            "failed: lint, build"
+        };
+        assert!(inbound.text.contains(reply), "{}", inbound.text);
+        assert!(inbound.text.contains(&format!("#{id} finished: success")));
+        assert_eq!(inbound.text.matches(" finished:").count(), 1);
+        crate::session::run_session_resolving(
+            Arc::clone(&runner),
+            journal_route(),
+            inbound,
+            Arc::new(RecordingDriver::default()),
+            (String::new(), None, Some(delivery.ticket)),
+            |_, queued| Some((queued.clone(), String::new())),
+        )
+        .await;
+        assert_eq!(models.requests(), usize::try_from(id).unwrap());
+        assert!(
+            models
+                .prompt(models.requests() - 1)
+                .last()
+                .unwrap()
+                .1
+                .contains(reply)
+        );
+    }
+    assert_eq!(
+        triggers(&mut observed),
+        [
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Wake,
+            Trigger::Probe,
+            Trigger::Wake,
+            Trigger::Probe,
+            Trigger::Wake,
+            Trigger::Probe,
+            Trigger::Wake
+        ]
+    );
 }

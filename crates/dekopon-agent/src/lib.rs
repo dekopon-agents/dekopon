@@ -25,7 +25,7 @@ use dekopon_broker_protocol::TraceParent;
 use dekopon_broker_protocol::{
     Attestation, BrokerClient, ChildUsage, ClientError, ERROR_UNAUTHENTICATED, EffectKind,
     InvocationOutcome, InvocationRequest, SessionParticipant, SessionSurface, Upcall, UpcallExit,
-    UpcallStreams,
+    UpcallStreams, gateway_control::SPAWN_CAPABILITY, pre_execution_denial,
 };
 #[cfg(unix)]
 use dekopon_core::{CallUsage, CapabilityId, InvocationId, PrincipalId, TraceId};
@@ -49,7 +49,7 @@ use thiserror::Error;
 
 #[cfg(unix)]
 use crate::attachment::{
-    ChatAssetInputs, ChatAssetRefusal, ImportReach, OtherThreads, ReplyAttachments,
+    AssetHint, ChatAssetInputs, ChatAssetRefusal, ImportReach, OtherThreads, ReplyAttachments,
     ThreadAssetImport,
 };
 use crate::{meta::EffectiveCapabilityView, prompt::ScriptRuntime};
@@ -1394,7 +1394,12 @@ impl BrokerLeg {
                         outcome.removed,
                         outcome.sent,
                         (capability, invocation),
-                        tree.job_artifacts.as_ref(),
+                        match &tree.job_artifacts {
+                            Some(ids) => Some(AssetHint::JobResult(ids)),
+                            None => (self.is_granted("asset.send")
+                                && self.has_command_word("asset"))
+                            .then_some(AssetHint::Send),
+                        },
                     )
                 } else if !outcome.attached.is_empty()
                     || !outcome.removed.is_empty()
@@ -1423,12 +1428,14 @@ impl BrokerLeg {
             }
             InvocationOutcome::Denied => CapabilityCallResult::Denied {
                 reason: match result.detail {
-                    Some(detail) => detail.message,
-                    None => dekopon_broker_protocol::pre_execution_denial(
+                    Some(detail) if capability != SPAWN_CAPABILITY => detail.message,
+                    detail => pre_execution_denial(
                         capability,
-                        result
-                            .error
+                        detail
+                            .map(|detail| detail.message)
+                            .or(result.error)
                             .unwrap_or_else(|| "authorization refused this invocation".to_owned()),
+                        |id| self.is_granted(id),
                     ),
                 },
             },

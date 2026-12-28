@@ -19,6 +19,10 @@ pub(crate) struct TestTls {
 
 impl TestTls {
     pub(crate) fn new() -> Self {
+        Self::for_names(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+    }
+
+    pub(crate) fn for_names(names: Vec<String>) -> Self {
         let now = time::OffsetDateTime::now_utc();
         let mut ca_params = CertificateParams::new(Vec::new()).expect("CA parameters");
         ca_params.not_before = now - time::Duration::days(1);
@@ -28,9 +32,7 @@ impl TestTls {
         let ca_key = KeyPair::generate().expect("generate CA key");
         let ca = ca_params.self_signed(&ca_key).expect("CA certificate");
 
-        let mut server_params =
-            CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-                .expect("server names");
+        let mut server_params = CertificateParams::new(names).expect("server names");
         server_params.not_before = ca_params.not_before;
         server_params.not_after = ca_params.not_after;
         server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -58,6 +60,7 @@ impl TestTls {
 pub(crate) struct TokenApi {
     pub(crate) endpoint: String,
     pub(crate) requests: mpsc::Receiver<Vec<u8>>,
+    listener: Arc<TcpListener>,
     task: Option<thread::JoinHandle<()>>,
 }
 
@@ -77,12 +80,13 @@ impl TokenApi {
         responses: Vec<impl FnOnce() -> Vec<u8> + Send + 'static>,
     ) -> Self {
         let config = Arc::clone(&tls.config);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("API listener");
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").expect("API listener"));
+        let worker = Arc::clone(&listener);
         let endpoint = format!("https://{}", listener.local_addr().expect("address"));
         let (sender, requests) = mpsc::channel();
         let task = thread::spawn(move || {
             for response in responses {
-                let (stream, _) = listener.accept().expect("accept");
+                let (stream, _) = worker.accept().expect("accept");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .expect("read timeout");
@@ -116,6 +120,7 @@ impl TokenApi {
         Self {
             endpoint,
             requests,
+            listener,
             task: Some(task),
         }
     }
@@ -123,14 +128,12 @@ impl TokenApi {
 
 impl Drop for TokenApi {
     fn drop(&mut self) {
-        drop(TcpStream::connect(
-            self.endpoint.trim_start_matches("https://"),
-        ));
-        self.task
-            .take()
-            .expect("test task")
-            .join()
-            .expect("API task");
+        let task = self.task.take().expect("test task");
+        if !task.is_finished() {
+            let address = self.listener.local_addr().expect("API address");
+            drop(TcpStream::connect(address).expect("wake API listener"));
+        }
+        task.join().expect("API task");
     }
 }
 

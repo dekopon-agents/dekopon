@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use dekopon_capability::HttpPathRule;
+use dekopon_capability::{HttpPathRule, SecretUseGrantError};
 use dekopon_core::{Redacted, SecretBytes, SecretSinkKind};
 use dekopon_test_support::LoopbackServer;
 
@@ -61,6 +61,31 @@ fn bound_credentials_fail_closed_on_structural_problems() {
     )
     .expect_err("control bytes are refused");
     assert!(!error.to_string().contains("tell-nobody"), "{error}");
+}
+
+#[test]
+fn only_a_binding_that_sends_nothing_can_name_subdomains() {
+    let host = "*.example.com";
+    for sink in [
+        SecretSinkKind::HttpBearer,
+        SecretSinkKind::HttpBot,
+        SecretSinkKind::HttpHeader,
+        SecretSinkKind::HttpBasic,
+        SecretSinkKind::VmEgressProfile,
+        SecretSinkKind::VmPrecondition,
+    ] {
+        assert_eq!(
+            secret_grant(host, sink, None, "/").validate(),
+            Err(SecretUseGrantError::InvalidHosts {
+                hosts: vec![host.into()]
+            }),
+            "{sink:?}"
+        );
+    }
+    assert_eq!(
+        secret_grant(host, SecretSinkKind::Nothing, None, "/").validate(),
+        Ok(())
+    );
 }
 
 #[test]

@@ -48,6 +48,7 @@ pub(super) fn request(
         links: vec![dekopon_core::github::GithubLink::Pull(target)],
         conclusions: vec![],
         branches: vec![],
+        script: None,
         note,
         consent: dekopon_agent::wake::WatchConsent::Requested,
     }
@@ -111,6 +112,7 @@ fn begun(
 }
 
 const HANDLED: crate::wake::DeliveryDisposition = crate::wake::DeliveryDisposition::Handled;
+const ENDED: &str = "[gateway: This watch has ended. Nothing more about it will wake you here.]";
 
 #[test]
 fn the_sixty_fifth_subscription_is_refused_per_agent_across_channels() {
@@ -224,6 +226,7 @@ fn a_closed_pull_request_gets_one_last_turn_with_the_runs_still_untold() {
     let (text, ticket) = begun(&store, only(store.take_due(now).unwrap()));
     assert!(text.contains("ci.yml #1 finished: failure"), "{text}");
     assert!(text.contains("It was merged"), "{text}");
+    assert!(text.ends_with(ENDED), "{text}");
     ticket.settle(HANDLED).unwrap();
     assert!(wakes::stored_wakes(&store).is_empty());
     assert_eq!(recorded(&capture, "closed"), 1);
@@ -246,6 +249,12 @@ fn runs_heard_during_a_turn_share_the_next_one() {
     let (second, ticket) = begun(&store, only(store.take_due(SystemTime::now()).unwrap()));
     assert!(
         first.contains("#1 finished") && !first.contains("#2"),
+        "{first}"
+    );
+    assert!(
+        first.ends_with(
+            "[gateway: The watch continues. Use wake subscriptions to see the remaining links.]"
+        ),
         "{first}"
     );
     assert!(
@@ -926,10 +935,10 @@ async fn asks_to_follow(
     session_wakes(temporary().path(), message, events, ids)
         .await
         .with_speaker(message, None)
-        .subscribe(request(
-            subscription_target("acme/widget", 17),
-            "note".into(),
-        ))
+        .subscribe(
+            request(subscription_target("acme/widget", 17), "note".into()),
+            &wakes::probe_tree(),
+        )
 }
 
 #[tokio::test]
@@ -967,10 +976,13 @@ async fn only_a_personal_watch_owner_can_join_and_only_for_an_explicit_request()
         .await
         .with_speaker(message, Some(&owner));
         let follow = |consent| {
-            wakes.subscribe(dekopon_agent::wake::SubscriptionRequest {
-                consent,
-                ..request(subscription_target("acme/widget", 42), "review".into())
-            })
+            wakes.subscribe(
+                dekopon_agent::wake::SubscriptionRequest {
+                    consent,
+                    ..request(subscription_target("acme/widget", 42), "review".into())
+                },
+                &wakes::probe_tree(),
+            )
         };
         assert_eq!(follow(Requested).unwrap_err(), WakeRefusal::NoButtons);
         wakes.person_wrote(&Subject::slack_user(TEAM, "U2").unwrap());
@@ -1039,7 +1051,10 @@ async fn workflow_and_branch_links_need_workflow_run_before_consent() {
             kind: "workflow runs",
             owner: "acme".into(),
         };
-        assert_eq!(wakes.subscribe(watch).unwrap_err(), expected);
+        assert_eq!(
+            wakes.subscribe(watch, &wakes::probe_tree()).unwrap_err(),
+            expected
+        );
     }
 }
 
@@ -1099,6 +1114,7 @@ pub(super) fn subscription_wake() -> InboundMessage {
                 request(subscription_target("acme/widget", 17), String::new()).links,
                 Vec::new(),
                 Vec::new(),
+                None,
             )
             .all(),
         ),
@@ -1284,4 +1300,691 @@ fn news_that_joins_a_late_turn_keeps_the_gateways_note_about_the_wait() {
     }
     ticket.settle(HANDLED).unwrap();
     assert!(store.take_due(now + wait * 2).unwrap().fired.is_empty());
+}
+
+fn script_watch(store: &WakeStore, now: SystemTime, script: Option<&str>) -> SubscriptionSummary {
+    let mut watch = request(subscription_target("acme/widget", 17), "report".into());
+    watch.script = script.map(String::from);
+    match store
+        .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+        .unwrap()
+    {
+        Subscribed::New(summary) | Subscribed::Again { now: summary, .. } => summary,
+    }
+}
+
+fn one_check(store: &WakeStore, now: SystemTime) -> crate::wake::Tick {
+    let due = store.take_due(now).unwrap();
+    assert!(due.fired.is_empty());
+    assert_eq!(due.ticks.len(), 1);
+    due.ticks.into_iter().next().unwrap()
+}
+
+fn run_check(tick: crate::wake::Tick, store: &WakeStore, now: SystemTime) -> crate::wake::Resolved {
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    let verdict = tick.run(&wakes::NoProviders, &shell);
+    tick.resolve(store, verdict, now).unwrap()
+}
+
+#[test]
+fn a_restart_keeps_each_look_separate_from_runs_arriving_during_the_check() {
+    use crate::wake::{Resolved, Verdict};
+    let now = SystemTime::now();
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    script_watch(&store, now, Some(r#"echo "ready:$PREV""#));
+    store.hear(&finished(1, 1), now).unwrap();
+    let saved = temporary();
+    copy_wakes(directory.path(), saved.path());
+    let store = wakes::restored_wakes(saved.path(), store.bounds());
+    let _interrupted = one_check(&store, now);
+    store.hear(&finished(2, 1), now).unwrap();
+    assert!(store.take_due(now).unwrap().ticks.is_empty());
+    let running = temporary();
+    copy_wakes(saved.path(), running.path());
+    let store = wakes::restored_wakes(running.path(), store.bounds());
+    let first = one_check(&store, now);
+    assert!(matches!(
+        first
+            .resolve(
+                &store,
+                Verdict::Wait {
+                    output: "discard me".into()
+                },
+                now
+            )
+            .unwrap(),
+        Resolved::Rearmed
+    ));
+    store.hear(&finished(3, 1), now).unwrap();
+    let waiting = temporary();
+    copy_wakes(running.path(), waiting.path());
+    let store = wakes::restored_wakes(waiting.path(), store.bounds());
+    let early = store.take_due(now + Duration::from_secs(59)).unwrap();
+    assert!(early.fired.is_empty() && early.ticks.is_empty());
+    let later = now + Duration::from_secs(60);
+    let Resolved::Fired(_delivery) = run_check(one_check(&store, later), &store, later) else {
+        panic!("ready")
+    };
+    store.hear(&finished(4, 1), later).unwrap();
+    let ready = temporary();
+    copy_wakes(waiting.path(), ready.path());
+    let store = wakes::restored_wakes(ready.path(), store.bounds());
+    let (text, ticket) = begun(&store, only(store.take_due(later).unwrap()));
+    assert!(
+        text.contains("ready:") && !text.contains("discard me"),
+        "{text}"
+    );
+    assert!(
+        text.contains("#1 finished") && text.matches(" finished:").count() == 1,
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+    let Resolved::Fired(delivery) = run_check(one_check(&store, later), &store, later) else {
+        panic!("next batch")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    for id in 2..=4 {
+        assert!(text.contains(&format!("#{id} finished")), "{text}");
+    }
+    assert_eq!(text.matches(" finished:").count(), 3);
+    ticket.settle(HANDLED).unwrap();
+    assert!(store.take_due(later).unwrap().ticks.is_empty());
+}
+
+#[test]
+fn renewal_replaces_or_removes_the_script_and_cancel_discards_a_running_result() {
+    use crate::wake::Resolved;
+    let now = SystemTime::now();
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let id = script_watch(&store, now, Some("echo stale")).id;
+    store.hear(&finished(1, 1), now).unwrap();
+    let old = one_check(&store, now);
+    assert_eq!(
+        script_watch(&store, now, Some("echo offline; exit 7")).id,
+        id
+    );
+    store.hear(&finished(2, 1), now).unwrap();
+    assert!(matches!(run_check(old, &store, now), Resolved::Rearmed));
+    let check = one_check(&store, now);
+    let later = now + Duration::from_secs(3);
+    store.put_back(check.id(), later).unwrap();
+    assert!(store.take_due(now).unwrap().ticks.is_empty());
+    let Resolved::Fired(delivery) = run_check(one_check(&store, later), &store, later) else {
+        panic!("error turn")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(
+        text.contains("exited 7")
+            && text.contains("offline")
+            && text.contains("#2 finished")
+            && text.contains("#1 finished")
+            && !text.contains("stale"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+    assert_eq!(script_watch(&store, later, None).id, id);
+    store.hear(&finished(3, 1), later).unwrap();
+    let (text, ticket) = begun(&store, only(store.take_due(later).unwrap()));
+    assert!(text.contains("#3 finished") && !text.contains("offline"));
+    ticket.settle(HANDLED).unwrap();
+    script_watch(&store, later, Some("echo gone"));
+    store.hear(&finished(4, 1), later).unwrap();
+    let cancelled = one_check(&store, later);
+    let anchor = subscription_anchor();
+    store
+        .cancel_subscription(&anchor, Some(&anchor), id, None)
+        .unwrap();
+    assert!(matches!(
+        run_check(cancelled, &store, later),
+        Resolved::Gone
+    ));
+    assert!(wakes::stored_wakes(&store).is_empty());
+}
+
+#[test]
+fn closing_and_expiry_bypass_a_script_waiting_for_its_second_look() {
+    for closing in [true, false] {
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        let now = SystemTime::now();
+        script_watch(&store, now, Some("exit 1"));
+        store.hear(&finished(1, 1), now).unwrap();
+        assert!(matches!(
+            run_check(one_check(&store, now), &store, now),
+            crate::wake::Resolved::Rearmed
+        ));
+        let (at, expected) = if closing {
+            store
+                .hear(&report(News::Closed { merged: true }), now)
+                .unwrap();
+            (now, "It was merged")
+        } else {
+            (now + FOLLOWED, "Time ran out")
+        };
+        let due = store.take_due(at).unwrap();
+        assert!(due.ticks.is_empty());
+        let (text, ticket) = begun(&store, only(due));
+        assert!(
+            text.contains(expected) && !text.contains("ci.yml"),
+            "{text}"
+        );
+        ticket.settle(HANDLED).unwrap();
+        assert!(wakes::stored_wakes(&store).is_empty());
+    }
+}
+
+#[test]
+fn a_script_reports_only_the_last_32_events_and_counts_the_rest() {
+    let now = SystemTime::now();
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    script_watch(&store, now, Some("echo ready"));
+    for id in 1..=40 {
+        store.hear(&finished(id, 1), now).unwrap();
+    }
+    let crate::wake::Resolved::Fired(delivery) = run_check(one_check(&store, now), &store, now)
+    else {
+        panic!("ready")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(text.contains("8 earlier events omitted"), "{text}");
+    assert_eq!(text.matches(" finished:").count(), 32);
+    assert!(text.contains("#9 finished") && text.contains("#40 finished"));
+    ticket.settle(HANDLED).unwrap();
+}
+
+fn watch_pull_and_run(store: &WakeStore, now: SystemTime, script: &str) -> SubscriptionSummary {
+    let mut watch = request(subscription_target("acme/widget", 17), "report".into());
+    watch.script = Some(script.into());
+    watch.links.push(
+        "https://github.com/acme/widget/actions/runs/1"
+            .parse()
+            .unwrap(),
+    );
+    let Subscribed::New(summary) = store
+        .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+        .unwrap()
+    else {
+        panic!("new watch")
+    };
+    summary
+}
+
+fn close_with_pending_run(store: &WakeStore, now: SystemTime) {
+    store
+        .hear(&report(News::Closed { merged: true }), now)
+        .unwrap();
+    let due = store.take_due(now).unwrap();
+    assert!(due.ticks.is_empty());
+    let (text, ticket) = begun(store, only(due));
+    assert!(
+        text.contains("/pull/17: It was merged") && !text.contains("ci.yml"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("[gateway: This watch has stopped following links. A pending run check may still wake you here.]"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+}
+
+#[test]
+fn a_pending_second_look_can_wake_the_chat_after_the_last_pull_closes() {
+    use crate::wake::{Resolved, Verdict};
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    watch_pull_and_run(&store, now, "echo ready");
+    let mut run = finished(1, 1);
+    run.numbers.clear();
+    store.hear(&run, now).unwrap();
+    let wait = Verdict::Wait {
+        output: String::new(),
+    };
+    assert!(matches!(
+        one_check(&store, now).resolve(&store, wait, now).unwrap(),
+        Resolved::Rearmed
+    ));
+    close_with_pending_run(&store, now);
+    let later = now + Duration::from_secs(60);
+    let Resolved::Fired(delivery) = run_check(one_check(&store, later), &store, later) else {
+        panic!("run news")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(
+        text.contains("/actions/runs/1: ci.yml #1 finished") && text.contains("ready"),
+        "{text}"
+    );
+    assert!(text.ends_with(ENDED), "{text}");
+    ticket.settle(HANDLED).unwrap();
+    assert!(wakes::stored_wakes(&store).is_empty());
+}
+
+#[test]
+fn a_queued_run_can_finish_silently_after_the_last_pull_closes() {
+    use crate::wake::Resolved;
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    watch_pull_and_run(&store, now, "exit 1");
+    let mut run = finished(1, 1);
+    run.numbers.clear();
+    store.hear(&run, now).unwrap();
+    close_with_pending_run(&store, now);
+    assert!(matches!(
+        run_check(one_check(&store, now), &store, now),
+        Resolved::Rearmed
+    ));
+    let later = now + Duration::from_secs(60);
+    assert!(matches!(
+        run_check(one_check(&store, later), &store, later),
+        Resolved::Gone
+    ));
+    assert!(wakes::stored_wakes(&store).is_empty());
+}
+
+#[test]
+fn removing_a_link_during_a_check_keeps_only_the_surviving_match() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let anchor = subscription_anchor();
+    let summary = watch_pull_and_run(&store, now, "echo ready");
+    store.hear(&finished(1, 1), now).unwrap();
+    store.hear(&finished(2, 1), now).unwrap();
+    let tick = one_check(&store, now);
+    store
+        .cancel_subscription(&anchor, Some(&anchor), summary.id, Some(&summary.links[0]))
+        .unwrap();
+    let crate::wake::Resolved::Fired(delivery) = run_check(tick, &store, now) else {
+        panic!("remaining run")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(
+        text.contains("/actions/runs/1")
+            && text.contains("ready")
+            && !text.contains("/pull/17")
+            && !text.contains("#2 finished"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+    assert!(wakes::stored_wakes(&store).is_empty());
+}
+
+#[test]
+fn renewing_the_note_keeps_the_second_look_and_the_next_batch_across_restart() {
+    use crate::wake::{Resolved, Verdict};
+    let now = SystemTime::now();
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    script_watch(&store, now, Some("echo ready"));
+    store.hear(&finished(1, 1), now).unwrap();
+    let wait = || Verdict::Wait {
+        output: String::new(),
+    };
+    one_check(&store, now).resolve(&store, wait(), now).unwrap();
+    store.hear(&finished(2, 1), now).unwrap();
+    let mut watch = request(subscription_target("acme/widget", 17), "updated".into());
+    watch.script = Some("echo ready".into());
+    store
+        .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+        .unwrap();
+    let saved = temporary();
+    copy_wakes(directory.path(), saved.path());
+    let store = wakes::restored_wakes(saved.path(), store.bounds());
+    assert!(!store.follows(&finished(2, 1), now));
+    assert!(store.take_due(now).unwrap().ticks.is_empty());
+    let later = now + Duration::from_secs(60);
+    assert!(matches!(
+        one_check(&store, later)
+            .resolve(&store, wait(), later)
+            .unwrap(),
+        Resolved::Rearmed
+    ));
+    let Resolved::Fired(delivery) = run_check(one_check(&store, later), &store, later) else {
+        panic!("queued completion")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(
+        text.contains("updated")
+            && text.contains("ready")
+            && text.contains("#2 finished")
+            && !text.contains("#1 finished"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+}
+
+#[test]
+fn renewal_applies_the_new_filter_to_unsettled_runs_with_or_without_a_script() {
+    use crate::wake::Resolved;
+    for script in [None, Some("echo updated")] {
+        let now = SystemTime::now();
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        script_watch(&store, now, Some("exit 1"));
+        store.hear(&finished(1, 1), now).unwrap();
+        run_check(one_check(&store, now), &store, now);
+        let mut pass = finished(2, 1);
+        let News::RunFinished(run) = &mut pass.news else {
+            panic!("run")
+        };
+        run.conclusion = dekopon_core::github::GithubWord::new("success").unwrap();
+        store.hear(&pass, now).unwrap();
+        store.hear(&finished(3, 1), now).unwrap();
+        let mut watch = request(subscription_target("acme/widget", 17), "report".into());
+        watch.script = script.map(String::from);
+        watch
+            .conclusions
+            .push(dekopon_core::github::GithubWord::new("failure").unwrap());
+        store
+            .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+            .unwrap();
+        let delivery = if script.is_some() {
+            let Resolved::Fired(delivery) = run_check(one_check(&store, now), &store, now) else {
+                panic!("new script")
+            };
+            *delivery
+        } else {
+            only(store.take_due(now).unwrap())
+        };
+        let (text, ticket) = begun(&store, delivery);
+        assert!(
+            text.contains("#1 finished")
+                && !text.contains("#2 finished")
+                && text.contains("#3 finished"),
+            "{text}"
+        );
+        assert_eq!(text.contains("updated"), script.is_some());
+        ticket.settle(HANDLED).unwrap();
+    }
+}
+
+#[test]
+fn a_full_checked_turn_leaves_room_for_the_last_completion() {
+    use crate::wake::Resolved;
+    let now = SystemTime::now();
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    script_watch(&store, now, Some("echo ready"));
+    for id in 1..=32 {
+        store.hear(&finished(id, 1), now).unwrap();
+    }
+    let Resolved::Fired(delivery) = run_check(one_check(&store, now), &store, now) else {
+        panic!("first turn")
+    };
+    store.hear(&finished(33, 1), now).unwrap();
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(
+        text.contains("1 earlier events omitted") && text.contains("ready"),
+        "{text}"
+    );
+    assert_eq!(text.matches(" finished:").count(), 31);
+    assert!(!text.contains("#1 finished") && !text.contains("#33 finished"));
+    ticket.settle(HANDLED).unwrap();
+    let Resolved::Fired(delivery) = run_check(one_check(&store, now), &store, now) else {
+        panic!("last completion")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(
+        text.contains("#33 finished") && text.contains("ready"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+}
+
+#[test]
+fn overflow_preserves_the_active_verdict_and_the_newest_waiting_runs() {
+    use crate::wake::{Resolved, Verdict};
+    for second_look in [false, true] {
+        let now = SystemTime::now();
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        script_watch(&store, now, Some("echo ready"));
+        store.hear(&finished(1, 1), now).unwrap();
+        let first = one_check(&store, now);
+        let later = now + Duration::from_secs(60);
+        let arrive = |ids: std::ops::RangeInclusive<u64>| {
+            for id in ids {
+                store.hear(&finished(id, 1), now).unwrap();
+            }
+        };
+        arrive(2..=33);
+        let result = if second_look {
+            first
+                .resolve(
+                    &store,
+                    Verdict::Wait {
+                        output: String::new(),
+                    },
+                    now,
+                )
+                .unwrap();
+            arrive(34..=41);
+            assert!(store.take_due(now).unwrap().ticks.is_empty());
+            run_check(one_check(&store, later), &store, later)
+        } else {
+            arrive(34..=41);
+            first
+                .resolve(
+                    &store,
+                    Verdict::Failed {
+                        exit: dekopon_process::ExitCode::SYNTAX,
+                        output: "broken".into(),
+                    },
+                    now,
+                )
+                .unwrap()
+        };
+        let Resolved::Fired(delivery) = result else {
+            panic!("active check lost")
+        };
+        let (text, ticket) = begun(&store, *delivery);
+        let expected = if second_look { "ready" } else { "broken" };
+        assert!(
+            text.contains("#1 finished") && text.contains(expected) && !text.contains("omitted"),
+            "{text}"
+        );
+        ticket.settle(HANDLED).unwrap();
+        let Resolved::Fired(delivery) = run_check(one_check(&store, later), &store, later) else {
+            panic!("newest batch lost")
+        };
+        let (text, ticket) = begun(&store, *delivery);
+        assert!(
+            text.contains("9 earlier events omitted")
+                && text.contains("#11 finished")
+                && text.contains("#41 finished"),
+            "{text}"
+        );
+        assert_eq!(text.matches(" finished:").count(), 31);
+        ticket.settle(HANDLED).unwrap();
+    }
+}
+
+#[test]
+fn a_direct_run_after_renewal_cannot_carry_another_links_probe_output() {
+    use crate::wake::Resolved;
+    use dekopon_shell::HostActionAnswer;
+    for cancel in [true, false] {
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        let anchor = subscription_anchor();
+        let now = SystemTime::now();
+        let mut watch = request(subscription_target("acme/widget", 17), "report".into());
+        watch
+            .links
+            .push("https://github.com/acme/other/pull/17".parse().unwrap());
+        let checked = watch.links[0].clone();
+        watch.script = Some("echo restricted".into());
+        let Subscribed::New(summary) = store
+            .subscribe(anchor.clone(), watch, now, FOLLOWED)
+            .unwrap()
+        else {
+            panic!("new watch")
+        };
+        store.hear(&finished(1, 1), now).unwrap();
+        let Resolved::Fired(delivery) = run_check(one_check(&store, now), &store, now) else {
+            panic!("ready")
+        };
+        let mut other = finished(2, 1);
+        other.repository = subscription_target("acme/other", 17).repository;
+        store.hear(&other, now).unwrap();
+        let mut renewed = request(subscription_target("acme/widget", 17), "renewed".into());
+        renewed.links = summary.links;
+        store
+            .subscribe(anchor.clone(), renewed, now, FOLLOWED)
+            .unwrap();
+        if cancel {
+            store
+                .cancel_subscription(&anchor, Some(&anchor), summary.id, Some(&checked))
+                .unwrap();
+        }
+        let message = delivery.fired.into_inbound();
+        let MessageId::Wake { id, turn, .. } = message.message_id else {
+            panic!("wake")
+        };
+        let mut words = store.start_news(id, &turn).unwrap();
+        assert_eq!(words.text.contains("restricted"), !cancel);
+        assert!(words.text.contains("#2 finished"), "{}", words.text);
+        assert_eq!(
+            words.batch.authorize(|link| if link == &checked {
+                HostActionAnswer::Denied
+            } else {
+                HostActionAnswer::Allowed
+            }),
+            HostActionAnswer::Allowed
+        );
+        let text = words.batch.text(id, &words.notice);
+        assert!(
+            text.contains("#2 finished")
+                && !text.contains("#1 finished")
+                && !text.contains("restricted"),
+            "{text}"
+        );
+        delivery.ticket.settle(HANDLED).unwrap();
+    }
+}
+
+#[test]
+fn overflow_delivers_all_closings_when_the_chat_has_budget_again() {
+    use crate::wake::{DeliveryDisposition, Resolved, WaitLine};
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let mut watch = request(subscription_target("acme/widget", 1), "report".into());
+    watch.script = Some("echo ready".into());
+    watch.links.extend((2..=14).map(|number| {
+        dekopon_core::github::GithubLink::Pull(subscription_target("acme/widget", number))
+    }));
+    store
+        .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+        .unwrap();
+    let hear = |mut event: PullRequestReport, number: u64| {
+        event.numbers = vec![number.try_into().unwrap()];
+        store.hear(&event, now).unwrap();
+    };
+    let merged = || report(News::Closed { merged: true });
+    hear(merged(), 1);
+    let (_, ticket) = begun(&store, only(store.take_due(now).unwrap()));
+    let until = now + Duration::from_secs(3600);
+    ticket
+        .settle(DeliveryDisposition::OverBudget {
+            until,
+            line: WaitLine::Said,
+        })
+        .unwrap();
+    for id in 1..=33 {
+        hear(finished(id, 1), 4 + (id - 1) % 11);
+    }
+    hear(merged(), 2);
+    hear(merged(), 3);
+    let early = store.take_due(now).unwrap();
+    assert!(early.fired.is_empty() && early.ticks.is_empty());
+    let (text, ticket) = begun(&store, only(store.take_due(until).unwrap()));
+    for number in 1..=3 {
+        assert!(
+            text.contains(&format!("/pull/{number}: It was merged")),
+            "{text}"
+        );
+    }
+    assert!(
+        !text.contains("finished:") && !text.contains("omitted"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+    let Resolved::Fired(delivery) = run_check(one_check(&store, until), &store, until) else {
+        panic!("queued runs")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(
+        text.contains("4 earlier events omitted") && text.contains("ready"),
+        "{text}"
+    );
+    assert_eq!(text.matches(" finished:").count(), 29);
+    for id in 5..=33 {
+        assert!(text.contains(&format!("#{id} finished")), "{text}");
+    }
+    ticket.settle(HANDLED).unwrap();
+    let due = store.take_due(until).unwrap();
+    assert!(due.fired.is_empty() && due.ticks.is_empty());
+}
+
+#[test]
+fn overflow_after_script_removal_keeps_the_waiting_verdict() {
+    for remove_before_start in [true, false] {
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        let now = SystemTime::now();
+        script_watch(&store, now, Some("echo ready"));
+        store.hear(&finished(1, 1), now).unwrap();
+        let crate::wake::Resolved::Fired(delivery) = run_check(one_check(&store, now), &store, now)
+        else {
+            panic!("ready")
+        };
+        for id in 2..=32 {
+            store.hear(&finished(id, 1), now).unwrap();
+        }
+        if remove_before_start {
+            script_watch(&store, now, None);
+        }
+        store.hear(&finished(33, 1), now).unwrap();
+        let (text, ticket) = begun(&store, *delivery);
+        assert!(
+            text.contains("ready") && text.contains("#1 finished"),
+            "{text}"
+        );
+        if remove_before_start {
+            assert!(
+                text.contains("1 earlier events omitted") && !text.contains("#2 finished"),
+                "{text}"
+            );
+            assert_eq!(text.matches(" finished:").count(), 32);
+        } else {
+            assert_eq!(text.matches(" finished:").count(), 1);
+        }
+        for id in 34..=65 {
+            store.hear(&finished(id, 1), now).unwrap();
+        }
+        let omitted = if remove_before_start {
+            1
+        } else {
+            script_watch(&store, now, None);
+            33
+        };
+        ticket.settle(HANDLED).unwrap();
+        let (text, ticket) = begun(&store, only(store.take_due(now).unwrap()));
+        assert!(
+            text.contains(&format!("{omitted} earlier events omitted"))
+                && !text.contains("ready")
+                && !text.contains("#1 finished"),
+            "{text}"
+        );
+        assert_eq!(text.matches(" finished:").count(), 31);
+        ticket.settle(HANDLED).unwrap();
+    }
 }

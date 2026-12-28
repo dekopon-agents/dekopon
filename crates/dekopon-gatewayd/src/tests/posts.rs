@@ -150,8 +150,11 @@ async fn two_posts_reach_the_asking_conversation_before_the_answer_and_take_the_
             .into_iter()
             .filter_map(|(role, text)| (role == "tool").then_some(text))
             .collect();
+        assert!(tool.contains("is ready, not in your reply yet]"), "{tool}");
         assert!(
-            tool.contains(&format!("pending the next `{post}` or final answer")),
+            tool.contains(&format!(
+                "will be attached to your next `{post}` or final answer"
+            )),
             "{tool}"
         );
         assert!(

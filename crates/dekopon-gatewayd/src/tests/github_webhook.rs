@@ -573,8 +573,7 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
     )
     .await;
     assert_eq!(evicted.message_id.to_string(), "first");
-    drop(transport);
-    tokio::task::yield_now().await;
+    transport.shutdown_for_test().await;
     let mut restarted = GithubTransport::new(
         "github".into(),
         address,

@@ -11,7 +11,7 @@ pub(super) struct Spent {
 }
 
 impl Spent {
-    fn of(outcome: AttemptOutcome, timing: AttemptTiming) -> Option<(Self, Option<u64>)> {
+    fn of(outcome: AttemptOutcome, timing: AttemptTiming) -> Option<(Self, Option<ModelUsage>)> {
         let usage = match outcome {
             // A call refused before it began to answer is not charged, so it leaves no gap.
             AttemptOutcome::Cancelled(None) | AttemptOutcome::Failed(None)
@@ -29,7 +29,7 @@ impl Spent {
                 priced,
                 unpriced: priced.is_none(),
             },
-            usage.and_then(tokens),
+            usage,
         ))
     }
 
@@ -71,6 +71,7 @@ fn printed(dollars: f64) -> String {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Usage {
     pub(crate) tokens: Option<u64>,
+    pub(crate) cached: Option<u64>,
     pub(crate) pending: bool,
     pub(crate) dollars: Option<f64>,
 }
@@ -89,10 +90,29 @@ enum Reported {
     Unknown,
 }
 
+impl Reported {
+    fn add(&mut self, count: Option<u64>) {
+        *self = match *self {
+            Self::NoCalls => count,
+            Self::Total(n) => count.and_then(|m| n.checked_add(m)),
+            Self::Unknown => None,
+        }
+        .map_or(Self::Unknown, Self::Total);
+    }
+
+    fn total(self) -> Option<u64> {
+        match self {
+            Self::Total(n) => Some(n),
+            Self::NoCalls | Self::Unknown => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Sums {
     pending: bool,
     reported: Reported,
+    cached: Reported,
     own: Spent,
     helpers: Spent,
     working: u32,
@@ -114,10 +134,8 @@ impl Tally {
     pub(crate) fn usage(&self) -> Usage {
         let sums = self.0.lock();
         Usage {
-            tokens: match sums.reported {
-                Reported::Total(n) => Some(n),
-                Reported::NoCalls | Reported::Unknown => None,
-            },
+            tokens: sums.reported.total(),
+            cached: sums.cached.total(),
             pending: sums.pending,
             dollars: sums.own.dollars().filter(|_| !sums.own.unpriced),
         }
@@ -126,16 +144,12 @@ impl Tally {
     pub(crate) fn call(&self, outcome: AttemptOutcome, timing: AttemptTiming) {
         let mut sums = self.0.lock();
         sums.pending = false;
-        let Some((spent, tokens)) = Spent::of(outcome, timing) else {
+        let Some((spent, usage)) = Spent::of(outcome, timing) else {
             return;
         };
         sums.own = sums.own.and(spent);
-        sums.reported = match sums.reported {
-            Reported::NoCalls => tokens,
-            Reported::Total(n) => tokens.and_then(|m| n.checked_add(m)),
-            Reported::Unknown => None,
-        }
-        .map_or(Reported::Unknown, Reported::Total);
+        sums.reported.add(usage.and_then(tokens));
+        sums.cached.add(usage.and_then(|u| u.cached_input_tokens));
     }
 
     pub(crate) fn helper(self: &Arc<Self>) -> Helper {

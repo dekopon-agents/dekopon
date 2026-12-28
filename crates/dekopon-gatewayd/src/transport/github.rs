@@ -555,6 +555,11 @@ pub(crate) struct GithubTransport {
 
 impl GithubTransport {
     #[cfg(test)]
+    pub(crate) async fn shutdown_for_test(mut self) {
+        self.server.shutdown().await;
+    }
+
+    #[cfg(test)]
     pub(crate) fn request_for_test(
         &self,
         request: Request,

@@ -120,13 +120,13 @@ bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
 
 ## Give one agent a login
 
-The broker adds the key to one agent's requests to one host; the agent never sees it. These steps
-give `starter`, from [Try it](../README.md#try-it), a key for `api.example.com`. Use your own agent,
-person, path and host, with its port unless 443. A DRN, or Dekopon resource name, is the `drn:` name
-of a secret or chat sender.
+The broker adds a key to [starter](../README.md#try-it)'s requests to `api.example.com`.
+Neither the agent nor other subdomains get the key. The exact login takes precedence over
+`*.example.com`, which covers HTTPS on port 443 at any depth below `example.com`, excluding
+the domain itself. Only grant it if every subdomain may receive requests.
 
-1. Add this entry to your secret map, or make `secret-map.yaml`, mode `0600`, beside `broker.yaml`.
-   `path` is where step 3 saves the key: an absolute path in a folder the broker's account can write.
+1. Add both entries to `secret-map.yaml` beside `broker.yaml` (mode `0600`). Choose an absolute
+   key path in a directory writable by the broker.
 
    ```yaml
    apiVersion: dekopon.dev/secret-map/v1alpha1
@@ -143,10 +143,20 @@ of a secret or chat sender.
            allowedMethods: [GET]
            allowedPaths: [{match: segmentPrefix, path: /v1}]
            allowQuery: true
+     - drn: drn:secret:example/download
+       destinations: ["*.example.com"]
+       bindings:
+         - id: download
+           capabilities: [http-probe.fetch]
+           sink: none
+           allowedHosts: ["*.example.com"]
+           allowedMethods: [GET]
+           allowedPaths: [{match: segmentPrefix, path: /}]
+           allowQuery: true
    ```
 
 2. Copy `http-probe-provider.wasm` from `examples/providers` into `providers`, and merge this into
-   `broker.yaml`. Only agents under `agents` get the key.
+   `broker.yaml`. List both DRNs (Dekopon resource names) under `default`.
 
    ```yaml
    secretMapPath: secret-map.yaml
@@ -157,7 +167,7 @@ of a secret or chat sender.
        constraints:
          timeoutMs: 10000
          http:
-           allowedHosts: [api.example.com]
+           allowedHosts: [api.example.com, "*.example.com"]
            allowedMethods: [GET]
            maxRequests: 1
            maxRequestBytes: 16384
@@ -167,7 +177,8 @@ of a secret or chat sender.
    agents:
      starter:
        credentials:
-         http-probe: ["drn:secret:example/api-key"]
+         http-probe:
+           default: ["drn:secret:example/api-key", "drn:secret:example/download"]
    ```
 
 3. As the broker's account, in `broker.yaml`'s folder, run this and paste the key:
@@ -196,20 +207,16 @@ of a secret or chat sender.
    dekopon-gatewayd fauxlack post --from alice --in dalice 'run `httpprobe fetch --uri https://api.example.com/v1/me` and quote it'
    ```
 
-To change the key, repeat step 3; the next call uses it.
-
-To take the login back, delete the permit first, or requests go out without a key; keep it if the
-agent has another `http-probe` login. Then remove the DRN from the agent. A list's first login is
-the default and the rest are picks, so if you remove the first, write the rest as `{pick: [...]}`.
-With the DRN unlisted, `check` fails until you delete its map entry. If that empties the map, delete
-it and the `secretMapPath` line. Delete `api-key` and revoke the key.
+Rotate the key with step 3. To revoke access, remove the permit first so requests cannot go
+out unauthenticated. Remove both DRNs from the agent and map. If that empties the map,
+delete it and the `secretMapPath` line. Delete `api-key` and revoke the key.
 
 ## `secret.use` and public DRNs
 
-Listed defaults have a built-in permit.
-
-List one default per host. Once an agent lists a login, a host none binds is refused. Where none is
-needed, list a secret-map entry with `sink: none` and no `source`.
+Defaults have a built-in permit. Once an agent lists a login, unbound hosts are refused.
+For a host that needs no login, use `sink: none` without a `source`.
+A plain list makes the first login the default and the rest picks. Write `{pick: [...]}` to
+remove the default without promoting a pick.
 
 As `reader`, append `--bearer drn:secret:slack/archive`. A pick requires an owner grant
 (`reader-may-select-archive`) and a binding. An open default always goes first; with none open, the

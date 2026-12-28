@@ -700,6 +700,51 @@ async fn invocation_input_past_the_cap_is_truncated_beside_its_full_length() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_gateway_origin_fails_before_http_without_exposing_the_setting() {
+    use dekopon_provider_sdk::{Code, SdkFailure};
+
+    let _sequential = SEQUENTIAL.lock().await;
+    let capture = capture();
+    capture.clear();
+    let origin = "private-invalid-origin";
+    let provider = "gateway-control";
+    let settings = json!({"origin": origin}).to_string();
+    let options = BrokerHostOptions {
+        provider_settings: std::sync::Arc::new([(provider.parse().unwrap(), settings)].into()),
+        ..Default::default()
+    };
+    let registry = BrokerProviderRegistry::load_with_options(
+        [provider_fixture("gateway-control-provider.wasm")],
+        BrokerHostLimits::default(),
+        None,
+        &options,
+    )
+    .await
+    .expect("gateway-control loads before reading its settings");
+    let inspect = "gateway-control.agent.inspect".parse().unwrap();
+    let (streams, stdout) = fixture::piped_stdout();
+    let failure = registry
+        .invoke(authorized(provider, inspect, json!({})), None, streams)
+        .await
+        .expect_err("inspect requires a valid origin");
+    let BrokerHostError::ProviderFailure { status, stderr, .. } = failure.error.as_ref() else {
+        panic!("expected a provider failure, got {failure:?}");
+    };
+    assert_eq!(*status, Code::INVALID_SETTINGS.status().get());
+    assert_eq!(stderr, &format!("{}\n", SdkFailure::InvalidSettings));
+    assert!(stdout.bytes().is_empty());
+    assert!(failure.http_calls.is_empty());
+    assert!(recorded_value(
+        &capture,
+        "provider.invoke",
+        "provider",
+        provider
+    ));
+    assert!(recordings(&capture, "http.request").is_empty());
+    assert!(!capture.text().contains(origin));
+}
+
 fn unix_millis_now() -> u64 {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)

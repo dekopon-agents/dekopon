@@ -635,9 +635,8 @@ async fn whatsapp_gif_and_webp_refusals_reach_the_agent_before_the_final_reply()
         )
         .await;
         assert!(
-            tool_message(&models, 2)
-                .lines()
-                .any(|line| line == format!("[gateway: chat-asset:1 was not queued: {refusal}]"))
+            tool_message(&models, 2).lines().any(|line| line
+                == format!("[gateway: chat-asset:1 was not added to the reply: {refusal}]"))
         );
         {
             let requests = peer.requests.lock();
