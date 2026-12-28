@@ -69,7 +69,27 @@ pub(crate) struct AdmissionTicket {
     delivery: String,
     accepted: Option<Arc<Mutex<SeenIds>>>,
     reply: Option<oneshot::Sender<Acked>>,
-    pub(crate) report: Option<PullRequestReport>,
+    pub(crate) report: Option<Box<PullRequestReport>>,
+    refused: Option<Ignored>,
+}
+
+#[derive(Clone, Copy)]
+enum Ignored {
+    NotListed,
+    Closed,
+    Filtered,
+    Passed,
+}
+
+impl Ignored {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::NotListed => "not-listed",
+            Self::Closed => "pull-request-closed",
+            Self::Filtered => "action-filtered",
+            Self::Passed => "passed-without-pull-request",
+        }
+    }
 }
 
 impl std::fmt::Debug for AdmissionTicket {
@@ -81,6 +101,10 @@ impl std::fmt::Debug for AdmissionTicket {
 }
 
 impl AdmissionTicket {
+    pub(crate) fn refused(&self) -> Option<&'static str> {
+        self.refused.map(Ignored::reason)
+    }
+
     pub(crate) fn answer(mut self, answer: Acked) {
         let commit = match answer {
             Acked::Admitted | Acked::Queued | Acked::Ignored => true,
@@ -264,17 +288,17 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
             .generation
             .admits_github(&state.name, &conversation, subject.name(), event)
     };
-    let report = facts::report(&root, &entry).filter(|_| lists(GithubEvent::WorkflowRun).is_some());
+    let report = facts::report(&root, &entry).map(Box::new);
     let refused = match lists(event_kind) {
-        None => Some("not-listed"),
+        None => Some(Ignored::NotListed),
         Some(_) if !starts_a_turn(&entry) => Some(without_a_turn(&entry)),
         Some(GithubRunsWithoutPullRequest::Failed) if passed_without_pull_request(&entry) => {
-            Some("passed-without-pull-request")
+            Some(Ignored::Passed)
         }
         Some(GithubRunsWithoutPullRequest::All | GithubRunsWithoutPullRequest::Failed) => None,
     };
     if let (None, Some(reason)) = (&report, refused) {
-        ignored(state, &delivery, reason);
+        ignored(state, &delivery, reason.reason());
         return webhook::content_free(StatusCode::OK);
     }
     let receipt = received.in_scope(|| receive_span(ChatTransportKind::Github));
@@ -322,6 +346,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
             accepted: Some(Arc::clone(&state.accepted)),
             reply: Some(reply),
             report,
+            refused,
         };
         (permit, ticket, receiver)
     };
@@ -418,7 +443,7 @@ fn ignored(state: &StateData, delivery: &str, reason: &str) {
     });
 }
 
-pub(crate) fn starts_a_turn(entry: &TypedGithubEvent) -> bool {
+fn starts_a_turn(entry: &TypedGithubEvent) -> bool {
     match entry.event {
         GithubEvent::PullRequest => matches!(
             entry.action.as_ref().map(GithubWord::as_str),
@@ -490,13 +515,13 @@ pub(crate) fn starts_a_turn(entry: &TypedGithubEvent) -> bool {
     }
 }
 
-pub(crate) fn without_a_turn(entry: &TypedGithubEvent) -> &'static str {
+fn without_a_turn(entry: &TypedGithubEvent) -> Ignored {
     if entry.event == GithubEvent::PullRequest
         && entry.action.as_ref().map(GithubWord::as_str) == Some("closed")
     {
-        "pull-request-closed"
+        Ignored::Closed
     } else {
-        "action-filtered"
+        Ignored::Filtered
     }
 }
 

@@ -100,6 +100,7 @@ impl Gateway {
         let runner = journaled_runner(broker.clone(), Arc::new(Arc::clone(models)), &journal);
         let mut runner = Arc::into_inner(runner).unwrap();
         runner.follow = Some(Arc::clone(&follow));
+        runner.wakes = Some(Arc::clone(&store));
         Self {
             runner: Arc::new(runner),
             follow,
@@ -452,7 +453,12 @@ async fn a_renewed_subscription_learns_that_its_channel_is_private() {
     let target = subscriptions::subscription_target("acme/widget", 17);
     let note = "say how it went".to_owned();
     room.store()
-        .subscribe(room.anchor(), (target, note), now, 10 * MINUTE)
+        .subscribe(
+            room.anchor(),
+            subscriptions::request(target, note),
+            now,
+            10 * MINUTE,
+        )
         .unwrap();
     room.restart();
     let report = subscriptions::finished(1, 1);
@@ -624,6 +630,7 @@ async fn a_pull_requests_news_is_saved_in_the_words_its_turn_was_told() {
         hear(2);
         room.run(message, Some(ticket)).await;
         let told = room.prompt(0);
+        assert!(told.contains("A GitHub watch started this turn."));
         assert!(!told.contains(&first), "{chat:?}: {told}");
         let news = told
             .lines()

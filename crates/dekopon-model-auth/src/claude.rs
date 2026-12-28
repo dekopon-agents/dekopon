@@ -19,6 +19,8 @@ use crate::{
     http::token_answer,
 };
 
+pub mod setup_token;
+
 pub use crate::credential::{
     AuthStatus as ClaudeAuthStatus, CredentialExport as ClaudeCredentialExport, MemoryStatus,
     RefreshClient, RefreshOutcome,

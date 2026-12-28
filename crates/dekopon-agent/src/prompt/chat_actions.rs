@@ -64,7 +64,11 @@ impl WakeRegistrar for Chat {
         Ok(Vec::new())
     }
 
-    fn cancel_subscription(&self, _id: WakeId) -> Result<CancelledWake, WakeRefusal> {
+    fn cancel_subscription(
+        &self,
+        _id: WakeId,
+        _: Option<&dekopon_core::github::GithubLink>,
+    ) -> Result<CancelledWake, WakeRefusal> {
         Err(WakeRefusal::NotFound)
     }
 
@@ -232,6 +236,71 @@ fn invalid_arguments_never_reach_the_broker() {
 }
 
 #[test]
+fn invalid_watches_explain_the_supported_forms_without_invoking_or_asking() {
+    use super::ScriptRuntime as _;
+    let runtime = runtime();
+    let repo = "https://github.com/owner/repo";
+    for form in [
+        "owner/repo#42".to_owned(),
+        "https://example.org/owner/repo/pull/42".to_owned(),
+        repo.to_owned(),
+        format!("{repo}/pulls"),
+        format!("{repo}/issues"),
+        format!("{repo}/blob/main/file"),
+        format!("{repo}/commit/abc"),
+        format!("{repo}/tree/main"),
+        format!("{repo}/actions/workflows/ci.yml"),
+        format!("{repo}/pull/42?filter=all"),
+        format!("{repo}/issues/0"),
+        format!("{repo}/actions/runs/1/attempts/0"),
+        format!("{repo}/actions/runs/1#job"),
+        format!("{repo}/pull/1 ").repeat(17),
+    ] {
+        let result = runtime.run_script(&format!("wake on {form} check"), None);
+        assert_eq!(
+            result.exit_code,
+            dekopon_process::ExitCode::SYNTAX,
+            "{form}"
+        );
+        for hint in [
+            "1 to 16",
+            "/pull/42",
+            "/issues/42",
+            "/actions/runs/981[/attempts/2]",
+        ] {
+            assert!(result.output.contains(hint), "{form}: {result:?}");
+        }
+    }
+    for (link, filter, hint) in [
+        ("issues/42", "conclusion=success", "needs a pull request"),
+        ("pull/42", "status=completed", "Use --where"),
+        ("pull/42", "conclusion=success,", "Use --where"),
+    ] {
+        let result = runtime.run_script(
+            &format!("wake on {repo}/{link} check --where {filter}"),
+            None,
+        );
+        assert_eq!(result.exit_code, dekopon_process::ExitCode::SYNTAX);
+        assert!(result.output.contains(hint), "{result:?}");
+    }
+    for (old, flag) in [
+        ("Owner/Repo#42", " --asked"),
+        ("https://github.com/owner/repo/pull/42", ""),
+    ] {
+        let result = runtime.run_script(&format!("wake pr {old} \"don't miss it\"{flag}"), None);
+        assert_eq!(result.exit_code, dekopon_process::ExitCode::SYNTAX);
+        assert!(
+            result
+                .output
+                .contains(&format!("wake on {repo}/pull/42 'don'\\''t miss it'{flag}")),
+            "{result:?}"
+        );
+    }
+    assert!(runtime.invoker.invoked.lock().is_empty());
+    assert!(runtime.invoker.questions.take().is_none());
+}
+
+#[test]
 fn a_clock_time_is_confirmed_and_listed_in_utc_beside_how_long_it_is() {
     use super::ScriptRuntime as _;
     for when in [
@@ -244,7 +313,11 @@ fn a_clock_time_is_confirmed_and_listed_in_utc_beside_how_long_it_is() {
         let script = format!("wake at {when} 'Post the standup.'; wake list");
         let output = runtime().run_script(&script, None).output;
         let shown = "wake 1: due 2026-12-24T14:00:00Z, in 1day 11h\nnote: Post the standup.";
-        assert_eq!(output, format!("Scheduled.\n{shown}\n{shown}"), "{when}");
+        assert_eq!(
+            output,
+            format!("Scheduled.\n{shown}\n{shown}\nUse wake subscriptions to see GitHub watches."),
+            "{when}"
+        );
     }
 }
 
@@ -295,9 +368,9 @@ fn a_script_can_list_and_cancel_its_reminder() {
         2
     );
     assert!(
-        result
-            .output
-            .ends_with("Cancelled wake 1.\nNo pending wakes."),
+        result.output.ends_with(
+            "Cancelled wake 1.\nNo pending wakes.\nUse wake subscriptions to see GitHub watches."
+        ),
         "{result:?}"
     );
     assert_eq!(

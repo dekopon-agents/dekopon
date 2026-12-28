@@ -222,6 +222,15 @@ pub fn read_trusted_file(
     tier: FileTier,
     max_bytes: usize,
 ) -> Result<Vec<u8>, FileHygieneError> {
+    read_trusted_file_with_handle(path, expected_uid, tier, max_bytes).map(|(_, bytes)| bytes)
+}
+
+pub fn read_trusted_file_with_handle(
+    path: &Path,
+    expected_uid: u32,
+    tier: FileTier,
+    max_bytes: usize,
+) -> Result<(fs::File, Vec<u8>), FileHygieneError> {
     let io_error = |source| FileHygieneError::Io {
         path: path.to_path_buf(),
         source,
@@ -245,7 +254,8 @@ pub fn read_trusted_file(
         })?;
     let metadata = file.metadata().map_err(io_error)?;
     check_trusted_metadata(path, &metadata, expected_uid, tier)?;
-    read_bounded(path, file, metadata.len(), max_bytes)
+    let bytes = read_bounded(path, &file, metadata.len(), max_bytes)?;
+    Ok((file, bytes))
 }
 
 fn read_bounded(

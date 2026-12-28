@@ -4,7 +4,7 @@ use tokio::{sync::watch, time::Instant};
 
 use super::{policy::CALL_DEADLINE, text::ProgressText};
 use crate::transport::{
-    LivenessTarget, MessageRef, ProgressMessage, ReplyTarget, TransportError,
+    LivenessTarget, MessageRef, PostFate, ProgressMessage, ReplyTarget, TransportError,
     deadline::within,
     slack::{
         SlackReplier, WorkingCard,
@@ -205,12 +205,9 @@ impl Cards {
                     .map_or("deadline", TransportError::category),
             ),
         );
-        let may_have_landed = failure.as_ref().is_none_or(|error| {
-            matches!(
-                error,
-                TransportError::Undelivered { .. } | TransportError::Response
-            )
-        });
+        let may_have_landed = failure
+            .as_ref()
+            .is_none_or(|error| error.fate() == PostFate::Unconfirmed);
         self.posting = match self.posting {
             _ if may_have_landed => Posting::Over,
             Posting::Over => Posting::Over,

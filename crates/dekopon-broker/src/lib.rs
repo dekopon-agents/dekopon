@@ -92,7 +92,9 @@ use dekopon_capability::{
     StorageInterface, StorageIsolation, StorageRetention, StorageScope, broker::AuthorizationGate,
 };
 use dekopon_concurrency::{Mutex, offload};
-use dekopon_core::github::{DELIVER_WAKE_CAPABILITY, PullRequestRef, SUBSCRIBE_CAPABILITY};
+use dekopon_core::github::{
+    DELIVER_WAKE_CAPABILITY, FOLLOW_CAPABILITY, SUBSCRIBE_CAPABILITY, WakeEvent,
+};
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, MemoryName, PrincipalId,
     PrincipalKind, ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn,
@@ -1108,10 +1110,10 @@ fn policy_contexts(
 fn take_wake_event(
     capability: &CapabilityId,
     input: &mut serde_json::Value,
-) -> Result<Option<PullRequestRef>, Refusal> {
+) -> Result<Option<WakeEvent>, Refusal> {
     if !matches!(
         capability.as_str(),
-        SUBSCRIBE_CAPABILITY | DELIVER_WAKE_CAPABILITY
+        SUBSCRIBE_CAPABILITY | FOLLOW_CAPABILITY | DELIVER_WAKE_CAPABILITY
     ) {
         return Ok(None);
     }
@@ -1123,7 +1125,12 @@ fn take_wake_event(
     }
     // The target belongs to the broker's decision. The gateway-actions component takes no input.
     let target = std::mem::replace(input, serde_json::json!({}));
-    serde_json::from_value(target).map(Some).map_err(|error| {
+    let event = if capability.as_str() == SUBSCRIBE_CAPABILITY {
+        serde_json::from_value(target).map(WakeEvent::Numbered)
+    } else {
+        serde_json::from_value(target)
+    };
+    event.map(Some).map_err(|error| {
         dekopon_core::warn_event!(event: "broker_policy_context_failed", class: "wake-target", error: &error);
         unevaluated_refusal("invalid-wake-target")
     })
@@ -1669,7 +1676,7 @@ impl Broker {
         context: &AuthenticatedContext,
         capability: &CapabilityId,
         memory: Option<&MemoryName>,
-        event: Option<PullRequestRef>,
+        event: Option<WakeEvent>,
     ) -> Result<CapabilityDecision, Refusal> {
         // This check is the actual enforcement under Leniency::Tolerant, not just defense in
         // depth; never weaken it into an assertion or fold it into the policy decision, or an
@@ -1825,7 +1832,7 @@ impl Broker {
         &self,
         context: &AuthenticatedContext,
         target: PolicyTarget,
-        event: Option<PullRequestRef>,
+        event: Option<WakeEvent>,
     ) -> EvaluatedDecision {
         #[cfg(test)]
         tests::CAPABILITY_CHECKS.with(|checks| checks.set(checks.get() + 1));
@@ -2004,7 +2011,7 @@ impl Broker {
                 .targets(context, capability, set)
                 .into_iter()
                 .any(|target| match capability.as_str() {
-                    SUBSCRIBE_CAPABILITY => self.could_follow(context, &target),
+                    SUBSCRIBE_CAPABILITY | FOLLOW_CAPABILITY => self.could_follow(context, &target),
                     DELIVER_WAKE_CAPABILITY if self.could_follow(context, &target) => true,
                     _ => self.authorize_capability(context, target, None).allowed,
                 })

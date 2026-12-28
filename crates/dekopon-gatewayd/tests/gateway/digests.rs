@@ -522,7 +522,7 @@ async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_c
     );
     assert_eq!(
         fixture.tool_result("outside-list"),
-        "No pending wakes.\n\nReminders set in other chats aren't listed here.\n[exit code: 0]"
+        "No pending wakes.\n\nReminders set in other chats aren't listed here.\nUse wake subscriptions to see GitHub watches.\n[exit code: 0]"
     );
     assert_eq!(
         fixture.tool_result("outside-cancel"),
@@ -539,7 +539,7 @@ async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_c
     );
     assert_eq!(
         fixture.tool_result("dm-list"),
-        "No pending wakes.\n[exit code: 0]"
+        "No pending wakes.\nUse wake subscriptions to see GitHub watches.\n[exit code: 0]"
     );
     assert_eq!(
         fixture.tool_result("dm-cancel"),

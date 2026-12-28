@@ -139,7 +139,8 @@ impl UndeliveredAnswer {
                 Some(code) => format!("{service} said {code}"),
                 None => format!("{service} said http-{status}"),
             }
-        } else if let TransportError::MediaUpload(source) = source {
+        } else if let TransportError::MediaUpload(source) | TransportError::Unclear(source) = source
+        {
             Self::said(source, service)
         } else {
             source.category().to_owned()

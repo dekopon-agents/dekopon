@@ -840,6 +840,7 @@ fn configure_gateway_actions(broker: &mut Value, policies: &mut String, timing: 
             "list-wakes",
             "cancel-wake",
             "subscribe",
+            "follow",
             "list-subscriptions",
             "cancel-subscription",
             "check-watch",
@@ -860,6 +861,7 @@ fn configure_gateway_actions(broker: &mut Value, policies: &mut String, timing: 
     for name in actions {
         let condition = match (&timing.subscriptions, name) {
             (Some(settings), "subscribe") => settings.subscribe,
+            (Some(settings), "follow") => settings.follow,
             (Some(settings), "deliver-wake") => settings.deliver,
             _ => "true",
         };

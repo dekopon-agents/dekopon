@@ -98,6 +98,24 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
         &load(directory.path(), &bad).await.unwrap_err(),
         |p| matches!(p, ConfigProblem::InvalidGithubEvents { route: 0 })
     ));
+    for receives in [
+        json!({"acme":["issues"],"Acme":["workflow_run"]}),
+        json!({"bad/owner":["issues"]}),
+        json!({"acme":["issues","issues"]}),
+    ] {
+        let mut bad = doc.clone();
+        bad["transports"][0]["receives"] = receives;
+        assert!(reports(
+            &load(directory.path(), &bad).await.unwrap_err(),
+            |p| matches!(p, ConfigProblem::InvalidReceives { .. })
+        ));
+    }
+    for receives in [json!(null), json!({"acme":["unknown"]})] {
+        let mut bad = doc.clone();
+        bad["transports"][0]["receives"] = receives;
+        let error = load(directory.path(), &bad).await.unwrap_err();
+        assert!(matches!(error, ConfigError::Decode { .. }), "{error:?}");
+    }
     for events in [
         json!(null),
         json!([]),
@@ -217,10 +235,19 @@ async fn take_github_delivery(
     transport: &mut crate::transport::github::GithubTransport,
     posting: impl std::future::Future<Output = reqwest::StatusCode>,
 ) -> Box<InboundMessage> {
+    delivery_with_reason(transport, posting, None).await
+}
+
+async fn delivery_with_reason(
+    transport: &mut crate::transport::github::GithubTransport,
+    posting: impl std::future::Future<Output = reqwest::StatusCode>,
+    reason: Option<&str>,
+) -> Box<InboundMessage> {
     let receive = async {
         let TransportEvent::Delivery(message, ticket) = transport.next().await.unwrap() else {
             panic!("delivery")
         };
+        assert_eq!(ticket.refused(), reason);
         ticket.answer(crate::transport::github::Acked::Ignored);
         message
     };
@@ -277,16 +304,12 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
     transport.connect().await.unwrap();
     let client = reqwest::Client::new();
     let send = |guid, event, repo| signed_reload_delivery(&client, address, guid, event, repo);
-    assert_eq!(
-        send("run-before", "workflow_run", "REPO").await,
-        reqwest::StatusCode::OK
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), transport.next())
-            .await
-            .is_err(),
-        "initially unconfigured workflow event must not enter the queue"
-    );
+    delivery_with_reason(
+        &mut transport,
+        send("run-before", "workflow_run", "REPO"),
+        Some("not-listed"),
+    )
+    .await;
     let control_before = take_github_delivery(
         &mut transport,
         send("control-before", "pull_request", "CONTROL"),
@@ -490,18 +513,25 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
     }
     let run_body =
         serde_json::to_vec(&crate::transport::github::tests::sample("workflow_run")).unwrap();
-    let run_status = post_signed(
-        &client,
-        format!("http://{address}/webhooks/github"),
-        b"secret",
-        run_body,
-        &[
-            ("x-github-delivery", "run-guid"),
-            ("x-github-event", "workflow_run"),
-        ],
+    delivery_with_reason(
+        &mut transport,
+        async {
+            post_signed(
+                &client,
+                format!("http://{address}/webhooks/github"),
+                b"secret",
+                run_body,
+                &[
+                    ("x-github-delivery", "run-guid"),
+                    ("x-github-event", "workflow_run"),
+                ],
+            )
+            .await
+            .status()
+        },
+        Some("not-listed"),
     )
     .await;
-    assert_eq!(run_status.status(), reqwest::StatusCode::OK);
     let mut pending = crate::transport::github::tests::sample("workflow_run");
     pending["action"] = json!("requested");
     pending["workflow_run"]["conclusion"] = Value::Null;

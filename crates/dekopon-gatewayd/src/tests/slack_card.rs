@@ -799,9 +799,11 @@ async fn a_card_set_to_commands_shows_each_one_with_its_time_and_a_note_renames_
     );
     job.note("plan: Read | Compare").await;
     job.end(StepOutcome::Finished);
+    job.policy.seal();
+    pass(CLOCK).await;
     job.answer().await;
     let end = last(&slack, "chat.update");
-    assert_eq!(rows(&end)[0].0, "Read");
+    assert_eq!(rows(&end)[0].0, "Read · 0s");
     assert_eq!(
         listed(&end, 0),
         format!("✓ gh pr view 12 · 4s\n✓ {running} · 0s")
@@ -852,7 +854,7 @@ async fn a_checklist_and_its_steps_share_one_card() {
     let live = last(&slack, "chat.update");
     assert_eq!(
         rows(&live),
-        [row("Read", "complete"), row("Compare", "in_progress")]
+        [row("Read · 0s", "complete"), row("Compare", "in_progress")]
     );
     assert!(title(&live).starts_with("Comparing both · step 3 · "));
     assert_eq!(listed(&live, 0), "✓ Finding the file\n✓ Opening it");
@@ -863,7 +865,10 @@ async fn a_checklist_and_its_steps_share_one_card() {
     let end = last(&slack, "chat.update");
     assert_eq!(
         rows(&end),
-        [row("Read", "complete"), row("Compare", "complete")]
+        [
+            row("Read · 0s", "complete"),
+            row("Compare · 4s", "complete")
+        ]
     );
     assert!(title(&end).starts_with("Plan complete · 3 steps · "));
     assert_eq!(listed(&end, 1), "✓ Comparing both");
@@ -1254,5 +1259,98 @@ async fn a_reply_that_declines_to_answer_leaves_nothing_in_the_thread() {
         let removed = slack.of("chat.delete");
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0]["ts"], "1700000000.000100");
+    }
+}
+
+#[tokio::test]
+async fn replay_checklist_block_ids() {
+    let events = [
+        note_event("plan: Read | Compare | Write", None).await,
+        note_event("plan: 2", None).await,
+        note_event("plan: 3", None).await,
+        note_event("plan: done", None).await,
+    ];
+    let client = reqwest::Client::new();
+    for mode in [ProgressSurface::Card, ProgressSurface::Message] {
+        let slack = taken();
+        let job = Job::with(
+            &driver(&slack.base),
+            CHANNEL,
+            mode,
+            Visibility::Normal,
+            ProgressDetail::Plain,
+        );
+        job.sink.emit(events[0].clone());
+        slack.reached("chat.postMessage", 1).await;
+        for (i, seconds) in [7, 13].into_iter().enumerate() {
+            settle().await;
+            pass(Duration::from_secs(seconds)).await;
+            job.sink.emit(events[i + 1].clone());
+            slack.reached("chat.update", i + 1).await;
+        }
+        settle().await;
+        pass(Duration::from_secs(4)).await;
+        job.sink.emit(events[3].clone());
+        job.answer().await;
+        let calls: Vec<_> = slack
+            .calls
+            .lock()
+            .iter()
+            .filter(|(method, _)| method.starts_with("chat."))
+            .cloned()
+            .collect();
+        let [post, first, second, last, answer] = calls.as_slice() else {
+            panic!("{calls:?}")
+        };
+        assert_eq!(post.0, "chat.postMessage");
+        assert_eq!(answer.0, "chat.postMessage");
+        assert_eq!(answer.1["text"], ANSWER);
+        for edit in [first, second, last] {
+            assert_eq!(edit.0, "chat.update");
+            assert_eq!(edit.1["ts"], "1700000000.000100");
+        }
+        assert_eq!(
+            last.1["blocks"][0]["tasks"],
+            json!([
+                {"task_id":"1", "title":"Read · 7s", "status":"complete"},
+                {"task_id":"2", "title":"Compare · 13s", "status":"complete"},
+                {"task_id":"3", "title":"Write · 4s", "status":"complete"},
+            ])
+        );
+        let current = &calls[..4];
+        let stable_id = format!("plan-{}", first.1["ts"].as_str().unwrap());
+        let replay = taken();
+        let mut ids = std::collections::BTreeSet::new();
+        for (method, original) in current {
+            let mut body = original.clone();
+            let block = &mut body["blocks"][0];
+            assert_eq!(block["type"], "plan");
+            if mode == ProgressSurface::Card {
+                assert!(ids.insert(block["block_id"].as_str().unwrap().to_owned()));
+            } else {
+                assert!(block.get("block_id").is_none());
+            }
+            block["block_id"] = json!(stable_id);
+            let response = client
+                .post(format!("{}/api/{method}", replay.base))
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let reply: Value = serde_json::from_slice(&response).unwrap();
+            assert_eq!(reply["ok"], true);
+        }
+        let stable = replay.calls.lock();
+        assert_eq!(current.len(), stable.len());
+        for ((method, original), (replayed, body)) in current.iter().zip(stable.iter()) {
+            assert_eq!(method, replayed);
+            let mut expected = original.clone();
+            expected["blocks"][0]["block_id"] = json!(stable_id);
+            assert_eq!(body, &expected);
+        }
+        println!("{mode:?} {}", json!({"current":current, "stable":*stable}));
     }
 }

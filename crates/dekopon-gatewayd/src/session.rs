@@ -4205,13 +4205,18 @@ async fn session(
         };
     }
     if let MessageId::Wake {
+        id,
         notice,
-        origin: crate::wake::WakeOrigin::Subscription(_),
+        origin: crate::wake::WakeOrigin::Subscription(batch),
         turn,
         ..
     } = &mut message.message_id
-        && let Some(words) = turn.start_retold()
+        && let Some(words) = runner
+            .wakes
+            .as_ref()
+            .and_then(|store| store.start_news(*id, turn))
     {
+        *batch = words.batch;
         *notice = words.notice;
         if let Some(room_text) = &mut message.slack_room_text {
             *room_text = crate::transport::SlackRoomText::Authored(words.text.clone());
@@ -4222,16 +4227,6 @@ async fn session(
         let told = resumed.tell(driver, &message.reply).await;
         let note = resumed.note(told);
         message.replace_words(note);
-    } else if let Some(id) = message.message_id.wake_id()
-        && let Some(wake) = start.cut_wake
-    {
-        let mut words = crate::wake::due_again(id, &message.text)
-            .unwrap_or_else(|| std::mem::take(&mut message.text));
-        if let Some((note, _)) = &wake.jobs {
-            words.push('\n');
-            words.push_str(note);
-        }
-        message.replace_words(words);
     }
     let cancellation = start.cancellation.clone();
     runner.assets.finish_publications().await;
@@ -4272,7 +4267,7 @@ fn leads_history(fact: &MemoryFact) -> bool {
 async fn session_turn(
     runner: &SessionRunner,
     route: &BoundRoute,
-    message: &InboundMessage,
+    message: &mut InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     TurnStart {
         cut_wake,
@@ -4318,7 +4313,6 @@ async fn session_turn(
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
     let subagent_asked = matches!(message.message_id, MessageId::Subagent { .. });
-    let receipt = message.message_id.receipt();
     let is_space_wake = crate::wake::space_wake(message);
     let repeating_check = match message.message_id.wake_origin() {
         Some(crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))) => true,
@@ -4344,7 +4338,6 @@ async fn session_turn(
         )
         | None => false,
     };
-    let reminder = message.message_id.reminder();
     let follow = runner.follow.as_ref().filter(|_| route.follow);
     if matches!(
         message.message_id,
@@ -4548,9 +4541,8 @@ async fn session_turn(
     let leg = leg.with_identifiers(identifiers.clone());
     let leg = if let Some(origin) = message.message_id.wake_origin() {
         let threads = runner.shell_threads.clone();
-        let target = origin.pull_request();
-        let input = target.map_or_else(|| serde_json::json!({}), |pr| serde_json::json!(pr));
-        let delivery = if leg.granted().is_empty() && target.is_none() {
+        let mut batch = origin.batch().cloned();
+        let delivery = if leg.granted().is_empty() && batch.is_none() {
             DeliveryDisposition::Refused
         } else if reporting_jobs {
             DeliveryDisposition::Unread
@@ -4561,25 +4553,61 @@ async fn session_turn(
         let authorize = move || {
             let tree = dekopon_process::TreeContext::new(
                 ShellLimits::default(),
-                CallBudget::new(1),
+                CallBudget::new(
+                    batch
+                        .as_ref()
+                        .map_or(1, crate::pr_subscription::Batch::calls),
+                ),
                 threads,
             )
             .with_cancel(leg.cancel_signals());
-            let answer = dekopon_shell::authorize_host_action(
-                &leg,
-                crate::wake::DELIVER_WAKE_CAPABILITY,
-                input,
-                &tree,
-            );
-            (answer, leg)
+            let check = |input| {
+                dekopon_shell::authorize_host_action(
+                    &leg,
+                    crate::wake::DELIVER_WAKE_CAPABILITY,
+                    input,
+                    &tree,
+                )
+            };
+            let answer = match &mut batch {
+                Some(batch) => batch.authorize(|link| check(serde_json::json!(link.event()))),
+                None => check(serde_json::json!({})),
+            };
+            (answer, leg, batch)
         };
         match runner
             .thread_owner
             .run(&runner.shell_threads, crate::threads::Work::Turn, authorize)
             .await
         {
-            Ok((HostActionAnswer::Allowed, leg)) => leg,
-            Ok((HostActionAnswer::Unanswered { cause }, _)) => {
+            Ok((HostActionAnswer::Allowed, leg, filtered)) => {
+                if let Some(batch) = filtered
+                    && Some(&batch) != origin.batch()
+                    && let MessageId::Wake {
+                        id,
+                        notice,
+                        owed,
+                        origin: crate::wake::WakeOrigin::Subscription(original),
+                        ..
+                    } = &mut message.message_id
+                {
+                    let late = message
+                        .text
+                        .split_once(crate::pr_subscription::NEWS)
+                        .map_or("", |(prefix, _)| prefix);
+                    let text = format!("{late}{}", batch.text(*id, notice));
+                    if let Owed::Post(post) = owed {
+                        *post = format!(
+                            "This GitHub watch has ended because this chat got another agent: {}",
+                            batch.notice(notice)
+                        );
+                    }
+                    **original = batch;
+                    message.replace_words(text);
+                }
+                leg
+            }
+            Ok((HostActionAnswer::Unanswered { cause }, _, _)) => {
                 dekopon_core::warn_event!(
                     event: "gateway_session_failed",
                     class: "wake-delivery-authorization-unanswered",
@@ -4587,7 +4615,7 @@ async fn session_turn(
                 );
                 return Ended::failed("wake-delivery-authorization-unanswered");
             }
-            Ok((HostActionAnswer::Denied, _)) => {
+            Ok((HostActionAnswer::Denied, _, _)) => {
                 tracing::info!(
                     event = "gateway_session_rejected",
                     reason = "wake-delivery-not-authorized",
@@ -4611,6 +4639,19 @@ async fn session_turn(
         leg
     };
 
+    if let Some(id) = message.message_id.wake_id()
+        && let Some(wake) = cut_wake
+    {
+        let mut words = crate::wake::due_again(id, &message.text)
+            .unwrap_or_else(|| std::mem::take(&mut message.text));
+        if let Some((note, _)) = &wake.jobs {
+            words.push('\n');
+            words.push_str(note);
+        }
+        message.replace_words(words);
+    }
+    let receipt = message.message_id.receipt();
+    let reminder = message.message_id.reminder();
     let space_grants = if shared_state {
         leg.space_grants()
     } else {
@@ -5568,10 +5609,10 @@ async fn session_turn(
         ));
     }
     let space_access = leg.space_grants().is_some() && !is_space_wake;
-    let follows_pull_request = message
+    let is_subscription = message
         .message_id
         .wake_origin()
-        .and_then(crate::wake::WakeOrigin::pull_request)
+        .and_then(crate::wake::WakeOrigin::batch)
         .is_some();
     let wakes = runner
         .wakes
@@ -6258,7 +6299,7 @@ async fn session_turn(
             if is_follow {
                 inputs = inputs.without_closing_answer();
             }
-            if follows_pull_request {
+            if is_subscription {
                 inputs = inputs.with_quiet_follow();
             } else if is_digest && !failed_digest {
                 inputs = inputs.with_quiet_digest();

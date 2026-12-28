@@ -1,4 +1,4 @@
-use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 use dekopon_broker::{AssetInvocationResult, Attestation};
 use dekopon_broker_host::{Streams, asset::AssetInputs};
@@ -8,23 +8,22 @@ use dekopon_core::{
     base64::{Engine as _, URL_SAFE_NO_PAD},
     error_chain,
 };
-use dekopon_test_support::{CaptureLayer, LoopbackServer, provider_fixture};
+use dekopon_test_support::{CaptureLayer, LoopbackServer};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt as _;
 use tracing_subscriber::prelude::*;
 
 use crate::{
     Candidate, CheckConfig, Mode,
-    tests::{
-        Reload, candidate_or_refusal, generation_invocation, reloaded, write_config,
-        write_owner_only,
-    },
+    tests::{Reload, candidate_or_refusal, generation_invocation, reloaded, write_owner_only},
 };
+
+mod fixture;
+use fixture::RUNNER_TOKEN;
 
 const RUNNER: &str = "drn:secret:vm/runner";
 const CLAUDE: &str = "drn:secret:anthropic/claude";
 const TOKEN: &str = "sk-ant-oat01-made-up-token-do-not-use";
-const RUNNER_TOKEN: &str = "made-up-runner-token";
 const OPERATOR: &str = "This login needs the operator. Trying again won't help.";
 const PUSH: &str = "x-dekopon-egress-push: ";
 const EXACT_PATHS: &str = "        allowedPaths:
@@ -43,33 +42,9 @@ impl VmLogin {
         let login = Self {
             root: tempfile::tempdir().expect("configuration fixture"),
         };
-        fs::set_permissions(login.root.path(), fs::Permissions::from_mode(0o700))
-            .expect("private directory");
-        let mut broker: Value = serde_yaml::from_str(
-            &example("broker.yaml")
-                .replace(" vm:", " http-probe:")
-                .replace("runner.example.internal", runner),
-        )
-        .expect("the example decodes");
-        broker["identities"][0]["uid"] = json!(crate::current_uid());
-        broker["socketPath"] = json!("broker.sock");
-        broker["providers"] =
-            json!([
-                fs::canonicalize(provider_fixture("http-probe-provider.wasm")).expect("component")
-            ]);
-        broker["capabilities"]["http-probe"]["capabilities"]["http-probe.fetch"]["constraints"]["http"]
-            ["allowPlaintextLoopback"] = json!(true);
-        write_config(&login.path("broker.yaml"), &broker);
-        login.write("policies.cedar", &example("policies.cedar"));
-        login.write("vm-runner", &format!("{RUNNER_TOKEN}\n"));
+        dekopon_broker_host::enable_test_component_memoization();
+        fixture::configure(login.root.path(), runner, crate::current_uid());
         login.write("claude", &format!("{TOKEN}\n"));
-        let map = example("secret-map.yaml.example")
-            .replace("runner.example.internal", runner)
-            .replace(
-                "/home/you/.config/dekopon",
-                login.root.path().to_str().expect("UTF-8 path"),
-            );
-        login.write("secret-map.yaml", &map);
         login
     }
 
@@ -106,16 +81,6 @@ impl VmLogin {
                 .join("\n")
         })
     }
-}
-
-fn example(name: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/vm-login")
-        .join(name);
-    fs::read_to_string(&path)
-        .expect("example file")
-        .replace("vm.exec", "http-probe.fetch")
-        .replace(r#"Provider::"vm""#, r#"Provider::"http-probe""#)
 }
 
 fn response(body: &str) -> Vec<u8> {

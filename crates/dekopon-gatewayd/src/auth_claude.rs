@@ -8,10 +8,8 @@ use std::{
 };
 
 use dekopon_concurrency::{OffloadError, offload};
-use dekopon_core::{
-    Redacted,
-    private_file::{PrivateFileError, replace_private_file},
-};
+use dekopon_core::{Redacted, private_file::PrivateFileError};
+use dekopon_model_auth::claude::setup_token::{self, TOKEN_PREFIX};
 use pty_process::blocking::Pty;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -22,7 +20,6 @@ use thiserror::Error;
 
 use crate::auth_result::ModelAuthStatus;
 
-const TOKEN_PREFIX: &str = "sk-ant-oat01-";
 // Nothing holding this is ever shown: an address, a file name.
 const SECRET_MARK: &str = "sk-ant-";
 // Where Claude Code 2.1.347 sends the browser; any other `https://` word stays hidden.
@@ -132,7 +129,8 @@ fn store(token_file: &Path, cancel: &PipeReader) -> Result<(), ClaudeLoginError>
     let tokens = converse(config.path(), cancel);
     remove_config(config);
     let token = tokens?.token()?;
-    replace_private_file(token_file, token.expose().as_bytes()).map_err(ClaudeLoginError::Write)
+    setup_token::store(token_file, &token, time::OffsetDateTime::now_utc())
+        .map_err(ClaudeLoginError::Write)
 }
 
 // Checked before `claude` starts so the operator does not sign in for nothing.

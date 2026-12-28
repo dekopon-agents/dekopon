@@ -16,7 +16,7 @@ use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tracing::{Instrument as _, Span};
 
-use super::{PostFate, SeenIds, catchup, marks};
+use super::{SeenIds, catchup, marks};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
@@ -42,6 +42,7 @@ const API_VERSION: u8 = 10;
 const INTENTS: u64 = (1 << 9) | (1 << 12);
 const MESSAGE_CONTENT_INTENT: u64 = 1 << 15;
 const DEDUP_CAPACITY: usize = 4096;
+pub(super) const READBACK_ROWS: usize = catchup::PAGES * missed::PAGE_SIZE;
 const CHANNEL_SHAPE_CAPACITY: usize = 512;
 const GUILD_ROLE_CAPACITY: usize = 128;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -338,9 +339,19 @@ fn attachment_count(message: &Value) -> usize {
     message["attachments"].as_array().map_or(0, Vec::len)
 }
 
+const SNOWFLAKE_LOW_BITS: u32 = 22;
+
 pub(super) fn snowflake_time(id: u64) -> SystemTime {
     const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-    SystemTime::UNIX_EPOCH + Duration::from_millis((id >> 22) + DISCORD_EPOCH_MS)
+    SystemTime::UNIX_EPOCH + Duration::from_millis((id >> SNOWFLAKE_LOW_BITS) + DISCORD_EPOCH_MS)
+}
+
+pub(super) fn snowflake_before(cutoff: SystemTime) -> u64 {
+    let Ok(since_epoch) = cutoff.duration_since(snowflake_time(0)) else {
+        return 0;
+    };
+    let first_ms = since_epoch.as_nanos().div_ceil(1_000_000);
+    u64::try_from((first_ms << SNOWFLAKE_LOW_BITS).saturating_sub(1)).unwrap_or(u64::MAX)
 }
 
 fn arrival(message_id: &str, received: Instant) -> Option<Arrival> {
@@ -1719,10 +1730,10 @@ impl ChatDriver for DiscordDriver {
             reply_to,
         } = target
         else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
         if !is_snowflake(channel_id) || reply_to.as_deref().is_some_and(|id| !is_snowflake(id)) {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         }
         for (index, Post { mut body, confirms }) in posts.into_iter().enumerate() {
             if index == 0
@@ -1864,7 +1875,7 @@ impl ProgressMessage for DiscordDriver {
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
         let (channel_id, _, _) = discord_coordinates(&message.target)?;
         if !is_snowflake(&message.id) {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         }
         self.liveness_empty(
             &Route::new(Call::Delete, channel_id),
@@ -2199,7 +2210,7 @@ impl DiscordDriver {
     ) -> Result<(), TransportError> {
         let (channel_id, _, conversation_id) = discord_coordinates(&message.target)?;
         if !is_snowflake(&message.id) {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         }
         body["components"] = cancel_components(cancel, conversation_id);
         match previews {
@@ -2243,20 +2254,6 @@ impl DiscordDriver {
         }
         self.edit_liveness_message(message, body, false, previews)
             .await
-            .map_err(|source| {
-                if let TransportError::Request(_) | TransportError::ReplyRefused { .. } = &source
-                    && source.fate() == PostFate::Unconfirmed
-                {
-                    TransportError::Undelivered {
-                        confirmed: 0,
-                        fate: PostFate::Unconfirmed,
-                        files: PostFate::Refused,
-                        source: Box::new(source),
-                    }
-                } else {
-                    source
-                }
-            })
     }
 
     async fn create_message(
@@ -2638,13 +2635,13 @@ fn discord_coordinates(target: &LivenessTarget) -> Result<(&str, &str, &str), Tr
         conversation_id,
     } = target
     else {
-        return Err(TransportError::Response);
+        return Err(TransportError::Misaddressed);
     };
     if !is_snowflake(channel_id)
         || !is_snowflake(message_id)
         || !is_conversation_key(conversation_id)
     {
-        return Err(TransportError::Response);
+        return Err(TransportError::Misaddressed);
     }
     Ok((channel_id, message_id, conversation_id))
 }

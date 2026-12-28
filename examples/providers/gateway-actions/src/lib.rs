@@ -138,15 +138,21 @@ host_action!(
     LocalWrite
 );
 host_action!(
+    Follow,
+    "follow",
+    "Follow a GitHub issue or workflow run in this conversation",
+    LocalWrite
+);
+host_action!(
     ListSubscriptions,
     "list-subscriptions",
-    "List followed pull requests in the caller's scope",
+    "List GitHub watches in the caller's scope",
     ReadOnly
 );
 host_action!(
     CancelSubscription,
     "cancel-subscription",
-    "Stop following a pull request in the caller's scope",
+    "Cancel a GitHub watch or link in the caller's scope",
     LocalWrite
 );
 
@@ -179,6 +185,7 @@ impl Provider for GatewayActions {
         ListWakes,
         CancelWake,
         Subscribe,
+        Follow,
         ListSubscriptions,
         CancelSubscription,
         CheckWatch,

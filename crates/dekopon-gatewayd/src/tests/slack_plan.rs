@@ -35,15 +35,19 @@ fn chat_calls(http: &HttpMock) -> Vec<(String, Value)> {
         .collect()
 }
 
-fn assert_plan(body: &Value, states: [&str; 3]) {
+fn assert_plan(body: &Value, states: [&str; 3], elapsed: &[u64]) {
     assert_eq!(body["channel"], "c0123abc");
     assert_eq!(body["blocks"][0]["type"], "plan");
+    let mut titles = ["Read", "Compare", "Write"].map(str::to_owned);
+    for (title, seconds) in titles.iter_mut().zip(elapsed) {
+        title.push_str(&format!(" · {seconds}s"));
+    }
     assert_eq!(
         body["blocks"][0]["tasks"],
         json!([
-            {"task_id":"1","title":"Read","status":states[0]},
-            {"task_id":"2","title":"Compare","status":states[1]},
-            {"task_id":"3","title":"Write","status":states[2]},
+            {"task_id":"1","title":titles[0],"status":states[0]},
+            {"task_id":"2","title":titles[1],"status":states[1]},
+            {"task_id":"3","title":titles[2],"status":states[2]},
         ])
     );
 }
@@ -179,10 +183,14 @@ async fn one_slack_plan_tracks_each_step_then_the_whole_answer_follows() {
         assert_eq!(body["blocks"][0]["title"], "Plan");
         assert_eq!(body["blocks"][1]["elements"][0]["text"]["text"], "Stop");
     }
-    assert_plan(&calls[0].1, ["in_progress", "pending", "pending"]);
-    assert_plan(&calls[1].1, ["complete", "in_progress", "pending"]);
-    assert_plan(&calls[2].1, ["complete", "complete", "in_progress"]);
-    assert_plan(&calls[3].1, ["complete"; 3]);
+    assert_plan(&calls[0].1, ["in_progress", "pending", "pending"], &[]);
+    assert_plan(&calls[1].1, ["complete", "in_progress", "pending"], &[0]);
+    assert_plan(
+        &calls[2].1,
+        ["complete", "complete", "in_progress"],
+        &[0, 3],
+    );
+    assert_plan(&calls[3].1, ["complete"; 3], &[0, 3, 3]);
     assert_eq!(calls[3].1["blocks"][0]["title"], "Plan complete");
     assert_eq!(calls[3].1["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(calls[4].0, "/api/chat.postMessage");
@@ -224,11 +232,11 @@ async fn an_early_done_completes_the_slack_plan_once_the_turn_answers_or_asks() 
         assert!(policy.terminal(ending).await.accepted());
         let calls = chat_calls(&http);
         assert_eq!(calls.len(), 4, "{calls:?}");
-        assert_plan(&calls[1].1, ["complete", "in_progress", "pending"]);
+        assert_plan(&calls[1].1, ["complete", "in_progress", "pending"], &[0]);
         assert_eq!(calls[2].0, "/api/chat.update");
         assert_eq!(calls[2].1["ts"], POST);
         assert_eq!(calls[2].1["blocks"][0]["title"], "Plan complete");
-        assert_plan(&calls[2].1, ["complete"; 3]);
+        assert_plan(&calls[2].1, ["complete"; 3], &[0, 3]);
         assert_eq!(calls[3].0, "/api/chat.postMessage");
         assert!(calls[3].1["text"].as_str().unwrap().contains(ANSWER));
     }
@@ -261,7 +269,7 @@ async fn an_answer_without_done_or_after_a_failure_stops_the_slack_plan() {
         let calls = chat_calls(&http);
         assert_eq!(calls.len(), 4, "{calls:?}");
         assert_eq!(calls[2].1["blocks"][0]["title"], "Plan stopped");
-        assert_plan(&calls[2].1, ["complete", "error", "error"]);
+        assert_plan(&calls[2].1, ["complete", "error", "error"], &[0, 3]);
         assert_eq!(calls[3].1["text"], ANSWER);
     }
 }
@@ -307,7 +315,7 @@ async fn stopping_or_failing_a_slack_plan_keeps_only_finished_steps_checked() {
         assert_eq!(calls[1].0, "/api/chat.update");
         assert_eq!(calls[1].1["ts"], POST);
         assert_eq!(calls[1].1["blocks"][0]["title"], "Plan stopped");
-        assert_plan(&calls[1].1, ["complete", "error", "error"]);
+        assert_plan(&calls[1].1, ["complete", "error", "error"], &[0, 0]);
         assert_eq!(calls[2].0, "/api/chat.postMessage");
     }
 }
@@ -369,7 +377,7 @@ async fn a_refused_slack_plan_does_not_interrupt_the_script_or_answer() {
     session.await.unwrap();
     let calls = chat_calls(&http);
     assert_eq!(calls.len(), 2, "{calls:?}");
-    assert_plan(&calls[0].1, ["in_progress", "pending", "pending"]);
+    assert_plan(&calls[0].1, ["in_progress", "pending", "pending"], &[]);
     assert_eq!(calls[1].0, "/api/chat.postMessage");
     assert_eq!(calls[1].1["text"], ANSWER);
 }
@@ -385,7 +393,7 @@ async fn abandoning_a_slack_plan_stops_it_without_posting_an_answer() {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].0, "/api/chat.update");
     assert_eq!(calls[1].1["ts"], POST);
-    assert_plan(&calls[1].1, ["error"; 3]);
+    assert_plan(&calls[1].1, ["error"; 3], &[0]);
     assert_eq!(calls[1].1["blocks"].as_array().unwrap().len(), 1);
 }
 

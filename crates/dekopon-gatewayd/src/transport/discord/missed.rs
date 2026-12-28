@@ -15,7 +15,7 @@ use crate::transport::{
     marks,
 };
 
-const PAGE_SIZE: usize = 100;
+pub(super) const PAGE_SIZE: usize = 100;
 
 #[derive(Clone, Copy)]
 enum Cursor {
