@@ -127,6 +127,23 @@ pub(crate) async fn bounded<T>(
 }
 
 impl ProgressCounters {
+    fn end_checklist_item(&self) {
+        if let Some(steps) = &self.steps {
+            steps.send_if_modified(|steps| {
+                steps.end_item();
+                false
+            });
+        }
+        if let Some(plan) = &self.plan {
+            plan.send_if_modified(|plan| {
+                if let Some(plan) = plan {
+                    plan.end_item();
+                }
+                false
+            });
+        }
+    }
+
     fn skipped(&self) {
         self.cooldown_skips.fetch_add(1, Ordering::Relaxed);
     }
@@ -609,6 +626,7 @@ impl ProgressPolicy {
 
     pub(crate) fn seal(&self) {
         self.coordination.seal();
+        self.counters.end_checklist_item();
     }
 
     pub(crate) async fn terminal(&mut self, terminal: Terminal) -> Delivery {
@@ -828,6 +846,7 @@ fn post_failure(error: TransportError, target: &ReplyTarget) -> PostError {
 
 impl Drop for ProgressPolicy {
     fn drop(&mut self) {
+        self.counters.end_checklist_item();
         self.coordination.finish();
     }
 }
@@ -1965,6 +1984,7 @@ impl Live {
             | Terminal::Silent) => self.visibility.final_delivery(terminal),
         };
         self.coordination.seal();
+        self.counters.end_checklist_item();
         // Slack may hold back the card or a partial's removal, and a Stop then still ends the answer.
         if let Terminal::Answered(reply) = &terminal
             && !self.ends_in_stream(&terminal)
