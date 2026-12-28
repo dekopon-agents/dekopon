@@ -1511,8 +1511,39 @@ fn missing_grant_line(
     ))
 }
 
+fn granted_help(page: &mut String, owner: &ProviderManifest, granted: &BTreeSet<&CapabilityId>) {
+    if !page.contains("[if ") {
+        return;
+    }
+    let mut visible = String::with_capacity(page.len());
+    for line in page.split_inclusive('\n') {
+        if let Some((prefix, rest)) = line.split_once("[if ")
+            && (prefix.is_empty() || prefix.starts_with(' '))
+            && let Some((name, text)) = rest.split_once("] ")
+            && let Some(cap) = owner.capabilities.iter().find(|cap| {
+                cap.id
+                    .as_str()
+                    .strip_prefix(owner.id.as_str())
+                    .and_then(|id| id.strip_prefix('.'))
+                    == Some(name)
+            })
+        {
+            if granted.contains(&cap.id) {
+                visible.push_str(prefix);
+                visible.push_str(text);
+            } else if prefix.is_empty() && visible.is_empty() {
+                // A condition on the page title covers the usage and examples below it.
+                break;
+            }
+        } else {
+            visible.push_str(line);
+        }
+    }
+    *page = visible;
+}
+
 fn append_help_line(page: &mut String, line: &str) {
-    if !page.ends_with('\n') {
+    if !page.is_empty() && !page.ends_with('\n') {
         page.push('\n');
     }
     page.push_str(line);
@@ -2089,9 +2120,10 @@ impl Broker {
             let logins = self
                 .lists_picks(actor, &manifest.id)
                 .then_some(login_help::LISTS_LOGINS);
-            for line in missing.as_deref().into_iter().chain(logins) {
-                for word in manifest.command_names() {
-                    if let Some(page) = pages.get_mut(word) {
+            for word in manifest.command_names() {
+                if let Some(page) = pages.get_mut(word) {
+                    granted_help(page, manifest, &granted);
+                    for line in missing.as_deref().into_iter().chain(logins) {
                         append_help_line(page, line);
                     }
                 }
@@ -2231,17 +2263,28 @@ impl Broker {
         }
         if let Some(first) = first_grant
             && let CommandRunOutcome::Rendered {
-                stdout, status: 0, ..
+                stdout,
+                stderr,
+                status,
             } = &mut outcome
-            && !stdout.is_empty()
-            && argv
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"))
         {
+            let help = *status == 0
+                && !stdout.is_empty()
+                && argv
+                    .iter()
+                    .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"));
+            if !help && !stderr.contains("[if ") {
+                return Ok(outcome);
+            }
             let authorized = std::iter::once(first)
                 .chain(remaining.filter(granted))
                 .map(|capability| &capability.id)
                 .collect();
+            granted_help(stderr, owner, &authorized);
+            if !help {
+                return Ok(outcome);
+            }
+            granted_help(stdout, owner, &authorized);
             for line in [
                 missing_grant_line(owner, &authorized),
                 self.held_logins(context, typed, &authorized),
@@ -2410,7 +2453,11 @@ impl Broker {
             "dekopon-shell: {word}: {capability} isn't granted in this chat. Granted here: {}. `{word} --help` shows command syntax.",
             alternatives.join(", ")
         );
-        Some(dekopon_broker_protocol::pre_execution_denial(capability.as_str(), reason) + "\n")
+        Some(
+            dekopon_broker_protocol::pre_execution_denial(capability.as_str(), reason, |id| {
+                alternatives.contains(&id)
+            }) + "\n",
+        )
     }
 
     fn capability_granted(
