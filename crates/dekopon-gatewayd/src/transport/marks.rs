@@ -180,12 +180,12 @@ fn expire(saved: &mut Saved, now: SystemTime) {
     let oldest = now.checked_sub(HORIZON).unwrap_or(SystemTime::UNIX_EPOCH);
     saved.retain(|_, chat| {
         let recent = |ts: &str| chat.kind.sent(ts).is_some_and(|sent| sent >= oldest);
-        if chat
-            .discord_waiting
-            .as_ref()
-            .is_some_and(|waiting| !recent(&waiting.newest))
-        {
-            chat.discord_waiting = None;
+        if let Some(waiting) = &mut chat.discord_waiting {
+            if !recent(&waiting.newest) {
+                chat.discord_waiting = None;
+            } else if !recent(&waiting.before) {
+                waiting.before = discord_stamp(super::discord::snowflake_before(oldest));
+            }
         }
         chat.slack_waiting.retain(|root, waiting| {
             waiting.dealt.retain(|ts| recent(ts));
@@ -209,22 +209,17 @@ fn expire(saved: &mut Saved, now: SystemTime) {
             true
         });
         chat.threads.retain(|root, ts| {
-            if let Some(waiting) = chat.slack_waiting.get(root) {
+            if let Some(waiting) = chat
+                .slack_waiting
+                .get(root)
+                .or(chat.discord_waiting.as_ref())
+            {
                 if !recent(ts) || *ts > waiting.before {
                     ts.clone_from(&waiting.before);
                 }
                 return true;
             }
-            if recent(ts) {
-                return true;
-            }
-            if let Some(waiting) = &chat.discord_waiting {
-                if *ts < waiting.before {
-                    ts.clone_from(&waiting.before);
-                }
-                return true;
-            }
-            false
+            recent(ts)
         });
         if chat.top.as_ref().is_some_and(|ts| !recent(ts)) {
             chat.top = None;
@@ -908,15 +903,64 @@ mod tests {
         assert!(marks.snapshot_for_look("T0OTHER", opened).is_empty());
     }
 
-    #[test]
-    fn discord_marks_order_snowflakes_by_number_and_expire_with_the_chat() {
-        let marks = Arc::new(Marks::new(Service::Discord, "fixture"));
-        let conversation = Conversation {
+    fn discord_dm() -> Conversation {
+        Conversation {
             kind: dekopon_broker_protocol::ConversationKind::DirectMessage,
             container: None,
             id: "1".to_owned(),
             thread: None,
-        };
+        }
+    }
+
+    #[test]
+    fn discord_restores_before_the_oldest_waiter_when_the_newer_arrives_first() {
+        let conversation = discord_dm();
+        let id = 1_500_000_000_000_000_101;
+        for (prior, expected) in [(None, id - 1), (Some(id - 5), id - 5)] {
+            let marks = Arc::new(Marks::new(Service::Discord, "fixture"));
+            if let Some(prior) = prior {
+                let line = marks.discord_line(&conversation, prior);
+                line.arrive(true);
+                line.taken();
+            }
+            let older = marks.discord_line(&conversation, id);
+            let newer = marks.discord_line(&conversation, id + 1);
+            newer.arrive(true);
+            older.arrive(true);
+            let opened = (newer.sent().unwrap(), tokio::time::Instant::now());
+            let snapshot = marks.snapshot_for_look("2", opened);
+            let chat = &snapshot[older.chat()];
+            assert!(chat.waiting);
+            assert_eq!(chat.marks.newest().unwrap(), discord_stamp(expected));
+        }
+    }
+
+    #[test]
+    fn discord_rewinds_only_to_the_first_eligible_millisecond() {
+        let marks = Arc::new(Marks::new(Service::Discord, "fixture"));
+        let conversation = discord_dm();
+        let first = 1 << 22;
+        let next = 2 << 22;
+        let expired = marks.discord_line(&conversation, first - 2);
+        let boundary = marks.discord_line(&conversation, first);
+        let newer = marks.discord_line(&conversation, next);
+        newer.arrive(true);
+        boundary.arrive(true);
+        expired.arrive(true);
+        let now = boundary.sent().unwrap() + HORIZON;
+        for (at, expected) in [(now, first - 1), (now + Duration::from_micros(1), next - 1)] {
+            let snapshot = marks.snapshot_for_look("2", (at, tokio::time::Instant::now()));
+            assert_eq!(
+                snapshot[boundary.chat()].marks.newest().unwrap(),
+                discord_stamp(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn discord_marks_order_snowflakes_by_number_and_expire_with_the_chat() {
+        let marks = Arc::new(Marks::new(Service::Discord, "fixture"));
+        let conversation = discord_dm();
         let older = marks.discord_line(&conversation, 9);
         let newer = marks.discord_line(&conversation, 10);
         let now = newer.sent().unwrap();

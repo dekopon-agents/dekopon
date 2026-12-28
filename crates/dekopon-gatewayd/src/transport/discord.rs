@@ -338,9 +338,19 @@ fn attachment_count(message: &Value) -> usize {
     message["attachments"].as_array().map_or(0, Vec::len)
 }
 
+const SNOWFLAKE_LOW_BITS: u32 = 22;
+
 pub(super) fn snowflake_time(id: u64) -> SystemTime {
     const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-    SystemTime::UNIX_EPOCH + Duration::from_millis((id >> 22) + DISCORD_EPOCH_MS)
+    SystemTime::UNIX_EPOCH + Duration::from_millis((id >> SNOWFLAKE_LOW_BITS) + DISCORD_EPOCH_MS)
+}
+
+pub(super) fn snowflake_before(cutoff: SystemTime) -> u64 {
+    let Ok(since_epoch) = cutoff.duration_since(snowflake_time(0)) else {
+        return 0;
+    };
+    let first_ms = since_epoch.as_nanos().div_ceil(1_000_000);
+    u64::try_from((first_ms << SNOWFLAKE_LOW_BITS).saturating_sub(1)).unwrap_or(u64::MAX)
 }
 
 fn arrival(message_id: &str, received: Instant) -> Option<Arrival> {

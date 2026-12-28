@@ -555,6 +555,17 @@ impl World {
         .await;
     }
 
+    async fn occupy_slot(&mut self) {
+        let before = self.prompts().len();
+        self.discord.chats.lock().park_model = true;
+        let blocker = self.post(DIRECT, "hold the only turn slot", false);
+        self.deliver(&blocker);
+        self.until("the only slot is occupied", || {
+            self.prompts().len() == before + 1
+        })
+        .await;
+    }
+
     async fn admitted(&self, outcome: &str, count: usize) {
         self.until(outcome, || {
             self.logs
@@ -1378,6 +1389,41 @@ async fn discord_does_not_read_back_a_live_stop_that_cancelled_work() {
 }
 
 #[tokio::test]
+async fn discord_recovers_both_waiters_in_order_when_the_newer_arrives_first() {
+    const OLDER: &str = "list the ingredients";
+    const NEWER: &str = "estimate the cost";
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    world.config["sessions"]["maxConcurrent"] = json!(1);
+    let first = world.start().await;
+    world.occupy_slot().await;
+    let older = world.post(TAGGED, OLDER, true);
+    let newer = world.post(TAGGED, NEWER, true);
+    world.deliver(&newer);
+    world.admitted("queued", 1).await;
+    world.deliver(&older);
+    world.admitted("queued", 2).await;
+    first.stop().await;
+    assert_eq!(world.prompts().len(), 1);
+
+    let second = world.start().await;
+    world.discord.chats.lock().park_model = false;
+    world.discord.changed.notify_waiters();
+    world
+        .until("newer request reaches the model", || {
+            world.prompts().iter().any(|prompt| prompt.contains(NEWER))
+        })
+        .await;
+    second.stop().await;
+    let resumed = world.prompts()[1..].join("\n");
+    assert_eq!(resumed.matches(OLDER).count(), 1, "{resumed}");
+    assert_eq!(resumed.matches(NEWER).count(), 1, "{resumed}");
+    assert!(
+        resumed.find(OLDER).unwrap() < resumed.find(NEWER).unwrap(),
+        "{resumed}"
+    );
+}
+
+#[tokio::test]
 async fn discord_keeps_a_fresh_waiter_when_the_previous_mark_expires() {
     let mut world = World::new(vec![vec![], vec![]]).await;
     world.config["sessions"]["maxConcurrent"] = json!(1);
@@ -1392,12 +1438,7 @@ async fn discord_keeps_a_fresh_waiter_when_the_previous_mark_expires() {
     world.deliver(&old);
     world.answers(1).await;
 
-    world.discord.chats.lock().park_model = true;
-    let blocker = world.post(DIRECT, "hold the only turn slot", false);
-    world.deliver(&blocker);
-    world
-        .until("the only slot is occupied", || world.prompts().len() == 2)
-        .await;
+    world.occupy_slot().await;
     let waiting = world.post(TAGGED, "fresh request in an idle chat", true);
     world.deliver(&waiting);
     world.admitted("queued", 1).await;
