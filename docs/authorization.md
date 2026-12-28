@@ -31,8 +31,8 @@ must match at least one and resolve all matches to one principal.
 Pin the gateway (`context.via`) and agent (`context.agent`) so a second gateway or agent inherits
 nothing. Every action requires both. A direct peer lacks `via` and fails Cedar's schema check.
 
-A channel subject may map to a principal of kind `space`. Then each decision in that channel must
-allow both the person and the space, and a wake created in the space runs as the space alone.
+In channels mapped to a `space` principal, Cedar must allow both person and space.
+Wakes created there run as the space alone.
 
 ## Tool lists
 
@@ -64,7 +64,7 @@ or Cedar rejects the policy.
 | [GitHub](../crates/dekopon-gatewayd/src/transport/github.rs) | owner | `owner.repo` | issue, pull request or discussion number, else [`repository`](../crates/dekopon-core/src/github.rs) |
 | [Fauxlack](../crates/dekopon-gatewayd/src/transport/fauxlack.rs) | server | channel | thread |
 
-This `forbid` limits pull-request comments to one Slack thread:
+Limit pull-request comments to one Slack thread.
 
 ```cedar
 @id("comments-stay-in-one-thread")
@@ -77,7 +77,7 @@ unless { context has transportKind && context.transportKind == "slack"
       && context.conversation.thread == "1761900000.000100" };
 ```
 
-Timestamps are unique only within a channel. Slack replies remain unrestricted by this rule.
+Timestamps are unique only within a channel. This rule leaves Slack replies unrestricted.
 
 ## Limit pull request watches
 
