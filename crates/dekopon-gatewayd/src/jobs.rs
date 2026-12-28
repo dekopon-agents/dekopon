@@ -1,7 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    hash::{BuildHasher as _, RandomState},
-    ops::Range,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -31,10 +29,13 @@ use tokio::sync::oneshot;
 use crate::{
     asset::{AssetAccess, SessionAssets},
     calls::{Caller, TurnCalls},
-    children::{Refused, Subagent},
+    children::{HelperId, HelperTurn, Refused, Subagent},
     config::ResolvedBroker,
     conversation::ConversationKey,
-    gateway::quiet::Activity,
+    gateway::{
+        quiet::Activity,
+        stop::{StoppedChildren, prefix},
+    },
     routes::BoundRoute,
     transport::{
         CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, OwnerStop, floor_boundary,
@@ -188,7 +189,9 @@ enum Caught {
 }
 
 pub(crate) struct StoppedJob {
-    id: JobId,
+    pub(crate) id: JobId,
+    pub(crate) script: String,
+    pub(crate) children: StoppedChildren,
     pub(crate) was_ending: bool,
     anchor: Anchor,
 }
@@ -264,7 +267,6 @@ struct Row {
     invitation: Option<crate::follow::RunningInvitation>,
     ended_by_invitation: bool,
     cancel: Option<CancelHandle>,
-    numbered: Range<u64>,
     stop: Option<Stop>,
     waiters: usize,
     report: Report,
@@ -293,8 +295,8 @@ impl Row {
         Some((self.id, untold))
     }
 
-    fn caught_by_stop(&mut self) -> Option<Caught> {
-        if self.stop_running(Stop::Cancelled) {
+    fn caught_by_stop(&mut self, children: Option<&mut StoppedChildren>) -> Option<Caught> {
+        if self.stop_running(Stop::Cancelled, children) {
             return Some(Caught::Running);
         }
         // The store may not hold this job's notice yet, so `announce` reads the stop here.
@@ -307,11 +309,15 @@ impl Row {
         })
     }
 
-    fn stop_running(&mut self, stop: Stop) -> bool {
+    fn stop_running(&mut self, stop: Stop, children: Option<&mut StoppedChildren>) -> bool {
         match self.state {
             RowState::Running { .. } => {
-                for child in self.live() {
-                    child.stop();
+                if let Some(children) = children {
+                    children.stop(self.live());
+                } else {
+                    for child in self.live() {
+                        child.stop();
+                    }
                 }
                 if *self.stop.get_or_insert(stop) != Stop::Shutdown
                     && let Some(file) = &self.file
@@ -327,7 +333,7 @@ impl Row {
         }
     }
 
-    fn attached(&self) -> impl Iterator<Item = (Arc<Subagent>, &Attached)> {
+    fn attached(&self) -> impl DoubleEndedIterator<Item = (Arc<Subagent>, &Attached)> {
         let children = match &self.state {
             RowState::Running { subagents, .. } => subagents.as_slice(),
             RowState::Finished { .. } => &[],
@@ -337,7 +343,7 @@ impl Row {
             .filter_map(|entry| Some((entry.child.upgrade()?, entry)))
     }
 
-    fn live(&self) -> impl Iterator<Item = Arc<Subagent>> {
+    fn live(&self) -> impl DoubleEndedIterator<Item = Arc<Subagent>> {
         self.attached().map(|(child, _)| child)
     }
 
@@ -410,7 +416,6 @@ impl Row {
 struct Table {
     rows: VecDeque<Row>,
     next: u64,
-    first_subagent: u64,
     runs: BTreeSet<RunId>,
     next_run: u64,
     sealed: bool,
@@ -445,7 +450,6 @@ impl Table {
             invitation: None,
             ended_by_invitation: false,
             cancel: None,
-            numbered: self.first_subagent..self.first_subagent,
             stop: None,
             waiters: 0,
             report: Report::NotOwed,
@@ -554,8 +558,6 @@ impl Jobs {
             table: parking_lot::Mutex::new(Table {
                 rows: VecDeque::with_capacity(maximum),
                 next: 1,
-                // Job numbers can start over at a restart, so a random start keeps an old answer from a new subagent.
-                first_subagent: 100_000 + RandomState::new().hash_one(()) % 900_000,
                 runs: BTreeSet::new(),
                 next_run: 0,
                 sealed: false,
@@ -760,7 +762,7 @@ impl Jobs {
         let mut table = self.table.lock();
         let finished = table.rows.iter_mut().find(|row| row.id == id).map(|row| {
             if row.stop.is_none() && row.invitation_ended() {
-                row.stop_running(Stop::Cancelled);
+                row.stop_running(Stop::Cancelled, None);
                 row.ended_by_invitation = true;
             }
             let outcome = match (row.stop, ended.ending) {
@@ -874,6 +876,7 @@ impl Jobs {
                     id,
                     anchor: run.anchor.clone(),
                     announcement: Announcement::Live {
+                        script: prefix(&text),
                         body,
                         receipt: JobNotice { result, metadata },
                     },
@@ -1103,7 +1106,7 @@ impl Jobs {
             invited.insert(row.id);
             let ended_by_invitation = std::mem::take(&mut row.ended_by_invitation);
             let Some(caught) = row
-                .caught_by_stop()
+                .caught_by_stop(None)
                 .or(ended_by_invitation.then_some(Caught::Running))
             else {
                 continue;
@@ -1150,12 +1153,16 @@ impl Jobs {
                 continue;
             }
             let was_ending = row.stop.is_some();
-            let Some(caught) = row.caught_by_stop() else {
+            let mut children = StoppedChildren::default();
+            let show = !was_ending && request.via == dekopon_agent::CancelVia::MainBox;
+            let Some(caught) = row.caught_by_stop(show.then_some(&mut children)) else {
                 continue;
             };
             match caught {
                 Caught::Running => stopped.push(StoppedJob {
                     id: row.id,
+                    script: prefix(&row.text),
+                    children,
                     was_ending,
                     anchor: row.anchor.clone(),
                 }),
@@ -1176,13 +1183,31 @@ impl Jobs {
                 };
                 in_scope && report.is_stopped_by(request)
             });
-            stopped.extend(withdrawn.into_iter().filter_map(|report| {
-                Some(StoppedJob {
-                    id: report.id(),
-                    was_ending: false,
-                    anchor: report.anchor()?.clone(),
-                })
-            }));
+            for report in withdrawn {
+                let Some(anchor) = report.anchor() else {
+                    continue;
+                };
+                let mut record = |id, script| {
+                    stopped.push(StoppedJob {
+                        id,
+                        script,
+                        children: StoppedChildren::default(),
+                        was_ending: false,
+                        anchor: anchor.clone(),
+                    })
+                };
+                match &report {
+                    JobReport::Finished(job) => {
+                        for (id, script) in job.scripts() {
+                            record(id, script.to_owned());
+                            if request.via != dekopon_agent::CancelVia::MainBox {
+                                break;
+                            }
+                        }
+                    }
+                    JobReport::Restored(job) => record(job.row.id, prefix(&job.row.script_head)),
+                }
+            }
         }
         (stopped, untold)
     }
@@ -1228,13 +1253,13 @@ impl Jobs {
         let mut table = self.table.lock();
         table.sealed = true;
         for row in &mut table.rows {
-            row.stop_running(Stop::Shutdown);
+            row.stop_running(Stop::Shutdown, None);
         }
     }
 
     pub(crate) fn kill(&self, owner: &JobOwner, id: JobId) -> Result<(), JobRefusal> {
         let mut table = self.table.lock();
-        if !table.owned(owner, id)?.stop_running(Stop::Killed) {
+        if !table.owned(owner, id)?.stop_running(Stop::Killed, None) {
             return Err(JobRefusal::Finished(id));
         }
         let mut group = BTreeSet::from([id]);
@@ -1242,27 +1267,63 @@ impl Jobs {
         for row in &mut table.rows {
             if row.starter.is_some_and(|starter| group.contains(&starter)) {
                 group.insert(row.id);
-                row.stop_running(Stop::Killed);
+                row.stop_running(Stop::Killed, None);
             }
         }
         Ok(())
     }
 
-    pub(crate) fn number_subagent(&self, job: JobId) -> Option<SubagentId> {
-        let mut table = self.table.lock();
-        let row = table.rows.iter_mut().find(|row| row.id == job)?;
-        let number = row.numbered.end;
-        row.numbered.end += 1;
-        Some(SubagentId::new(job, number))
+    fn kill_subagent(&self, owner: &JobOwner, id: HelperId) -> Result<(), JobRefusal> {
+        let table = self.table.lock();
+        let mut refusal = JobRefusal::NotYourSubagent(id);
+        let address = id.to_string();
+        for row in table.rows.iter().rev().filter(|row| row.owner == *owner) {
+            match &row.state {
+                RowState::Running { subagents, .. } => {
+                    for entry in subagents.iter().rev() {
+                        if entry.note.lock().id != address {
+                            continue;
+                        }
+                        if entry.child.upgrade().is_some_and(|child| child.stop()) {
+                            return Ok(());
+                        }
+                        refusal = JobRefusal::SubagentEnded(id);
+                    }
+                }
+                RowState::Finished { result, .. } => {
+                    if result.subagents.iter().any(|child| child.id == address) {
+                        refusal = JobRefusal::SubagentEnded(id);
+                    }
+                }
+            }
+        }
+        Err(refusal)
+    }
+
+    pub(crate) fn answers(&self, job: Option<JobId>, child: &Arc<Subagent>) -> AnswerBy {
+        let Some(id) = job else {
+            return AnswerBy::FinalAnswer;
+        };
+        let table = self.table.lock();
+        let Some(row) = table.rows.iter().find(|row| row.id == id) else {
+            return AnswerBy::FinalAnswer;
+        };
+        row.attached()
+            .find(|(live, _)| Arc::ptr_eq(child, live))
+            .map_or(AnswerBy::FinalAnswer, |(_, entry)| {
+                row.answers(&entry.may_ask)
+            })
     }
 
     pub(crate) fn attach(
         &self,
         caller: Caller,
+        turn: &HelperTurn,
         child: &Arc<Subagent>,
         may_ask: &MayAsk,
     ) -> AnswerBy {
         let Some(id) = caller.job() else {
+            turn.foreground.attach(child);
             return AnswerBy::FinalAnswer;
         };
         let mut table = self.table.lock();
@@ -1283,7 +1344,9 @@ impl Jobs {
                     may_ask: may_ask.clone(),
                 });
             }
-            Row { .. } => child.stop(),
+            Row { .. } => {
+                child.stop();
+            }
         }
         row.answers(may_ask)
     }
@@ -1336,99 +1399,23 @@ impl Jobs {
         Ok(answer)
     }
 
-    pub(crate) fn message(
-        &self,
-        scope: &dekopon_broker_protocol::gateway_control::Scope,
-        to: To,
-        text: &str,
-        when: crate::session::When,
-        sent: Option<&Sent>,
-    ) -> Result<Reached, MessageRefusal> {
-        if text.trim().is_empty() {
-            return Err(MessageRefusal::MissingText);
-        }
-        let id = to.job();
-        let owner = JobOwner {
-            transport: scope.transport.to_string(),
-            conversation: scope.conversation.key(),
-            subject: scope.subject.canonical(),
-            keeper: Keeper::Conversation,
+    pub(crate) fn job_hint(&self, owner: &JobOwner, id: JobId) -> String {
+        let children = self
+            .table
+            .lock()
+            .rows
+            .iter()
+            .find(|row| row.id == id && row.owner == *owner)
+            .map(|row| row.subagents(Instant::now()));
+        let describe =
+            |child: &dekopon_process::SubagentSummary| format!("{} {:?}", child.id, child.task);
+        let choices = match children.as_deref() {
+            Some([one]) => describe(one),
+            Some([one, two]) => format!("{} and {}", describe(one), describe(two)),
+            Some([one, two, more @ ..]) => format!("{}, {} and {} more in `jobs`", describe(one), describe(two), more.len()),
+            Some([]) | None => return "use `dekopon agent message s7 \"...\"` with a subagent ID from `jobs` or the question".to_owned(),
         };
-        let children: Vec<_> = {
-            let mut table = self.table.lock();
-            let Ok(row) = table.owned(&owner, id) else {
-                let now = Instant::now();
-                let mut ids: Vec<_> = table
-                    .rows
-                    .iter()
-                    .filter(|row| {
-                        row.owner == owner && row.live().any(|child| child.remaining(now).is_some())
-                    })
-                    .map(|row| row.id.to_string())
-                    .collect();
-                let hint = match ids.pop() {
-                    None => "no subagents are running; check jobs".to_owned(),
-                    Some(last) if ids.is_empty() => format!("a subagent is running in job {last}"),
-                    Some(last) => format!(
-                        "subagents are running in jobs {} and {last}",
-                        ids.join(", ")
-                    ),
-                };
-                return Err(MessageRefusal::NotYours(id, hint));
-            };
-            if let To::One(one) = to
-                && !row.numbered.contains(&one.number())
-            {
-                return Err(MessageRefusal::NoSubagent(one));
-            }
-            match &row.state {
-                RowState::Finished { .. } => return Err(MessageRefusal::JobEnded(id)),
-                RowState::Running { subagents, .. } if subagents.is_empty() => {
-                    return Err(MessageRefusal::NotStarted(id));
-                }
-                RowState::Running { .. } => row
-                    .attached()
-                    .filter(|(_, entry)| match to {
-                        To::All(_) => true,
-                        To::One(one) => entry.id == Some(one),
-                    })
-                    .map(|(child, entry)| (child, row.answers(&entry.may_ask)))
-                    .collect(),
-            }
-        };
-        let who = RunsAs {
-            person: scope.subject.clone(),
-            agent: scope.agent.clone(),
-            cause: Cause::Asked,
-        };
-        let mut accepted = 0;
-        let mut full = 0;
-        for (child, answers) in children {
-            let message = crate::session::FromParent {
-                who: who.clone(),
-                text: text.to_owned(),
-                when,
-                answers,
-            };
-            let lands = message.lands();
-            let shown = message
-                .words()
-                .at_arrival()
-                .ok_or(MessageRefusal::MissingText)?;
-            match child.arrive(&lands, &Shown::new(shown), sent) {
-                Ok(()) => {
-                    child.answered();
-                    accepted += 1;
-                }
-                Err(Refused::Full) => full += 1,
-                Err(Refused::Finished) => {}
-            }
-        }
-        match (accepted, full) {
-            (0, 0) => Err(MessageRefusal::SubagentEnded(to)),
-            (0, _) => Err(MessageRefusal::Full(to)),
-            _ => Ok(Reached { accepted, full }),
-        }
+        format!("job {id} has {choices}; message one by its ID")
     }
 
     fn asker(&self, id: SubagentId) -> Option<(Arc<Subagent>, RunsAs)> {
@@ -1503,58 +1490,17 @@ impl TurnQuestions {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum To {
-    All(JobId),
-    One(SubagentId),
-}
-
-impl To {
-    const fn job(self) -> JobId {
-        match self {
-            Self::All(job) => job,
-            Self::One(id) => id.job(),
-        }
-    }
-}
-
-impl std::fmt::Display for To {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::All(job) => write!(formatter, "the subagent in job {job}"),
-            Self::One(id) => write!(formatter, "subagent {id}"),
-        }
-    }
-}
-
-pub(crate) struct Reached {
-    pub(crate) accepted: usize,
-    pub(crate) full: usize,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MessageRefusal {
-    #[error("job {0} is not one of this conversation's jobs; {1}")]
-    NotYours(JobId, String),
-    #[error("job {0} has finished; read it with jobs --result {0}")]
-    JobEnded(JobId),
-    #[error("job {0} has not started a subagent yet; send this again in a moment")]
-    NotStarted(JobId),
-    #[error("job {job} has no subagent {0}; if a question showed that number, the subagent that asked has ended, and `jobs` lists what runs now", job = .0.job())]
-    NoSubagent(SubagentId),
-    #[error("{0} has finished or is writing its last reply; job {job} is still running", job = .0.job())]
-    SubagentEnded(To),
-    #[error("{0} has too many messages waiting; send this again in a moment")]
-    Full(To),
-    #[error("the message is empty; include text after the job number")]
+    #[error("the message is empty; include text after the target")]
     MissingText,
-    #[error("no agent started you, so 0 reaches nobody; use a job number from jobs")]
+    #[error("no agent started you; use a subagent ID from jobs")]
     NoParent,
-    #[error("--steer reaches only a subagent; send this to 0 without it")]
+    #[error("--steer reaches only a subagent; send this to parent without it")]
     SteeredParent,
     #[error("a subagent has no jobs of its own; put this in your final answer")]
     NoJobs,
-    #[error("a subagent has no jobs of its own; send this to 0, the agent that started you")]
+    #[error("a subagent has no jobs of its own; send this to parent, the agent that started you")]
     ParentOnly,
     #[error(
         "the script that started you is waiting for you to finish; put this in your final answer"
@@ -1571,12 +1517,6 @@ pub(crate) enum MessageRefusal {
 impl MessageRefusal {
     pub(crate) const fn name(&self) -> &'static str {
         match self {
-            Self::NotYours(..) => "not-yours",
-            Self::JobEnded(_) => "job-ended",
-            Self::NotStarted(_) => "not-started",
-            Self::NoSubagent(_) => "no-subagent",
-            Self::SubagentEnded(_) => "subagent-ended",
-            Self::Full(_) => "full",
             Self::MissingText => "missing-text",
             Self::NoParent => "no-parent",
             Self::SteeredParent => "steered-parent",
@@ -1677,7 +1617,11 @@ impl Withdrawal {
 
 #[derive(Clone)]
 enum Announcement {
-    Live { body: String, receipt: JobNotice },
+    Live {
+        body: String,
+        receipt: JobNotice,
+        script: String,
+    },
     Restart(std::time::SystemTime, crate::children::Histories),
 }
 
@@ -1735,9 +1679,21 @@ impl FinishedJob {
         }
     }
 
+    fn scripts(&self) -> impl Iterator<Item = (JobId, &str)> {
+        let (live, files) = match &self.announcement {
+            Announcement::Live { script, .. } => (Some((self.id, script.as_str())), &[][..]),
+            Announcement::Restart(..) => (None, self.files()),
+        };
+        live.into_iter().chain(
+            files
+                .iter()
+                .map(|file| (file.id, file.script_head.as_str())),
+        )
+    }
+
     pub(crate) fn message(&self, late: &str) -> InboundMessage {
         let (mut body, mut notice) = match &self.announcement {
-            Announcement::Live { body, receipt } => (body.clone(), Some(receipt.clone())),
+            Announcement::Live { body, receipt, .. } => (body.clone(), Some(receipt.clone())),
             Announcement::Restart(at, histories) => {
                 (files::notice(*at, &self.files, histories), None)
             }
@@ -1752,6 +1708,10 @@ impl FinishedJob {
             }
         }
         let mut message = self.anchor.job_inbound(self.id, body, self.trace);
+        message.request_name = self
+            .scripts()
+            .next()
+            .map(|(id, script)| crate::gateway::stop::job_name(id, script));
         if let MessageId::Job { receipt, ended, .. } = &mut message.message_id {
             *receipt = notice;
             // A room knows a notice offered again by this time.
@@ -1968,7 +1928,7 @@ impl Drop for ReadOnlyRun {
         table.runs.remove(&self.id);
         for row in &mut table.rows {
             if row.owner.keeper == Keeper::Run(self.id) {
-                row.stop_running(Stop::Cancelled);
+                row.stop_running(Stop::Cancelled, None);
             }
         }
         table.trim_results();
@@ -2470,6 +2430,19 @@ impl JobControl for JobContext {
         self.jobs.result(&self.owner, id, self.assets.as_deref())
     }
 
+    fn kill_subagent(&self, id: HelperId) -> Result<(), JobRefusal> {
+        if let Some((calls, route)) = &self.calls
+            && let Some(result) =
+                calls
+                    .live
+                    .histories
+                    .stop_outside_job(id, &self.owner, &calls.turn, route)
+        {
+            return result;
+        }
+        self.jobs.kill_subagent(&self.owner, id)
+    }
+
     fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
         self.jobs.kill(&self.owner, id)
     }
@@ -2915,12 +2888,16 @@ pub(crate) mod tests {
         });
         job.fixture.script.entered().await;
         let id = job.jobs.list(&job.owner)[0].id;
-        let steer = crate::session::When::Interrupt;
-        let reached = job
-            .jobs
-            .message(&scope, To::All(id), "redirect", steer, None)
-            .unwrap();
-        assert_eq!(reached.accepted, 1);
+        let live = job.jobs.table.lock().rows[0].live().next().unwrap();
+        let steer = dekopon_agent::arrival::Lands::Interrupt(RunsAs {
+            person: scope.subject,
+            agent: scope.agent,
+            cause: Cause::Asked,
+        });
+        assert!(
+            live.arrive(&steer, &Shown::new("redirect".into()), None)
+                .is_ok()
+        );
         assert!(settled(|| job.fixture.script.stopped()).await);
         job.jobs.kill(&job.owner, id).unwrap();
         job.fixture.script.release.notify_one();

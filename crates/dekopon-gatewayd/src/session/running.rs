@@ -221,6 +221,8 @@ pub(super) struct History {
     pub(super) cap: usize,
     // How many lines of the request come before the message that began it.
     pub(super) preceding: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) request_name: Option<String>,
     #[serde(default)]
     pub(super) relaxed: bool,
     #[serde(default)]
@@ -277,6 +279,7 @@ pub(super) enum Line {
     Interrupted,
     Forgot,
     Took(Vec<Took>),
+    PreviewsSent(Vec<String>),
     Posts(Vec<Post>),
     Asked,
     MayFollow(MayFollow),
@@ -315,6 +318,7 @@ impl Line {
             | Self::Interrupted
             | Self::Forgot
             | Self::Took(_)
+            | Self::PreviewsSent(_)
             | Self::Jobs(_)
             | Self::File(_)
             | Self::Follow(_)

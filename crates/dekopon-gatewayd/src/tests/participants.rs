@@ -182,7 +182,7 @@ async fn a_joined_participants_question_waits_for_their_own_turn() {
         "{own}"
     );
     assert!(
-        own.contains("`dekopon agent message 2.1 \"...\"`]\nfor bob?"),
+        own.contains("`dekopon agent message s1 \"...\"`]\nfor bob?"),
         "{own}"
     );
 }

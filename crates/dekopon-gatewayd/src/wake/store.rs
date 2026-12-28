@@ -26,6 +26,7 @@ use super::{
 };
 use crate::{
     config::WakeBounds,
+    gateway::stop,
     jobs::FinishedJob,
     pr_subscription::{Ending, News, PullRequestReport, Subscription, Words},
     store::{
@@ -457,13 +458,22 @@ impl Wake {
 
     fn fired(&self) -> Option<Fired> {
         let pending = self.pending.as_ref()?;
+        let origin = self.origin(pending);
+        let request_name = match origin {
+            WakeOrigin::Scheduled | WakeOrigin::Repeat(_) => {
+                stop::names_requests(self.anchor.kind, self.anchor.conversation.kind)
+                    .then(|| stop::prefix(&self.note))
+            }
+            WakeOrigin::Subscription(_) | WakeOrigin::Digest(_) => None,
+        };
         Some(Fired {
             anchor: self.anchor.clone(),
             id: self.id,
             text: pending.delivery.text.clone(),
             due: pending.delivery.due,
             notice: pending.delivery.notice.clone(),
-            origin: self.origin(pending),
+            request_name,
+            origin,
             owed: pending.delivery.owed.clone(),
             under_another_agent: self.removed_once_delivered().then(|| {
                 match &pending.delivery.owed {
@@ -775,6 +785,7 @@ pub(crate) struct Fired {
     text: String,
     due: Option<CameDue>,
     notice: String,
+    request_name: Option<String>,
     origin: WakeOrigin,
     owed: Owed,
     under_another_agent: Option<String>,
@@ -819,13 +830,15 @@ impl Fired {
             }
         };
         let now = SystemTime::now();
-        self.anchor.inbound(
+        let mut message = self.anchor.inbound(
             (self.id, self.due.map_or(now, CameDue::time)),
             late_note(self.due, now) + &text,
             (self.notice, self.owed),
             self.origin,
             self.turn,
-        )
+        );
+        message.request_name = self.request_name;
+        message
     }
 }
 

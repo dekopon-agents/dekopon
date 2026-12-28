@@ -939,6 +939,7 @@ impl SlackTransport {
             conversation,
             message_id: MessageId::Native(ts.to_owned()),
             control_text: Some(projection.control),
+            request_name: None,
             slack_private_follow: false,
             // Any private-channel turn carries its room text, since its turn may start the follow
             // that makes its thread a room, and that room's journal must begin with it.
@@ -1037,6 +1038,7 @@ impl SlackTransport {
             message_id: MessageId::Native(ts.to_owned()),
             text: bound_inbound(text.trim_start_matches('\n')),
             control_text: Some(bound_inbound(control.trim_start_matches('\n'))),
+            request_name: None,
             slack_private_follow: false,
             slack_room_text: None,
             assets,
@@ -1629,6 +1631,7 @@ enum Form {
 enum Formatting<'a> {
     Blocks(Option<&'a crate::progress::Footer>, Tables),
     Plain,
+    Literal,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2474,6 +2477,18 @@ impl CancelButton for SlackReplier {
 }
 
 impl TextPosts<'_> {
+    pub(crate) async fn post_literal(&self, target: &ReplyTarget) -> Result<(), TransportError> {
+        self.post(
+            target,
+            &self.reply.text,
+            Formatting::Literal,
+            &CancelSignal::never(),
+            &mut Sent::default(),
+        )
+        .await
+        .map_err(|failure| failure.after(0))
+    }
+
     async fn post(
         &self,
         target: &ReplyTarget,
@@ -2494,6 +2509,13 @@ impl TextPosts<'_> {
             }
             // Without blocks Slack still renders `text` as mrkdwn unless told not to.
             Formatting::Plain => body["mrkdwn"] = Value::Bool(false),
+            Formatting::Literal => {
+                body["text"] = Value::String(encode_slack_text(text));
+                body["mrkdwn"] = Value::Bool(false);
+                body["parse"] = json!("none");
+                body["unfurl_links"] = Value::Bool(false);
+                body["unfurl_media"] = Value::Bool(false);
+            }
         }
         if let Some(thread_ts) = thread_ts {
             body["thread_ts"] = Value::String(thread_ts.to_owned());
@@ -2504,7 +2526,9 @@ impl TextPosts<'_> {
                     .replace_kept(kept, text, &body["blocks"], stop)
                     .await?
             }
-            (Some(_) | None, Formatting::Blocks(..) | Formatting::Plain) => None,
+            (Some(_) | None, Formatting::Blocks(..) | Formatting::Plain | Formatting::Literal) => {
+                None
+            }
         };
         let timestamp = match replaced {
             Some(timestamp) => timestamp,
@@ -6154,6 +6178,7 @@ mod driver_tests {
                 snippet: None,
                 diff_url: None,
             },
+            request_name: None,
             request: "Format the result".to_owned(),
             agent: "reviewer".parse().unwrap(),
             received: std::time::Instant::now(),
@@ -6185,6 +6210,7 @@ mod driver_tests {
                 snippet: None,
                 diff_url: None,
             },
+            request_name: None,
             request: "Format the result".to_owned(),
             agent: "reviewer".parse().unwrap(),
             received: std::time::Instant::now(),
@@ -6488,7 +6514,7 @@ mod driver_tests {
                 (
                     json!("1700000000.000900"),
                     json!(
-                        "Stopped 1 job. Closed 1 question. Anything I already did was not undone."
+                        "Stopped 1 job:\n• job 1, sleep 3600\nClosed 1 question. Anything I already did was not undone."
                     )
                 ),
                 (

@@ -1187,6 +1187,15 @@ fn a_huge_pattern_or_position_list_is_refused_with_the_limit() {
 }
 
 #[test]
+fn sort_help_shows_where_the_numeric_key_stops() {
+    let example = r"printf '1e3\n5\n' | sort -rn";
+    let help = output("sort --help");
+    assert!(help.contains(example));
+    assert!(help.contains("leading decimal"));
+    assert_eq!(output(example), "5\n1e3");
+}
+
+#[test]
 fn cut_uniq_wc_and_sort_preserve_fragmented_and_unterminated_lines() {
     assert_eq!(
         output("printf 'a:2\\na:2\\nb:3' | cut -d : -f 2 | uniq -c"),
@@ -2756,6 +2765,19 @@ fn bash_help_shows_how_to_quote_patterns_and_trim_an_extension() {
 }
 
 #[test]
+fn shell_help_compares_saved_output_with_a_backslash_literally() {
+    let comparison = r#"[[ $actual == "$saved" ]]"#;
+    for command in ["bash --help", "sh --help"] {
+        let help = output(command);
+        assert!(help.contains(comparison), "{command}");
+        assert!(help.contains("backslash"), "{command}");
+    }
+    let setup = r#"actual='{"text":"a\"b"}'; saved=$actual"#;
+    assert_eq!(code(&format!("{setup}; {comparison}")), 0);
+    assert_eq!(code(&format!("{setup}; [[ $actual == $saved ]]")), 1);
+}
+
+#[test]
 fn nested_parameter_expansions_have_a_ceiling_rather_than_a_stack_overflow() {
     let deep = format!("echo {}x{}", "${a:-".repeat(200), "}".repeat(200));
     let outcome = run(&deep);
@@ -4004,6 +4026,17 @@ impl JobControl for StubJobs {
 }
 
 #[test]
+fn an_invalid_subagent_id_stops_nothing_in_a_mixed_kill() {
+    let invoker = WithJobs::default();
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for id in ["s0", "s07", "s+7", "s3.1"] {
+        let outcome = shell.run(&format!("kill 1 {id}"), &invoker);
+        assert!(outcome.output.contains("`kill s7`"), "{outcome:?}");
+        assert!(invoker.jobs.killed.lock().is_empty());
+    }
+}
+
+#[test]
 fn killing_several_jobs_stops_each_before_the_job_that_started_it() {
     let invoker = WithJobs::default();
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run("kill 1 3 2", &invoker);
@@ -4896,6 +4929,9 @@ fn waiting_for_more_jobs_than_a_script_previews_loses_none_of_their_results() {
 
 #[test]
 fn job_help_explains_collection_and_cost() {
+    let kill = run("kill --help").output;
+    assert!(kill.contains("`kill s7` stops one subagent"));
+    assert!(kill.contains("`kill 4` stops the whole job"));
     let wait = run("wait --help").output;
     assert!(wait.contains("print what each wrote"));
     assert!(wait.contains("Files a job wrote with `> NAME` can be read after its wait."));

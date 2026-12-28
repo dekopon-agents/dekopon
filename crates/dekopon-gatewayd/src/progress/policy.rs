@@ -2705,10 +2705,10 @@ impl Live {
                         ),
                     }
                     let may_have_landed = match message.target {
-                        LivenessTarget::Slack { .. } | LivenessTarget::Discord { .. } => true,
-                        LivenessTarget::Fauxlack { .. }
-                        | LivenessTarget::Telegram { .. }
-                        | LivenessTarget::WhatsApp { .. } => false,
+                        LivenessTarget::Slack { .. }
+                        | LivenessTarget::Discord { .. }
+                        | LivenessTarget::Telegram { .. } => true,
+                        LivenessTarget::Fauxlack { .. } | LivenessTarget::WhatsApp { .. } => false,
                     };
                     match (failure, finalizing) {
                         // The edit may still land, so the progress message is left as it is and the

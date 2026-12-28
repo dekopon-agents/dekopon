@@ -201,6 +201,7 @@ async fn an_early_done_completes_the_slack_plan_once_the_turn_answers_or_asks() 
             snippet: None,
             diff_url: None,
         },
+        request_name: None,
         request: message.text.clone(),
         agent: "reviewer".parse().unwrap(),
         received: std::time::Instant::now(),

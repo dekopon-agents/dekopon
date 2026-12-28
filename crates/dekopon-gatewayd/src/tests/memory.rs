@@ -1391,7 +1391,7 @@ pub(crate) async fn vendor(responses: Vec<String>) -> Vendor {
     }
 }
 
-fn router_sse(chunk: Value) -> String {
+pub(super) fn router_sse(chunk: Value) -> String {
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
@@ -1495,7 +1495,7 @@ fn router_route(window: MemoryWindow) -> crate::routes::BoundRoute {
     )
 }
 
-fn reasoning_details(body: &Value) -> Vec<Value> {
+pub(super) fn reasoning_details(body: &Value) -> Vec<Value> {
     body["messages"]
         .as_array()
         .unwrap()
@@ -3986,7 +3986,7 @@ async fn resident_memory_keeps_a_stopped_request_and_stop_notice() {
     assert_recalls_the_stopped_request(&model.prompt(1), "summarize the report");
 }
 
-fn router_call(call: &str, command: &str) -> String {
+pub(super) fn router_call(call: &str, command: &str) -> String {
     router_sse(json!({"model":"vendor/model","choices":[{"delta":{
         "tool_calls":[{"index":0,"id":call,"type":"function","function":{"name":"bash","arguments":json!({"command":command}).to_string()}}]
     },"finish_reason":"tool_calls"}]}))

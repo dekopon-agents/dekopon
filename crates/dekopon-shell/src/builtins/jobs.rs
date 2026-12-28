@@ -2,7 +2,7 @@ use crate::{JobRead, JobWait, job::Collection};
 use serde_json::Value;
 
 use super::{BuiltinContext, CommandFailure, CommandResult};
-use dekopon_process::{ExitCode, JobId, JobState};
+use dekopon_process::{ExitCode, JobId, JobState, SubagentHandle};
 
 fn id(word: &str) -> Result<JobId, CommandFailure> {
     let digits = word.strip_prefix('%').unwrap_or(word);
@@ -202,6 +202,30 @@ pub(crate) fn wait(
     Ok(CommandResult::status(status))
 }
 
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum Target {
+    Job(JobId),
+    Subagent(SubagentHandle),
+}
+
+impl Target {
+    fn parse(word: &str) -> Result<Self, CommandFailure> {
+        let Some(digits) = word.strip_prefix('s') else {
+            return id(word).map(Self::Job);
+        };
+        const HINT: &str = "use a subagent ID from `jobs`, such as `kill s7`";
+        let handle = SubagentHandle(
+            digits
+                .parse()
+                .map_err(|error| CommandFailure::usage(format!("{error}; {HINT}")))?,
+        );
+        if handle.0 == 0 || handle.to_string() != word {
+            return Err(CommandFailure::usage(HINT));
+        }
+        Ok(Self::Subagent(handle))
+    }
+}
+
 pub(crate) fn kill(
     context: &mut BuiltinContext<'_>,
     arguments: &[String],
@@ -211,11 +235,11 @@ pub(crate) fn kill(
     let mut words = arguments.iter();
     let first = words
         .next()
-        .ok_or_else(|| CommandFailure::usage("usage: kill [-s SIG | -SIG] job ..."))?;
+        .ok_or_else(|| CommandFailure::usage("usage: kill [-s SIG | -SIG] job-or-subagent ..."))?;
     let first_id = if first == "-s" {
         words
             .next()
-            .ok_or_else(|| CommandFailure::usage("usage: kill -s SIG job ..."))?;
+            .ok_or_else(|| CommandFailure::usage("usage: kill -s SIG job-or-subagent ..."))?;
         None
     } else if first.starts_with('-') {
         None
@@ -225,16 +249,22 @@ pub(crate) fn kill(
     let mut ids = first_id
         .into_iter()
         .chain(words)
-        .map(|word| id(word))
+        .map(|word| Target::parse(word))
         .collect::<Result<Vec<_>, _>>()?;
     if ids.is_empty() {
-        return Err(CommandFailure::usage("usage: kill [-s SIG | -SIG] job ..."));
+        return Err(CommandFailure::usage(
+            "usage: kill [-s SIG | -SIG] job-or-subagent ...",
+        ));
     }
     // A job's number is above its starter's, so `kill 1 2` never finds 2 already ended by 1.
     ids.sort_unstable_by(|left, right| right.cmp(left));
     let mut refusal = None;
     for id in ids {
-        if let Err(error) = control.kill(id) {
+        let result = match id {
+            Target::Job(job) => control.kill(job),
+            Target::Subagent(child) => control.kill_subagent(child),
+        };
+        if let Err(error) = result {
             refusal = Some(error);
         }
     }

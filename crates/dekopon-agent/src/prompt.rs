@@ -2055,15 +2055,11 @@ where
                     } else {
                         runtime.keep_output(&whole, arguments.participant.as_deref())
                     };
-                    let (preview, receipt) = whole.settle(kept);
+                    let (mut preview, receipt) = whole.settle(kept);
+                    preview.push_str(&suffix);
                     outcome.output = format!("{preview}\n{receipt}");
-                    record.exchange_with_receipt(
-                        call,
-                        &format!("{preview}{suffix}"),
-                        exit,
-                        Some(receipt),
-                    );
-                    format!("{}{suffix}", format_script_outcome(&outcome))
+                    record.exchange_with_receipt(call, &preview, exit, Some(receipt));
+                    format_script_outcome(&outcome)
                 } else {
                     let mut text = format_script_outcome(&outcome);
                     text.push_str(&suffix);
@@ -3189,7 +3185,7 @@ Run a saved script with `bash NAME ARGS`; `source NAME` keeps its functions.";
 
 #[derive(Debug, Error)]
 pub enum PromptError {
-    #[error("the helper's model changed. Check its work before starting again")]
+    #[error("the subagent's model changed. Check its work before starting again")]
     IncompatibleHistory,
     #[error("prompt session was cancelled")]
     Cancelled,

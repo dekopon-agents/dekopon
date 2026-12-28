@@ -1,7 +1,7 @@
 use dekopon_concurrency::{Mutex, Permit, Refuse, Semaphore};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -44,6 +44,7 @@ use tracing::Instrument as _;
 use crate::{
     asset::{self, AssetAccess, AssetStore, SessionAssets},
     calls::TurnCalls,
+    children::{HelperTurn, Subagent},
     collection::Dispositions,
     config::{
         MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, ResolvedBroker, SeenReaction,
@@ -53,7 +54,10 @@ use crate::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past, Seed,
         Window,
     },
-    gateway::quiet::Activity,
+    gateway::{
+        quiet::Activity,
+        stop::{StoppedChildren, names_requests, request_name},
+    },
     jobs::{JobContext, JobFile, TurnQuestions},
     journal::{self, Journal},
     memory::{
@@ -862,6 +866,7 @@ struct Running {
     bid: Bid,
     participation: TurnParticipation,
     native_conversation: Conversation,
+    request: String,
     lead: RunsAs,
     company: Company,
     cancellation: SessionCancellation,
@@ -1028,6 +1033,27 @@ impl Running {
         })
     }
 
+    fn stop(
+        &mut self,
+        via: CancelVia,
+        cancelled: &mut BTreeMap<String, StoppedAnswer>,
+    ) -> CancelOutcome {
+        self.cancellation
+            .cancel_with(StopBy::Owner(via), |children| {
+                if via == CancelVia::MainBox {
+                    let answer = cancelled
+                        .entry(self.native_conversation.key())
+                        .or_insert_with(|| StoppedAnswer {
+                            request: std::mem::take(&mut self.request),
+                            children: StoppedChildren::default(),
+                        });
+                    answer
+                        .children
+                        .stop(children.iter().filter_map(Weak::upgrade));
+                }
+            })
+    }
+
     fn new(
         route: &BoundRoute,
         message: &InboundMessage,
@@ -1055,6 +1081,7 @@ impl Running {
             lead,
             company,
             native_conversation: message.conversation.clone(),
+            request: request_name(message),
             cancellation: SessionCancellation::new(),
             aborts: 0,
             asked_at: message.asked_at(),
@@ -1160,9 +1187,14 @@ pub(crate) enum Taken {
     Sealed(Seal),
 }
 
+pub(crate) struct StoppedAnswer {
+    pub(crate) request: String,
+    pub(crate) children: StoppedChildren,
+}
+
 pub(crate) struct StopOutcome {
     pub running: CancelOutcome,
-    pub cancelled: BTreeSet<String>,
+    pub cancelled: BTreeMap<String, StoppedAnswer>,
     pub dropped: Vec<FollowUp>,
 }
 
@@ -1422,6 +1454,11 @@ impl SessionGate {
             record_admission(&message, MessageOutcome::Busy.label(), 0, Some("saturated"));
             return Admit::Saturated(message, receipts);
         };
+        if names_requests(message.transport_kind, message.conversation.kind)
+            && message.request_name.is_none()
+        {
+            message.request_name = Some(request_name(&message));
+        }
         let plan = Plan::request(route, &mut message);
         let refusable = refused_when_full(&message);
         let takes_place = takes_a_waiting_place(&message) && !refusable;
@@ -1561,12 +1598,24 @@ impl SessionGate {
     }
 
     #[cfg(test)]
+    pub(crate) fn helper_turn_for_test(&self, message: &InboundMessage) -> HelperTurn {
+        match self.in_flight.lock().holders.get(&admission_key(message)) {
+            Some(Holder::Session(mailbox)) => mailbox.active[0]
+                .cancellation
+                .helper_turn("test", Weak::new()),
+            Some(Holder::Probe) | None => panic!("a running turn"),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn completing_for_test(&self, message: &InboundMessage) -> bool {
         match self.in_flight.lock().holders.get(&admission_key(message)) {
-            Some(Holder::Session(mailbox)) => mailbox
-                .active
-                .iter()
-                .any(|turn| matches!(*turn.cancellation.state.lock(), SessionState::Completing(_))),
+            Some(Holder::Session(mailbox)) => mailbox.active.iter().any(|turn| {
+                matches!(
+                    turn.cancellation.state.lock().phase,
+                    SessionState::Completing(_)
+                )
+            }),
             Some(Holder::Probe) | None => false,
         }
     }
@@ -1740,7 +1789,7 @@ impl SessionGate {
     ) -> StopOutcome {
         let mut outcome = StopOutcome {
             running: CancelOutcome::NoSession,
-            cancelled: BTreeSet::new(),
+            cancelled: BTreeMap::new(),
             dropped: Vec::new(),
         };
         let mut floor = self.in_flight.lock();
@@ -1855,10 +1904,8 @@ impl Mailbox {
             } else if running.lead.person.canonical() != request.subject {
                 CancelOutcome::OtherSubject
             } else {
-                let result = running.cancellation.cancel_as(StopBy::Owner(request.via));
-                if result == CancelOutcome::Cancelled {
-                    outcome.cancelled.insert(running.native_conversation.key());
-                } else if result == CancelOutcome::AlreadyCancelled
+                let result = running.stop(request.via, &mut outcome.cancelled);
+                if result == CancelOutcome::AlreadyCancelled
                     && request.via == CancelVia::NativeStop
                     && let crate::transport::OwnerStop::All = scope
                     && running.cancellation.source()
@@ -2284,9 +2331,36 @@ enum StopBy {
     Stream,
 }
 
+struct SessionStatus {
+    phase: SessionState,
+    children: Vec<Weak<Subagent>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Foreground(Weak<Mutex<SessionStatus>>);
+
+impl Foreground {
+    pub(crate) fn attach(&self, child: &Arc<Subagent>) {
+        if let Some(session) = self.0.upgrade() {
+            let mut session = session.lock();
+            match session.phase {
+                SessionState::Cancelled(_) => {
+                    child.stop();
+                }
+                SessionState::Running
+                | SessionState::Streaming
+                | SessionState::Completing(_)
+                | SessionState::Delivering => {
+                    session.children.push(Arc::downgrade(child));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct SessionCancellation {
-    state: Arc<Mutex<SessionState>>,
+    state: Arc<Mutex<SessionStatus>>,
     handle: CancelHandle,
     signal: CancelSignal,
     model: tokio::sync::watch::Sender<bool>,
@@ -2296,11 +2370,21 @@ impl SessionCancellation {
     pub(crate) fn new() -> Self {
         let (handle, signal) = CancelSignal::pair();
         Self {
-            state: Arc::new(Mutex::new("session.state", SessionState::Running)),
+            state: Arc::new(Mutex::new(
+                "session.state",
+                SessionStatus {
+                    phase: SessionState::Running,
+                    children: Vec::new(),
+                },
+            )),
             handle,
             signal,
             model: tokio::sync::watch::channel(false).0,
         }
+    }
+
+    pub(crate) fn helper_turn(&self, memory: &str, file: Weak<TurnFile>) -> HelperTurn {
+        HelperTurn::new(memory, Foreground(Arc::downgrade(&self.state)), file)
     }
 
     pub(crate) fn model_watch(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -2314,7 +2398,7 @@ impl SessionCancellation {
     pub(crate) fn rearm_model(&self) {
         // Serialize with session cancellation so draining can never clear a stop.
         let state = self.state.lock();
-        match *state {
+        match state.phase {
             SessionState::Cancelled(_) => {}
             SessionState::Running
             | SessionState::Streaming
@@ -2326,7 +2410,7 @@ impl SessionCancellation {
     }
 
     pub(crate) fn running(&self) -> bool {
-        match *self.state.lock() {
+        match self.state.lock().phase {
             SessionState::Running | SessionState::Streaming => true,
             SessionState::Completing(_) | SessionState::Delivering | SessionState::Cancelled(_) => {
                 false
@@ -2337,22 +2421,22 @@ impl SessionCancellation {
     #[must_use]
     pub(crate) fn complete(&self) -> bool {
         let mut state = self.state.lock();
-        let completion = match *state {
+        let completion = match state.phase {
             SessionState::Cancelled(_) => return false,
             SessionState::Running | SessionState::Delivering => Completion::Sealed,
             SessionState::Streaming => Completion::Stream,
             SessionState::Completing(_) => return true,
         };
-        *state = SessionState::Completing(completion);
+        state.phase = SessionState::Completing(completion);
         true
     }
 
     pub(crate) fn stream_opened(&self) {
         let mut state = self.state.lock();
-        match *state {
-            SessionState::Running => *state = SessionState::Streaming,
+        match state.phase {
+            SessionState::Running => state.phase = SessionState::Streaming,
             SessionState::Completing(Completion::Sealed) => {
-                *state = SessionState::Completing(Completion::Stream)
+                state.phase = SessionState::Completing(Completion::Stream)
             }
             SessionState::Streaming
             | SessionState::Completing(Completion::Stream | Completion::StreamStopRequested)
@@ -2363,27 +2447,27 @@ impl SessionCancellation {
 
     pub(crate) fn stream_closed(&self) {
         let mut state = self.state.lock();
-        if *state == SessionState::Streaming {
-            *state = SessionState::Running;
+        if state.phase == SessionState::Streaming {
+            state.phase = SessionState::Running;
         }
     }
 
     pub(crate) fn start_delivery(&self) {
         let mut state = self.state.lock();
-        if let SessionState::Completing(completion) = *state {
+        if let SessionState::Completing(completion) = state.phase {
             if completion == Completion::StreamStopRequested {
                 self.stop_locked(state, StopBy::Stream);
             } else {
-                *state = SessionState::Delivering;
+                state.phase = SessionState::Delivering;
             }
         }
     }
 
     pub(crate) fn finish_delivery(&self) {
         let mut state = self.state.lock();
-        match *state {
+        match state.phase {
             SessionState::Delivering | SessionState::Completing(_) => {
-                *state = SessionState::Completing(Completion::Sealed);
+                state.phase = SessionState::Completing(Completion::Sealed);
             }
             SessionState::Running | SessionState::Streaming | SessionState::Cancelled(_) => {}
         }
@@ -2403,8 +2487,12 @@ impl SessionCancellation {
     }
 
     fn cancel_as(&self, by: StopBy) -> CancelOutcome {
+        self.cancel_with(by, |_| {})
+    }
+
+    fn cancel_with(&self, by: StopBy, caught: impl FnOnce(&[Weak<Subagent>])) -> CancelOutcome {
         let mut state = self.state.lock();
-        match &mut *state {
+        match &mut state.phase {
             SessionState::Cancelled(_) => return CancelOutcome::AlreadyCancelled,
             // The socket event stops other work now, but only Slack's refusal can take back the last write.
             SessionState::Completing(completion)
@@ -2422,7 +2510,8 @@ impl SessionCancellation {
             | SessionState::Delivering
             | SessionState::Completing(_) => {}
         }
-        let passed_on = *state == SessionState::Completing(Completion::StreamStopRequested);
+        let passed_on = state.phase == SessionState::Completing(Completion::StreamStopRequested);
+        caught(&state.children);
         self.stop_locked(state, by);
         if passed_on {
             CancelOutcome::AlreadyCancelled
@@ -2433,7 +2522,7 @@ impl SessionCancellation {
 
     fn stop_locked(
         &self,
-        mut state: dekopon_concurrency::MutexGuard<'_, SessionState>,
+        mut state: dekopon_concurrency::MutexGuard<'_, SessionStatus>,
         by: StopBy,
     ) {
         let source = match by {
@@ -2443,14 +2532,14 @@ impl SessionCancellation {
                 via: CancelVia::NativeStop,
             },
         };
-        *state = SessionState::Cancelled(source);
+        state.phase = SessionState::Cancelled(source);
         self.handle.cancel();
         drop(state);
         self.model.send_replace(true);
     }
 
     pub(crate) fn source(&self) -> Option<CancelSource> {
-        match *self.state.lock() {
+        match self.state.lock().phase {
             SessionState::Cancelled(source) => Some(source),
             SessionState::Running
             | SessionState::Streaming
@@ -2699,11 +2788,13 @@ fn participant_label(source: &str, speaker: &SessionParticipant) -> String {
     }
 }
 
+const AUTHENTICATED_PARTICIPANT: &str = "authenticated participant:";
+
 fn attribution_header(participant: Option<&SessionParticipant>) -> String {
     match participant {
         Some(speaker) => format!(
             "{}\n",
-            participant_label("authenticated participant:", speaker)
+            participant_label(AUTHENTICATED_PARTICIPANT, speaker)
         ),
         None => "[gateway: unmapped participant]\n".to_owned(),
     }
@@ -3723,7 +3814,10 @@ impl ArrivalSource for SessionSteers {
             },
         };
         // A cancellation can follow seal_or_take before the next model request calls take.
-        self.previews.lock().sent();
+        let sent = self.previews.lock().sent();
+        if !sent.is_empty() {
+            self.turn.write(running::Line::PreviewsSent(sent));
+        }
         steers
     }
 
@@ -4882,10 +4976,12 @@ async fn session_turn(
         )) => (None, answer),
     };
     // A running gateway holds the same files in the store and in the last record, so only one is told.
-    let delivery_notice = runner
+    let previous_files = runner
         .assets
         .take_undelivered_files(&asset_access)
-        .or(recalled_files)
+        .or(recalled_files);
+    let delivery_notice = previous_files
+        .clone()
         .and_then(|files| companion(Opening::Previous(PreviousTurn::UndeliveredFiles(files))));
     let mut previous_stops: Vec<_> = {
         let mut pending = runner.pending_notices.lock();
@@ -5036,25 +5132,22 @@ async fn session_turn(
         mapped_participants && message.trigger_instructions.is_none(),
         &cancellation,
     );
-    let frame = |text: String| {
-        let text = match &delivery_notice {
-            Some(note) => bound_inbound(&format!("{note}\n{text}")),
-            None => text,
-        };
-        participants::with_handle(attributed_prompt(participant.as_ref(), &text), asker_handle)
-    };
-    let recorded = (!as_sent).then(|| {
+    let record_request = |registered: &asset::Registered, delivery: Option<&str>| {
         let recorded = bound_inbound(&format!(
             "{}{}",
             message.text,
-            asset::arrival_markers(&registered)
+            asset::arrival_markers(registered)
         ));
         if is_follow {
-            attributed_prompt(participant.as_ref(), &recorded)
-        } else {
-            frame(recorded)
+            return attributed_prompt(participant.as_ref(), &recorded);
         }
-    });
+        let text = match delivery {
+            Some(note) => bound_inbound(&format!("{note}\n{recorded}")),
+            None => recorded,
+        };
+        participants::with_handle(attributed_prompt(participant.as_ref(), &text), asker_handle)
+    };
+    let recorded = (!as_sent).then(|| record_request(&registered, delivery_notice.as_deref()));
     let mut assets = SessionAssets::new(
         Arc::clone(&runner.assets),
         asset_access.clone(),
@@ -5357,7 +5450,7 @@ async fn session_turn(
         });
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
-        calls.turn = Arc::new(crate::children::HelperTurn::new(&memory_stem, &turn));
+        calls.turn = Arc::new(cancellation.helper_turn(&memory_stem, Arc::downgrade(&turn)));
         if let Some(opens) = &opens {
             turn.opening_room.get_or_init(|| running::OpeningRoom {
                 helpers: Arc::clone(&calls.turn),
@@ -5689,6 +5782,7 @@ async fn session_turn(
         granted: granted.clone(),
         cap: capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
         preceding,
+        request_name: message.request_name.clone(),
         relaxed: match &audience {
             Audience::Relaxed => true,
             Audience::Grant(_) | Audience::SlackRoom(_) => false,
@@ -6322,9 +6416,25 @@ async fn session_turn(
                        answer: Option<&str>| {
         if let Some(window) = window
             && (!cancelled || shared_room || kept_stop)
-            && let Some(captured) = captured
+            && let Some(mut captured) = captured
             && let Some(lease) = conversation_lease
         {
+            // A refused opening replays the request, but its unseen notices belong to the next opening.
+            let untold = refused.is_some() && steers.delivery_notice.is_some();
+            if untold && !shared_room {
+                use dekopon_agent::memory::{Item, Kept};
+                if let Some(Item::User(request) | Item::Steer(request)) = captured
+                    .original
+                    .iter_mut()
+                    .filter(|item| matches!(item, Item::User(_) | Item::Steer(_)))
+                    .nth(preceding)
+                {
+                    *request = Kept::new(
+                        &record_request(&registered, None),
+                        capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
+                    );
+                }
+            }
             let commit = commit.unwrap_or_else(|| {
                 if runner.journal.is_some() {
                     Commit::Journal { prior: Vec::new() }
@@ -6352,8 +6462,16 @@ async fn session_turn(
                 .commit(window, commit, &cache_key, Instant::now())
                 && runner.journal.is_some()
             {
-                let mut captured = captured;
-                let source = room_record.map(|(source, opening)| {
+                let source = room_record.map(|(source, mut opening)| {
+                    if untold
+                        && as_sent
+                        && let Some(Some((_, prompt))) = opening.last_mut()
+                    {
+                        *prompt = attributed_prompt(
+                            participant.as_ref(),
+                            shown_notice.as_deref().unwrap_or(&message.text),
+                        );
+                    }
                     let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
                     previews.retain_authored(
                         &mut captured,
@@ -6560,6 +6678,7 @@ async fn session_turn(
                     let mut task = crate::transport::slack::question::Pending {
                         question,
                         request: String::new(),
+                        request_name: message.request_name.clone(),
                         received: message.asked_at().into_std(),
                         agent: route.agent.clone(),
                         conversation: message.conversation.clone(),
@@ -6572,6 +6691,7 @@ async fn session_turn(
                         // The press runs as this person, so nobody else's words may pass for theirs.
                         Some(person) => {
                             let request = steers.words_of(&person.subject);
+                            task.request_name = None;
                             task.received = person.received;
                             task.subject = person.subject;
                             task.user_id = Some(person.user_id);
@@ -6605,6 +6725,9 @@ async fn session_turn(
                 }
             } else {
                 // No model saw the notices this turn took, so the next turn still needs them.
+                if let Some(files) = previous_files {
+                    runner.assets.keep_undelivered_files(&steers.access, files);
+                }
                 for (key, notice) in previous_stops {
                     runner.pending_notices.lock().entry(key).or_insert(notice);
                 }
@@ -7692,12 +7815,45 @@ fn chat_claim_for(
     ))
 }
 
+pub(crate) enum OutsideReply {
+    Text(String),
+    Literal(String),
+}
+
+impl OutsideReply {
+    pub(crate) fn text(text: &str) -> Self {
+        Self::Text(bound_outbound(text))
+    }
+}
+
 pub(crate) async fn answer_outside_session(
     driver: &Arc<dyn ChatDriver>,
     message: &InboundMessage,
     text: &str,
 ) {
-    let outcome = if answer(driver, message, text).await {
+    deliver_outside_session(driver, message, OutsideReply::text(text)).await;
+}
+
+pub(crate) async fn deliver_outside_session(
+    driver: &Arc<dyn ChatDriver>,
+    message: &InboundMessage,
+    reply: OutsideReply,
+) {
+    let result = match reply {
+        OutsideReply::Text(text) => {
+            driver
+                .reply(&message.reply, OutboundReply::text(text))
+                .await
+        }
+        OutsideReply::Literal(text) => {
+            let reply = OutboundReply::text(text);
+            match driver.text_posts(&reply) {
+                Some(posts) => posts.post_literal(&message.reply).await,
+                None => driver.reply(&message.reply, reply).await,
+            }
+        }
+    };
+    let outcome = if Delivery::of(result, message.reply.service()) == Delivery::Delivered {
         MessageOutcome::Answered
     } else {
         MessageOutcome::ReplyFailed

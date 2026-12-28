@@ -700,6 +700,7 @@ fn parse_delivery(
                 receipt.record("whatsapp.message.disposition_reason", reason);
                 accepted.push(InboundMessage {
                     control_text: None,
+                    request_name: None,
                     slack_private_follow: false,
                     slack_room_text: None,
                     trigger_instructions: None,

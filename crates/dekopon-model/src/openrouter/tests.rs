@@ -239,28 +239,40 @@ async fn two_turns_merge_native_reasoning_and_replay_the_exact_second_request() 
 async fn native_reasoning_requires_the_same_tools_and_text_across_content_shapes() {
     use crate::model::ContentPart;
 
-    let server = MockServer::start(vec![MockResponse::sse(TOOL)]);
+    let server = MockServer::start(vec![
+        MockResponse::sse(TOOL),
+        MockResponse::sse(&TOOL.replace("call-1", "call-2")),
+    ]);
     let client = client(&server, Settings::default());
-    let first = generate(
+    let user = ModelMessage::user_with_parts(vec![ContentPart::Text("go".into())]);
+    let first = generate(&client, std::slice::from_ref(&user))
+        .await
+        .unwrap();
+    let second = generate(
         &client,
-        &[ModelMessage::user_with_parts(vec![ContentPart::Text(
-            "go".into(),
-        )])],
+        &[
+            user,
+            assistant_message(&first),
+            ModelMessage::tool("call-1", "safe"),
+        ],
     )
     .await
     .unwrap();
     let mut changed = tool();
     changed.description.push('!');
-    for (text, definition, expected) in [
-        ("go", tool(), true),
-        ("go", changed, false),
-        ("other", tool(), false),
+    for (text, definition, result, expected) in [
+        ("go", tool(), "safe", [true, true]),
+        ("go", changed, "safe", [false, false]),
+        ("other", tool(), "safe", [false, false]),
+        ("go", tool(), "changed", [true, false]),
     ] {
         let body = client
             .prepare(GenerateRequest {
                 messages: &crate::model::history::restored(&[
                     ModelMessage::user(text),
                     assistant_message(&first),
+                    ModelMessage::tool("call-1", result),
+                    assistant_message(&second),
                 ]),
                 tools: &[definition],
                 options: &CompletionOptions::default(),
@@ -268,9 +280,14 @@ async fn native_reasoning_requires_the_same_tools_and_text_across_content_shapes
             .await
             .unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
-        let message = &body["messages"][1];
-        assert_eq!(message.get("reasoning_details").is_some(), expected);
-        assert_eq!(message["tool_calls"][0]["id"], "call-1");
+        for (index, present) in expected.into_iter().enumerate() {
+            let message = &body["messages"][2 * index + 1];
+            assert_eq!(message.get("reasoning_details").is_some(), present);
+            assert_eq!(
+                message["tool_calls"][0]["id"],
+                format!("call-{}", index + 1)
+            );
+        }
     }
 }
 

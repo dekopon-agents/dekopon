@@ -447,6 +447,121 @@ async fn a_cut_followed_line_goes_on_in_its_shared_history_and_no_line_is_posted
     }
 }
 
+const MARKER: &str = "[gateway: Slack supplied a link preview]";
+const TITLE: &str = "PRIVATE-TITLE";
+
+fn add_preview(post: &mut Value) {
+    post["attachments"] = json!([{"is_msg_unfurl": true, "is_share": true,
+        "author_id": "UORIGINAL", "channel_id": "CORIGINAL", "ts": "1700000000.000100",
+        "text": TITLE}]);
+}
+
+#[tokio::test]
+async fn only_a_late_preview_taken_by_the_model_marks_its_post_after_a_cut() {
+    enum Finish {
+        Staged,
+        Sent,
+        Answered,
+    }
+
+    for finish in [Finish::Staged, Finish::Sent, Finish::Answered] {
+        let (cut, sent) = match finish {
+            Finish::Staged => (true, false),
+            Finish::Sent => (true, true),
+            Finish::Answered => (false, true),
+        };
+        let mut world = World::new().await;
+        world.config["routes"][0]["steering"] = json!("boundary");
+        let first = world.begin(End::Kill).await;
+        let root = world.followed(ROOM).await;
+        world.see(|chats| {
+            chats.scripted.push_back(script_call(STEP));
+            chats.parked.insert(("model", ""));
+        });
+        let request = |text| said(ROOM, Some(&root), COLLEAGUE, text);
+        world.say(&request("<@U0BOTBOT> check the build"));
+        world
+            .until("the model sees the result", |w| w.asked().len() == 3)
+            .await;
+        let mut post = request("<@U0BOTBOT> review the link");
+        world.say(&post);
+        world.acknowledged(&post).await;
+        add_preview(&mut post);
+        let late = json!({"type": "message", "subtype": "message_changed", "channel": ROOM,
+            "ts": ago(0), "message": post});
+        world.deliver(&late);
+        world.acknowledged(&late).await;
+        world.settled().await;
+        assert!(!world.shown().contains(TITLE));
+        world.see(|chats| {
+            chats.parked.clear();
+            if cut {
+                chats.scripted.push_back(script_call(CUT));
+            }
+        });
+        if cut {
+            world.asleep(4).await;
+        } else {
+            world.answers(2).await;
+            world.turn_closed().await;
+        }
+        in_order(
+            &world.shown(),
+            &[
+                "first-step-42",
+                "review the link",
+                "link preview to Slack post",
+                TITLE,
+            ],
+        );
+        first.end().await;
+        if !sent {
+            // seal_or_take records the steer before the next request, with no external wait between them.
+            let written = world.written();
+            let staged = written
+                .lines()
+                .find(|line| {
+                    let row: Value = serde_json::from_str(line).unwrap();
+                    row["item"]["steer"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(TITLE))
+                })
+                .unwrap();
+            let (before, _) = written.split_once(staged).unwrap();
+            fs::write(&world.running()[0], format!("{before}{staged}\n")).unwrap();
+        }
+        let check = |replay: String| {
+            in_order(
+                &replay,
+                &["check the build", "first-step-42", "review the link"],
+            );
+            assert_eq!(
+                replay.matches(MARKER).count(),
+                usize::from(sent),
+                "{replay}"
+            );
+            if sent {
+                in_order(&replay, &["first-step-42", MARKER, "review the link"]);
+            }
+            assert!(
+                !replay.contains(TITLE) && !replay.contains("quoted Slack forward"),
+                "{replay}"
+            );
+        };
+        let second = world.start().await;
+        if cut {
+            world.answers(3).await;
+            in_order(&world.shown(), &["first-step-42", NOTE, GO_ON]);
+            check(world.shown());
+        }
+        let posts = world.posted().len();
+        world.say(&said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> and now"));
+        world.answers(posts + 1).await;
+        check(world.shown());
+        second.stop().await;
+    }
+}
+
 impl World {
     // The turn that went on is in the history that everyone in the chat shares.
     async fn next_speaker_reads(&self, channel: &str, root: &str, request: &str) {
@@ -539,7 +654,10 @@ async fn a_follow_the_cut_turn_asked_for_holds() {
                 .scripted
                 .extend([script_call("follow stay"), script_call(CUT)]);
         });
-        let request = said(channel, None, ASKER, "<@U0BOTBOT> watch this release");
+        let mut request = said(channel, None, ASKER, "<@U0BOTBOT> watch this release");
+        if channel == PRIVATE {
+            add_preview(&mut request);
+        }
         world.say(&request);
         world
             .until("the second script runs", |world| {
@@ -548,6 +666,16 @@ async fn a_follow_the_cut_turn_asked_for_holds() {
             .await;
         world.settled().await;
         first.end().await;
+        if channel == PRIVATE {
+            assert!(world.shown().contains(TITLE));
+            let previews: Vec<_> = world
+                .written()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|row| row.get("previewsSent").is_some())
+                .collect();
+            assert_eq!(previews, [json!({"previewsSent": [ts(&request)]})]);
+        }
         let second = world.start().await;
         world.answers(2).await;
         second.stop().await;
@@ -563,6 +691,11 @@ async fn a_follow_the_cut_turn_asked_for_holds() {
             &world.shown(),
             &["watch this release", NOTE, "answer 3", "it is out now"],
         );
+        if channel == PRIVATE {
+            let shown = world.shown();
+            assert_eq!(shown.matches(MARKER).count(), 1, "{shown}");
+            assert!(!shown.contains(TITLE), "{shown}");
+        }
         third.stop().await;
     }
 }
@@ -779,28 +912,57 @@ async fn a_stored_file_is_read_with_a_field_and_a_line_that_this_release_does_no
 
 #[tokio::test]
 async fn a_persons_stop_ends_the_turn_that_went_on_for_good() {
-    let world = World::new().await;
-    let request = said(DIRECT, None, ASKER, "file the release notes");
-    world.cut_in(End::Kill, &request).await;
-    world.see(|chats| chats.scripted.push_back(script_call("sleep 50")));
-    let second = world.start().await;
-    world
-        .until("the turn that goes on is at work", |world| {
-            world.asked().len() == 3 && world.written().contains("sleep 50")
-        })
-        .await;
-    world.settled().await;
-    world.say(&said(DIRECT, Some(ts(&request)), ASKER, "stop"));
-    world.turn_closed().await;
-    second.stop().await;
-    let third = world.start().await;
-    world.settled().await;
-    let posted = world.posted();
-    assert_eq!(posted.len(), 2, "{posted:?}");
-    assert_eq!(posted[0], GOES_ON);
-    assert!(posted[1].starts_with("Stopped."), "{posted:?}");
-    assert_eq!(world.asked().len(), 3);
-    third.stop().await;
+    for (main_box, stored) in [(false, false), (true, false), (true, true)] {
+        let world = World::new().await;
+        let request = said(DIRECT, None, ASKER, "file the release notes");
+        if stored {
+            dekopon_test_support::supply_worker();
+            world.start().await.stop().await;
+            fs::write(
+                world
+                    .directory
+                    .path()
+                    .join("state/running/turn-stored.jsonl"),
+                STORED,
+            )
+            .unwrap();
+        } else {
+            world.cut_in(End::Kill, &request).await;
+        }
+        let asked = world.asked().len() + 1;
+        world.see(|chats| chats.scripted.push_back(script_call("sleep 50")));
+        let second = world.start().await;
+        world
+            .until("the turn that goes on is at work", |world| {
+                world.asked().len() == asked && world.written().contains("sleep 50")
+            })
+            .await;
+        world.settled().await;
+        world.say(&said(
+            DIRECT,
+            (!main_box).then(|| ts(&request)),
+            ASKER,
+            "stop",
+        ));
+        world.answers(if main_box { 3 } else { 2 }).await;
+        world.turn_closed().await;
+        second.stop().await;
+        let third = world.start().await;
+        world.settled().await;
+        let posted = world.posted();
+        assert_eq!(posted.len(), if main_box { 3 } else { 2 }, "{posted:?}");
+        assert_eq!(posted[0], GOES_ON);
+        assert!(
+            posted.iter().any(|text| text.starts_with("Stopped.")),
+            "{posted:?}"
+        );
+        if main_box {
+            let summary = "Stopped 1 answer:\n• \"file the release notes\"\nAnything I already did was not undone.";
+            assert!(posted.iter().any(|text| text == summary), "{posted:?}");
+        }
+        assert_eq!(world.asked().len(), asked);
+        third.stop().await;
+    }
 }
 
 const QUEUE_NOTE: &str = "The previous reply's attachment queue is empty after restart. Queue a retained, unsent file again if still needed. An earlier upload may have succeeded.]";
@@ -1570,4 +1732,48 @@ async fn a_repeat_choice_survives_a_full_queue_and_a_killed_gateway() {
             .contains("Selected: Never")
     })));
     world.check_never();
+}
+
+#[tokio::test]
+async fn a_main_box_stop_after_a_choice_names_the_original_request() {
+    for waiting in [false, true] {
+        let world = World::with_repeats().await;
+        let gateway = world.offer_repeat().await;
+        world.see(|chats| chats.parked.insert(("model", "")));
+        if waiting {
+            world.say(&said(CHANNEL, None, ASKER, "<@U0BOTBOT> working"));
+            world
+                .until("the only slot is busy", |w| w.asked().len() == 2)
+                .await;
+        }
+        world.press_never();
+        if waiting {
+            world
+                .until("the choice is recorded", |w| {
+                    w.see(|chats| {
+                        chats.messages.iter().any(|message| {
+                            message["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("Selected: Never"))
+                        })
+                    })
+                })
+                .await;
+            world.settled().await;
+        } else {
+            world
+                .until("the choice is running", |w| w.asked().len() == 2)
+                .await;
+        }
+        world.say(&said(DIRECT, None, ASKER, "stop"));
+        world.answers(3).await;
+        gateway.terminate().unwrap();
+        assert_eq!(world.asked().len(), 2);
+        let posted = world.posted();
+        assert!(
+            posted.iter().any(|text| text
+                == "Stopped 1 answer:\n• \"Review the work\"\nAnything I already did was not undone."),
+            "{posted:?}"
+        );
+    }
 }

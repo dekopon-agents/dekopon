@@ -968,6 +968,15 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         )
         .and_then(|world| {
             let world = world.with_memories(config.memories.keys().cloned(), []);
+            if let Err(error) = tools::check(
+                &config.principals,
+                &config.tool_sets,
+                &config.rooms,
+                &world,
+                tools::Check::Local,
+            ) {
+                report.problems.push(error.into());
+            }
             PolicyEngine::new_lenient(&config.policies, &world)
         });
         if let Err(source) = policy {
@@ -1154,13 +1163,18 @@ async fn check_secrets(
     };
     let mut material_problems = Vec::new();
     let mut lints = Vec::new();
-    let shapes = secrets::load_shapes(
-        path,
-        uid,
-        report.materialized.then_some(&mut material_problems),
-        &mut lints,
-    )
-    .await;
+    let shapes = match storage {
+        CheckStorage::Scratch => {
+            secrets::load_shapes(
+                path,
+                uid,
+                report.materialized.then_some(&mut material_problems),
+                &mut lints,
+            )
+            .await
+        }
+        CheckStorage::ReadOnly => secrets::load_references(path, uid, &mut lints).await,
+    };
     report
         .warnings
         .extend(lints.into_iter().map(StartupWarning::SecretLint));
@@ -1781,8 +1795,14 @@ async fn prepare(
     let policy = world.and_then(|world| {
         let generated = keep(
             &mut problems,
-            tools::permits(&config.principals, &config.tool_sets, &config.rooms, &world)
-                .map_err(BrokerdError::from),
+            tools::check(
+                &config.principals,
+                &config.tool_sets,
+                &config.rooms,
+                &world,
+                tools::Check::GeneratePermits,
+            )
+            .map_err(BrokerdError::from),
         )?;
         if !generated.is_empty() {
             snapshot.record_policies(&config.policies, &generated);

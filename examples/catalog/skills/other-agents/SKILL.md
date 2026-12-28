@@ -23,9 +23,9 @@ dekopon agent spawn --model reviewer 'Review the notes for the next release. Ask
 
 A question can start a turn for you or queue for your next step or next turn. If your script is running, even if it's waiting for another subagent, you can't read the question until the script ends. If the asker finishes before you read it, the question is withdrawn.
 
-Use the command shown with the question, such as `dekopon agent message 3.482913 "r-7313"`, to answer only the subagent that asked. If your script waits for the subagent, you get its result in the same script, but the subagent can't ask you anything.
+Use the command shown with the question, such as `dekopon agent message s7 "r-7313"`, to answer only the subagent that asked. If your script waits for the subagent, you get its result in the same script, but the subagent can't ask you anything.
 
-If you are the subagent, `dekopon agent message 0 "which release?"` asks the agent that started you. Your time keeps running and an answer may never come, so carry on with what you can. Put anything unresolved in your final answer.
+If you are the subagent, `dekopon agent message parent "which release?"` asks the agent that started you. Your time keeps running and an answer may never come, so carry on with what you can. Put anything unresolved in your final answer.
 
 ## Change a running subagent's task
 
@@ -35,10 +35,12 @@ Choose a model from `dekopon agent models`. For example, if it lists `reviewer`,
 dekopon agent spawn --model reviewer 'Review the notes for the next release.' &
 ```
 
-It becomes a job. In a later step, `jobs` shows the number, model and seconds left. If it's job 3, run
+It becomes a job. In a later step, `jobs` shows each subagent's ID, model, time left and task. For s7, run
 
 ```sh
-dekopon agent message 3 "Focus on the upgrade steps."
+dekopon agent message s7 "Focus on the upgrade steps."
 ```
 
-Every running subagent in the job reads it at its next step. `--steer` stops the reply it is writing. It hears you a few seconds sooner, and the tokens of that reply are lost.
+Only s7 reads it at its next step. `--steer` stops the reply it is writing. It hears you a few seconds sooner, and the tokens of that reply are lost.
+
+`kill s7` stops that subagent and its work. Its script can carry on, and you can message s7 again. `kill 3` stops the whole job.

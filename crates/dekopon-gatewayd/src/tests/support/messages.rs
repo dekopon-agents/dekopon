@@ -80,6 +80,7 @@ pub(crate) fn pretend_target(post: u64) -> LivenessTarget {
 pub(crate) fn message(text: &str) -> InboundMessage {
     InboundMessage {
         control_text: None,
+        request_name: None,
         slack_private_follow: false,
         slack_room_text: None,
         trigger_instructions: None,
@@ -124,6 +125,7 @@ pub(crate) fn slack_thread_continuation(inherited: bool) -> ThreadContinuation {
 pub(crate) fn owned_slack_message(text: &str, inherited: bool) -> InboundMessage {
     InboundMessage {
         control_text: None,
+        request_name: None,
         slack_private_follow: false,
         slack_room_text: None,
         trigger_instructions: None,

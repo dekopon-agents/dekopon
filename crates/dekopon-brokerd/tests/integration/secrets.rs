@@ -173,6 +173,19 @@ impl Fixture {
         self.bind(drn, authority, source);
     }
 
+    fn write_map(&self, revision: &str) {
+        write_owner_only(
+            &self.path("secret-map.yaml"),
+            json!({
+                "apiVersion": "dekopon.dev/secret-map/v1alpha1",
+                "mapRevision": revision,
+                "secrets": self.entries,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+    }
+
     fn finish(&self, authority: &str) -> PathBuf {
         let provider = self.path("http-probe-provider.wasm");
         write_owner_only(
@@ -180,16 +193,7 @@ impl Fixture {
             &fs::read(provider_fixture("http-probe-provider.wasm")).unwrap(),
         );
         let drns = self.entries.iter().map(|entry| &entry["drn"]);
-        write_owner_only(
-            &self.path("secret-map.yaml"),
-            json!({
-                "apiVersion": "dekopon.dev/secret-map/v1alpha1",
-                "mapRevision": "test",
-                "secrets": self.entries,
-            })
-            .to_string()
-            .as_bytes(),
-        );
+        self.write_map("test");
         write_owner_only(
             &self.path("policies.cedar"),
             br#"@id("alice-prompts")
@@ -262,10 +266,15 @@ permit(principal == Dekopon::Principal::"alice",
     }
 
     fn check(&self, config: &Path) -> (Value, String) {
+        self.check_with(config, &["--materialized"])
+    }
+
+    fn check_with(&self, config: &Path, options: &[&str]) -> (Value, String) {
         let output = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
             .arg("check")
             .arg(config)
-            .args(["--materialized", "--output=json"])
+            .args(options)
+            .arg("--output=json")
             .output()
             .unwrap();
         let text = format!(
@@ -277,6 +286,30 @@ permit(principal == Dekopon::Principal::"alice",
             .unwrap_or_else(|error| panic!("{error}: {text}"));
         assert_eq!(output.status.success(), report["ok"] == true, "{text}");
         (report, text)
+    }
+
+    fn refused_map(&self, config: &Path, causes: &[&str]) -> Value {
+        let boot = boot_refusal(config);
+        let (ordinary, checked) = self.check_with(config, &[]);
+        let (materialized, preflight) = self.check(config);
+        for text in [&boot, &checked, &preflight] {
+            assert!(!text.contains(FIXTURE));
+        }
+        for cause in causes {
+            assert!(boot.contains(cause), "{boot}");
+            for report in [&ordinary, &materialized] {
+                assert_eq!(report["ok"], false, "{report}");
+                assert!(
+                    report["problems"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|problem| problem.as_str().unwrap().contains(cause)),
+                    "{report}"
+                );
+            }
+        }
+        materialized
     }
 
     async fn serve(&self, config: &Path) -> Process {
@@ -620,20 +653,111 @@ async fn a_deployment_whose_secrets_are_all_good_passes_the_check_and_boots_with
     assert!(!log.contains(FIXTURE), "{log}");
 }
 
-#[tokio::test]
-async fn a_chatgpt_login_file_boot_refuses_is_named_by_the_check_with_boots_own_reason() {
-    let drn = "drn:secret:chatgpt/login";
+#[test]
+fn both_checks_refuse_the_same_map_revisions_as_boot() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.file(GOOD, host, Some("made-up-fixture-good-key"));
+    let config = fixture.finish(host);
+    let cause = "mapRevision must be nonempty and at most 128 bytes";
+    for revision in [
+        "",
+        " leading",
+        "trailing ",
+        "control\tinside",
+        &"é".repeat(65),
+    ] {
+        fixture.write_map(revision);
+        fixture.refused_map(&config, &[cause]);
+    }
+}
+
+#[test]
+fn both_checks_name_every_owner_of_rotating_files_and_keep_material_errors() {
+    let mut fixture = Fixture::new();
+    let host = "chatgpt.com";
+    let endpoint = LoopbackServer::until_stopped(&answer("503 Service Unavailable", "{}"));
+    let record = fixture.path("first.json");
+    let auth = fixture.path("one");
+    let login = subscription_login();
+    for name in ["first", "second"] {
+        fixture.oauth(
+            &format!("drn:secret:api/{name}"),
+            host,
+            &endpoint.url(),
+            Some("made-up-fixture-seed"),
+        );
+    }
+    for name in ["one", "two"] {
+        let path = fixture.path(name);
+        write_owner_only(&path, login.as_bytes());
+        fixture.bind(
+            &format!("drn:secret:api/{name}"),
+            host,
+            json!({"kind": "chatgptSubscription", "authFile": path}),
+        );
+    }
+    fixture.file(GOOD, host, Some("made-up-fixture-good-key"));
+    fixture.bind(
+        "drn:secret:api/shared",
+        host,
+        json!({"kind": "secureFile", "path": fixture.path("good")}),
+    );
+    let config = fixture.finish(host);
+    for (report, text) in [fixture.check_with(&config, &[]), fixture.check(&config)] {
+        assert_eq!(report["ok"], true, "{text}");
+    }
+
+    fixture.entries[1]["source"]["recordPath"] = json!(record);
+    fixture.entries[3]["source"]["authFile"] = json!(auth);
+    fixture.write_map("test");
+    let oauth = format!(
+        "secret path {} is used by secret-map entries drn:secret:api/first, drn:secret:api/second",
+        record.display()
+    );
+    let subscription = format!(
+        "secret path {} is used by secret-map entries drn:secret:api/one, drn:secret:api/two",
+        auth.display()
+    );
+    fixture.refused_map(&config, &[&oauth, &subscription]);
+
+    fixture.entries[1]["source"]["recordPath"] = json!(fixture.path("second.json"));
+    fixture.entries[5]["source"]["path"] = json!(record);
+    fixture.write_map("");
+    let shared = format!(
+        "secret path {} is used by secret-map entries drn:secret:api/first, drn:secret:api/shared",
+        record.display()
+    );
+    let report = fixture.refused_map(&config, &["mapRevision", &shared, &subscription]);
+    assert!(
+        report["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("drn:secret:api/shared secureFile")
+    );
+    assert!(endpoint.recorded().is_empty());
+    assert!(!record.exists());
+    assert_eq!(fs::read_to_string(auth).unwrap(), login);
+}
+
+fn subscription_login() -> String {
     let payload = URL_SAFE_NO_PAD.encode(
         json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-one"}}).to_string(),
     );
-    let login = json!({
+    json!({
         "version": 1,
         "access": format!("header.{payload}.made-up-fixture"),
         "refresh": "made-up-fixture-refresh",
         "expiresAt": 1,
         "accountId": "acct-one",
     })
-    .to_string();
+    .to_string()
+}
+
+#[tokio::test]
+async fn a_chatgpt_login_file_boot_refuses_is_named_by_the_check_with_boots_own_reason() {
+    let drn = "drn:secret:chatgpt/login";
+    let login = subscription_login();
     for (contents, reason) in [
         (None, Some("is not trusted input (io)")),
         (
