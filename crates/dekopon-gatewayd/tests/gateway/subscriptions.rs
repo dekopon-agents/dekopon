@@ -1944,3 +1944,192 @@ async fn delivery_rechecks_every_match_in_a_saved_batch() {
     );
     assert!(stored(fixture.shutdown().await.path()).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn event_scripts_refuse_ready_broken_and_writing_probes_at_registration() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let attempt = |id, script: &str| {
+        bash_tool_call(
+            id,
+            &format!("wake on {PR} --script '{script}' report --asked"),
+        )
+    };
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            attempt("ready", "echo ready"),
+            attempt("broken", "echo offline; exit 7"),
+            attempt("write", "httpprobe purge --uri https://example.test/items"),
+            final_answer("No watch."),
+        ],
+        Settings::new(vec![]),
+        Timing::default(),
+    )
+    .await;
+    let asked = chat
+        .server("acme")
+        .user("ualice")
+        .post("dalice", "Follow the checks")
+        .await
+        .unwrap();
+    assert_eq!(
+        asked.thread().next_from("udekopon", WAIT).await.text,
+        "No watch."
+    );
+    for (id, refusal) in [
+        ("ready", "this would wake you now. Nothing was set.\nready"),
+        (
+            "broken",
+            "the probe script exited 7 on its first run, so it was not stored:\noffline",
+        ),
+        ("write", "nothing in httpprobe is granted in this chat"),
+    ] {
+        let reply = fixture.tool_result(id);
+        assert!(reply.contains(refusal), "{reply}");
+    }
+    assert!(stored(fixture.shutdown().await.path()).is_empty());
+}
+
+async fn wait_for_check(audit: &Audit, outcome: &str, count: usize) {
+    tokio::time::timeout(WAIT, async {
+        while audit
+            .capture
+            .events_where(
+                "dekopon_gatewayd::wake::store",
+                &[
+                    ("event", "gateway_subscription_checked"),
+                    ("outcome", outcome),
+                ],
+            )
+            .len()
+            < count
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the event check completed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registering_an_event_script_cannot_return_a_channel_only_read_to_the_speaker() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.policy = r#"@id("channel-only-read")
+forbid(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"cli-probe.upper", resource);"#;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "read",
+                &format!("wake on {PR} --script 'probe upper --text restricted' report --asked"),
+            ),
+            final_answer("Refused."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    ask_watch(&chat, "Refused.").await;
+    let reply = fixture.tool_result("read");
+    assert!(
+        reply.contains("the probe script exited") && !reply.contains("RESTRICTED"),
+        "{reply}"
+    );
+    assert!(stored(fixture.shutdown().await.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn event_scripts_recheck_both_permissions_before_each_look() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let settings = Settings::new(vec![]);
+    let address = settings.address;
+    let script = "probe upper --text waiting; exit 1";
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "watch",
+                &format!("wake on {PR} --script '{script}' report --asked"),
+            ),
+            final_answer("Watching."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    ask_watch(&chat, "Watching.").await;
+    let reply = fixture.tool_result("watch");
+    assert!(
+        reply.contains(script) && reply.contains("including passes"),
+        "{reply}"
+    );
+    deliver(
+        address,
+        "workflow_run",
+        finished(101, 781, "success"),
+        "first",
+    )
+    .await;
+    wait_for_check(&audit, "waiting", 1).await;
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 2);
+    let mut directory = fixture.shutdown().await;
+    let mut rows = stored(directory.path());
+    rows[0]["kind"]["check"]["look"]["again"]["atMs"] = json!(0);
+    for (prior, deny_delivery) in [(0, true), (2, false)] {
+        let mut settings = Settings::new(rows.clone());
+        if deny_delivery {
+            settings.deliver = "!(context has event)";
+        } else {
+            settings.policy = r#"@id("stop-checks")
+forbid(principal, action == Dekopon::Action::"gateway-actions.check-watch", resource);"#;
+        }
+        let address = settings.address;
+        let fixture = boot_subscriptions(
+            &chat,
+            directory,
+            vec![final_answer("Unexpected.")],
+            settings,
+            Timing::default(),
+        )
+        .await;
+        wait_for_check(&audit, "denied", prior + 1).await;
+        deliver(
+            address,
+            "workflow_run",
+            finished(102, 781, "success"),
+            "next",
+        )
+        .await;
+        wait_for_check(&audit, "denied", prior + 2).await;
+        let requests = Arc::clone(&fixture.model_requests);
+        directory = fixture.shutdown().await;
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        let row = &stored(directory.path())[0];
+        assert!(row.get("pending").is_none());
+        assert_eq!(row["kind"]["check"]["current"], json!([]));
+        assert_eq!(row["kind"]["check"]["queued"], json!([]));
+    }
+    let checks = audit.capture.events_where(
+        "dekopon_broker",
+        &[
+            ("capability.id", "cli-probe.upper"),
+            ("decision.point", "invocation"),
+            ("turn.started_by", "probe"),
+        ],
+    );
+    assert_eq!(
+        checks
+            .iter()
+            .map(|event| event.field("principal"))
+            .collect::<Vec<_>>(),
+        [Some("alice"), Some("team")],
+        "only registration and the first event"
+    );
+}

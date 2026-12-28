@@ -29,7 +29,7 @@ use crate::{
     config::WakeBounds,
     gateway::stop,
     jobs::FinishedJob,
-    pr_subscription::{Ending, PullRequestReport, Subscription, Words},
+    pr_subscription::{Batch, Ending, PullRequestReport, Subscription, Words},
     store::{
         AnchorRow, CameDue, Change, CheckOutput, CheckState, ConversationKey, Durability,
         DurableStore, JobPhase, JobRow, Owed, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed,
@@ -267,12 +267,22 @@ impl Wake {
         subscription.told_all();
     }
 
+    fn offer_due(&mut self, now: SystemTime) -> bool {
+        if let Some(pending) = &mut self.pending
+            && pending.offer.due(now)
+        {
+            pending.offer = Offer::InFlight;
+            return true;
+        }
+        false
+    }
+
     fn settled(&mut self, now: SystemTime) -> bool {
         self.pending = None;
         match &mut self.kind {
             WakeKind::Subscription(subscription) => {
                 subscription.settle_told();
-                subscription.end().is_none() || subscription.has_news()
+                !subscription.finished()
             }
             WakeKind::Repeat(repeat) => {
                 self.next_at = repeat.next_after(self.next_at, now);
@@ -344,9 +354,7 @@ impl Wake {
     fn durable(&self) -> bool {
         match self.subscription() {
             Some(subscription) => {
-                subscription.end().is_none()
-                    || subscription.has_news()
-                    || !self.pending.as_ref().is_some_and(Pending::consumed)
+                !subscription.finished() || !self.pending.as_ref().is_some_and(Pending::consumed)
             }
             None => self.anchor.durability == Durability::Durable,
         }
@@ -369,17 +377,28 @@ impl Wake {
         }
     }
 
-    fn due_at(&self) -> SystemTime {
-        self.retry_at.unwrap_or(self.next_at)
+    fn due_at(&self) -> Option<SystemTime> {
+        let Some(subscription) = self.subscription() else {
+            return Some(self.retry_at.unwrap_or(self.next_at));
+        };
+        let check = subscription
+            .check_at()
+            .map(|due| self.retry_at.unwrap_or(due));
+        if subscription.end().is_some() {
+            check
+        } else {
+            Some(check.map_or(self.next_at, |due| due.min(self.next_at)))
+        }
     }
 
     fn summary(&self, now: SystemTime) -> WakeSummary {
+        let due_at = self.retry_at.unwrap_or(self.next_at);
         let until = |at: SystemTime| at.duration_since(now).unwrap_or_default();
         WakeSummary {
             id: self.id,
             note: self.note.clone(),
-            due_at: self.due_at(),
-            due_in: until(self.due_at()),
+            due_at,
+            due_in: until(due_at),
             watch: match &self.kind {
                 WakeKind::Once | WakeKind::Subscription(_) => None,
                 WakeKind::Repeat(repeat) => Some(WatchSummary::Repeat {
@@ -858,6 +877,7 @@ pub(crate) struct Tick {
     id: WakeId,
     anchor: Anchor,
     probe: Probe,
+    pub(super) batch: Option<Box<Batch>>,
     due: SystemTime,
 }
 
@@ -873,6 +893,7 @@ impl Tick {
         Self {
             id,
             anchor,
+            batch: None,
             probe: Probe::scripted_for_test("echo"),
             due: UNIX_EPOCH,
         }
@@ -894,12 +915,52 @@ impl Tick {
         self.due
     }
 
+    pub(super) fn resolve_check(
+        self,
+        store: &WakeStore,
+        verdict: Option<Verdict>,
+        now: SystemTime,
+    ) -> Result<Resolved, StoreFailed> {
+        let outcome = match verdict {
+            None => "denied",
+            Some(Verdict::Wait { .. }) => "waiting",
+            Some(Verdict::Fire { .. }) => "ready",
+            Some(Verdict::Failed { .. }) => "failed",
+        };
+        let fired = store.mutate(Wake::settled_as, |wakes| {
+            let index = wakes.iter().position(|wake| wake.id == self.id)?;
+            let wake = &mut wakes[index];
+            wake.expire_subscription(now);
+            let WakeKind::Subscription(subscription) = &mut wake.kind else {
+                return None;
+            };
+            subscription.finish_check(self.batch.as_deref()?, verdict, now);
+            if subscription.finished() && wake.pending.is_none() {
+                wakes.remove(index);
+                return None;
+            }
+            wake.tell_news(now);
+            Some(wake.offer_due(now))
+        })?;
+        tracing::info!(event = "gateway_subscription_checked", wake.id = %self.id, outcome, "gateway.subscription.checked");
+        Ok(match fired {
+            None => Resolved::Gone,
+            Some(false) => Resolved::Rearmed,
+            Some(true) => store.delivery(self.id).map_or(Resolved::Gone, |delivery| {
+                Resolved::Fired(Box::new(delivery))
+            }),
+        })
+    }
+
     pub(crate) fn resolve(
         self,
         store: &WakeStore,
         verdict: Verdict,
         now: SystemTime,
     ) -> Result<Resolved, StoreFailed> {
+        if self.batch.is_some() {
+            return self.resolve_check(store, Some(verdict), now);
+        }
         let digest = self.probe.purpose == WatchPurpose::Digest;
         let fired = store.mutate(
             |_| WakeOperation::Expired,
@@ -1449,13 +1510,14 @@ impl WakeStore {
                     links,
                     conclusions,
                     branches,
+                    script,
                     note,
                     ..
                 } = request;
                 if let Some(wake) = wakes.iter_mut().find(|wake| Some(wake.id) == found) {
                     if let WakeKind::Subscription(subscription) = &mut wake.kind {
-                        subscription.conclusions = conclusions;
-                        subscription.branches = branches;
+                        subscription.renew(conclusions, branches, script);
+                        wake.retry_at = None;
                     }
                     let previous_note = std::mem::replace(&mut wake.note, note);
                     wake.next_at = now + expiry;
@@ -1473,13 +1535,14 @@ impl WakeStore {
                         previous_note,
                     });
                 }
+                let subscription = Subscription::new(links, conclusions, branches, script);
                 let wake = Wake {
                     id: next_id.take(),
                     anchor,
                     note,
                     next_at: now + expiry,
                     retry_at: None,
-                    kind: WakeKind::Subscription(Subscription::new(links, conclusions, branches)),
+                    kind: WakeKind::Subscription(subscription),
                     run_as,
                     pending: None,
                 };
@@ -1518,7 +1581,7 @@ impl WakeStore {
             .filter_map(|wake| {
                 let subscription = wake.subscription()?;
                 (wake.follows_on(now).is_some()
-                    || subscription.has_news()
+                    || subscription.has_waiting()
                     || wake
                         .pending
                         .as_ref()
@@ -1884,7 +1947,7 @@ impl WakeStore {
         let wakes = state.wakes.iter().filter_map(|wake| match &wake.pending {
             Some(pending) => pending.offer.at(),
             None if wake.subscription().is_some_and(Subscription::has_news) => Some(UNIX_EPOCH),
-            None => Some(wake.due_at()),
+            None => wake.due_at(),
         });
         let jobs = state.jobs.iter().filter_map(EndedJob::next_at);
         wakes.chain(jobs).min()
@@ -1912,26 +1975,37 @@ impl WakeStore {
                     {
                         wake.tell_news(now);
                     }
-                    if let Some(pending) = &mut wake.pending {
-                        if pending.offer.due(now) {
-                            pending.offer = Offer::InFlight;
+                    if wake.pending.is_some() {
+                        if wake.offer_due(now) {
                             fired.push(wake.id);
                         }
                         return true;
                     }
-                    if wake.due_at() > now {
+                    if wake.due_at().is_none_or(|due| due > now) {
                         return true;
                     }
                     wake.retry_at = None;
                     let due = wake.next_at;
-                    match &wake.kind {
-                        WakeKind::Subscription(_) => true,
+                    match &mut wake.kind {
+                        WakeKind::Subscription(subscription) => {
+                            if let Some((script, batch)) = subscription.take_check() {
+                                ticks.push(Tick {
+                                    id: wake.id,
+                                    anchor: wake.anchor.clone(),
+                                    probe: Probe::for_events(script),
+                                    batch: Some(batch),
+                                    due: now,
+                                });
+                            }
+                            true
+                        }
                         WakeKind::Repeat(repeat) => {
                             wake.next_at = repeat.next_after(wake.next_at, now);
                             if let Some(check) = &repeat.check {
                                 ticks.push(Tick {
                                     id: wake.id,
                                     anchor: wake.anchor.clone(),
+                                    batch: None,
                                     probe: Probe {
                                         script: check.script.clone(),
                                         prev: check.prev.clone(),
@@ -1961,6 +2035,7 @@ impl WakeStore {
                             ticks.push(Tick {
                                 id: wake.id,
                                 anchor: wake.anchor.clone(),
+                                batch: None,
                                 probe: probe.clone(),
                                 due,
                             });
@@ -2003,17 +2078,21 @@ impl WakeStore {
         self.mutate(
             |_| WakeOperation::Expired,
             |wakes| {
-                if let Some(wake) = wakes
-                    .iter_mut()
-                    .find(|wake| wake.id == id && wake.pending.is_none())
-                {
-                    match &wake.kind {
+                if let Some(wake) = wakes.iter_mut().find(|wake| wake.id == id) {
+                    match &mut wake.kind {
+                        WakeKind::Subscription(subscription) => {
+                            if subscription.release_check() {
+                                wake.retry_at = Some(at);
+                            }
+                        }
+                        WakeKind::Repeat(_) | WakeKind::Once | WakeKind::Watch { .. }
+                            if wake.pending.is_some() => {}
                         // The skipped time stays stored, because later ones count from it.
                         WakeKind::Repeat(repeat) => {
                             wake.next_at -= repeat.every();
                             wake.retry_at = Some(at);
                         }
-                        WakeKind::Once | WakeKind::Subscription(_) | WakeKind::Watch { .. } => {
+                        WakeKind::Once | WakeKind::Watch { .. } => {
                             wake.next_at = at;
                         }
                     }

@@ -54,8 +54,8 @@ block of such lines.
    Review and merge its edits, then dispatch **Cut release** on the merge with `v<version>` and
    `dekopon-chart-<version>`, dry run first.
 
-If crate publication stops, dispatch **Release** with the tag and `publish_to_crates`. It skips
-published versions.
+Release tags don't publish crates for now. To publish one, dispatch **Release** with the tag and
+`publish_to_crates`. It skips published versions.
 
 Each public crate needs a crates.io trusted publisher: `dekopon-agents/dekopon`, `release.yml`,
 environment `crates-io`. A new crate name cannot trust-publish its first version: publish once with

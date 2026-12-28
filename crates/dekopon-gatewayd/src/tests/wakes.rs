@@ -136,7 +136,7 @@ fn runner_with_wakes(
     Arc::new(runner)
 }
 
-fn probe_tree() -> dekopon_process::TreeContext {
+pub(super) fn probe_tree() -> dekopon_process::TreeContext {
     dekopon_test_support::supply_worker();
     let limits = dekopon_process::Limits::default();
     dekopon_process::TreeContext::new(
@@ -3054,4 +3054,127 @@ async fn a_scheduled_turn_cannot_start_another_repeat_or_follow() {
         "{result}"
     );
     assert!(stored_wakes(&store).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_event_recipe_waits_for_pending_checks_before_naming_failures() {
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    let help = tokio::task::block_in_place(|| shell.run("wake --help", &NoProviders));
+    let script = help
+        .output
+        .lines()
+        .find(|line| line.starts_with("    wake on ") && line.contains("--script '"))
+        .unwrap()
+        .split_once("--script '")
+        .unwrap()
+        .1
+        .split_once('\'')
+        .unwrap()
+        .0;
+    let pending = r#"[{"name":"lint","bucket":"fail"},{"name":"tests","bucket":"pending"},{"name":"build","bucket":"pending"}]"#;
+    let done = r#"[{"name":"lint","bucket":"fail"},{"name":"tests","bucket":"pass"},{"name":"build","bucket":"pass"}]"#;
+    let listing = || ResponseEnvelope::capabilities(vec![], vec!["gh".to_owned()], BTreeMap::new());
+    let mut replies = Vec::new();
+    for checks in [
+        pending,
+        pending,
+        pending,
+        pending,
+        done,
+        done,
+        done,
+        r#"[{"name":"lint","bucket":"pass"}]"#,
+    ] {
+        replies.extend([
+            listing(),
+            rendered(checks, "", u8::from(checks.contains("fail"))),
+        ]);
+        if checks != pending {
+            replies.push(listing());
+        }
+    }
+    let (broker, mut observed) = host_stub_broker(directory.path(), replies).await;
+    let models = ModelScript::new((0..4).map(|_| answer("Checked.")));
+    let runner = runner_with_wakes(broker, Arc::clone(&models), &store);
+    let mut watch = subscriptions::request(
+        subscriptions::subscription_target("acme/widget", 17),
+        "report".into(),
+    );
+    watch.script = Some(script.into());
+    let now = SystemTime::now();
+    store
+        .subscribe(anchor(), watch, now, subscriptions::FOLLOWED)
+        .unwrap();
+    for id in 1..=6 {
+        let mut event = subscriptions::finished(id, 1);
+        let crate::pr_subscription::News::RunFinished(run) = &mut event.news else {
+            panic!("a run")
+        };
+        run.conclusion = dekopon_core::github::GithubWord::new("success").unwrap();
+        store.hear(&event, now).unwrap();
+        if id < 3 {
+            for _ in 0..2 {
+                assert!(run_next_tick(&runner).await.is_none());
+            }
+            assert_eq!(models.requests(), 0);
+            let row = &stored_wakes(&store)[0]["kind"];
+            assert_eq!(
+                row["heard"][usize::try_from(id - 1).unwrap()],
+                json!({"id":id,"attempt":1})
+            );
+            assert!(!row.to_string().contains("ci.yml"), "{row}");
+            assert!(row.get("news").is_none());
+            continue;
+        }
+        let delivery = run_next_tick(&runner).await.expect("completed checks");
+        let inbound = delivery.fired.into_inbound();
+        let reply = if id == 6 {
+            "all passed"
+        } else {
+            "failed: lint"
+        };
+        assert!(inbound.text.contains(reply), "{}", inbound.text);
+        assert!(inbound.text.contains(&format!("#{id} finished: success")));
+        assert_eq!(inbound.text.matches(" finished:").count(), 1);
+        crate::session::run_session_resolving(
+            Arc::clone(&runner),
+            journal_route(),
+            inbound,
+            Arc::new(RecordingDriver::default()),
+            (String::new(), None, Some(delivery.ticket)),
+            |_, queued| Some((queued.clone(), String::new())),
+        )
+        .await;
+        assert_eq!(models.requests(), usize::try_from(id - 2).unwrap());
+        assert!(
+            models
+                .prompt(models.requests() - 1)
+                .last()
+                .unwrap()
+                .1
+                .contains(reply)
+        );
+    }
+    assert_eq!(
+        triggers(&mut observed),
+        [
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Wake,
+            Trigger::Probe,
+            Trigger::Wake,
+            Trigger::Probe,
+            Trigger::Wake,
+            Trigger::Probe,
+            Trigger::Wake
+        ]
+    );
 }

@@ -1803,10 +1803,8 @@ fn smaller_markdown_budget(
     budget
 }
 
-// The most characters of `text` whose markdown, once its bare list markers are escaped, still
-// fits a block.
 fn escaped_budget(text: &str) -> Option<usize> {
-    let escapes = list_marker_escapes(text);
+    let escapes = marker_escapes(text);
     text.chars()
         .nth(MARKDOWN_MAX_CHARS - escapes.len().min(MARKDOWN_MAX_CHARS))?;
     let mut pending = escapes.iter().peekable();
@@ -3709,13 +3707,13 @@ fn is_footer_line(line: &str) -> bool {
 }
 
 fn markdown_block(text: &str) -> Value {
-    json!({ "type": "markdown", "text": escape_bare_list_markers(text) })
+    json!({ "type": "markdown", "text": escape_bare_markers(text) })
 }
 
-fn escape_bare_list_markers(text: &str) -> String {
+fn escape_bare_markers(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     let mut from = 0;
-    for at in list_marker_escapes(text) {
+    for at in marker_escapes(text) {
         escaped.push_str(&text[from..at]);
         escaped.push('\\');
         from = at;
@@ -3724,8 +3722,7 @@ fn escape_bare_list_markers(text: &str) -> String {
     escaped
 }
 
-// Where a backslash goes before the `.` or `)` of each bare list marker outside fenced code.
-fn list_marker_escapes(text: &str) -> Vec<usize> {
+fn marker_escapes(text: &str) -> Vec<usize> {
     let mut escapes = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     let mut offset = 0;
@@ -3746,9 +3743,9 @@ fn list_marker_escapes(text: &str) -> Vec<usize> {
         } else if indent <= 3 && run.is_some() {
             fence = run;
         } else if indent <= 3
-            && let Some(digits) = bare_list_marker(body)
+            && let Some(marker) = bare_marker(body)
         {
-            escapes.push(start + indent + digits);
+            escapes.push(start + indent + marker);
         }
     }
     escapes
@@ -3760,10 +3757,16 @@ fn fence_run(line: &str) -> Option<(char, usize)> {
     (count >= 3).then_some((mark, count))
 }
 
-fn bare_list_marker(line: &str) -> Option<usize> {
+fn bare_marker(line: &str) -> Option<usize> {
+    let line = line.trim_end();
+    if matches!(
+        line,
+        "#" | "##" | "###" | "####" | "#####" | "######" | "-" | "+" | "*" | ">"
+    ) {
+        return Some(0);
+    }
     let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-    let rest = line[digits..].strip_prefix(['.', ')'])?;
-    ((1..=9).contains(&digits) && rest.trim().is_empty()).then_some(digits)
+    ((1..=9).contains(&digits) && matches!(&line[digits..], "." | ")")).then_some(digits)
 }
 
 struct Tracked<T> {
@@ -10851,19 +10854,37 @@ mod owned_thread_tests {
 
 #[cfg(test)]
 mod markdown_tests {
-    use super::{escape_bare_list_markers, markdown_block};
+    use super::{escape_bare_markers, markdown_block};
+
+    #[test]
+    fn bare_markdown_markers_are_escaped_only_outside_code() {
+        for mark in [
+            "#", "##", "###", "####", "#####", "######", "-", "+", "*", ">",
+        ] {
+            assert_eq!(markdown_block(mark)["text"], format!("\\{mark}"));
+            let reply = format!("Before\n{mark}\nAfter");
+            assert_eq!(
+                markdown_block(&reply)["text"],
+                format!("Before\n\\{mark}\nAfter")
+            );
+            let code = format!("```\n{mark}\n```\n~~~\n{mark}\n~~~");
+            assert_eq!(markdown_block(&code)["text"], code);
+        }
+        let markdown = "# Title\n- item\n> quote\n---\n#######";
+        assert_eq!(markdown_block(markdown)["text"], markdown);
+    }
 
     #[test]
     fn a_bare_ordered_list_marker_is_escaped_so_slack_renders_the_number() {
-        assert_eq!(escape_bare_list_markers("391."), r"391\.");
-        assert_eq!(escape_bare_list_markers("391)"), r"391\)");
+        assert_eq!(escape_bare_markers("391."), r"391\.");
+        assert_eq!(escape_bare_markers("391)"), r"391\)");
         assert_eq!(markdown_block("391.")["text"], r"391\.");
     }
 
     #[test]
     fn only_the_bare_marker_line_of_a_longer_message_is_escaped() {
         assert_eq!(
-            escape_bare_list_markers("The answer is\n\n  42.  \n\nDone."),
+            escape_bare_markers("The answer is\n\n  42.  \n\nDone."),
             "The answer is\n\n  42\\.  \n\nDone."
         );
     }
@@ -10871,13 +10892,13 @@ mod markdown_tests {
     #[test]
     fn a_list_item_with_content_is_left_as_a_list() {
         let list = "1. foo\n2) bar";
-        assert_eq!(escape_bare_list_markers(list), list);
+        assert_eq!(escape_bare_markers(list), list);
     }
 
     #[test]
     fn a_bare_marker_inside_a_fenced_block_is_left_alone_until_the_fence_closes() {
         assert_eq!(
-            escape_bare_list_markers("```\n7.\n```\n~~~~\n8)\n~~~\n~~~~\n9."),
+            escape_bare_markers("```\n7.\n```\n~~~~\n8)\n~~~\n~~~~\n9."),
             "```\n7.\n```\n~~~~\n8)\n~~~\n~~~~\n9\\."
         );
     }
