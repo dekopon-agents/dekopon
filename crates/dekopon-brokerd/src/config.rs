@@ -118,13 +118,13 @@ pub struct HttpConfig {
     #[serde(rename = "extraCABundles")]
     pub extra_ca_bundles: Vec<PathBuf>,
     #[serde(rename = "hostCABundles", deserialize_with = "host_ca_paths")]
-    pub host_ca_bundles: BTreeMap<String, PathBuf>,
+    pub host_ca_bundles: Vec<(String, PathBuf)>,
     pub non_public_https: Vec<String>,
 }
 
 fn host_ca_paths<'de, D: serde::Deserializer<'de>>(
     input: D,
-) -> Result<BTreeMap<String, PathBuf>, D::Error> {
+) -> Result<Vec<(String, PathBuf)>, D::Error> {
     let entries = serde_yaml::Mapping::deserialize(input)?;
     if entries.is_empty() {
         return Err(serde::de::Error::custom(
@@ -1775,6 +1775,8 @@ pub enum CaProblem {
     },
     #[error("http.hostCABundles repeats {authority}")]
     Duplicate { authority: String },
+    #[error("http.{setting} entry #{entry}: use an absolute path")]
+    Relative { setting: &'static str, entry: usize },
     #[error("http.{setting} file {path}: {source}")]
     File {
         setting: &'static str,
@@ -1785,8 +1787,6 @@ pub enum CaProblem {
 
 #[derive(Debug, Error)]
 pub enum CaFileError {
-    #[error("use an absolute path")]
-    Relative,
     #[error("use a regular PEM file of 1 to 65536 bytes")]
     InvalidFile,
     #[error("no certificates in PEM file")]
@@ -1799,12 +1799,29 @@ pub enum CaFileError {
     Certificate(#[from] rustls::Error),
 }
 
+async fn load_ca_bundle(
+    setting: &'static str,
+    index: usize,
+    path: &Path,
+) -> Result<Vec<u8>, CaProblem> {
+    if !path.is_absolute() {
+        return Err(CaProblem::Relative {
+            setting,
+            entry: index + 1,
+        });
+    }
+    read_ca_bundle(path)
+        .await
+        .map_err(|source| CaProblem::File {
+            setting,
+            path: path.to_owned(),
+            source,
+        })
+}
+
 async fn read_ca_bundle(path: &Path) -> Result<Vec<u8>, CaFileError> {
     use tokio::io::AsyncReadExt as _;
     const MAX_BYTES: u64 = 65_536;
-    if !path.is_absolute() {
-        return Err(CaFileError::Relative);
-    }
     let metadata = tokio::fs::metadata(path).await?;
     if !metadata.is_file() || !(1..=MAX_BYTES).contains(&metadata.len()) {
         return Err(CaFileError::InvalidFile);
@@ -1848,17 +1865,13 @@ impl HttpConfig {
         }
         let mut global = Vec::new();
         let mut hosts = BTreeMap::new();
-        for path in self.extra_ca_bundles.iter().take(MAX_FILES) {
+        for (index, path) in self.extra_ca_bundles.iter().take(MAX_FILES).enumerate() {
             if path.is_absolute() && matches!(mode, LoadMode::Check | LoadMode::Diff) {
                 continue;
             }
-            match read_ca_bundle(path).await {
+            match load_ca_bundle("extraCABundles", index, path).await {
                 Ok(pem) => global.push(pem),
-                Err(source) => problems.push(CaProblem::File {
-                    setting: "extraCABundles",
-                    path: path.clone(),
-                    source,
-                }),
+                Err(problem) => problems.push(problem),
             }
         }
         let mut seen = BTreeSet::new();
@@ -1877,13 +1890,9 @@ impl HttpConfig {
                     None
                 }
             };
-            match read_ca_bundle(path).await {
+            match load_ca_bundle("hostCABundles", index, path).await {
                 Ok(pem) => hosts.extend(authority.map(|host| (host, pem))),
-                Err(source) => problems.push(CaProblem::File {
-                    setting: "hostCABundles",
-                    path: path.clone(),
-                    source,
-                }),
+                Err(problem) => problems.push(problem),
             }
         }
         if problems.is_empty() {

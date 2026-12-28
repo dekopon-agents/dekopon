@@ -632,6 +632,49 @@ fn host_ca_bundles_require_a_nonempty_mapping_of_distinct_hosts_to_paths() {
 }
 
 #[tokio::test]
+async fn rejected_ca_paths_are_identified_without_echoing_their_values() {
+    use config::LoadMode;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("broker.yaml");
+    let ca = root.path().join("ca.pem");
+    write_owner_only(&root.path().join("cli-probe.wasm"), b"fixture");
+    write_owner_only(&ca, crate::test_tls::TestTls::new().ca_pem.as_bytes());
+    let document = provider_config(current_uid(), json!(["cli-probe.wasm"]));
+    let config = format!(
+        "{}\nhttp:
+  extraCABundles: [{ca}, relative-sentinel.pem]
+  hostCABundles:
+    other.example: https://files.example/ca?signature=url-sentinel
+    api.example: {ca}
+",
+        serde_yaml::to_string(&document).unwrap(),
+        ca = ca.display(),
+    );
+    write_owner_only(&path, config.as_bytes());
+    for mode in [
+        LoadMode::Check,
+        LoadMode::Diff,
+        LoadMode::Boot,
+        LoadMode::Reload {
+            locked_providers: None,
+            provider_lock: None,
+        },
+    ] {
+        let error = config::load_in(&path, current_uid(), mode)
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:?}").contains("sentinel"));
+        let expected = "http.extraCABundles entry #2: use an absolute path; http.hostCABundles entry #1: use an absolute path";
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(
+            super::reload_entries(&super::BrokerdError::Config(error)),
+            [format!("broker configuration is invalid: {expected}")]
+        );
+    }
+}
+
+#[tokio::test]
 async fn host_ca_problems_are_named_together_at_check_and_boot() {
     use config::{CaFileError, CaProblem, ConfigError};
 
@@ -661,7 +704,7 @@ async fn host_ca_problems_are_named_together_at_check_and_boot() {
         assert!(
             matches!(problems.as_slice(), [
             CaProblem::Authority { .. },
-            CaProblem::File { source: CaFileError::Relative, .. },
+            CaProblem::Relative { setting: "hostCABundles", entry: 1 },
             CaProblem::File { path: first, source: CaFileError::Read(error), .. },
             CaProblem::Duplicate { authority },
             CaProblem::File { path: second, source: CaFileError::Certificate(_), .. },
