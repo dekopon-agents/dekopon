@@ -6014,18 +6014,26 @@ mod driver_tests {
             ),
             (200, json!({ "ok": true }), "response"),
         ] {
+            let share = Arc::new(tokio::sync::Notify::new());
+            let received = Arc::clone(&share);
             let mock = spawn_files_mock(move |path, _| {
-                (path == "/api/files.completeUploadExternal").then(|| (status, response.clone()))
+                (path == SHARE).then(|| {
+                    received.notify_one();
+                    (status, response.clone())
+                })
             });
-            let mut transport = transport(&mock.base, SlackExperience::Classic);
-            if status == 1 {
-                Arc::get_mut(&mut transport.replier)
-                    .expect("nothing else holds the driver yet")
-                    .http = credential_client(Duration::from_secs(1)).build().unwrap();
-            }
+            let transport = transport(&mock.base, SlackExperience::Classic);
             let (mut policy, _sink) =
                 ProgressPolicy::start(reaction_progress_inputs(&transport, INBOUND_TS));
-            let delivery = policy.terminal(Terminal::Answered(two_kittens())).await;
+            let (delivery, ()) =
+                tokio::join!(policy.terminal(Terminal::Answered(two_kittens())), async {
+                    if status == 1 {
+                        tokio::time::timeout(SLACK_REQUEST_TIMEOUT, share.notified())
+                            .await
+                            .expect("the mock received the share");
+                        crate::tests::step_clock(SLACK_REQUEST_TIMEOUT).await;
+                    }
+                });
             let Delivery::Undelivered {
                 confirmed: 0,
                 answer,
