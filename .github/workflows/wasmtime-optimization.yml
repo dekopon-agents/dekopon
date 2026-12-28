@@ -41,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        subset: ${{ fromJSON(github.event_name == 'pull_request' && '["host","broker","daemon"]' || '["all"]') }}
+        subset: ${{ fromJSON(github.event_name == 'pull_request' && '["host","broker","daemon","integration"]' || '["all"]') }}
         os: ${{ fromJSON(inputs.runners || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
     steps:
       - name: Check out source
@@ -73,11 +73,17 @@ jobs:
           case "$SUBSET" in
             host) set -- -p dekopon-broker-host ;;
             broker) set -- -p dekopon-broker ;;
-            daemon) set -- -p dekopon-brokerd ;;
+            daemon)
+              set -- -p dekopon-brokerd --lib --bins --test audit_trace --test failure_logging --test gh_help --test log_export --test panic_payload_never_logged
+              ;;
+            integration) set -- -p dekopon-brokerd --test integration ;;
             all) set -- -p dekopon-broker-host -p dekopon-broker -p dekopon-brokerd ;;
             *) exit 1 ;;
           esac
           cargo --config .cargo/wasmtime-optimization.toml test --locked "$@" --all-features
+          if [[ "$SUBSET" == daemon ]]; then
+            cargo --config .cargo/wasmtime-optimization.toml test --locked -p dekopon-brokerd --all-features --doc
+          fi
       - name: Build optimized release CLIs
         if: github.event_name != 'pull_request'
         run: cargo --config .cargo/wasmtime-optimization.toml build --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console
