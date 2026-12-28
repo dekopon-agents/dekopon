@@ -3662,6 +3662,8 @@ pub enum SourceError {
     File(FileHygieneError),
     #[error("source I/O failed")]
     Io,
+    #[error("source record lock timed out")]
+    RecordBusy,
     #[error("source request timed out")]
     Timeout,
     #[error("source transport failed")]
@@ -3787,6 +3789,7 @@ impl SourceError {
             | Self::Insecure
             | Self::File(_)
             | Self::Io
+            | Self::RecordBusy
             | Self::ReauthorizationRequired
             | Self::Missing
             | Self::Integrity
@@ -3801,7 +3804,7 @@ impl SourceError {
 
     pub(crate) const fn retry_seed(&self) -> bool {
         match self {
-            Self::Timeout | Self::Transport | Self::TemporarilyRejected => true,
+            Self::RecordBusy | Self::Timeout | Self::Transport | Self::TemporarilyRejected => true,
             Self::Config
             | Self::Insecure
             | Self::File(_)
@@ -3824,7 +3827,7 @@ impl SourceError {
             Self::Config => "configuration",
             Self::Insecure => "insecure-file",
             Self::File(error) => file_category(error),
-            Self::Io => "io",
+            Self::Io | Self::RecordBusy => "io",
             Self::Timeout => "timeout",
             Self::Transport => "transport",
             Self::Rejected | Self::TemporarilyRejected => "rejected",
