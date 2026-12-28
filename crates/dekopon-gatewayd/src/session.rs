@@ -2640,6 +2640,17 @@ impl PendingNotice {
         }
     }
 
+    fn is_delivery(&self) -> bool {
+        match self.notice {
+            PreviousTurn::Refused { .. }
+            | PreviousTurn::Unconfirmed { .. }
+            | PreviousTurn::UndeliveredFiles(_) => true,
+            PreviousTurn::TimedOut
+            | PreviousTurn::Stopped { .. }
+            | PreviousTurn::StoppedPartway { .. } => false,
+        }
+    }
+
     // The conversation's key outlives a change of speaker or grants, so the question's words go only
     // to a turn that shares the history they were asked in.
     fn told_to(&self, access: &AssetAccess) -> PreviousTurn {
@@ -5009,10 +5020,13 @@ async fn session_turn(
         previous_stops
             .extend(recalled_notice.map(|notice| (key.clone(), PendingNotice::of(notice))));
     }
+    let render_notice =
+        |notice: &PendingNotice| companion(Opening::Previous(notice.told_to(&asset_access)));
+    let join = |notices, notice| format!("{notices}\n{notice}");
     let stop_notice = previous_stops
         .iter()
-        .filter_map(|(_, notice)| companion(Opening::Previous(notice.told_to(&asset_access))))
-        .reduce(|notices, notice| format!("{notices}\n{notice}"));
+        .filter_map(|(_, notice)| render_notice(notice))
+        .reduce(join);
     // A turn stopped before its first request leaves the stopped jobs for the next one to tell.
     let mut stopped_jobs = (!cancellation.signal().is_cancelled())
         .then(|| {
@@ -5052,33 +5066,69 @@ async fn session_turn(
     let inbound = job.map_or(inbound, |job| {
         &inbound[..inbound.floor_char_boundary(job.metadata)]
     });
-    let text = PromptFrame {
-        inventory: Some(&inventory),
-        participant: participant.as_ref(),
-        delivery: delivery_notice.as_deref(),
-        stop: stop_notice.as_deref(),
-    }
-    .inventory(
-        inbound,
-        &registered,
-        native_inputs,
-        text_reader,
-        if is_follow {
-            InventoryPath::Follow
-        } else {
-            InventoryPath::Turn
-        },
+    let render_request = |inventory, delivery: Option<&str>, stop: Option<&str>| {
+        let text = PromptFrame {
+            inventory,
+            participant: participant.as_ref(),
+            delivery,
+            stop,
+        }
+        .inventory(
+            inbound,
+            &registered,
+            native_inputs,
+            text_reader,
+            if is_follow {
+                InventoryPath::Follow
+            } else {
+                InventoryPath::Turn
+            },
+        );
+        participants::with_handle(text, asker_handle)
+    };
+    let mut text = render_request(
+        Some(&inventory),
+        delivery_notice.as_deref(),
+        stop_notice.as_deref(),
     );
-    let mut text = participants::with_handle(text, asker_handle);
+    let as_sent = (!shared_room || registered.inventory.is_empty())
+        && journaled
+        && room_message
+            .as_ref()
+            .is_none_or(|(_, authored)| message.text == *authored);
+    // A refused opening replays the request, but its unseen delivery notices belong to the next opening.
+    let mut without_delivery = if as_sent
+        && (delivery_notice.is_some()
+            || previous_stops
+                .iter()
+                .any(|(_, notice)| notice.is_delivery()))
+    {
+        let stop = previous_stops
+            .iter()
+            .filter(|(_, notice)| !notice.is_delivery())
+            .filter_map(|(_, notice)| render_notice(notice))
+            .reduce(join);
+        Some(render_request(None, None, stop.as_deref()))
+    } else {
+        None
+    };
     // The file list and speaker can cut more of the output than the notice did; a room replays that cut.
     let shown_notice = job.map(|job| {
         let metadata = crate::jobs::fit_notice(&mut text, &job.result);
+        if let Some(clean) = &mut without_delivery {
+            crate::jobs::push_window(
+                clean,
+                &text[metadata..],
+                crate::transport::MAX_INBOUND_TEXT_BYTES,
+            );
+        }
         let mut shown = inbound.to_owned();
         let limit = crate::transport::MAX_INBOUND_TEXT_BYTES
             - attribution_header(participant.as_ref()).len();
         crate::jobs::push_window(&mut shown, &text[metadata..], limit);
         shown
     });
+    let request_end = text.len();
     text.push_str(facts);
     // Ahead of the person's words they would push the end of a long message past the inbound cut.
     if !job_notices.is_empty() {
@@ -5138,11 +5188,6 @@ async fn session_turn(
         text.push_str("\n\n");
         text.push_str(&notice);
     }
-    let as_sent = (!shared_room || registered.inventory.is_empty())
-        && journaled
-        && room_message
-            .as_ref()
-            .is_none_or(|(_, authored)| message.text == *authored);
     let (participant_drain, participant_requests) = participants::channel(
         mapped_participants && message.trigger_instructions.is_none(),
         &cancellation,
@@ -5163,6 +5208,14 @@ async fn session_turn(
         participants::with_handle(attributed_prompt(participant.as_ref(), &text), asker_handle)
     };
     let recorded = (!as_sent).then(|| record_request(&registered, delivery_notice.as_deref()));
+    let without_delivery = if let Some(mut clean) = without_delivery {
+        clean.push_str(&text[request_end..]);
+        Some(message.tracking.time_line(clean))
+    } else if !as_sent && !shared_room && delivery_notice.is_some() {
+        Some(record_request(&registered, None))
+    } else {
+        None
+    };
     let mut assets = SessionAssets::new(
         Arc::clone(&runner.assets),
         asset_access.clone(),
@@ -6436,9 +6489,8 @@ async fn session_turn(
             && let Some(mut captured) = captured
             && let Some(lease) = conversation_lease
         {
-            // A refused opening replays the request, but its unseen notices belong to the next opening.
-            let untold = refused.is_some() && steers.delivery_notice.is_some();
-            if untold && !shared_room {
+            let untold = without_delivery.filter(|_| refused.is_some());
+            if !shared_room && let Some(clean) = &untold {
                 use dekopon_agent::memory::{Item, Kept};
                 if let Some(Item::User(request) | Item::Steer(request)) = captured
                     .original
@@ -6447,7 +6499,7 @@ async fn session_turn(
                     .nth(preceding)
                 {
                     *request = Kept::new(
-                        &record_request(&registered, None),
+                        clean,
                         capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
                     );
                 }
@@ -6480,14 +6532,10 @@ async fn session_turn(
                 && runner.journal.is_some()
             {
                 let source = room_record.map(|(source, mut opening)| {
-                    if untold
-                        && as_sent
+                    if let Some(clean) = untold
                         && let Some(Some((_, prompt))) = opening.last_mut()
                     {
-                        *prompt = attributed_prompt(
-                            participant.as_ref(),
-                            shown_notice.as_deref().unwrap_or(&message.text),
-                        );
+                        *prompt = clean;
                     }
                     let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
                     previews.retain_authored(

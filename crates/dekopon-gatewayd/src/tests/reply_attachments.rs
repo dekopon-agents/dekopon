@@ -2492,6 +2492,7 @@ async fn an_attachment_queued_beside_ask_requires_a_regular_reply() {
 enum Between {
     Nothing,
     Restart,
+    RestartThenRefused,
     RefusedTurn,
     RefusedTwice,
 }
@@ -2547,10 +2548,11 @@ fn chat_losing(lost: Lost, sends: Arc<AtomicUsize>) -> String {
     endpoint
 }
 
+const DID_NOT: &str = "[gateway: a previous asset send did not complete: asset-1.pdf (chat-asset:1). Sent flags remain set; no automatic retry was made.]";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_restart() {
     const MAY: &str = "[gateway: a previous asset send may not have arrived: asset-1.pdf (chat-asset:1). The person may already have it; ask before making or sending it again.]";
-    const DID_NOT: &str = "[gateway: a previous asset send did not complete: asset-1.pdf (chat-asset:1). Sent flags remain set; no automatic retry was made.]";
     const WORDS: &str = "[gateway: Your previous answer may not have been delivered (request). The person may have seen it.]";
     for (lost, between, expected) in [
         (Lost::Share, Between::Nothing, &[MAY][..]),
@@ -2566,12 +2568,18 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
             &[MAY, WORDS],
         ),
         (Lost::ShareWithTheWords, Between::Restart, &[WORDS]),
+        (
+            Lost::ShareWithTheWords,
+            Between::RestartThenRefused,
+            &[WORDS],
+        ),
         (Lost::ShareAfterLongText, Between::Nothing, &[MAY]),
         (Lost::ShareAfterLongText, Between::Restart, &[MAY]),
         (Lost::AnswerEdit, Between::Nothing, &[DID_NOT, WORDS]),
         (Lost::AnswerEdit, Between::RefusedTurn, &[DID_NOT, WORDS]),
         (Lost::AnswerEdit, Between::RefusedTwice, &[DID_NOT, WORDS]),
         (Lost::AnswerEdit, Between::Restart, &[WORDS]),
+        (Lost::AnswerEdit, Between::RestartThenRefused, &[WORDS]),
         (Lost::PostShare, Between::Nothing, &[MAY]),
         (Lost::PostShare, Between::Restart, &[MAY]),
         (
@@ -2588,6 +2596,7 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
         (Lost::DiscordFile, Between::RefusedTurn, &[MAY, WORDS]),
         (Lost::DiscordFile, Between::RefusedTwice, &[MAY, WORDS]),
         (Lost::DiscordFile, Between::Restart, &[WORDS]),
+        (Lost::DiscordFile, Between::RestartThenRefused, &[WORDS]),
     ] {
         check_delivery_notices(lost, between, expected).await;
     }
@@ -2600,6 +2609,24 @@ fn delivery_notices(text: &str) -> Vec<&str> {
                 || line.starts_with("[gateway: Your previous answer")
         })
         .collect()
+}
+
+fn prompt_notices(prompt: &[(String, String)]) -> Vec<&str> {
+    prompt
+        .iter()
+        .flat_map(|(_, text)| delivery_notices(text))
+        .collect()
+}
+
+fn budget_refusal() -> dekopon_model_token_governor::Refusal {
+    dekopon_model_token_governor::Refusal {
+        agent: "reviewer".parse().unwrap(),
+        meter: dekopon_model_token_governor::MeterKind::Credit,
+        limit: dekopon_model_token_governor::Tokens(10),
+        remaining: 0,
+        requested: dekopon_model_token_governor::Tokens(11),
+        retry: dekopon_model_token_governor::Retry::Never,
+    }
 }
 
 async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str]) {
@@ -2619,19 +2646,12 @@ async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str])
     }
     let refusals = match between {
         Between::Nothing | Between::Restart => &[][..],
-        Between::RefusedTurn => &["refused"],
+        Between::RefusedTurn | Between::RestartThenRefused => &["refused"],
         Between::RefusedTwice => &["refused", "refused again"],
     };
     replies.extend((0..refusals.len() + 2).map(|_| plain_response(post_listing())));
     let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
-    let over_budget = dekopon_model_token_governor::Refusal {
-        agent: "reviewer".parse().unwrap(),
-        meter: dekopon_model_token_governor::MeterKind::Credit,
-        limit: dekopon_model_token_governor::Tokens(10),
-        remaining: 0,
-        requested: dekopon_model_token_governor::Tokens(11),
-        retry: dekopon_model_token_governor::Retry::Never,
-    };
+    let over_budget = budget_refusal();
     let mut turns = vec![
         Ok(script_call("probe upper --text create")),
         Ok(script_call(if posts {
@@ -2699,7 +2719,7 @@ async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str])
     };
     let runner = match between {
         Between::Nothing | Between::RefusedTurn | Between::RefusedTwice => first,
-        Between::Restart => {
+        Between::Restart | Between::RestartThenRefused => {
             drop(first);
             start(broker)
         }
@@ -2739,13 +2759,194 @@ async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str])
         expected,
         "{lost:?}, {between:?}"
     );
-    let told: Vec<_> = prompt
-        .iter()
-        .flat_map(|(_, text)| delivery_notices(text))
-        .collect();
-    assert_eq!(told, expected, "{lost:?}, {between:?}");
+    assert_eq!(prompt_notices(&prompt), expected, "{lost:?}, {between:?}");
     assert!(
         delivery_notices(&following.last().unwrap().1).is_empty(),
         "{lost:?}, {between:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_delayed_request_replays_with_the_same_time_sender_and_files() {
+    const SENT: &str = "[2023-11-14 22:13:21 UTC]";
+    let mut replays = Vec::new();
+    for expected in [&[][..], &[DID_NOT]] {
+        let directory = temporary();
+        let journal = temporary();
+        let listing = || plain_response(principal_listing("alice"));
+        let (broker, _observed) = stub_broker_assets(
+            directory.path(),
+            vec![
+                listing(),
+                plain_response(upper_proposal("create")),
+                asset_response(b"%PDF-1.7", "application/pdf"),
+                plain_response(upper_proposal("send")),
+                queued_response(1),
+                listing(),
+                listing(),
+            ],
+        )
+        .await;
+        let models = ModelScript::results([
+            Ok(script_call("probe upper --text create")),
+            Ok(script_call("probe upper --text send")),
+            Ok(answer("Here is the report.")),
+            Err(InferenceError::OverBudget(budget_refusal())),
+            Ok(answer("next")),
+        ]);
+        let start = || {
+            journaled_runner(
+                broker.clone(),
+                Arc::new(Arc::clone(&models)),
+                journal.path(),
+            )
+        };
+        let runner = start();
+        let route = journal_route();
+        let socket = spawn_socket_mock(
+            ["send", "delayed question", "next"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    events_envelope(
+                        text,
+                        direct_message("u9xyz", &format!("170000000{i}.000001"), text),
+                    )
+                })
+                .collect(),
+        );
+        let http = spawn_http_mock(slack_handler(vec![socket.url]));
+        let mut transport = slack(&http.base);
+        transport.connect().await.unwrap();
+        let api = if expected.is_empty() {
+            SlackStandIn::start(None)
+        } else {
+            SlackStandIn::with_completion(None, |_| json!({"ok":false, "error":"access_denied"}))
+        };
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            next_message(&mut transport).await,
+            slack(&api.mock.base).driver(),
+        )
+        .await;
+        let mut delayed = next_message(&mut transport).await;
+        delayed
+            .tracking
+            .missed_at(crate::transport::marks::Service::Slack, SystemTime::now());
+        delayed.assets.push(pending("notes.txt", "text/plain", 10));
+        let driver = Arc::new(RecordingDriver::default());
+        run_session(
+            runner,
+            route.clone(),
+            delayed,
+            Arc::<RecordingDriver>::clone(&driver),
+        )
+        .await;
+        run_session(
+            start(),
+            route,
+            next_message(&mut transport).await,
+            Arc::<RecordingDriver>::clone(&driver),
+        )
+        .await;
+        let prompt = models.prompt(4);
+        assert_eq!(api.completions().len(), 1);
+        assert_eq!(
+            driver.replies(),
+            [budget_refusal().to_string(), "next".to_owned()]
+        );
+        assert_eq!(prompt_notices(&prompt), expected);
+        assert_eq!(delivery_notices(&prompt.last().unwrap().1), expected);
+        assert_eq!(
+            prompt
+                .iter()
+                .map(|(_, text)| text.matches(SENT).count())
+                .sum::<usize>(),
+            1
+        );
+        let (_, replay) = prompt
+            .into_iter()
+            .find(|(role, text)| role == "user" && text.contains("delayed question"))
+            .unwrap();
+        assert!(replay.starts_with(&format!(
+            "{SENT}\n[gateway: authenticated participant: alice]\ndelayed question\n"
+        )));
+        assert!(
+            replay
+                .contains("chat-asset:2 — notes.txt (text/plain, 10 B) — attached to this message")
+        );
+        replays.push(replay);
+    }
+    assert_eq!(replays[0], replays[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_room_request_keeps_its_speaker_and_defers_the_answer_warning_once() {
+    use super::slack_room_journal::{room_message, room_route};
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        principal_listings(&["bob", "bob", "alice", "bob", "bob"]),
+    )
+    .await;
+    let models = ModelScript::results([
+        Ok(answer("undelivered draft")),
+        Err(InferenceError::OverBudget(budget_refusal())),
+        Ok(answer("other")),
+        Ok(answer("next")),
+        Ok(answer("following")),
+    ]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let api = spawn_http_mock(|_, body| {
+        if body.contains("undelivered draft") {
+            json!({"ok":false,"error":"msg_too_long"})
+        } else {
+            json!({"ok":true,"channel":"GROOM","ts":"1700000000.000100"})
+        }
+    });
+    let driver = Arc::new(RecordingDriver::default());
+    for (i, (user, text)) in [
+        ("u2", "send"),
+        ("u2", "refused question"),
+        ("u1", "other"),
+        ("u2", "next"),
+        ("u2", "following"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut inbound = room_message(
+            user,
+            &format!("170000000{i}.000001"),
+            "1700000000.000001",
+            text,
+        );
+        inbound.assets.clear();
+        let reply: Arc<dyn ChatDriver> = if i == 0 {
+            slack(&api.base).driver()
+        } else {
+            Arc::<RecordingDriver>::clone(&driver)
+        };
+        run_session(Arc::clone(&runner), room_route(), inbound, reply).await;
+    }
+    let other = models.prompt(2);
+    assert!(prompt_notices(&other).is_empty());
+    assert!(other.iter().any(|(role, text)| role == "user"
+        && text == "[gateway: authenticated participant: bob]\nrefused question"));
+    let prompt = models.prompt(3);
+    let warning = "[gateway: Your previous answer was not delivered (Slack said msg_too_long). The person has not seen it.]";
+    assert_eq!(prompt_notices(&prompt), [warning]);
+    assert_eq!(delivery_notices(&prompt.last().unwrap().1), [warning]);
+    assert!(delivery_notices(&models.prompt(4).last().unwrap().1).is_empty());
+    assert_eq!(
+        driver.replies(),
+        [
+            budget_refusal().to_string(),
+            "other".into(),
+            "next".into(),
+            "following".into()
+        ]
     );
 }
