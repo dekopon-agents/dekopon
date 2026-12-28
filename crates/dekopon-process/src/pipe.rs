@@ -33,15 +33,22 @@ pub enum WriteOutcome {
 
 #[derive(Debug)]
 pub struct PipeWriter<C = ()> {
-    sender: SyncSender<Vec<u8>>,
+    sender: SyncSender<Result<Vec<u8>, LimitExceeded>>,
     context: C,
     observe: fn(usize, bool, &C),
 }
 
 impl<C> PipeWriter<C> {
+    // Queue the failure after any finished jobs so a reader can drain them without seeing clean EOF.
+    pub fn fail(self, limit: LimitExceeded) {
+        if self.sender.send(Err(limit)).is_err() {
+            (self.observe)(0, false, &self.context);
+        }
+    }
+
     pub fn write(&mut self, bytes: &[u8]) -> WriteOutcome {
         for chunk in bytes.chunks(CHUNK_BYTES) {
-            if self.sender.send(chunk.to_vec()).is_err() {
+            if self.sender.send(Ok(chunk.to_vec())).is_err() {
                 (self.observe)(0, false, &self.context);
                 return WriteOutcome::ReaderGone;
             }
@@ -53,7 +60,7 @@ impl<C> PipeWriter<C> {
 
 #[derive(Debug)]
 enum Source {
-    Channel(Receiver<Vec<u8>>),
+    Channel(Receiver<Result<Vec<u8>, LimitExceeded>>),
     Socket(UnixStream),
     Fixed,
 }
@@ -168,7 +175,7 @@ impl<C> PipeReader<C> {
                 Source::Fixed => continue,
                 Source::Channel(receiver) => {
                     match receiver.recv_timeout(budget.remaining().min(POLL)) {
-                        Ok(bytes) => bytes,
+                        Ok(bytes) => bytes?,
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => {
                             self.ended.store(true, atomic::Ordering::Relaxed);

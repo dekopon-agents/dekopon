@@ -625,6 +625,26 @@ fn a_command_the_gateway_cannot_start_stops_the_check_before_a_later_stage_answe
 }
 
 #[test]
+fn a_refused_file_read_preserves_finished_job_output_through_the_pipeline() {
+    let limits = Limits {
+        max_capability_calls: 1,
+        ..Limits::default()
+    };
+    let provider = Provider::default();
+    let outcome = check_with(
+        "upper first > out; { echo done & cat notes.md; } | cat | sed 's/^/got:/'",
+        limits,
+        &provider,
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+    assert_eq!(
+        outcome.output,
+        "got:done\nno background slots here, so this job runs in the foreground\n[1]\ndekopon-shell: the turn's capability-call budget of 1 is spent"
+    );
+    assert_eq!(provider.sizes.lock().len(), 1);
+}
+
+#[test]
 fn a_check_shares_its_turns_steps_with_everything_else_in_the_turn() {
     let limits = Limits {
         max_steps: 5_000,

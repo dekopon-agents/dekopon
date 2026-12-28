@@ -141,6 +141,18 @@ impl Budget {
         self.tree.remaining()
     }
 
+    pub(crate) fn run(
+        &self,
+        invoker: &dyn crate::CapabilityInvoker,
+        call: crate::RunCall,
+        streams: crate::Streams,
+    ) -> Result<crate::RunResult, LimitExceeded> {
+        match &self.gateway {
+            Some(gateway) => gateway.run(call, streams, &self.tree),
+            None => Ok(invoker.run(call, streams, &self.tree)),
+        }
+    }
+
     fn local_calls(&self) -> Option<&CallBudget> {
         self.gateway.is_none().then_some(self.tree.calls())
     }
