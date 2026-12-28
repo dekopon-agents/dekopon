@@ -5096,16 +5096,16 @@ async fn session_turn(
         && room_message
             .as_ref()
             .is_none_or(|(_, authored)| message.text == *authored);
-    // A refused opening replays the request, but its unseen delivery notices belong to the next opening.
+    let defer_on_refusal = |notice: &PendingNotice| !shared_room || notice.is_delivery();
     let mut refused_request = if as_sent
         && (delivery_notice.is_some()
             || previous_stops
                 .iter()
-                .any(|(_, notice)| notice.is_delivery()))
+                .any(|(_, notice)| defer_on_refusal(notice)))
     {
         let stop = previous_stops
             .iter()
-            .filter(|(_, notice)| !notice.is_delivery())
+            .filter(|(_, notice)| !defer_on_refusal(notice))
             .filter_map(|(_, notice)| render_notice(notice))
             .reduce(join);
         Some(render_request(None, None, stop.as_deref()))
