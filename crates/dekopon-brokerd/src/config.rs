@@ -1222,6 +1222,16 @@ fn resolve_future_path(path: PathBuf) -> Result<PathBuf, ConfigError> {
     Ok(parent.join(name))
 }
 
+pub(super) async fn resolve_map_path(path: &Path) -> Result<PathBuf, ConfigError> {
+    let owned = path.to_path_buf();
+    offload(move || resolve_future_path(owned))
+        .await
+        .map_err(|join| ConfigError::ResolvePath {
+            path: path.to_path_buf(),
+            source: io::Error::other(dekopon_core::TaskOutcome::from(join)),
+        })?
+}
+
 fn expand_provider_entry(path: &Path, expected_uid: u32) -> Result<Vec<PathBuf>, ConfigError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 

@@ -2095,7 +2095,12 @@ async fn read_shapes(
     } else {
         let file = decode_map::<SecretMapFile>(path, &bytes)?;
         if check_structure {
-            problems = file.structure_problems(path);
+            let resolved = crate::config::resolve_map_path(path).await;
+            let map_path = resolved.as_deref().unwrap_or_else(|error| {
+                problems.push(dekopon_core::error_chain(error));
+                path
+            });
+            problems.extend(file.structure_problems(map_path));
         }
         let secrets = file.secrets;
         if let Some(problems) = material_problems.as_deref_mut() {
@@ -2629,7 +2634,10 @@ impl SecretMapFile {
                 .bytes()
                 .any(|byte| byte.is_ascii_control())
         {
-            problems.push("mapRevision must be nonempty and at most 128 bytes".to_owned());
+            problems.push(
+                "mapRevision must be nonempty and at most 128 bytes, with no leading or trailing whitespace and no ASCII control characters"
+                    .to_owned(),
+            );
         }
         let mut self_rotated_paths = BTreeSet::new();
         let mut file_owners: BTreeMap<PathBuf, BTreeSet<&SecretDrn>> = BTreeMap::new();

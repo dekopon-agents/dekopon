@@ -659,17 +659,72 @@ fn both_checks_refuse_the_same_map_revisions_as_boot() {
     let host = "api.example.test";
     fixture.file(GOOD, host, Some("made-up-fixture-good-key"));
     let config = fixture.finish(host);
-    let cause = "mapRevision must be nonempty and at most 128 bytes";
+    let cause = "mapRevision must be nonempty and at most 128 bytes, with no leading or trailing whitespace and no ASCII control characters";
     for revision in [
         "",
-        " leading",
-        "trailing ",
-        "control\tinside",
-        &"é".repeat(65),
+        " made-up-fixture",
+        "made-up-fixture ",
+        "made-up-fixture\tinside",
+        &format!("{FIXTURE}{}", "é".repeat(65)),
     ] {
         fixture.write_map(revision);
         fixture.refused_map(&config, &[cause]);
     }
+}
+
+#[tokio::test]
+async fn both_checks_and_boot_refuse_a_relative_map_as_material_or_bootstrap() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.file(GOOD, host, Some("made-up-fixture-good-key"));
+    let token = fixture.path("bootstrap");
+    write_owner_only(&token, b"made-up-fixture-bootstrap");
+    fixture.bind(
+        "drn:secret:api/remote",
+        host,
+        json!({
+            "kind": "vaultKv1", "endpoint": "https://vault.example.test",
+            "tokenFile": token, "mount": "secret", "path": "app", "key": "value",
+        }),
+    );
+    let original = fixture.finish(host);
+    let mut settings: Value = serde_json::from_slice(&fs::read(original).unwrap()).unwrap();
+    settings["secretMapPath"] = json!("../secret-map.yaml");
+    settings["policiesPath"] = json!("../policies.cedar");
+    let directory = fixture.path("config");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = directory.join("broker.json");
+    write_owner_only(&config, settings.to_string().as_bytes());
+
+    let map = fs::canonicalize(fixture.root.path())
+        .unwrap()
+        .join("secret-map.yaml");
+    for (index, field, cause) in [
+        (
+            0,
+            "path",
+            "private secret map cannot be used as secret material",
+        ),
+        (
+            1,
+            "tokenFile",
+            "private secret map cannot be used as a backend bootstrap credential",
+        ),
+    ] {
+        let distinct = std::mem::replace(&mut fixture.entries[index]["source"][field], json!(map));
+        fixture.write_map(FIXTURE);
+        fixture.refused_map(&config, &[cause]);
+        fixture.entries[index]["source"][field] = distinct;
+    }
+
+    fixture.write_map(FIXTURE);
+    for (report, text) in [fixture.check_with(&config, &[]), fixture.check(&config)] {
+        assert_eq!(report["ok"], true, "{text}");
+        assert!(!text.contains(FIXTURE));
+    }
+    let _broker = fixture.serve(&config).await;
+    assert!(!fixture.log().contains(FIXTURE));
 }
 
 #[test]
