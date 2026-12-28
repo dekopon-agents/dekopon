@@ -834,7 +834,7 @@ async fn mounted_broker(
     .unwrap()
 }
 
-struct Subagents {
+pub(crate) struct Subagents {
     router: Router,
     client: reqwest::Client,
     origin: String,
@@ -850,7 +850,7 @@ impl Drop for Subagents {
 }
 
 impl Subagents {
-    async fn serve(fixture: &crate::children::tests::Fixture) -> Self {
+    pub(crate) async fn serve(fixture: &crate::children::tests::Fixture) -> Self {
         let directory = crate::tests::temporary();
         let tls = rcgen::generate_simple_self_signed(vec!["control.test".to_owned()]).unwrap();
         let certificate = tls.cert.pem();
@@ -938,7 +938,12 @@ impl Subagents {
         )
     }
 
-    async fn message(&self, scope: &Scope, job: &str, body: serde_json::Value) -> (u16, String) {
+    pub(crate) async fn message(
+        &self,
+        scope: &Scope,
+        job: &str,
+        body: serde_json::Value,
+    ) -> (u16, String) {
         let bytes = serde_json::to_vec(&body).unwrap();
         let response = self
             .client

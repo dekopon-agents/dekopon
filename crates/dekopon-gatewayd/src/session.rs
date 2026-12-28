@@ -5349,7 +5349,7 @@ async fn session_turn(
     let calls = CallBudget::new(limits.max_capability_calls);
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
-        calls.turn = Arc::new(crate::children::HelperTurn::new(&memory_stem));
+        calls.turn = Arc::new(crate::children::HelperTurn::new(&memory_stem, &turn));
         let running = if chain.is_some() {
             Some(calls.track(&model_config))
         } else {

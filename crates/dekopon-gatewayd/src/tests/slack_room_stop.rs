@@ -1209,6 +1209,7 @@ fn start_gateway(
     tokio::task::JoinHandle<crate::ServeOutcome>,
 ) {
     let cut = crate::session::Start {
+        histories: &crate::children::Histories::default(),
         folder: &running.running,
         journal: running.journal.as_deref(),
         follow: running.follow.as_ref(),

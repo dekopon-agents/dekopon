@@ -146,6 +146,7 @@ async fn a_cut_turn_goes_on_once_with_its_finished_steps_and_no_command_runs_aga
         let world = World::new().await;
         let request = said(DIRECT, None, ASKER, "file the release notes");
         world.cut_in(how, &request).await;
+        world.append(&[json!({"helper": 7})]);
         let told = world.posted();
         assert_eq!(
             told,
@@ -180,6 +181,11 @@ async fn a_cut_turn_goes_on_once_with_its_finished_steps_and_no_command_runs_aga
                 GO_ON,
                 "Check what the cut script did before you repeat any of it. The person has been told you're picking it up.]",
             ],
+        );
+        assert_eq!(
+            shown.matches("s7 has no saved history").count(),
+            1,
+            "{shown}"
         );
         assert!(!shown.contains("third-44"), "{shown}");
         assert_eq!(shown.matches(NOTE).count(), 1);

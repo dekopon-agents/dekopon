@@ -273,6 +273,7 @@ pub(super) enum Line {
     Item(Item),
     Instruction(Option<Kept>),
     Script(Call),
+    Helper(crate::children::HelperId),
     Interrupted,
     Forgot,
     Took(Vec<Took>),
@@ -310,6 +311,7 @@ impl Line {
             | Self::Item(_)
             | Self::Instruction(_)
             | Self::Script(_)
+            | Self::Helper(_)
             | Self::Interrupted
             | Self::Forgot
             | Self::Took(_)
@@ -790,6 +792,10 @@ impl TurnFile {
                 open.write(&lines);
             }
         }
+    }
+
+    pub(crate) fn helper(&self, id: crate::children::HelperId) {
+        self.write(Line::Helper(id));
     }
 
     pub(super) fn write(&self, line: Line) {

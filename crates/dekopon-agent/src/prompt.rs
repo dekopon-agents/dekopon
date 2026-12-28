@@ -254,7 +254,8 @@ struct MailboxLease<'a> {
     unsent: Unsent,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Unsent {
     replies: Vec<String>,
     read_since: Expects,
@@ -581,14 +582,68 @@ pub enum DeclineOffer {
     EveryTurn,
 }
 
-#[derive(serde::Serialize)]
+const CUT_COMMAND: &str =
+    "[gateway: a command was cut before its result and may have taken effect]";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelperRequest {
     unsent: Unsent,
     model: dekopon_model::model::ModelKey,
+    #[serde(with = "dekopon_model::model::history")]
     messages: Vec<ModelMessage>,
 }
 
+#[derive(serde::Serialize)]
+pub struct HelperStep<'a> {
+    unsent: &'a Unsent,
+    model: &'a dekopon_model::model::ModelKey,
+    #[serde(with = "dekopon_model::model::history")]
+    messages: &'a [ModelMessage],
+}
+
 impl HelperRequest {
+    pub fn opening(model: dekopon_model::model::ModelKey, prompt: &str) -> Self {
+        Self {
+            model,
+            unsent: Unsent::default(),
+            messages: vec![ModelMessage::user(prompt)],
+        }
+    }
+
+    pub fn step(&self) -> HelperStep<'_> {
+        HelperStep {
+            model: &self.model,
+            unsent: &self.unsent,
+            messages: &self.messages,
+        }
+    }
+
+    pub fn interrupted(&mut self, waiting: &str) {
+        let answered = self
+            .messages
+            .iter()
+            .rev()
+            .take_while(|message| matches!(message, ModelMessage::ToolResults { .. }))
+            .count();
+        if let Some(ModelMessage::Assistant { turn }) = self.messages.iter().rev().nth(answered) {
+            let missing = turn
+                .tool_calls
+                .iter()
+                .skip(answered)
+                .enumerate()
+                .map(|(index, call)| {
+                    let mut text = CUT_COMMAND.to_owned();
+                    if index == 0 {
+                        text.push_str(waiting);
+                    }
+                    ModelMessage::tool(call.id.clone(), text)
+                })
+                .collect::<Vec<_>>();
+            self.messages.extend(missing);
+        }
+    }
+
     pub fn append_unread(&mut self, shown: Shown) {
         if let Some(receipt) = shown.receipt {
             receipt.read();
@@ -629,6 +684,7 @@ impl ScriptNotes {
 pub struct SessionInputs<'a> {
     notes: Option<&'a dekopon_concurrency::Mutex<ScriptNotes>>,
     checkpoint: Option<&'a mut Option<HelperRequest>>,
+    save_step: Option<&'a dyn Fn(HelperStep<'_>)>,
     prompt: &'a str,
     receipt: Option<ReadReceipt>,
     earlier: &'a [String],
@@ -678,6 +734,12 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
+    pub fn with_step_writer(mut self, save: &'a dyn Fn(HelperStep<'_>)) -> Self {
+        self.save_step = Some(save);
+        self
+    }
+
+    #[must_use]
     pub const fn with_native_asset_bytes(mut self, bytes: usize) -> Self {
         self.native_asset_bytes = bytes;
         self
@@ -689,6 +751,7 @@ impl<'a> SessionInputs<'a> {
             prompt,
             notes: None,
             checkpoint: None,
+            save_step: None,
             receipt: None,
             earlier: &[],
             live_note: None,
@@ -941,6 +1004,7 @@ impl ReplyNotice {
 struct SessionExtensions<'a> {
     notes: Option<&'a dekopon_concurrency::Mutex<ScriptNotes>>,
     checkpoint: Option<&'a mut Option<HelperRequest>>,
+    save_step: Option<&'a dyn Fn(HelperStep<'_>)>,
     receipt: Option<ReadReceipt>,
     record: &'a mut RecordBuilder,
     options: &'a CompletionOptions,
@@ -977,6 +1041,7 @@ where
     let SessionInputs {
         notes,
         checkpoint,
+        save_step,
         prompt,
         receipt,
         earlier,
@@ -1008,8 +1073,6 @@ where
         turn_notice,
         native_asset_bytes,
     } = inputs;
-    let fallback = CompletionOptions::default();
-    let options = options.unwrap_or(&fallback);
     let progress = progress.as_deref();
     if limits.max_steps == 0 {
         let error = PromptError::ZeroSteps;
@@ -1057,7 +1120,8 @@ where
     }
     messages.extend_from_slice(prior);
     let mut options = options
-        .clone()
+        .cloned()
+        .unwrap_or_default()
         .with_stable_prefix(messages.len())
         .with_stable_system(stable_system);
     if memory_notice.is_none() {
@@ -1100,6 +1164,7 @@ where
         SessionExtensions {
             notes,
             checkpoint,
+            save_step,
             receipt,
             record: &mut record,
             memory_tools,
@@ -1227,6 +1292,7 @@ where
     let SessionExtensions {
         notes,
         checkpoint,
+        save_step,
         receipt: _,
         record,
         options,
@@ -1315,9 +1381,14 @@ where
 
     let mut models = Vec::new();
     let mut completed_turns = 0;
+    let resumed = checkpoint
+        .as_deref()
+        .and_then(Option::as_ref)
+        .map(|saved| options.clone().with_helper_history(saved.messages()));
+    let options = resumed.as_ref().unwrap_or(options);
     let messages = if let Some(slot) = checkpoint {
         if let Some(saved) = slot {
-            if saved.model != model.model_key() {
+            if !saved.model.same_upstream(&model.model_key()) {
                 return Err(PromptError::IncompatibleHistory);
             }
             let direction = messages.pop().ok_or(PromptError::IncompatibleHistory)?;
@@ -1338,6 +1409,15 @@ where
             .messages
     } else {
         &mut messages
+    };
+    let save = |messages: &[ModelMessage], lease: &MailboxLease<'_>| {
+        if let Some(write) = save_step {
+            write(HelperStep {
+                messages,
+                model: &model.model_key(),
+                unsent: &lease.unsent,
+            });
+        }
     };
     let ran = |removals: u32| {
         runtime
@@ -1388,6 +1468,10 @@ where
         if closing.is_none() {
             lease.take(messages, record, progress, model_turns);
             reply_mode = lease.read_into(reply_mode, &mut reply_notice, messages, record);
+        }
+        if save_step.is_some() && matches!(messages.last(), Some(ModelMessage::User { .. })) {
+            save(messages, lease);
+            check_cancelled(cancellation)?;
         }
         lease.enter_request();
         let model_span = tracing::info_span!(
@@ -1681,6 +1765,7 @@ where
             return Err(PromptError::EmptyToolCallId);
         }
         messages.push(assistant_message(&turn));
+        save(messages, lease);
         if decline_requested {
             let (drops, others): (Vec<_>, Vec<_>) = turn.tool_calls.iter().partition(|call| {
                 drop_offered
@@ -1771,6 +1856,7 @@ where
                 ));
                 record.result(call, messages, RecordedOutcome::Refused);
             }
+            save(messages, lease);
             continue;
         }
 
@@ -1848,6 +1934,7 @@ where
                         let rejection =
                             ToolRejection::new(error, BAD_SCRIPT_ARGUMENTS_FEEDBACK.to_owned());
                         rejections.answer(messages, record, &[call], rejection)?;
+                        save(messages, lease);
                         continue;
                     }
                 };
@@ -1920,7 +2007,8 @@ where
                 if let Some(notes) = notes {
                     suffix = notes.lock().finish_script();
                     if runtime.take_uncertain_call() {
-                        suffix.push_str("\n[gateway: a command was cut before its result and may have taken effect]");
+                        suffix.push('\n');
+                        suffix.push_str(CUT_COMMAND);
                     }
                 }
                 let text = if let Some(whole) = outcome.whole.take() {
@@ -1952,6 +2040,7 @@ where
                     record.script_interrupted();
                 }
                 messages.push(ModelMessage::tool(call.id.clone(), text));
+                save(messages, lease);
                 stopped.inspect_err(|_| undispatched(messages, position + 1))?;
                 continue;
             } else {
@@ -1990,6 +2079,7 @@ where
                 }
                 Err(rejection) => rejections.answer(messages, record, &[call], rejection)?,
             }
+            save(messages, lease);
         }
         messages.extend(media);
         let questions = runtime.questions();
