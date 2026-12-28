@@ -38,7 +38,7 @@ fn checks_watch_for(pull_request: &PullRequestRef) -> String {
 
 pub(crate) const HELP: &str = concat!("wake COMMAND
   at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
-  on URL... [--where branch=NAME] [--where conclusion=VALUE[,VALUE]] NOTE [--asked]  Watch 1 to 16 GitHub links together.
+  on URL... [--where branch=NAME] [--where conclusion=VALUE[,VALUE]] NOTE [--asked]  Set one watch for 1 to 16 GitHub links.
   when SCRIPT --every T --for T [--post] NOTE  Watch until ready or time runs out.
   list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
   cancel ID                           Cancel a pending wake. A turn that has already started goes on.
@@ -48,6 +48,7 @@ pub(crate) const HELP: &str = concat!("wake COMMAND
   subscriptions cancel ID [URL]       Stop a watch or remove one link.
 
 Use --asked with wake every or wake on only when this person asked for it in this conversation, e.g. wake every 1d 'Review open pull requests.' --asked
+\"Tell me when this is done\" is a request. Use --asked.
 \"I keep forgetting to stretch\" is a hint. Leave --asked off so the gateway uses their choice or asks with buttons, ending this turn.
 After Never or Not for 30 days, even --asked needs a button press. Each reminder or batch of GitHub events can cost one turn.
 
@@ -57,10 +58,11 @@ The gateway's time is UTC. If you don't know the person's zone, ask once, and na
 
     wake on https://github.com/owner/repo/tree/main 'Tell me here when the build on main breaks.'
     wake on https://github.com/owner/repo/pull/42 'Fix what failed.'
+    wake on https://github.com/acme/widget/issues/42 https://github.com/acme/widget/issues/43 'Report which issue closed.' --asked
 
 /tree/main or /commits/main follows every workflow on exactly that branch, including any slashes in the name. /actions/workflows/ci.yml follows that file on the default branch. Use --where branch=release/1.2 to replace the workflow branch. Both links ignore forks and keep watching until cancellation or expiry.
 
-Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Comments stay quiet. Give the same links to renew with a new note and filter. For forks and merge queues use a script:
+Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Discussions can't be followed yet. Comments stay quiet. Give the same links to renew with a new note and filter. For forks and merge queues use a script:
 
     ", checks_watch!(), "
 

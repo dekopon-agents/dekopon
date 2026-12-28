@@ -162,7 +162,9 @@ async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_gran
         "The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm.",
         "Leave clocks and ages out of what the script prints.",
         "wake on https://github.com/owner/repo/tree/main 'Tell me here when the build on main breaks.'",
+        "Discussions can't be followed yet.",
         "Use --asked with wake every or wake on only when this person asked for it in this conversation",
+        r#""Tell me when this is done" is a request. Use --asked."#,
         r#""I keep forgetting to stretch" is a hint. Leave --asked off so the gateway uses their choice or asks with buttons, ending this turn."#,
         "After Never or Not for 30 days, even --asked needs a button press.",
     ] {
