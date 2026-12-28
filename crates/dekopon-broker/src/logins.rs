@@ -288,23 +288,28 @@ impl Broker {
         binding: &SecretUseBinding,
         selection: SecretSelection,
     ) -> bool {
-        let decision = self.authorize_secret_sink(
-            context,
-            capability,
-            set,
-            (&binding.secret, binding.sink),
-            selection,
-        );
-        if decision.errors_present {
-            tracing::debug!(
-                event = "broker_login_policy_error",
-                secret = %binding.secret,
-                %capability,
-                policy.error_ids = joined(&decision.erroring_policy_ids),
-                "broker.login.policy_error"
-            );
-        }
-        decision.allowed
+        self.policy
+            .secret_resources(&binding.secret)
+            .iter()
+            .any(|secret| {
+                let decision = self.authorize_secret_sink(
+                    context,
+                    capability,
+                    set,
+                    (secret, binding.sink),
+                    selection,
+                );
+                if decision.errors_present {
+                    tracing::debug!(
+                        event = "broker_login_policy_error",
+                        %secret,
+                        %capability,
+                        policy.error_ids = joined(&decision.erroring_policy_ids),
+                        "broker.login.policy_error"
+                    );
+                }
+                decision.allowed
+            })
     }
 
     pub(crate) fn unnamed_login(

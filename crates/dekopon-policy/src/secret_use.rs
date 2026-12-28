@@ -48,6 +48,8 @@ impl SecretUseFlag {
 
 #[derive(Default)]
 pub(crate) struct SecretUseIndex {
+    pub(super) resources: BTreeSet<SecretDrn>,
+    roles: BTreeMap<SecretDrn, Vec<SecretDrn>>,
     policies: BTreeMap<String, Shape>,
     agents: BTreeSet<String>,
     agent_patterns: Vec<Vec<Option<String>>>,
@@ -59,8 +61,15 @@ struct Shape {
 }
 
 impl SecretUseIndex {
-    pub(crate) fn of(policies: &PolicySet) -> Result<Self, PolicyBuildError> {
-        let mut index = Self::default();
+    pub(crate) fn of(
+        policies: &PolicySet,
+        world: &crate::PolicyWorld,
+        resources: BTreeSet<SecretDrn>,
+    ) -> Result<Self, PolicyBuildError> {
+        let mut index = Self {
+            resources,
+            ..Self::default()
+        };
         for policy in policies.policies() {
             let est = policy.to_json().map_err(|source| PolicyBuildError::Parse {
                 messages: vec![source.to_string()],
@@ -108,7 +117,61 @@ impl SecretUseIndex {
                 .policies
                 .insert(policy.id().to_string(), Shape { secrets, flags });
         }
+        index.index_roles(world)?;
         Ok(index)
+    }
+
+    fn index_roles(&mut self, world: &crate::PolicyWorld) -> Result<(), PolicyBuildError> {
+        self.resources.extend(
+            world
+                .secrets()
+                .filter(|entry| entry.family_prefix().is_none())
+                .cloned(),
+        );
+        let parents = world
+            .secrets()
+            .chain(&self.resources)
+            .flat_map(SecretDrn::parents)
+            .collect::<BTreeSet<_>>();
+        self.resources.extend(parents);
+        for family in world
+            .secrets()
+            .filter(|entry| entry.family_prefix().is_some())
+        {
+            let mut roles = Vec::new();
+            for name in &self.resources {
+                if family.role(name).is_some() {
+                    if !world.secrets.contains(name) {
+                        roles.push(name.clone());
+                    }
+                } else if Some(name.as_str()) != family.family_prefix() {
+                    continue;
+                }
+                // Outside named branches every descendant has the same Cedar ancestors and equality tests.
+                let suffixes = ('a'..='z')
+                    .map(|c| c.to_string())
+                    .chain((0..=self.resources.len()).map(|n| n.to_string()));
+                for suffix in suffixes {
+                    let child = match SecretDrn::try_from(format!("{name}/{suffix}")) {
+                        Ok(child) => child,
+                        Err(dekopon_core::SecretDrnError::TooLong { .. }) => break,
+                        Err(error) => {
+                            return Err(PolicyBuildError::Entities {
+                                message: error.to_string(),
+                            });
+                        }
+                    };
+                    if !self.resources.contains(&child) {
+                        roles.push(child);
+                        break;
+                    }
+                }
+            }
+            self.roles.insert(family.clone(), roles);
+        }
+        self.resources
+            .extend(self.roles.values().flatten().cloned());
+        Ok(())
     }
 
     fn name_agents(&mut self, est: &Value) {
@@ -232,8 +295,26 @@ impl PolicyEngine {
                 .any(|pattern| matches_pattern(pattern, agent.as_str()))
     }
 
+    pub fn secret_resources<'a>(&'a self, secret: &'a SecretDrn) -> &'a [SecretDrn] {
+        self.secret_use
+            .roles
+            .get(secret)
+            .map_or_else(|| std::slice::from_ref(secret), Vec::as_slice)
+    }
+
     #[must_use]
     pub fn secret_use_policies(&self, secret: &SecretDrn) -> Vec<SecretUsePolicy> {
+        let mut found = self
+            .secret_resources(secret)
+            .iter()
+            .flat_map(|resource| self.resource_policies(resource))
+            .collect::<Vec<_>>();
+        found.sort_by(|left, right| left.id.cmp(&right.id));
+        found.dedup();
+        found
+    }
+
+    fn resource_policies(&self, secret: &SecretDrn) -> Vec<SecretUsePolicy> {
         // The principal and the whole context stay unknown, so a policy drops out only when Cedar
         // proves it can't apply to this secret, whatever its conditions look like.
         let request = RequestBuilder::default()
@@ -243,7 +324,7 @@ impl PolicyEngine {
         let response =
             self.authorizer
                 .is_authorized_partial(&request, &self.policies, &self.entities);
-        let mut found = response
+        response
             .definitely_satisfied()
             .chain(response.nontrivial_residuals())
             .filter_map(|policy| {
@@ -256,7 +337,11 @@ impl PolicyEngine {
                     return None;
                 }
                 let mut flags = shape.flags.clone();
-                if !shape.secrets.contains(secret.as_str()) {
+                if !shape.secrets.contains(secret.as_str())
+                    && !secret
+                        .parents()
+                        .any(|parent| shape.secrets.contains(parent.as_str()))
+                {
                     flags.insert(SecretUseFlag::AnySecret);
                 }
                 Some(SecretUsePolicy {
@@ -268,9 +353,6 @@ impl PolicyEngine {
                     flags,
                 })
             })
-            .collect::<Vec<_>>();
-        found.sort_by(|left, right| left.id.cmp(&right.id));
-        found.dedup();
-        found
+            .collect()
     }
 }

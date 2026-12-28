@@ -13,13 +13,14 @@ use std::{
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_broker::{
-    BrokerBuildError, LoginFailure, MAX_SECRET_BINDINGS, SecretCatalog, SecretMaterial,
-    SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
+    AuthenticatedContext, BrokerBuildError, LoginFailure, MAX_SECRET_BINDINGS, SecretCatalog,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
 };
 use dekopon_capability::{HttpPathRule, SecretUseGrantError};
 use dekopon_concurrency::{OffloadTrace, offload};
 use dekopon_core::{
-    CapabilityId, FileHygieneError, FileTier, Redacted, SecretDrn, SecretSinkKind,
+    Actor, CapabilityId, FileHygieneError, FileTier, Redacted, SecretDrn, SecretSinkKind,
+    VmPrecondition,
     projection::{Projection as MountedFile, ProjectionError},
     read_trusted_file,
     yaml::{self, YamlError},
@@ -139,6 +140,7 @@ struct SecretMapFile<S = SecretSource> {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct SecretEntry<S = SecretSource> {
+    #[serde(deserialize_with = "entry_drn")]
     drn: SecretDrn,
     #[serde(default)]
     destinations: Vec<String>,
@@ -146,6 +148,10 @@ struct SecretEntry<S = SecretSource> {
     #[serde(default)]
     projection: Projection,
     bindings: Vec<Binding>,
+}
+
+fn entry_drn<'de, D: serde::Deserializer<'de>>(input: D) -> Result<SecretDrn, D::Error> {
+    SecretDrn::parse_entry(String::deserialize(input)?).map_err(serde::de::Error::custom)
 }
 
 enum SourceShape {
@@ -183,18 +189,34 @@ impl SecretEntry {
 
 impl<'de> Deserialize<'de> for SourceShape {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_yaml::Value::deserialize(deserializer)?;
+        let mut value = serde_yaml::Value::deserialize(deserializer)?;
+        let templated = has_template(&value);
+        let persona = value.get("kind").and_then(serde_yaml::Value::as_str) == Some("signedJwt")
+            && JwtSource::is_persona(&value);
+        if persona {
+            // Preserve the typed login shape even when a template stands for a number or an unquoted string.
+            if value.get("ttl").is_some_and(has_template) {
+                value["ttl"] = 1.into();
+            }
+            for key in ["privateKey", "iss", "jwksUri", "aud"] {
+                if value
+                    .get(key)
+                    .is_some_and(|field| field.is_mapping() && has_template(field))
+                {
+                    value[key] = "{{ template }}".into();
+                }
+            }
+        }
         match serde_yaml::from_value::<SecretSource>(value.clone()) {
             Ok(source) => Ok(Self::Resolved(source)),
             Err(_)
-                if has_template(&value)
+                if templated
                     && value.get("runnerSecret").is_none()
-                    && value.get("helper").is_none() =>
+                    && value.get("helper").is_none()
+                    && value.get("menu").is_none() =>
             {
                 Ok(Self::Template {
-                    persona: value.get("kind").and_then(serde_yaml::Value::as_str)
-                        == Some("signedJwt")
-                        && JwtSource::is_persona(&value),
+                    persona,
                     subscription: value.get("kind").and_then(serde_yaml::Value::as_str)
                         == Some("chatgptSubscription"),
                 })
@@ -776,29 +798,42 @@ impl SecretResolver for MapResolver {
 
     fn check_vm_site(
         &self,
-        secret: &SecretDrn,
-        site: Option<&str>,
+        entry: &SecretDrn,
+        slot: &VmPrecondition,
     ) -> Result<(), dekopon_broker::VmLoginError> {
-        self.vm_issuer(secret)?.site(secret, site).map(drop)
+        self.vm_issuer(entry)?
+            .site(&slot.secret, slot.site.as_deref())
+            .map(drop)
     }
 
     async fn vm_login(
         &self,
-        secret: &SecretDrn,
-        site: Option<&str>,
+        entry: &SecretDrn,
+        slot: &VmPrecondition,
+        context: &AuthenticatedContext,
     ) -> Result<dekopon_broker::IssuedToken, dekopon_broker::VmLoginError> {
-        let issuer = self.vm_issuer(secret)?;
-        let site = issuer.site(secret, site)?;
-        issuer.issue(site).await.map_err(|error| {
-            dekopon_core::warn_event!(
-                event: "secret_source_resolution_failed",
-                class: error.category(),
-                error: &error,
-                secret = %secret,
-                source_kind = "signed-jwt"
-            );
-            error.vm_failure()
-        })
+        let agent = match context.actor() {
+            Actor::Agent { agent } => agent,
+            Actor::Human { .. } | Actor::Service { .. } => {
+                return Err(dekopon_broker::VmLoginError::Unavailable);
+            }
+        };
+        let secret = &slot.secret;
+        let issuer = self.vm_issuer(entry)?;
+        let site = issuer.site(secret, slot.site.as_deref())?;
+        issuer
+            .issue(site, context.principal(), agent, entry.role(secret))
+            .await
+            .map_err(|error| {
+                dekopon_core::warn_event!(
+                    event: "secret_source_resolution_failed",
+                    class: error.category(),
+                    error: &error,
+                    secret = %secret,
+                    source_kind = "signed-jwt"
+                );
+                error.vm_failure()
+            })
     }
 
     async fn egress_profile(
@@ -1876,6 +1911,9 @@ fn sanitized_yaml_diagnostic(error: &serde_yaml::Error, bytes: &[u8]) -> String 
         "projection",
         "iss",
         "jwksUri",
+        "drn",
+        "claims",
+        "menu",
         "helper",
     ];
     let named_field = message
@@ -2116,7 +2154,7 @@ async fn read_shapes(
     let mut seen = BTreeSet::new();
     let mut personas = BTreeSet::new();
     let mut subscriptions = BTreeSet::new();
-    let mut audience_problems = Vec::new();
+    let mut entry_problems = Vec::new();
     let mut ledger = BindingLedger::default();
     for mut entry in secrets {
         if !seen.insert(entry.drn.clone()) {
@@ -2145,6 +2183,7 @@ async fn read_shapes(
                 BoundSource::Templated
             }
         };
+        check_login_entry(&entry.drn, &source, &mut entry_problems);
         ledger.admit(
             entry_bindings(
                 &entry.drn,
@@ -2163,7 +2202,7 @@ async fn read_shapes(
                 problems.push(error);
             }
         } else if let SecretSource::SignedJwt(config) = source {
-            audience_problems.extend(config.audience_problem().map(|source| SignedJwtProblem {
+            entry_problems.extend(config.audience_problem().map(|source| SignedJwtProblem {
                 secret: entry.drn,
                 source,
             }));
@@ -2171,7 +2210,7 @@ async fn read_shapes(
     }
     let bindings = ledger.finish(&mut problems);
     let mut jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
-    jwt_problems.extend(audience_problems);
+    jwt_problems.extend(entry_problems);
     if !jwt_problems.is_empty() {
         return Err(SecretMapError::SignedJwtValidation {
             problems,
@@ -2580,7 +2619,7 @@ fn removed_signed_jwt_field_error(path: &Path, bytes: &[u8]) -> Option<SecretMap
         let Some(secret) = entry
             .get("drn")
             .and_then(serde_yaml::Value::as_str)
-            .and_then(|value| value.parse::<SecretDrn>().ok())
+            .and_then(|value| SecretDrn::parse_entry(value.to_owned()).ok())
         else {
             continue;
         };
@@ -2712,6 +2751,7 @@ async fn validate_map(
     let mut seen = BTreeSet::new();
     let mut ledger = BindingLedger::default();
     let mut entries = Vec::new();
+    let mut entry_problems = Vec::new();
     for entry in file.secrets {
         if !seen.insert(entry.drn.clone()) {
             problems.push(format!("duplicate DRN {}", entry.drn));
@@ -2750,16 +2790,12 @@ async fn validate_map(
             projection,
             bindings: entry,
         } = entry;
+        let bound = source
+            .as_mut()
+            .map_or(BoundSource::Absent, BoundSource::Resolved);
+        check_login_entry(&drn, &bound, &mut entry_problems);
         ledger.admit(
-            entry_bindings(
-                &drn,
-                &destinations,
-                entry,
-                source
-                    .as_mut()
-                    .map_or(BoundSource::Absent, BoundSource::Resolved),
-                &mut problems,
-            ),
+            entry_bindings(&drn, &destinations, entry, bound, &mut problems),
             &mut problems,
         );
         if let Some(source) = source {
@@ -2790,7 +2826,8 @@ async fn validate_map(
         .filter(|(_, (source, _))| source.is_persona())
         .map(|(drn, _)| drn.clone())
         .collect();
-    let jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
+    let mut jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
+    jwt_problems.extend(entry_problems);
     let minting = entries
         .iter()
         .filter(|(_, (source, _))| {
@@ -2884,11 +2921,49 @@ struct MintedSources {
     minted_digest: [u8; 32],
 }
 
+fn check_login_entry(
+    drn: &SecretDrn,
+    source: &BoundSource<'_>,
+    problems: &mut Vec<SignedJwtProblem>,
+) {
+    if let BoundSource::Resolved(SecretSource::SignedJwt(jwt)) = source
+        && let JwtSource::Persona(config) = jwt.as_ref()
+    {
+        problems.extend(
+            config
+                .entry_problems(drn)
+                .into_iter()
+                .map(|source| SignedJwtProblem {
+                    secret: drn.clone(),
+                    source,
+                }),
+        );
+    } else if drn.family_prefix().is_some() {
+        problems.push(SignedJwtProblem {
+            secret: drn.clone(),
+            source: SignedJwtConfigError::RoleSource,
+        });
+    }
+}
+
 fn signed_jwt_binding_problems(
     personas: &BTreeSet<SecretDrn>,
     bindings: &[SecretUseBinding],
 ) -> Vec<SignedJwtProblem> {
     let mut problems = Vec::new();
+    for family in personas
+        .iter()
+        .filter(|name| name.family_prefix().is_some())
+    {
+        for other in personas {
+            if other != family && other.role(family).is_some() {
+                problems.push(SignedJwtProblem {
+                    secret: family.clone(),
+                    source: SignedJwtConfigError::Overlap(other.clone()),
+                });
+            }
+        }
+    }
     for binding in bindings {
         let jwt = personas.contains(&binding.secret);
         if jwt != (binding.sink == SecretSinkKind::VmPrecondition)

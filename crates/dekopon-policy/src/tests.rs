@@ -1578,6 +1578,38 @@ fn a_request_the_schema_cannot_express_says_so() {
 }
 
 #[test]
+fn an_exact_secret_inherits_prefix_membership_but_never_prefix_equality() {
+    for (operator, allowed) in [("in", true), ("==", false)] {
+        let engine = PolicyEngine::new(
+            &format!(
+                r#"@id("api")
+                permit(principal, action == Dekopon::Action::"secret.use",
+                       resource {operator} Dekopon::Secret::"drn:secret:api");"#
+            ),
+            &world_with_secret(),
+        )
+        .unwrap();
+        let request = secret_request("direct-caller", session());
+        assert_eq!(engine.authorize(request.clone()).allowed, allowed);
+        assert_eq!(
+            engine
+                .preview(&engine.chat_partition().unwrap(), request, &[], None)
+                .unwrap(),
+            if allowed {
+                super::Access::Allowed
+            } else {
+                super::Access::Denied
+            }
+        );
+        let policies = engine.secret_use_policies(&"drn:secret:api/token".parse().unwrap());
+        assert_eq!(
+            policies.iter().any(|p| p.id == "api" && p.flags.is_empty()),
+            allowed
+        );
+    }
+}
+
+#[test]
 fn secret_use_is_a_separate_exact_resource_decision() {
     let engine = PolicyEngine::new(
         &format!(

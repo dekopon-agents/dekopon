@@ -12,7 +12,9 @@ use dekopon_broker_protocol::gateway_control::{
     ConfirmedKey, ControlKey, KeySet, Refusal,
     jwks::{FetchError, Location, PublishedKeys, valid_issuer},
 };
-use dekopon_core::{FileHygieneError, FileTier, SecretBytes, SecretDrn, read_trusted_file};
+use dekopon_core::{
+    AgentId, FileHygieneError, FileTier, PrincipalId, SecretBytes, SecretDrn, read_trusted_file,
+};
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use reqwest::Url;
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -57,7 +59,7 @@ pub(crate) struct ControlConfig {
 
 impl JwtSource {
     pub(crate) fn is_persona(fields: &serde_yaml::Value) -> bool {
-        ["aud", "ttl", "claims"]
+        ["aud", "ttl", "claims", "menu"]
             .iter()
             .any(|field| fields.get(*field).is_some())
     }
@@ -136,7 +138,33 @@ pub(crate) struct SignedJwtConfig {
     iss: String,
     aud: String,
     ttl: u32,
-    claims: PersonaClaims,
+    #[serde(default, deserialize_with = "present")]
+    claims: Option<PersonaClaims>,
+    #[serde(default, deserialize_with = "present")]
+    menu: Option<String>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+impl SignedJwtConfig {
+    pub(crate) fn entry_problems(&self, drn: &SecretDrn) -> Vec<SignedJwtConfigError> {
+        let mut problems = Vec::new();
+        let family = drn.family_prefix().is_some();
+        if family == self.claims.is_some() {
+            problems.push(SignedJwtConfigError::RoleClaims);
+        }
+        if let Some(path) = &self.menu {
+            let rule = dekopon_capability::HttpPathRule::Exact { path: path.clone() };
+            if !family || rule.validate().is_err() {
+                problems.push(SignedJwtConfigError::Menu);
+            }
+        }
+        problems
+    }
 }
 
 enum Audience {
@@ -217,6 +245,14 @@ pub enum SignedJwtConfigError {
     RunnerRemoved,
     #[error("replace the vmExecStdin sink with vmPrecondition")]
     StdinRemoved,
+    #[error("only a signedJwt VM login can use a DRN ending in /*")]
+    RoleSource,
+    #[error("signedJwt requires claims on an exact DRN and forbids claims on a DRN ending in /*")]
+    RoleClaims,
+    #[error("signedJwt menu must be an absolute path on a DRN ending in /*")]
+    Menu,
+    #[error("overlapping role families, also covered by {0}")]
+    Overlap(SecretDrn),
     #[error("signedJwt claims must be nonempty")]
     Claims,
     #[error("signedJwt privateKey must be absolute")]
@@ -348,14 +384,10 @@ impl SelfSignedIssuer {
         let audience = Audience::parse(&config.aud)
             .map_err(|error| errors.push(error))
             .ok();
-        if [
-            &config.claims.sub,
-            &config.claims.org,
-            &config.claims.role,
-            &config.claims.email,
-        ]
-        .iter()
-        .any(|value| value.trim().is_empty())
+        if let Some(claims) = &config.claims
+            && [&claims.sub, &claims.org, &claims.role, &claims.email]
+                .iter()
+                .any(|value| value.trim().is_empty())
         {
             errors.push(SignedJwtConfigError::Claims);
         }
@@ -384,10 +416,16 @@ impl SelfSignedIssuer {
     }
 
     pub(crate) fn sites(&self) -> String {
-        match &self.audience {
-            Audience::Exact(aud) => aud.clone(),
-            Audience::Family { domain } => format!("one site of https://*.{domain}"),
+        let (mut sites, origin) = match &self.audience {
+            Audience::Exact(aud) => (aud.clone(), aud.as_str()),
+            Audience::Family { domain } => {
+                (format!("one site of https://*.{domain}"), "https://SITE")
+            }
+        };
+        if let Some(path) = &self.config.menu {
+            sites.push_str(&format!("  roles: {origin}{path}"));
         }
+        sites
     }
 
     pub(crate) fn site<'a>(
@@ -423,6 +461,9 @@ impl SelfSignedIssuer {
     pub(crate) async fn issue(
         &self,
         SignedSite(aud): SignedSite<'_>,
+        principal: &PrincipalId,
+        agent: &AgentId,
+        role: Option<&str>,
     ) -> Result<IssuedToken, IssueError> {
         if !self.publication.fetch().await?.serves(&self.kid) {
             return Err(IssueError::JwksKidNotServed);
@@ -438,20 +479,23 @@ impl SelfSignedIssuer {
         let jti = URL_SAFE_NO_PAD.encode(id);
         let header = URL_SAFE_NO_PAD
             .encode(serde_json::json!({"alg": "RS256", "typ": "JWT", "kid": self.kid}).to_string());
-        let claims = URL_SAFE_NO_PAD.encode(
-            serde_json::json!({
-                "iss": self.config.iss,
-                "iat": iat,
-                "exp": exp,
-                "jti": jti,
-                "aud": aud,
-                "sub": self.config.claims.sub,
-                "org": self.config.claims.org,
-                "role": self.config.claims.role,
-                "email": self.config.claims.email,
-            })
-            .to_string(),
-        );
+        let mut claims = match (&self.config.claims, role) {
+            (Some(fixed), None) => serde_json::json!({
+                "sub": fixed.sub, "org": fixed.org, "role": fixed.role, "email": fixed.email,
+            }),
+            (None, Some(role)) => serde_json::json!({
+                "sub": format!("drn:principal:{principal}"),
+                "act": { "sub": format!("drn:agent:{agent}") },
+                "role": role,
+            }),
+            (None, None) | (Some(_), Some(_)) => return Err(IssueError::Signing),
+        };
+        claims["iss"] = serde_json::json!(self.config.iss);
+        claims["iat"] = iat.into();
+        claims["exp"] = exp.into();
+        claims["aud"] = aud.into();
+        claims["jti"] = jti.as_str().into();
+        let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
         let input = format!("{header}.{claims}");
         let signature = self
             .key
