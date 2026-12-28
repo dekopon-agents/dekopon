@@ -421,6 +421,7 @@ impl Subscription {
     }
 
     pub(crate) fn remove(&mut self, link: &GithubLink) {
+        let ended_post = self.end().is_some() && self.has_admitted_links();
         self.targets.links.retain(|other| other != link);
         self.targets.admitted.retain(|other| other != link);
         let mut told = self.retained_told();
@@ -437,7 +438,7 @@ impl Subscription {
             self.told = 0;
             self.omitted = 0;
         }
-        if self.targets.links.is_empty() {
+        if self.targets.links.is_empty() || ended_post {
             self.ended.get_or_insert(Ending::Closed);
             self.targets.links = self.queued_links();
         }

@@ -517,6 +517,64 @@ fn an_expired_watch_with_a_pending_post_can_be_found_and_cancelled_after_restart
     assert!(wakes::stored_wakes(&restored).is_empty());
 }
 
+fn admit_two_pulls(
+    store: &Arc<WakeStore>,
+    summary: &SubscriptionSummary,
+    now: SystemTime,
+    decision: dekopon_shell::HostActionAnswer,
+) -> crate::wake::DeliveryTicket {
+    use dekopon_shell::HostActionAnswer;
+    let delivery = only(store.take_due(now).unwrap());
+    let mut message = delivery.fired.into_inbound();
+    assert!(message.message_id.starts_its_turn());
+    let MessageId::Wake {
+        origin: crate::wake::WakeOrigin::Subscription(batch),
+        ..
+    } = &mut message.message_id
+    else {
+        panic!("expected a watch")
+    };
+    assert_eq!(
+        batch.authorize(|link| {
+            if link == &summary.links[1] {
+                decision.clone()
+            } else {
+                HostActionAnswer::Allowed
+            }
+        }),
+        HostActionAnswer::Allowed
+    );
+    crate::wake::store::NewsAdmission::for_message(store, &message)
+        .unwrap()
+        .admit()
+        .unwrap();
+    delivery.ticket
+}
+
+#[test]
+fn removing_the_only_admitted_link_withdraws_the_post_after_expiry() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let anchor = subscription_anchor();
+    let summary = two_pulls(&store, anchor.clone(), now - FOLLOWED);
+    admit_two_pulls(
+        &store,
+        &summary,
+        now,
+        dekopon_shell::HostActionAnswer::Denied,
+    )
+    .settle(crate::wake::DeliveryDisposition::Unposted(
+        "undelivered".into(),
+    ))
+    .unwrap();
+    store
+        .cancel_subscription(&anchor, Some(&anchor), summary.id, Some(&summary.links[0]))
+        .unwrap();
+    assert!(store.next_at().is_none());
+    assert!(wakes::stored_wakes(&store).is_empty());
+}
+
 #[test]
 fn a_refused_post_rechecks_only_admitted_links_that_survived_cancellation() {
     use dekopon_shell::HostActionAnswer;
@@ -536,30 +594,7 @@ fn a_refused_post_rechecks_only_admitted_links_that_survived_cancellation() {
         store
             .hear(&report(News::Closed { merged: true }), now)
             .unwrap();
-        let delivery = only(store.take_due(now).unwrap());
-        let mut message = delivery.fired.into_inbound();
-        assert!(message.message_id.starts_its_turn());
-        let MessageId::Wake {
-            origin: crate::wake::WakeOrigin::Subscription(batch),
-            ..
-        } = &mut message.message_id
-        else {
-            panic!("expected a watch")
-        };
-        assert_eq!(
-            batch.authorize(|link| {
-                if link == &summary.links[1] {
-                    decision.clone()
-                } else {
-                    HostActionAnswer::Allowed
-                }
-            }),
-            HostActionAnswer::Allowed
-        );
-        crate::wake::store::NewsAdmission::for_message(&store, &message)
-            .unwrap()
-            .admit()
-            .unwrap();
+        let ticket = admit_two_pulls(&store, &summary, now, decision);
         store
             .cancel_subscription(
                 &anchor,
@@ -568,8 +603,7 @@ fn a_refused_post_rechecks_only_admitted_links_that_survived_cancellation() {
                 removed.map(|i| &summary.links[i]),
             )
             .unwrap();
-        delivery
-            .ticket
+        ticket
             .settle(crate::wake::DeliveryDisposition::Unposted(
                 "undelivered".into(),
             ))
