@@ -325,6 +325,11 @@ enum DiscordTurn {
     NoPost,
     EarlierPost,
     EditRefused,
+    EditRateLimited {
+        stream: bool,
+        response: &'static str,
+    },
+    EditRateLimitStalled,
     EditWithheld,
     EditDisconnected,
     EditServerError,
@@ -356,8 +361,39 @@ async fn a_discord_answer_stays_in_place_without_a_post_or_after_a_refusal() {
 }
 
 #[tokio::test]
+async fn a_discord_final_edit_refused_with_an_unreadable_delay_posts_the_answer_once() {
+    for (response, cause) in [
+        (
+            "HTTP/1.1 429 Busy\r\nConnection: close\r\n\r\n{}",
+            "response",
+        ),
+        (
+            "HTTP/1.1 429 Busy\r\nConnection: close\r\n\r\n<html>private-body</html>",
+            "malformed-response",
+        ),
+        (
+            "HTTP/1.1 429 Busy\r\nContent-Length: 100\r\n\r\nprivate-body",
+            "request",
+        ),
+    ] {
+        for stream in [false, true] {
+            let (capture, _guard) = capture_spans();
+            discord_live_answer(DiscordTurn::EditRateLimited { stream, response }).await;
+            let errors = capture.events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_discord_rate_limit_unreadable")],
+            );
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].field("cause"), Some(cause));
+            assert!(!capture.text().contains("private-body"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_uncertain_discord_final_edit_never_reposts_the_answer_or_deletes_the_message() {
     discord_live_answer(DiscordTurn::EditWithheld).await;
+    discord_live_answer(DiscordTurn::EditRateLimitStalled).await;
     discord_live_answer(DiscordTurn::EditDisconnected).await;
     discord_live_answer(DiscordTurn::EditServerError).await;
 }
@@ -391,7 +427,13 @@ async fn discord_runner(
     let mut replies = vec![listing(&[Discord])];
     let mut turns = Vec::new();
     let posts: &[&str] = match turn {
-        NoPost | EditRefused | EditWithheld | EditDisconnected | EditServerError => &[],
+        NoPost
+        | EditRefused
+        | EditRateLimited { .. }
+        | EditRateLimitStalled
+        | EditWithheld
+        | EditDisconnected
+        | EditServerError => &[],
         TwoPosts | Stream => &["first", "second"],
         EarlierPost | PostRefused | PostUnclear | AnswerUnclear | StopDuringPost | Failure => {
             &["first"]
@@ -431,6 +473,31 @@ async fn discord_runner(
     (runner_with(broker, model, 1), earlier)
 }
 
+fn discord_live_route(turn: DiscordTurn) -> crate::routes::BoundRoute {
+    use DiscordTurn::*;
+    let mut route = route(model_config());
+    let stream = match turn {
+        TwoPosts => false,
+        EditRateLimited { stream, .. } => stream,
+        NoPost | EarlierPost | EditRefused | EditRateLimitStalled | EditWithheld
+        | EditDisconnected | EditServerError | Stream | PostRefused | PostUnclear
+        | AnswerUnclear | StopDuringPost | Failure => true,
+    };
+    route.indicators.insert(
+        ConversationKind::Channel,
+        Arc::new(ResolvedLiveness {
+            settings: LivenessSettings {
+                mode: LivenessMode::Native,
+                progress: ProgressSurface::Message,
+                stream,
+                ..LivenessSettings::default()
+            },
+            ..ResolvedLiveness::default()
+        }),
+    );
+    route
+}
+
 async fn discord_live_answer(turn: DiscordTurn) {
     use DiscordTurn::*;
     use tokio::io::AsyncWriteExt as _;
@@ -445,20 +512,8 @@ async fn discord_live_answer(turn: DiscordTurn) {
         message_id: DISCORD_MESSAGE.into(),
         conversation_id: inbound.conversation.key(),
     });
-    let mut route = route(model_config());
-    let stream = !matches!(turn, TwoPosts);
-    route.indicators.insert(
-        ConversationKind::Channel,
-        Arc::new(ResolvedLiveness {
-            settings: LivenessSettings {
-                mode: LivenessMode::Native,
-                progress: ProgressSurface::Message,
-                stream,
-                ..LivenessSettings::default()
-            },
-            ..ResolvedLiveness::default()
-        }),
-    );
+    let route = discord_live_route(turn);
+    let stream = route.indicators[&ConversationKind::Channel].settings.stream;
     let cancel = crate::transport::CancelRequest::of(&inbound);
     let session = run_session(Arc::clone(&runner), route, inbound, driver(Discord, &base));
     let messages = format!("/api/v10/channels/{DISCORD_CHANNEL}/messages");
@@ -530,6 +585,18 @@ async fn discord_live_answer(turn: DiscordTurn) {
                     writes.push("final edit".into());
                     match turn {
                         EditRefused => status = "403 Forbidden",
+                        EditRateLimited { response, .. } => {
+                            socket.write_all(response.as_bytes()).await.unwrap();
+                            continue;
+                        }
+                        EditRateLimitStalled => {
+                            socket
+                                .write_all(b"HTTP/1.1 429 Busy\r\nContent-Length: 100\r\n\r\n")
+                                .await
+                                .unwrap();
+                            assert!(withheld.replace(socket).is_none());
+                            continue;
+                        }
                         EditServerError => status = "503 Service Unavailable",
                         EditDisconnected => continue,
                         EditWithheld => {
@@ -590,8 +657,10 @@ fn assert_discord_writes(turn: DiscordTurn, writes: &[String]) {
         Failure => vec!["progress", "first", "delete", &failed],
         EarlierPost => vec!["first", "progress", "final edit"],
         NoPost => vec!["progress", "final edit"],
-        EditRefused => vec!["progress", "final edit", "delete", "finished"],
-        EditWithheld | EditDisconnected | EditServerError => {
+        EditRefused | EditRateLimited { .. } => {
+            vec!["progress", "final edit", "delete", "finished"]
+        }
+        EditWithheld | EditRateLimitStalled | EditDisconnected | EditServerError => {
             vec!["progress", "final edit", notice]
         }
     };

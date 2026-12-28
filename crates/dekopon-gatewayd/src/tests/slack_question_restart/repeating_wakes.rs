@@ -184,7 +184,7 @@ async fn resume(
         command
     };
     let resumed = turn(path, routes, "alice", message, script).await;
-    assert!(resumed.posts.is_empty());
+    assert!(resumed.posts.is_empty(), "asked again for {command}");
     let prompt = resumed.model.prompt(0);
     assert!(
         prompt
@@ -520,30 +520,12 @@ async fn confirm_after_no(
 ) -> InboundMessage {
     save_choice(path, routes, choice);
     let before = saved_policy(path, routes);
-    let offer = turn(
-        path,
-        routes,
-        "alice",
-        inbound(chat, "Please set it"),
-        requested,
-    )
-    .await;
+    let post = offer(path, routes, inbound(chat, "Please set it"), requested).await;
     assert!(
         stored_wakes(&wake_store(path)).is_empty(),
         "{choice:?} {requested}"
     );
-    let [post] = offer.posts.as_slice() else {
-        panic!("expected one offer: {:?}", offer.posts);
-    };
-    let buttons = post["blocks"][1]["elements"].as_array().unwrap();
-    assert_eq!(
-        buttons
-            .iter()
-            .map(|b| b["text"]["text"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["Yes", "Just this once", "Not for 30 days", "Never"]
-    );
-    let message = press(path, routes, &as_slack_returns(post.clone()), index, None).await;
+    let message = press(path, routes, &post, index, None).await;
     assert!(stored_wakes(&wake_store(path)).is_empty());
     let saved = saved_policy(path, routes);
     match index {
@@ -556,6 +538,109 @@ async fn confirm_after_no(
         _ => assert_eq!(saved, RepeatPolicy::Never),
     }
     message
+}
+
+async fn offer(
+    path: &Path,
+    routes: &Arc<RoutingTable>,
+    message: InboundMessage,
+    requested: &str,
+) -> Value {
+    let offer = turn(path, routes, "alice", message, requested).await;
+    let [post] = offer.posts.as_slice() else {
+        panic!("expected one offer: {:?}", offer.posts);
+    };
+    let buttons = post["blocks"][1]["elements"].as_array().unwrap();
+    assert_eq!(
+        buttons
+            .iter()
+            .map(|b| b["text"]["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        REPEAT_LABELS
+    );
+    as_slack_returns(post.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn just_this_once_sets_the_reminder_after_a_watch_answer_changes_the_refusal() {
+    let routes = routes().await;
+    for initial in [RepeatChoice::Never, RepeatChoice::NotFor30Days] {
+        let row = change_refusal(&routes, initial, FOLLOW, REPEAT, None).await;
+        assert_eq!(row["note"], "Look at the open pull requests.");
+        assert_eq!(row["kind"]["everySeconds"], 86400);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn just_this_once_sets_or_renews_the_watch_after_a_reminder_answer_changes_the_refusal() {
+    let routes = routes().await;
+    let link = "https://github.com/acme/widget/actions/workflows/ci.yml";
+    let watch = format!("wake on {link} check --where branch=main");
+    let previous = format!("wake on {link} review --asked");
+    for initial in [RepeatChoice::Never, RepeatChoice::NotFor30Days] {
+        for existing in [None, Some(previous.as_str())] {
+            let row = change_refusal(&routes, initial, REPEAT, &watch, existing).await;
+            assert_eq!(row["note"], "check");
+            assert_eq!(row["kind"]["target"], json!([link]));
+            assert_eq!(row["kind"]["branches"], json!(["main"]));
+        }
+    }
+}
+
+async fn change_refusal(
+    routes: &Arc<RoutingTable>,
+    initial: RepeatChoice,
+    first: &str,
+    second: &str,
+    existing: Option<&str>,
+) -> Value {
+    let directory = temporary();
+    let path = directory.path();
+    let other = "1700000000.000002";
+    let in_thread = |id| inbound_at(Chat::Group, other, id, "Set it here");
+    if let Some(command) = existing {
+        turn(path, routes, "alice", in_thread(other), command).await;
+    }
+    let before = stored_wakes(&wake_store(path));
+    assert_eq!(before.len(), usize::from(existing.is_some()));
+    save_choice(path, routes, initial);
+    let first = offer(
+        path,
+        routes,
+        inbound(Chat::Group, "Set it"),
+        &format!("{first} --asked"),
+    )
+    .await;
+    let requested = format!("{second} --asked");
+    let pending = offer(path, routes, in_thread("1700000000.000003"), &requested).await;
+    assert_eq!(first["thread_ts"], ROOT);
+    assert_eq!(pending["thread_ts"], other);
+    let change = match initial {
+        RepeatChoice::Never => 2,
+        RepeatChoice::NotFor30Days => 3,
+        RepeatChoice::Yes => panic!("expected a refusal"),
+    };
+    press(path, routes, &first, change, None).await;
+    let saved = saved_policy(path, routes);
+    assert!(matches!(
+        (&saved, initial),
+        (RepeatPolicy::NotUntil(_), RepeatChoice::Never)
+            | (RepeatPolicy::Never, RepeatChoice::NotFor30Days)
+    ));
+    let answer = press(path, routes, &pending, 1, None).await;
+    assert_eq!(stored_wakes(&wake_store(path)), before);
+    resume(path, routes, answer, second, 1).await;
+    let [row]: [Value; 1] = stored_wakes(&wake_store(path)).try_into().unwrap();
+    assert_eq!(row["anchor"]["conversation"]["thread"], other);
+    if let [previous] = before.as_slice() {
+        assert_eq!(row["id"], previous["id"]);
+    }
+    assert_eq!(saved_policy(path, routes), saved);
+
+    offer(path, routes, in_thread("1700000000.000300"), &requested).await;
+    assert_eq!(stored_wakes(&wake_store(path)), std::slice::from_ref(&row));
+    assert_eq!(saved_policy(path, routes), saved);
+    row
 }
 
 async fn requested_after_no(chat: Chat, command: &str) {
@@ -591,6 +676,7 @@ async fn just_this_once_covers_only_one_matching_command_in_the_answer_turn() {
         (repeat, repeat.replace("review", "stretch"), 0),
         (repeat, format!("{repeat} --from 5m"), 0),
         (&follow, follow.replace("/42", "/43"), 0),
+        (&follow, follow.replace("Report", "Summarize"), 0),
         (&follow, format!("{follow} --where conclusion=success"), 0),
         (
             &follow,

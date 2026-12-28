@@ -23,7 +23,11 @@ pub(super) enum Chat {
 }
 
 pub(super) fn inbound(chat: Chat, text: &str) -> InboundMessage {
-    let mut inbound = room_message("u1", ROOT, ROOT, text);
+    inbound_at(chat, ROOT, ROOT, text)
+}
+
+fn inbound_at(chat: Chat, root: &str, id: &str, text: &str) -> InboundMessage {
+    let mut inbound = room_message("u1", id, root, text);
     inbound.transport = "scientist-slack".into();
     inbound.assets.clear();
     let (kind, room) = match chat {
@@ -44,8 +48,8 @@ pub(super) fn inbound(chat: Chat, text: &str) -> InboundMessage {
     }
     inbound.liveness = Some(LivenessTarget::Slack {
         channel_id: "GROOM".into(),
-        thread_ts: ROOT.into(),
-        message_ts: ROOT.into(),
+        thread_ts: root.into(),
+        message_ts: id.into(),
         initiator_user_id: "U1".into(),
         initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),

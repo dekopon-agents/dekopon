@@ -2127,7 +2127,23 @@ impl DiscordDriver {
             .await
             .map_err(super::request_failed)?;
         if response.status().as_u16() == 429 {
-            self.rate_limit(route, response).await?;
+            if let Err(error) = self.rate_limit(route, response).await {
+                if route.call != Call::Edit {
+                    return Err(error);
+                }
+                if let TransportError::Request(source) = &error
+                    && source
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_timeout)
+                {
+                    return Err(error);
+                }
+                tracing::debug!(
+                    event = "gateway_discord_rate_limit_unreadable",
+                    cause = error.category(),
+                    "gateway.discord.rate_limit.unreadable"
+                );
+            }
             return Err(TransportError::Service {
                 code: "http-429".into(),
             });
