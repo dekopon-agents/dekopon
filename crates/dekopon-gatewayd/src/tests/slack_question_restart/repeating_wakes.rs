@@ -546,6 +546,62 @@ async fn just_this_once_covers_only_one_matching_command_in_the_answer_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn just_this_once_matches_all_workflow_branches_on_creation_and_renewal() {
+    let routes = routes().await;
+    let workflow = "wake on https://github.com/acme/widget/actions/workflows/ci.yml check --asked";
+    let release = format!("{workflow} --where branch=release/1.2");
+    let main = format!("{workflow} --where branch=main");
+    let multiple = format!("{release},main");
+    let other = format!("{release},next");
+    for (proposal, changed, branches) in [
+        (release.as_str(), main.as_str(), json!(["release/1.2"])),
+        (&release, workflow, json!(["release/1.2"])),
+        (&multiple, &other, json!(["release/1.2", "main"])),
+        (workflow, &release, Value::Null),
+    ] {
+        let directory = temporary();
+        let path = directory.path();
+        let message =
+            confirm_after_no(path, &routes, Chat::Group, RepeatChoice::Never, proposal, 1).await;
+        let refused = turn(path, &routes, "alice", message, changed).await;
+        assert_eq!(refused.posts.len(), 1, "{changed}");
+        assert!(stored_wakes(&wake_store(path)).is_empty());
+        assert_eq!(saved_policy(path, &routes), RepeatPolicy::Never);
+
+        let directory = temporary();
+        let path = directory.path();
+        let message = confirm_after_no(
+            path,
+            &routes,
+            Chat::Group,
+            RepeatChoice::NotFor30Days,
+            proposal,
+            1,
+        )
+        .await;
+        let paused = saved_policy(path, &routes);
+        let twice = format!("{proposal}; {proposal}");
+        let resumed = turn(path, &routes, "alice", message, &twice).await;
+        let rows = stored_wakes(&wake_store(path));
+        assert_eq!(rows.len(), 1, "{proposal}");
+        assert_eq!(rows[0]["kind"]["branches"], branches);
+        assert_eq!(resumed.posts.len(), 1, "{twice}");
+        assert_eq!(saved_policy(path, &routes), paused);
+
+        let shown = as_slack_returns(resumed.posts[0].clone());
+        let mut message = press(path, &routes, &shown, 1, None).await;
+        let MessageId::QuestionAnswer(answer) = &mut message.message_id else {
+            panic!("expected a renewal answer")
+        };
+        answer.id = "1700000000.000400".into();
+        let refused = turn(path, &routes, "alice", message, changed).await;
+        assert_eq!(refused.posts.len(), 1, "{changed}");
+        assert_eq!(stored_wakes(&wake_store(path)), rows);
+        assert_eq!(saved_policy(path, &routes), paused);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_ordinary_question_with_the_same_buttons_never_changes_repeat_settings() {
     let routes = routes().await;
     let prefix = "🔎".repeat(50);

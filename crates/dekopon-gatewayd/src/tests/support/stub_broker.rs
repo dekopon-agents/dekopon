@@ -124,6 +124,7 @@ pub(crate) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
     "gateway-actions.list-wakes",
     "gateway-actions.cancel-wake",
     "gateway-actions.subscribe",
+    dekopon_core::github::FOLLOW_CAPABILITY,
     "gateway-actions.list-subscriptions",
     "gateway-actions.cancel-subscription",
     "gateway-actions.check-watch",

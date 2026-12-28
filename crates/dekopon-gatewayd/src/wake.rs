@@ -1040,7 +1040,14 @@ impl WakeRegistrar for SessionWakes {
                     request.note
                 )
             },
-            || (&request.links, &request.conclusions, &request.note),
+            || {
+                (
+                    &request.links,
+                    &request.conclusions,
+                    &request.branches,
+                    &request.note,
+                )
+            },
         )?;
         self.store.subscribe(
             anchor,
