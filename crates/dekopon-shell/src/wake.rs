@@ -14,7 +14,6 @@ use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Iso8601};
 
 use crate::{
-    QuestionKind,
     builtins::{BuiltinContext, CommandFailure, CommandResult},
     script_process::HostWord,
 };
@@ -974,11 +973,11 @@ pub(crate) fn wake(
     let text = match result {
         Err(WakeRefusal::Offer(question)) => {
             let questions = context.invoker.questions().ok_or_else(|| {
-                match question.kind {
-                    QuestionKind::ConfirmRepeat(_) => CommandFailure::usage(
+                match recurrence {
+                    Recurrence::Requested => CommandFailure::usage(
                         "wake: This person's saved choice requires a button press to confirm this request. This turn cannot show confirmation buttons. Continue without setting it.",
                     ),
-                    QuestionKind::Ask | QuestionKind::RepeatingWakes => {
+                    Recurrence::Other | Recurrence::Suggested => {
                         CommandFailure::usage(format!("wake: {}", WakeRefusal::NoButtons))
                     }
                 }
