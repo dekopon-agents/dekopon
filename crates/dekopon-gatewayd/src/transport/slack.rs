@@ -1718,12 +1718,20 @@ fn fits_update(text: &str) -> bool {
 }
 
 fn notification_text(text: &str) -> &str {
+    notification_prefix(text, NOTIFICATION_MAX_LENGTH)
+}
+
+fn notification_prefix(text: &str, limit: usize) -> &str {
     let mut length = 0;
     let cut = text.char_indices().find_map(|(offset, character)| {
         length += slack_length(character);
-        (length > NOTIFICATION_MAX_LENGTH).then_some(offset)
+        (length > limit).then_some(offset)
     });
     &text[..cut.unwrap_or(text.len())]
+}
+
+pub(crate) fn notification_length(text: &str) -> usize {
+    text.chars().map(slack_length).sum()
 }
 
 // Slack counts `&` as `&amp;` and an emoji as its name, and 60 allows for a long one.
