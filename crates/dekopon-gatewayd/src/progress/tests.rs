@@ -2340,7 +2340,7 @@ async fn telegram_turn(
     let base = format!("http://{}", listener.local_addr().unwrap());
     let stream = settings.settings.stream;
     let mut input = inputs(
-        crate::tests::telegram_with(&base, LivenessMode::Native).driver(),
+        crate::tests::telegram(&base).driver(),
         ProgressDetail::Plain,
         settings,
         SessionCancellation::new(),

@@ -1724,19 +1724,6 @@ fn build_transport(
     generation: &gateway::CurrentGeneration,
     github_mounts: &mut HashMap<std::net::SocketAddr, (String, String)>,
 ) -> Result<Box<dyn ChatTransport>, TransportError> {
-    let surface = |liveness: &LivenessConfig| {
-        let mut settings = liveness.settings();
-        if config
-            .routes
-            .iter()
-            .filter(|route| route.transport == spec.name())
-            .flat_map(|route| route.indicators.values())
-            .any(|resolved| resolved.settings.mode == LivenessMode::Native)
-        {
-            settings.mode = LivenessMode::Native;
-        }
-        settings
-    };
     Ok(match spec {
         TransportConfig::Fauxlack {
             name, server, bot, ..
@@ -1800,8 +1787,8 @@ fn build_transport(
             name,
             bot_token_env,
             message_content,
-            liveness,
             endpoint,
+            ..
         } => Box::new(DiscordTransport::new(
             name.clone(),
             endpoint
@@ -1813,7 +1800,6 @@ fn build_transport(
             } else {
                 MessageContent::Withheld
             },
-            surface(liveness),
         )?),
         TransportConfig::WhatsappCloudApi {
             name,
@@ -1825,7 +1811,6 @@ fn build_transport(
             waba_id,
             phone_number_id,
             graph_api_version,
-            liveness,
             graph_endpoint,
             ..
         } => {
@@ -1842,7 +1827,6 @@ fn build_transport(
                 transport::read_credential(app_secret_env)?,
                 transport::read_credential(verify_token_env)?,
                 transport::read_credential(access_token_env)?,
-                surface(liveness),
             )?;
             match github_mounts.remove(bind) {
                 Some((name, secret)) => Box::new(GithubTransport::new(
@@ -1858,15 +1842,14 @@ fn build_transport(
         TransportConfig::TelegramLongPoll {
             name,
             bot_token_env,
-            liveness,
             endpoint,
+            ..
         } => Box::new(TelegramTransport::new(
             name.clone(),
             endpoint
                 .clone()
                 .unwrap_or_else(|| config::TELEGRAM_ENDPOINT.to_owned()),
             transport::read_credential(bot_token_env)?,
-            surface(liveness),
         )?),
     })
 }

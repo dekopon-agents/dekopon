@@ -56,14 +56,7 @@ fn ask(service: PostService, kind: ConversationKind) -> InboundMessage {
 fn driver(service: PostService, base: &str) -> Arc<dyn ChatDriver> {
     match service {
         Discord => discord(base).driver(),
-        WhatsApp => whatsapp_transport(
-            "wa",
-            "127.0.0.1:0".parse().unwrap(),
-            base,
-            "test",
-            LivenessSettings::default(),
-        )
-        .driver(),
+        WhatsApp => whatsapp_transport("wa", "127.0.0.1:0".parse().unwrap(), base, "test").driver(),
         Slack => slack(base).driver(),
     }
 }

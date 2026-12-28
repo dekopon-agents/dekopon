@@ -21,10 +21,6 @@ fn whatsapp() -> (WhatsappTransport, std::net::SocketAddr) {
         "secret".to_owned(),
         "verify".to_owned(),
         "access".to_owned(),
-        LivenessSettings {
-            mode: LivenessMode::Native,
-            ..LivenessSettings::default()
-        },
     )
     .expect("transport");
     (transport, address)

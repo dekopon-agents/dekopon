@@ -624,6 +624,9 @@ async fn whatsapp_gif_and_webp_refusals_reach_the_agent_before_the_final_reply()
         ]);
         let mut route = route(model_config());
         route.transport = "wa".to_owned();
+        route
+            .indicators
+            .insert(message.conversation.kind, Arc::default());
         run_session(
             runner(broker, Arc::clone(&models), 4),
             route,

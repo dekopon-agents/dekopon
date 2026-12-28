@@ -256,24 +256,18 @@ pub(crate) fn discord_handler_with_logins_left(
 }
 
 pub(crate) fn discord(endpoint: &str) -> crate::transport::discord::DiscordTransport {
-    discord_with(
-        endpoint,
-        MessageContent::Withheld,
-        LivenessSettings::default(),
-    )
+    discord_with(endpoint, MessageContent::Withheld)
 }
 
 pub(crate) fn discord_with(
     endpoint: &str,
     content: MessageContent,
-    liveness: LivenessSettings,
 ) -> crate::transport::discord::DiscordTransport {
     crate::transport::discord::DiscordTransport::new(
         "community-discord".to_owned(),
         endpoint.to_owned(),
         "discord-test-bot-token".to_owned(),
         content,
-        liveness,
     )
     .expect("Discord transport builds")
 }

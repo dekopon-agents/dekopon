@@ -98,7 +98,7 @@ async fn telegram_liveness_and_replies_stay_inside_the_inbound_topic() {
         }
         polls(path, body)
     });
-    let mut transport = telegram_with(&http.base, LivenessMode::Native);
+    let mut transport = telegram(&http.base);
     transport.connect().await.expect("Telegram connects");
     let message = next_message(&mut transport).await;
 
@@ -358,7 +358,6 @@ async fn telegram_call_failures_never_render_bot_tokens() {
         "token-bearing-telegram".to_owned(),
         endpoint,
         TOKEN.to_owned(),
-        liveness_settings(LivenessMode::Native),
     )
     .expect("build token-owning transport");
     let fetcher = transport

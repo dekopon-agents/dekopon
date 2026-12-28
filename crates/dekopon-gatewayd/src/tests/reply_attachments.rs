@@ -1023,7 +1023,6 @@ async fn a_kept_answer_and_the_next_one_arrive_whole_beside_one_file_on_every_ot
                 "127.0.0.1:0".parse().unwrap(),
                 &whatsapp_http.base,
                 "secret",
-                LivenessSettings::default(),
             )
             .driver(),
         ),
@@ -1894,14 +1893,7 @@ async fn each_chat_driver_declares_its_attachments_per_reply() {
         ("telegram", telegram(endpoint).driver(), one_at_a_time(4)),
         (
             "whatsapp",
-            whatsapp_transport(
-                "wa",
-                "127.0.0.1:0".parse().unwrap(),
-                endpoint,
-                "secret",
-                LivenessSettings::default(),
-            )
-            .driver(),
+            whatsapp_transport("wa", "127.0.0.1:0".parse().unwrap(), endpoint, "secret").driver(),
             one_at_a_time(4),
         ),
     ];

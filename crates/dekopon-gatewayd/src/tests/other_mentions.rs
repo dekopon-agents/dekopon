@@ -149,11 +149,7 @@ async fn a_followed_discord_message_that_mentions_only_somebody_else_says_so_in_
         let socket =
             spawn_discord_socket_mock(vec![discord_dispatch(2, "MESSAGE_CREATE", event)], None);
         let http = spawn_http_mock(discord_handler(socket.url.clone()));
-        let mut transport = discord_with(
-            &http.base,
-            MessageContent::Requested,
-            LivenessSettings::default(),
-        );
+        let mut transport = discord_with(&http.base, MessageContent::Requested);
         transport.connect().await.unwrap();
         let message = next_message(&mut transport).await;
         assert_eq!(message.text, text);
