@@ -669,6 +669,7 @@ impl HelperRequest {
 
 #[derive(Default)]
 pub struct ScriptNotes {
+    pub turn: dekopon_process::SubagentTurn,
     pub runs: dekopon_process::SubagentNotes,
     history: String,
     history_limit: usize,
@@ -679,16 +680,83 @@ impl ScriptNotes {
         self.history_limit = limits.max_bytes;
     }
 
-    fn finish_script(&mut self) -> String {
+    pub fn for_job(&self) -> Self {
+        Self {
+            turn: self.turn,
+            ..Self::default()
+        }
+    }
+
+    fn finish_script(
+        &mut self,
+        runs: &[dekopon_process::SubagentSummary],
+        limit: Option<dekopon_process::SubagentLimit>,
+    ) -> String {
         let mut suffix = String::new();
-        for run in std::mem::take(&mut self.runs).snapshot() {
-            let line = format!("\n{run}");
+        for run in runs {
+            let line = format!("\n{}", run.for_parent(Some(self.turn), limit));
             if self.history.len() + line.len() <= self.history_limit {
                 self.history.push_str(&line);
             }
             suffix.push_str(&line);
         }
         suffix
+    }
+}
+
+impl PromptLimits {
+    fn subagent_limit(
+        self,
+        cancellation: Option<&dyn CancellationProbe>,
+        calls: u32,
+    ) -> Option<dekopon_process::SubagentLimit> {
+        if cancellation.is_some_and(|probe| match probe.cancel_source() {
+            Some(CancelSource::Budget {
+                limit: crate::BudgetLimit::WallClock,
+            }) => true,
+            Some(CancelSource::User { .. } | CancelSource::Operator | CancelSource::Restart)
+            | None => probe.out_of_time().is_some(),
+        }) {
+            Some(dekopon_process::SubagentLimit::Time)
+        } else if calls >= self.max_capability_calls {
+            Some(dekopon_process::SubagentLimit::Calls)
+        } else {
+            None
+        }
+    }
+}
+
+struct ScriptReport {
+    message: usize,
+    exchange: crate::memory::ExchangeIndex,
+    runs: Vec<dekopon_process::SubagentSummary>,
+    suffix: std::ops::Range<usize>,
+    receipt: Option<dekopon_core::spool::Receipt>,
+    exit: RecordedOutcome,
+    uncertain: bool,
+}
+
+impl ScriptReport {
+    fn finish(
+        self,
+        notes: &dekopon_concurrency::Mutex<ScriptNotes>,
+        limit: Option<dekopon_process::SubagentLimit>,
+        messages: &mut [ModelMessage],
+        record: &mut RecordBuilder,
+    ) {
+        if let Some(ModelMessage::ToolResults { content, .. }) = messages.get_mut(self.message) {
+            let mut suffix = notes.lock().finish_script(&self.runs, limit);
+            if self.uncertain {
+                suffix.push('\n');
+                suffix.push_str(CUT_COMMAND);
+            }
+            if content.get(self.suffix.clone()) == Some(&suffix) {
+                return;
+            }
+            let end = self.suffix.start + suffix.len();
+            content.replace_range(self.suffix, &suffix);
+            record.revise_result(self.exchange, &content[..end], self.exit, self.receipt);
+        }
     }
 }
 
@@ -1900,7 +1968,9 @@ where
                 )
             }));
         };
-        for (position, call) in turn.tool_calls.iter().enumerate() {
+        let mut reports = Vec::new();
+        let mut calls = turn.tool_calls.iter().enumerate();
+        let dispatched: Result<(), PromptError> = calls.try_for_each(|(position, call)| {
             if position > 0 {
                 (checkpoint.observe)(messages);
             }
@@ -1950,7 +2020,7 @@ where
                         rejections.accept(record);
                         record.exchange(call, &format!("chat-asset:{id} was shown when it was fetched and is not replayed; call fetch_chat_asset to see it again."), RecordedOutcome::Exit(0));
                         media.push(*message);
-                        continue;
+                        return Ok(());
                     }
                     Ok(AssetResult::Text(outcome)) => Ok(outcome),
                     Err(error) => Err(error.into()),
@@ -1969,7 +2039,7 @@ where
                             ToolRejection::new(error, BAD_SCRIPT_ARGUMENTS_FEEDBACK.to_owned());
                         rejections.answer(messages, record, &[call], rejection)?;
                         save(messages, lease);
-                        continue;
+                        return Ok(());
                     }
                 };
                 rejections.accept(record);
@@ -2037,15 +2107,26 @@ where
                 script_calls = script_calls.saturating_add(1);
                 let mut outcome = outcome;
                 let exit = RecordedOutcome::Exit(outcome.exit_code.get());
+                let mut pending = None;
                 let mut suffix = String::new();
                 if let Some(notes) = notes {
-                    suffix = notes.lock().finish_script();
-                    if runtime.take_uncertain_call() {
-                        suffix.push('\n');
-                        suffix.push_str(CUT_COMMAND);
+                    let limit = limits.subagent_limit(cancellation, runtime.capability_calls_used());
+                    let mut notes = notes.lock();
+                    let runs = std::mem::take(&mut notes.runs).snapshot();
+                    if turn.tool_calls.len() > 1 && !runs.is_empty() {
+                        // The restart log needs this script now, but later tools can spend the last call.
+                        suffix = notes.for_job().finish_script(&runs, limit);
+                        pending = Some(runs);
+                    } else {
+                        suffix = notes.finish_script(&runs, limit);
                     }
                 }
-                let text = if let Some(whole) = outcome.whole.take() {
+                let uncertain = notes.is_some() && runtime.take_uncertain_call();
+                if uncertain {
+                    suffix.push('\n');
+                    suffix.push_str(CUT_COMMAND);
+                }
+                let (mut text, receipt) = if let Some(whole) = outcome.whole.take() {
                     let kept = if whole.copy().is_none() {
                         Kept::Nowhere
                     } else if stopped.is_err() {
@@ -2055,24 +2136,39 @@ where
                     } else {
                         runtime.keep_output(&whole, arguments.participant.as_deref())
                     };
-                    let (mut preview, receipt) = whole.settle(kept);
-                    preview.push_str(&suffix);
-                    outcome.output = format!("{preview}\n{receipt}");
-                    record.exchange_with_receipt(call, &preview, exit, Some(receipt));
-                    format_script_outcome(&outcome)
+                    let (preview, receipt) = whole.settle(kept);
+                    (preview, Some(receipt))
                 } else {
-                    let mut text = format_script_outcome(&outcome);
-                    text.push_str(&suffix);
-                    record.exchange(call, &text, exit);
-                    text
+                    (format_script_outcome(&outcome), None)
                 };
+                let start = text.len();
+                text.push_str(&suffix);
+                let end = text.len();
+                if let Some(receipt) = &receipt {
+                    outcome.output = format!("{text}\n{receipt}");
+                    text = format_script_outcome(&outcome);
+                }
+                let exchange = record.exchange_with_receipt(call, &text[..end], exit, receipt.clone());
+                if let Some(runs) = pending {
+                    reports.push(ScriptReport {
+                        message: messages.len(),
+                        exchange,
+                        runs,
+                        suffix: start..end,
+                        receipt,
+                        exit,
+                        uncertain,
+                    });
+                }
                 if stopped.is_err() {
                     record.script_interrupted();
                 }
                 messages.push(ModelMessage::tool(call.id.clone(), text));
-                save(messages, lease);
+                if reports.is_empty() || position + 1 < turn.tool_calls.len() {
+                    save(messages, lease);
+                }
                 stopped.inspect_err(|_| undispatched(messages, position + 1))?;
-                continue;
+                return Ok(());
             } else {
                 use crate::memory_tools::Dispatched;
                 match memory_tools.map_or(Ok(Dispatched::NotMemory), |memory| {
@@ -2087,7 +2183,7 @@ where
                             "[gateway: read the original record for the quoted post]",
                             RecordedOutcome::Exit(0),
                         );
-                        continue;
+                        return Ok(());
                     }
                     Ok(Dispatched::Removed) => {
                         removals = removals.saturating_add(1);
@@ -2110,7 +2206,18 @@ where
                 Err(rejection) => rejections.answer(messages, record, &[call], rejection)?,
             }
             save(messages, lease);
+            Ok(())
+        });
+        if let Some(notes) = notes
+            && !reports.is_empty()
+        {
+            let limit = limits.subagent_limit(cancellation, runtime.capability_calls_used());
+            for report in reports {
+                report.finish(notes, limit, messages, record);
+            }
+            save(messages, lease);
         }
+        dispatched?;
         messages.extend(media);
         let questions = runtime.questions();
         let asked = questions.and_then(Questions::text);

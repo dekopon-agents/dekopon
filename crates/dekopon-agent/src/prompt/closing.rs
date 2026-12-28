@@ -125,6 +125,51 @@ fn run(
 }
 
 #[test]
+fn the_parents_own_cutoff_prevents_more_messages_to_a_helper() {
+    let runtime = RecordingRuntime::new(1);
+    let clock = Clock {
+        runtime: &runtime,
+        out_after: 1,
+    };
+    let model = Model::new([work("one"), Ok(answer("found it"))]);
+    let notes = dekopon_concurrency::Mutex::new("test.notes", super::ScriptNotes::default());
+    notes.lock().runs.update(dekopon_process::SubagentSummary {
+        details: dekopon_process::SubagentDetails {
+            id: "s7".into(),
+            model: "reviewer".into(),
+            task: "review".into(),
+            remaining: None,
+            unread: 0,
+            unavailable: None,
+        },
+        run: 1,
+        one_shot: None,
+        report: Some(dekopon_process::SubagentReport::Interrupted(
+            "timed out after 2 s".into(),
+        )),
+    });
+    let (result, _) = run(
+        &model,
+        &runtime,
+        SessionInputs::new("review", limits(8, 8))
+            .with_script_notes(Some(&notes))
+            .with_cancellation(&clock),
+    );
+    assert_eq!(
+        result.unwrap().limit,
+        Some(Limit::Time { allowed: ALLOWED })
+    );
+    assert!(
+        model.requests.lock()[1]
+            .messages
+            .iter()
+            .filter_map(ModelMessage::content)
+            .any(|text| text
+                .ends_with("[s7 timed out after 2 s · cannot continue: your time ran out]"))
+    );
+}
+
+#[test]
 fn any_limit_reached_mid_job_makes_one_more_call_that_answers_with_the_findings() {
     for (results, max_steps, out_after, limit, said) in [
         (

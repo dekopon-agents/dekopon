@@ -295,7 +295,12 @@ struct Recovered {
 }
 
 impl Recovered {
-    fn read(path: PathBuf, id: JobId, now: SystemTime) -> io::Result<Option<Self>> {
+    fn read(
+        path: PathBuf,
+        id: JobId,
+        now: SystemTime,
+        histories: &Histories,
+    ) -> io::Result<Option<Self>> {
         let input = File::open(&path)?;
         let written = input.metadata()?.modified()?;
         let mut lines = BufReader::new(input);
@@ -326,7 +331,21 @@ impl Recovered {
             };
             match line {
                 Line::FailurePosted => failure_posted = true,
-                Line::End { after, result } => {
+                Line::End { after, mut result } => {
+                    let restored: std::collections::BTreeSet<_> = record
+                        .helpers
+                        .iter()
+                        .filter(|(id, _)| histories.restart_state(*id).is_some())
+                        .map(|(_, note)| &note.details.id)
+                        .collect();
+                    for run in &mut Arc::make_mut(&mut result).subagents {
+                        if run.report.is_some()
+                            && run.details.unavailable.is_none()
+                            && !restored.contains(&run.details.id)
+                        {
+                            run.details.unavailable = Some("the gateway restarted".to_owned());
+                        }
+                    }
                     due.at_ms = millis(
                         record
                             .began
@@ -520,7 +539,7 @@ impl Jobs {
                 continue;
             }
             drop(table);
-            match Recovered::read(entry.path(), id, now) {
+            match Recovered::read(entry.path(), id, now, histories) {
                 Ok(Some(job)) => {
                     found.insert(id, job);
                 }
@@ -655,9 +674,14 @@ mod tests {
         jobs.seal();
         file.print(JobPrint::bytes(b"last".to_vec()));
         drop(admitted);
-        let job = Recovered::read(file.path.clone(), JobId::new(1), SystemTime::now())
-            .unwrap()
-            .unwrap();
+        let job = Recovered::read(
+            file.path.clone(),
+            JobId::new(1),
+            SystemTime::now(),
+            &Histories::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(job.result.outcome, JobOutcome::Interrupted);
         assert_eq!(job.result.output.fit(|_| true).unwrap().0, "first last");
     }
@@ -678,6 +702,21 @@ mod tests {
             )
             .unwrap();
         let done = Ended {
+            subagents: vec![dekopon_process::SubagentSummary {
+                details: dekopon_process::SubagentDetails {
+                    id: "s7".into(),
+                    model: "reviewer".into(),
+                    task: "check".into(),
+                    remaining: None,
+                    unread: 0,
+                    unavailable: None,
+                },
+                run: 2,
+                one_shot: None,
+                report: Some(dekopon_process::SubagentReport::Interrupted(
+                    "out of steps · reviewer high · 20 s · 10 tokens".into(),
+                )),
+            }],
             exit: ExitCode::SUCCESS,
             ending: Ending::Ran { expired: false },
             ..Ended::abandoned("done")
@@ -687,9 +726,18 @@ mod tests {
         admitted
             .run
             .finish_with_trace(done, None, tracing::Span::none());
-        let job = Recovered::read(file.path.clone(), JobId::new(1), SystemTime::now())
-            .unwrap()
-            .unwrap();
+        let job = Recovered::read(
+            file.path.clone(),
+            JobId::new(1),
+            SystemTime::now(),
+            &Histories::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            job.result.subagents[0].to_string(),
+            "[s7 out of steps · reviewer high · 20 s · 10 tokens · cannot continue: the gateway restarted]"
+        );
         assert_eq!(job.result.outcome, JobOutcome::Succeeded);
         assert_eq!(job.result.output.fit(|_| true).unwrap().0, "done");
     }
@@ -726,7 +774,7 @@ mod tests {
             }}),
         )
         .unwrap();
-        let job = Recovered::read(path, id, SystemTime::now())
+        let job = Recovered::read(path, id, SystemTime::now(), &Histories::default())
             .unwrap()
             .unwrap();
         assert_eq!(job.result.outcome, JobOutcome::Succeeded);
@@ -761,12 +809,17 @@ mod tests {
         file.helper(
             HelperId(7),
             dekopon_process::SubagentSummary {
-                id: "s7".into(),
-                task: "read".into(),
-                model: "reader".into(),
-                remaining: None,
-                unread: 0,
-                unavailable: None,
+                run: 0,
+                one_shot: None,
+                report: None,
+                details: dekopon_process::SubagentDetails {
+                    id: "s7".into(),
+                    task: "read".into(),
+                    model: "reader".into(),
+                    remaining: None,
+                    unread: 0,
+                    unavailable: None,
+                },
             },
         );
         file.print(JobPrint::bytes(b"first\n".to_vec()));
@@ -778,12 +831,19 @@ mod tests {
         drop(file);
         assert!(path.metadata().unwrap().len() < 1_048_576);
         let now = SystemTime::now();
-        let first = Recovered::read(path.clone(), id, now).unwrap().unwrap();
-        let next = Recovered::read(path, id, now + Duration::from_secs(30))
+        let first = Recovered::read(path.clone(), id, now, &Histories::default())
             .unwrap()
             .unwrap();
+        let next = Recovered::read(
+            path,
+            id,
+            now + Duration::from_secs(30),
+            &Histories::default(),
+        )
+        .unwrap()
+        .unwrap();
         for job in [&first, &next] {
-            assert_eq!(job.result.subagents[0].id, "s7");
+            assert_eq!(job.result.subagents[0].details.id, "s7");
             let report = notice(now, std::slice::from_ref(&job.file), &Histories::default());
             assert_eq!(report.matches("s7 has no saved history").count(), 1);
         }

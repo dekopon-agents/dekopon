@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use dekopon_concurrency::Mutex;
 use dekopon_model::inference::{AttemptOutcome, AttemptTiming};
-use dekopon_model_token_governor::Cost;
+use dekopon_model_token_governor::{Cost, ModelUsage};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Spent {
@@ -11,19 +11,26 @@ pub(super) struct Spent {
 }
 
 impl Spent {
-    fn of(outcome: AttemptOutcome, timing: AttemptTiming) -> Self {
-        let (usage, paid) = match outcome {
-            AttemptOutcome::Succeeded(usage) => (usage, true),
+    fn of(outcome: AttemptOutcome, timing: AttemptTiming) -> Option<(Self, Option<u64>)> {
+        let usage = match outcome {
             // A call refused before it began to answer is not charged, so it leaves no gap.
-            AttemptOutcome::Cancelled(usage) | AttemptOutcome::Failed(usage) => {
-                (usage, usage.is_some() || timing.first_content.is_some())
+            AttemptOutcome::Cancelled(None) | AttemptOutcome::Failed(None)
+                if timing.first_content.is_none() =>
+            {
+                return None;
             }
+            AttemptOutcome::Succeeded(usage)
+            | AttemptOutcome::Cancelled(usage)
+            | AttemptOutcome::Failed(usage) => usage,
         };
         let priced = usage.and_then(|usage| usage.cost);
-        Self {
-            priced,
-            unpriced: paid && priced.is_none(),
-        }
+        Some((
+            Self {
+                priced,
+                unpriced: priced.is_none(),
+            },
+            usage.and_then(tokens),
+        ))
     }
 
     fn and(self, other: Self) -> Self {
@@ -62,7 +69,30 @@ fn printed(dollars: f64) -> String {
 }
 
 #[derive(Clone, Copy, Default)]
+pub(crate) struct Usage {
+    pub(crate) tokens: Option<u64>,
+    pub(crate) pending: bool,
+    pub(crate) dollars: Option<f64>,
+}
+
+pub(super) fn tokens(usage: ModelUsage) -> Option<u64> {
+    usage
+        .total_tokens
+        .or_else(|| usage.input_tokens?.checked_add(usage.output_tokens?))
+}
+
+#[derive(Clone, Copy, Default)]
+enum Reported {
+    #[default]
+    NoCalls,
+    Total(u64),
+    Unknown,
+}
+
+#[derive(Clone, Copy, Default)]
 struct Sums {
+    pending: bool,
+    reported: Reported,
     own: Spent,
     helpers: Spent,
     working: u32,
@@ -77,9 +107,35 @@ impl Default for Tally {
 }
 
 impl Tally {
+    pub(crate) fn admitted(&self) {
+        self.0.lock().pending = true;
+    }
+
+    pub(crate) fn usage(&self) -> Usage {
+        let sums = self.0.lock();
+        Usage {
+            tokens: match sums.reported {
+                Reported::Total(n) => Some(n),
+                Reported::NoCalls | Reported::Unknown => None,
+            },
+            pending: sums.pending,
+            dollars: sums.own.dollars().filter(|_| !sums.own.unpriced),
+        }
+    }
+
     pub(crate) fn call(&self, outcome: AttemptOutcome, timing: AttemptTiming) {
         let mut sums = self.0.lock();
-        sums.own = sums.own.and(Spent::of(outcome, timing));
+        sums.pending = false;
+        let Some((spent, tokens)) = Spent::of(outcome, timing) else {
+            return;
+        };
+        sums.own = sums.own.and(spent);
+        sums.reported = match sums.reported {
+            Reported::NoCalls => tokens,
+            Reported::Total(n) => tokens.and_then(|m| n.checked_add(m)),
+            Reported::Unknown => None,
+        }
+        .map_or(Reported::Unknown, Reported::Total);
     }
 
     pub(crate) fn helper(self: &Arc<Self>) -> Helper {
@@ -96,6 +152,7 @@ impl Tally {
             own,
             helpers,
             working,
+            ..
         } = *self.0.lock();
         Bill {
             total: own.and(helpers),
