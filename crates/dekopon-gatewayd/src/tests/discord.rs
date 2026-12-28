@@ -203,22 +203,18 @@ async fn requested_message_content_identifies_privileged_and_only_the_bots_role_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn discord_posts_every_attachment_on_the_first_bounded_multipart_message() {
+async fn discord_sends_each_answer_file_once_before_split_text() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&attempts);
     let http = spawn_http_mock(move |path, _body| {
         assert_eq!(path, "/api/v10/channels/222222222222222222/messages");
-        if observed.fetch_add(1, Ordering::SeqCst) == 0 {
-            json!({
-                "id": "444444444444444444",
-                "channel_id": DISCORD_CHANNEL,
-                "attachments": [
-                    {"id": "555555555555555555", "filename": "asset-1.png"},
-                    {"id": "555555555555555556", "filename": "asset-2.mp4"}
-                ]
-            })
-        } else {
-            json!({})
+        match observed.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => json!({
+                "id": "444444444444444444", "channel_id": DISCORD_CHANNEL,
+                "attachments": [{"id": "555555555555555555"}]
+            }),
+            2 => json!({"id": "444444444444444444", "channel_id": DISCORD_CHANNEL}),
+            _ => json!({}),
         }
     });
     let transport = discord(&http.base);
@@ -228,6 +224,7 @@ async fn discord_posts_every_attachment_on_the_first_bounded_multipart_message()
         vec![generated_image(), generated_video()],
     );
     let mut receipt = crate::transport::receipt::Receipt::of(&reply);
+    receipt.answer_until(dekopon_process::CancelSignal::never());
     let error = transport
         .driver()
         .send(
@@ -248,22 +245,32 @@ async fn discord_posts_every_attachment_on_the_first_bounded_multipart_message()
     );
 
     let calls = http.calls();
-    assert_eq!(calls.len(), 2);
-    let multipart = &calls[0].1;
-    assert!(multipart.contains("name=\"payload_json\""));
-    assert!(multipart.contains("name=\"files[0]\""), "{multipart}");
-    assert!(multipart.contains("name=\"files[1]\""), "{multipart}");
-    assert!(multipart.contains("filename=\"asset-1.png\""));
-    assert!(multipart.contains("filename=\"asset-2.mp4\""));
-    assert!(multipart.contains("kitty pixels"));
-    assert!(multipart.contains("mp4\0frames"));
-    assert!(multipart.contains("\"attachments\""));
-    assert!(multipart.contains(DISCORD_MESSAGE));
+    assert_eq!(calls.len(), 4);
+    for ((_, body), (filename, bytes)) in calls.iter().zip([
+        ("asset-1.png", "kitty pixels"),
+        ("asset-2.mp4", "mp4\0frames"),
+    ]) {
+        assert!(body.contains("name=\"payload_json\""));
+        assert!(body.contains("name=\"files[0]\""));
+        assert!(!body.contains("name=\"files[1]\""));
+        assert!(body.contains(&format!("filename=\"{filename}\"")));
+        assert!(body.contains(bytes));
+    }
+    assert!(calls[0].1.contains(DISCORD_MESSAGE));
     assert!(
-        !calls[1].1.contains("name=\"files["),
-        "two attachments are still one message"
+        calls[1..]
+            .iter()
+            .all(|(_, body)| !body.contains(DISCORD_MESSAGE))
     );
+    assert!(
+        calls[2..]
+            .iter()
+            .all(|(_, body)| !body.contains("name=\"files["))
+    );
+}
 
+#[tokio::test]
+async fn discord_keeps_explicit_posts_in_one_message() {
     let single = spawn_http_mock(|_path, _body| {
         json!({
             "id": "444444444444444444",

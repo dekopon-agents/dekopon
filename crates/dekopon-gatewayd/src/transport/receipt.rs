@@ -15,6 +15,7 @@ pub(crate) enum Part {
 
 #[derive(Debug, Default)]
 pub(crate) struct Receipt {
+    stop: Option<dekopon_process::CancelSignal>,
     length: usize,
     confirmed: usize,
     rest: Attempt,
@@ -42,6 +43,63 @@ impl Receipt {
                 .collect(),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn answer_until(&mut self, stop: dekopon_process::CancelSignal) {
+        self.stop = Some(stop);
+    }
+
+    pub(super) fn is_answer(&self) -> bool {
+        self.stop.is_some()
+    }
+
+    pub(super) fn check_stop(&self) -> Result<(), TransportError> {
+        if self.stop.as_ref().is_some_and(|stop| stop.is_cancelled()) {
+            return Err(TransportError::AnswerStopped);
+        }
+        Ok(())
+    }
+
+    pub(super) fn refused(
+        &mut self,
+        index: usize,
+        error: TransportError,
+    ) -> Result<(), TransportError> {
+        if !self.is_answer() {
+            return Err(error);
+        }
+        self.files[index].attempt = Attempt::Refused;
+        report_file(index, &error);
+        Ok(())
+    }
+
+    pub(super) fn file_failed(
+        &mut self,
+        index: usize,
+        error: TransportError,
+    ) -> Result<std::ops::ControlFlow<()>, TransportError> {
+        if self.files[index].attempt != Attempt::Unconfirmed {
+            self.refused(index, error)?;
+            return Ok(std::ops::ControlFlow::Continue(()));
+        }
+        if !self.is_answer()
+            || self.rest == Attempt::Unconfirmed
+            || (self.length == 0 && !self.has_confirmed())
+        {
+            return Err(error);
+        }
+        report_file(index, &error);
+        Ok(std::ops::ControlFlow::Break(()))
+    }
+
+    pub(super) fn remaining_text(&mut self, text: &mut String) -> Result<(), TransportError> {
+        self.check_stop()?;
+        if self.rest == Attempt::Confirmed {
+            text.clear();
+        }
+        self.append_refused_files(text);
+        self.refusals_reported();
+        Ok(())
     }
 
     pub(crate) fn after_edit(reply: &OutboundReply, confirmed: usize) -> Self {
@@ -96,7 +154,7 @@ impl Receipt {
         line
     }
 
-    pub(super) fn dismiss_files_line(&mut self) {
+    pub(crate) fn dismiss_files_line(&mut self) {
         for file in &mut self.files {
             file.untold = None;
         }
@@ -146,6 +204,15 @@ impl Receipt {
         }
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
+}
+
+fn report_file(index: usize, error: &TransportError) {
+    dekopon_core::warn_event!(
+        event: "gateway_reply_attachment_failed",
+        class: error.category(),
+        error: error,
+        attachment.index = index
+    );
 }
 
 #[derive(Clone, Copy)]
