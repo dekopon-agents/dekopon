@@ -741,6 +741,7 @@ async fn an_unknown_sent_asset_is_noted_and_never_dispatched() {
     let slack = SlackStandIn::start(None);
     let directory = temporary();
     let mut replies = five_image_broker_replies();
+    replies[0] = plain_response(post_listing());
     replies.pop();
     replies.push(queued_response_of(vec![1, 99]));
     let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
@@ -759,8 +760,12 @@ async fn an_unknown_sent_asset_is_noted_and_never_dispatched() {
 
     let tool = tool_message(&models, 2);
     assert!(
+        tool.contains("will be attached to your next `chat slack message post`"),
+        "{tool}"
+    );
+    assert!(
         tool.lines()
-            .any(|line| line.starts_with("[gateway: chat-asset:99 was not queued: ")),
+            .any(|line| line.starts_with("[gateway: chat-asset:99 was not added to the reply: ")),
         "{tool}"
     );
     assert_eq!(
@@ -798,7 +803,7 @@ async fn a_send_the_broker_denies_is_never_queued() {
     .await
     .expect("session finishes");
 
-    assert!(!tool_message(&models, 2).contains("queued"));
+    assert!(!tool_message(&models, 2).contains("will be attached"));
     assert!(slack.completions().is_empty(), "nothing is shared");
     assert_eq!(slack.calls_to("/api/chat.postMessage").len(), 1);
     assert!(dispatched(&capture, "true").is_empty());

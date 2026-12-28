@@ -1644,6 +1644,44 @@ async fn sixteen_links_can_share_one_watch_and_one_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_two_link_help_example_sets_one_watch_without_a_question() {
+    let _audit = Audit::unread().await;
+    let help = dekopon_shell::builtin_pages()
+        .find(|page| page.name == "wake")
+        .unwrap();
+    let example = help
+        .text
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            line.starts_with("wake on ") && line.matches("https://github.com/").count() == 2
+        })
+        .expect("two-link wake on example");
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.receives = Some(sent_events());
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![bash_tool_call("watch", example), final_answer("Watching.")],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    ask_watch(&chat, "Watching.").await;
+    let watches = stored(fixture.shutdown().await.path());
+    assert_eq!(watches.len(), 1);
+    assert_eq!(watches[0]["note"], "Report which issue closed.");
+    assert_eq!(
+        watches[0]["kind"]["target"],
+        json!([
+            "https://github.com/acme/widget/issues/42",
+            "https://github.com/acme/widget/issues/43"
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn three_links_share_one_waiting_turn_and_end_individually() {
     let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();

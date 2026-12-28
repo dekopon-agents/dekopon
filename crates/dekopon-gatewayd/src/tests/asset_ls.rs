@@ -1,7 +1,7 @@
 use super::*;
 use dekopon_broker_protocol::ChatTransportKind;
 
-fn listing(grants: &[&str]) -> ResponseEnvelope {
+pub(super) fn listing(grants: &[&str]) -> ResponseEnvelope {
     ResponseEnvelope::capabilities(
         grants.iter().map(|id| capability(id)).collect(),
         vec!["asset".into(), "probe".into()],

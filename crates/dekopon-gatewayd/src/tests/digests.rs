@@ -443,7 +443,7 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
     let tool = tool_message(&models, 2);
     assert!(
         tool.lines().any(|line| line
-            == "[gateway: chat-asset:1 was not queued: this reply already carries its limit of 0 attachments]"),
+            == "[gateway: chat-asset:1 was not added to the reply: this reply already carries its limit of 0 attachments]"),
         "{tool}"
     );
     assert!(

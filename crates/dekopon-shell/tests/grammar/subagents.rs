@@ -3,8 +3,7 @@ use parking_lot::Condvar;
 use std::{io::Read, os::unix::net::UnixStream, sync::Arc, thread::JoinHandle};
 
 const PAGE: &str = include_str!("../../../../examples/providers/gateway-control/src/lib.rs");
-const LONG_TASK: &str =
-    "gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &";
+const LONG_TASK: &str = "echo '2 + 2 = 5' | dekopon agent spawn --model NAME 'Check this claim.' &";
 const SEVERAL: &str = "dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once";
 
 #[derive(Default)]
@@ -19,7 +18,7 @@ impl CapabilityInvoker for Subagents {
     }
 
     fn has_command_word(&self, word: &str) -> bool {
-        ["gh", "dekopon"].contains(&word)
+        word == "dekopon"
     }
 
     fn run(
@@ -28,9 +27,6 @@ impl CapabilityInvoker for Subagents {
         mut streams: dekopon_shell::Streams,
         _tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
-        if call.word == "gh" {
-            return dekopon_shell::render_command(streams, "the diff\n", String::new(), 0);
-        }
         let mut piped = String::new();
         if let Some(stdin) = streams.stdin.take() {
             UnixStream::from(stdin).read_to_string(&mut piped).unwrap();
@@ -139,5 +135,5 @@ fn the_first_help_pages_tip_ends_the_script_while_its_subagent_works() {
     *parent.subagents.started.lock() += 1;
     parent.subagents.another.notify_all();
     let (answer, _) = job.join().unwrap().fit(|_| true).unwrap();
-    assert_eq!(answer, "the diff\nFind the bug in this change. overlapped");
+    assert_eq!(answer, "2 + 2 = 5\nCheck this claim. overlapped");
 }

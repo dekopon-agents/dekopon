@@ -24,10 +24,17 @@ carries its threads.
 
 ## Files
 
-Each daemon [refuses](../crates/dekopon-core/src/trusted_file.rs) a symlink, a second hard link,
-or a file another UID owns. Directories above the socket, providers and storage must clear group and
-world write bits unless sticky; those above `--env-file` and `--log-file` must belong to root or the
-daemon.
+Each daemon normally [refuses](../crates/dekopon-core/src/trusted_file.rs) symlinks, extra hard
+links and files another UID owns. Settings files must clear group and world write bits.
+
+Both daemons accept settings through trusted
+[read-only projections](../crates/dekopon-core/src/projection.rs), including root-owned Kubernetes
+ConfigMaps and their symlinks. Outside projections, only the gateway accepts root-owned regular
+settings files when their parent directory is on a read-only mount. The gateway also accepts
+root-owned skill folders on read-only mounts.
+
+Directories above the socket, providers and storage must clear group and world write bits unless
+sticky. Those above `--env-file` and `--log-file` must belong to root or the daemon.
 
 ## When dekopon refuses its settings
 

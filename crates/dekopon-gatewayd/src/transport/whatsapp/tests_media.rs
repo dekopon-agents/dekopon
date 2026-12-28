@@ -746,10 +746,22 @@ fn attachment(label: &str, bytes: &[u8]) -> GeneratedImage {
 
 #[tokio::test]
 async fn whatsapp_audio_and_video_upload_and_send_with_their_message_kind() {
-    for (label, bytes, filename, kind) in [
-        ("audio/ogg", VOICE, "asset-1.ogg", "audio"),
-        ("audio/mp4", AUDIO, "asset-1.m4a", "audio"),
-        ("video/mp4", VIDEO, "asset-1.mp4", "video"),
+    let mut stereo = VOICE.to_vec();
+    stereo[28 + 9] = 2;
+    let mut vorbis = VOICE[..27].to_vec();
+    vorbis.extend_from_slice(b"\x1e\x01vorbis\0\0\0\0\x01\x80\xbb\0\0");
+    vorbis.extend_from_slice(&[0; 12]);
+    vorbis.extend_from_slice(&[0xb8, 1]);
+    for (label, bytes, filename, kind, voice) in [
+        ("audio/ogg", VOICE, "asset-1.ogg", "audio", true),
+        ("audio/ogg", &stereo, "asset-1.ogg", "audio", false),
+        ("audio/ogg", &vorbis, "asset-1.ogg", "audio", false),
+        ("audio/ogg", &VOICE[..46], "asset-1.ogg", "audio", false),
+        ("audio/mpeg", VOICE, "asset-1.mp3", "audio", false),
+        ("audio/mp4", AUDIO, "asset-1.m4a", "audio", false),
+        ("audio/aac", b"aac", "asset-1.aac", "audio", false),
+        ("audio/amr", b"#!AMR\n", "asset-1.amr", "audio", false),
+        ("video/mp4", VIDEO, "asset-1.mp4", "video", false),
     ] {
         let peer = MediaPeer::new(|_, index| match index {
             0 => json_reply(json!({"id":"987"})),
@@ -769,7 +781,12 @@ async fn whatsapp_audio_and_video_upload_and_send_with_their_message_kind() {
             assert_eq!(requests[0].path, "/v25.0/456/media");
             let upload = String::from_utf8_lossy(&requests[0].body);
             assert!(upload.contains(&format!("filename=\"{filename}\"")));
-            assert!(upload.contains(&format!("Content-Type: {label}")));
+            let mime = if voice {
+                "audio/ogg; codecs=opus"
+            } else {
+                label
+            };
+            assert!(upload.contains(&format!("Content-Type: {mime}\r\n")));
             assert!(
                 requests[0]
                     .body
@@ -780,6 +797,7 @@ async fn whatsapp_audio_and_video_upload_and_send_with_their_message_kind() {
             let sent: Value = serde_json::from_slice(&requests[1].body).unwrap();
             assert_eq!(sent["type"], kind);
             assert_eq!(sent[kind]["id"], "987");
+            assert_eq!(sent[kind].get("voice"), voice.then_some(&Value::Bool(true)));
             if kind == "audio" {
                 assert_eq!(requests.len(), 3);
                 assert!(sent[kind].get("caption").is_none());

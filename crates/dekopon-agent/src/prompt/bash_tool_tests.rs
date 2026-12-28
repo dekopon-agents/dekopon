@@ -110,34 +110,32 @@ fn an_alias_is_listed_with_the_command_it_runs() {
 
 #[test]
 fn words_sharing_one_providers_page_get_it_once_with_every_word_named() {
-    let page = "Usage: openobserve <COMMAND>".to_owned();
+    let page = "Usage: tools <COMMAND>".to_owned();
     let help = BTreeMap::from([
         ("agent".to_owned(), page.clone()),
         ("broker".to_owned(), page.clone()),
         ("gh".to_owned(), "Usage: gh <command>".to_owned()),
-        ("openobserve".to_owned(), page),
+        ("tools".to_owned(), page),
     ]);
-    let words = ["openobserve", "gh", "fly", "broker", "agent"].map(str::to_owned);
+    let words = ["tools", "gh", "fly", "broker", "agent"].map(str::to_owned);
     let tool = script_tool(&words, &help, &BTreeMap::new());
 
     let (listing, pages) = tool
         .description
-        .split_once("Command words: agent, broker, fly, gh, openobserve.")
+        .split_once("Command words: agent, broker, fly, gh, tools.")
         .expect("word listing");
     assert!(!listing.contains("Usage: gh"), "{}", tool.description);
     assert!(!pages.contains("`fly`"), "{}", tool.description);
 
     assert_eq!(
-        tool.description
-            .matches("Usage: openobserve <COMMAND>")
-            .count(),
+        tool.description.matches("Usage: tools <COMMAND>").count(),
         1,
         "{}",
         tool.description
     );
     assert!(
         tool.description
-            .contains("--help for `agent`, `broker`, `openobserve`:\nUsage: openobserve"),
+            .contains("--help for `agent`, `broker`, `tools`:\nUsage: tools"),
         "{}",
         tool.description
     );

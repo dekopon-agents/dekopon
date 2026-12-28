@@ -820,15 +820,25 @@ pub enum RunOutcome {
 }
 
 #[must_use]
-pub fn pre_execution_denial(capability: &str, mut reason: String) -> String {
-    match capability {
-        gateway_control::SPAWN_CAPABILITY => {
-            reason.push_str("\nrun `dekopon agent models` to see what you can use")
-        }
-        gateway_control::MESSAGE_CAPABILITY => reason.push_str(
+pub fn pre_execution_denial(
+    capability: &str,
+    mut reason: String,
+    granted: impl FnOnce(&str) -> bool,
+) -> String {
+    if capability == gateway_control::SPAWN_CAPABILITY {
+        reason.push('\n');
+        reason.push_str(gateway_control::model_advice(granted));
+        return reason;
+    }
+    message_denial(capability, reason)
+}
+
+#[must_use]
+pub fn message_denial(capability: &str, mut reason: String) -> String {
+    if capability == gateway_control::MESSAGE_CAPABILITY {
+        reason.push_str(
             "\ncheck a subagent with jobs, or put a question for the agent that started you in your final answer",
-        ),
-        _ => {}
+        );
     }
     reason
 }

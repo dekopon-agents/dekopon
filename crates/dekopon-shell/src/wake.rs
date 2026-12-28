@@ -38,7 +38,7 @@ fn checks_watch_for(pull_request: &PullRequestRef) -> String {
 
 pub(crate) const HELP: &str = concat!("wake COMMAND
   at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
-  on URL... [--where branch=NAME] [--where conclusion=VALUE[,VALUE]] [--script SCRIPT] NOTE [--asked]  Watch 1 to 16 GitHub links together.
+  on URL... [--where branch=NAME] [--where conclusion=VALUE[,VALUE]] [--script SCRIPT] NOTE [--asked]  Set one watch for 1 to 16 GitHub links.
   when SCRIPT --every T --for T [--post] NOTE  Watch until ready or time runs out.
   list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
   cancel ID                           Cancel a pending wake. A turn that has already started goes on.
@@ -48,6 +48,7 @@ pub(crate) const HELP: &str = concat!("wake COMMAND
   subscriptions cancel ID [URL]       Stop a watch or remove one link.
 
 Use --asked with wake every or wake on only when this person asked for it in this conversation, e.g. wake every 1d 'Review open pull requests.' --asked
+\"Tell me when this is done\" is a request. Use --asked.
 \"I keep forgetting to stretch\" is a hint. Leave --asked off so the gateway uses their choice or asks with buttons, ending this turn.
 After Never or Not for 30 days, even --asked needs a button press. Each reminder or batch of GitHub events can cost one turn.
 
@@ -57,16 +58,17 @@ The gateway's time is UTC. If you don't know the person's zone, ask once, and na
 
     wake on https://github.com/owner/repo/tree/main 'Tell me here when the build on main breaks.'
     wake on https://github.com/owner/repo/pull/42 'Fix what failed.'
+    wake on https://github.com/acme/widget/issues/42 https://github.com/acme/widget/issues/43 'Report which issue closed.' --asked
 
 /tree/main or /commits/main follows every workflow on exactly that branch, including any slashes in the name. /actions/workflows/ci.yml follows that file on the default branch. Use --where branch=release/1.2 to replace the workflow branch. Both links ignore forks and keep watching until cancellation or expiry.
 
-Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Comments stay quiet. To change only the note, give the same links and repeat any --where branch, --where conclusion and --script options you used. Omitted filters return to their defaults. Omit --script to remove it.
+Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Discussions can't be followed yet. Comments stay quiet. To change only the note, give the same links and repeat any --where branch, --where conclusion and --script options you used. Omitted filters return to their defaults. Omit --script to remove it.
 
 With --script, each matching run (including passes unless --where conclusion narrows it) triggers a read-only check without a model. $PREV is empty. Exit 1 gets one more look a minute later, then the batch is forgotten. Runs arriving meanwhile share the next check. Each exit 0 costs a turn with the events and output, even for identical results from separate late runs. Closing and expiry wake you directly.
 
-To hear when all checks finish, wait for pending checks even if one has failed:
+Start watching as soon as the pull request opens. This waits for the first check and for all pending checks to finish, even if one has failed:
 
-    ", r#"wake on https://github.com/owner/repo/pull/42 --script 'checks=$(gh pr checks 42 -R owner/repo --json name,bucket); s=$?; case $s in 0|1|8) ;; *) exit $s;; esac; result=$(printf "%s\n" "$checks" | jq -r "if length == 0 or any(.[]; .bucket == \"pending\") then \"pending\" else map(select(.bucket == \"fail\" or .bucket == \"cancel\") | .name) | if length == 0 then \"all passed\" else \"failed: \" + join(\", \") end end") || exit 2; [ -n "$result" ] || exit 2; [ "$result" = pending ] && exit 1; echo "$result"' 'Report the final checks.'"#, "
+    ", r#"wake on https://github.com/owner/repo/pull/42 --script 'gh pr checks 42 -R owner/repo --json name,bucket >checks 2>err; s=$?; if [ "$s" = 1 ] && [ -z "$(cat checks)" ] && grep -qE "^no checks reported on the \x27.+\x27 branch$" err; then exit 1; fi; case "$s:$(cat err)" in 0:|1:|8:) ;; *) cat err >&2; exit 2;; esac; result=$(jq -sr "if length != 1 or (.[0]|type) != \"array\" or any(.[0][]; (.name|type) != \"string\" or (.bucket|test(\"^(pass|fail|cancel|skipping|pending)$\")|not)) then error(\"invalid checks\") else .[0] end | if length == 0 or any(.[]; .bucket == \"pending\") then \"pending\" else map(select(.bucket == \"fail\" or .bucket == \"cancel\") | .name) | if length == 0 then \"all passed\" else \"failed: \" + join(\", \") end end" checks) || exit 2; [ "$result" = pending ] && exit 1; echo "$result"' 'Report the final checks.'"#, "
 
 For forks and merge queues use a timer. This one reports the first failure:
 

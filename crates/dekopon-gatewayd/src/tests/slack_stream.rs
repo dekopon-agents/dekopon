@@ -2159,7 +2159,7 @@ fn serve_models(
     (base, asked)
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_call_that_breaks_off_is_asked_again_only_below_the_length_slack_shows() {
     let answer = words("w", 60);
     let line = "I will check all the tests now";

@@ -7,7 +7,7 @@ use dekopon_broker_host::{
     AskedLogin, HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, RequestDenial,
     SECRET_DENIED, SECRET_UNBOUND, UnusableLogin,
 };
-use dekopon_broker_protocol::pre_execution_denial;
+use dekopon_broker_protocol::message_denial;
 use dekopon_concurrency::Receiver;
 use dekopon_core::{
     Actor, CapabilityId, InvocationId, ProviderFailureDetail, ProviderId, SecretDrn,
@@ -33,7 +33,7 @@ pub(crate) fn told(
     capability: &CapabilityId,
     sentence: String,
 ) -> ProviderFailureDetail {
-    ProviderFailureDetail::new(code, &pre_execution_denial(capability.as_str(), sentence))
+    ProviderFailureDetail::new(code, &message_denial(capability.as_str(), sentence))
 }
 
 fn missing_login<'a>(
@@ -131,12 +131,7 @@ impl LoginDesk<'_> {
         picked: &mut BTreeMap<String, HostLogin>,
     ) -> Result<HostLogin, LoginRefusal> {
         let host = request.host();
-        let Some(binding) = self.defaults.iter().find(|binding| {
-            binding
-                .allowed_hosts
-                .iter()
-                .any(|allowed| request.reaches(allowed))
-        }) else {
+        let Some(binding) = request.select(self.defaults, |binding| &binding.allowed_hosts) else {
             self.broker.record_unbound_host(
                 &self.login_use(nth),
                 self.listed.iter().cloned().collect(),
