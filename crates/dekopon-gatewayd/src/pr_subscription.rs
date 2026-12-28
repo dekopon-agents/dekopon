@@ -366,6 +366,8 @@ pub(crate) struct Subscription {
     heard: Vec<RunAttempt>,
     #[serde(default, skip_serializing_if = "zero")]
     omitted: usize,
+    #[serde(default, skip_serializing_if = "zero")]
+    later_omitted: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ended: Option<Ending>,
     #[serde(default, skip_serializing_if = "zero")]
@@ -397,6 +399,7 @@ impl Subscription {
             last_heard_ms: None,
             heard: Vec::new(),
             omitted: 0,
+            later_omitted: 0,
             ended: None,
             told: 0,
         }
@@ -438,8 +441,7 @@ impl Subscription {
             check.omitted = 0;
             self.check = Some(check);
         } else {
-            self.targets.news.extend(check.current);
-            self.omitted = self.omitted.saturating_add(omitted);
+            self.append_runs(check.current, omitted);
         }
     }
 
@@ -524,12 +526,16 @@ impl Subscription {
                 format!("\n[gateway: the probe exited {}:]\n{output}", exit.get())
             }
         });
-        self.omitted = self.omitted.saturating_add(omitted);
         for event in &mut events {
             event.checked = true;
         }
-        self.targets.news.extend(events);
+        self.append_runs(events, omitted);
         self.bound();
+    }
+
+    fn append_runs(&mut self, events: Vec<Waiting>, omitted: usize) {
+        self.targets.news.extend(events);
+        self.later_omitted = self.later_omitted.saturating_add(omitted);
     }
 
     pub(crate) fn links(&self) -> &[GithubLink] {
@@ -725,6 +731,7 @@ impl Subscription {
         if self.targets.news.is_empty() {
             self.told = 0;
             self.omitted = 0;
+            self.later_omitted = 0;
         }
         if self.targets.links.is_empty() || ended_post {
             self.ended.get_or_insert(Ending::Closed);
@@ -739,6 +746,7 @@ impl Subscription {
     }
 
     pub(crate) fn bound(&mut self) -> bool {
+        let told = self.retained_told();
         let news = &mut self.targets.news;
         let mut total = news.len();
         if let Some(check) = &self.check {
@@ -748,25 +756,39 @@ impl Subscription {
         if excess == 0 {
             return false;
         }
-        // Each pending check and verdict needs a surviving event for delivery authorization.
-        let dropped = if let Some(check) = &mut self.check {
-            let ready = news
-                .iter()
-                .rposition(|event| event.checked)
-                .unwrap_or_else(|| news.len().saturating_sub(1));
-            let remaining = excess.saturating_sub(ready);
+        // A closing has already retired its link, and each verdict needs a run for delivery authorization.
+        let ready = news.iter().rposition(|event| event.checked);
+        let mut remaining = excess;
+        let mut index = 0;
+        news.retain(|event| {
+            let keep = remaining == 0
+                || Some(index) == ready
+                || match event.news {
+                    News::RunFinished(_) => false,
+                    News::Closed { .. } | News::IssueClosed | News::Expired => true,
+                };
+            if !keep {
+                remaining -= 1;
+                if index < told {
+                    self.omitted = self.omitted.saturating_add(1);
+                } else {
+                    self.later_omitted = self.later_omitted.saturating_add(1);
+                }
+            }
+            index += 1;
+            keep
+        });
+        if let Some(check) = &mut self.check {
             let current = remaining.min(check.current.len().saturating_sub(1));
             let queued = (remaining - current).min(check.queued.len().saturating_sub(1));
             check.current.drain(..current);
             check.omitted = check.omitted.saturating_add(current);
             check.queued.drain(..queued);
             check.queued_omitted = check.queued_omitted.saturating_add(queued);
-            excess - current - queued
-        } else {
-            excess
-        };
-        news.drain(..dropped);
-        self.omitted = self.omitted.saturating_add(dropped);
+            remaining -= current + queued;
+        }
+        news.drain(..remaining);
+        self.omitted = self.omitted.saturating_add(remaining);
         self.discard_unmatched_result();
         true
     }
@@ -783,7 +805,14 @@ impl Subscription {
         !self.targets.news.is_empty()
     }
 
+    fn collect_omissions(&mut self) {
+        self.omitted = self
+            .omitted
+            .saturating_add(std::mem::take(&mut self.later_omitted));
+    }
+
     pub(crate) fn told_all(&mut self) {
+        self.collect_omissions();
         self.told = self.omitted.saturating_add(self.targets.news.len());
     }
 
@@ -816,6 +845,7 @@ impl Subscription {
         let retained = self.retained_told();
         let told = std::mem::take(&mut self.told);
         self.omitted = self.omitted.saturating_sub(told);
+        self.collect_omissions();
         self.ended = self.end();
         self.targets.news.drain(..retained);
         self.discard_unmatched_result();
@@ -854,6 +884,9 @@ impl Subscription {
     }
 
     pub(crate) fn all(&self) -> Box<Batch> {
-        self.batch(&self.targets.news, self.omitted)
+        self.batch(
+            &self.targets.news,
+            self.omitted.saturating_add(self.later_omitted),
+        )
     }
 }

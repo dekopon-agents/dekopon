@@ -1783,3 +1783,122 @@ fn a_direct_run_after_renewal_cannot_carry_another_links_probe_output() {
         delivery.ticket.settle(HANDLED).unwrap();
     }
 }
+
+#[test]
+fn overflow_delivers_all_closings_when_the_chat_has_budget_again() {
+    use crate::wake::{DeliveryDisposition, Resolved, WaitLine};
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let mut watch = request(subscription_target("acme/widget", 1), "report".into());
+    watch.script = Some("echo ready".into());
+    watch.links.extend((2..=14).map(|number| {
+        dekopon_core::github::GithubLink::Pull(subscription_target("acme/widget", number))
+    }));
+    store
+        .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+        .unwrap();
+    let hear = |mut event: PullRequestReport, number: u64| {
+        event.numbers = vec![number.try_into().unwrap()];
+        store.hear(&event, now).unwrap();
+    };
+    let merged = || report(News::Closed { merged: true });
+    hear(merged(), 1);
+    let (_, ticket) = begun(&store, only(store.take_due(now).unwrap()));
+    let until = now + Duration::from_secs(3600);
+    ticket
+        .settle(DeliveryDisposition::OverBudget {
+            until,
+            line: WaitLine::Said,
+        })
+        .unwrap();
+    for id in 1..=33 {
+        hear(finished(id, 1), 4 + (id - 1) % 11);
+    }
+    hear(merged(), 2);
+    hear(merged(), 3);
+    let early = store.take_due(now).unwrap();
+    assert!(early.fired.is_empty() && early.ticks.is_empty());
+    let (text, ticket) = begun(&store, only(store.take_due(until).unwrap()));
+    for number in 1..=3 {
+        assert!(
+            text.contains(&format!("/pull/{number}: It was merged")),
+            "{text}"
+        );
+    }
+    assert!(
+        !text.contains("finished:") && !text.contains("omitted"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+    let Resolved::Fired(delivery) = run_check(one_check(&store, until), &store, until) else {
+        panic!("queued runs")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(
+        text.contains("4 earlier events omitted") && text.contains("ready"),
+        "{text}"
+    );
+    assert_eq!(text.matches(" finished:").count(), 29);
+    for id in 5..=33 {
+        assert!(text.contains(&format!("#{id} finished")), "{text}");
+    }
+    ticket.settle(HANDLED).unwrap();
+    let due = store.take_due(until).unwrap();
+    assert!(due.fired.is_empty() && due.ticks.is_empty());
+}
+
+#[test]
+fn overflow_after_script_removal_keeps_the_waiting_verdict() {
+    for remove_before_start in [true, false] {
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        let now = SystemTime::now();
+        script_watch(&store, now, Some("echo ready"));
+        store.hear(&finished(1, 1), now).unwrap();
+        let crate::wake::Resolved::Fired(delivery) = run_check(one_check(&store, now), &store, now)
+        else {
+            panic!("ready")
+        };
+        for id in 2..=32 {
+            store.hear(&finished(id, 1), now).unwrap();
+        }
+        if remove_before_start {
+            script_watch(&store, now, None);
+        }
+        store.hear(&finished(33, 1), now).unwrap();
+        let (text, ticket) = begun(&store, *delivery);
+        assert!(
+            text.contains("ready") && text.contains("#1 finished"),
+            "{text}"
+        );
+        if remove_before_start {
+            assert!(
+                text.contains("1 earlier events omitted") && !text.contains("#2 finished"),
+                "{text}"
+            );
+            assert_eq!(text.matches(" finished:").count(), 32);
+        } else {
+            assert_eq!(text.matches(" finished:").count(), 1);
+        }
+        for id in 34..=65 {
+            store.hear(&finished(id, 1), now).unwrap();
+        }
+        let omitted = if remove_before_start {
+            1
+        } else {
+            script_watch(&store, now, None);
+            33
+        };
+        ticket.settle(HANDLED).unwrap();
+        let (text, ticket) = begun(&store, only(store.take_due(now).unwrap()));
+        assert!(
+            text.contains(&format!("{omitted} earlier events omitted"))
+                && !text.contains("ready")
+                && !text.contains("#1 finished"),
+            "{text}"
+        );
+        assert_eq!(text.matches(" finished:").count(), 31);
+        ticket.settle(HANDLED).unwrap();
+    }
+}
