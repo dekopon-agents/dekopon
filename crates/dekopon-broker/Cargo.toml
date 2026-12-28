@@ -35,8 +35,8 @@ url.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-dekopon-model-proxy.workspace = true
-dekopon-model-token-governor.workspace = true
+dekopon-model-proxy = { path = "../dekopon-model-proxy" }
+dekopon-model-token-governor = { path = "../dekopon-model-token-governor" }
 dekopon-telemetry = { workspace = true, features = ["exporter"] }
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
