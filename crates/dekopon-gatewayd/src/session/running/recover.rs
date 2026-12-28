@@ -89,6 +89,7 @@ struct Cut {
     script_cut: bool,
     forgot: bool,
     took: Vec<Took>,
+    previews: slack_history::Previews,
     files: Vec<AssetRow>,
     jobs: Vec<dekopon_process::JobId>,
     follow: Option<String>,
@@ -127,6 +128,7 @@ impl Cut {
             script_cut: false,
             forgot: false,
             took: Vec::new(),
+            previews: slack_history::Previews::default(),
             files: Vec::new(),
             jobs: Vec::new(),
             follow: None,
@@ -172,6 +174,7 @@ impl Cut {
             Line::Interrupted => self.script_cut = true,
             Line::Forgot => self.forgot = true,
             Line::Took(took) => self.took.extend(took),
+            Line::PreviewsSent(ids) => self.previews.restore_sent(ids),
             Line::Posts(posts) => self.opening.posts.extend(posts),
             Line::Asked => self.opening.asked = true,
             Line::MayFollow(may) => self.opening.may_follow = may,
@@ -327,7 +330,7 @@ impl Cut {
         let cap = history.cap;
         let in_room = room.is_some();
         if let Some(opening) = room {
-            slack_history::Previews::default().retain_authored(
+            self.previews.retain_authored(
                 &mut captured,
                 opening,
                 cap,
