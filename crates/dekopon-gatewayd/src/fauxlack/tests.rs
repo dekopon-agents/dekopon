@@ -258,6 +258,14 @@ async fn progress_driver_and_reply_observe_completed_answers_and_generated_files
         .finalize(&message, &OutboundReply::text("progress done"))
         .await
         .unwrap();
+    let error = progress
+        .finalize(&message, &OutboundReply::text("already final"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::transport::TransportError::Misaddressed
+    ));
     assert_eq!(
         thread
             .next_from("udekopon", Duration::from_secs(1))

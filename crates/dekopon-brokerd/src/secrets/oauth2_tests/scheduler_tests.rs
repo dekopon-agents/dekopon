@@ -362,11 +362,19 @@ fn scheduled_seed(path: &Path, seed: &Path, api: &TokenApi) -> ScheduledCatalog 
 async fn drive_ticks(
     times: impl Iterator<Item = u64>,
     catalog: impl Fn(usize) -> ScheduledCatalog,
-    after_tick: impl Fn(usize),
+    mut after_tick: impl FnMut(usize),
+) -> CaptureLayer {
+    drive_ticks_async(times, catalog, async |index| after_tick(index)).await
+}
+
+async fn drive_ticks_async(
+    times: impl Iterator<Item = u64>,
+    catalog: impl Fn(usize) -> ScheduledCatalog,
+    mut after_tick: impl AsyncFnMut(usize),
 ) -> CaptureLayer {
     let capture = CaptureLayer::new();
-    let mut ticks = times.enumerate();
     let current = Cell::new(None);
+    let ready = Cell::new(false);
     let now = Arc::new(AtomicU64::new(0));
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let scheduler = refresh_scheduler::serve_with_ticks(
@@ -381,28 +389,30 @@ async fn drive_ticks(
             move || now.load(Ordering::SeqCst)
         }),
         |_| {
-            if let Some(index) = current.take() {
-                after_tick(index);
+            if ready.take() {
+                Poll::Ready(())
+            } else {
+                current.set(None);
+                Poll::Pending
             }
-            let Some((index, time)) = ticks.next() else {
-                return Poll::Pending;
-            };
-            current.set(Some(index));
-            now.store(time, Ordering::SeqCst);
-            Poll::Ready(())
         },
     )
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()));
     tokio::pin!(scheduler);
     let bound = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        assert!(futures_util::poll!(&mut scheduler).is_pending());
-        let Some(index) = current.get() else { break };
-        assert!(
-            std::time::Instant::now() < bound,
-            "waiting for tick {index}"
-        );
-        tokio::task::yield_now().await;
+    for (index, time) in times.enumerate() {
+        current.set(Some(index));
+        now.store(time, Ordering::SeqCst);
+        ready.set(true);
+        while current.get().is_some() {
+            assert!(futures_util::poll!(&mut scheduler).is_pending());
+            assert!(
+                std::time::Instant::now() < bound,
+                "waiting for tick {index}"
+            );
+            tokio::task::yield_now().await;
+        }
+        after_tick(index).await;
     }
     stop.send(()).expect("stop receiver");
     scheduler.await.unwrap();
@@ -436,6 +446,158 @@ async fn run_ticks(api: &TokenApi, ticks: &[(u64, &ScheduledCatalog, usize)], fa
             .collect::<Vec<_>>(),
         failures
     );
+}
+
+fn busy_record(
+    path: &Path,
+    seed: &Path,
+    api: &TokenApi,
+) -> (ScheduledCatalog, dekopon_concurrency::FileLockGuard) {
+    let mut entry = scheduled_seed_entry(path, seed, api);
+    let SecretSource::OAuth2Refresh { timeout_ms, .. } =
+        &mut entry.entries.get_mut(&drn("one")).unwrap().source
+    else {
+        panic!("expected OAuth refresh");
+    };
+    *timeout_ms = 100;
+    let (file, _) = dekopon_core::private_file::open_lock_file(path).unwrap();
+    let holder = dekopon_concurrency::FileLock::new("test.holder", Duration::ZERO, None)
+        .try_acquire(file, None)
+        .unwrap();
+    (
+        ScheduledCatalog {
+            resolver: Some(Arc::new(entry)),
+        },
+        holder,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_seed_retries_a_busy_record_without_traffic() {
+    for sealed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.json");
+        let seed = dir.path().join("seed");
+        if sealed {
+            let record = json!({
+                "version": 2, "state": "sealed", "since": 1,
+                "cause": "reauthorization-required",
+                "adoptedSeedSha256": super::super::hex_sha256(b"seed-one"),
+            });
+            dekopon_core::private_file::replace_private_file(&path, record.to_string().as_bytes())
+                .unwrap();
+        }
+        write_seed(&seed, "seed-two");
+        let api = TokenApi::serving(|_| success());
+        let (catalog, holder) = busy_record(&path, &seed, &api);
+        let mut holder = Some(holder);
+        let ticks = [(100, 0), (399, 0), (400, 1), (700, 1), (2199, 1), (2200, 2)];
+        let capture = drive_ticks(
+            ticks.iter().map(|tick| tick.0),
+            |_| catalog.clone(),
+            |index| {
+                let (time, expected) = ticks[index];
+                assert_eq!(api.requests().len(), expected, "at {time}, sealed={sealed}");
+                drop(holder.take());
+            },
+        )
+        .await;
+        assert_io_cause(
+            &capture,
+            std::any::type_name::<dekopon_concurrency::Refused>(),
+        );
+        let requests = api.requests();
+        assert!(content(&requests[0]).contains("refresh_token=seed-two"));
+        assert!(content(&requests[1]).contains(NEW_REFRESH));
+    }
+}
+
+#[tokio::test]
+async fn scheduled_seed_rechecks_a_busy_record_after_another_caller_adopts_or_seals() {
+    for (seal, outcome) in [(false, "not-due"), (true, "reauth-required")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.json");
+        let seed = dir.path().join("seed");
+        write_seed(&seed, "seed-one");
+        let api = TokenApi::serving(move |_| {
+            if seal {
+                (
+                    "400 Bad Request",
+                    json!({"error":"invalid_grant"}).to_string(),
+                )
+            } else {
+                success()
+            }
+        });
+        let (catalog, holder) = busy_record(&path, &seed, &api);
+        let mut holder = Some(holder);
+        let caller = seeded_resolver(&path, &seed, &api.endpoint);
+        let start = super::super::oauth2::now_seconds();
+        let capture = drive_ticks_async(
+            [0, 299, 300, 600]
+                .into_iter()
+                .map(|elapsed| start + elapsed),
+            |_| catalog.clone(),
+            async |index| {
+                if index == 0 {
+                    assert!(api.requests().is_empty());
+                    drop(holder.take());
+                    let result = caller.resolve(&drn("one")).await;
+                    if seal {
+                        assert_eq!(result.unwrap_err().category, "reauthorization-required");
+                    } else {
+                        assert!(result.is_ok());
+                    }
+                }
+                assert_eq!(api.requests().len(), 1);
+            },
+        )
+        .await;
+        assert_eq!(
+            capture
+                .records()
+                .iter()
+                .filter_map(|record| record.field("outcome"))
+                .collect::<Vec<_>>(),
+            ["failed", outcome]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_seed_does_not_retry_a_lock_file_io_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("record.json");
+    let seed = dir.path().join("seed");
+    write_seed(&seed, "seed-one");
+    let lock = dekopon_core::private_file::lock_path(&path).unwrap();
+    fs::create_dir(&lock).unwrap();
+    let api = TokenApi::serving(|_| success());
+    let catalog = scheduled_seed(&path, &seed, &api);
+    let capture = drive_ticks(
+        [100, 400, 700].into_iter(),
+        |_| catalog.clone(),
+        |index| {
+            if index == 0 {
+                fs::remove_dir(&lock).unwrap();
+            }
+            assert!(api.requests().is_empty());
+        },
+    )
+    .await;
+    assert_io_cause(&capture, "io");
+}
+
+fn assert_io_cause(capture: &CaptureLayer, cause: &str) {
+    let events = capture.events_where(
+        "dekopon_brokerd::secrets",
+        &[
+            ("event", "secret_source_cause_classified"),
+            ("category", "io"),
+        ],
+    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].field("cause_type"), Some(cause));
 }
 
 #[tokio::test(start_paused = true)]

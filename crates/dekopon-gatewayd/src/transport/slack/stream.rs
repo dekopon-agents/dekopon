@@ -176,12 +176,16 @@ impl SlackReplier {
         text: &str,
         blocks: &Value,
         stop: &CancelSignal,
+        sending: &mut super::Sending<'_>,
     ) -> Result<Option<String>, PostFailure> {
         const METHOD: &str = "chat.update";
         let refused = |error| PostFailure::Lost(PostFate::Refused, error);
         let body = update_body(message, text, blocks.clone()).map_err(refused)?;
         let request = self.json_request(METHOD, &body).map_err(refused)?;
-        let call = Call::waiting(METHOD, stop, Retry::Throttled);
+        let call = Call {
+            sending: Some(sending),
+            ..Call::waiting(METHOD, stop, Retry::Throttled)
+        };
         match self.pauses.send(call, || request.try_clone()).await {
             Ok(_) => Ok(Some(message.id.clone())),
             Err(Failed::Stopped) => Err(PostFailure::Stopped),
@@ -274,7 +278,7 @@ impl SlackReplier {
             .await
     }
 
-    async fn stream_call(&self, call: Call<'_>, body: &Value) -> Result<Value, StreamFailure> {
+    async fn stream_call(&self, call: Call<'_, '_>, body: &Value) -> Result<Value, StreamFailure> {
         let method = call.method;
         let request = self
             .json_request(method, body)

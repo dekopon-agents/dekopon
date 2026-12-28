@@ -34,6 +34,7 @@ pub(crate) mod github;
 mod hydration;
 pub(crate) mod limits;
 pub(crate) mod marks;
+pub(crate) mod receipt;
 pub(crate) mod recovery;
 pub(crate) mod slack;
 pub(crate) mod telegram;
@@ -268,9 +269,15 @@ impl InputRefusal {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct QuestionAnswer {
+    pub id: String,
+    pub repeat_once: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MessageId {
     Native(String),
-    QuestionAnswer(String),
+    QuestionAnswer(QuestionAnswer),
     Github(Box<dekopon_core::github::GithubBatch>),
     Follow(String, u64),
     // Nobody has decided yet whether the agent listens to this one.
@@ -310,6 +317,10 @@ fn unposted_room_id(at: std::time::SystemTime, source: std::fmt::Arguments<'_>) 
 }
 
 impl MessageId {
+    pub(crate) fn question_answer(id: String, repeat_once: Option<[u8; 32]>) -> Self {
+        Self::QuestionAnswer(QuestionAnswer { id, repeat_once })
+    }
+
     pub(crate) fn withdrawn(&self) -> bool {
         match self {
             Self::Subagent { ended, .. } => ended.is_cancelled(),
@@ -425,7 +436,7 @@ impl MessageId {
     pub(crate) fn room_id(&self) -> Option<String> {
         match self {
             Self::Native(id)
-            | Self::QuestionAnswer(id)
+            | Self::QuestionAnswer(QuestionAnswer { id, .. })
             | Self::Follow(id, _)
             | Self::Untagged(id) => Some(id.clone()),
             Self::Subagent { asker, asked, .. } => Some(unposted_room_id(
@@ -442,7 +453,7 @@ impl MessageId {
     pub(crate) fn native_id(&self) -> Option<&str> {
         match self {
             Self::Native(id)
-            | Self::QuestionAnswer(id)
+            | Self::QuestionAnswer(QuestionAnswer { id, .. })
             | Self::Follow(id, _)
             | Self::Untagged(id) => Some(id),
             Self::Github(_)
@@ -579,7 +590,7 @@ impl fmt::Display for MessageId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Native(id)
-            | Self::QuestionAnswer(id)
+            | Self::QuestionAnswer(QuestionAnswer { id, .. })
             | Self::Follow(id, _)
             | Self::Untagged(id) => formatter.write_str(id),
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
@@ -1317,40 +1328,20 @@ impl<'a> CallLine<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum MessageDispatch {
-    Preparing,
-    Started,
-}
-
-impl MessageDispatch {
-    async fn send(
-        &mut self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, reqwest::Error> {
-        let previous = std::mem::replace(self, Self::Started);
-        let response = request.send().await?;
-        let status = response.status();
-        if !status.is_success() && refusal_fate(status.as_u16()) == PostFate::Refused {
-            *self = previous;
-        }
-        Ok(response)
-    }
-}
-
 #[async_trait]
 pub(crate) trait ChatDriver: Send + Sync {
     async fn reply(&self, target: &ReplyTarget, reply: OutboundReply)
     -> Result<(), TransportError>;
 
-    async fn reply_with_dispatch(
+    async fn send(
         &self,
         target: &ReplyTarget,
         reply: OutboundReply,
-        dispatch: &mut MessageDispatch,
+        receipt: &mut receipt::Receipt,
     ) -> Result<(), TransportError> {
-        *dispatch = MessageDispatch::Started;
-        self.reply(target, reply).await
+        let mut sending = receipt.sending(receipt::Part::Batch(reply.text.len()));
+        sending.mark(receipt::Attempt::Unconfirmed);
+        sending.finish(self.reply(target, reply).await)
     }
 
     fn catchup_marks(&self) -> Option<&Arc<marks::Marks>> {
@@ -1557,29 +1548,14 @@ pub enum TransportError {
     Response,
     #[error("chat service response was not valid JSON")]
     MalformedResponse(#[source] serde_json::Error),
-    #[error("answer delivery stopped after {confirmed} bytes")]
-    AnswerStopped { confirmed: usize },
-    #[error("chat service did not take the answer ({confirmed} bytes confirmed)")]
-    Undelivered {
-        confirmed: usize,
-        fate: PostFate,
-        files: PostFate,
-        #[source]
-        source: Box<TransportError>,
-    },
+    #[error("answer delivery stopped")]
+    AnswerStopped,
+    #[error("the chat service may have taken this")]
+    Unclear(#[source] Box<TransportError>),
+    #[error("the target belongs to another chat service or has no usable ID, so nothing was sent")]
+    Misaddressed,
     #[error("chat service did not take the media, so its message was not sent")]
     MediaUpload(#[source] Box<TransportError>),
-    #[error("chat service accepted only part of the reply")]
-    PartialDelivery {
-        confirmed: usize,
-        failed_attachments: Vec<usize>,
-        #[source]
-        source: Box<TransportError>,
-    },
-    #[error("chat service posted the reply without {} of its attachments", failed.len())]
-    AttachmentsMissing { failed: Vec<usize> },
-    #[error("chat service posted the reply but gave no clear answer about its attachments")]
-    AttachmentsUnconfirmed,
     #[error("chat transport connection attempt exceeded its deadline")]
     ConnectTimeout,
     #[error("chat transport recovery exhausted after {failures} failures")]
@@ -1619,8 +1595,6 @@ impl TransportError {
     // Whether the service can have taken the message whose post ended this way.
     pub(crate) fn fate(&self) -> PostFate {
         match self {
-            Self::Undelivered { fate, .. } => *fate,
-            Self::PartialDelivery { source, .. } => source.fate(),
             Self::ReplyRefused { status, .. } => refusal_fate(*status),
             // Only a connection that never opened proves the service never saw the request.
             Self::Request(source) => {
@@ -1633,17 +1607,16 @@ impl TransportError {
                     PostFate::Unconfirmed
                 }
             }
-            Self::Response
-            | Self::MalformedResponse(_)
-            | Self::Io(_)
-            | Self::AttachmentsMissing { .. }
-            | Self::AttachmentsUnconfirmed => PostFate::Unconfirmed,
+            Self::Response | Self::MalformedResponse(_) | Self::Io(_) | Self::Unclear(_) => {
+                PostFate::Unconfirmed
+            }
             Self::MediaUpload(_)
+            | Self::Misaddressed
             | Self::Service { .. }
             | Self::RestCooldown
             | Self::ProgressCooldown
             | Self::Closed
-            | Self::AnswerStopped { .. }
+            | Self::AnswerStopped
             | Self::Attachment(_)
             | Self::AttachmentTask { .. }
             | Self::AssetType { .. }
@@ -1666,7 +1639,8 @@ impl TransportError {
 
     pub const fn category(&self) -> &'static str {
         match self {
-            Self::MediaUpload(source) => (**source).category(),
+            Self::MediaUpload(source) | Self::Unclear(source) => source.category(),
+            Self::Misaddressed => "misaddressed",
             Self::Attachment(_) => "attachment-storage",
             Self::AttachmentTask { .. } => "attachment-task",
             Self::AssetType { .. } => "asset-type",
@@ -1685,11 +1659,7 @@ impl TransportError {
             Self::DisallowedIntents => "disallowed-intents",
             Self::Response => "response",
             Self::MalformedResponse(_) => "malformed-response",
-            Self::AnswerStopped { .. } => "answer-stopped",
-            Self::Undelivered { .. } => "undelivered",
-            Self::PartialDelivery { .. } => "partial-delivery",
-            Self::AttachmentsMissing { .. } => "attachments-missing",
-            Self::AttachmentsUnconfirmed => "attachments-unconfirmed",
+            Self::AnswerStopped => "answer-stopped",
             Self::Closed => "closed",
             Self::ConnectTimeout => "connect-timeout",
             Self::RecoveryExhausted { .. } => "recovery-exhausted",
@@ -2078,68 +2048,6 @@ pub(crate) fn retry_after_from_body(body: &Value, max: Duration) -> Option<Retry
         wait: Duration::from_secs_f64(seconds.min(ceiling)),
         capped: seconds > ceiling,
     })
-}
-
-#[derive(Clone, Copy)]
-enum MessagePurpose {
-    Reply,
-    Reaction,
-    Footer,
-}
-
-impl MessagePurpose {
-    fn reply_parts(
-        text: &str,
-        suffix: Option<&str>,
-        max: usize,
-        unit: TextUnit,
-        confirmed: Option<usize>,
-    ) -> impl Iterator<Item = (Self, Chunk)> + use<> {
-        let (chunks, standalone) = crate::progress::Footer::parts(text, suffix, max, unit);
-        let last = if confirmed.is_some() || !chunks.is_empty() {
-            Self::Footer
-        } else {
-            Self::Reply
-        };
-        chunks
-            .into_iter()
-            .map(|chunk| (Self::Reply, chunk))
-            .chain(standalone.map(|chunk| (last, chunk)))
-    }
-
-    fn retry(self) -> RateLimitRetry {
-        match self {
-            Self::Reply => RateLimitRetry::Once,
-            Self::Reaction | Self::Footer => RateLimitRetry::Never,
-        }
-    }
-
-    fn finish(self, result: Result<(), TransportError>) -> Result<(), TransportError> {
-        match self {
-            Self::Reply | Self::Reaction => result,
-            Self::Footer => {
-                let Err(error) = result else { return Ok(()) };
-                let mut status = None;
-                let mut service_code = None;
-                if let TransportError::ReplyRefused {
-                    status: http,
-                    service_code: code,
-                } = &error
-                {
-                    status = Some(*http);
-                    service_code = *code;
-                }
-                tracing::info!(
-                    event = "gateway_footer_failed",
-                    error.type = error.category(),
-                    http.response.status_code = status,
-                    service_code,
-                    "gateway.footer.failed"
-                );
-                Ok(())
-            }
-        }
-    }
 }
 
 enum RateLimitRetry {

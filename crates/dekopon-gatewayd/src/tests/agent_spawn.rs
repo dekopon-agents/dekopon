@@ -1733,6 +1733,59 @@ async fn a_question_sent_while_the_script_waits_for_another_subagent_is_read_aft
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_and_the_id_hint_show_the_first_words_of_indented_tasks() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Check both.").await;
+    let index = format!("{}Check the index", " ".repeat(40));
+    let preview = format!("Translate {}", "界".repeat(30));
+    let translation = format!("\n\t{preview} into English");
+    let script = format!(
+        "{{ dekopon agent spawn --model local-qwen '{index}'; dekopon agent spawn --model local-qwen '{translation}'; }} & wait 1"
+    );
+    writer
+        .then(move |_| script_call(&script))
+        .then(|_| script_call("jobs"))
+        .then(|_| script_call("dekopon agent message 1 'report back'"))
+        .then(|_| answer("Done."));
+    reviewer
+        .then(|_| answer("Checked."))
+        .then(|_| answer("Translated."));
+    let mut bound = route(&room.routes, "writer");
+    bound.limits.max_steps = 8;
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", "/v1/arrivals/message/1"),
+        ])
+        .await;
+
+    let wait = writer.last(1);
+    let listing = writer.last(2);
+    let hint = writer.last(3);
+    let mut reports = wait.lines().filter(|line| line.contains(" completed · "));
+    for (i, (task, head)) in [(index, "Check the index"), (translation, preview.as_str())]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            reviewer
+                .last(i)
+                .starts_with(&format!("{task}\n\n[gateway:"))
+        );
+        let id = run_id(reports.next().expect("a report for each helper"));
+        assert!(
+            listing.contains(&format!("[{id} local-qwen {head:?}]")),
+            "{listing}"
+        );
+        assert!(hint.contains(&format!("{id} {head:?}")), "{hint}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_reaches_only_the_subagent_that_asked_in_a_job_with_two() {
     let directory = temporary();
     let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));

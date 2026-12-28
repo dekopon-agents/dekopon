@@ -33,10 +33,11 @@ use crate::{
     asset::{AssetSourceRef, PendingAsset},
     transport::{
         AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, InputRefusal,
-        LivenessTarget, MediaRefusal, MessageDispatch, MessageId, MessagePurpose, OutboundReply,
-        RateLimitRetry, ReplyTarget, SeenIds, SteerAck, TextUnit, TransportError, TransportEvent,
-        TransportIdentity, TypingLease, bound_inbound, credential_client,
+        LivenessTarget, MediaRefusal, MessageId, OutboundReply, RateLimitRetry, ReplyTarget,
+        SeenIds, SteerAck, TextUnit, TransportError, TransportEvent, TransportIdentity,
+        TypingLease, bound_inbound, credential_client,
         limits::whatsapp::{ATTACHMENTS_PER_REPLY, MAX_CAPTION_CHARS, MAX_WHATSAPP_TEXT_CHARS},
+        receipt::{Attempt, Part, Receipt, Sending, text_parts},
         receive_span, record_conversation,
         webhook::{
             self, MAX_WEBHOOK_CONCURRENCY, VerifyFailure, WEBHOOK_REQUEST_TIMEOUT, content_free,
@@ -663,10 +664,7 @@ fn parse_delivery(
                     continue;
                 }
                 if !canonical_whatsapp_message_id(id)
-                    || sender.is_empty()
-                    || sender.len() > 64
-                    || sender.starts_with('0')
-                    || !sender.bytes().all(|byte| byte.is_ascii_digit())
+                    || !valid_recipient(sender)
                     || own_number.as_deref() == Some(sender)
                 {
                     continue;
@@ -742,6 +740,13 @@ fn digits_only(value: &str) -> String {
         .collect()
 }
 
+fn valid_recipient(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && !value.starts_with('0')
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn canonical_whatsapp_message_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
@@ -796,8 +801,7 @@ impl WhatsappDriver {
         &self,
         recipient: &str,
         body: &str,
-        kind: MessagePurpose,
-        dispatch: &mut MessageDispatch,
+        sending: &mut Sending<'_>,
     ) -> Result<(), TransportError> {
         self.send_message(
             &json!({
@@ -807,8 +811,7 @@ impl WhatsappDriver {
                 "type": "text",
                 "text": { "preview_url": false, "body": body }
             }),
-            kind,
-            dispatch,
+            Some(sending),
         )
         .await
     }
@@ -816,12 +819,15 @@ impl WhatsappDriver {
     async fn send_message(
         &self,
         body: &Value,
-        kind: MessagePurpose,
-        dispatch: &mut MessageDispatch,
+        sending: Option<&mut Sending<'_>>,
     ) -> Result<(), TransportError> {
         let payload = axum::body::Bytes::from(body.to_string());
+        let footer = sending.as_deref().is_some_and(Sending::is_footer);
+        let retry = sending
+            .as_deref()
+            .map_or(RateLimitRetry::Never, Sending::retry);
         let value = self
-            .post(kind, dispatch, || {
+            .post(retry, sending, || {
                 Ok(self
                     .http
                     .post(self.messages_url())
@@ -835,11 +841,10 @@ impl WhatsappDriver {
                 .and_then(Value::as_str)
                 .is_some_and(canonical_whatsapp_message_id)
         {
-            return Err(match kind {
-                MessagePurpose::Footer => TransportError::Response,
-                MessagePurpose::Reply | MessagePurpose::Reaction => {
-                    media::unreadable("message-acceptance")
-                }
+            return Err(if footer {
+                TransportError::Response
+            } else {
+                media::unreadable("message-acceptance")
             });
         }
         Ok(())
@@ -847,21 +852,25 @@ impl WhatsappDriver {
 
     async fn post(
         &self,
-        kind: MessagePurpose,
-        dispatch: &mut MessageDispatch,
+        mut retry: RateLimitRetry,
+        mut sending: Option<&mut Sending<'_>>,
         request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
     ) -> Result<Value, TransportError> {
-        let mut retry = kind.retry();
-        let request_failed = match kind {
-            MessagePurpose::Footer => super::request_failed,
-            MessagePurpose::Reply | MessagePurpose::Reaction => media::request_failed,
+        let footer = sending.as_deref().is_some_and(Sending::is_footer);
+        let request_failed = if footer {
+            super::request_failed
+        } else {
+            media::request_failed
         };
         loop {
             let request = request()
                 .map_err(request_failed)?
                 .bearer_auth(self.access_token.expose());
-            let previous = *dispatch;
-            let response = dispatch.send(request).await.map_err(request_failed)?;
+            let response = match sending.as_deref_mut() {
+                Some(part) => part.send(request).await,
+                None => request.send().await,
+            }
+            .map_err(request_failed)?;
             let status = response.status();
             let header = super::retry_after_header(&response);
             let body = super::reply_body(status, bounded_response(response).await)?;
@@ -870,7 +879,9 @@ impl WhatsappDriver {
                 if error.is_null() {
                     return Ok(body);
                 }
-                *dispatch = previous;
+                if let Some(part) = sending.as_deref_mut() {
+                    part.mark(Attempt::Held);
+                }
             }
             let code = error["code"].as_i64();
             let throttled = status == StatusCode::TOO_MANY_REQUESTS
@@ -880,7 +891,7 @@ impl WhatsappDriver {
             if throttled && retry.wait(delay.or(header)).await {
                 continue;
             }
-            if let MessagePurpose::Reply | MessagePurpose::Reaction = kind {
+            if !footer {
                 dekopon_core::warn_event!(
                     event: "gateway_reply_refused",
                     class: "service",
@@ -968,8 +979,7 @@ impl WhatsappDriver {
                 "type": "reaction",
                 "reaction": { "message_id": inbound_message_id, "emoji": emoji }
             }),
-            MessagePurpose::Reaction,
-            &mut MessageDispatch::Preparing,
+            None,
         )
         .await
     }
@@ -1008,15 +1018,15 @@ impl ChatDriver for WhatsappDriver {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        self.reply_with_dispatch(target, reply, &mut MessageDispatch::Preparing)
-            .await
+        let mut receipt = Receipt::of(&reply);
+        self.send(target, reply, &mut receipt).await
     }
 
-    async fn reply_with_dispatch(
+    async fn send(
         &self,
         target: &ReplyTarget,
         reply: OutboundReply,
-        dispatch: &mut MessageDispatch,
+        receipt: &mut Receipt,
     ) -> Result<(), TransportError> {
         let OutboundReply {
             text,
@@ -1028,8 +1038,11 @@ impl ChatDriver for WhatsappDriver {
         let media = super::hydration::classify_media(&images, media::Upload::classify)?;
         let mut images = super::hydration::ImageQueue::new(images);
         let ReplyTarget::WhatsApp { recipient } = target else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
+        if !valid_recipient(recipient) {
+            return Err(TransportError::Misaddressed);
+        }
         for (upload, length) in media.iter().zip(images.decoded_lengths().await?) {
             upload.check_size(length)?;
         }
@@ -1040,49 +1053,43 @@ impl ChatDriver for WhatsappDriver {
         });
         let caption_text = caption.as_deref().unwrap_or(&text);
         let total = images.len();
-        let mut accepted = 0_usize;
-        let mut confirmed = 0_usize;
-        for upload in media {
-            let read = images.next().await.ok_or(TransportError::Response)?;
-            let (index, image) = match read {
-                Ok(read) => read,
-                Err(error) => {
-                    return Err(self.reply_failure(error, accepted, confirmed, accepted..total));
-                }
-            };
+        for (accepted, upload) in media.into_iter().enumerate() {
+            let (index, image) = images
+                .next()
+                .await
+                .ok_or(TransportError::Response)?
+                .inspect_err(|error| self.reply_failure(error, accepted))?;
             let caption =
                 (caption_fits && index == 0 && !caption_text.is_empty()).then_some(caption_text);
-            if let Err(error) = self
-                .send_media(recipient, caption, image, upload, dispatch)
+            let sending = receipt.sending(Part::File {
+                index,
+                caption: caption.map(|_| text.len()),
+            });
+            self.send_media(recipient, caption, image, upload, sending)
                 .await
-            {
-                return Err(self.reply_failure(error, accepted, confirmed, accepted..total));
-            }
-            accepted += 1;
-            if caption_fits {
-                confirmed = text.len();
-            }
+                .inspect_err(|error| self.reply_failure(error, accepted))?;
         }
         if (caption_fits && (footer.is_none() || caption.is_some()))
-            || (accepted > 0 && text.trim().is_empty() && footer.is_none())
+            || (total > 0 && text.trim().is_empty() && footer.is_none())
         {
             return Ok(());
         }
-        for (kind, chunk) in MessagePurpose::reply_parts(
+        for (index, (part, chunk)) in text_parts(
             if caption_fits { "" } else { &text },
             suffix.as_deref(),
             MAX_WHATSAPP_TEXT_CHARS,
             TextUnit::Scalar,
-            (accepted > 0).then_some(confirmed),
-        ) {
-            let sent = self.send_text(recipient, &chunk.text, kind, dispatch).await;
-            if let Err(error) = kind.finish(sent) {
-                return Err(self.reply_failure(error, accepted, confirmed, total..total));
-            }
-            accepted += 1;
-            confirmed = chunk.confirms;
+            total > 0,
+        )
+        .enumerate()
+        {
+            let mut sending = receipt.sending(part);
+            let result = self.send_text(recipient, &chunk, &mut sending).await;
+            sending
+                .finish(result)
+                .inspect_err(|error| self.reply_failure(error, total + index))?;
         }
-        (accepted > 0).then_some(()).ok_or(TransportError::Response)
+        Ok(())
     }
 
     fn typing(&self) -> Option<&dyn TypingLease> {

@@ -828,6 +828,28 @@ async fn boot_in(
     .await
 }
 
+fn configure_gh(config: &mut Value, policies: &mut String, api: &str, capabilities: &[&str]) {
+    config["providers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(provider("gh")));
+    config["providerSettings"]["gh"] = json!({"baseUrl":format!("{api}/api/v3")});
+    let authority = reqwest::Url::parse(api).unwrap().authority().to_owned();
+    config["capabilities"]["gh"] = json!({
+        "constraints":{"timeoutMs":30000,"http":{"allowedHosts":[authority],"allowedMethods":["GET"],"maxRequests":1,"maxRequestBytes":16384,"maxResponseBytes":65536,"allowPlaintextLoopback":true}},
+        "capabilities": {}
+    });
+    for capability in capabilities {
+        config["capabilities"]["gh"]["capabilities"][*capability] = json!({});
+        for principal in ["alice", "team"] {
+            policies.push_str(&format!(r#"
+@id("{capability}-{principal}")
+permit(principal == Dekopon::Principal::"{principal}", action == Dekopon::Action::"{capability}", resource == Dekopon::Provider::"gh") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
+"#));
+        }
+    }
+}
+
 fn configure_gateway_actions(broker: &mut Value, policies: &mut String, timing: &Timing) {
     let mut actions = Vec::new();
     let progress = timing.grant_progress;
@@ -876,6 +898,14 @@ when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" && ({
     }
     if let Some(settings) = &timing.subscriptions {
         policies.push_str(settings.policy);
+        if let Some(api) = &settings.github_api {
+            configure_gh(
+                broker,
+                policies,
+                api,
+                &["gh.branch.read", "gh.content.read"],
+            );
+        }
     }
     if progress == Some(false) {
         policies.push_str(

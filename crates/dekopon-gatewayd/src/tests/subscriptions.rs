@@ -47,6 +47,7 @@ pub(super) fn request(
     dekopon_agent::wake::SubscriptionRequest {
         links: vec![dekopon_core::github::GithubLink::Pull(target)],
         conclusions: vec![],
+        branches: vec![],
         script: None,
         note,
         consent: dekopon_agent::wake::WatchConsent::Requested,
@@ -72,6 +73,7 @@ pub(super) fn follow(store: &WakeStore, anchor: Anchor, now: SystemTime) -> Subs
 pub(super) fn report(news: News) -> PullRequestReport {
     let PullRequestRef { repository, number } = subscription_target("acme/widget", 17);
     PullRequestReport {
+        local: None,
         repository,
         numbers: vec![number],
         news,
@@ -933,12 +935,30 @@ async fn asks_to_follow(
 
 #[tokio::test]
 async fn only_a_personal_watch_owner_can_join_and_only_for_an_explicit_request() {
+    use crate::settings::{Patch, RepeatChoice};
     use dekopon_agent::wake::WatchConsent::{Requested, Suggested};
     let space = subscription_wake();
     let mut personal = wakes::slack_message("follow");
     personal.message_id = space.message_id.clone();
-    for message in [&space, &personal] {
+    let owner = "alice".parse().unwrap();
+    for (message, choice) in [
+        (&space, None),
+        (&personal, None),
+        (&personal, Some(RepeatChoice::Never)),
+        (&personal, Some(RepeatChoice::NotFor30Days)),
+    ] {
         let directory = temporary();
+        if let Some(choice) = choice {
+            wakes::wake_store(directory.path())
+                .durable_for_test()
+                .unwrap()
+                .patch_settings(
+                    &owner,
+                    &journal_route().agent,
+                    Patch::repeating_wakes(choice),
+                )
+                .unwrap();
+        }
         let wakes = session_wakes(
             directory.path(),
             message,
@@ -946,7 +966,7 @@ async fn only_a_personal_watch_owner_can_join_and_only_for_an_explicit_request()
             json!(["acme.widget"]),
         )
         .await
-        .with_speaker(message, Some(&"alice".parse().unwrap()));
+        .with_speaker(message, Some(&owner));
         let follow = |consent| {
             wakes.subscribe(
                 dekopon_agent::wake::SubscriptionRequest {
@@ -956,12 +976,20 @@ async fn only_a_personal_watch_owner_can_join_and_only_for_an_explicit_request()
                 &wakes::probe_tree(),
             )
         };
+        assert_eq!(follow(Requested).unwrap_err(), WakeRefusal::NoButtons);
         wakes.person_wrote(&Subject::slack_user(TEAM, "U2").unwrap());
         assert_eq!(follow(Requested).unwrap_err(), WakeRefusal::NoButtons);
         wakes.person_wrote(message.subject.name());
         assert_eq!(follow(Suggested).unwrap_err(), WakeRefusal::NoButtons);
         if crate::wake::space_wake(message) {
             assert_eq!(follow(Requested).unwrap_err(), WakeRefusal::NoButtons);
+        } else if choice.is_some() {
+            assert!(matches!(
+                follow(Requested),
+                Err(WakeRefusal::Offer(question))
+                    if matches!(question.kind, dekopon_shell::QuestionKind::ConfirmRepeat(_))
+            ));
+            assert!(wakes.list_subscriptions().unwrap().is_empty());
         } else {
             assert!(matches!(follow(Requested), Ok(Subscribed::New(_))));
         }
@@ -986,6 +1014,38 @@ async fn a_repository_whose_runs_no_route_lists_is_refused_with_the_timed_form()
         assert!(
             refusal.contains("wake when 'gh pr checks 17 -R acme/widget"),
             "{refusal}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn workflow_and_branch_links_need_workflow_run_before_consent() {
+    let directory = temporary();
+    let message = wakes::slack_message("follow");
+    let wakes = session_wakes(
+        directory.path(),
+        &message,
+        json!(["pull_request"]),
+        json!(["acme.widget"]),
+    )
+    .await
+    .with_speaker(&message, None);
+    for page in ["actions/workflows/ci.yml", "tree/main", "commits/main"] {
+        let mut watch = request(subscription_target("acme/widget", 17), "note".into());
+        watch.links = vec![
+            format!("https://github.com/acme/widget/{page}")
+                .parse()
+                .unwrap(),
+        ];
+        watch.consent = dekopon_agent::wake::WatchConsent::Suggested;
+        let expected = WakeRefusal::NotSent {
+            link: watch.links[0].clone(),
+            kind: "workflow runs",
+            owner: "acme".into(),
+        };
+        assert_eq!(
+            wakes.subscribe(watch, &wakes::probe_tree()).unwrap_err(),
+            expected
         );
     }
 }
@@ -1044,6 +1104,7 @@ pub(super) fn subscription_wake() -> InboundMessage {
         origin: crate::wake::WakeOrigin::Subscription(
             crate::pr_subscription::Subscription::new(
                 request(subscription_target("acme/widget", 17), String::new()).links,
+                Vec::new(),
                 Vec::new(),
                 None,
             )

@@ -1,6 +1,7 @@
 use dekopon_agent::wake::WakeId;
 use dekopon_core::github::{
-    GithubId, GithubLink, GithubNumber, GithubWord, PullRequestRef, RepoFullName, Sha,
+    GitRefName, GithubId, GithubLink, GithubNumber, GithubWord, PullRequestRef, RepoFullName, Sha,
+    WorkflowFile,
 };
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap as _};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -66,7 +67,14 @@ impl News {
     }
 }
 
+pub(crate) struct LocalRun {
+    pub(crate) branch: GitRefName,
+    pub(crate) default_branch: Option<GitRefName>,
+    pub(crate) workflow: Option<WorkflowFile>,
+}
+
 pub(crate) struct PullRequestReport {
+    pub(crate) local: Option<LocalRun>,
     pub(crate) repository: RepoFullName,
     pub(crate) numbers: Vec<GithubNumber>,
     pub(crate) news: News,
@@ -350,6 +358,8 @@ pub(crate) struct Subscription {
     result: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     conclusions: Vec<GithubWord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    branches: Vec<GitRefName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_heard_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -370,6 +380,7 @@ impl Subscription {
     pub(crate) fn new(
         links: Vec<GithubLink>,
         conclusions: Vec<GithubWord>,
+        branches: Vec<GitRefName>,
         script: Option<String>,
     ) -> Self {
         Self {
@@ -382,6 +393,7 @@ impl Subscription {
             lease: Lease::Idle,
             result: None,
             conclusions,
+            branches,
             last_heard_ms: None,
             heard: Vec::new(),
             omitted: 0,
@@ -390,8 +402,14 @@ impl Subscription {
         }
     }
 
-    pub(crate) fn renew(&mut self, conclusions: Vec<GithubWord>, script: Option<String>) {
+    pub(crate) fn renew(
+        &mut self,
+        conclusions: Vec<GithubWord>,
+        branches: Vec<GitRefName>,
+        script: Option<String>,
+    ) {
         self.conclusions = conclusions;
+        self.branches = branches;
         let Some(mut check) = self.check.take() else {
             self.check = script.map(RunCheck::new);
             return;
@@ -400,7 +418,9 @@ impl Subscription {
             self.lease = Lease::Superseded;
         }
         check.retain_links(|link, news| match link {
-            GithubLink::Pull(_) => self.matches_pull(news),
+            GithubLink::Pull(_) | GithubLink::Workflow { .. } | GithubLink::Branch { .. } => {
+                self.accepts_run(news)
+            }
             GithubLink::Run { .. } => true,
             GithubLink::Issue(_) | GithubLink::Discussion(_) => false,
         });
@@ -530,22 +550,46 @@ impl Subscription {
         })
     }
 
-    fn matches_pull(&self, news: &News) -> bool {
+    fn accepts_run(&self, news: &News) -> bool {
         match news {
             News::RunFinished(run) => {
                 self.conclusions.is_empty() || self.conclusions.contains(&run.conclusion)
             }
-            News::Closed { .. } => true,
-            News::IssueClosed | News::Expired => false,
+            News::Closed { .. } | News::IssueClosed | News::Expired => false,
         }
     }
 
     fn matches(&self, link: &GithubLink, report: &PullRequestReport) -> bool {
+        let accepted_run = self.accepts_run(&report.news);
         match link {
+            GithubLink::Workflow { repository, file } => {
+                accepted_run
+                    && repository == &report.repository
+                    && report.local.as_ref().is_some_and(|local| {
+                        local.workflow.as_ref() == Some(file)
+                            && if self.branches.is_empty() {
+                                local.default_branch.as_ref() == Some(&local.branch)
+                            } else {
+                                self.branches.contains(&local.branch)
+                            }
+                    })
+            }
+            GithubLink::Branch { repository, branch } => {
+                accepted_run
+                    && repository == &report.repository
+                    && report
+                        .local
+                        .as_ref()
+                        .is_some_and(|local| &local.branch == branch)
+            }
             GithubLink::Pull(target) => {
                 target.repository == report.repository
                     && report.numbers.contains(&target.number)
-                    && self.matches_pull(&report.news)
+                    && match report.news {
+                        News::RunFinished(_) => accepted_run,
+                        News::Closed { .. } => true,
+                        News::IssueClosed | News::Expired => false,
+                    }
             }
             GithubLink::Issue(target) => {
                 target.repository == report.repository
@@ -593,10 +637,16 @@ impl Subscription {
             .iter()
             .filter(|link| {
                 !links.contains(link)
-                    || matches!(
-                        (link, &report.news),
-                        (GithubLink::Pull(_), News::RunFinished(_))
-                    )
+                    || match link {
+                        GithubLink::Workflow { .. } | GithubLink::Branch { .. } => true,
+                        GithubLink::Pull(_) => match report.news {
+                            News::RunFinished(_) => true,
+                            News::Closed { .. } | News::IssueClosed | News::Expired => false,
+                        },
+                        GithubLink::Run { .. }
+                        | GithubLink::Issue(_)
+                        | GithubLink::Discussion(_) => false,
+                    }
             })
             .cloned()
             .collect::<Vec<_>>();

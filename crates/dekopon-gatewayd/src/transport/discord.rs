@@ -16,7 +16,7 @@ use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tracing::{Instrument as _, Span};
 
-use super::{PostFate, SeenIds, catchup, marks};
+use super::{SeenIds, catchup, marks};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
@@ -25,13 +25,14 @@ use crate::{
     transport::{
         AckToken, Arrival, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, InputRefusal, LinkPreviews, LivenessTarget,
-        MessageDispatch, MessageId, MessageRef, OutboundReply, ProgressLimits, ProgressMessage,
-        RateLimitRetry, ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream,
-        TextUnit, TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
+        MessageId, MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry,
+        ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit,
+        TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
         bound_inbound, credential_client, floor_boundary, jitter_below,
         limits::discord::{
             ATTACHMENTS_PER_REPLY, MAX_ATTACHMENTS, MAX_DESCRIPTION, MAX_MESSAGE_CHARS,
         },
+        receipt::{Part, Receipt, Sending},
         receive_span, record_conversation, reserve_for_chunk, retry_after_from_body, split_answer,
         split_message,
     },
@@ -1711,15 +1712,15 @@ impl ChatDriver for DiscordDriver {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        self.reply_with_dispatch(target, reply, &mut MessageDispatch::Preparing)
-            .await
+        let mut receipt = Receipt::of(&reply);
+        self.send(target, reply, &mut receipt).await
     }
 
-    async fn reply_with_dispatch(
+    async fn send(
         &self,
         target: &ReplyTarget,
         reply: OutboundReply,
-        dispatch: &mut MessageDispatch,
+        receipt: &mut Receipt,
     ) -> Result<(), TransportError> {
         super::hydration::validate_file_types(&reply.images)?;
         let posts = answer_posts(&reply);
@@ -1729,12 +1730,11 @@ impl ChatDriver for DiscordDriver {
             reply_to,
         } = target
         else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
         if !is_snowflake(channel_id) || reply_to.as_deref().is_some_and(|id| !is_snowflake(id)) {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         }
-        let mut arrived = None;
         for (index, Post { mut body, confirms }) in posts.into_iter().enumerate() {
             if index == 0
                 && let Some(message_id) = reply_to
@@ -1744,30 +1744,25 @@ impl ChatDriver for DiscordDriver {
                     "fail_if_not_exists": false,
                 });
             }
+            let mut sending = receipt.sending(if images.is_empty() {
+                Part::Words(confirms)
+            } else {
+                Part::Batch(confirms)
+            });
             let result = if images.is_empty() {
-                self.create_message(channel_id, &body, dispatch).await
+                self.create_message(channel_id, &body, &mut sending).await
             } else {
                 self.create_message_with_images(
                     channel_id,
                     &body,
                     std::mem::take(&mut images),
-                    dispatch,
+                    &mut sending,
                 )
                 .await
             };
-            match (result, arrived) {
-                (Ok(()), _) => arrived = Some(confirms),
-                (Err(error), Some(confirmed)) => {
-                    return Err(TransportError::PartialDelivery {
-                        confirmed,
-                        source: Box::new(error),
-                        failed_attachments: Vec::new(),
-                    });
-                }
-                (Err(error), None) => return Err(error),
-            }
+            sending.finish(result)?;
         }
-        arrived.map(drop).ok_or(TransportError::Response)
+        Ok(())
     }
 
     fn typing(&self) -> Option<&dyn TypingLease> {
@@ -1880,7 +1875,7 @@ impl ProgressMessage for DiscordDriver {
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
         let (channel_id, _, _) = discord_coordinates(&message.target)?;
         if !is_snowflake(&message.id) {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         }
         self.liveness_empty(
             &Route::new(Call::Delete, channel_id),
@@ -2132,7 +2127,23 @@ impl DiscordDriver {
             .await
             .map_err(super::request_failed)?;
         if response.status().as_u16() == 429 {
-            self.rate_limit(route, response).await?;
+            if let Err(error) = self.rate_limit(route, response).await {
+                if route.call != Call::Edit {
+                    return Err(error);
+                }
+                if let TransportError::Request(source) = &error
+                    && source
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_timeout)
+                {
+                    return Err(error);
+                }
+                tracing::debug!(
+                    event = "gateway_discord_rate_limit_unreadable",
+                    cause = error.category(),
+                    "gateway.discord.rate_limit.unreadable"
+                );
+            }
             return Err(TransportError::Service {
                 code: "http-429".into(),
             });
@@ -2215,7 +2226,7 @@ impl DiscordDriver {
     ) -> Result<(), TransportError> {
         let (channel_id, _, conversation_id) = discord_coordinates(&message.target)?;
         if !is_snowflake(&message.id) {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         }
         body["components"] = cancel_components(cancel, conversation_id);
         match previews {
@@ -2259,27 +2270,13 @@ impl DiscordDriver {
         }
         self.edit_liveness_message(message, body, false, previews)
             .await
-            .map_err(|source| {
-                if let TransportError::Request(_) | TransportError::ReplyRefused { .. } = &source
-                    && source.fate() == PostFate::Unconfirmed
-                {
-                    TransportError::Undelivered {
-                        confirmed: 0,
-                        fate: PostFate::Unconfirmed,
-                        files: PostFate::Refused,
-                        source: Box::new(source),
-                    }
-                } else {
-                    source
-                }
-            })
     }
 
     async fn create_message(
         &self,
         channel_id: &str,
         body: &Value,
-        dispatch: &mut MessageDispatch,
+        sending: &mut Sending<'_>,
     ) -> Result<(), TransportError> {
         let url = format!(
             "{}/api/v{API_VERSION}/channels/{channel_id}/messages",
@@ -2289,7 +2286,7 @@ impl DiscordDriver {
         let encoded = encode(body)?;
         let mut retry = RateLimitRetry::Once;
         loop {
-            let response = self.post_message(&route, &url, &encoded, dispatch).await?;
+            let response = self.post_message(&route, &url, &encoded, sending).await?;
             let Some(response) = self.post_result(&route, response, &mut retry).await? else {
                 continue;
             };
@@ -2309,7 +2306,7 @@ impl DiscordDriver {
         channel_id: &str,
         body: &Value,
         mut images: super::hydration::ImageQueue,
-        dispatch: &mut MessageDispatch,
+        sending: &mut Sending<'_>,
     ) -> Result<(), TransportError> {
         let url = format!(
             "{}/api/v{API_VERSION}/channels/{channel_id}/messages",
@@ -2360,7 +2357,7 @@ impl DiscordDriver {
                         .post(&url)
                         .header("authorization", format!("Bot {}", self.token.expose()))
                         .multipart(form),
-                    Some(dispatch),
+                    Some(sending),
                 )
                 .await?;
             let Some(response) = self.post_result(&route, response, &mut retry).await? else {
@@ -2413,7 +2410,7 @@ impl DiscordDriver {
         route: &Route,
         url: &str,
         encoded: &[u8],
-        dispatch: &mut MessageDispatch,
+        sending: &mut Sending<'_>,
     ) -> Result<reqwest::Response, TransportError> {
         self.send_rest(
             route,
@@ -2422,7 +2419,7 @@ impl DiscordDriver {
                 .header("authorization", format!("Bot {}", self.token.expose()))
                 .header("content-type", "application/json")
                 .body(encoded.to_vec()),
-            Some(dispatch),
+            Some(sending),
         )
         .await
     }
@@ -2431,7 +2428,7 @@ impl DiscordDriver {
         &self,
         route: &Route,
         request: reqwest::RequestBuilder,
-        dispatch: Option<&mut MessageDispatch>,
+        sending: Option<&mut Sending<'_>>,
     ) -> Result<reqwest::Response, TransportError> {
         for _ in 0..MAX_REST_COOLDOWN_WAITS {
             let Some(wait) = self.rest_cooldown(route) else {
@@ -2447,8 +2444,8 @@ impl DiscordDriver {
         if self.rest_cooldown(route).is_some() {
             return Err(TransportError::RestCooldown);
         }
-        match dispatch {
-            Some(dispatch) => dispatch.send(request).await,
+        match sending {
+            Some(sending) => sending.send(request).await,
             None => request.send().await,
         }
         .map_err(super::request_failed)
@@ -2654,13 +2651,13 @@ fn discord_coordinates(target: &LivenessTarget) -> Result<(&str, &str, &str), Tr
         conversation_id,
     } = target
     else {
-        return Err(TransportError::Response);
+        return Err(TransportError::Misaddressed);
     };
     if !is_snowflake(channel_id)
         || !is_snowflake(message_id)
         || !is_conversation_key(conversation_id)
     {
-        return Err(TransportError::Response);
+        return Err(TransportError::Misaddressed);
     }
     Ok((channel_id, message_id, conversation_id))
 }
@@ -3868,7 +3865,11 @@ mod unit_tests {
         ]);
         let driver = driver(&endpoint);
         let post = driver
-            .create_message("100", &json!({}), &mut super::MessageDispatch::Preparing)
+            .create_message(
+                "100",
+                &json!({}),
+                &mut super::Receipt::default().sending(super::Part::Words(0)),
+            )
             .await;
         assert!(matches!(
             post,
@@ -3886,7 +3887,11 @@ mod unit_tests {
         assert!(matches!(refresh, Err(TransportError::Service { code }) if code == "http-429"));
         assert_eq!(driver.rest_cooldowns.lock().global, Some(until));
         let other = driver
-            .create_message("300", &json!({}), &mut super::MessageDispatch::Preparing)
+            .create_message(
+                "300",
+                &json!({}),
+                &mut super::Receipt::default().sending(super::Part::Words(0)),
+            )
             .await
             .unwrap_err();
         assert!(matches!(other, TransportError::RestCooldown));
@@ -3962,7 +3967,11 @@ mod unit_tests {
             assert!(lookup(Call::FetchRoles, "guilds/100/roles").await.is_err());
             assert!(
                 driver
-                    .create_message("100", &json!({}), &mut super::MessageDispatch::Preparing)
+                    .create_message(
+                        "100",
+                        &json!({}),
+                        &mut super::Receipt::default().sending(super::Part::Words(0))
+                    )
                     .await
                     .is_err()
             );
@@ -4125,6 +4134,40 @@ mod unit_tests {
             let posted = server.await.unwrap();
             assert_eq!(posted[0].body["embeds"][0]["description"], text);
         }
+    }
+
+    #[tokio::test]
+    async fn a_discord_final_edit_is_unconfirmed_only_when_the_429_body_times_out() {
+        use crate::transport::PostFate;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let driver = driver(&format!("http://{}", listener.local_addr().unwrap()));
+        let message = progress_message();
+        let reply = OutboundReply::text("the answer");
+        let edit = async |body: &[u8]| {
+            let finalize = driver.finalize_in_place(&message, &reply, LinkPreviews::Default);
+            tokio::pin!(finalize);
+            let (mut socket, _) = tokio::select! {
+                request = request(&listener, "100/messages/555") => request,
+                result = &mut finalize => panic!("expected an edit request, got {result:?}"),
+            };
+            socket
+                .write_all(b"HTTP/1.1 429 Busy\r\nContent-Length: 1\r\n\r\n")
+                .await
+                .unwrap();
+            socket.write_all(body).await.unwrap();
+            finalize.await.unwrap_err()
+        };
+
+        let stalled = edit(b"").await;
+        assert_eq!(stalled.fate(), PostFate::Unconfirmed, "{stalled:?}");
+        assert!(matches!(&stalled, TransportError::Request(source)
+            if source.downcast_ref::<reqwest::Error>()
+                .is_some_and(|error| error.is_timeout() && error.is_decode())));
+
+        let malformed = edit(b"{").await;
+        assert_eq!(malformed.fate(), PostFate::Refused, "{malformed:?}");
+        assert!(matches!(&malformed, TransportError::Service { code } if code == "http-429"));
     }
 
     #[tokio::test]

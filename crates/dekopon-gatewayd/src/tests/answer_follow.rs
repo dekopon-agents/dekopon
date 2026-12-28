@@ -1124,7 +1124,7 @@ async fn only_a_delivered_answer_to_a_persons_tag_starts_a_follow() {
         ),
         (
             "pressed choice",
-            from(MessageId::QuestionAnswer(SECOND.to_owned())),
+            from(MessageId::question_answer(SECOND.to_owned(), None)),
             ok(),
             false,
         ),

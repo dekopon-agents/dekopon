@@ -1168,11 +1168,21 @@ async fn a_passing_run_without_a_pull_request_wakes_only_its_watch() {
         subscriptions::subscription_target("owner/repo", 7),
         "check".into(),
     );
-    watch.links = vec![
-        "https://github.com/owner/repo/actions/runs/3"
-            .parse()
-            .unwrap(),
-    ];
+    let mut passed = run(&[], "push", "success");
+    passed["repository"]["default_branch"] = json!("main");
+    passed["workflow_run"]["head_branch"] = json!("main");
+    passed["workflow_run"]["head_repository"]["id"] = passed["repository"]["id"].clone();
+    passed["workflow_run"]["path"] = json!(".github/workflows/ci.yml");
+    assert!(is_delivered(&mut fixture, "unfollowed", "workflow_run", &passed).await);
+    assert!(store.take_due(SystemTime::now()).unwrap().fired.is_empty());
+    watch.links = ["tree/main", "actions/workflows/ci.yml", "actions/runs/3"]
+        .map(|page| {
+            format!("https://github.com/owner/repo/{page}")
+                .parse()
+                .unwrap()
+        })
+        .into();
+    watch.conclusions = vec![dekopon_core::github::GithubWord::new("success").unwrap()];
     store
         .subscribe(
             subscriptions::subscription_anchor(),
@@ -1181,17 +1191,14 @@ async fn a_passing_run_without_a_pull_request_wakes_only_its_watch() {
             subscriptions::FOLLOWED,
         )
         .unwrap();
-    assert!(
-        is_delivered(
-            &mut fixture,
-            "passing",
-            "workflow_run",
-            &run(&[], "push", "success")
-        )
-        .await
-    );
+    assert!(is_delivered(&mut fixture, "passing", "workflow_run", &passed).await);
     assert!(fixture.broker.recorded().is_empty());
-    assert_eq!(store.take_due(SystemTime::now()).unwrap().fired.len(), 1);
+    let mut due = store.take_due(SystemTime::now()).unwrap();
+    assert_eq!(due.fired.len(), 1);
+    let text = due.fired.pop().unwrap().fired.into_inbound().text;
+    for page in ["tree/main", "actions/workflows/ci.yml", "actions/runs/3"] {
+        assert!(text.contains(page), "{text}");
+    }
 }
 
 #[tokio::test]

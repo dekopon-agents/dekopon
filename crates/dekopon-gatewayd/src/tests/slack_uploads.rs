@@ -91,21 +91,21 @@ async fn a_refused_slack_upload_logs_slacks_code_and_not_text_slack_echoed() {
         }
         other => panic!("nothing is shared after every upload failed: {other}"),
     });
-    let error = slack(&api.base)
-        .driver()
-        .reply(
-            &ReplyTarget::Slack {
-                channel: "d0123abc".to_owned(),
-                thread_ts: None,
-            },
-            OutboundReply::with_images("two kittens", generated_images(2)),
-        )
-        .await
-        .expect_err("no upload succeeded");
-    assert!(
-        matches!(&error, TransportError::AttachmentsMissing { failed } if *failed == [0, 1]),
-        "{error:?}"
+    let delivery = crate::progress::Delivery::send(
+        &*slack(&api.base).driver(),
+        &ReplyTarget::Slack {
+            channel: "d0123abc".to_owned(),
+            thread_ts: None,
+        },
+        OutboundReply::with_images("two kittens", generated_images(2)),
+    )
+    .await;
+    assert!(delivery.accepted());
+    assert_eq!(
+        delivery.files,
+        [dekopon_agent::attachment::Attempt::Refused; 2]
     );
+    assert_eq!(delivery.owed, None);
     let posted = api.calls();
     assert_eq!(posted.len(), 3, "each upload once, then the text once");
     let post: Value = serde_json::from_str(&posted[2].1).unwrap();

@@ -519,7 +519,7 @@ async fn a_choice_pressed_while_a_turn_runs_does_not_start_after_the_stop() {
         panic!("the turn is admitted");
     };
     let mut choice = direct(ALICE, SECOND, FIRST, "Selected: Text");
-    choice.message_id = MessageId::QuestionAnswer(SECOND.to_owned());
+    choice.message_id = MessageId::question_answer(SECOND.to_owned(), None);
     assert!(matches!(admit(choice), Admit::Queued));
 
     let mut desk = Desk::new(&runner, &routes);

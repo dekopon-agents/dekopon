@@ -23,6 +23,7 @@ tokio-task = ["dep:tokio"]
 [dependencies]
 base64 = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
+percent-encoding.workspace = true
 rustls = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

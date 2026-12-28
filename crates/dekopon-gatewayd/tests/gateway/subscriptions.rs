@@ -20,6 +20,7 @@ pub(super) struct Settings {
     address: SocketAddr,
     rows: Option<Vec<Value>>,
     receives: Option<Value>,
+    pub(super) github_api: Option<String>,
     pub(super) follow: &'static str,
     pub(super) subscribe: &'static str,
     pub(super) deliver: &'static str,
@@ -40,6 +41,7 @@ impl Settings {
             address: listener.local_addr().unwrap(),
             rows: None,
             receives: None,
+            github_api: None,
             follow: "true",
             subscribe: "true",
             deliver: "true",
@@ -141,6 +143,8 @@ fn finished(run: u64, number: u64, conclusion: &str) -> Value {
     let mut body = delivery["body"].take();
     set_repository(&mut body, "widget");
     body["action"] = json!("completed");
+    body["repository"]["default_branch"] = json!("main");
+    body["workflow_run"]["head_repository"]["id"] = body["repository"]["id"].clone();
     let recorded = &mut body["workflow_run"];
     recorded["status"] = json!("completed");
     recorded["conclusion"] = json!(conclusion);
@@ -1000,6 +1004,7 @@ fn passed(run: u64, attempt: u64) -> Value {
     let mut body = finished(run, 781, "success");
     body["workflow_run"]["pull_requests"] = json!([]);
     body["workflow_run"]["event"] = json!("push");
+    body["workflow_run"]["head_branch"] = json!("main");
     body["workflow_run"]["run_attempt"] = json!(attempt);
     body
 }
@@ -1018,6 +1023,417 @@ async fn ask_watch(chat: &Fauxlack, reply: &str) -> Posted {
 const PR: &str = "https://github.com/acme/widget/pull/781";
 const ISSUE: &str = "https://github.com/acme/other/issues/42";
 const RUN: &str = "https://github.com/acme/widget/actions/runs/981/attempts/2";
+
+const WORKFLOW: &str = "https://github.com/acme/widget/actions/workflows/ci.yml";
+const MAIN: &str = "https://github.com/acme/widget/tree/main";
+const RELEASE: &str = "https://github.com/acme/widget/tree/release/1.2";
+
+fn push(id: u64, branch: &str, conclusion: &str) -> Value {
+    let mut body = passed(id, 1);
+    body["workflow_run"]["head_branch"] = json!(branch);
+    body["workflow_run"]["conclusion"] = json!(conclusion);
+    body
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_checks_reach_the_watched_branch_through_the_released_gh() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "default",
+                &format!("wake on {WORKFLOW} {RELEASE} check --asked"),
+            ),
+            bash_tool_call(
+                "override",
+                "wake on https://github.com/acme/widget/actions/workflows/build.yml check --where 'branch=feature/#23,release/1.2' --asked",
+            ),
+            final_answer("Watching."),
+        ],
+        Settings::new(vec![]),
+        Timing::default(),
+    )
+    .await;
+    ask_watch(&chat, "Watching.").await;
+    let initial = fixture.tool_result("default");
+    let overrides = fixture.tool_result("override");
+    fixture.shutdown().await;
+    assert!(
+        overrides.contains("Inspect https://github.com/acme/widget/tree/feature/%2323"),
+        "{overrides}"
+    );
+    let checks = initial
+        .lines()
+        .chain(overrides.lines())
+        .filter_map(|line| {
+            line.split_once(": gh ")
+                .map(|(_, args)| format!("gh {args}"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(checks.len(), 3, "{checks:?}");
+
+    let file = |name: &str| {
+        response(json!({
+            "name": name, "path": format!(".github/workflows/{name}"), "sha": COMMIT,
+            "type":"file", "encoding":"base64", "content":"aGk=", "size":2,
+        }))
+    };
+    let api = dekopon_test_support::LoopbackServer::sequence([
+        file("ci.yml"),
+        response(json!({"name":"release/1.2","commit":{"sha":COMMIT},"protected":false})),
+        file("build.yml"),
+    ]);
+    let mut settings = Settings::new(vec![]);
+    settings.github_api = Some(api.url());
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call("checks", &checks.join(" && ")),
+            final_answer("Checked."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    ask_watch(&chat, "Checked.").await;
+    let result = fixture.tool_result("checks");
+    fixture.shutdown().await;
+    let calls = api.recorded();
+    assert_eq!(calls.len(), checks.len(), "{checks:?}: {result}");
+    api.join();
+    assert!(result.ends_with("[exit code: 0]"), "{result}");
+    for (call, target) in calls.iter().zip([
+        "contents/.github/workflows/ci.yml",
+        "branches/release/1.2",
+        "contents/.github/workflows/build.yml?ref=release%2F1.2",
+    ]) {
+        let wire = std::str::from_utf8(call).unwrap();
+        assert!(
+            wire.starts_with(&format!(
+                "GET /api/v3/repos/acme/widget/{target} HTTP/1.1\r\n"
+            )),
+            "{wire}: {result}"
+        );
+        assert!(!wire.to_ascii_lowercase().contains("authorization:"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_and_branch_watches_follow_only_their_own_failed_runs() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.follow =
+        r#"context has event && context.event.repo == "widget" && !(context.event has number)"#;
+    settings.deliver = settings.follow;
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call("watch", &format!("wake on {WORKFLOW} {MAIN} check --asked")),
+            final_answer("Watching."),
+            final_answer("Both."),
+            final_answer("Branch."),
+            final_answer("Workflow."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let root = ask_watch(&chat, "Watching.").await;
+    let description = fixture.tool_result("watch");
+    for hint in [
+        "the default branch",
+        "only branch main",
+        "Passing runs stay quiet",
+        "gh api 'repos/acme/widget/branches/main'",
+    ] {
+        assert!(description.contains(hint), "{description}");
+    }
+    let mut fork = push(2, "main", "failure");
+    fork["workflow_run"]["head_repository"]["id"] = json!(11);
+    let mut elsewhere = push(3, "main", "failure");
+    set_repository(&mut elsewhere, "other");
+    let mut unknown = push(4, "main", "failure");
+    unknown["workflow_run"]["head_repository"] = Value::Null;
+    for (name, body) in [
+        ("passing", passed(1, 1)),
+        ("fork", fork),
+        ("elsewhere", elsewhere),
+        ("unknown", unknown),
+        ("case", push(5, "Main", "failure")),
+        ("other", push(6, "next", "failure")),
+    ] {
+        deliver(address, "workflow_run", body, name).await;
+    }
+    let mut other = push(8, "main", "timed_out");
+    other["workflow_run"]["path"] = json!(".github/workflows/test.yml");
+    let mut renamed = push(9, "trunk", "startup_failure");
+    renamed["repository"]["default_branch"] = json!("trunk");
+    for (index, (name, body, links)) in [
+        (
+            "both",
+            push(7, "main", "failure"),
+            format!("{WORKFLOW}, {MAIN}"),
+        ),
+        ("branch", other, MAIN.to_owned()),
+        ("workflow", renamed, WORKFLOW.to_owned()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        deliver(address, "workflow_run", body, name).await;
+        root.thread().next_from("udekopon", WAIT).await;
+        let text = fixture.prompt(index + 2).pop().unwrap().1;
+        assert!(text.contains(&format!("- {links}: ")), "{text}");
+        assert!(text.contains(&format!("#{} finished", index + 7)), "{text}");
+        assert_eq!(text.matches("finished:").count(), 1, "{text}");
+    }
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        stored(fixture.shutdown().await.path())[0]["kind"]["target"],
+        json!([WORKFLOW, MAIN])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_override_only_changes_workflow_links() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let settings = Settings::new(vec![]);
+    let address = settings.address;
+    let command = format!(
+        "wake on {WORKFLOW} {MAIN} check --where branch=next,staging --where conclusion=success --asked"
+    );
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call("watch", &command),
+            final_answer("Watching."),
+            final_answer("Main passed."),
+            bash_tool_call(
+                "remove",
+                "wake subscriptions cancel 1 https://github.com/acme/widget/commits/main",
+            ),
+            final_answer("Staging passed."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let root = ask_watch(&chat, "Watching.").await;
+    let initial = fixture.tool_result("watch");
+    assert!(
+        initial.contains("on next, staging") && initial.contains("ending in success"),
+        "{initial}"
+    );
+    deliver(
+        address,
+        "workflow_run",
+        push(1, "main", "failure"),
+        "failed",
+    )
+    .await;
+    deliver(address, "workflow_run", passed(2, 1), "main").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Main passed."
+    );
+    let text = fixture.prompt(2).pop().unwrap().1;
+    assert!(
+        text.contains(&format!("- {MAIN}: ci.yml #2")) && !text.contains(WORKFLOW),
+        "{text}"
+    );
+    deliver(
+        address,
+        "workflow_run",
+        push(3, "staging", "success"),
+        "staging",
+    )
+    .await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Staging passed."
+    );
+    let text = fixture.prompt(3).pop().unwrap().1;
+    assert!(
+        text.contains(&format!("- {WORKFLOW}: ci.yml #3")) && !text.contains(MAIN),
+        "{text}"
+    );
+    assert_eq!(
+        stored(fixture.shutdown().await.path())[0]["kind"]["target"],
+        json!([WORKFLOW])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewed_workflow_uses_its_branch_after_restart() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "watch",
+                &format!("wake on {WORKFLOW} check --where conclusion=success --asked"),
+            ),
+            bash_tool_call(
+                "renew",
+                &format!("wake on {WORKFLOW} release --where branch=release/1.2 --asked"),
+            ),
+            final_answer("Watching."),
+        ],
+        Settings::new(vec![]),
+        Timing::default(),
+    )
+    .await;
+    let root = ask_watch(&chat, "Watching.").await;
+    let description = fixture.tool_result("renew");
+    assert!(
+        description.contains("Renewed")
+            && description.contains("on release/1.2")
+            && description.contains(
+                "gh repo read-file '.github/workflows/ci.yml' -R acme/widget --ref 'release/1.2'"
+            ),
+        "{description}"
+    );
+    let directory = fixture.shutdown().await;
+    let settings = Settings::resumed();
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        directory,
+        vec![final_answer("Failed.")],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    for (id, branch, conclusion) in [
+        (1, "main", "failure"),
+        (2, "release/1.2", "success"),
+        (3, "release/1.2", "failure"),
+    ] {
+        deliver(
+            address,
+            "workflow_run",
+            push(id, branch, conclusion),
+            &format!("release-{id}"),
+        )
+        .await;
+    }
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Failed."
+    );
+    let text = fixture.prompt(0).pop().unwrap().1;
+    assert!(
+        text.contains(&format!("{WORKFLOW}: ci.yml #3 finished: failure")),
+        "{text}"
+    );
+    assert_eq!(text.matches("finished:").count(), 1, "{text}");
+    assert_eq!(stored(fixture.shutdown().await.path()).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_run_is_told_once_and_the_branch_outlives_the_pull_request() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let settings = Settings::new(vec![]);
+    let address = settings.address;
+    let alias = "https://github.com/acme/widget/commits/release%2F1.2";
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "watch",
+                &format!("wake on {PR} {alias} {RELEASE} check --asked"),
+            ),
+            final_answer("Watching."),
+            final_answer("Once."),
+            final_answer("Merged."),
+            final_answer("Again."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let root = ask_watch(&chat, "Watching.").await;
+    let description = fixture.tool_result("watch");
+    assert!(
+        description.contains("only branch release/1.2")
+            && description.contains("gh api 'repos/acme/widget/branches/release/1.2'"),
+        "{description}"
+    );
+    assert_eq!(description.matches(RELEASE).count(), 1);
+    let mut both = finished(1, 781, "failure");
+    both["workflow_run"]["head_branch"] = json!("release/1.2");
+    deliver(address, "workflow_run", both.clone(), "both").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Once."
+    );
+    let text = fixture.prompt(2).pop().unwrap().1;
+    assert!(
+        text.contains(&format!("{PR}, {RELEASE}: ci.yml #1")),
+        "{text}"
+    );
+    assert_eq!(text.matches("finished:").count(), 1);
+    deliver(address, "workflow_run", both, "again").await;
+    deliver(address, "pull_request", merged(), "merged").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Merged."
+    );
+    assert!(fixture.prompt(3).pop().unwrap().1.contains("It was merged"));
+    deliver(
+        address,
+        "workflow_run",
+        push(2, "release/1.2", "failure"),
+        "after",
+    )
+    .await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Again."
+    );
+    let text = fixture.prompt(4).pop().unwrap().1;
+    assert!(
+        text.contains(&format!("{RELEASE}: ci.yml #2")) && !text.contains(PR),
+        "{text}"
+    );
+    let mut rows = stored(fixture.shutdown().await.path());
+    assert_eq!(rows[0]["kind"]["target"], json!([RELEASE]));
+    rows[0]["nextAtMs"] = json!(millis_from_now(Duration::ZERO));
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![final_answer("Expired.")],
+        Settings::new(rows),
+        Timing::default(),
+    )
+    .await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Expired."
+    );
+    assert!(
+        fixture
+            .prompt(0)
+            .pop()
+            .unwrap()
+            .1
+            .contains(&format!("{RELEASE}: Time ran out"))
+    );
+    assert!(stored(fixture.shutdown().await.path()).is_empty());
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sixteen_links_can_share_one_watch_and_one_delivery() {
@@ -1349,7 +1765,7 @@ async fn a_speaker_permit_cannot_set_a_watch_as_a_denied_channel() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn subscribe_alone_can_renew_a_legacy_watch_but_cannot_follow_issues_or_runs() {
+async fn subscribe_alone_can_renew_a_legacy_watch_but_cannot_follow_other_links() {
     let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let root = anchored(&chat).await;
@@ -1361,6 +1777,8 @@ async fn subscribe_alone_can_renew_a_legacy_watch_but_cannot_follow_issues_or_ru
         &chat,
         temporary(),
         vec![
+            bash_tool_call("workflow", &format!("wake on {WORKFLOW} check --asked")),
+            bash_tool_call("branch", &format!("wake on {MAIN} check --asked")),
             bash_tool_call("issue", &format!("wake on {ISSUE} check --asked")),
             bash_tool_call("run", &format!("wake on {RUN} check --asked")),
             bash_tool_call("renew", &format!("wake on {PR} 'just failures' --asked")),
@@ -1380,7 +1798,7 @@ async fn subscribe_alone_can_renew_a_legacy_watch_but_cannot_follow_issues_or_ru
         root.thread().next_from("udekopon", WAIT).await.text,
         "Renewed."
     );
-    for id in ["issue", "run"] {
+    for id in ["issue", "run", "branch", "workflow"] {
         let result = fixture.tool_result(id);
         assert!(
             result.contains("gateway-actions.follow") && result.contains("[exit code: 126]"),
@@ -1411,7 +1829,7 @@ async fn subscribe_alone_can_renew_a_legacy_watch_but_cannot_follow_issues_or_ru
         root.thread().next_from("udekopon", WAIT).await.text,
         "Failed."
     );
-    let text = fixture.prompt(4).pop().unwrap().1;
+    let text = fixture.prompt(6).pop().unwrap().1;
     assert!(
         text.contains("just failures")
             && text.contains("#91 finished")

@@ -40,29 +40,40 @@ pub(crate) struct Pending {
     pub private_follow: bool,
 }
 
+#[derive(Default)]
+struct Decision {
+    save: Option<RepeatChoice>,
+    repeat_once: Option<[u8; 32]>,
+    instruction: &'static str,
+}
+
 impl Pending {
-    fn decision(&self, index: usize, label: &str) -> Option<(Option<RepeatChoice>, &'static str)> {
-        match self.question.kind {
-            QuestionKind::Ask => Some((None, "")),
-            QuestionKind::RepeatingWakes => {
-                let &(expected, choice) = crate::wake::REPEAT_ANSWERS.get(index)?;
-                if label != expected {
-                    return None;
-                }
-                let instruction = match choice {
-                    Some(RepeatChoice::Yes) => {
-                        "\nSet the proposed reminder or watch now. The gateway saved Yes."
-                    }
-                    None => {
-                        "\nRun the proposed wake command now with --asked for this one only. No preference was saved."
-                    }
-                    Some(RepeatChoice::NotFor30Days | RepeatChoice::Never) => {
-                        "\nThe gateway saved this choice. Go on without setting the reminder or watch."
-                    }
-                };
-                Some((choice, instruction))
-            }
+    fn decision(&self, index: usize, label: &str) -> Option<Decision> {
+        let proposal = match self.question.kind {
+            QuestionKind::Ask => return Some(Decision::default()),
+            QuestionKind::RepeatingWakes => None,
+            QuestionKind::ConfirmRepeat(proposal) => Some(proposal),
+        };
+        let &(expected, choice) = crate::wake::REPEAT_ANSWERS.get(index)?;
+        if label != expected {
+            return None;
         }
+        let instruction = match choice {
+            Some(RepeatChoice::Yes) => {
+                "\nSet the proposed reminder or watch now. The gateway saved Yes."
+            }
+            None => {
+                "\nRun the proposed wake command now with --asked for this one only. No preference was saved."
+            }
+            Some(RepeatChoice::NotFor30Days | RepeatChoice::Never) => {
+                "\nThe gateway saved this choice. Go on without setting the reminder or watch."
+            }
+        };
+        Some(Decision {
+            save: choice,
+            repeat_once: proposal.filter(|_| choice.is_none()),
+            instruction,
+        })
     }
 }
 
@@ -317,7 +328,7 @@ fn notification(kind: QuestionKind, text: &str, answer: Option<&str>) -> String 
     let selection = answer.map_or_else(String::new, |answer| format!("\n{answer}"));
     let limit = match kind {
         QuestionKind::Ask => return format!("{}{selection}", notification_text(text)),
-        QuestionKind::RepeatingWakes => {
+        QuestionKind::RepeatingWakes | QuestionKind::ConfirmRepeat(_) => {
             NOTIFICATION_MAX_LENGTH.saturating_sub(notification_length(&selection))
         }
     };
@@ -413,7 +424,9 @@ impl SlackReplier {
             .insert(key.clone(), State::Posting { task, stop });
         // A stop ends only the waits between tries: a try already on its way may reach Slack with
         // live buttons, so it is followed to its end and the closed entry has it edited.
-        let posted = self.post_message(channel_id, &body, &stopped, None).await;
+        let posted = self
+            .post_message(channel_id, &body, &stopped, None, None)
+            .await;
         let cancelled = {
             let mut questions = self.questions.lock();
             let state = questions.take(&key);
@@ -434,7 +447,7 @@ impl SlackReplier {
                         };
                         questions.insert(key, kept);
                     }
-                    return Err(failure.after(0));
+                    return Err(failure.into_error());
                 }
             };
             match state {
@@ -581,7 +594,7 @@ impl SlackReplier {
             });
         };
         let label = task.question.choices.get(press.index)?;
-        let (choice, instruction) = task.decision(press.index, label)?;
+        let decision = task.decision(press.index, label)?;
         let answer = format!("Selected: {label}");
         let question = task.question.text();
         let mut content = blocks(&task.question);
@@ -593,7 +606,7 @@ impl SlackReplier {
         let mut text = format!(
             "Continue the original task with this decision.\nQuestion: {question}\n{answer}"
         );
-        text.push_str(instruction);
+        text.push_str(decision.instruction);
         if !task.request.is_empty() {
             text.push_str("\nOriginal request:\n");
             text.push_str(&task.request);
@@ -620,7 +633,7 @@ impl SlackReplier {
             transport_kind: ChatTransportKind::Slack,
             subject: press.subject,
             conversation,
-            message_id: MessageId::QuestionAnswer(press.action_ts.clone()),
+            message_id: MessageId::question_answer(press.action_ts.clone(), decision.repeat_once),
             slack_room_text: room.then_some(crate::transport::SlackRoomText::Authored(answer)),
             slack_private_follow: private_follow,
             text,
@@ -654,7 +667,7 @@ impl SlackReplier {
             key: press.key,
             edit,
             message: Some(message),
-            choice: choice.map(|choice| RepeatDecision {
+            choice: decision.save.map(|choice| RepeatDecision {
                 choice,
                 route: route.clone(),
             }),

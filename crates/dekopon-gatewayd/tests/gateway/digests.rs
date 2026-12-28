@@ -23,22 +23,7 @@ permit(principal == Dekopon::Principal::"random-space", action == Dekopon::Actio
 permit(principal == Dekopon::Principal::"random-space", action == Dekopon::Action::"cli-probe.upper", resource == Dekopon::Provider::"cli-probe") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
 "#));
     if let Some(api) = api {
-        config["providers"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!(provider("gh")));
-        config["providerSettings"]["gh"] = json!({"baseUrl":format!("{api}/api/v3")});
-        let authority = reqwest::Url::parse(api).unwrap().authority().to_owned();
-        config["capabilities"]["gh"] = json!({
-            "constraints":{"timeoutMs":30000,"http":{"allowedHosts":[authority],"allowedMethods":["GET"],"maxRequests":1,"maxRequestBytes":16384,"maxResponseBytes":65536,"allowPlaintextLoopback":true}},
-            "capabilities":{"gh.issue.list":{}}
-        });
-        for principal in ["alice", "team"] {
-            policies.push_str(&format!(r#"
-@id("digest-{principal}-read")
-permit(principal == Dekopon::Principal::"{principal}", action == Dekopon::Action::"gh.issue.list", resource == Dekopon::Provider::"gh") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
-"#));
-        }
+        configure_gh(config, policies, api, &["gh.issue.list"]);
     }
 }
 

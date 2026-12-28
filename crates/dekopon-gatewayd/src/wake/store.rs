@@ -1509,13 +1509,14 @@ impl WakeStore {
                 let SubscriptionRequest {
                     links,
                     conclusions,
+                    branches,
                     script,
                     note,
                     ..
                 } = request;
                 if let Some(wake) = wakes.iter_mut().find(|wake| Some(wake.id) == found) {
                     if let WakeKind::Subscription(subscription) = &mut wake.kind {
-                        subscription.renew(conclusions, script);
+                        subscription.renew(conclusions, branches, script);
                         wake.retry_at = None;
                     }
                     let previous_note = std::mem::replace(&mut wake.note, note);
@@ -1534,7 +1535,7 @@ impl WakeStore {
                         previous_note,
                     });
                 }
-                let subscription = Subscription::new(links, conclusions, script);
+                let subscription = Subscription::new(links, conclusions, branches, script);
                 let wake = Wake {
                     id: next_id.take(),
                     anchor,
@@ -1680,15 +1681,17 @@ impl WakeStore {
 
     pub(super) fn repeat_policy(
         &self,
-        principal: &dekopon_core::PrincipalId,
+        principal: Option<&dekopon_core::PrincipalId>,
         agent: &dekopon_core::AgentId,
-    ) -> Result<crate::settings::RepeatPolicy, WakeRefusal> {
-        self.durable
-            .as_ref()
-            .ok_or(WakeRefusal::NoButtons)?
-            .settings(principal, agent)
-            .map(|saved| saved.repeating_wakes(SystemTime::now()))
-            .map_err(|crate::store::StoreFailed| WakeRefusal::Store)
+    ) -> Result<Option<crate::settings::RepeatPolicy>, WakeRefusal> {
+        let Some((store, principal)) = self.durable.as_ref().zip(principal) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            store
+                .settings(principal, agent)?
+                .repeating_wakes(SystemTime::now()),
+        ))
     }
 
     pub(super) fn check_repeat(

@@ -135,8 +135,7 @@ API offers on a granted model.
   as that account, a GitHub token's user for example.
 - A fine-grained GitHub token limited to selected repositories still reads every public repository.
 - Everyone in a channel can read replies. With the service's post grant, injected text can prompt
-  an immediate message with queued files in that conversation. Slack posts separately. Discord
-  keeps editing its live answer. WhatsApp can refuse 24 hours after the person's last message
-  or fail after acceptance.
+  an immediate message with queued files in that conversation. Slack posts separately.
+  WhatsApp can refuse 24 hours after the person's last message or fail after acceptance.
 - A ChatGPT subscription credential calls an undocumented backend; the OpenAI API's retention terms
   don't cover it.

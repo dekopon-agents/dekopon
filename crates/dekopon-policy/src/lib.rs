@@ -849,6 +849,7 @@ impl PolicyEngine {
         chats: &ChatPartition,
         mut request: PolicyRequest,
         unknown: &[Unknown],
+        watch: Option<WatchTarget>,
     ) -> Result<Access, RequestError> {
         let mut extra = Vec::new();
         if let Some(conversation) = request.context.conversation.take() {
@@ -882,8 +883,8 @@ impl PolicyEngine {
         if unknown.contains(&Unknown::Subject) {
             request.context.subject = None;
         }
-        if unknown.contains(&Unknown::WatchTarget) {
-            extra.push(watch_event(WatchTarget::Numbered)?);
+        if let Some(target) = watch {
+            extra.push(watch_event(target)?);
         }
         for key in [Unknown::Subject, Unknown::Github, Unknown::Request] {
             let name = key.name();
@@ -1150,7 +1151,8 @@ impl Unknown {
     }
 }
 
-enum WatchTarget {
+#[derive(Clone, Copy)]
+pub enum WatchTarget {
     Numbered,
     Run,
 }

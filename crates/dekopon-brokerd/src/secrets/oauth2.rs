@@ -250,8 +250,13 @@ pub(super) async fn resolve_with_clock(
         let _counted = counted;
         refresh.await
     });
-    task.await
+    match task
+        .await
         .map_err(|source| classified(SourceError::Internal, &source))?
+    {
+        Err(SourceError::RecordBusy) => Err(SourceError::Io),
+        result => result,
+    }
 }
 
 fn read_locked(path: PathBuf, uid: u32, timeout: Duration) -> Result<OpenedRecord, SourceError> {
@@ -260,7 +265,7 @@ fn read_locked(path: PathBuf, uid: u32, timeout: Duration) -> Result<OpenedRecor
     let lock = FileLock::new("oauth2.record", timeout, FileLock::HOLD_THRESHOLD)
         .acquire_blocking(file, None)
         .map_err(|error| match error {
-            FileLockError::Refused(refused) => classified(SourceError::Io, &refused),
+            FileLockError::Refused(refused) => classified(SourceError::RecordBusy, &refused),
             FileLockError::Io(source) => classified(SourceError::Io, &source),
         })?;
     let record = stored_record(&path, uid)?;
@@ -410,6 +415,7 @@ async fn run(inputs: RefreshInputs, span: tracing::Span) -> Result<Vec<u8>, Sour
                     | SourceError::Insecure
                     | SourceError::File(_)
                     | SourceError::Io
+                    | SourceError::RecordBusy
                     | SourceError::Timeout
                     | SourceError::Transport
                     | SourceError::Rejected

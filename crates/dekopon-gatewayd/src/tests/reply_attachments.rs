@@ -827,18 +827,45 @@ fn three_image_models(answer_text: &str) -> Arc<ModelScript> {
 
 #[derive(Clone, Copy, Debug)]
 enum FailedPart {
+    FirstPhoto,
+    BeforeLongText,
     PhotoUnconfirmed,
     PhotoRefused,
+    PhotoRefusedAtRestart,
     TextUnconfirmed,
 }
 
 async fn partial_final_reply(service: Service, failure: FailedPart) {
     let (attempt, response) = match failure {
+        FailedPart::FirstPhoto | FailedPart::BeforeLongText => (1, Reply::Silence),
         FailedPart::PhotoUnconfirmed => (2, Reply::Silence),
-        FailedPart::PhotoRefused => (2, Reply::Refuses),
+        FailedPart::PhotoRefused | FailedPart::PhotoRefusedAtRestart => (2, Reply::Refuses),
         FailedPart::TextUnconfirmed => (4, Reply::Silence),
     };
     let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let mut replies = three_image_broker_replies();
+    replies.push(plain_response(probe_listing()));
+    let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
+    let text = match failure {
+        FailedPart::BeforeLongText | FailedPart::TextUnconfirmed => "Three kittens. ".repeat(80),
+        FailedPart::FirstPhoto
+        | FailedPart::PhotoUnconfirmed
+        | FailedPart::PhotoRefused
+        | FailedPart::PhotoRefusedAtRestart => "Three kittens.".to_owned(),
+    };
+    let models = three_image_models(&text);
+    let journal = temporary();
+    let folder = temporary();
+    let start = |broker| {
+        let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        Arc::get_mut(&mut runner).unwrap().running =
+            crate::session::Folder::new(Some(folder.path().to_owned()));
+        runner
+    };
+    let runner = start(broker.clone());
+    let gate = runner.gate.clone();
+    let running = Arc::clone(&runner.running);
     let calls = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&calls);
     let endpoint = serve_http(move |path, _, body| {
@@ -847,22 +874,18 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
         calls.push((method.to_owned(), body.to_owned()));
         let sent = calls.iter().filter(|(method, _)| method != "media").count();
         let reply = if method != "media" && sent == attempt {
+            if matches!(failure, FailedPart::PhotoRefusedAtRestart) {
+                let folder = running.directory().unwrap();
+                assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+                running.leave_files();
+                assert!(gate.stop_for_shutdown().is_empty());
+            }
             response
         } else {
             Reply::Takes
         };
         reply.bytes(service, path)
     });
-    let directory = temporary();
-    let mut replies = three_image_broker_replies();
-    replies.push(plain_response(probe_listing()));
-    let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
-    let text = match failure {
-        FailedPart::TextUnconfirmed => "Three kittens. ".repeat(80),
-        FailedPart::PhotoUnconfirmed | FailedPart::PhotoRefused => "Three kittens.".to_owned(),
-    };
-    let models = three_image_models(&text);
-    let runner = runner(broker, Arc::clone(&models), 4);
     let route = persistent_route(model_config(), window());
     let mut inbound = message("draw three kittens");
     inbound.reply = service.target();
@@ -874,23 +897,29 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
         Arc::clone(&driver),
     )
     .await;
+    if matches!(
+        failure,
+        FailedPart::PhotoRefused | FailedPart::PhotoRefusedAtRestart
+    ) {
+        let delivered = capture.events_where(
+            "dekopon_gatewayd::audit",
+            &[("audit.event", "reply.delivered"), ("outcome", "answered")],
+        );
+        assert_eq!(delivered.len(), 1);
+    }
+    let runner = if matches!(failure, FailedPart::PhotoRefusedAtRestart) {
+        drop(runner);
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+        start(broker)
+    } else {
+        runner
+    };
     inbound.message_id = MessageId::Native("next".into());
     run_session(runner, route, inbound, driver).await;
 
     let case = format!("{service:?} {failure:?}");
     let calls = calls.lock();
-    let files: Vec<_> = calls
-        .iter()
-        .filter(|(method, _)| matches!(method.as_str(), "sendPhoto" | "media"))
-        .collect();
-    assert_eq!(files.len(), attempt.min(3), "{case}");
-    for (index, (_, body)) in files.iter().enumerate() {
-        assert!(body.contains(&format!("image {}", index + 1)), "{case}");
-    }
-    let sends = calls.iter().filter(|(method, body)| {
-        method == "sendPhoto" || (method == "messages" && answer_text(body).is_none())
-    });
-    assert_eq!(sends.count(), files.len(), "{case}");
+    check_photo_requests(&calls, attempt, &case);
     let (errors, notices): ([_; 3], &[_]) = match failure {
         FailedPart::TextUnconfirmed => {
             let first_text = calls
@@ -900,6 +929,17 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
             assert!(first_text.starts_with(text.trim_end()), "{case}");
             ([None; 3], &[])
         }
+        FailedPart::FirstPhoto | FailedPart::BeforeLongText => (
+            [
+                Some("delivery unconfirmed"),
+                Some("upload failed"),
+                Some("upload failed"),
+            ],
+            &[
+                "did not complete: asset-2.png (chat-asset:2), asset-3.png (chat-asset:3)",
+                "may not have arrived: asset-1.png (chat-asset:1)",
+            ],
+        ),
         FailedPart::PhotoUnconfirmed => (
             [None, Some("delivery unconfirmed"), Some("upload failed")],
             &[
@@ -907,13 +947,14 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
                 "may not have arrived: asset-2.png (chat-asset:2)",
             ],
         ),
-        FailedPart::PhotoRefused => (
+        FailedPart::PhotoRefused | FailedPart::PhotoRefusedAtRestart => (
             [None, Some("upload failed"), Some("upload failed")],
             &["did not complete: asset-2.png (chat-asset:2), asset-3.png (chat-asset:3)"],
         ),
     };
     assert_eq!(models.requests(), 4, "{case}");
     let prompt = models.prompt(3);
+    check_photo_answer(failure, &text, &calls, &prompt, &case);
     let warnings: Vec<_> = prompt
         .iter()
         .flat_map(|(_, text)| text.lines())
@@ -934,6 +975,96 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
             "{case}"
         );
         assert_eq!(file.field("error"), error, "{case}");
+    }
+}
+
+fn check_photo_requests(calls: &[(String, String)], attempt: usize, case: &str) {
+    let files: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| matches!(method.as_str(), "sendPhoto" | "media"))
+        .collect();
+    assert_eq!(files.len(), attempt.min(3), "{case}");
+    for (index, (_, body)) in files.iter().enumerate() {
+        assert!(body.contains(&format!("image {}", index + 1)), "{case}");
+    }
+    let sends = calls.iter().filter(|(method, body)| {
+        method == "sendPhoto" || (method == "messages" && answer_text(body).is_none())
+    });
+    assert_eq!(sends.count(), files.len(), "{case}");
+}
+
+fn check_photo_answer(
+    failure: FailedPart,
+    text: &str,
+    calls: &[(String, String)],
+    prompt: &[(String, String)],
+    case: &str,
+) {
+    let (_, first) = calls.iter().find(|(method, _)| method != "media").unwrap();
+    assert_eq!(
+        first.contains(text),
+        !matches!(
+            failure,
+            FailedPart::BeforeLongText | FailedPart::TextUnconfirmed
+        ),
+        "{case}"
+    );
+    let mut lines: Vec<_> = calls
+        .iter()
+        .filter_map(|(_, body)| answer_text(body))
+        .collect();
+    assert!(lines.pop().unwrap().starts_with("next"));
+    let opening = &prompt.last().unwrap().1;
+    match failure {
+        FailedPart::PhotoRefused
+        | FailedPart::PhotoRefusedAtRestart
+        | FailedPart::PhotoUnconfirmed => {
+            let line = if matches!(
+                failure,
+                FailedPart::PhotoRefused | FailedPart::PhotoRefusedAtRestart
+            ) {
+                "Not attached: asset-2.png, asset-3.png"
+            } else {
+                "Not attached: asset-3.png\nI may not have attached: asset-2.png."
+            };
+            assert_eq!(lines, [line], "{case}");
+            assert!(
+                prompt
+                    .iter()
+                    .any(|(role, kept)| role == "assistant" && kept == text),
+                "{case}"
+            );
+            assert!(!opening.contains("previous answer"), "{case}: {opening}");
+        }
+        FailedPart::FirstPhoto => {
+            assert_eq!(lines, ["I may not have delivered my answer."], "{case}");
+            assert!(
+                opening.contains("Your previous answer may not have been delivered"),
+                "{case}: {opening}"
+            );
+        }
+        FailedPart::BeforeLongText => {
+            assert_eq!(lines, ["I couldn't deliver my answer."], "{case}");
+            assert!(
+                opening.contains("Your previous answer was not delivered"),
+                "{case}: {opening}"
+            );
+        }
+        FailedPart::TextUnconfirmed => {}
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silence_on_the_first_photo_leaves_later_files_unsent() {
+    for service in [Service::Telegram, Service::WhatsApp] {
+        partial_final_reply(service, FailedPart::FirstPhoto).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silence_on_the_first_photo_does_not_make_unsent_words_uncertain() {
+    for service in [Service::WhatsApp, Service::Telegram] {
+        partial_final_reply(service, FailedPart::BeforeLongText).await;
     }
 }
 
@@ -1104,6 +1235,13 @@ async fn kept_answer_with_a_file(reply: ReplyTarget, driver: Arc<dyn ChatDriver>
 async fn a_photo_failure_after_an_earlier_photo_records_only_the_delivered_one() {
     for service in [Service::Telegram, Service::WhatsApp] {
         partial_final_reply(service, FailedPart::PhotoRefused).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_during_the_second_photo_does_not_resume_a_delivered_caption() {
+    for service in [Service::Telegram, Service::WhatsApp] {
+        partial_final_reply(service, FailedPart::PhotoRefusedAtRestart).await;
     }
 }
 
@@ -1795,6 +1933,64 @@ async fn a_stop_between_an_answers_text_and_its_files_keeps_the_text_and_shares_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_refused_file_only_post_leaves_no_empty_assistant_message() {
+    for service in [
+        SlackStandIn::start(Some(0)),
+        SlackStandIn::with_completion(None, |_| json!({"ok":false, "error":"access_denied"})),
+    ] {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker_assets(
+            directory.path(),
+            vec![
+                plain_response(post_listing()),
+                plain_response(upper_proposal("create")),
+                asset_response(b"%PDF-1.7", "application/pdf"),
+                plain_response(upper_proposal("send")),
+                queued_response(1),
+                plain_response(post_proposal("")),
+                queued_response_of(vec![]),
+                plain_response(post_listing()),
+            ],
+        )
+        .await;
+        let model = ModelScript::new([
+            script_call("probe upper --text create"),
+            script_call("probe upper --text send; chat slack message post"),
+            answer("done"),
+            answer("next"),
+        ]);
+        let journal = temporary();
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
+        let route = persistent_route(model_config(), window());
+        let driver = slack(&service.mock.base).driver();
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            slack_inbound(),
+            Arc::clone(&driver),
+        )
+        .await;
+        assert_eq!(
+            posted_texts(&service),
+            ["Not attached: asset-1.pdf", "done"]
+        );
+        assert!(tool_message(&model, 2).contains("except for file indices [0]"));
+
+        let mut next = slack_inbound();
+        next.message_id = MessageId::Native("next".into());
+        run_session(runner, route, next, driver).await;
+        let prompt = model.prompt(3);
+        assert_eq!(prompt_notices(&prompt), [DID_NOT]);
+        let last_tool = prompt.iter().rposition(|(role, _)| role == "tool").unwrap();
+        let replies: Vec<_> = prompt[last_tool + 1..]
+            .iter()
+            .filter_map(|(role, text)| (role == "assistant").then_some(text.as_str()))
+            .collect();
+        assert_eq!(replies, ["done"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn partial_and_unconfirmed_slack_shares_never_resend_files_with_the_answer() {
     for (service, notice, sent, missing) in [
         (
@@ -2266,7 +2462,8 @@ async fn only_the_uploads_own_share_can_be_changed_when_the_file_is_shared_elsew
                     .expect("the answer is shared");
             } else {
                 let replier = driver.slack().expect("a Slack driver");
-                let mut sent = crate::transport::slack::Sent::default();
+                let mut receipt = crate::transport::receipt::Receipt::default();
+                let mut sent = crate::transport::slack::Sent::new(&mut receipt);
                 replier
                     .post_now(&inbound.reply, reply, &CancelSignal::never(), &mut sent)
                     .await
@@ -2502,11 +2699,34 @@ enum Lost {
     Share,
     ShareRefused,
     ShareWithTheWords,
+    MixedShare,
+    MixedPost,
     ShareAfterLongText,
     AnswerEdit,
     PostShare,
     PostTextAfterRefusedShare,
     DiscordFile,
+}
+
+impl Lost {
+    fn mixed(self) -> bool {
+        matches!(self, Self::MixedShare | Self::MixedPost)
+    }
+
+    fn create(self) -> &'static str {
+        if self.mixed() {
+            "probe upper --text create; probe upper --text another"
+        } else {
+            "probe upper --text create"
+        }
+    }
+
+    fn posts(self) -> bool {
+        matches!(
+            self,
+            Self::MixedPost | Self::PostShare | Self::PostTextAfterRefusedShare
+        )
+    }
 }
 
 fn chat_losing(lost: Lost, sends: Arc<AtomicUsize>) -> String {
@@ -2517,9 +2737,12 @@ fn chat_losing(lost: Lost, sends: Arc<AtomicUsize>) -> String {
             sends.fetch_add(1, Ordering::SeqCst);
         }
         let no_answer = match lost {
-            Lost::Share | Lost::ShareWithTheWords | Lost::ShareAfterLongText | Lost::PostShare => {
-                path == "/api/files.completeUploadExternal"
-            }
+            Lost::Share
+            | Lost::MixedShare
+            | Lost::MixedPost
+            | Lost::ShareWithTheWords
+            | Lost::ShareAfterLongText
+            | Lost::PostShare => path == "/api/files.completeUploadExternal",
             Lost::AnswerEdit => path == "/api/chat.update",
             Lost::PostTextAfterRefusedShare => {
                 path == "/api/chat.postMessage" && body.contains("unsure")
@@ -2531,6 +2754,9 @@ fn chat_losing(lost: Lost, sends: Arc<AtomicUsize>) -> String {
             return Vec::new();
         }
         let body = match path {
+            "/api/files.getUploadURLExternal" if lost.mixed() && body.contains("asset-1.pdf") => {
+                json!({"ok":false, "error":"access_denied"})
+            }
             "/api/files.getUploadURLExternal" => json!({
                 "ok": true, "file_id": "f-0", "upload_url": format!("{}/upload", own.lock()),
             }),
@@ -2551,6 +2777,30 @@ fn chat_losing(lost: Lost, sends: Arc<AtomicUsize>) -> String {
 const DID_NOT: &str = "[gateway: a previous asset send did not complete: asset-1.pdf (chat-asset:1). Sent flags remain set; no automatic retry was made.]";
 const MAY: &str = "[gateway: a previous asset send may not have arrived: asset-1.pdf (chat-asset:1). The person may already have it; ask before making or sending it again.]";
 const WORDS: &str = "[gateway: Your previous answer may not have been delivered (request). The person may have seen it.]";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_share_reply_leaves_only_the_uploaded_file_uncertain() {
+    let second = MAY.replace("asset-1.pdf (chat-asset:1)", "asset-2.pdf (chat-asset:2)");
+    for (lost, between, expected) in [
+        (
+            Lost::MixedShare,
+            Between::Nothing,
+            &[DID_NOT, second.as_str(), WORDS][..],
+        ),
+        (
+            Lost::MixedPost,
+            Between::Nothing,
+            &[DID_NOT, second.as_str()],
+        ),
+        (
+            Lost::MixedPost,
+            Between::Restart,
+            &[DID_NOT, second.as_str()],
+        ),
+    ] {
+        check_delivery_notices(lost, between, expected).await;
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_restart() {
@@ -2632,15 +2882,22 @@ fn budget_refusal() -> dekopon_model_token_governor::Refusal {
 async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str]) {
     let directory = temporary();
     let journal = temporary();
-    let posts = matches!(lost, Lost::PostShare | Lost::PostTextAfterRefusedShare);
     let mut replies = vec![
         plain_response(post_listing()),
         plain_response(upper_proposal("create")),
         asset_response(b"%PDF-1.7", "application/pdf"),
-        plain_response(upper_proposal("send")),
-        queued_response(1),
     ];
-    if posts {
+    if lost.mixed() {
+        replies.push(plain_response(upper_proposal("another")));
+        replies.push(asset_response(b"%PDF-1.6", "application/pdf"));
+    }
+    replies.push(plain_response(upper_proposal("send")));
+    replies.push(queued_response_of(if lost.mixed() {
+        vec![1, 2]
+    } else {
+        vec![1]
+    }));
+    if lost.posts() {
         replies.push(plain_response(post_proposal("unsure")));
         replies.push(queued_response_of(vec![]));
     }
@@ -2653,8 +2910,8 @@ async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str])
     let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
     let over_budget = budget_refusal();
     let mut turns = vec![
-        Ok(script_call("probe upper --text create")),
-        Ok(script_call(if posts {
+        Ok(script_call(lost.create())),
+        Ok(script_call(if lost.posts() {
             "probe upper --text send; chat slack message post unsure"
         } else {
             "probe upper --text send"
@@ -2663,6 +2920,8 @@ async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str])
             Lost::ShareAfterLongText => answer(&"word ".repeat(2_600)),
             Lost::Share
             | Lost::ShareRefused
+            | Lost::MixedShare
+            | Lost::MixedPost
             | Lost::ShareWithTheWords
             | Lost::AnswerEdit
             | Lost::PostShare
@@ -2693,6 +2952,8 @@ async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str])
         }
         Lost::Share
         | Lost::ShareRefused
+        | Lost::MixedShare
+        | Lost::MixedPost
         | Lost::ShareWithTheWords
         | Lost::ShareAfterLongText
         | Lost::AnswerEdit

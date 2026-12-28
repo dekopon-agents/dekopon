@@ -14,13 +14,14 @@ use crate::{
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
-        MessagePurpose, MessageRef, OutboundReply, PostFate, ProgressLimits, ProgressMessage,
-        RateLimitRetry, ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream,
-        TextUnit, TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
+        MessageRef, OutboundReply, PostFate, ProgressLimits, ProgressMessage, RateLimitRetry,
+        ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit,
+        TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
         bound_inbound, credential_client, floor_boundary,
         limits::telegram::{
             ATTACHMENTS_PER_REPLY, MAX_MEDIA_CAPTION_CHARS, MAX_MESSAGE_CHARS, MAX_STREAM_CHARS,
         },
+        receipt::{Attempt, Part, Receipt, Sending, text_parts},
         receive_span, record_conversation, reserve_for_chunk, retry_after_from_body, split_message,
     },
 };
@@ -779,7 +780,7 @@ impl TelegramDriver {
             ..
         } = target
         else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
         let mut body = json!({
             "chat_id": chat_id,
@@ -826,7 +827,7 @@ impl TelegramDriver {
             Edit::Final(footer) => {
                 add_footer_entity(&mut body, footer);
                 let request = self.liveness_request("editMessageText", &body)?;
-                self.final_edit(request).await.map_err(final_edit_failure)
+                self.final_edit(request).await
             }
         };
         match result {
@@ -889,18 +890,6 @@ impl TelegramDriver {
     }
 }
 
-fn final_edit_failure(source: TransportError) -> TransportError {
-    match source.fate() {
-        PostFate::Refused => source,
-        PostFate::Unconfirmed => TransportError::Undelivered {
-            confirmed: 0,
-            fate: PostFate::Unconfirmed,
-            files: PostFate::Refused,
-            source: Box::new(source),
-        },
-    }
-}
-
 fn add_footer_entity(body: &mut Value, footer: Option<&crate::progress::Footer>) {
     if let Some(entities) = body["text"]
         .as_str()
@@ -918,6 +907,17 @@ fn footer_entities(text: &str, footer: Option<&crate::progress::Footer>) -> Opti
     )
 }
 
+fn check_address(
+    chat_id: i64,
+    thread_id: Option<i64>,
+    message_id: Option<i64>,
+) -> Result<(), TransportError> {
+    if chat_id == 0 || thread_id.is_some_and(|id| id <= 0) || message_id.is_some_and(|id| id <= 0) {
+        return Err(TransportError::Misaddressed);
+    }
+    Ok(())
+}
+
 fn addressed(message: &MessageRef) -> Result<(i64, Option<i64>, i64), TransportError> {
     let LivenessTarget::Telegram {
         chat_id,
@@ -925,14 +925,12 @@ fn addressed(message: &MessageRef) -> Result<(i64, Option<i64>, i64), TransportE
         ..
     } = &message.target
     else {
-        return Err(TransportError::Response);
+        return Err(TransportError::Misaddressed);
     };
-    let id = message
-        .id
-        .parse::<i64>()
-        .ok()
-        .filter(|id| *id > 0)
-        .ok_or(TransportError::Response)?;
+    let Ok(id) = message.id.parse::<i64>() else {
+        return Err(TransportError::Misaddressed);
+    };
+    check_address(*chat_id, *message_thread_id, Some(id))?;
     Ok((*chat_id, *message_thread_id, id))
 }
 
@@ -1048,6 +1046,16 @@ impl ChatDriver for TelegramDriver {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
+        let mut receipt = Receipt::of(&reply);
+        self.send(target, reply, &mut receipt).await
+    }
+
+    async fn send(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        receipt: &mut Receipt,
+    ) -> Result<(), TransportError> {
         let mut reply = reply;
         let media = super::hydration::classify_media(&reply.images, TelegramMedia::classify)?;
         let mut images = super::hydration::ImageQueue::new(std::mem::take(&mut reply.images));
@@ -1059,18 +1067,16 @@ impl ChatDriver for TelegramDriver {
             message_thread_id,
         } = target
         else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
-        let (chat_id, reply_to, message_thread_id) = (*chat_id, *reply_to, *message_thread_id);
+        check_address(*chat_id, *message_thread_id, *reply_to)?;
+        let mut destination = Destination {
+            chat_id: *chat_id,
+            reply_to: *reply_to,
+            message_thread_id: *message_thread_id,
+        };
         if !images.is_empty() {
-            let total = images.len();
             let caption_fits = text.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS;
-            let captioned = if caption_fits { text.len() } else { 0 };
-            let unsent = |sent: usize, error| TransportError::PartialDelivery {
-                confirmed: captioned,
-                source: Box::new(error),
-                failed_attachments: (sent..total).collect(),
-            };
             let caption = footer.and_then(|footer| {
                 crate::progress::Footer::caption(
                     text,
@@ -1080,42 +1086,54 @@ impl ChatDriver for TelegramDriver {
                 )
             });
             let caption_footer = caption.as_ref().and(footer);
-            let mut sent = 0;
             for kind in media {
-                let (index, image) = match images.next().await.ok_or(TransportError::Response)? {
-                    Ok(read) => read,
-                    Err(error) if sent > 0 => return Err(unsent(sent, error)),
-                    Err(error) => return Err(error),
-                };
+                let (index, image) = images.next().await.ok_or(TransportError::Response)??;
                 let caption = (index == 0 && caption_fits)
                     .then_some((caption.as_deref().unwrap_or(text), caption_footer));
-                match self
-                    .send_media(chat_id, reply_to, message_thread_id, caption, (kind, image))
-                    .await
-                {
-                    Ok(()) => sent += 1,
-                    Err(error) if sent > 0 => return Err(unsent(sent, error)),
-                    Err(error) => return Err(first_part_failure(error)),
-                }
+                let mut sending = receipt.sending(Part::File {
+                    index,
+                    caption: caption.map(|_| text.len()),
+                });
+                let result = self
+                    .send_media(destination, caption, (kind, image), &mut sending)
+                    .await;
+                sending
+                    .finish(result)
+                    .map_err(|error| reply_failure(error, receipt))?;
             }
             if caption_fits && (footer.is_none() || caption.is_some()) {
-                return (sent > 0).then_some(()).ok_or(TransportError::Response);
+                return Ok(());
             }
             if caption_fits {
                 reply.text.clear();
             }
-            return self
-                .send_text_chunks(
-                    chat_id,
-                    reply_to,
-                    message_thread_id,
-                    &reply,
-                    Some(captioned),
+        }
+        let mut parts = text_parts(
+            &reply.text,
+            footer.map(crate::progress::Footer::line),
+            MAX_MESSAGE_CHARS,
+            TextUnit::Utf16,
+            receipt.has_confirmed(),
+        )
+        .peekable();
+        while let Some((part, text)) = parts.next() {
+            if receipt.has_confirmed() {
+                destination.reply_to = None;
+            }
+            let mut sending = receipt.sending(part);
+            let result = self
+                .send_text(
+                    destination,
+                    text,
+                    if parts.peek().is_none() { footer } else { None },
+                    &mut sending,
                 )
                 .await;
+            sending
+                .finish(result)
+                .map_err(|error| reply_failure(error, receipt))?;
         }
-        self.send_text_chunks(chat_id, reply_to, message_thread_id, &reply, None)
-            .await
+        Ok(())
     }
 
     fn typing(&self) -> Option<&dyn TypingLease> {
@@ -1143,60 +1161,24 @@ impl ChatDriver for TelegramDriver {
     }
 }
 
-impl TelegramDriver {
-    async fn send_text_chunks(
-        &self,
-        chat_id: i64,
-        reply_to: Option<i64>,
-        message_thread_id: Option<i64>,
-        reply: &OutboundReply,
-        captioned: Option<usize>,
-    ) -> Result<(), TransportError> {
-        let mut arrived = captioned;
-        let footer = reply.footer.as_ref();
-        let mut parts = MessagePurpose::reply_parts(
-            &reply.text,
-            footer.map(crate::progress::Footer::line),
-            MAX_MESSAGE_CHARS,
-            TextUnit::Utf16,
-            captioned,
-        )
-        .peekable();
-        while let Some((kind, chunk)) = parts.next() {
-            let first_text_reply = arrived.is_none().then_some(reply_to).flatten();
-            let sent = self
-                .send_text(
-                    chat_id,
-                    first_text_reply,
-                    message_thread_id,
-                    (kind, chunk.text),
-                    if parts.peek().is_none() { footer } else { None },
-                )
-                .await;
-            match (kind.finish(sent), arrived) {
-                (Ok(()), _) => {
-                    arrived = Some(chunk.confirms);
-                }
-                (Err(error), Some(confirmed)) => {
-                    return Err(TransportError::PartialDelivery {
-                        confirmed,
-                        source: Box::new(error),
-                        failed_attachments: Vec::new(),
-                    });
-                }
-                (Err(error), None) => return Err(first_part_failure(error)),
-            }
-        }
-        arrived.map(drop).ok_or(TransportError::Response)
-    }
+#[derive(Clone, Copy)]
+struct Destination {
+    chat_id: i64,
+    reply_to: Option<i64>,
+    message_thread_id: Option<i64>,
+}
 
+impl TelegramDriver {
     async fn send_text(
         &self,
-        chat_id: i64,
-        reply_to: Option<i64>,
-        message_thread_id: Option<i64>,
-        (kind, text): (MessagePurpose, String),
+        Destination {
+            chat_id,
+            reply_to,
+            message_thread_id,
+        }: Destination,
+        text: String,
         footer: Option<&crate::progress::Footer>,
+        sending: &mut Sending<'_>,
     ) -> Result<(), TransportError> {
         let mut body = json!({ "chat_id": chat_id, "text": text });
         add_footer_entity(&mut body, footer);
@@ -1207,7 +1189,7 @@ impl TelegramDriver {
             body["message_thread_id"] = json!(message_thread_id);
         }
         let payload = axum::body::Bytes::from(body.to_string());
-        self.send_part(chat_id, message_thread_id, kind.retry(), || {
+        self.send_part(chat_id, message_thread_id, sending, || {
             Ok(self
                 .http
                 .post(self.url("sendMessage"))
@@ -1220,15 +1202,18 @@ impl TelegramDriver {
 
     async fn send_media(
         &self,
-        chat_id: i64,
-        reply_to: Option<i64>,
-        message_thread_id: Option<i64>,
+        Destination {
+            chat_id,
+            reply_to,
+            message_thread_id,
+        }: Destination,
         caption: Option<(&str, Option<&crate::progress::Footer>)>,
         (kind, image): (TelegramMedia, super::hydration::HydratedImage),
+        sending: &mut Sending<'_>,
     ) -> Result<(), TransportError> {
         let bytes = axum::body::Bytes::from(image.bytes);
         let result = self
-            .send_part(chat_id, message_thread_id, RateLimitRetry::Once, || {
+            .send_part(chat_id, message_thread_id, sending, || {
                 let part =
                     reqwest::multipart::Part::stream_with_length(bytes.clone(), bytes.len() as u64)
                         .file_name(image.filename.clone())
@@ -1263,13 +1248,13 @@ impl TelegramDriver {
         &self,
         chat_id: i64,
         message_thread_id: Option<i64>,
-        mut retry: RateLimitRetry,
+        sending: &mut Sending<'_>,
         request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
     ) -> Result<Value, TransportError> {
+        let mut retry = sending.retry();
         loop {
-            let response = request()
-                .map_err(super::request_failed)?
-                .send()
+            let response = sending
+                .send(request().map_err(super::request_failed)?)
                 .await
                 .map_err(super::request_failed)?;
             let status = response.status();
@@ -1296,6 +1281,9 @@ impl TelegramDriver {
                     && code.is_none()
                     && body["ok"] == false
                     && delay.is_some());
+            if flooded && status.is_success() {
+                sending.mark(Attempt::Held);
+            }
             if flooded && retry.wait(delay.or(header)).await {
                 continue;
             }
@@ -1310,11 +1298,12 @@ impl TelegramDriver {
     }
 }
 
-fn first_part_failure(error: TransportError) -> TransportError {
+fn reply_failure(error: TransportError, receipt: &Receipt) -> TransportError {
     if let TransportError::ReplyRefused {
         status,
         service_code,
     } = &error
+        && !receipt.has_confirmed()
     {
         dekopon_core::warn_event!(
             event: "gateway_reply_refused",
@@ -2434,11 +2423,11 @@ mod tests {
             .delete(&foreign)
             .await
             .expect_err("a Discord surface is not a Telegram one");
-        assert!(matches!(&error, TransportError::Response), "{error:?}");
+        assert!(matches!(&error, TransportError::Misaddressed), "{error:?}");
         let error = ProgressMessage::finalize(&driver, &foreign, &OutboundReply::text("done"))
             .await
             .expect_err("a local address failure still allows a separate reply");
-        assert!(matches!(error, TransportError::Response));
+        assert!(matches!(error, TransportError::Misaddressed));
         assert!(api.methods().is_empty());
     }
 

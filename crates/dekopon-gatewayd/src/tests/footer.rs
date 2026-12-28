@@ -471,7 +471,7 @@ async fn deliver_with_failed_footer(
     answer: OutboundReply,
     http: HttpMock,
 ) -> dekopon_test_support::Record {
-    use crate::progress::{Delivery, Footer, ProgressInputs, ProgressPolicy, Terminal, Visibility};
+    use crate::progress::{Footer, ProgressInputs, ProgressPolicy, Terminal, Visibility};
 
     let (driver, reply) = footer_chat(kind, &http.base);
     let (capture, _guard) = capture_spans();
@@ -495,7 +495,7 @@ async fn deliver_with_failed_footer(
     let captioned = !answer.images.is_empty();
     let answer = answer.with_footer(Some(Footer::Custom(PRIVATE_FOOTER.into())));
     let delivery = policy.terminal(Terminal::Answered(answer)).await;
-    assert_eq!(delivery, Delivery::Delivered);
+    assert!(delivery.accepted());
     let calls = http.calls();
     let whatsapp = kind == ChatTransportKind::Whatsapp;
     assert_eq!(calls.len(), 2 + usize::from(whatsapp && captioned));
@@ -621,10 +621,14 @@ async fn refusing_answer_text_with_an_inline_or_pending_footer_still_fails_deliv
             let text = format!("{}{tail}", "é".repeat(4096));
             let answer = OutboundReply::text(text)
                 .with_footer(Some(crate::progress::Footer::Custom(PRIVATE_FOOTER.into())));
-            let error = driver.reply(&target, answer).await.unwrap_err();
-            assert!(matches!(error, TransportError::PartialDelivery {
-                confirmed: 8192, failed_attachments, source,
-            } if failed_attachments.is_empty() && matches!(*source, TransportError::ReplyRefused { .. })));
+            let mut receipt = crate::transport::receipt::Receipt::of(&answer);
+            let error = driver
+                .send(&target, answer, &mut receipt)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, TransportError::ReplyRefused { .. }));
+            assert_eq!(receipt.confirmed(), 8192);
+            assert!(receipt.files().is_empty());
             let calls = http.calls();
             assert_eq!(calls.len(), 3);
             assert_eq!(calls[1], calls[2]);

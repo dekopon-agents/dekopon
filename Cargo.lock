@@ -1531,6 +1531,7 @@ dependencies = [
  "clap",
  "libc",
  "parking_lot 0.13.0",
+ "percent-encoding",
  "rustix",
  "rustls",
  "serde",
