@@ -15,10 +15,10 @@ use crate::{
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
-        MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry, ReplyTarget,
-        SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit, TransportError,
-        TransportEvent, TransportIdentity, TypingLease, asset_buffer, bound_inbound,
-        credential_client, floor_boundary,
+        MessagePurpose, MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry,
+        ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit,
+        TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
+        bound_inbound, credential_client, floor_boundary,
         limits::telegram::{
             ATTACHMENTS_PER_REPLY, MAX_MEDIA_CAPTION_CHARS, MAX_MESSAGE_CHARS, MAX_STREAM_CHARS,
         },
@@ -1082,32 +1082,29 @@ impl TelegramDriver {
         captioned: Option<usize>,
     ) -> Result<(), TransportError> {
         let mut arrived = captioned;
-        let mut delivered = false;
         let footer = reply.footer.as_ref();
-        let chunks = crate::progress::Footer::chunks(
+        let mut parts = MessagePurpose::reply_parts(
             &reply.text,
             footer.map(crate::progress::Footer::line),
             MAX_MESSAGE_CHARS,
             TextUnit::Utf16,
-        );
-        let last = chunks.len().saturating_sub(1);
-        for (index, chunk) in chunks.into_iter().enumerate() {
-            let first_text_reply = (captioned.is_none() && index == 0)
-                .then_some(reply_to)
-                .flatten();
+            captioned,
+        )
+        .peekable();
+        while let Some((kind, chunk)) = parts.next() {
+            let first_text_reply = arrived.is_none().then_some(reply_to).flatten();
             let sent = self
                 .send_text(
                     chat_id,
                     first_text_reply,
                     message_thread_id,
-                    chunk.text,
-                    if index == last { footer } else { None },
+                    (kind, chunk.text),
+                    if parts.peek().is_none() { footer } else { None },
                 )
                 .await;
-            match (sent, arrived) {
+            match (kind.finish(sent), arrived) {
                 (Ok(()), _) => {
                     arrived = Some(chunk.confirms);
-                    delivered = true;
                 }
                 (Err(error), Some(confirmed)) => {
                     return Err(TransportError::PartialDelivery {
@@ -1119,7 +1116,7 @@ impl TelegramDriver {
                 (Err(error), None) => return Err(first_part_failure(error)),
             }
         }
-        delivered.then_some(()).ok_or(TransportError::Response)
+        arrived.map(drop).ok_or(TransportError::Response)
     }
 
     async fn send_text(
@@ -1127,7 +1124,7 @@ impl TelegramDriver {
         chat_id: i64,
         reply_to: Option<i64>,
         message_thread_id: Option<i64>,
-        text: String,
+        (kind, text): (MessagePurpose, String),
         footer: Option<&crate::progress::Footer>,
     ) -> Result<(), TransportError> {
         let mut body = json!({ "chat_id": chat_id, "text": text });
@@ -1139,7 +1136,7 @@ impl TelegramDriver {
             body["message_thread_id"] = json!(message_thread_id);
         }
         let payload = axum::body::Bytes::from(body.to_string());
-        self.send_part(chat_id, message_thread_id, || {
+        self.send_part(chat_id, message_thread_id, kind.retry(), || {
             Ok(self
                 .http
                 .post(self.url("sendMessage"))
@@ -1160,7 +1157,7 @@ impl TelegramDriver {
     ) -> Result<(), TransportError> {
         let bytes = axum::body::Bytes::from(image.bytes);
         let result = self
-            .send_part(chat_id, message_thread_id, || {
+            .send_part(chat_id, message_thread_id, RateLimitRetry::Once, || {
                 let part =
                     reqwest::multipart::Part::stream_with_length(bytes.clone(), bytes.len() as u64)
                         .file_name(image.filename.clone())
@@ -1195,9 +1192,9 @@ impl TelegramDriver {
         &self,
         chat_id: i64,
         message_thread_id: Option<i64>,
+        mut retry: RateLimitRetry,
         request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
     ) -> Result<Value, TransportError> {
-        let mut retry = RateLimitRetry::Once;
         loop {
             let response = request()
                 .map_err(super::request_failed)?
