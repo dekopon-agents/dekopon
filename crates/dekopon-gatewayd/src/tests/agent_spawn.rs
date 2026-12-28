@@ -12,14 +12,15 @@ use crate::{
 };
 use axum::{body::Body, http::Request, middleware};
 use dekopon_broker_protocol::gateway_control::{
-    ConfigFile, INSPECT_OPERATION, INSPECT_PATH, MESSAGE_OPERATION, MESSAGE_PATH, MODELS_OPERATION,
-    SPAWN_OPERATION, SUBAGENTS_PATH,
+    ConfigFile, INSPECT_OPERATION, INSPECT_PATH, LOGS_CAPABILITY, LOGS_OPERATION, LOGS_PATH,
+    MESSAGE_OPERATION, MESSAGE_PATH, MODELS_OPERATION, SPAWN_OPERATION, SUBAGENTS_PATH,
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_model_token_governor::{Cost, ModelUsage, Tokens};
 use dekopon_test_support::{CaptureLayer, shutdown_on};
 use tracing_subscriber::prelude::*;
 
+mod logs;
 mod repeats;
 
 const SPACE: &str = "drn:slack:channel:t0123abc:c0123abc";
@@ -71,7 +72,7 @@ fn control_policy() -> String {
         @id("spawn") permit(principal, action == Dekopon::Action::"{ACTION}", resource)
             when {{ context.agent == "writer" }};
         @id("assertion") permit(principal, action == Dekopon::Action::"secret.use", resource)
-            unless {{ context.capability == "{MESSAGE}" }};
+            unless {{ context.capability == "{MESSAGE}" || context.capability == "{LOGS_CAPABILITY}" }};
         @id("review-model") forbid(principal, action == Dekopon::Action::"{ACTION}", resource)
             when {{ context has request }}
             unless {{ context.request.url.path == "{SUBAGENTS_PATH}/local-qwen" }};
@@ -714,6 +715,16 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
     .unwrap();
     binding["allowedHosts"] = json!([authority]);
     assert_eq!(binding["operation"], MESSAGE_OPERATION);
+    let mut logs: Value = serde_yaml::from_str(include_str!(
+        "../../../../examples/providers/gateway-control/logs-binding.yaml"
+    ))
+    .unwrap();
+    logs["allowedHosts"] = json!([authority]);
+    assert_eq!(logs["operation"], LOGS_OPERATION);
+    let read: Value = serde_yaml::from_str(include_str!(
+        "../../../../examples/providers/gateway-control/logs-capability.yaml"
+    ))
+    .unwrap();
     let secrets = json!({
         "apiVersion": dekopon_brokerd::SECRET_MAP_API_VERSION,
         "mapRevision": "spawn-fixture",
@@ -732,7 +743,7 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
                 "id": "spawn", "operation": SPAWN_OPERATION, "capabilities": [ACTION], "sink": "httpBearer",
                 "allowedHosts": [authority], "allowedMethods": ["POST"],
                 "allowedPaths": [{"match": "segmentPrefix", "path": SUBAGENTS_PATH}],
-            }, binding, {
+            }, binding, logs, {
                 "id": "inspect", "operation": INSPECT_OPERATION, "capabilities": [INSPECT], "sink": "httpBearer",
                 "allowedHosts": [authority], "allowedMethods": ["GET"],
                 "allowedPaths": [{"match": "exact", "path": INSPECT_PATH}],
@@ -766,7 +777,7 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Valu
                 "allowedHosts": [authority], "allowedMethods": ["POST","GET"], "maxRequests": 1,
                 "maxRequestBytes": 16384, "maxResponseBytes": 4096, "propagateTrace": true,
             }},
-            "capabilities": {(ACTION): {}, (INSPECT): {}, (MODELS): {}, (MESSAGE): {}},
+            "capabilities": {(ACTION): {}, (INSPECT): {}, (MODELS): {}, (MESSAGE): {}, (LOGS_CAPABILITY): read[LOGS_CAPABILITY]},
         }},
     })
 }
@@ -917,7 +928,7 @@ async fn jobs_lists_live_children_with_or_without_the_brokers_message_grant() {
     }
 }
 
-type Step = Box<dyn FnOnce(&[(String, String)]) -> AssistantTurn + Send>;
+type Step = Box<dyn FnOnce(&[(String, String)]) -> Result<AssistantTurn, InferenceError> + Send>;
 
 #[derive(Default)]
 struct Steps {
@@ -930,7 +941,9 @@ impl Steps {
         &self,
         step: impl FnOnce(&[(String, String)]) -> AssistantTurn + Send + 'static,
     ) -> &Self {
-        self.left.lock().push_back(Box::new(step));
+        self.left
+            .lock()
+            .push_back(Box::new(move |prompt| Ok(step(prompt))));
         self
     }
 
@@ -974,7 +987,7 @@ impl ChatModel for Stepped {
             .collect::<Vec<_>>();
         let step = self.0.left.lock().pop_front().expect("a scripted step");
         self.0.prompts.lock().push(prompt.clone());
-        Ok(step(&prompt))
+        step(&prompt)
     }
 }
 
@@ -994,9 +1007,11 @@ const QUEUED_FOR_NEXT_STEP: &str = "question queued for your parent agent's next
 
 const QUEUED_FOR_NEXT_TURN: &str = "question queued for your parent agent's next turn. If you finish before your parent reads it, the question is withdrawn. Put anything unresolved in your final answer.\n[exit code: 0]";
 
+const LOGS_POLICY: &str = include_str!("../../../../examples/providers/gateway-control/logs.cedar");
+
 fn asking_policy() -> String {
     format!(
-        "{}\n{}",
+        "{}\n{}\n{LOGS_POLICY}",
         control_policy(),
         include_str!("../../../../examples/providers/gateway-control/message.cedar"),
     )
@@ -2651,6 +2666,10 @@ async fn forgetting_across_pooled_threads_drops_a_thread_owned_subagent() {
         })
         .then(|_| answer("Removed."))
         .then(move |_| script_call(&send))
+        .then({
+            let read = format!("dekopon agent logs {id}");
+            move |_| script_call(&read)
+        })
         .then(|_| answer("Done."));
     room.turn(&bound, post(other, other, "Forget the draft."))
         .await;
@@ -2663,6 +2682,7 @@ async fn forgetting_across_pooled_threads_drops_a_thread_owned_subagent() {
             ("POST", "/v1/subagents/local-qwen"),
             ("POST", &path),
             ("POST", &path),
+            ("POST", LOGS_PATH),
         ])
         .await;
     assert!(
@@ -2670,7 +2690,7 @@ async fn forgetting_across_pooled_threads_drops_a_thread_owned_subagent() {
         "{}",
         writer.last(5)
     );
-    for index in [3, 7] {
+    for index in [3, 7, 8] {
         assert!(
             writer.last(index).contains("of yours in this chat"),
             "{}",
@@ -2697,6 +2717,14 @@ async fn a_job_delivers_the_answer_and_other_output_when_the_history_is_too_larg
         }
         writer
             .then(|_| script_call("jobs --result 1"))
+            .then(|prompt| {
+                let job: Value =
+                    serde_json::from_str(prompt.last().unwrap().1.lines().next().unwrap()).unwrap();
+                script_call(&format!(
+                    "dekopon agent logs {}",
+                    job["subagents"][0]["id"].as_str().unwrap()
+                ))
+            })
             .then(|_| answer("Done."));
         reviewer
             .then(move |_| {
@@ -2730,9 +2758,11 @@ async fn a_job_delivers_the_answer_and_other_output_when_the_history_is_too_larg
             );
             assert!(output.contains("history exceeds 4 MiB"), "{output}");
         }
+        let refusal = writer.last(if via_notice { 4 } else { 3 });
+        assert!(refusal.contains("history exceeds 4 MiB"), "{refusal}");
         assert_eq!(reviewer.asked(), 2);
         room.serving
-            .finish(&[("POST", "/v1/subagents/local-qwen")])
+            .finish(&[("POST", "/v1/subagents/local-qwen"), ("POST", LOGS_PATH)])
             .await;
     }
 }
@@ -2786,7 +2816,9 @@ async fn tagged_and_followed_turns_share_the_job_and_resume_its_subagent_by_id()
                 );
                 script_call(&format!("dekopon agent message {id} 'What color?'"))
             })
+            .then(|_| script_call("dekopon agent list"))
             .then(|_| answer("Green."))
+            .then(|_| script_call("dekopon agent list"))
             .then(|_| answer("Done."));
         reviewer
             .then(|_| script_call("echo fixture-green"))
@@ -2840,15 +2872,21 @@ async fn tagged_and_followed_turns_share_the_job_and_resume_its_subagent_by_id()
         );
         assert!(
             writer
-                .prompt(6)
+                .prompt(7)
                 .iter()
                 .any(|(_, text)| text.contains(id) && text.contains("green")),
             "{:?}",
             writer
-                .prompt(6)
+                .prompt(7)
                 .iter()
                 .filter(|(role, _)| role != "system")
                 .collect::<Vec<_>>()
+        );
+        assert_eq!(writer.last(6), writer.last(8));
+        assert!(
+            writer.last(6).starts_with(&format!("{id}  completed")),
+            "{}",
+            writer.last(6)
         );
         assert_eq!(reviewer.asked(), 3);
         let prompt = reviewer.prompt(2);
@@ -2866,6 +2904,8 @@ async fn tagged_and_followed_turns_share_the_job_and_resume_its_subagent_by_id()
             .finish(&[
                 ("POST", "/v1/subagents/local-qwen"),
                 ("POST", &format!("{MESSAGE_PATH}/{id}")),
+                ("POST", LOGS_PATH),
+                ("POST", LOGS_PATH),
             ])
             .await;
     }

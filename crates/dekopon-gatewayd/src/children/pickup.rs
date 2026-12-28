@@ -24,6 +24,11 @@ use super::{AnswerBy, ChildRefusal, ParentCall, Refused, Subagent, Task, failed,
 use crate::metering::measure;
 use crate::{jobs::JobOwner, memory::record::GrantDigest};
 
+mod logs;
+pub(super) use logs::Ending;
+pub(super) use logs::LiveLog;
+pub(crate) use logs::LogError;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize)]
 pub(crate) struct HelperId(pub(crate) u64);
 
@@ -71,6 +76,7 @@ struct Saved {
     request: HelperRequest,
     pending: Vec<Shown>,
     ended: Instant,
+    ending: Ending,
 }
 
 enum Phase {
@@ -79,9 +85,14 @@ enum Phase {
         answers: AnswerBy,
     },
     Ended(Box<Saved>),
+    Lost {
+        ended: Instant,
+        reason: String,
+    },
 }
 
 struct Record {
+    started: Instant,
     owner: JobOwner,
     memory: Arc<str>,
     agent: AgentId,
@@ -108,11 +119,11 @@ impl Record {
     }
 
     fn accepts(&self, leg: &BrokerLeg) -> bool {
-        leg.is_granted(MESSAGE_CAPABILITY)
-            && match leg.continuity_policy() {
-                ContinuityPolicy::Relaxed => true,
-                ContinuityPolicy::Paranoid => self.grant == GrantDigest::of(&leg.granted()),
-            }
+        leg.is_granted(MESSAGE_CAPABILITY) && self.continuous(required_grant(leg).as_ref())
+    }
+
+    fn continuous(&self, required: Option<&GrantDigest>) -> bool {
+        required.is_none_or(|grant| self.grant == *grant)
     }
 
     fn fresh(&self, now: Instant) -> bool {
@@ -123,12 +134,19 @@ impl Record {
         {
             return false;
         }
-        match &self.phase {
-            Phase::Live { child, .. } => child.strong_count() > 0,
-            Phase::Ended(saved) => {
-                now.saturating_duration_since(saved.ended) < Duration::from_secs(24 * 3600)
-            }
-        }
+        let ended = match &self.phase {
+            Phase::Live { child, .. } => return child.strong_count() > 0,
+            Phase::Ended(saved) => saved.ended,
+            Phase::Lost { ended, .. } => *ended,
+        };
+        now.saturating_duration_since(ended) < Duration::from_secs(24 * 3600)
+    }
+}
+
+fn required_grant(leg: &BrokerLeg) -> Option<GrantDigest> {
+    match leg.continuity_policy() {
+        ContinuityPolicy::Relaxed => None,
+        ContinuityPolicy::Paranoid => Some(GrantDigest::of(&leg.granted())),
     }
 }
 
@@ -226,6 +244,7 @@ impl Histories {
         Some(match record.phase {
             Phase::Live { .. } => Destination::Live(spawn),
             Phase::Ended(_) => Destination::Ended(spawn),
+            Phase::Lost { .. } => return None,
         })
     }
 
@@ -261,7 +280,7 @@ impl Histories {
                 child.answered();
                 Ok(())
             }
-            Phase::Ended(_) => Err(Undelivered::Mailbox(Refused::Finished)),
+            Phase::Ended(_) | Phase::Lost { .. } => Err(Undelivered::Mailbox(Refused::Finished)),
         }
     }
 
@@ -317,6 +336,7 @@ impl Histories {
                     .ok_or(ChildRefusal::Unavailable)?;
                 match record.phase {
                     Phase::Ended(_) if Arc::ptr_eq(&record.spawn, &spawn) => {}
+                    Phase::Lost { .. } => return Err(ChildRefusal::Unavailable),
                     Phase::Ended(_) | Phase::Live { .. } => return Err(ChildRefusal::Finishing),
                 }
                 if !record.accepts(leg) {
@@ -325,7 +345,7 @@ impl Histories {
                 let record = records.remove(&id).ok_or(ChildRefusal::Unavailable)?;
                 let saved = match record.phase {
                     Phase::Ended(saved) => saved,
-                    Phase::Live { .. } => return Err(ChildRefusal::Finishing),
+                    Phase::Live { .. } | Phase::Lost { .. } => return Err(ChildRefusal::Finishing),
                 };
                 let Saved {
                     mut request,
@@ -353,6 +373,7 @@ impl Histories {
         records.insert(
             id,
             Record {
+                started: now,
                 owner,
                 memory: Arc::clone(&parent.origin.turn.memory),
                 grant,
@@ -402,7 +423,7 @@ impl Histories {
 }
 
 impl Attempt {
-    pub(super) fn finish(self, child: Arc<Subagent>) -> Pending {
+    pub(super) fn finish(self, child: Arc<Subagent>, ending: Ending) -> Pending {
         let id = self.spawn.id;
         let pending = child.unread();
         let saved = (|| {
@@ -413,12 +434,14 @@ impl Attempt {
                     .iter()
                     .map(|shown| shown.text().len())
                     .sum::<usize>()
-                + self.spawn.bytes();
+                + self.spawn.bytes()
+                + ending.detail().len();
             Ok((
                 Box::new(Saved {
                     request,
                     pending,
                     ended: Instant::now(),
+                    ending,
                 }),
                 bytes,
             ))
@@ -433,23 +456,36 @@ impl Histories {
         let mut records = self.records.lock();
         match &records.get(&id).ok_or(Unavailable::Incomplete)?.phase {
             Phase::Live { child: running, .. } if running.ptr_eq(&Arc::downgrade(&child)) => {}
-            Phase::Live { .. } | Phase::Ended(_) => return Err(Unavailable::Incomplete),
+            Phase::Live { .. } | Phase::Ended(_) | Phase::Lost { .. } => {
+                return Err(Unavailable::Incomplete);
+            }
         };
         let mut record = records.remove(&id).ok_or(Unavailable::Incomplete)?;
-        let (saved, charge) = saved
-            .and_then(|(saved, bytes)| {
-                let bytes = bytes
-                    + record.owner.bytes()
-                    + record.agent.as_str().len()
-                    + record.memory.len();
-                drop(record.charge);
-                Ok((saved, reserve(&mut records, &self.retained, bytes)?))
-            })
-            .inspect_err(|error| {
-                child.note.lock().unavailable = Some(error.to_string());
-            })?;
-        record.charge = charge;
-        record.phase = Phase::Ended(saved);
+        let metadata = record.owner.bytes() + record.agent.as_str().len() + record.memory.len();
+        drop(record.charge);
+        let saved = saved.and_then(|(saved, bytes)| {
+            Ok((
+                saved,
+                reserve(&mut records, &self.retained, bytes + metadata)?,
+            ))
+        });
+        match saved {
+            Ok((saved, charge)) => {
+                record.charge = charge;
+                record.phase = Phase::Ended(saved);
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                child.note.lock().unavailable = Some(reason.clone());
+                record.charge = Charge::reserve(&self.retained, metadata + record.spawn.bytes())?;
+                record.phase = Phase::Lost {
+                    ended: Instant::now(),
+                    reason,
+                };
+                records.insert(id, record);
+                return Err(error);
+            }
+        }
         records.insert(id, record);
         Ok(id)
     }
@@ -468,6 +504,7 @@ fn reserve(
                     .filter_map(|(id, record)| match &record.phase {
                         Phase::Live { .. } => None,
                         Phase::Ended(saved) => Some((*id, saved.ended)),
+                        Phase::Lost { ended, .. } => Some((*id, *ended)),
                     })
                     .min_by_key(|(_, ended)| *ended)
                     .ok_or(Unavailable::Full)?;
