@@ -1230,7 +1230,7 @@ async fn stopping_during_whatsapp_backoff_preserves_possible_or_prior_acceptance
     stop_during_retry(WhatsApp, 2, 429).await;
 }
 
-fn photo_post(
+pub(crate) fn photo_post(
     service: PostService,
     files: usize,
 ) -> (Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>, String) {

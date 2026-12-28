@@ -2606,11 +2606,17 @@ impl SlackReplier {
         cancellation: &SessionCancellation,
         sent: &mut Sent<'_>,
     ) -> Result<(), TransportError> {
+        cancellation.start_delivery();
         let stop = ShareStop {
             signal: &cancellation.signal(),
             session: Some(cancellation),
         };
-        self.send_and_find(target, reply, stop, sent).await
+        let result = self.send_and_find(target, reply, stop, sent).await;
+        cancellation.finish_delivery();
+        if stop.signal.is_cancelled() {
+            sent.receipt.dismiss_files_line();
+        }
+        result
     }
 
     async fn send_and_find(
@@ -5885,6 +5891,47 @@ mod driver_tests {
     }
 
     #[tokio::test]
+    async fn a_split_answers_refused_file_notice_is_handed_off_once_unless_stopped() {
+        use crate::progress::{ProgressPolicy, Terminal};
+        const LINE: &str = "Not attached: asset-1.png";
+        let answer = "a".repeat(super::MARKDOWN_MAX_CHARS - 2);
+        for (status, stop, notices) in [
+            (200, false, 1),
+            (0, false, 1),
+            (403, false, 2),
+            (403, true, 1),
+        ] {
+            let cancellation = crate::session::SessionCancellation::new();
+            assert!(cancellation.complete());
+            let button = cancellation.clone();
+            let mock = spawn_files_mock(move |path, body| match path {
+                "/upload" => Some((403, Value::Null)),
+                "/api/chat.postMessage" if body["text"] == LINE && status != 200 => {
+                    if stop && button.source().is_none() {
+                        assert!(button.cancel_for_owner(CancelVia::Button));
+                    }
+                    Some((status, json!({"ok": false, "error": "access_denied"})))
+                }
+                _ => None,
+            });
+            let transport = transport(&mock.base, SlackExperience::Classic);
+            let mut inputs = reaction_progress_inputs(&transport, INBOUND_TS);
+            inputs.cancellation = cancellation.clone();
+            let (mut policy, _sink) = ProgressPolicy::start(inputs);
+            let reply = OutboundReply::with_images(&answer, vec![png()]);
+            let delivery = policy.terminal(Terminal::Answered(reply)).await;
+            assert_eq!(cancellation.source().is_some(), stop);
+            assert!(delivery.accepted(), "{delivery:?}");
+            assert_eq!(policy.accepted_text().as_ref(), Some(&answer));
+            assert_eq!(delivery.files, [Attempt::Refused]);
+            assert_eq!(delivery.owed, None);
+            let posts = posted_texts(&mock);
+            assert_eq!(posts[0], format!("{answer}\n\n"));
+            assert_eq!(posts[1..], vec![LINE; notices], "{status}, stop={stop}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_partial_or_stopped_answer_owes_no_file_notice() {
         use crate::progress::Words;
         let first = "a".repeat(super::MARKDOWN_MAX_CHARS);
@@ -6169,28 +6216,40 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn a_refused_file_notice_under_a_finalized_answer_is_handed_off_once() {
+    async fn a_refused_file_notice_under_a_finalized_answer_is_handed_off_once_unless_stopped() {
         const LINE: &str = "Not attached: asset-1.png, asset-2.png";
-        for refused in ["/upload", SHARE] {
+        for (refused, stop) in [("/upload", false), (SHARE, false), ("/upload", true)] {
+            let cancellation = crate::session::SessionCancellation::new();
+            assert!(cancellation.complete());
+            let button = cancellation.clone();
             let shared = AtomicBool::new(false);
             let mock = spawn_files_mock(move |path, body| {
                 if path == SHARE && !shared.swap(true, Ordering::SeqCst) {
                     return Some((200, json!({"ok": false, "error": "invalid_blocks"})));
                 }
-                (path == refused || (path == "/api/chat.postMessage" && body["text"] == LINE))
+                let notice = path == "/api/chat.postMessage" && body["text"] == LINE;
+                if notice && stop && button.source().is_none() {
+                    assert!(button.cancel_for_owner(CancelVia::Button));
+                }
+                (path == refused || notice)
                     .then(|| (403, json!({"ok": false, "error": "access_denied"})))
             });
             let delivery = finish_after_progress(
                 &mock,
-                crate::session::SessionCancellation::new(),
+                cancellation.clone(),
                 crate::progress::Terminal::Answered(two_kittens()),
             )
             .await;
+            assert_eq!(cancellation.source().is_some(), stop);
             assert!(delivery.accepted(), "{delivery:?}");
             assert_eq!(delivery.owed, None);
             assert_eq!(delivery.files, [Attempt::Refused; 2]);
             assert_eq!(mock.body("/api/chat.update")["text"], "Two kittens.");
-            assert_eq!(&posted_texts(&mock)[1..], [LINE, LINE], "{refused}");
+            assert_eq!(
+                &posted_texts(&mock)[1..],
+                vec![LINE; if stop { 1 } else { 2 }],
+                "{refused}"
+            );
             assert_eq!(shares(&mock), if refused == SHARE { 2 } else { 0 });
         }
     }
@@ -8041,6 +8100,66 @@ mod driver_tests {
             );
             assert_eq!(receipt.files(), [files; 2], "{case}");
             assert_eq!(shares(&mock), shared, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slack_command_leaves_no_second_file_notice_after_a_deadline_or_refusal() {
+        use crate::tests::{
+            ModelScript, answer, message, model_config, posts::photo_post, route, runner,
+            script_call, step_clock, stub_broker_assets, temporary, tool_message,
+        };
+        use dekopon_agent::attachment::PostService;
+
+        const LINE: &str = "Not attached: asset-1.png";
+        for (status, expected) in [
+            (1, "Slack delivery unclear (deadline)"),
+            (403, "Slack confirmed the post except for file indices [0]"),
+        ] {
+            let (received, notice) = CancelSignal::pair();
+            let held = notice.clone();
+            let mock = spawn_files_mock(move |path, body| match path {
+                SHARE if body["initial_comment"] == "update" => {
+                    Some((200, json!({"ok": false, "error": "msg_too_long"})))
+                }
+                SHARE => Some((200, json!({"ok": false, "error": "access_denied"}))),
+                "/api/chat.postMessage" if body["text"] == LINE && !held.is_cancelled() => {
+                    received.cancel();
+                    Some((status, json!({"ok": false, "error": "access_denied"})))
+                }
+                _ => None,
+            });
+            let directory = temporary();
+            let (replies, script) = photo_post(PostService::Slack, 1);
+            let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+            let model = ModelScript::new([script_call(&script), answer("done")]);
+            let mut inbound = message("Send an update");
+            inbound.transport_kind = ChatTransportKind::Slack;
+            inbound.reply = answer_target();
+            let mut route = route(model_config());
+            route.script_timeout = Duration::from_secs(5);
+            let session = crate::session::run_session(
+                runner(broker, Arc::clone(&model), 1),
+                route,
+                inbound,
+                Arc::new(replier(&mock.base, SlackExperience::Classic)),
+            );
+            tokio::join!(session, async {
+                tokio::time::timeout(Duration::from_secs(10), notice.cancelled())
+                    .await
+                    .expect("Slack received the separate notice");
+                if status == 1 {
+                    step_clock(Duration::from_secs(6)).await;
+                }
+            });
+            let tool = tool_message(&model, 1);
+            assert!(tool.contains(expected), "{tool}");
+            let shares = share_bodies(&mock);
+            assert_eq!(shares.len(), 2);
+            assert_eq!(shares[0]["initial_comment"], "update");
+            assert!(shares[1].get("initial_comment").is_none());
+            assert_eq!(shares[0]["files"], shares[1]["files"]);
+            assert_eq!(posted_texts(&mock), ["update", LINE, "done"], "{expected}");
         }
     }
 
