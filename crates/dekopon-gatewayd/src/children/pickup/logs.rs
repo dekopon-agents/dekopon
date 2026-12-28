@@ -48,7 +48,8 @@ impl Ending {
                     Self::Stopped
                 }
             }
-            Err(error) => Self::Failed(dekopon_core::bounded_display(error).text().to_owned()),
+            // Even the longest failure must leave room for the paging hint, a cut step and elapsed time.
+            Err(error) => Self::Failed(dekopon_core::display_with_limit(error, REPLY - 256)),
         }
     }
 
@@ -294,6 +295,37 @@ impl Histories {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_that_won_stays_a_stop_after_the_deadline() {
+        let running = Subagent::start("reviewer", Instant::now(), Duration::ZERO);
+        running.child.stop();
+        running
+            .child
+            .cancel(crate::children::subagent::CancelledBy::Deadline);
+        assert!(matches!(
+            Ending::of(&Err(PromptError::Cancelled), &running.child),
+            Ending::Stopped
+        ));
+    }
+
+    #[test]
+    fn an_oversized_failure_leaves_room_to_page_back() {
+        let running = Subagent::start("reviewer", Instant::now(), Duration::ZERO);
+        let error = PromptError::UnknownTool("€".repeat(REPLY));
+        let ending = Ending::of(&Err(error), &running.child);
+        let footer = format!("failed after {} s: {}", u64::MAX, ending.detail());
+        let reply = page(
+            HelperId(u64::MAX),
+            None,
+            &["first", &"€".repeat(REPLY)],
+            &footer,
+        );
+        assert!(reply.len() <= REPLY);
+        assert!(reply.starts_with("steps 1 to 1 not shown;"));
+        assert!(reply.contains("--before 2\n2  €"));
+        assert!(reply.ends_with("€…[truncated]"));
+    }
 
     #[test]
     fn following_before_returns_each_whole_step_once() {

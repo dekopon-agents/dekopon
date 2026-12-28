@@ -397,6 +397,7 @@ enum Read {
 }
 
 pub(super) async fn logs(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    let asked_in = trace_parent(request.headers());
     let (scope, bytes) = match signed_body(&state, request, LOGS_OPERATION, 1024).await {
         Ok(body) => body,
         Err(response) => return response,
@@ -419,7 +420,16 @@ pub(super) async fn logs(State(state): State<Arc<Control>>, request: Request<Bod
     let Some(parent) = state.calls.parent(&scope) else {
         return outside();
     };
-    let current = match current_leg(&state, &scope, &parent).await {
+    let span = tracing::info_span!("gateway.subagent.logs", subagent.parent_invocation = %scope.invocation);
+    join_trace(
+        &span,
+        Some(asked_in.unwrap_or_else(|| parent.origin.identifiers.trace_parent())),
+    );
+    let lookup = current_leg(&state, &scope, &parent)
+        .instrument(span.clone())
+        .await;
+    let _entered = span.enter();
+    let current = match lookup {
         Ok(Some(leg)) => leg,
         Ok(None) => return outside(),
         Err(error) => {
@@ -492,10 +502,13 @@ impl Sending {
         target: Option<Target>,
         asked_in: Option<TraceParent>,
     ) -> Self {
-        let caller = state
-            .calls
-            .parent(&scope)
-            .map(|call| (call.origin.caller, call.tree.calls().clone()));
+        let parent = state.calls.parent(&scope);
+        let trace = asked_in.or_else(|| {
+            parent
+                .as_ref()
+                .map(|call| call.origin.identifiers.trace_parent())
+        });
+        let caller = parent.map(|call| (call.origin.caller, call.tree.calls().clone()));
         let span = tracing::info_span!(
             "agent.message.send",
             agent.message.id = tracing::field::Empty,
@@ -507,7 +520,7 @@ impl Sending {
             agent.message.receivers = tracing::field::Empty,
             agent.message.outcome = tracing::field::Empty,
         );
-        join_trace(&span, asked_in);
+        join_trace(&span, trace);
         if let Some(context) = dekopon_telemetry::span_trace_context(&span) {
             span.record("agent.message.id", message_id(context));
         }

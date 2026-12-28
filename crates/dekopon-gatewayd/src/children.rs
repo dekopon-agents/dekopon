@@ -181,6 +181,7 @@ impl Children {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
             () = tokio::time::sleep_until(cutoff) => {
+                running.child.cancel(subagent::CancelledBy::Deadline);
                 Err(ChildRefusal::Deadline(budget))
             },
             answer = self.child(&parent, config, task, ticket, &running) => answer,
@@ -1244,6 +1245,7 @@ pub(crate) mod tests {
             let mut fixture = Fixture::new(true, Vec::new(), 1).await;
             fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
             fixture.broker.messaging.store(true, Ordering::Release);
+            fixture.broker.logs.store(true, Ordering::Release);
             let model = crate::tests::ModelScript::new([
                 crate::tests::script_call("probe create unique-write"),
                 crate::tests::answer("continued"),
@@ -1281,6 +1283,19 @@ pub(crate) mod tests {
             fixture.drain().await;
             let turn = fixture.register(&claim, &fixture.tree(Duration::from_secs(60)));
             let parent = fixture.call(&turn);
+            let leg = BrokerLeg::connect(fixture.children.client().unwrap(), parent.claim.clone())
+                .await
+                .unwrap();
+            let log = fixture
+                .live
+                .histories
+                .logs(&parent, &leg, id, None)
+                .unwrap();
+            let ending = match stop {
+                Stop::ParentCancel | Stop::Dropped => "stopped after",
+                Stop::Cutoff => "timed out after",
+            };
+            assert!(log.contains(ending), "{log}");
             let next = follow_up(&fixture, &parent, id);
             assert_eq!(
                 fixture

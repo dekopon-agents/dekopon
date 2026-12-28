@@ -938,17 +938,17 @@ impl Subagents {
         )
     }
 
-    async fn read(&self, scope: &Scope, body: serde_json::Value) -> (u16, String) {
+    fn read_request(&self, scope: &Scope, body: serde_json::Value) -> reqwest::RequestBuilder {
         let bytes = serde_json::to_vec(&body).unwrap();
-        let response = self
-            .client
+        self.client
             .post(format!("{}{LOGS_PATH}", self.origin))
             .bearer_auth(self.token(LOGS_OPERATION, scope.clone(), &bytes))
             .header("content-type", "application/json")
             .body(bytes)
-            .send()
-            .await
-            .unwrap();
+    }
+
+    async fn read(&self, scope: &Scope, body: serde_json::Value) -> (u16, String) {
+        let response = self.read_request(scope, body).send().await.unwrap();
         (response.status().as_u16(), response.text().await.unwrap())
     }
 
@@ -1076,9 +1076,10 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
             body.len()
         ).into_bytes()
     };
+    let diagnostic = format!("unsupported\nlevel {}: choose medium", "€".repeat(1500));
     let vendor = LoopbackServer::sequence([
         response("task\n too\tlong"),
-        response(&format!("unsupported\nlevel {}", "€".repeat(500))),
+        response(&diagnostic),
         response("task too long"),
     ]);
     let fixture = crate::children::tests::Fixture::with_vendor(&vendor.url()).await;
@@ -1110,7 +1111,7 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
                 format!("local-qwen failed at effort none: HTTP 400: task too long{advice}")
             );
         } else {
-            assert!(log.ends_with(&"€".repeat(500)), "{log}");
+            assert!(log.ends_with(&diagnostic), "{log}");
             assert!(line.len() <= 512);
             assert_eq!(line.lines().count(), 1);
             assert!(
@@ -2740,6 +2741,48 @@ async fn paranoid_refuses_changed_tool_access_and_one_shot_cannot_continue_next_
         );
     }
     assert_eq!(fixture.script.calls(), 2);
+}
+
+#[test]
+fn a_jobs_log_grant_checks_follow_the_request_trace_or_the_registered_parent() {
+    use dekopon_broker_protocol::{BrokerRequest, TraceParent};
+
+    crate::tests::traced(async {
+        let (job, scope) = crate::jobs::tests::Job::with_call().await;
+        let listener = Subagents::serve(&job.fixture).await;
+        let broker = &job.fixture.broker;
+        broker.logs.store(true, Ordering::Release);
+        let parent = job.fixture.live.parent(&scope).unwrap();
+        let incoming = TraceParent::new([1; 16], [2; 8], 1).unwrap();
+        let (status, line) = listener.spawn(scope.clone(), "local-qwen", "[fail]").await;
+        assert_eq!(status, 502, "{line}");
+        let id = helper_failure(&line).0;
+        broker.requests.lock().clear();
+        for granted in [true, false] {
+            broker.logs.store(granted, Ordering::Release);
+            for body in [json!({"view":"list"}), json!({"view":"logs","id":id})] {
+                let request = listener.read_request(&scope, body);
+                let (request, trace) = if granted {
+                    (request, parent.origin.identifiers.trace())
+                } else {
+                    (
+                        request.header("traceparent", incoming.to_string()),
+                        incoming.trace(),
+                    )
+                };
+                let response = request.send().await.unwrap();
+                assert_eq!(response.status().as_u16(), if granted { 200 } else { 403 });
+                let requests = std::mem::take(&mut *broker.requests.lock());
+                assert_eq!(requests.len(), 1);
+                let BrokerRequest::Capabilities { trace_parent, .. } = requests[0].request else {
+                    panic!("expected a grant check")
+                };
+                assert_eq!(trace_parent.map(|p| p.trace()), Some(trace));
+            }
+        }
+        drop(parent);
+        job.stop().await;
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]
