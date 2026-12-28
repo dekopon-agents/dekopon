@@ -672,6 +672,12 @@ jobs:
                 rm -f "$publish_output"
                 return 1
               fi
+              if grep -Fq 'You have published too many versions of this crate in the last 24 hours' "$publish_output"; then
+                echo "::error::crates.io refused $crate $version. Too many versions of this crate were published in the last 24 hours." \
+                  "When the limit clears, dispatch Release from main with tag=$RELEASE_TAG and publish_to_crates=true." >&2
+                rm -f "$publish_output"
+                return 1
+              fi
               delay=$(python3 -c 'import datetime, email.utils, re, sys; output = open(sys.argv[1], encoding="utf-8").read(); match = re.search(r"after (.+? GMT)", output); now = datetime.datetime.now(datetime.timezone.utc); print(max(5, int((email.utils.parsedate_to_datetime(match.group(1)) - now).total_seconds()) + 5) if match else 610)' "$publish_output")
               printf 'crates.io new-package limit reached; retrying %s in %s seconds.\n' \
                 "$crate" "$delay"

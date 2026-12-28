@@ -489,6 +489,8 @@ jobs:
         run: python3 .github/scripts/test_verify_release_metadata.py
       - name: Test crates.io credential checks
         run: python3 .github/scripts/test_publish_credential.py
+      - name: Test crates.io publication
+        run: python3 .github/scripts/test_publish_crates.py
       - name: Test Homebrew formula rendering
         run: python3 .github/scripts/test_render_homebrew_formula.py
       - name: Test image variant staging
