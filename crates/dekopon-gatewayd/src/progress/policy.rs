@@ -2885,12 +2885,9 @@ async fn send_answer(
     mut receipt: Receipt,
 ) -> Delivery {
     let result = if let Some(slack) = driver.slack() {
-        cancellation.start_delivery();
-        let result = slack
+        slack
             .answer(target, reply, cancellation, &mut Sent::new(&mut receipt))
-            .await;
-        cancellation.finish_delivery();
-        result
+            .await
     } else {
         driver.send(target, reply, &mut receipt).await
     };
