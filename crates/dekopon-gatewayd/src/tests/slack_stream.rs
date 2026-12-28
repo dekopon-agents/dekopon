@@ -994,7 +994,7 @@ impl ChatModel for PostsThenStreams {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn text_put_back_after_a_stop_shows_below_the_turns_own_post_and_the_next_turn_knows() {
     let directory = temporary();
     let (broker, _) = stub_broker_assets(
@@ -1051,9 +1051,18 @@ async fn text_put_back_after_a_stop_shows_below_the_turns_own_post_and_the_next_
     settle().await;
     let shown = slack.thread()[1]["text"].as_str().unwrap().to_owned();
     show.send(()).expect("the model waits");
-    slack.reached("chat.postMessage", 2).await;
-    settle().await;
-    runner.gate.cancel(&stop);
+    let replier = driver.slack().expect("a Slack driver");
+    tokio::time::timeout(Duration::from_secs(10), replier.waiting_on_pause())
+        .await
+        .expect("the answer waits to retry");
+    let until = replier
+        .paused_until("chat.postMessage")
+        .expect("the second post started a cooldown");
+    assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
+    tokio::time::timeout_at(until, replier.waiting_on_pause())
+        .await
+        .expect("the stopped preview waits on the same cooldown");
+    pass(until - Instant::now()).await;
     session.await.unwrap();
     let thread = slack.thread();
     let texts: Vec<_> = thread.iter().map(|message| &message["text"]).collect();
