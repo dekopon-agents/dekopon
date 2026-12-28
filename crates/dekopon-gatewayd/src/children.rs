@@ -1331,7 +1331,8 @@ pub(crate) mod tests {
     }
 
     fn follow_up(fixture: &Fixture, parent: &ParentCall, id: HelperId) -> Assignment {
-        let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, parent) else {
+        let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, parent, None)
+        else {
             panic!("missing {id}")
         };
         Assignment::Continue(spawn, "continue".into(), None)
@@ -1465,7 +1466,7 @@ pub(crate) mod tests {
         assert_eq!(fixture.script.calls(), 2);
     }
 
-    fn group_claim(subject: &str) -> Attestation {
+    pub(crate) fn group_claim(subject: &str) -> Attestation {
         let mut speaker = claim(
             "writer",
             ChatTransportKind::Slack,
@@ -1497,7 +1498,8 @@ pub(crate) mod tests {
         let id = first_id(&parent);
         let resume = |speaker: &Parent| {
             let parent = fixture.call(speaker);
-            let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, &parent) else {
+            let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, &parent, None)
+            else {
                 panic!("missing {id}")
             };
             fixture.children.run(
@@ -1678,7 +1680,8 @@ pub(crate) mod tests {
             panic!("{result:?}")
         };
         fixture.drain().await;
-        let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, &parent) else {
+        let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, &parent, None)
+        else {
             panic!()
         };
         fixture

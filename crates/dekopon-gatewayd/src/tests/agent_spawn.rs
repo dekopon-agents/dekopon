@@ -3963,13 +3963,16 @@ async fn forgetting_across_pooled_threads_drops_a_thread_owned_subagent() {
         writer.last(5)
     );
     assert!(writer.last(3).starts_with("Continued."));
-    for index in [7, 8] {
-        assert!(
-            writer.last(index).contains("of yours in this chat"),
-            "{}",
-            writer.last(index)
-        );
-    }
+    assert!(
+        writer
+            .last(7)
+            .starts_with(&format!("no subagent {id} of yours in this chat"))
+    );
+    assert!(
+        writer
+            .last(8)
+            .starts_with(&format!("no log for {id} under your current access"))
+    );
     assert_eq!(reviewer.asked(), 2);
 }
 

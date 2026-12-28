@@ -201,6 +201,7 @@ async fn shared_room(
 ) -> (AskingRoom, crate::routes::BoundRoute) {
     let mounted = Mounted::configured(root, policy, |config| {
         config["chatMemory"] = json!({"continuityPolicy": continuity});
+        config["principals"]["carol"] = json!({"subjects": ["drn:slack:user:t0123abc:u7xyz"]});
     })
     .await;
     let models = Arc::new(Models {
@@ -264,7 +265,7 @@ async fn another_speaker_in_the_same_thread_can_list_but_cannot_read_my_subagent
     );
     let refusal = writer.last(4);
     assert!(
-        refusal.contains(&format!("no subagent {id} of yours in this chat"))
+        refusal.contains(&format!("no log for {id} under your current access"))
             && !refusal.contains("detail"),
         "{refusal}"
     );
@@ -392,13 +393,68 @@ async fn shared_lists_expose_a_running_helper_but_only_its_owner_can_direct_it()
         .await;
 }
 
+async fn check_mixed_grants_after_restart(
+    root: &Path,
+    reviewer: &Arc<Steps>,
+    policy: &str,
+    id: &str,
+) {
+    let check = Arc::new(Steps::default());
+    let (room, bound) = shared_room(root, &check, reviewer, policy, "paranoid").await;
+    let path = format!("{MESSAGE_PATH}/{id}");
+    let resume = format!("dekopon agent message {id} blocked");
+    let logs = format!("dekopon agent logs {id}");
+    check
+        .then(|_| script_call("jobs; dekopon agent list"))
+        .then(move |_| script_call(&resume))
+        .then(|_| answer("Done."))
+        .then({
+            let logs = logs.clone();
+            move |_| script_call(&logs)
+        })
+        .then(|_| answer("Done."))
+        .then(move |_| script_call(&logs))
+        .then(|_| answer("Done."));
+    for (user, number) in [("u7xyz", 4), ("u9xyz", 5), ("u8xyz", 6)] {
+        room.turn(&bound, post(&bound, user, number)).await;
+    }
+    room.runner.thread_owner.drain().await;
+    let listing = check.last(1);
+    assert!(!listing.contains(id), "{listing}");
+    let result = check.last(2);
+    assert!(result.contains("access changed"), "{result}");
+    assert_eq!(reviewer.asked(), 4);
+    let first = check.last(4);
+    assert!(
+        first.contains("first-detail")
+            && first.contains("end of your runs")
+            && !first.contains("second-task")
+            && !first.contains("completed after"),
+        "{first}"
+    );
+    let second = check.last(6);
+    assert!(
+        second.contains("Second report.\ncompleted after") && !second.contains("first-detail"),
+        "{second}"
+    );
+    room.serving
+        .finish(&[
+            ("POST", LOGS_PATH),
+            ("POST", &path),
+            ("POST", LOGS_PATH),
+            ("POST", LOGS_PATH),
+        ])
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn restored_helpers_keep_exchanges_and_switch_grants_and_log_ownership() {
     let directory = temporary();
     let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
     let policy = format!(
         r#"{}
-        @id("only-first") forbid(principal == Dekopon::Principal::"bob", action == Dekopon::Action::"{INSPECT}", resource);
+        @id("only-first") forbid(principal, action == Dekopon::Action::"{INSPECT}", resource)
+            unless {{ principal == Dekopon::Principal::"alice" }};
         @id("only-second") forbid(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"{MODELS}", resource);"#,
         both_speakers()
     );
@@ -485,6 +541,7 @@ async fn restored_helpers_keep_exchanges_and_switch_grants_and_log_ownership() {
         }
         room.serving.finish(&expected).await;
     }
+    check_mixed_grants_after_restart(directory.path(), &reviewer, &policy, id).await;
     let (room, bound) = open("relaxed").await;
     writer
         .then(logs(""))
@@ -493,8 +550,8 @@ async fn restored_helpers_keep_exchanges_and_switch_grants_and_log_ownership() {
         .then(|_| answer("Done."))
         .then(logs(""))
         .then(|_| answer("Done."));
-    room.turn(&bound, post(&bound, "u9xyz", 4)).await;
-    room.turn(&bound, post(&bound, "u8xyz", 5)).await;
+    room.turn(&bound, post(&bound, "u9xyz", 7)).await;
+    room.turn(&bound, post(&bound, "u8xyz", 8)).await;
     room.runner.thread_owner.drain().await;
     for index in [9, 11] {
         let log = writer.last(index);

@@ -619,17 +619,24 @@ impl Sending {
             .calls
             .parent(&self.scope)
             .ok_or(Unsent::Unavailable(id))?;
+        let current = current_leg(state, &self.scope, &parent)
+            .await.map_err(|error| {
+                dekopon_core::warn_event!(event: "gateway_helper_lookup_failed", class: "broker", error: &error);
+                Unsent::Unavailable(id)
+            })?.ok_or(Unsent::Unavailable(id))?;
         let histories = &state.calls.histories;
         let spawn = match histories
-            .lookup(id, &parent)
+            .lookup(
+                id,
+                &parent,
+                crate::children::required_grant(&current).as_ref(),
+            )
             .ok_or(Unsent::Unavailable(id))?
         {
+            Destination::AccessChanged => {
+                return Err(Unsent::Undelivered(Undelivered::AccessChanged));
+            }
             Destination::Live(spawn) => {
-                let current = current_leg(state, &self.scope, &parent)
-                    .await.map_err(|error| {
-                        dekopon_core::warn_event!(event: "gateway_helper_lookup_failed", class: "broker", error: &error);
-                        Unsent::Unavailable(id)
-                    })?.ok_or(Unsent::Unavailable(id))?;
                 let arrival = crate::session::FromParent {
                     who: RunsAs {
                         person: self.scope.subject.clone(),

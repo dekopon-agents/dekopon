@@ -289,7 +289,10 @@ impl Record {
     }
 
     fn continuous(&self, required: Option<&GrantDigest>) -> bool {
-        required.is_none_or(|grant| self.identity.grant == *grant)
+        required.is_none_or(|grant| {
+            self.identity.grant == *grant
+                && self.identity.earlier.iter().all(|run| run.grant == *grant)
+        })
     }
 
     fn fresh(&self, now: SystemTime) -> bool {
@@ -420,6 +423,7 @@ impl Opening {
 }
 
 pub(crate) enum Destination {
+    AccessChanged,
     Live(Arc<Spawn>),
     Ended(Arc<Spawn>),
     Changed(String),
@@ -715,12 +719,20 @@ impl Histories {
         })
     }
 
-    pub(crate) fn lookup(&self, id: HelperId, parent: &ParentCall) -> Option<Destination> {
+    pub(crate) fn lookup(
+        &self,
+        id: HelperId,
+        parent: &ParentCall,
+        required: Option<&GrantDigest>,
+    ) -> Option<Destination> {
         let viewer = Viewer::of(parent)?;
         let records = self.records.lock();
         let record = records
             .get(&id)
             .filter(|record| viewer.sees(record) && record.fresh(SystemTime::now()))?;
+        if !record.continuous(required) {
+            return Some(Destination::AccessChanged);
+        }
         let model = &record.identity.spawn.model;
         if !parent.origin.routes.models.get(model).is_some_and(|config| {
             fingerprint(config).inspect_err(|error| {
@@ -1193,8 +1205,8 @@ mod tests {
         let runs = parent.origin.notes.lock().runs.snapshot();
         let first = HelperId(runs[0].details.id[1..].parse().unwrap());
         let last = HelperId(runs[1].details.id[1..].parse().unwrap());
-        assert!(histories.lookup(first, &parent).is_some());
-        assert!(Histories::default().lookup(first, &parent).is_none());
+        assert!(histories.lookup(first, &parent, None).is_some());
+        assert!(Histories::default().lookup(first, &parent, None).is_none());
         {
             let mut records = histories.records.lock();
             let Phase::Ended(saved) = &records[&first].phase else {

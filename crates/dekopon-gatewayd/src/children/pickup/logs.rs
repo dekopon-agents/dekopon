@@ -10,7 +10,9 @@ const CUT: &str = "\n[step cut at 64 KiB]";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LogError {
-    #[error("no subagent {0} of yours in this chat. Run `dekopon agent list`")]
+    #[error(
+        "no log for {0} under your current access. Choose a subagent you ran from `dekopon agent list`"
+    )]
     Missing(HelperId),
     #[error("{0}. Check its work before starting again")]
     Lost(String),
@@ -268,14 +270,15 @@ impl Histories {
         let records = self.records.lock();
         let record = records
             .get(&id)
-            .filter(|r| r.fresh(now) && viewer.sees(r) && r.continuous(required.as_ref()))
+            .filter(|r| r.fresh(now) && viewer.sees(r))
             .ok_or(LogError::Missing(id))?;
-        let current = record.identity.owner.subject == viewer.owner.subject;
-        let earlier = &record.identity.earlier;
-        let mine = |run: &Run| {
-            run.subject == viewer.owner.subject
-                && required.as_ref().is_none_or(|grant| *grant == run.grant)
+        let visible = |subject: &str, grant: &GrantDigest| {
+            subject == viewer.owner.subject
+                && required.as_ref().is_none_or(|wanted| wanted == grant)
         };
+        let current = visible(&record.identity.owner.subject, &record.identity.grant);
+        let earlier = &record.identity.earlier;
+        let mine = |run: &Run| visible(&run.subject, &run.grant);
         if !current && !earlier.iter().any(mine) {
             return Err(LogError::Missing(id));
         }

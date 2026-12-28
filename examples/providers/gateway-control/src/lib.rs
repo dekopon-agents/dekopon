@@ -21,7 +21,7 @@ use spawn::{Spawn, SpawnInput};
 
 const MODELS_HINT: &str = "run `dekopon agent models` to see what you can use";
 
-const LOGS: &str = "Run `dekopon agent list`, then `dekopon agent logs s7` with an ID it shows. Each costs one call and returns up to 64 KiB. Pipe through grep or tail to keep less in chat.";
+const LOGS: &str = "`dekopon agent list` shows subagents in this chat. `dekopon agent logs s7` shows only runs you started. Each costs one call and returns up to 64 KiB. Pipe through grep or tail to keep less in chat.";
 
 const PICKUP: &str = "If a finished subagent here already looked into this, message its ID whoever started it. It keeps what it read. Find the ID under the answer or in `jobs`. Run `dekopon agent message s7 \"Which test covers it?\"` to steer its next step or continue on the same model with your remaining budget. Use & for a background answer.";
 

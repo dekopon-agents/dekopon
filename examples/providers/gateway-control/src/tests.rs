@@ -612,6 +612,7 @@ fn list_and_logs_propose_one_read_and_only_accept_a_step_boundary() {
         .find(|item| item.id.as_str() == "gateway-control.agent.logs")
         .unwrap();
     assert_eq!(capability.effect, EffectKind::ReadOnly);
+    assert!(capability.description.contains("runs you started"));
     for command in ["list", "logs"] {
         let CommandRunOutcome::Rendered {
             stdout, status: 0, ..
@@ -619,8 +620,7 @@ fn list_and_logs_propose_one_read_and_only_accept_a_step_boundary() {
         else {
             panic!()
         };
-        println!("{stdout}");
-        assert!(stdout.contains(LOGS));
+        assert!(stdout.contains("shows only runs you started"), "{stdout}");
     }
     for (args, read) in [
         (&["agent", "list"][..], json!({"view":"list"})),
