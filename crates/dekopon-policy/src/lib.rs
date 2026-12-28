@@ -126,7 +126,7 @@ impl PolicyWorld {
         let mut reserved = BTreeSet::new();
         let mut duplicates = BTreeSet::new();
         for (capability, provider) in capabilities {
-            if matches!(capability.as_str(), AGENT_PROMPT_ACTION | SECRET_USE_ACTION) {
+            if reserved_action(capability.as_str()) {
                 reserved.insert(capability.clone());
             }
             world.providers.insert(provider.clone());
@@ -208,6 +208,12 @@ impl PolicyWorld {
             groups.push(format!("{provider}{READ_ONLY_GROUP_SUFFIX}"));
         }
         groups
+    }
+
+    #[must_use]
+    pub fn possible_provider_action(value: &str) -> bool {
+        !reserved_action(value)
+            && (action_group_provider(value).is_some() || value.parse::<CapabilityId>().is_ok())
     }
 
     pub fn action_groups(&self) -> BTreeMap<String, BTreeSet<&CapabilityId>> {
@@ -1590,7 +1596,7 @@ fn classify_policies(
                     }
                 }
                 ACTION_TYPE => {
-                    if matches!(value.as_str(), AGENT_PROMPT_ACTION | SECRET_USE_ACTION) {
+                    if reserved_action(&value) {
                         continue;
                     }
                     if action_group_provider(&value).is_some() {
@@ -1673,6 +1679,10 @@ fn permit_reach(policies: &PolicySet, world: &PolicyWorld) -> PermitReach {
         }
     }
     PermitReach::Named(named)
+}
+
+fn reserved_action(value: &str) -> bool {
+    matches!(value, AGENT_PROMPT_ACTION | SECRET_USE_ACTION)
 }
 
 fn action_group_provider(value: &str) -> Option<ProviderId> {

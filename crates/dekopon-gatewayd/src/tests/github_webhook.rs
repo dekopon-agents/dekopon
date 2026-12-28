@@ -598,13 +598,7 @@ async fn github_and_whatsapp_share_one_listener_with_distinct_secrets() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = probe.local_addr().unwrap();
     drop(probe);
-    let wa = whatsapp_transport(
-        "wa",
-        address,
-        "http://127.0.0.1:9",
-        "wa-secret",
-        LivenessSettings::default(),
-    );
+    let wa = whatsapp_transport("wa", address, "http://127.0.0.1:9", "wa-secret");
     let combined = GithubTransport::new(
         "github".into(),
         address,
@@ -620,13 +614,7 @@ async fn github_and_whatsapp_share_one_listener_with_distinct_secrets() {
     assert!(drivers.contains_key("github") && drivers.contains_key("wa"));
     assert!(fetchers.contains_key("wa"));
     assert!(!fetchers.contains_key("github"));
-    let lone = whatsapp_transport(
-        "wa-alone",
-        address,
-        "http://127.0.0.1:9",
-        "wa-secret",
-        LivenessSettings::default(),
-    );
+    let lone = whatsapp_transport("wa-alone", address, "http://127.0.0.1:9", "wa-secret");
     let _lone = crate::register_transport(Box::new(lone), &mut drivers, &mut fetchers, &mut owners);
     assert!(drivers.contains_key("wa-alone") && fetchers.contains_key("wa-alone"));
     combined.connect().await.unwrap();

@@ -158,6 +158,7 @@ mod quiet_stop;
 mod reload_admission;
 #[path = "tests/reload_evidence.rs"]
 mod reload_evidence;
+mod reload_indicators;
 mod reload_publication;
 mod reload_snapshot;
 mod reload_state;

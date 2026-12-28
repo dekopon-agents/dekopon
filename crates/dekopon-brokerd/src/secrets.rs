@@ -2048,19 +2048,61 @@ fn material_findings(entry: &SecretEntry, bytes: Vec<u8>) -> Result<Vec<Finding>
     Ok(crate::secret_lints::run(&view).collect())
 }
 
+enum ShapeMode<'a> {
+    References,
+    Check(Option<&'a mut Vec<SecretMapError>>),
+}
+
+pub(super) async fn load_references(
+    path: &Path,
+    expected_uid: u32,
+    lints: &mut Vec<String>,
+) -> Result<(SecretCatalog, Vec<u8>), SecretMapError> {
+    read_shapes(path, expected_uid, ShapeMode::References, lints).await
+}
+
 pub(crate) async fn load_shapes(
     path: &Path,
     expected_uid: u32,
-    mut material_problems: Option<&mut Vec<SecretMapError>>,
+    material_problems: Option<&mut Vec<SecretMapError>>,
     lints: &mut Vec<String>,
 ) -> Result<(SecretCatalog, Vec<u8>), SecretMapError> {
+    read_shapes(
+        path,
+        expected_uid,
+        ShapeMode::Check(material_problems),
+        lints,
+    )
+    .await
+}
+
+async fn read_shapes(
+    path: &Path,
+    expected_uid: u32,
+    mode: ShapeMode<'_>,
+    lints: &mut Vec<String>,
+) -> Result<(SecretCatalog, Vec<u8>), SecretMapError> {
+    let (check_structure, mut material_problems) = match mode {
+        ShapeMode::References => (false, None),
+        ShapeMode::Check(problems) => (true, problems),
+    };
     let bytes = read_map_bytes(path, expected_uid, MountedFile::resolve).await?;
     let templated = material_problems.is_none()
         && yaml::from_slice::<serde_yaml::Value>(&bytes).is_ok_and(|map| has_template(&map));
+    let mut problems = Vec::new();
     let secrets = if templated {
         decode_map::<SecretMapFile<SourceShape>>(path, &bytes)?.secrets
     } else {
-        let secrets = decode_map::<SecretMapFile>(path, &bytes)?.secrets;
+        let file = decode_map::<SecretMapFile>(path, &bytes)?;
+        if check_structure {
+            let resolved = crate::config::resolve_map_path(path).await;
+            let map_path = resolved.as_deref().unwrap_or_else(|error| {
+                problems.push(dekopon_core::error_chain(error));
+                path
+            });
+            problems.extend(file.structure_problems(map_path));
+        }
+        let secrets = file.secrets;
         if let Some(problems) = material_problems.as_deref_mut() {
             let found = local_findings(&secrets, expected_uid).await;
             problems.extend(found.unusable);
@@ -2068,7 +2110,6 @@ pub(crate) async fn load_shapes(
         }
         secrets.into_iter().map(SecretEntry::shape).collect()
     };
-    let mut problems = Vec::new();
     problems.extend(entry_count_problem(&secrets));
     let mut seen = BTreeSet::new();
     let mut personas = BTreeSet::new();
@@ -2582,6 +2623,78 @@ fn removed_signed_jwt_field_error(path: &Path, bytes: &[u8]) -> Option<SecretMap
     })
 }
 
+impl SecretMapFile {
+    fn structure_problems(&self, map_path: &Path) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.map_revision.is_empty()
+            || self.map_revision.len() > 128
+            || self.map_revision.trim() != self.map_revision
+            || self
+                .map_revision
+                .bytes()
+                .any(|byte| byte.is_ascii_control())
+        {
+            problems.push(
+                "mapRevision must be nonempty and at most 128 bytes, with no leading or trailing whitespace and no ASCII control characters"
+                    .to_owned(),
+            );
+        }
+        let mut self_rotated_paths = BTreeSet::new();
+        let mut file_owners: BTreeMap<PathBuf, BTreeSet<&SecretDrn>> = BTreeMap::new();
+        let mut bootstrap_paths = BTreeSet::new();
+        let mut material_paths = BTreeSet::new();
+        for entry in &self.secrets {
+            let Some(source) = &entry.source else {
+                continue;
+            };
+            if let SecretSource::OAuth2Refresh { record_path, .. } = source {
+                self_rotated_paths.insert(record_path);
+            }
+            if let SecretSource::ChatgptSubscription { auth_file } = source {
+                self_rotated_paths.insert(auth_file);
+            }
+            if let Some(path) = source.bootstrap_path() {
+                bootstrap_paths.insert(path.clone());
+                file_owners.entry(path).or_default().insert(&entry.drn);
+            }
+            if let Some(path) = source.material_file() {
+                material_paths.insert(path.clone());
+                file_owners.entry(path).or_default().insert(&entry.drn);
+            }
+        }
+        if bootstrap_paths.contains(map_path) {
+            problems.push(
+                "private secret map cannot be used as a backend bootstrap credential".to_owned(),
+            );
+        }
+        for path in material_paths {
+            if path == map_path {
+                problems.push("private secret map cannot be used as secret material".to_owned());
+            }
+            if bootstrap_paths.contains(&path) {
+                problems.push(format!(
+                    "secret material path {} is also a backend bootstrap credential",
+                    path.display()
+                ));
+            }
+        }
+        for (path, owners) in &file_owners {
+            if self_rotated_paths.contains(path) && owners.len() > 1 {
+                problems.push(format!(
+                    "secret path {} is used by secret-map entries {}",
+                    path.display(),
+                    owners
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        problems
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::wildcard_enum_match_arm,
@@ -2592,23 +2705,9 @@ async fn validate_map(
     map_path: &Path,
     expected_uid: u32,
 ) -> Result<ValidatedMap, SecretMapError> {
-    let mut problems = Vec::new();
-    if file.map_revision.is_empty()
-        || file.map_revision.len() > 128
-        || file.map_revision.trim() != file.map_revision
-        || file
-            .map_revision
-            .bytes()
-            .any(|byte| byte.is_ascii_control())
-    {
-        problems.push("mapRevision must be nonempty and at most 128 bytes".to_owned());
-    }
+    let mut problems = file.structure_problems(map_path);
     problems.extend(entry_count_problem(&file.secrets));
     let mut seen = BTreeSet::new();
-    let mut self_rotated_paths = BTreeSet::new();
-    let mut file_owners: BTreeMap<PathBuf, BTreeSet<SecretDrn>> = BTreeMap::new();
-    let mut bootstrap_paths = BTreeSet::new();
-    let mut material_paths = BTreeSet::new();
     let mut ledger = BindingLedger::default();
     let mut entries = Vec::new();
     for entry in file.secrets {
@@ -2616,30 +2715,10 @@ async fn validate_map(
             problems.push(format!("duplicate DRN {}", entry.drn));
         }
         problems.extend(source_problem(&entry));
-        if let Some(source) = &entry.source {
-            if let Err(reason) = source.validate() {
-                problems.push(format!("{} source is invalid: {reason}", entry.drn));
-            }
-            if let SecretSource::OAuth2Refresh { record_path, .. } = source {
-                self_rotated_paths.insert(record_path.clone());
-            }
-            if let SecretSource::ChatgptSubscription { auth_file } = source {
-                self_rotated_paths.insert(auth_file.clone());
-            }
-            if let Some(path) = source.bootstrap_path() {
-                bootstrap_paths.insert(path.clone());
-                file_owners
-                    .entry(path)
-                    .or_default()
-                    .insert(entry.drn.clone());
-            }
-            if let Some(path) = source.material_file() {
-                material_paths.insert(path.clone());
-                file_owners
-                    .entry(path)
-                    .or_default()
-                    .insert(entry.drn.clone());
-            }
+        if let Some(source) = &entry.source
+            && let Err(reason) = source.validate()
+        {
+            problems.push(format!("{} source is invalid: {reason}", entry.drn));
         }
         problems.extend(binding_count_problem(&entry.drn, entry.bindings.len()));
         problems.extend(
@@ -2683,34 +2762,6 @@ async fn validate_map(
         );
         if let Some(source) = source {
             entries.push((drn, (source, projection)));
-        }
-    }
-    if bootstrap_paths.contains(map_path) {
-        problems
-            .push("private secret map cannot be used as a backend bootstrap credential".to_owned());
-    }
-    for path in material_paths {
-        if path == map_path {
-            problems.push("private secret map cannot be used as secret material".to_owned());
-        }
-        if bootstrap_paths.contains(&path) {
-            problems.push(format!(
-                "secret material path {} is also a backend bootstrap credential",
-                path.display()
-            ));
-        }
-    }
-    for (path, owners) in &file_owners {
-        if self_rotated_paths.contains(path) && owners.len() > 1 {
-            problems.push(format!(
-                "secret path {} is used by secret-map entries {}",
-                path.display(),
-                owners
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
         }
     }
     let bindings = ledger.finish(&mut problems);
@@ -3615,6 +3666,8 @@ pub enum SourceError {
     Transport,
     #[error("source rejected the request")]
     Rejected,
+    #[error("source temporarily rejected the request")]
+    TemporarilyRejected,
     #[error("source requires reauthorization")]
     ReauthorizationRequired,
     #[error("source value is missing")]
@@ -3727,7 +3780,7 @@ impl SourceError {
     const fn failure(&self) -> LoginFailure {
         match self {
             Self::Timeout | Self::Transport => LoginFailure::Unanswered,
-            Self::Rejected => LoginFailure::Refused,
+            Self::Rejected | Self::TemporarilyRejected => LoginFailure::Refused,
             Self::Config
             | Self::Insecure
             | Self::File(_)
@@ -3744,6 +3797,26 @@ impl SourceError {
         }
     }
 
+    pub(crate) const fn retry_seed(&self) -> bool {
+        match self {
+            Self::Timeout | Self::Transport | Self::TemporarilyRejected => true,
+            Self::Config
+            | Self::Insecure
+            | Self::File(_)
+            | Self::Io
+            | Self::Rejected
+            | Self::ReauthorizationRequired
+            | Self::Missing
+            | Self::Integrity
+            | Self::BootstrapReflected
+            | Self::Empty
+            | Self::Expired
+            | Self::Malformed
+            | Self::TooLarge
+            | Self::Internal => false,
+        }
+    }
+
     pub(crate) fn category(&self) -> &'static str {
         match self {
             Self::Config => "configuration",
@@ -3752,7 +3825,7 @@ impl SourceError {
             Self::Io => "io",
             Self::Timeout => "timeout",
             Self::Transport => "transport",
-            Self::Rejected => "rejected",
+            Self::Rejected | Self::TemporarilyRejected => "rejected",
             Self::ReauthorizationRequired => "reauthorization-required",
             Self::Missing => "missing",
             Self::Integrity => "integrity",

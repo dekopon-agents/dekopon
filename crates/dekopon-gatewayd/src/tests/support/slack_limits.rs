@@ -11,6 +11,14 @@ pub(crate) fn slack_size_error(method: &str, body: &Value) -> Option<&'static st
         return Some("msg_too_long");
     }
     let blocks = body["blocks"].as_array()?;
+    if blocks
+        .iter()
+        .filter(|block| block["type"] == "section")
+        .filter_map(|block| block["text"]["text"].as_str())
+        .any(|text| text.chars().count() > 3_000)
+    {
+        return Some("invalid_blocks");
+    }
     let markdown = blocks
         .iter()
         .filter(|block| block["type"] == "markdown")
@@ -142,6 +150,27 @@ fn markdown_cells(line: &str) -> Vec<&str> {
         .split('|')
         .map(str::trim)
         .collect()
+}
+
+#[test]
+fn posts_and_edits_limit_each_section_to_3000_characters() {
+    let handler = super::slack_handler(Vec::new());
+    for path in ["/api/chat.postMessage", "/api/chat.update"] {
+        for kind in ["plain_text", "mrkdwn"] {
+            let section =
+                |text: &str| json!({"type": "section", "text": {"type": kind, "text": text}});
+            for (length, error) in [(3_000, None), (3_001, Some("invalid_blocks"))] {
+                let blocks = [section("first"), section(&"🔎".repeat(length))];
+                for sections in [&blocks[..], &blocks[1..]] {
+                    let body = json!({"text": "short", "blocks": sections});
+                    let reply = handler(path, &body.to_string());
+                    let case = format!("{path} {kind} {length} in {} sections", sections.len());
+                    assert_eq!(reply["ok"], error.is_none(), "{case}");
+                    assert_eq!(reply["error"], json!(error), "{case}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

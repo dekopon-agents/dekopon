@@ -1,7 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    hash::{BuildHasher as _, RandomState},
-    ops::Range,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -31,7 +29,7 @@ use tokio::sync::oneshot;
 use crate::{
     asset::{AssetAccess, SessionAssets},
     calls::{Caller, TurnCalls},
-    children::{HelperTurn, Refused, Subagent},
+    children::{HelperId, HelperTurn, Refused, Subagent},
     config::ResolvedBroker,
     conversation::ConversationKey,
     gateway::{
@@ -269,7 +267,6 @@ struct Row {
     invitation: Option<crate::follow::RunningInvitation>,
     ended_by_invitation: bool,
     cancel: Option<CancelHandle>,
-    numbered: Range<u64>,
     stop: Option<Stop>,
     waiters: usize,
     report: Report,
@@ -379,13 +376,17 @@ impl Row {
         }
     }
 
-    fn subagents(&self, now: Instant) -> Vec<dekopon_process::SubagentSummary> {
+    fn subagents(
+        &self,
+        now: Instant,
+        include: impl Fn(&Attached) -> bool,
+    ) -> Vec<dekopon_process::SubagentSummary> {
         match &self.state {
             RowState::Running { subagents, .. } => {
                 let mut notes = dekopon_process::SubagentNotes::default();
-                for entry in subagents {
+                for entry in subagents.iter().filter(|entry| include(entry)) {
                     let mut summary = entry.note.lock().clone();
-                    summary.remaining =
+                    summary.details.remaining =
                         entry.child.upgrade().and_then(|child| child.remaining(now));
                     notes.update(summary);
                 }
@@ -398,7 +399,7 @@ impl Row {
     fn summary(&self, now: Instant) -> JobSummary {
         JobSummary {
             id: self.id,
-            subagents: self.subagents(now),
+            subagents: self.subagents(now, |_| true),
             state: match &self.state {
                 RowState::Running { .. } => JobState::Running {
                     elapsed: now.saturating_duration_since(self.started),
@@ -419,7 +420,6 @@ impl Row {
 struct Table {
     rows: VecDeque<Row>,
     next: u64,
-    first_subagent: u64,
     runs: BTreeSet<RunId>,
     next_run: u64,
     sealed: bool,
@@ -454,7 +454,6 @@ impl Table {
             invitation: None,
             ended_by_invitation: false,
             cancel: None,
-            numbered: self.first_subagent..self.first_subagent,
             stop: None,
             waiters: 0,
             report: Report::NotOwed,
@@ -563,8 +562,6 @@ impl Jobs {
             table: parking_lot::Mutex::new(Table {
                 rows: VecDeque::with_capacity(maximum),
                 next: 1,
-                // Job numbers can start over at a restart, so a random start keeps an old answer from a new subagent.
-                first_subagent: 100_000 + RandomState::new().hash_one(()) % 900_000,
                 runs: BTreeSet::new(),
                 next_run: 0,
                 sealed: false,
@@ -795,16 +792,11 @@ impl Jobs {
             };
             let now = Instant::now();
             let (scope, assets) = ended.assets.unzip();
-            let mut subagents = row.subagents(now);
-            let attached: BTreeSet<_> = subagents.iter().map(|entry| entry.id.clone()).collect();
-            subagents.extend(
-                ended
-                    .subagents
-                    .into_iter()
-                    .filter(|entry| !attached.contains(&entry.id)),
-            );
+            let mut subagents = dekopon_process::SubagentNotes::default();
+            subagents.collect(&row.subagents(now, |entry| entry.id.is_some()));
+            subagents.collect(&ended.subagents);
             let result = Arc::new(JobResult {
-                subagents,
+                subagents: subagents.snapshot(),
                 outcome,
                 exit: ended.exit,
                 output: ended.output,
@@ -1280,12 +1272,50 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn number_subagent(&self, job: JobId) -> Option<SubagentId> {
-        let mut table = self.table.lock();
-        let row = table.rows.iter_mut().find(|row| row.id == job)?;
-        let number = row.numbered.end;
-        row.numbered.end += 1;
-        Some(SubagentId::new(job, number))
+    fn kill_subagent(&self, owner: &JobOwner, id: HelperId) -> Result<(), JobRefusal> {
+        let table = self.table.lock();
+        let mut refusal = JobRefusal::NotYourSubagent(id);
+        let address = id.to_string();
+        for row in table.rows.iter().rev().filter(|row| row.owner == *owner) {
+            match &row.state {
+                RowState::Running { subagents, .. } => {
+                    for entry in subagents.iter().rev() {
+                        if entry.note.lock().details.id != address {
+                            continue;
+                        }
+                        if entry.child.upgrade().is_some_and(|child| child.stop()) {
+                            return Ok(());
+                        }
+                        refusal = JobRefusal::SubagentEnded(id);
+                    }
+                }
+                RowState::Finished { result, .. } => {
+                    if result
+                        .subagents
+                        .iter()
+                        .any(|child| child.details.id == address)
+                    {
+                        refusal = JobRefusal::SubagentEnded(id);
+                    }
+                }
+            }
+        }
+        Err(refusal)
+    }
+
+    pub(crate) fn answers(&self, job: Option<JobId>, child: &Arc<Subagent>) -> AnswerBy {
+        let Some(id) = job else {
+            return AnswerBy::FinalAnswer;
+        };
+        let table = self.table.lock();
+        let Some(row) = table.rows.iter().find(|row| row.id == id) else {
+            return AnswerBy::FinalAnswer;
+        };
+        row.attached()
+            .find(|(live, _)| Arc::ptr_eq(child, live))
+            .map_or(AnswerBy::FinalAnswer, |(_, entry)| {
+                row.answers(&entry.may_ask)
+            })
     }
 
     pub(crate) fn attach(
@@ -1372,99 +1402,24 @@ impl Jobs {
         Ok(answer)
     }
 
-    pub(crate) fn message(
-        &self,
-        scope: &dekopon_broker_protocol::gateway_control::Scope,
-        to: To,
-        text: &str,
-        when: crate::session::When,
-        sent: Option<&Sent>,
-    ) -> Result<Reached, MessageRefusal> {
-        if text.trim().is_empty() {
-            return Err(MessageRefusal::MissingText);
-        }
-        let id = to.job();
-        let owner = JobOwner {
-            transport: scope.transport.to_string(),
-            conversation: scope.conversation.key(),
-            subject: scope.subject.canonical(),
-            keeper: Keeper::Conversation,
+    pub(crate) fn job_hint(&self, owner: &JobOwner, id: JobId) -> String {
+        let children = self
+            .table
+            .lock()
+            .rows
+            .iter()
+            .find(|row| row.id == id && row.owner == *owner)
+            .map(|row| row.subagents(Instant::now(), |entry| entry.id.is_some()));
+        let describe = |child: &dekopon_process::SubagentSummary| {
+            format!("{} {:?}", child.details.id, child.details.task)
         };
-        let children: Vec<_> = {
-            let mut table = self.table.lock();
-            let Ok(row) = table.owned(&owner, id) else {
-                let now = Instant::now();
-                let mut ids: Vec<_> = table
-                    .rows
-                    .iter()
-                    .filter(|row| {
-                        row.owner == owner && row.live().any(|child| child.remaining(now).is_some())
-                    })
-                    .map(|row| row.id.to_string())
-                    .collect();
-                let hint = match ids.pop() {
-                    None => "no subagents are running; check jobs".to_owned(),
-                    Some(last) if ids.is_empty() => format!("a subagent is running in job {last}"),
-                    Some(last) => format!(
-                        "subagents are running in jobs {} and {last}",
-                        ids.join(", ")
-                    ),
-                };
-                return Err(MessageRefusal::NotYours(id, hint));
-            };
-            if let To::One(one) = to
-                && !row.numbered.contains(&one.number())
-            {
-                return Err(MessageRefusal::NoSubagent(one));
-            }
-            match &row.state {
-                RowState::Finished { .. } => return Err(MessageRefusal::JobEnded(id)),
-                RowState::Running { subagents, .. } if subagents.is_empty() => {
-                    return Err(MessageRefusal::NotStarted(id));
-                }
-                RowState::Running { .. } => row
-                    .attached()
-                    .filter(|(_, entry)| match to {
-                        To::All(_) => true,
-                        To::One(one) => entry.id == Some(one),
-                    })
-                    .map(|(child, entry)| (child, row.answers(&entry.may_ask)))
-                    .collect(),
-            }
+        let choices = match children.as_deref() {
+            Some([one]) => describe(one),
+            Some([one, two]) => format!("{} and {}", describe(one), describe(two)),
+            Some([one, two, more @ ..]) => format!("{}, {} and {} more in `jobs`", describe(one), describe(two), more.len()),
+            Some([]) | None => return "use `dekopon agent message s7 \"...\"` with a subagent ID from `jobs` or the question".to_owned(),
         };
-        let who = RunsAs {
-            person: scope.subject.clone(),
-            agent: scope.agent.clone(),
-            cause: Cause::Asked,
-        };
-        let mut accepted = 0;
-        let mut full = 0;
-        for (child, answers) in children {
-            let message = crate::session::FromParent {
-                who: who.clone(),
-                text: text.to_owned(),
-                when,
-                answers,
-            };
-            let lands = message.lands();
-            let shown = message
-                .words()
-                .at_arrival()
-                .ok_or(MessageRefusal::MissingText)?;
-            match child.arrive(&lands, &Shown::new(shown), sent) {
-                Ok(()) => {
-                    child.answered();
-                    accepted += 1;
-                }
-                Err(Refused::Full) => full += 1,
-                Err(Refused::Finished) => {}
-            }
-        }
-        match (accepted, full) {
-            (0, 0) => Err(MessageRefusal::SubagentEnded(to)),
-            (0, _) => Err(MessageRefusal::Full(to)),
-            _ => Ok(Reached { accepted, full }),
-        }
+        format!("job {id} has {choices}; message one by its ID")
     }
 
     fn asker(&self, id: SubagentId) -> Option<(Arc<Subagent>, RunsAs)> {
@@ -1539,58 +1494,17 @@ impl TurnQuestions {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum To {
-    All(JobId),
-    One(SubagentId),
-}
-
-impl To {
-    const fn job(self) -> JobId {
-        match self {
-            Self::All(job) => job,
-            Self::One(id) => id.job(),
-        }
-    }
-}
-
-impl std::fmt::Display for To {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::All(job) => write!(formatter, "the subagent in job {job}"),
-            Self::One(id) => write!(formatter, "subagent {id}"),
-        }
-    }
-}
-
-pub(crate) struct Reached {
-    pub(crate) accepted: usize,
-    pub(crate) full: usize,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MessageRefusal {
-    #[error("job {0} is not one of this conversation's jobs; {1}")]
-    NotYours(JobId, String),
-    #[error("job {0} has finished; read it with jobs --result {0}")]
-    JobEnded(JobId),
-    #[error("job {0} has not started a subagent yet; send this again in a moment")]
-    NotStarted(JobId),
-    #[error("job {job} has no subagent {0}; if a question showed that number, the subagent that asked has ended, and `jobs` lists what runs now", job = .0.job())]
-    NoSubagent(SubagentId),
-    #[error("{0} has finished or is writing its last reply; job {job} is still running", job = .0.job())]
-    SubagentEnded(To),
-    #[error("{0} has too many messages waiting; send this again in a moment")]
-    Full(To),
-    #[error("the message is empty; include text after the job number")]
+    #[error("the message is empty; include text after the target")]
     MissingText,
-    #[error("no agent started you, so 0 reaches nobody; use a job number from jobs")]
+    #[error("no agent started you; use a subagent ID from jobs")]
     NoParent,
-    #[error("--steer reaches only a subagent; send this to 0 without it")]
+    #[error("--steer reaches only a subagent; send this to parent without it")]
     SteeredParent,
     #[error("a subagent has no jobs of its own; put this in your final answer")]
     NoJobs,
-    #[error("a subagent has no jobs of its own; send this to 0, the agent that started you")]
+    #[error("a subagent has no jobs of its own; send this to parent, the agent that started you")]
     ParentOnly,
     #[error(
         "the script that started you is waiting for you to finish; put this in your final answer"
@@ -1607,12 +1521,6 @@ pub(crate) enum MessageRefusal {
 impl MessageRefusal {
     pub(crate) const fn name(&self) -> &'static str {
         match self {
-            Self::NotYours(..) => "not-yours",
-            Self::JobEnded(_) => "job-ended",
-            Self::NotStarted(_) => "not-started",
-            Self::NoSubagent(_) => "no-subagent",
-            Self::SubagentEnded(_) => "subagent-ended",
-            Self::Full(_) => "full",
             Self::MissingText => "missing-text",
             Self::NoParent => "no-parent",
             Self::SteeredParent => "steered-parent",
@@ -1798,7 +1706,7 @@ impl FinishedJob {
             if let Some(notice) = &mut notice {
                 body.truncate(notice.metadata);
                 body.insert_str(0, late);
-                notice.metadata = fit_notice(&mut body, &notice.result.output);
+                notice.metadata = fit_notice(&mut body, &notice.result);
             } else {
                 body.insert_str(0, late);
             }
@@ -1836,17 +1744,37 @@ pub(crate) fn notice_text_room() -> usize {
 }
 
 fn notice_body(mut body: String, source: &str, result: &JobResult) -> (String, usize) {
-    for subagent in &result.subagents {
-        body.push_str(&format!("{subagent}\n"));
-    }
     body.push_str(&source[..floor_boundary(source, MAX_INBOUND_TEXT_BYTES)]);
     body.push('\n');
-    let metadata = fit_notice(&mut body, &result.output);
+    let metadata = fit_notice(&mut body, result);
     (body, metadata)
 }
 
-pub(crate) fn fit_notice(body: &mut String, output: &JobOutput) -> usize {
-    let window = match output.fit(|text| body.len() + text.len() <= MAX_INBOUND_TEXT_BYTES) {
+pub(crate) fn fit_notice(body: &mut String, result: &JobResult) -> usize {
+    fit_notice_for(body, result, None, None)
+}
+
+pub(crate) fn fit_notice_for(
+    body: &mut String,
+    result: &JobResult,
+    turn: Option<dekopon_process::SubagentTurn>,
+    limit: Option<dekopon_process::SubagentLimit>,
+) -> usize {
+    let mut reports = String::new();
+    let mut omitted = false;
+    for run in &result.subagents {
+        let line = run.for_parent(turn, limit).to_string();
+        if reports.len() + line.len() + 1 >= MAX_INBOUND_TEXT_BYTES {
+            omitted = true;
+            break;
+        }
+        reports.push('\n');
+        reports.push_str(&line);
+    }
+    let mut window = match result
+        .output
+        .fit(|text| body.len() + text.len() + reports.len() <= MAX_INBOUND_TEXT_BYTES)
+    {
         Ok((text, _)) => text,
         Err(error) if error.minimum.len() < MAX_INBOUND_TEXT_BYTES => error.minimum,
         Err(error) => {
@@ -1855,6 +1783,18 @@ pub(crate) fn fit_notice(body: &mut String, output: &JobOutput) -> usize {
                 .to_owned()
         }
     };
+    let header = body.lines().next().map_or(0, str::len);
+    let room = MAX_INBOUND_TEXT_BYTES.saturating_sub(header + 1 + window.len());
+    if omitted || reports.len() > room {
+        const HINT: &str =
+            "\n[gateway: more subagent results omitted. Use wait with this job ID to read them.]";
+        let end = reports.floor_char_boundary(room.saturating_sub(HINT.len()));
+        reports.truncate(reports[..end].rfind('\n').unwrap_or(0));
+        if HINT.len() <= room {
+            reports.push_str(HINT);
+        }
+    }
+    window.push_str(&reports);
     push_window(body, &window, MAX_INBOUND_TEXT_BYTES)
 }
 
@@ -2526,6 +2466,19 @@ impl JobControl for JobContext {
         self.jobs.result(&self.owner, id, self.assets.as_deref())
     }
 
+    fn kill_subagent(&self, id: HelperId) -> Result<(), JobRefusal> {
+        if let Some((calls, route)) = &self.calls
+            && let Some(result) =
+                calls
+                    .live
+                    .histories
+                    .stop_outside_job(id, &self.owner, &calls.turn, route)
+        {
+            return result;
+        }
+        self.jobs.kill_subagent(&self.owner, id)
+    }
+
     fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
         self.jobs.kill(&self.owner, id)
     }
@@ -2553,6 +2506,57 @@ pub(crate) mod tests {
     const WAIT: Duration = Duration::from_secs(10);
 
     #[test]
+    fn a_crowded_notice_keeps_whole_reports_and_points_to_wait_for_the_rest() {
+        let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
+        let result = JobResult {
+            output: JobOutput::inline(
+                "result".repeat(4000),
+                Receipt {
+                    bytes: 24000,
+                    lines: 1,
+                    copy: CopyStatus::NotKept {
+                        reason: "no workspace".into(),
+                    },
+                },
+                Some(Arc::default()),
+            ),
+            outcome: JobOutcome::Succeeded,
+            exit: ExitCode::SUCCESS,
+            assets: Vec::new(),
+            asset_errors: Vec::new(),
+            subagents: (1..=500)
+                .map(|id| dekopon_process::SubagentSummary {
+                    details: dekopon_process::SubagentDetails {
+                        id: format!("s{id}"),
+                        model: "reviewer".into(),
+                        task: "review".into(),
+                        remaining: None,
+                        unread: 0,
+                        unavailable: None,
+                    },
+                    run: 1,
+                    one_shot: None,
+                    report: Some(dekopon_process::SubagentReport::Completed(
+                        "completed · reviewer high · 20 s · 10 tokens".into(),
+                    )),
+                })
+                .collect(),
+        };
+        fit_notice(&mut body, &result);
+        assert!(body.len() <= MAX_INBOUND_TEXT_BYTES);
+        assert!(body.starts_with("[gateway: job 1 finished, exit 0, after 1s]\n"));
+        assert!(body.contains(&result.output.receipt.to_string()));
+        assert!(body.contains("[s1 completed"));
+        assert!(!body.contains("[s500 completed"));
+        assert!(
+            body.lines()
+                .filter(|line| line.starts_with("[s"))
+                .all(|line| line.ends_with("10 tokens]"))
+        );
+        assert!(body.ends_with("Use wait with this job ID to read them.]"));
+    }
+
+    #[test]
     fn a_notice_preserves_the_receipt_or_reports_an_impossible_fit() {
         for reason in [
             "no workspace".to_owned(),
@@ -2569,10 +2573,18 @@ pub(crate) mod tests {
             );
             let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
             body.push_str(&"🌱".repeat(5000));
-            let metadata = fit_notice(&mut body, &output);
+            let result = JobResult {
+                subagents: Vec::new(),
+                output,
+                outcome: JobOutcome::Succeeded,
+                exit: ExitCode::SUCCESS,
+                assets: Vec::new(),
+                asset_errors: Vec::new(),
+            };
+            let metadata = fit_notice(&mut body, &result);
             assert!(body.starts_with("[gateway: job 1 finished, exit 0, after 1s]\n"));
             assert!(body.len() <= MAX_INBOUND_TEXT_BYTES);
-            let receipt = output.receipt.to_string();
+            let receipt = result.output.receipt.to_string();
             if receipt.len() < MAX_INBOUND_TEXT_BYTES {
                 assert!(body[metadata..].ends_with(&receipt));
                 assert!(body[metadata..].starts_with("Warning: truncated output"));
@@ -2971,12 +2983,16 @@ pub(crate) mod tests {
         });
         job.fixture.script.entered().await;
         let id = job.jobs.list(&job.owner)[0].id;
-        let steer = crate::session::When::Interrupt;
-        let reached = job
-            .jobs
-            .message(&scope, To::All(id), "redirect", steer, None)
-            .unwrap();
-        assert_eq!(reached.accepted, 1);
+        let live = job.jobs.table.lock().rows[0].live().next().unwrap();
+        let steer = dekopon_agent::arrival::Lands::Interrupt(RunsAs {
+            person: scope.subject,
+            agent: scope.agent,
+            cause: Cause::Asked,
+        });
+        assert!(
+            live.arrive(&steer, &Shown::new("redirect".into()), None)
+                .is_ok()
+        );
         assert!(settled(|| job.fixture.script.stopped()).await);
         job.jobs.kill(&job.owner, id).unwrap();
         job.fixture.script.release.notify_one();

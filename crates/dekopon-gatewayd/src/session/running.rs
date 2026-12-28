@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    io::{self, Write as _},
+    io::{self, BufRead as _, Write as _},
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     sync::{OnceLock, atomic::AtomicBool},
@@ -279,6 +279,7 @@ pub(super) enum Line {
     Interrupted,
     Forgot,
     Took(Vec<Took>),
+    PreviewsSent(Vec<String>),
     Posts(Vec<Post>),
     Asked,
     MayFollow(MayFollow),
@@ -317,6 +318,7 @@ impl Line {
             | Self::Interrupted
             | Self::Forgot
             | Self::Took(_)
+            | Self::PreviewsSent(_)
             | Self::Jobs(_)
             | Self::File(_)
             | Self::Follow(_)
@@ -644,6 +646,35 @@ impl Open {
         }
     }
 
+    // A restart must see the cleaned room request and the completed refusal together.
+    fn finish_refusal(&mut self, request: String, over: &Line) -> io::Result<()> {
+        let mut current = io::BufReader::new(File::open(&self.path)?);
+        let mut bytes = Vec::new();
+        current.read_until(b'\n', &mut bytes)?;
+        let mut first: Line = serde_json::from_slice(&bytes)?;
+        if let Line::Turn(turn) = &mut first
+            && let Some(shared) = turn
+                .history
+                .as_mut()
+                .and_then(|history| history.shared.as_mut())
+            && let Some(Some((_, prompt))) = shared.opening.last_mut()
+        {
+            *prompt = request;
+        } else {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut next = tempfile::NamedTempFile::new_in(self.path.with_file_name("."))?;
+        bytes.clear();
+        encode(&first, &mut bytes)?;
+        next.write_all(&bytes)?;
+        io::copy(&mut current, &mut next)?;
+        bytes.clear();
+        encode(over, &mut bytes)?;
+        next.write_all(&bytes)?;
+        self.file = Some(next.persist(&self.path)?);
+        Ok(())
+    }
+
     fn arrived(&mut self, inventory: &[asset::AssetRef]) -> Vec<Line> {
         inventory
             .iter()
@@ -703,7 +734,7 @@ impl TurnFile {
                 for file in missed {
                     file.mark_failure_posted();
                 }
-                turn.over(true, said);
+                turn.over(true, said, None);
             })
             .await;
         }
@@ -910,12 +941,26 @@ impl TurnFile {
         *self.state.lock() = State::Ended;
     }
 
-    pub(super) fn over(&self, delivered: bool, said: Option<String>) {
+    pub(super) fn over(
+        &self,
+        delivered: bool,
+        said: Option<String>,
+        refused_room_request: Option<String>,
+    ) {
         if let State::Open(open) = &mut *self.state.lock()
             && !open.cut
         {
             let said = said.filter(|_| open.history);
-            open.write(&[Line::Over { delivered, said }]);
+            let over = Line::Over { delivered, said };
+            if let Some(request) = refused_room_request
+                && open.file.is_some()
+            {
+                match open.finish_refusal(request, &over) {
+                    Ok(()) => return,
+                    Err(error) => failed("finish refusal", &error),
+                }
+            }
+            open.write(&[over]);
         }
     }
 

@@ -1,18 +1,12 @@
 use crate::tests::*;
 
-pub(crate) fn telegram(endpoint: &str) -> crate::transport::telegram::TelegramTransport {
-    telegram_with(endpoint, LivenessMode::Off)
-}
+pub(crate) const TELEGRAM_BOT_TOKEN: &str = "12345:test-token";
 
-pub(crate) fn telegram_with(
-    endpoint: &str,
-    liveness: LivenessMode,
-) -> crate::transport::telegram::TelegramTransport {
+pub(crate) fn telegram(endpoint: &str) -> crate::transport::telegram::TelegramTransport {
     crate::transport::telegram::TelegramTransport::new(
         "tg".to_owned(),
         endpoint.to_owned(),
-        "12345:test-token".to_owned(),
-        liveness_settings(liveness),
+        TELEGRAM_BOT_TOKEN.to_owned(),
     )
     .expect("telegram transport builds")
 }

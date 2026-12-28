@@ -1819,10 +1819,14 @@ fn decode(document: &[u8]) -> Result<GatewaydConfig, ConfigError> {
 }
 
 fn decode_from(path: Option<&Path>, document: &[u8]) -> Result<GatewaydConfig, ConfigError> {
-    serde_yaml::from_slice(document).map_err(|source| ConfigError::Decode {
+    let decode_error = |source| ConfigError::Decode {
         path: path.map(Path::to_path_buf),
         source,
-    })
+    };
+    // Keep typed diagnostics first, then catch duplicate keys that BTreeMap accepts but the serving digest refuses.
+    let config = serde_yaml::from_slice(document).map_err(decode_error)?;
+    serde_yaml::from_slice::<serde_yaml::Mapping>(document).map_err(decode_error)?;
+    Ok(config)
 }
 
 fn names_under(mapping: &serde_yaml::Mapping, list: &str, field: &str) -> Vec<String> {

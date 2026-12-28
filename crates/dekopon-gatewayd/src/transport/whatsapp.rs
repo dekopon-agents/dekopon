@@ -31,11 +31,10 @@ use tracing::{Instrument as _, Span};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
-    config::{LivenessMode, LivenessSettings},
     transport::{
         AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, InputRefusal,
-        LivenessTarget, MediaRefusal, MessageDispatch, MessageId, OutboundReply, RateLimitRetry,
-        ReplyTarget, SeenIds, SteerAck, TextUnit, TransportError, TransportEvent,
+        LivenessTarget, MediaRefusal, MessageDispatch, MessageId, MessagePurpose, OutboundReply,
+        RateLimitRetry, ReplyTarget, SeenIds, SteerAck, TextUnit, TransportError, TransportEvent,
         TransportIdentity, TypingLease, bound_inbound, credential_client,
         limits::whatsapp::{ATTACHMENTS_PER_REPLY, MAX_CAPTION_CHARS, MAX_WHATSAPP_TEXT_CHARS},
         receive_span, record_conversation,
@@ -76,7 +75,6 @@ struct WebhookState {
     verify_token: Arc<Redacted<String>>,
     waba_id: String,
     phone_number_id: String,
-    native: bool,
     sender: Sender<QueuedDelivery, Refuse>,
     seen: Arc<Mutex<SeenIds>>,
     refusals: Arc<Mutex<RefusalLog>>,
@@ -184,7 +182,6 @@ impl WhatsappTransport {
         app_secret: String,
         verify_token: String,
         access_token: String,
-        liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
         let (sender, receiver) =
             dekopon_concurrency::Queue::refusing("whatsapp.deliveries", WEBHOOK_QUEUE);
@@ -210,7 +207,6 @@ impl WhatsappTransport {
                 verify_token: Arc::new(Redacted::new(verify_token)),
                 waba_id,
                 phone_number_id,
-                native: liveness.mode == LivenessMode::Native,
                 sender,
                 seen: Arc::new(Mutex::new("whatsapp.seen", SeenIds::new(RECENT_MESSAGES))),
                 refusals: Arc::new(Mutex::new("whatsapp.refusals", RefusalLog::new())),
@@ -721,7 +717,7 @@ fn parse_delivery(
                     reply: ReplyTarget::WhatsApp {
                         recipient: sender.to_owned(),
                     },
-                    liveness: state.native.then(|| LivenessTarget::WhatsApp {
+                    liveness: Some(LivenessTarget::WhatsApp {
                         recipient: sender.to_owned(),
                         inbound_message_id: id.to_owned(),
                     }),
@@ -800,6 +796,7 @@ impl WhatsappDriver {
         &self,
         recipient: &str,
         body: &str,
+        kind: MessagePurpose,
         dispatch: &mut MessageDispatch,
     ) -> Result<(), TransportError> {
         self.send_message(
@@ -810,7 +807,7 @@ impl WhatsappDriver {
                 "type": "text",
                 "text": { "preview_url": false, "body": body }
             }),
-            RateLimitRetry::Once,
+            kind,
             dispatch,
         )
         .await
@@ -819,12 +816,12 @@ impl WhatsappDriver {
     async fn send_message(
         &self,
         body: &Value,
-        retry: RateLimitRetry,
+        kind: MessagePurpose,
         dispatch: &mut MessageDispatch,
     ) -> Result<(), TransportError> {
         let payload = axum::body::Bytes::from(body.to_string());
         let value = self
-            .post(retry, dispatch, || {
+            .post(kind, dispatch, || {
                 Ok(self
                     .http
                     .post(self.messages_url())
@@ -838,26 +835,33 @@ impl WhatsappDriver {
                 .and_then(Value::as_str)
                 .is_some_and(canonical_whatsapp_message_id)
         {
-            return Err(media::unreadable("message-acceptance"));
+            return Err(match kind {
+                MessagePurpose::Footer => TransportError::Response,
+                MessagePurpose::Reply | MessagePurpose::Reaction => {
+                    media::unreadable("message-acceptance")
+                }
+            });
         }
         Ok(())
     }
 
     async fn post(
         &self,
-        mut retry: RateLimitRetry,
+        kind: MessagePurpose,
         dispatch: &mut MessageDispatch,
         request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
     ) -> Result<Value, TransportError> {
+        let mut retry = kind.retry();
+        let request_failed = match kind {
+            MessagePurpose::Footer => super::request_failed,
+            MessagePurpose::Reply | MessagePurpose::Reaction => media::request_failed,
+        };
         loop {
             let request = request()
-                .map_err(media::request_failed)?
+                .map_err(request_failed)?
                 .bearer_auth(self.access_token.expose());
             let previous = *dispatch;
-            let response = dispatch
-                .send(request)
-                .await
-                .map_err(media::request_failed)?;
+            let response = dispatch.send(request).await.map_err(request_failed)?;
             let status = response.status();
             let header = super::retry_after_header(&response);
             let body = super::reply_body(status, bounded_response(response).await)?;
@@ -876,7 +880,18 @@ impl WhatsappDriver {
             if throttled && retry.wait(delay.or(header)).await {
                 continue;
             }
-            return Err(super::reply_refused(status, code));
+            if let MessagePurpose::Reply | MessagePurpose::Reaction = kind {
+                dekopon_core::warn_event!(
+                    event: "gateway_reply_refused",
+                    class: "service",
+                    http.response.status_code = status.as_u16(),
+                    service_code = code
+                );
+            }
+            return Err(TransportError::ReplyRefused {
+                status: status.as_u16(),
+                service_code: code,
+            });
         }
     }
 }
@@ -953,7 +968,7 @@ impl WhatsappDriver {
                 "type": "reaction",
                 "reaction": { "message_id": inbound_message_id, "emoji": emoji }
             }),
-            RateLimitRetry::Never,
+            MessagePurpose::Reaction,
             &mut MessageDispatch::Preparing,
         )
         .await
@@ -1053,13 +1068,15 @@ impl ChatDriver for WhatsappDriver {
         {
             return Ok(());
         }
-        for chunk in crate::progress::Footer::chunks(
+        for (kind, chunk) in MessagePurpose::reply_parts(
             if caption_fits { "" } else { &text },
             suffix.as_deref(),
             MAX_WHATSAPP_TEXT_CHARS,
             TextUnit::Scalar,
+            (accepted > 0).then_some(confirmed),
         ) {
-            if let Err(error) = self.send_text(recipient, &chunk.text, dispatch).await {
+            let sent = self.send_text(recipient, &chunk.text, kind, dispatch).await;
+            if let Err(error) = kind.finish(sent) {
                 return Err(self.reply_failure(error, accepted, confirmed, total..total));
             }
             accepted += 1;
@@ -1122,7 +1139,6 @@ mod tests {
                 verify_token: Arc::new(Redacted::new("verify".to_owned())),
                 waba_id: "123".to_owned(),
                 phone_number_id: "456".to_owned(),
-                native: true,
                 sender,
                 seen: Arc::new(dekopon_concurrency::Mutex::new(
                     "whatsapp.seen",
@@ -1393,23 +1409,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn liveness_off_withholds_the_target_rather_than_the_capability() {
-        let mut state = state();
-        state.native = false;
-        let payload = json!({
-            "object": "whatsapp_business_account",
-            "entry": [{"id":"123","changes":[{"field":"messages","value":{
-                "messaging_product":"whatsapp","metadata":{"phone_number_id":"456"},
-                "contacts":[{"wa_id":"1603"}],
-                "messages":[{"id":"one","from":"1603","type":"text","text":{"body":"hello"}}]
-            }}]}]
-        });
-        let messages = parse_delivery(&state, &payload, &received()).expect("delivery");
-        assert_eq!(messages.len(), 1);
-        assert!(messages[0].liveness.is_none());
-    }
-
     #[tokio::test]
     async fn listener_failures_surface_and_reconnect_reuses_the_port() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe bind");
@@ -1425,10 +1424,6 @@ mod tests {
             "secret".to_owned(),
             "verify".to_owned(),
             "access".to_owned(),
-            LivenessSettings {
-                mode: LivenessMode::Native,
-                ..LivenessSettings::default()
-            },
         )
         .expect("transport");
         assert!(blocked.connect().await.is_err());
@@ -1445,10 +1440,6 @@ mod tests {
             "secret".to_owned(),
             "verify".to_owned(),
             "access".to_owned(),
-            LivenessSettings {
-                mode: LivenessMode::Native,
-                ..LivenessSettings::default()
-            },
         )
         .expect("transport");
         running.connect().await.expect("listener starts");

@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Arrival, AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
-    LivenessTarget, MessageId, Ordering, PostFailure, PostFate, ReplyTarget, SlackReplier,
-    SlackTransport, Span, Subject, TransportError, Value, arrival, bound_inbound,
+    LivenessTarget, MessageId, NOTIFICATION_MAX_LENGTH, Ordering, PostFailure, PostFate,
+    ReplyTarget, SlackReplier, SlackTransport, Span, Subject, TransportError, Value, arrival,
+    bound_inbound,
     call::{Call, Failed, Retry},
-    canonical_timestamp, json, push_decoded, record_conversation,
+    canonical_timestamp, json, notification_length, notification_prefix, notification_text,
+    push_decoded, record_conversation,
     removal::already_gone,
 };
 use crate::{
@@ -258,12 +260,21 @@ fn plain_text(holder: &Value) -> Option<String> {
 }
 
 fn shown_question(blocks: &Value, kind: QuestionKind) -> Option<Question> {
-    let [question, extras @ .., buttons] = blocks.as_array()?.as_slice() else {
+    let (buttons, body) = blocks.as_array()?.split_last()?;
+    let mut extras = body.iter().peekable();
+    let mut question = String::new();
+    while let Some(block) = extras.next_if(|block| block["type"] == "section") {
+        if block["text"]["type"] != "plain_text" {
+            return None;
+        }
+        push_decoded(&mut question, block["text"]["text"].as_str()?);
+    }
+    if question.is_empty() {
         return None;
-    };
+    }
     let mut shown = Question {
         kind,
-        question: plain_text(question)?,
+        question,
         choices: buttons["elements"]
             .as_array()?
             .iter()
@@ -302,8 +313,37 @@ fn section(text: &str) -> Value {
     json!({"type":"section", "text":{"type":"plain_text", "text":text, "emoji":false}})
 }
 
+fn notification(kind: QuestionKind, text: &str, answer: Option<&str>) -> String {
+    let selection = answer.map_or_else(String::new, |answer| format!("\n{answer}"));
+    let limit = match kind {
+        QuestionKind::Ask => return format!("{}{selection}", notification_text(text)),
+        QuestionKind::RepeatingWakes => {
+            NOTIFICATION_MAX_LENGTH.saturating_sub(notification_length(&selection))
+        }
+    };
+    let shown = notification_prefix(text, limit);
+    if shown.len() < text.len()
+        && let Some((proposal, consent)) = text.rsplit_once("\n\n")
+    {
+        let tail = format!("\n[Proposal shortened.]\n\n{consent}");
+        if let Some(room) = limit.checked_sub(notification_length(&tail)) {
+            let prefix = notification_prefix(proposal, room);
+            return format!("{prefix}{tail}{selection}");
+        }
+    }
+    format!("{shown}{selection}")
+}
+
 fn blocks(question: &Question) -> Vec<Value> {
-    let mut blocks = vec![section(&question.question)];
+    const SECTION_MAX_CHARS: usize = 3_000;
+    let mut blocks = Vec::new();
+    let mut rest = question.question.as_str();
+    while let Some((limit, _)) = rest.char_indices().nth(SECTION_MAX_CHARS) {
+        let end = rest[..limit].rfind('\n').map_or(limit, |at| at + 1);
+        blocks.push(section(&rest[..end]));
+        rest = &rest[end..];
+    }
+    blocks.push(section(rest));
     if let Some(code) = &question.snippet {
         blocks.push(json!({"type":"rich_text","elements":[
             {"type":"rich_text_preformatted","elements":[{"type":"text","text":code}]}
@@ -360,7 +400,8 @@ impl SlackReplier {
             })
             .collect::<Vec<_>>();
         content.push(json!({"type":"actions","elements":buttons}));
-        let mut body = json!({"channel":channel_id,"text":task.question.text(),"blocks":content,
+        let text = notification(task.question.kind, &task.question.text(), None);
+        let mut body = json!({"channel":channel_id,"text":text,"blocks":content,
             "mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
         if let Some(thread) = &task.conversation.thread {
             body["thread_ts"] = json!(thread);
@@ -542,15 +583,15 @@ impl SlackReplier {
         let label = task.question.choices.get(press.index)?;
         let (choice, instruction) = task.decision(press.index, label)?;
         let answer = format!("Selected: {label}");
+        let question = task.question.text();
         let mut content = blocks(&task.question);
         content.push(section(&answer));
         let edit = json!({
             "channel": press.channel, "ts": press.timestamp, "mrkdwn": false,
-            "text": format!("{}\n{answer}", task.question.text()), "blocks": content,
+            "text": notification(task.question.kind, &question, Some(&answer)), "blocks": content,
         });
         let mut text = format!(
-            "Continue the original task with this decision.\nQuestion: {}\n{answer}",
-            task.question.text()
+            "Continue the original task with this decision.\nQuestion: {question}\n{answer}"
         );
         text.push_str(instruction);
         if !task.request.is_empty() {

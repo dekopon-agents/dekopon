@@ -301,6 +301,147 @@ async fn only_the_first_admission_consumes_the_frozen_news_and_only_a_cut_before
 }
 
 #[tokio::test]
+async fn a_watch_honors_requested_wakes_only_after_the_model_reads_its_owner() {
+    use crate::config::Steering;
+
+    const REQUEST: &str = "Follow acme/widget#42 too and remind me daily to review.";
+    const ASKED: &str = "wake on https://github.com/acme/widget/pull/42 check --asked; wake every 1d review --asked";
+    for (steering, setting) in [
+        (Steering::Boundary, "boundary"),
+        (Steering::Abort, "abort"),
+        (Steering::Queue, "queue"),
+    ] {
+        let mut turns = match steering {
+            Steering::Abort => vec![script_call(ASKED)],
+            Steering::Boundary => vec![script_call(FILED), script_call(ASKED)],
+            Steering::Queue => vec![script_call(FILED), script_call(ASKED), answer("Checked.")],
+        };
+        turns.push(script_call(&format!(
+            "wake on https://github.com/acme/widget/pull/99 denied --asked; {ASKED}"
+        )));
+        turns.push(answer("Set."));
+        let model = InterruptibleModel::at_request(turns, 2);
+        let directory = temporary();
+        let success = || ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]);
+        let mut replies = listings(1, FIXTURE_WAKE_ACTIONS);
+        replies.extend([success(), success(), success()]);
+        if steering == Steering::Queue {
+            replies.extend(listings(1, FIXTURE_WAKE_ACTIONS));
+        }
+        replies.extend([
+            ResponseEnvelope::invocation(
+                record_result(InvocationOutcome::Denied, Some("policy-denied")),
+                vec![],
+                vec![],
+                vec![],
+            ),
+            success(),
+            success(),
+        ]);
+        let (broker, mut observed) = stub_broker(directory.path(), replies).await;
+        let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&model)), (4, 16));
+        room.remembers();
+        room.document["routes"][0]["steering"] = json!(setting);
+        room.document["transports"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "kind":"githubWebhook", "name":"github", "bind":"127.0.0.1:9080", "secretEnv":"PATH"
+            }));
+        room.document["routes"].as_array_mut().unwrap().push(json!({
+            "agent":"reviewer", "transport":"github", "githubEvents":["workflow_run"],
+            "conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget"]},
+            "memory":{"mode":"oneShot"}
+        }));
+        watching(&room);
+        let serving = room.serve().await;
+        model.wait_until_entered().await;
+        let mut post = wakes::slack_message(REQUEST);
+        post.message_id = MessageId::Native("a-line".into());
+        serving.send(post.clone()).await;
+        if steering != Steering::Abort {
+            room.until(|| serving.gate.has_waiting(&post)).await;
+            model.release();
+        }
+        let (expected, trigger): (&[&str], _) = match steering {
+            Steering::Queue => (&["Checked.", "Set."], Trigger::Message),
+            Steering::Boundary | Steering::Abort => (&["Set."], Trigger::Wake),
+        };
+        room.posted_once_and_settled(expected).await;
+        serving.stop().await;
+
+        let command = 2 + usize::from(steering == Steering::Queue);
+        assert_eq!(model.requests(), command + 2);
+        assert_eq!(
+            model.interrupted.load(Ordering::SeqCst),
+            usize::from(steering == Steering::Abort)
+        );
+        assert!(text(&model.prompt(0)).contains("#1 finished"));
+        assert!(!text(&model.prompt(command - 1)).contains(REQUEST));
+        let prompt = model.prompt(command);
+        let (role, words) = prompt.last().unwrap();
+        assert_eq!(role, "user");
+        assert!(words.contains(REQUEST), "{words}");
+        assert_eq!(
+            words.contains("sent while you were working"),
+            steering != Steering::Queue
+        );
+        let refused = text(&model.prompt(if steering == Steering::Abort { 1 } else { 2 }));
+        assert_eq!(
+            refused.matches("Ask in your reply and use --asked").count(),
+            2,
+            "{refused}"
+        );
+        let result = model.prompt(command + 1).pop().unwrap().1;
+        assert!(
+            result.contains("Not authorized: gateway-actions.subscribe. policy-denied"),
+            "{result}"
+        );
+        assert!(
+            result.contains("Following https://github.com/acme/widget/pull/42"),
+            "{result}"
+        );
+        assert!(result.contains("Repeating until cancelled."), "{result}");
+        let mut authorizations = Vec::new();
+        while let Ok(request) = observed.try_recv() {
+            if let BrokerRequest::Invoke {
+                attestation: Some(claim),
+                invocation,
+                ..
+            } = request.request
+            {
+                authorizations.push((
+                    claim.scope.unwrap().trigger,
+                    invocation.input["number"].as_u64(),
+                ));
+            }
+        }
+        assert_eq!(
+            authorizations,
+            [
+                (Trigger::Wake, Some(17)),
+                (Trigger::Wake, Some(42)),
+                (Trigger::Wake, None),
+                (trigger, Some(99)),
+                (trigger, Some(42)),
+                (trigger, None),
+            ]
+        );
+        let rows = wakes::stored_wakes(&room.store);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows.iter().all(|row| row["anchor"]["subject"] == SUBJECT));
+        assert_eq!(rows[0]["kind"]["target"]["number"], 17);
+        assert_eq!(
+            rows[1]["kind"]["target"],
+            json!({"repository":"acme/widget","number":42})
+        );
+        assert_eq!(rows[2]["kind"]["type"], "repeat");
+        assert_eq!(rows[2]["kind"]["everySeconds"], 86400);
+        assert_eq!(rows[2]["note"], "review");
+    }
+}
+
+#[tokio::test]
 async fn a_person_who_wrote_into_a_cut_watch_turn_can_continue_only_with_history() {
     for how in [End::Kill, End::Stop] {
         for history in [true, false] {

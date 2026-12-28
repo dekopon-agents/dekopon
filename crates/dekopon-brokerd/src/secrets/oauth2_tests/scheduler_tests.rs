@@ -1,4 +1,4 @@
-use std::{sync::atomic::AtomicU64, time::Duration};
+use std::{cell::Cell, sync::atomic::AtomicU64, task::Poll, time::Duration};
 
 use super::*;
 use crate::{ShutdownDeadline, refresh_scheduler, secrets::ScheduledCatalog};
@@ -341,6 +341,265 @@ async fn refresh_saved(path: &Path, at: u64) {
         assert!(std::time::Instant::now() < bound, "not saved: {record}");
         tokio::task::yield_now().await;
     }
+}
+
+fn scheduled_seed_entry(path: &Path, seed: &Path, api: &TokenApi) -> MapResolver {
+    let mut entry = resolver(path, &api.endpoint, &["one"]);
+    let mut source = source_value(path, &api.endpoint);
+    source["refresh"] = json!("scheduled");
+    source["seedPath"] = json!(seed);
+    entry.entries.get_mut(&drn("one")).unwrap().source = serde_json::from_value(source).unwrap();
+    entry
+}
+
+fn scheduled_seed(path: &Path, seed: &Path, api: &TokenApi) -> ScheduledCatalog {
+    ScheduledCatalog {
+        resolver: Some(Arc::new(scheduled_seed_entry(path, seed, api))),
+    }
+}
+
+async fn drive_ticks(
+    times: impl Iterator<Item = u64>,
+    catalog: impl Fn(usize) -> ScheduledCatalog,
+    after_tick: impl Fn(usize),
+) -> CaptureLayer {
+    let capture = CaptureLayer::new();
+    let mut ticks = times.enumerate();
+    let current = Cell::new(None);
+    let now = Arc::new(AtomicU64::new(0));
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let scheduler = refresh_scheduler::serve_with_ticks(
+        async {
+            stopped.await.expect("stop");
+            Ok(())
+        },
+        || catalog(current.get().expect("active tick")),
+        ShutdownDeadline::default(),
+        Arc::new({
+            let now = Arc::clone(&now);
+            move || now.load(Ordering::SeqCst)
+        }),
+        |_| {
+            if let Some(index) = current.take() {
+                after_tick(index);
+            }
+            let Some((index, time)) = ticks.next() else {
+                return Poll::Pending;
+            };
+            current.set(Some(index));
+            now.store(time, Ordering::SeqCst);
+            Poll::Ready(())
+        },
+    )
+    .with_subscriber(tracing_subscriber::registry().with(capture.clone()));
+    tokio::pin!(scheduler);
+    let bound = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(futures_util::poll!(&mut scheduler).is_pending());
+        let Some(index) = current.get() else { break };
+        assert!(
+            std::time::Instant::now() < bound,
+            "waiting for tick {index}"
+        );
+        tokio::task::yield_now().await;
+    }
+    stop.send(()).expect("stop receiver");
+    scheduler.await.unwrap();
+    capture
+}
+
+async fn run_ticks(api: &TokenApi, ticks: &[(u64, &ScheduledCatalog, usize)], failures: &[&str]) {
+    let capture = drive_ticks(
+        ticks.iter().map(|tick| tick.0),
+        |index| ticks[index].1.clone(),
+        |index| {
+            let (time, _, expected) = ticks[index];
+            assert_eq!(api.requests().len(), expected, "after tick at {time}");
+        },
+    )
+    .await;
+    assert!(
+        !capture
+            .records()
+            .iter()
+            .any(|record| record.field("outcome") == Some("not-due"))
+    );
+    let errors = capture.events_where(
+        "dekopon_brokerd::refresh_scheduler",
+        &[("event", "broker_credential_scheduled_failed")],
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .map(|event| event.field("error.type").unwrap())
+            .collect::<Vec<_>>(),
+        failures
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_seed_retries_without_traffic_then_waits_until_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("record.json");
+    let seed = dir.path().join("seed");
+    write_seed(&seed, "seed-one");
+    let api = TokenApi::serving(|count| match count {
+        1 => ("503 Service Unavailable", "{}".to_owned()),
+        _ => success(),
+    });
+    let catalog = scheduled_seed(&path, &seed, &api);
+    run_ticks(
+        &api,
+        &[
+            (100, &catalog, 1),
+            (399, &catalog, 1),
+            (400, &catalog, 2),
+            (700, &catalog, 2),
+            (2199, &catalog, 2),
+            (2200, &catalog, 3),
+        ],
+        &["transport"],
+    )
+    .await;
+    let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(record["lastRefresh"], 2200);
+    let requests = api.requests();
+    assert!(
+        requests[..2]
+            .iter()
+            .all(|request| content(request).contains("refresh_token=seed-one"))
+    );
+    assert!(content(&requests[2]).contains(NEW_REFRESH));
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_seed_retries_only_temporary_refusals() {
+    for (status, code, expected) in [
+        ("429 Too Many Requests", None, 2),
+        ("408 Request Timeout", None, 2),
+        ("400 Bad Request", Some("temporarily_unavailable"), 2),
+        ("400 Bad Request", Some("server_error"), 2),
+        ("400 Bad Request", Some("rate_limited"), 2),
+        ("400 Bad Request", Some("rate_limit_exceeded"), 2),
+        ("400 Bad Request", Some("too_many_requests"), 2),
+        ("401 Unauthorized", Some("invalid_client"), 1),
+        ("400 Bad Request", Some("unknown_error"), 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.json");
+        let seed = dir.path().join("seed");
+        write_seed(&seed, "seed-one");
+        let api = TokenApi::serving(move |count| match count {
+            1 => (
+                status,
+                code.map_or_else(String::new, |code| json!({"error":code}).to_string()),
+            ),
+            _ => success(),
+        });
+        let catalog = scheduled_seed(&path, &seed, &api);
+        run_ticks(
+            &api,
+            &[
+                (100, &catalog, 1),
+                (399, &catalog, 1),
+                (400, &catalog, expected),
+                (700, &catalog, expected),
+            ],
+            &["rejected"],
+        )
+        .await;
+        if expected == 2 {
+            let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(record["lastRefresh"], 400);
+        } else {
+            assert!(!path.try_exists().unwrap());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_seed_stays_sealed_until_a_changed_seed_retries_successfully() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("record.json");
+    let seed = dir.path().join("seed");
+    write_seed(&seed, "seed-one");
+    let api = TokenApi::serving(|count| match count {
+        1 | 3 | 4 => ("503 Service Unavailable", "{}".to_owned()),
+        2 => (
+            "400 Bad Request",
+            json!({"error":"invalid_grant"}).to_string(),
+        ),
+        _ => success(),
+    });
+    let catalog = scheduled_seed(&path, &seed, &api);
+    let restart = scheduled_seed(&path, &seed, &api);
+    run_ticks(
+        &api,
+        &[
+            (100, &catalog, 1),
+            (400, &catalog, 2),
+            (700, &catalog, 2),
+            (1000, &restart, 2),
+            (1300, &restart, 2),
+        ],
+        &[
+            "transport",
+            "reauthorization-required",
+            "reauthorization-required",
+        ],
+    )
+    .await;
+    let sealed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(sealed["state"], "sealed");
+    assert_eq!(sealed["cause"], "reauthorization-required");
+
+    write_seed(&seed, "seed-two");
+    run_ticks(
+        &api,
+        &[
+            (1600, &catalog, 3),
+            (1900, &catalog, 4),
+            (2200, &catalog, 5),
+            (2500, &catalog, 5),
+        ],
+        &["transport", "transport"],
+    )
+    .await;
+    let live: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(live["state"], "live");
+    assert_eq!(live["lastRefresh"], 2200);
+    assert!(
+        api.requests()[2..]
+            .iter()
+            .all(|request| content(request).contains("refresh_token=seed-two"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_seed_retry_belongs_to_the_current_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("record.json");
+    let seed = dir.path().join("seed");
+    write_seed(&seed, "seed-one");
+    let old = TokenApi::serving(|_| ("503 Service Unavailable", "{}".to_owned()));
+    let new = TokenApi::serving(|count| match count {
+        1 => ("503 Service Unavailable", "{}".to_owned()),
+        _ => success(),
+    });
+    let first = scheduled_seed(&path, &seed, &old);
+    let replacement = scheduled_seed(&path, &seed, &new);
+    run_ticks(
+        &new,
+        &[
+            (100, &first, 0),
+            (200, &replacement, 1),
+            (400, &replacement, 1),
+            (500, &replacement, 2),
+        ],
+        &["transport", "transport"],
+    )
+    .await;
+    assert_eq!(old.requests().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

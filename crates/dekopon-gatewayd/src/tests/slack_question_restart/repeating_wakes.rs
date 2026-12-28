@@ -126,6 +126,39 @@ async fn press(path: &Path, routes: &RoutingTable, posted: Value, index: usize) 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn repeat_reminder_notifications_keep_consent_when_emoji_fill_the_budget() {
+    let routes = routes().await;
+    for note in [
+        "Review the checks.".to_owned(),
+        format!("{}\n\n{}", "🔎".repeat(44), "&".repeat(10)),
+        "🔎".repeat(50),
+    ] {
+        let directory = temporary();
+        let offer = turn(
+            directory.path(),
+            &routes,
+            "alice",
+            inbound(Chat::Group, "Review the work"),
+            &format!("wake every 1d '{note}'"),
+        )
+        .await;
+        let [post] = offer.posts.as_slice() else {
+            panic!("expected one reminder offer")
+        };
+        let question = post["blocks"][0]["text"]["text"].as_str().unwrap();
+        assert!(question.starts_with(&format!(
+            "Remind you here every day until cancelled?\n{note}"
+        )));
+        let message = as_slack_returns(post.clone());
+        let mut restarted = gateway(vec![press_frame("U1", &message, 1)]).await;
+        let press = next_press(&mut restarted).await;
+        let resolution = resolve(&restarted.driver(), press, &routes).unwrap();
+        assert_eq!(resolution.edit["blocks"][0], post["blocks"][0]);
+        assert_repeat_notifications(post, &resolution.edit, question);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_chat() {
     let routes = routes().await;
     for (index, label) in ["Yes", "Just this once", "Not for 30 days", "Never"]
@@ -273,11 +306,12 @@ async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_c
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ordinary_question_with_the_same_buttons_never_changes_repeat_settings() {
     let routes = routes().await;
+    let prefix = "🔎".repeat(50);
     let (_, shown) = asked(
         Chat::Direct,
         Question {
             kind: dekopon_shell::QuestionKind::Ask,
-            question: "Keep checking?".into(),
+            question: format!("{prefix}\n\nKeep checking?"),
             choices: ["Yes", "Just this once", "Not for 30 days", "Never"]
                 .map(str::to_owned)
                 .into(),
@@ -286,6 +320,7 @@ async fn an_ordinary_question_with_the_same_buttons_never_changes_repeat_setting
         },
     )
     .await;
+    assert_eq!(shown["text"], prefix);
     let directory = temporary();
     let message = press(directory.path(), &routes, shown, 0).await;
     let offer = turn(directory.path(), &routes, "alice", message, REPEAT).await;

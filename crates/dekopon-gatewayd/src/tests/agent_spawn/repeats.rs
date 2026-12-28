@@ -12,13 +12,13 @@ const PR: &str = "wake on https://github.com/acme/widget/pull/42 review --asked"
 const REQUEST: &str = "Remind me daily to review and follow acme/widget#42.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Chat {
+pub(super) enum Chat {
     Direct,
     Mapped,
     Queued,
 }
 
-async fn slack_routes(root: &Path, chat: Chat) -> Arc<RoutingTable> {
+pub(super) async fn slack_routes(root: &Path, chat: Chat) -> Arc<RoutingTable> {
     let mut doc = document(root);
     let mut model = doc["models"][0].clone();
     model["name"] = json!("second-model");
@@ -44,7 +44,7 @@ async fn slack_routes(root: &Path, chat: Chat) -> Arc<RoutingTable> {
     Arc::new(RoutingTable::bind(&resolved(root, &doc).await, &catalog).unwrap())
 }
 
-fn post(chat: Chat, user: usize, id: &str, text: &str) -> InboundMessage {
+pub(super) fn post(chat: Chat, user: usize, id: &str, text: &str) -> InboundMessage {
     let mut post = speaker(user, text);
     post.transport = "dev".into();
     post.message_id = MessageId::Native(id.into());
@@ -162,7 +162,7 @@ async fn only_the_openers_request_read_in_the_question_turn_allows_requested_rep
                 started(2);
                 script_call("wake every 1d child --asked")
             })
-            .then(|_| script_call("dekopon agent message 0 'which release?'"))
+            .then(|_| script_call("dekopon agent message parent 'which release?'"))
             .then(move |_| {
                 finished(7);
                 answer("Notes.")
@@ -172,7 +172,7 @@ async fn only_the_openers_request_read_in_the_question_turn_allows_requested_rep
         room.serving
             .finish(&[
                 ("POST", "/v1/subagents/local-qwen"),
-                ("POST", "/v1/arrivals/message/0"),
+                ("POST", "/v1/arrivals/message/parent"),
             ])
             .await;
         assert!(reviewer.last(1).contains(REFUSAL), "{}", reviewer.last(1));
@@ -197,10 +197,20 @@ async fn only_the_openers_request_read_in_the_question_turn_allows_requested_rep
         if chat == Chat::Mapped {
             assert!(read.contains("handle p1"), "{read}");
         }
-        let result = writer.last(6);
+        let prompt = writer.prompt(6);
+        let [_, (call, _), (role, result)] = prompt
+            .array_windows::<3>()
+            .find(|[(role, text), ..]| role == "user" && text == &read)
+            .unwrap_or_else(|| panic!("{chat:?}: missing exchange after {read}"));
+        assert_eq!(call, "assistant");
+        assert_eq!(role, "tool");
         assert!(result.ends_with("[exit code: 0]"), "{chat:?}: {result}");
         if chat != Chat::Queued {
-            assert_eq!(result.matches(REFUSAL).count(), 2, "{result}");
+            let (suggestion, waited) = result
+                .split_once("\n[2]\n")
+                .unwrap_or_else(|| panic!("{chat:?}: missing background job in {result}"));
+            assert_eq!(suggestion.matches(REFUSAL).count(), 1, "{result}");
+            assert_eq!(waited.matches(REFUSAL).count(), 1, "{result}");
         }
         assert!(question_posts(&http).is_empty());
         assert_stored(&store, chat, command);

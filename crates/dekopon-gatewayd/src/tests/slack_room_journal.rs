@@ -5207,7 +5207,7 @@ fn edit_call(base: Option<u64>) -> AssistantTurn {
     })
 }
 
-fn said(user: &str, id: &str, root: &str, text: &str) -> InboundMessage {
+pub(super) fn said(user: &str, id: &str, root: &str, text: &str) -> InboundMessage {
     let mut inbound = room_message(user, id, root, text);
     inbound.assets.clear();
     inbound
@@ -6746,13 +6746,13 @@ async fn one_speakers_waiting_group_posts_start_one_turn_as_separate_messages() 
     }
 }
 
-const SHARED_ROOMS: [(ConversationKind, MemoryLevel); 3] = [
+pub(super) const SHARED_ROOMS: [(ConversationKind, MemoryLevel); 3] = [
     (ConversationKind::GroupDirectMessage, MemoryLevel::Channel),
     (ConversationKind::GroupDirectMessage, MemoryLevel::Thread),
     (ConversationKind::Thread, MemoryLevel::Thread),
 ];
 
-fn shared_room<const N: usize>(
+pub(super) fn shared_room<const N: usize>(
     (kind, level): (ConversationKind, MemoryLevel),
     mut posts: [InboundMessage; N],
 ) -> (crate::routes::BoundRoute, [InboundMessage; N]) {
@@ -6922,7 +6922,7 @@ async fn a_question_that_opens_a_room_turn_recalls_the_room_and_is_recorded_in_i
         asked.await.unwrap();
         run(later).await;
 
-        let shown = "[message from your subagent in job 1; answer with `dekopon agent message 1.1 \"...\"`]\nwhich release?";
+        let shown = "[message from your subagent s1; answer with `dekopon agent message s1 \"...\"`]\nwhich release?";
         let recalled = joined(&models.prompt(1));
         assert!(recalled.contains("r-7313"), "{case}: {recalled}");
         assert!(recalled.contains(shown), "{case}: {recalled}");

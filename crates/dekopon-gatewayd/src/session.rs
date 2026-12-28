@@ -56,7 +56,7 @@ use crate::{
     },
     gateway::{
         quiet::Activity,
-        stop::{StoppedChildren, request_name},
+        stop::{StoppedChildren, names_requests, request_name},
     },
     jobs::{JobContext, JobFile, TurnQuestions},
     journal::{self, Journal},
@@ -1454,8 +1454,7 @@ impl SessionGate {
             record_admission(&message, MessageOutcome::Busy.label(), 0, Some("saturated"));
             return Admit::Saturated(message, receipts);
         };
-        if message.transport_kind == ChatTransportKind::Slack
-            && message.conversation.kind == ConversationKind::DirectMessage
+        if names_requests(message.transport_kind, message.conversation.kind)
             && message.request_name.is_none()
         {
             message.request_name = Some(request_name(&message));
@@ -2641,6 +2640,17 @@ impl PendingNotice {
         }
     }
 
+    fn is_delivery(&self) -> bool {
+        match self.notice {
+            PreviousTurn::Refused { .. }
+            | PreviousTurn::Unconfirmed { .. }
+            | PreviousTurn::UndeliveredFiles(_) => true,
+            PreviousTurn::TimedOut
+            | PreviousTurn::Stopped { .. }
+            | PreviousTurn::StoppedPartway { .. } => false,
+        }
+    }
+
     // The conversation's key outlives a change of speaker or grants, so the question's words go only
     // to a turn that shares the history they were asked in.
     fn told_to(&self, access: &AssetAccess) -> PreviousTurn {
@@ -3743,6 +3753,8 @@ impl Endings {
 }
 
 struct SessionSteers {
+    calls: CallBudget,
+    helper_turn: Option<dekopon_process::SubagentTurn>,
     spools: Arc<crate::spools::Live>,
     tracking: Tracking,
     opening: Option<String>,
@@ -3815,7 +3827,10 @@ impl ArrivalSource for SessionSteers {
             },
         };
         // A cancellation can follow seal_or_take before the next model request calls take.
-        self.previews.lock().sent();
+        let sent = self.previews.lock().sent();
+        if !sent.is_empty() {
+            self.turn.write(running::Line::PreviewsSent(sent));
+        }
         steers
     }
 
@@ -3923,7 +3938,7 @@ impl SessionSteers {
                     let receipt = message.message_id.receipt();
                     shown.push(Shown::new(message.text).with_receipt(receipt));
                 }
-                participants::Authorized::Notice(notice, deliveries) => {
+                participants::Authorized::Notice(mut notice, deliveries) => {
                     if let MessageId::Job { id, .. } = &notice.message_id {
                         self.jobs.report_taken(*id);
                         let ended = deliveries.into_iter().map(|ticket| JoinedEnding {
@@ -3938,6 +3953,19 @@ impl SessionSteers {
                     shown.push(if let MessageId::Job { receipt, .. } = &notice.message_id {
                         if let Some(receipt) = receipt {
                             self.spools.notice(&receipt.result.output.receipt);
+                            if !receipt.result.subagents.is_empty() {
+                                notice
+                                    .text
+                                    .truncate(notice.text.floor_char_boundary(receipt.metadata));
+                                crate::jobs::fit_notice_for(
+                                    &mut notice.text,
+                                    &receipt.result,
+                                    self.helper_turn,
+                                    self.calls
+                                        .is_spent()
+                                        .then_some(dekopon_process::SubagentLimit::Calls),
+                                );
+                            }
                         }
                         Shown::expecting_reply(notice.text)
                     } else {
@@ -5015,10 +5043,12 @@ async fn session_turn(
         )) => (None, answer),
     };
     // A running gateway holds the same files in the store and in the last record, so only one is told.
-    let delivery_notice = runner
+    let previous_files = runner
         .assets
         .take_undelivered_files(&asset_access)
-        .or(recalled_files)
+        .or(recalled_files);
+    let delivery_notice = previous_files
+        .clone()
         .and_then(|files| companion(Opening::Previous(PreviousTurn::UndeliveredFiles(files))));
     let mut previous_stops: Vec<_> = {
         let mut pending = runner.pending_notices.lock();
@@ -5031,10 +5061,13 @@ async fn session_turn(
         previous_stops
             .extend(recalled_notice.map(|notice| (key.clone(), PendingNotice::of(notice))));
     }
+    let render_notice =
+        |notice: &PendingNotice| companion(Opening::Previous(notice.told_to(&asset_access)));
+    let join = |notices, notice| format!("{notices}\n{notice}");
     let stop_notice = previous_stops
         .iter()
-        .filter_map(|(_, notice)| companion(Opening::Previous(notice.told_to(&asset_access))))
-        .reduce(|notices, notice| format!("{notices}\n{notice}"));
+        .filter_map(|(_, notice)| render_notice(notice))
+        .reduce(join);
     // A turn stopped before its first request leaves the stopped jobs for the next one to tell.
     let mut stopped_jobs = (!cancellation.signal().is_cancelled())
         .then(|| {
@@ -5074,38 +5107,80 @@ async fn session_turn(
     let inbound = job.map_or(inbound, |job| {
         &inbound[..inbound.floor_char_boundary(job.metadata)]
     });
-    let text = PromptFrame {
-        inventory: Some(&inventory),
-        participant: participant.as_ref(),
-        delivery: delivery_notice.as_deref(),
-        stop: stop_notice.as_deref(),
-    }
-    .inventory(
-        inbound,
-        &registered,
-        native_inputs,
-        text_reader,
-        if is_follow {
-            InventoryPath::Follow
-        } else {
-            InventoryPath::Turn
-        },
+    let render_request = |inventory, delivery: Option<&str>, stop: Option<&str>| {
+        let text = PromptFrame {
+            inventory,
+            participant: participant.as_ref(),
+            delivery,
+            stop,
+        }
+        .inventory(
+            inbound,
+            &registered,
+            native_inputs,
+            text_reader,
+            if is_follow {
+                InventoryPath::Follow
+            } else {
+                InventoryPath::Turn
+            },
+        );
+        participants::with_handle(text, asker_handle)
+    };
+    let mut text = render_request(
+        Some(&inventory),
+        delivery_notice.as_deref(),
+        stop_notice.as_deref(),
     );
-    let mut text = participants::with_handle(text, asker_handle);
+    let as_sent = (!shared_room || registered.inventory.is_empty())
+        && journaled
+        && room_message
+            .as_ref()
+            .is_none_or(|(_, authored)| message.text == *authored);
+    let defer_on_refusal = |notice: &PendingNotice| !shared_room || notice.is_delivery();
+    let mut refused_request = if as_sent
+        && (delivery_notice.is_some()
+            || previous_stops
+                .iter()
+                .any(|(_, notice)| defer_on_refusal(notice)))
+    {
+        let stop = previous_stops
+            .iter()
+            .filter(|(_, notice)| !defer_on_refusal(notice))
+            .filter_map(|(_, notice)| render_notice(notice))
+            .reduce(join);
+        Some(render_request(None, None, stop.as_deref()))
+    } else {
+        None
+    };
     // The file list and speaker can cut more of the output than the notice did; a room replays that cut.
     let shown_notice = job.map(|job| {
-        let metadata = crate::jobs::fit_notice(&mut text, &job.result.output);
+        let metadata = crate::jobs::fit_notice(&mut text, &job.result);
+        if let Some(clean) = &mut refused_request {
+            crate::jobs::push_window(
+                clean,
+                &text[metadata..],
+                crate::transport::MAX_INBOUND_TEXT_BYTES,
+            );
+        }
         let mut shown = inbound.to_owned();
         let limit = crate::transport::MAX_INBOUND_TEXT_BYTES
             - attribution_header(participant.as_ref()).len();
         crate::jobs::push_window(&mut shown, &text[metadata..], limit);
         shown
     });
+    let mut request_end = text.len();
     text.push_str(facts);
     // Ahead of the person's words they would push the end of a long message past the inbound cut.
     if !job_notices.is_empty() {
         text.push_str("\n\n");
         text.push_str(&job_notices.join("\n"));
+        if as_sent && !shared_room {
+            refused_request
+                .get_or_insert_with(|| text[..request_end].to_owned())
+                .push_str(facts);
+            request_end = text.len();
+        }
     }
     if let Some(time) = companion(Opening::Time(time_reference)) {
         text.push_str("\n\n");
@@ -5160,34 +5235,34 @@ async fn session_turn(
         text.push_str("\n\n");
         text.push_str(&notice);
     }
-    let as_sent = (!shared_room || registered.inventory.is_empty())
-        && journaled
-        && room_message
-            .as_ref()
-            .is_none_or(|(_, authored)| message.text == *authored);
     let (participant_drain, participant_requests) = participants::channel(
         mapped_participants && message.trigger_instructions.is_none(),
         &cancellation,
     );
-    let frame = |text: String| {
-        let text = match &delivery_notice {
-            Some(note) => bound_inbound(&format!("{note}\n{text}")),
-            None => text,
-        };
-        participants::with_handle(attributed_prompt(participant.as_ref(), &text), asker_handle)
-    };
-    let recorded = (!as_sent).then(|| {
+    let record_request = |registered: &asset::Registered, delivery: Option<&str>| {
         let recorded = bound_inbound(&format!(
             "{}{}",
             message.text,
-            asset::arrival_markers(&registered)
+            asset::arrival_markers(registered)
         ));
         if is_follow {
-            attributed_prompt(participant.as_ref(), &recorded)
-        } else {
-            frame(recorded)
+            return attributed_prompt(participant.as_ref(), &recorded);
         }
-    });
+        let text = match delivery {
+            Some(note) => bound_inbound(&format!("{note}\n{recorded}")),
+            None => recorded,
+        };
+        participants::with_handle(attributed_prompt(participant.as_ref(), &text), asker_handle)
+    };
+    let recorded = (!as_sent).then(|| record_request(&registered, delivery_notice.as_deref()));
+    let refused_request = if let Some(mut clean) = refused_request {
+        clean.push_str(&text[request_end..]);
+        Some(message.tracking.time_line(clean))
+    } else if !as_sent && !shared_room && delivery_notice.is_some() {
+        Some(record_request(&registered, None))
+    } else {
+        None
+    };
     let mut assets = SessionAssets::new(
         Arc::clone(&runner.assets),
         asset_access.clone(),
@@ -5566,6 +5641,8 @@ async fn session_turn(
         })
         .map(Arc::new);
     let steers = Arc::new(SessionSteers {
+        calls: calls.clone(),
+        helper_turn: turn_calls.as_ref().map(|calls| calls.notes.lock().turn),
         listening,
         turn: Arc::clone(&turn),
         runtime: tokio::runtime::Handle::current(),
@@ -6451,14 +6528,30 @@ async fn session_turn(
     };
 
     let finished = !cancelled && outcome.is_ok();
+    let untold = refused_request.filter(|_| refused.is_some());
+    let refused_room_request = untold.as_ref().filter(|_| shared_room).cloned();
     let commit_turn = |deferred: &mut Deferred,
                        captured: Option<dekopon_agent::prompt::CapturedTurn>,
                        answer: Option<&str>| {
         if let Some(window) = window
             && (!cancelled || shared_room || kept_stop)
-            && let Some(captured) = captured
+            && let Some(mut captured) = captured
             && let Some(lease) = conversation_lease
         {
+            if !shared_room && let Some(clean) = &untold {
+                use dekopon_agent::memory::{Item, Kept};
+                if let Some(Item::User(request) | Item::Steer(request)) = captured
+                    .original
+                    .iter_mut()
+                    .filter(|item| matches!(item, Item::User(_) | Item::Steer(_)))
+                    .nth(preceding)
+                {
+                    *request = Kept::new(
+                        clean,
+                        capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
+                    );
+                }
+            }
             let commit = commit.unwrap_or_else(|| {
                 if runner.journal.is_some() {
                     Commit::Journal { prior: Vec::new() }
@@ -6486,8 +6579,12 @@ async fn session_turn(
                 .commit(window, commit, &cache_key, Instant::now())
                 && runner.journal.is_some()
             {
-                let mut captured = captured;
-                let source = room_record.map(|(source, opening)| {
+                let source = room_record.map(|(source, mut opening)| {
+                    if let Some(clean) = untold
+                        && let Some(Some((_, prompt))) = opening.last_mut()
+                    {
+                        *prompt = clean;
+                    }
                     let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
                     previews.retain_authored(
                         &mut captured,
@@ -6614,7 +6711,7 @@ async fn session_turn(
         )
         .await;
         let file = Arc::clone(&turn);
-        running::in_file(move || file.over(true, None)).await;
+        running::in_file(move || file.over(true, None, None)).await;
         commit_turn(&mut deferred, captured, None);
         return Ended {
             deferred,
@@ -6741,6 +6838,9 @@ async fn session_turn(
                 }
             } else {
                 // No model saw the notices this turn took, so the next turn still needs them.
+                if let Some(files) = previous_files {
+                    runner.assets.keep_undelivered_files(&steers.access, files);
+                }
                 for (key, notice) in previous_stops {
                     runner.pending_notices.lock().entry(key).or_insert(notice);
                 }
@@ -6953,7 +7053,7 @@ async fn session_turn(
             for job in missed {
                 job.mark_failure_posted();
             }
-            file.over(delivered, said);
+            file.over(delivered, said, refused_room_request);
         })
         .await;
     }
@@ -7037,16 +7137,20 @@ async fn session_turn(
     // The turn's record saves the files this leaves undelivered.
     attachments.finish(match (&outcome, delivery) {
         (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
-        (Ok(_), Delivery::MissingAttachments(failed))
-        | (
+        (Ok(_), Delivery::MissingAttachments(failed)) => AssetDeliveryDisposition::Partial {
+            failed,
+            unconfirmed: None,
+        },
+        (
             Ok(_),
             Delivery::Undelivered {
+                answer,
                 files: UnsentFiles::Only(failed),
                 ..
             },
         ) => AssetDeliveryDisposition::Partial {
+            unconfirmed: UnsentFiles::unconfirmed_index(answer.fate, &failed),
             failed,
-            unconfirmed: None,
         },
         (
             Ok(_),

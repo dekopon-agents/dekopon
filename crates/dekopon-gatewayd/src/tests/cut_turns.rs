@@ -447,6 +447,121 @@ async fn a_cut_followed_line_goes_on_in_its_shared_history_and_no_line_is_posted
     }
 }
 
+const MARKER: &str = "[gateway: Slack supplied a link preview]";
+const TITLE: &str = "PRIVATE-TITLE";
+
+fn add_preview(post: &mut Value) {
+    post["attachments"] = json!([{"is_msg_unfurl": true, "is_share": true,
+        "author_id": "UORIGINAL", "channel_id": "CORIGINAL", "ts": "1700000000.000100",
+        "text": TITLE}]);
+}
+
+#[tokio::test]
+async fn only_a_late_preview_taken_by_the_model_marks_its_post_after_a_cut() {
+    enum Finish {
+        Staged,
+        Sent,
+        Answered,
+    }
+
+    for finish in [Finish::Staged, Finish::Sent, Finish::Answered] {
+        let (cut, sent) = match finish {
+            Finish::Staged => (true, false),
+            Finish::Sent => (true, true),
+            Finish::Answered => (false, true),
+        };
+        let mut world = World::new().await;
+        world.config["routes"][0]["steering"] = json!("boundary");
+        let first = world.begin(End::Kill).await;
+        let root = world.followed(ROOM).await;
+        world.see(|chats| {
+            chats.scripted.push_back(script_call(STEP));
+            chats.parked.insert(("model", ""));
+        });
+        let request = |text| said(ROOM, Some(&root), COLLEAGUE, text);
+        world.say(&request("<@U0BOTBOT> check the build"));
+        world
+            .until("the model sees the result", |w| w.asked().len() == 3)
+            .await;
+        let mut post = request("<@U0BOTBOT> review the link");
+        world.say(&post);
+        world.acknowledged(&post).await;
+        add_preview(&mut post);
+        let late = json!({"type": "message", "subtype": "message_changed", "channel": ROOM,
+            "ts": ago(0), "message": post});
+        world.deliver(&late);
+        world.acknowledged(&late).await;
+        world.settled().await;
+        assert!(!world.shown().contains(TITLE));
+        world.see(|chats| {
+            chats.parked.clear();
+            if cut {
+                chats.scripted.push_back(script_call(CUT));
+            }
+        });
+        if cut {
+            world.asleep(4).await;
+        } else {
+            world.answers(2).await;
+            world.turn_closed().await;
+        }
+        in_order(
+            &world.shown(),
+            &[
+                "first-step-42",
+                "review the link",
+                "link preview to Slack post",
+                TITLE,
+            ],
+        );
+        first.end().await;
+        if !sent {
+            // seal_or_take records the steer before the next request, with no external wait between them.
+            let written = world.written();
+            let staged = written
+                .lines()
+                .find(|line| {
+                    let row: Value = serde_json::from_str(line).unwrap();
+                    row["item"]["steer"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(TITLE))
+                })
+                .unwrap();
+            let (before, _) = written.split_once(staged).unwrap();
+            fs::write(&world.running()[0], format!("{before}{staged}\n")).unwrap();
+        }
+        let check = |replay: String| {
+            in_order(
+                &replay,
+                &["check the build", "first-step-42", "review the link"],
+            );
+            assert_eq!(
+                replay.matches(MARKER).count(),
+                usize::from(sent),
+                "{replay}"
+            );
+            if sent {
+                in_order(&replay, &["first-step-42", MARKER, "review the link"]);
+            }
+            assert!(
+                !replay.contains(TITLE) && !replay.contains("quoted Slack forward"),
+                "{replay}"
+            );
+        };
+        let second = world.start().await;
+        if cut {
+            world.answers(3).await;
+            in_order(&world.shown(), &["first-step-42", NOTE, GO_ON]);
+            check(world.shown());
+        }
+        let posts = world.posted().len();
+        world.say(&said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> and now"));
+        world.answers(posts + 1).await;
+        check(world.shown());
+        second.stop().await;
+    }
+}
+
 impl World {
     // The turn that went on is in the history that everyone in the chat shares.
     async fn next_speaker_reads(&self, channel: &str, root: &str, request: &str) {
@@ -539,7 +654,10 @@ async fn a_follow_the_cut_turn_asked_for_holds() {
                 .scripted
                 .extend([script_call("follow stay"), script_call(CUT)]);
         });
-        let request = said(channel, None, ASKER, "<@U0BOTBOT> watch this release");
+        let mut request = said(channel, None, ASKER, "<@U0BOTBOT> watch this release");
+        if channel == PRIVATE {
+            add_preview(&mut request);
+        }
         world.say(&request);
         world
             .until("the second script runs", |world| {
@@ -548,6 +666,16 @@ async fn a_follow_the_cut_turn_asked_for_holds() {
             .await;
         world.settled().await;
         first.end().await;
+        if channel == PRIVATE {
+            assert!(world.shown().contains(TITLE));
+            let previews: Vec<_> = world
+                .written()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|row| row.get("previewsSent").is_some())
+                .collect();
+            assert_eq!(previews, [json!({"previewsSent": [ts(&request)]})]);
+        }
         let second = world.start().await;
         world.answers(2).await;
         second.stop().await;
@@ -563,6 +691,11 @@ async fn a_follow_the_cut_turn_asked_for_holds() {
             &world.shown(),
             &["watch this release", NOTE, "answer 3", "it is out now"],
         );
+        if channel == PRIVATE {
+            let shown = world.shown();
+            assert_eq!(shown.matches(MARKER).count(), 1, "{shown}");
+            assert!(!shown.contains(TITLE), "{shown}");
+        }
         third.stop().await;
     }
 }
@@ -950,7 +1083,7 @@ async fn cut_job_report(channel: &str, how: End) -> World {
     let root = world.followed(channel).await;
     world.see(|chats| {
         chats.scripted.extend([
-            script_call("sleep 1 && echo built-$((20 + 3)) &"),
+            script_call("build && echo built-$((20 + 3)) &"),
             answer("started"),
         ])
     });
@@ -961,6 +1094,19 @@ async fn cut_job_report(channel: &str, how: End) -> World {
         ASKER,
         "<@U0BOTBOT> build the release",
     ));
+    world
+        .until(
+            "the starting turn closed with the build still running",
+            |world| {
+                world.see(|chats| chats.build_stdout.is_some() && chats.posts.len() == 2)
+                    && matches!(&world.running()[..], [job] if job.ends_with("job-1.jsonl"))
+            },
+        )
+        .await;
+    assert_eq!(world.posted()[1], "started");
+    assert_eq!(world.asked().len(), 3);
+    // The shell waits for EOF on the broker's stdout before it runs echo.
+    drop(world.see(|chats| chats.build_stdout.take().unwrap()));
     world.asleep(5).await;
     assert!(world.shown().contains("built-23"), "{}", world.shown());
     first.end().await;

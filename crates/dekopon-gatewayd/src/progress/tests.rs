@@ -2313,34 +2313,299 @@ async fn a_refused_finalize_deletes_the_surface_but_one_that_missed_its_deadline
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_discord_final_edit_past_the_progress_deadline_leaves_the_answer_unconfirmed() {
-    let (recorder, driver) = test_driver(Offers::default(), Duration::from_secs(3));
+fn telegram_target() -> LivenessTarget {
+    LivenessTarget::Telegram {
+        chat_id: 42,
+        message_thread_id: None,
+        message_id: 7,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TelegramEdit {
+    Disconnect,
+    Withhold,
+    UnconfirmedWithDelay,
+    Reply(u16, &'static str),
+}
+
+async fn telegram_turn(
+    edit: TelegramEdit,
+    settings: Arc<ResolvedLiveness>,
+    terminal: Terminal,
+) -> (super::Delivery, Vec<Call>) {
+    use crate::transport::ChatTransport as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let stream = settings.settings.stream;
+    let driver = crate::tests::telegram(&base).driver();
     let mut input = inputs(
-        driver,
+        Arc::clone(&driver),
         ProgressDetail::Plain,
-        liveness(false),
+        settings,
         SessionCancellation::new(),
         None,
     );
-    input.target = Some(LivenessTarget::Discord {
-        channel_id: "100".into(),
-        message_id: "200".into(),
-        conversation_id: "100".into(),
-    });
+    input.target = Some(telegram_target());
+    input.reply = ReplyTarget::Telegram {
+        chat_id: 42,
+        reply_to: Some(7),
+        message_thread_id: None,
+    };
     let (mut policy, sink) = ProgressPolicy::start(input);
     sink.emit(started());
-    sink.emit(answered_with_tool(1));
-    settle().await;
-    recorder.stall_finalize.store(1, Ordering::Relaxed);
-    let delivery = policy
-        .terminal(Terminal::Answered(OutboundReply::text("the answer")))
+    sink.emit(if stream {
+        let text = recorded_delta();
+        ProgressEvent::TextDelta {
+            turn: 1,
+            cumulative_chars: text.as_str().chars().count(),
+            text,
+        }
+    } else {
+        answered_with_tool(1)
+    });
+
+    let posted = tokio::sync::Notify::new();
+    let mut writes = Vec::new();
+    let serve = async {
+        let mut withheld = None;
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (path, _, body) = crate::tests::read_http_request_parts(&mut socket)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let text = || body["text"].as_str().unwrap().to_owned();
+            let (status, response) = match path.rsplit('/').next().unwrap() {
+                "sendMessage" => {
+                    if writes.is_empty() {
+                        writes.push(Call::Post(text()));
+                        posted.notify_one();
+                    } else {
+                        writes.push(Call::Reply(text()));
+                    }
+                    (
+                        200,
+                        r#"{"ok":true,"result":{"message_id":9,"chat":{"id":42}}}"#,
+                    )
+                }
+                "editMessageText" => {
+                    assert_eq!(body["message_id"], 9);
+                    writes.push(Call::Edit(text()));
+                    match edit {
+                        TelegramEdit::Disconnect => continue,
+                        TelegramEdit::Withhold => {
+                            assert!(withheld.replace(socket).is_none());
+                            tokio::time::pause();
+                            tokio::time::advance(CALL_DEADLINE).await;
+                            tokio::time::resume();
+                            continue;
+                        }
+                        TelegramEdit::UnconfirmedWithDelay => (
+                            503,
+                            r#"{"ok":false,"error_code":503,"parameters":{"retry_after":2}}"#,
+                        ),
+                        TelegramEdit::Reply(status, body) => (status, body),
+                    }
+                }
+                "deleteMessage" => {
+                    writes.push(Call::Delete);
+                    (200, r#"{"ok":true,"result":true}"#)
+                }
+                "sendChatAction" | "setMessageReaction" => (200, r#"{"ok":true,"result":true}"#),
+                _ => panic!("unexpected Telegram request"),
+            };
+            socket
+                .write_all(
+                    format!("HTTP/1.1 {status} Test\r\nConnection: close\r\n\r\n{response}")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let finish = async {
+        posted.notified().await;
+        let delivery = policy.terminal(terminal).await;
+        if let TelegramEdit::UnconfirmedWithDelay = edit {
+            let typing = driver.typing().unwrap();
+            crate::tests::step_clock(Duration::from_secs(1)).await;
+            let skipped = typing.renew(&telegram_target()).await.unwrap_err();
+            assert_eq!(skipped.fate(), crate::transport::PostFate::Refused);
+            crate::tests::step_clock(Duration::from_secs(1)).await;
+            typing.renew(&telegram_target()).await.unwrap();
+        }
+        delivery
+    };
+    let delivery = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = finish => result,
+            () = serve => unreachable!(),
+        }
+    })
+    .await
+    .expect("Telegram turn ends");
+    let expected = if stream {
+        recorded_delta().as_str().to_owned()
+    } else {
+        "Working on it…".into()
+    };
+    assert_eq!(writes.remove(0), Call::Post(expected));
+    (delivery, writes)
+}
+
+#[tokio::test]
+async fn an_uncertain_telegram_final_edit_leaves_the_message_and_never_reposts_the_answer() {
+    use TelegramEdit::{Disconnect, Reply, Withhold};
+    for (edit, stream, causes) in [
+        (Disconnect, false, &["request"][..]),
+        (Withhold, true, &["deadline", "request"]),
+        (Reply(200, "{"), true, &["malformed-response"]),
+        (Reply(200, "{}"), false, &["response"]),
+        (TelegramEdit::UnconfirmedWithDelay, false, &["service"]),
+        (
+            Reply(503, r#"{"ok":false,"error_code":503}"#),
+            false,
+            &["service"],
+        ),
+    ] {
+        let (delivery, writes) = telegram_turn(
+            edit,
+            liveness(stream),
+            Terminal::Answered(OutboundReply::text("finished")),
+        )
         .await;
-    assert_eq!(delivery.failure(), Some("deadline"));
+        assert_eq!(
+            writes,
+            [
+                Call::Edit("finished".into()),
+                Call::Reply("I may not have delivered my answer.".into()),
+            ]
+        );
+        assert!(
+            matches!(
+                delivery,
+                super::Delivery::Undelivered {
+                    confirmed: 0,
+                    cause,
+                    answer: super::UndeliveredAnswer {
+                        fate: crate::transport::PostFate::Unconfirmed,
+                        ..
+                    },
+                    ..
+                } if causes.contains(&cause)
+            ),
+            "{edit:?}: {delivery:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn telegram_replies_normally_when_an_edit_is_refused_or_cannot_fit() {
+    use TelegramEdit::Reply;
+    for refusal in [
+        Reply(400, "bad request"),
+        Reply(
+            200,
+            r#"{"ok":false,"description":"message to edit not found"}"#,
+        ),
+    ] {
+        let (delivery, writes) = telegram_turn(
+            refusal,
+            liveness(false),
+            Terminal::Answered(OutboundReply::text("finished")),
+        )
+        .await;
+        assert_eq!(delivery, super::Delivery::Delivered);
+        assert_eq!(
+            writes,
+            [
+                Call::Edit("finished".into()),
+                Call::Delete,
+                Call::Reply("finished".into()),
+            ]
+        );
+    }
+    let long = "x".repeat(4096);
+    let (delivery, writes) = telegram_turn(
+        TelegramEdit::Disconnect,
+        liveness(true),
+        Terminal::Answered(OutboundReply::text(format!("{long}y"))),
+    )
+    .await;
+    assert_eq!(delivery, super::Delivery::Delivered);
     assert_eq!(
-        &recorder.writes()[1..],
-        &[Call::Reply("I may not have delivered my answer.".into())]
+        writes,
+        [Call::Delete, Call::Reply(long), Call::Reply("y".into())]
     );
+}
+
+#[tokio::test]
+async fn telegram_treats_an_unchanged_final_edit_as_delivered() {
+    let unchanged = TelegramEdit::Reply(
+        400,
+        r#"{"ok":false,"description":"Bad Request: message is not modified"}"#,
+    );
+    let (delivery, writes) = telegram_turn(
+        unchanged,
+        liveness(true),
+        Terminal::Answered(OutboundReply::text("finished")),
+    )
+    .await;
+    assert_eq!(delivery, super::Delivery::Delivered);
+    assert_eq!(writes, [Call::Edit("finished".into())]);
+}
+
+#[tokio::test]
+async fn an_uncertain_telegram_stop_edit_still_sends_the_stopped_line() {
+    let stop = Terminal::Stopped(StopCause::Cancelled(CancelSource::Operator));
+    let (delivery, writes) = telegram_turn(TelegramEdit::Disconnect, liveness(false), stop).await;
+    assert_eq!(delivery, super::Delivery::Delivered);
+    assert_eq!(
+        writes,
+        [
+            Call::Edit(STOPPED_REPLY.into()),
+            Call::Delete,
+            Call::Reply(STOPPED_REPLY.into()),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn discord_and_telegram_final_edits_past_the_deadline_are_unconfirmed() {
+    for target in [
+        LivenessTarget::Discord {
+            channel_id: "100".into(),
+            message_id: "200".into(),
+            conversation_id: "100".into(),
+        },
+        telegram_target(),
+    ] {
+        let (recorder, driver) = test_driver(Offers::default(), Duration::from_secs(3));
+        let mut input = inputs(
+            driver,
+            ProgressDetail::Plain,
+            liveness(false),
+            SessionCancellation::new(),
+            None,
+        );
+        input.target = Some(target);
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        sink.emit(answered_with_tool(1));
+        settle().await;
+        recorder.stall_finalize.store(1, Ordering::Relaxed);
+        let delivery = policy
+            .terminal(Terminal::Answered(OutboundReply::text("the answer")))
+            .await;
+        assert_eq!(delivery.failure(), Some("deadline"));
+        assert_eq!(
+            &recorder.writes()[1..],
+            &[Call::Reply("I may not have delivered my answer.".into())]
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -3989,6 +4254,34 @@ fn priced(dollars: f64) -> Option<dekopon_model_token_governor::ModelUsage> {
 }
 
 #[test]
+fn an_unreported_attempt_leaves_a_gap_only_if_it_began_answering_or_succeeded() {
+    use dekopon_model::inference::AttemptOutcome::{Cancelled, Failed, Succeeded};
+    let mut began = untimed();
+    began.first_content = Some(tokio::time::Instant::now());
+    for (outcome, timing, total) in [
+        (Failed(None), untimed(), Some(42)),
+        (Cancelled(None), untimed(), Some(42)),
+        (Failed(None), began, None),
+        (Cancelled(None), began, None),
+        (Succeeded(None), untimed(), None),
+    ] {
+        let tally = super::Tally::default();
+        tally.admitted();
+        tally.call(outcome, timing);
+        assert!(!tally.usage().pending);
+        assert_eq!(tally.usage().tokens, None);
+        tally.call(
+            Succeeded(Some(dekopon_model_token_governor::ModelUsage {
+                total_tokens: Some(42),
+                ..Default::default()
+            })),
+            untimed(),
+        );
+        assert_eq!(tally.usage().tokens, total);
+    }
+}
+
+#[test]
 fn failed_attempts_count_their_price_and_a_paid_call_without_one_makes_a_floor() {
     use dekopon_model::inference::{
         AttemptOutcome::{self, Cancelled, Failed, Succeeded},
@@ -4120,7 +4413,7 @@ fn a_helper_that_ends_before_its_own_helper_makes_a_floor() {
     adapter.emit(finished());
     assert_eq!(
         adapter.take_footer().unwrap().line(),
-        "$0.09+, helpers $0.09+"
+        "$0.09+, subagents $0.09+"
     );
 }
 

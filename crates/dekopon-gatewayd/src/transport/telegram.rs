@@ -10,15 +10,14 @@ use tracing::{Instrument as _, Span};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
-    config::{LivenessMode, LivenessSettings},
     progress::ProgressText,
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
-        MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry, ReplyTarget,
-        SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit, TransportError,
-        TransportEvent, TransportIdentity, TypingLease, asset_buffer, bound_inbound,
-        credential_client, floor_boundary,
+        MessagePurpose, MessageRef, OutboundReply, PostFate, ProgressLimits, ProgressMessage,
+        RateLimitRetry, ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream,
+        TextUnit, TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
+        bound_inbound, credential_client, floor_boundary,
         limits::telegram::{
             ATTACHMENTS_PER_REPLY, MAX_MEDIA_CAPTION_CHARS, MAX_MESSAGE_CHARS, MAX_STREAM_CHARS,
         },
@@ -45,7 +44,6 @@ pub(crate) struct TelegramTransport {
     driver: Arc<TelegramDriver>,
     offset: i64,
     pending: VecDeque<TransportEvent>,
-    native: bool,
 }
 
 enum Routed {
@@ -84,7 +82,6 @@ impl TelegramTransport {
         name: String,
         endpoint: String,
         mut token: String,
-        liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
         // The URL parser drops line breaks and tabs; redaction must look for the token as sent.
         token.retain(|c| !c.is_whitespace());
@@ -105,7 +102,6 @@ impl TelegramTransport {
             }),
             offset: 0,
             pending: VecDeque::new(),
-            native: liveness.mode == LivenessMode::Native,
         })
     }
 
@@ -257,7 +253,7 @@ impl TelegramTransport {
                 reply_to,
                 message_thread_id: topic,
             },
-            liveness: self.native.then_some(LivenessTarget::Telegram {
+            liveness: Some(LivenessTarget::Telegram {
                 chat_id,
                 message_thread_id: topic,
                 message_id,
@@ -512,6 +508,11 @@ pub(crate) struct TelegramDriver {
     liveness_cooldown_until: dekopon_concurrency::Mutex<Option<tokio::time::Instant>>,
 }
 
+enum Edit<'a> {
+    Update,
+    Final(Option<&'a crate::progress::Footer>),
+}
+
 #[async_trait]
 impl TypingLease for TelegramDriver {
     fn renew_every(&self) -> Duration {
@@ -606,7 +607,7 @@ impl ProgressMessage for TelegramDriver {
             bounded(text.as_str()),
             cancel,
             LinkPreviews::Disabled,
-            None,
+            Edit::Update,
         )
         .await
     }
@@ -659,8 +660,14 @@ impl TextStream for TelegramDriver {
                 .post_text(target, rendered, cancel, LinkPreviews::Default)
                 .await;
         };
-        self.edit_text(message, rendered, cancel, LinkPreviews::Default, None)
-            .await?;
+        self.edit_text(
+            message,
+            rendered,
+            cancel,
+            LinkPreviews::Default,
+            Edit::Update,
+        )
+        .await?;
         Ok(message.clone())
     }
 
@@ -698,46 +705,65 @@ impl TelegramDriver {
         format!("{}/bot{}/{method}", self.endpoint, self.token.expose())
     }
 
-    async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
+    fn liveness_request(
+        &self,
+        method: &str,
+        body: &Value,
+    ) -> Result<reqwest::RequestBuilder, TransportError> {
         if self
             .liveness_cooldown_until
             .lock()
             .is_some_and(|until| until > tokio::time::Instant::now())
         {
-            return Err(TransportError::Service {
-                code: "cooldown".into(),
-            });
+            return Err(TransportError::ProgressCooldown);
         }
         #[allow(
             clippy::map_err_ignore,
             reason = "serializing a serde_json::Value cannot fail: it holds no non-string map \
                       keys and serde_json::Number rejects non-finite floats"
         )]
-        let response = self
+        let request = self
             .http
             .post(self.url(method))
             .header("content-type", "application/json")
             .body(serde_json::to_vec(body).map_err(|_| TransportError::Response)?)
-            .timeout(LIVENESS_REQUEST_TIMEOUT)
+            .timeout(LIVENESS_REQUEST_TIMEOUT);
+        Ok(request)
+    }
+
+    async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
+        let response = self
+            .liveness_request(method, body)?
             .send()
             .await
             .map_err(super::request_failed)?;
         let bytes = response.bytes().await.map_err(super::request_failed)?;
         let body =
             serde_json::from_slice::<Value>(&bytes).map_err(TransportError::MalformedResponse)?;
+        self.liveness_result(body)
+    }
+
+    fn liveness_result(&self, body: Value) -> Result<Value, TransportError> {
         if body["ok"] == Value::Bool(true) {
-            *self.liveness_cooldown_until.lock() = None;
             return Ok(body);
         }
-        if let Some(retry) = retry_after_from_body(&body["parameters"], MAX_LIVENESS_COOLDOWN) {
-            *self.liveness_cooldown_until.lock() = Some(tokio::time::Instant::now() + retry.wait);
-            return Err(TransportError::Service {
-                code: "retry-after".into(),
-            });
-        }
         Err(TransportError::Service {
-            code: described(&body).into(),
+            code: if self.record_liveness_cooldown(&body) {
+                "retry-after".into()
+            } else {
+                described(&body).into()
+            },
         })
+    }
+
+    fn record_liveness_cooldown(&self, body: &Value) -> bool {
+        let Some(retry) = retry_after_from_body(&body["parameters"], MAX_LIVENESS_COOLDOWN) else {
+            return false;
+        };
+        let until = tokio::time::Instant::now() + retry.wait;
+        let mut cooldown = self.liveness_cooldown_until.lock();
+        *cooldown = (*cooldown).max(Some(until));
+        true
     }
 
     async fn post_text(
@@ -783,7 +809,7 @@ impl TelegramDriver {
         text: String,
         cancel: bool,
         previews: LinkPreviews,
-        footer: Option<&crate::progress::Footer>,
+        edit: Edit<'_>,
     ) -> Result<(), TransportError> {
         let (chat_id, message_thread_id, message_id) = addressed(message)?;
         let mut body = json!({
@@ -795,12 +821,45 @@ impl TelegramDriver {
         if let LinkPreviews::Disabled = previews {
             body["link_preview_options"] = json!({"is_disabled": true});
         }
-        add_footer_entity(&mut body, footer);
-        match self.liveness_call("editMessageText", &body).await {
+        let result = match edit {
+            Edit::Update => self.liveness_call("editMessageText", &body).await,
+            Edit::Final(footer) => {
+                add_footer_entity(&mut body, footer);
+                let request = self.liveness_request("editMessageText", &body)?;
+                self.final_edit(request).await.map_err(final_edit_failure)
+            }
+        };
+        match result {
             Ok(_) => Ok(()),
             Err(TransportError::Service { ref code }) if code.contains(NOT_MODIFIED) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    async fn final_edit(&self, request: reqwest::RequestBuilder) -> Result<Value, TransportError> {
+        let response = request.send().await.map_err(super::request_failed)?;
+        let status = response.status();
+        let body = super::reply_body(
+            status,
+            response.bytes().await.map_err(super::request_failed),
+        )?;
+        if !status.is_success() {
+            let refusal = TransportError::ReplyRefused {
+                status: status.as_u16(),
+                service_code: body["error_code"].as_i64(),
+            };
+            if body["ok"] != false {
+                return Err(refusal);
+            }
+            if refusal.fate() == PostFate::Unconfirmed {
+                self.record_liveness_cooldown(&body);
+                return Err(refusal);
+            }
+        }
+        if !body["ok"].is_boolean() {
+            return Err(TransportError::Response);
+        }
+        self.liveness_result(body)
     }
 
     async fn finalize_in_place(
@@ -824,9 +883,21 @@ impl TelegramDriver {
             chunks[0].text.clone(),
             false,
             LinkPreviews::Default,
-            reply.footer.as_ref(),
+            Edit::Final(reply.footer.as_ref()),
         )
         .await
+    }
+}
+
+fn final_edit_failure(source: TransportError) -> TransportError {
+    match source.fate() {
+        PostFate::Refused => source,
+        PostFate::Unconfirmed => TransportError::Undelivered {
+            confirmed: 0,
+            fate: PostFate::Unconfirmed,
+            files: PostFate::Refused,
+            source: Box::new(source),
+        },
     }
 }
 
@@ -1082,32 +1153,29 @@ impl TelegramDriver {
         captioned: Option<usize>,
     ) -> Result<(), TransportError> {
         let mut arrived = captioned;
-        let mut delivered = false;
         let footer = reply.footer.as_ref();
-        let chunks = crate::progress::Footer::chunks(
+        let mut parts = MessagePurpose::reply_parts(
             &reply.text,
             footer.map(crate::progress::Footer::line),
             MAX_MESSAGE_CHARS,
             TextUnit::Utf16,
-        );
-        let last = chunks.len().saturating_sub(1);
-        for (index, chunk) in chunks.into_iter().enumerate() {
-            let first_text_reply = (captioned.is_none() && index == 0)
-                .then_some(reply_to)
-                .flatten();
+            captioned,
+        )
+        .peekable();
+        while let Some((kind, chunk)) = parts.next() {
+            let first_text_reply = arrived.is_none().then_some(reply_to).flatten();
             let sent = self
                 .send_text(
                     chat_id,
                     first_text_reply,
                     message_thread_id,
-                    chunk.text,
-                    if index == last { footer } else { None },
+                    (kind, chunk.text),
+                    if parts.peek().is_none() { footer } else { None },
                 )
                 .await;
-            match (sent, arrived) {
+            match (kind.finish(sent), arrived) {
                 (Ok(()), _) => {
                     arrived = Some(chunk.confirms);
-                    delivered = true;
                 }
                 (Err(error), Some(confirmed)) => {
                     return Err(TransportError::PartialDelivery {
@@ -1119,7 +1187,7 @@ impl TelegramDriver {
                 (Err(error), None) => return Err(first_part_failure(error)),
             }
         }
-        delivered.then_some(()).ok_or(TransportError::Response)
+        arrived.map(drop).ok_or(TransportError::Response)
     }
 
     async fn send_text(
@@ -1127,7 +1195,7 @@ impl TelegramDriver {
         chat_id: i64,
         reply_to: Option<i64>,
         message_thread_id: Option<i64>,
-        text: String,
+        (kind, text): (MessagePurpose, String),
         footer: Option<&crate::progress::Footer>,
     ) -> Result<(), TransportError> {
         let mut body = json!({ "chat_id": chat_id, "text": text });
@@ -1139,7 +1207,7 @@ impl TelegramDriver {
             body["message_thread_id"] = json!(message_thread_id);
         }
         let payload = axum::body::Bytes::from(body.to_string());
-        self.send_part(chat_id, message_thread_id, || {
+        self.send_part(chat_id, message_thread_id, kind.retry(), || {
             Ok(self
                 .http
                 .post(self.url("sendMessage"))
@@ -1160,7 +1228,7 @@ impl TelegramDriver {
     ) -> Result<(), TransportError> {
         let bytes = axum::body::Bytes::from(image.bytes);
         let result = self
-            .send_part(chat_id, message_thread_id, || {
+            .send_part(chat_id, message_thread_id, RateLimitRetry::Once, || {
                 let part =
                     reqwest::multipart::Part::stream_with_length(bytes.clone(), bytes.len() as u64)
                         .file_name(image.filename.clone())
@@ -1195,9 +1263,9 @@ impl TelegramDriver {
         &self,
         chat_id: i64,
         message_thread_id: Option<i64>,
+        mut retry: RateLimitRetry,
         request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
     ) -> Result<Value, TransportError> {
-        let mut retry = RateLimitRetry::Once;
         loop {
             let response = request()
                 .map_err(super::request_failed)?
@@ -1324,14 +1392,22 @@ mod tests {
         }
     }
 
+    fn bot_api<H>(handler: H) -> BotApi
+    where
+        H: Fn(&str, &Value) -> Value + Send + Sync + 'static,
+    {
+        async_bot_api(move |method, body| std::future::ready(handler(&method, body)))
+    }
+
     #[allow(
         clippy::let_underscore_must_use,
         reason = "a mock that cannot finish writing its canned response leaves the driver under \
                   test without one, which is what the calling test already asserts on"
     )]
-    fn bot_api<H>(handler: H) -> BotApi
+    fn async_bot_api<H, F>(handler: H) -> BotApi
     where
-        H: Fn(&str, &Value) -> Value + Send + Sync + 'static,
+        H: Fn(String, &Value) -> F + Send + Sync + 'static,
+        F: Future<Output = Value> + Send,
     {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock endpoint binds");
         let address = listener.local_addr().expect("mock endpoint address");
@@ -1364,7 +1440,7 @@ mod tests {
                         .to_owned();
                     let body = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
                     recorded.lock().push((method.clone(), body.clone()));
-                    let encoded = serde_json::to_vec(&(*handler)(&method, &body))
+                    let encoded = serde_json::to_vec(&(*handler)(method, &body).await)
                         .expect("mock response serializes");
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1439,10 +1515,6 @@ mod tests {
             "family".to_owned(),
             base.to_owned(),
             "test-token".to_owned(),
-            LivenessSettings {
-                mode: LivenessMode::Native,
-                ..LivenessSettings::default()
-            },
         )
         .expect("telegram transport builds")
     }
@@ -1687,9 +1759,22 @@ mod tests {
         );
     }
 
+    fn reply_target() -> ReplyTarget {
+        ReplyTarget::Telegram {
+            chat_id: 42,
+            reply_to: None,
+            message_thread_id: None,
+        }
+    }
+
     #[tokio::test]
-    async fn a_flood_limit_refuses_every_later_liveness_call_without_sending_one() {
-        let api = bot_api(|_, _| json!({ "ok": false, "parameters": { "retry_after": 30 } }));
+    async fn a_flood_limit_refuses_one_call_and_skips_calls_during_cooldown() {
+        let api = bot_api(|method, body| {
+            if method == "sendChatAction" {
+                return json!({"ok":false, "parameters":{"retry_after":30}});
+            }
+            posting(method, body)
+        });
         let driver = driver(&api.base);
         let first = driver
             .renew(&target())
@@ -1702,16 +1787,181 @@ mod tests {
         let second = driver
             .renew(&target())
             .await
-            .expect_err("the cooldown keeps failing");
+            .expect_err("the cooldown suppresses the call");
         assert!(
-            matches!(&second, TransportError::Service { code } if code == "cooldown"),
+            matches!(&second, TransportError::ProgressCooldown),
             "{second:?}"
         );
-        assert_eq!(
-            api.methods(),
-            ["sendChatAction"],
-            "the second call is refused inside the transport, not by Telegram again"
-        );
+        let edit = ProgressMessage::finalize(&driver, &surface(), &OutboundReply::text("done"))
+            .await
+            .expect_err("the cooldown prevents dispatch");
+        assert_eq!(edit.fate(), PostFate::Refused);
+        assert_eq!(api.methods(), ["sendChatAction"]);
+        driver
+            .reply(&reply_target(), OutboundReply::text("done"))
+            .await
+            .expect("an ordinary reply can still go out");
+        assert_eq!(api.methods(), ["sendChatAction", "sendMessage"]);
+    }
+
+    #[tokio::test]
+    async fn overlapping_replies_keep_the_latest_progress_deadline() {
+        use crate::tests::step_clock;
+        use tokio::sync::Notify;
+
+        let refusal = |seconds| json!({"ok": false, "parameters": {"retry_after": seconds}});
+        for (second, remaining) in [(Some(1), 3), (None, 3), (Some(6), 6), (Some(600), 300)] {
+            let reaction_sent = Arc::new(Notify::new());
+            let typing_done = Arc::new(Notify::new());
+            let release = Arc::clone(&typing_done);
+            let api = async_bot_api(move |method, _| {
+                let reaction_sent = Arc::clone(&reaction_sent);
+                let typing_done = Arc::clone(&typing_done);
+                async move {
+                    match method.as_str() {
+                        "sendChatAction" => {
+                            reaction_sent.notified().await;
+                            refusal(4)
+                        }
+                        "setMessageReaction" => {
+                            reaction_sent.notify_one();
+                            typing_done.notified().await;
+                            second.map_or_else(|| accepted(json!(true)), refusal)
+                        }
+                        _ => accepted(json!(true)),
+                    }
+                }
+            });
+            let driver = driver(&api.base);
+            let target = target();
+            let typing = async {
+                let error = driver.renew(&target).await.unwrap_err();
+                assert!(matches!(error, TransportError::Service { code } if code == "retry-after"));
+                step_clock(Duration::from_secs(1)).await;
+                release.notify_one();
+            };
+            let ((), reaction) = tokio::join!(typing, driver.set(&target, true));
+            match second {
+                None => reaction.unwrap(),
+                Some(_) => assert!(matches!(
+                    reaction, Err(TransportError::Service { code }) if code == "retry-after"
+                )),
+            }
+
+            step_clock(Duration::from_secs(remaining - 1)).await;
+            let skipped = driver.delete(&surface()).await;
+            assert_eq!(api.methods().len(), 2, "second wait: {second:?}");
+            assert_eq!(skipped.unwrap_err().fate(), PostFate::Refused);
+
+            step_clock(Duration::from_secs(1)).await;
+            driver.delete(&surface()).await.unwrap();
+            assert_eq!(api.methods()[2..], ["deleteMessage"]);
+        }
+    }
+    #[tokio::test]
+    async fn typing_resumes_after_cooldown_and_only_real_refusals_stop_it() {
+        use crate::{
+            config::{LivenessMode, LivenessSettings, ProgressSurface, ResolvedLiveness},
+            progress::{
+                AnswerPlace, ProgressDetail, ProgressInputs, ProgressPolicy, Terminal, Visibility,
+            },
+            session::SessionCancellation,
+            tests::{capture_spans, wait_for_events},
+        };
+        use dekopon_agent::{ProgressEvent, ProgressSink as _};
+
+        let wait = 3 * TYPING_RENEW_INTERVAL;
+        for refused_again in [false, true] {
+            let first = std::sync::atomic::AtomicBool::new(true);
+            let api = bot_api(move |method, body| {
+                if method == "sendChatAction" {
+                    if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        return json!({"ok":false, "parameters":{"retry_after":wait.as_secs()}});
+                    }
+                    if refused_again {
+                        return json!({"ok":false, "description":"action refused"});
+                    }
+                }
+                posting(method, body)
+            });
+            let settings = LivenessSettings {
+                mode: LivenessMode::Native,
+                progress: ProgressSurface::Off,
+                ..LivenessSettings::default()
+            };
+            let liveness = Arc::new(ResolvedLiveness {
+                settings,
+                ..ResolvedLiveness::default()
+            });
+            let (capture, _guard) = capture_spans();
+            let turn = tracing::info_span!("turn", progress.cooldown_skips = tracing::field::Empty);
+            let (mut policy, sink) = turn.in_scope(|| {
+                ProgressPolicy::start(ProgressInputs {
+                    driver: Arc::new(driver(&api.base)),
+                    target: Some(target()),
+                    reply: reply_target(),
+                    transport: "family".into(),
+                    detail: ProgressDetail::Plain,
+                    settings,
+                    keep_alive: liveness.keep_alive.clone(),
+                    liveness,
+                    cancellation: SessionCancellation::new(),
+                    max_duration: None,
+                    visibility: Visibility::Normal,
+                    answer: AnswerPlace::Progress,
+                    sign: None,
+                    turn: Arc::default(),
+                })
+            });
+            sink.emit(ProgressEvent::Started {
+                agent: "example".into(),
+                max_steps: 8,
+            });
+            let rendered = [
+                ("event", "gateway_progress_rendered"),
+                ("primitive", "typing"),
+            ];
+            wait_for_events(&capture, &rendered, 1).await;
+            tokio::time::pause();
+            tokio::time::sleep(wait - Duration::from_secs(1)).await;
+            assert_eq!(api.methods(), ["sendChatAction"]);
+            assert_eq!(capture.events_where("dekopon_gatewayd", &rendered).len(), 1);
+            tokio::time::advance(TYPING_RENEW_INTERVAL).await;
+            tokio::time::resume();
+            wait_for_events(&capture, &rendered, 2).await;
+            assert_eq!(api.methods(), ["sendChatAction", "sendChatAction"]);
+            let degraded = capture.events_where(
+                "dekopon_gatewayd",
+                &[
+                    ("event", "gateway_progress_degraded"),
+                    ("primitive", "typing"),
+                ],
+            );
+            assert_eq!(degraded.len(), usize::from(refused_again));
+            if refused_again {
+                tokio::time::pause();
+                tokio::time::sleep(TYPING_RENEW_INTERVAL * 2).await;
+                tokio::time::resume();
+            }
+            assert!(
+                policy
+                    .terminal(Terminal::Answered(OutboundReply::text("done")))
+                    .await
+                    .accepted()
+            );
+            drop(turn);
+            assert_eq!(
+                api.methods(),
+                ["sendChatAction", "sendChatAction", "sendMessage"]
+            );
+            assert_eq!(api.body("sendMessage")["text"], "done");
+            assert!(
+                capture
+                    .records()
+                    .iter()
+                    .any(|record| record.field("progress.cooldown_skips") == Some("2"))
+            );
+        }
     }
 
     #[tokio::test]
@@ -2185,6 +2435,10 @@ mod tests {
             .await
             .expect_err("a Discord surface is not a Telegram one");
         assert!(matches!(&error, TransportError::Response), "{error:?}");
+        let error = ProgressMessage::finalize(&driver, &foreign, &OutboundReply::text("done"))
+            .await
+            .expect_err("a local address failure still allows a separate reply");
+        assert!(matches!(error, TransportError::Response));
         assert!(api.methods().is_empty());
     }
 

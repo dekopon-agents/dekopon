@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dekopon_core::{
-    CapabilityId, PrincipalId, SecretDrn, SecretSinkKind, Subject, github::SUBSCRIBE_CAPABILITY,
+    CapabilityId, PrincipalId, SecretDrn, SecretSinkKind, Subject,
+    github::{DELIVER_WAKE_CAPABILITY, SUBSCRIBE_CAPABILITY},
 };
 use dekopon_policy::{
     Access, ChatPartition, PolicyRequest, PolicyTarget, RequestError, SecretSelection, Unknown,
@@ -37,6 +38,19 @@ pub enum LoginProblem {
 pub struct ClosedLogins {
     pub listed: BTreeSet<SecretDrn>,
     pub open_unlisted: BTreeSet<SecretDrn>,
+}
+
+fn delivery_access(watch: Access, reminder: Access) -> Access {
+    if watch == reminder {
+        return watch;
+    }
+    let mut fields = BTreeSet::from([Unknown::WatchTarget]);
+    for access in [watch, reminder] {
+        if let Access::Conditional(conditions) = access {
+            fields.extend(conditions);
+        }
+    }
+    Access::Conditional(fields)
 }
 
 impl Broker {
@@ -108,6 +122,8 @@ impl Broker {
         }
         let mut http_fields = unknown.to_vec();
         http_fields.push(Unknown::Request);
+        let mut watch_fields = unknown.to_vec();
+        watch_fields.push(Unknown::WatchTarget);
         for (id, set) in self
             .constraints
             .iter()
@@ -119,12 +135,10 @@ impl Broker {
                     Ok::<_, RequestError>(access.union(evaluate(target.clone(), fields)?))
                 })
             };
-            let access = if id.as_str() == SUBSCRIBE_CAPABILITY {
-                let mut fields = unknown.to_vec();
-                fields.push(Unknown::WatchTarget);
-                reach(&fields)?
-            } else {
-                reach(unknown)?
+            let access = match id.as_str() {
+                SUBSCRIBE_CAPABILITY => reach(&watch_fields)?,
+                DELIVER_WAKE_CAPABILITY => delivery_access(reach(&watch_fields)?, reach(unknown)?),
+                _ => reach(unknown)?,
             };
             if access == Access::Denied {
                 continue;

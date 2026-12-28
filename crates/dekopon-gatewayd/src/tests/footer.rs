@@ -140,7 +140,6 @@ async fn whatsapp_posts_the_exact_italic_footer_and_the_next_prompt_has_none() {
         "127.0.0.1:0".parse().unwrap(),
         &http.base,
         "app-fixture",
-        LivenessSettings::default(),
     );
     exchange(
         transport.driver(),
@@ -348,7 +347,6 @@ async fn a_short_whatsapp_image_answer_is_one_captioned_message_ending_with_its_
         "127.0.0.1:0".parse().unwrap(),
         &http.base,
         "app-fixture",
-        LivenessSettings::default(),
     );
     transport
         .driver()
@@ -419,6 +417,230 @@ async fn a_telegram_footer_that_outgrows_the_caption_leaves_the_answer_on_the_im
         footer["entities"],
         json!([{"type":"italic","offset":0,"length":22}])
     );
+}
+
+const PRIVATE_FOOTER: &str = "private-footer";
+
+fn refuse_after_first_message() -> HttpMock {
+    let messages = AtomicUsize::new(0);
+    spawn_http_mock(move |path, body| {
+        if path.ends_with("/media") {
+            return json!({"id":"987"});
+        }
+        let refused = messages.fetch_add(1, Ordering::SeqCst) > 0;
+        if path.ends_with("/messages") {
+            if refused {
+                return json!({"error":{"code":130429,"retry_after":0,"message":format!("private-body {body}")}});
+            }
+            return json!({"messaging_product":"whatsapp","messages":[{"id":"wamid.reply"}]});
+        }
+        if refused {
+            return json!({"ok":false,"error_code":429,"parameters":{"retry_after":0},
+                "description":format!("private-body {body}")});
+        }
+        json!({"ok":true,"result":{"message_id":12,"chat":{"id":42},"photo":[{"file_id":"photo"}]}})
+    })
+}
+
+fn footer_chat(kind: ChatTransportKind, base: &str) -> (Arc<dyn ChatDriver>, ReplyTarget) {
+    match kind {
+        ChatTransportKind::Telegram => (
+            telegram(base).driver(),
+            ReplyTarget::Telegram {
+                chat_id: 42,
+                reply_to: None,
+                message_thread_id: None,
+            },
+        ),
+        ChatTransportKind::Whatsapp => (
+            whatsapp_transport("wa", "127.0.0.1:0".parse().unwrap(), base, "app-fixture").driver(),
+            ReplyTarget::WhatsApp {
+                recipient: "15555550123".into(),
+            },
+        ),
+        ChatTransportKind::Slack
+        | ChatTransportKind::Fauxlack
+        | ChatTransportKind::Discord
+        | ChatTransportKind::Github
+        | ChatTransportKind::Local => panic!("unexpected footer transport {kind:?}"),
+    }
+}
+
+async fn deliver_with_failed_footer(
+    kind: ChatTransportKind,
+    answer: OutboundReply,
+    http: HttpMock,
+) -> dekopon_test_support::Record {
+    use crate::progress::{Delivery, Footer, ProgressInputs, ProgressPolicy, Terminal, Visibility};
+
+    let (driver, reply) = footer_chat(kind, &http.base);
+    let (capture, _guard) = capture_spans();
+    let (mut policy, _sink) = ProgressPolicy::start(ProgressInputs {
+        turn: Arc::default(),
+        driver,
+        target: None,
+        reply,
+        transport: "chat".into(),
+        detail: ProgressDetail::Plain,
+        settings: LivenessSettings::default(),
+        keep_alive: KeepAlive::default(),
+        liveness: Arc::new(ResolvedLiveness::default()),
+        cancellation: crate::session::SessionCancellation::new(),
+        max_duration: None,
+        visibility: Visibility::Normal,
+        answer: crate::progress::AnswerPlace::Progress,
+        sign: None,
+    });
+    let text = answer.text.clone();
+    let captioned = !answer.images.is_empty();
+    let answer = answer.with_footer(Some(Footer::Custom(PRIVATE_FOOTER.into())));
+    let delivery = policy.terminal(Terminal::Answered(answer)).await;
+    assert_eq!(delivery, Delivery::Delivered);
+    let calls = http.calls();
+    let whatsapp = kind == ChatTransportKind::Whatsapp;
+    assert_eq!(calls.len(), 2 + usize::from(whatsapp && captioned));
+    let first = &calls[calls.len() - 2].1;
+    assert!(first.contains(&text));
+    assert!(!first.contains(PRIVATE_FOOTER));
+    assert_eq!(first.contains("caption"), captioned);
+    let last: Value = serde_json::from_str(&calls.last().unwrap().1).unwrap();
+    if whatsapp {
+        assert_eq!(last["text"]["body"], "_private-footer_");
+    } else {
+        assert_eq!(last["text"], PRIVATE_FOOTER);
+        assert_eq!(
+            last["entities"],
+            json!([{"type":"italic","offset":0,"length":PRIVATE_FOOTER.len()}])
+        );
+    }
+    footer_failure_event(&capture)
+}
+
+fn footer_failure_event(
+    capture: &dekopon_test_support::CaptureLayer,
+) -> dekopon_test_support::Record {
+    use dekopon_test_support::Record;
+
+    let mut events =
+        capture.events_where("dekopon_gatewayd", &[("event", "gateway_footer_failed")]);
+    assert_eq!(events.len(), 1);
+    assert!(!capture.records().iter().any(|record| matches!(
+        record,
+        Record::Event {
+            level: "WARN" | "ERROR",
+            ..
+        }
+    )));
+    let log = capture.events_text();
+    assert!(!log.contains(TELEGRAM_BOT_TOKEN));
+    let (_, telegram_suffix) = TELEGRAM_BOT_TOKEN.split_once(':').unwrap();
+    assert!(!log.contains(telegram_suffix));
+    assert!(!log.contains(WHATSAPP_ACCESS_TOKEN));
+    for forbidden in [
+        "private-answer",
+        PRIVATE_FOOTER,
+        "private-body",
+        "http://",
+        "rate_limit_wait",
+        "gateway_reply_failed",
+        "gateway_reply_refused",
+        "gateway_whatsapp_reply_partial",
+        "gateway_whatsapp_media_refused",
+    ] {
+        assert!(!log.contains(forbidden), "logged {forbidden}");
+    }
+    events.pop().unwrap()
+}
+
+#[tokio::test]
+async fn refusing_a_separate_footer_keeps_the_text_and_caption_delivered() {
+    for (kind, code) in [
+        (ChatTransportKind::Telegram, "429"),
+        (ChatTransportKind::Whatsapp, "130429"),
+    ] {
+        for answer in [
+            OutboundReply::text("private-answer".repeat(292)),
+            OutboundReply::with_images("private-answer".repeat(73), generated_images(1)),
+        ] {
+            let event =
+                deliver_with_failed_footer(kind, answer, refuse_after_first_message()).await;
+            assert_eq!(event.field("error.type"), Some("service"));
+            assert_eq!(event.field("service_code"), Some(code));
+            assert_eq!(event.field("http.response.status_code"), Some("200"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_whatsapp_footer_acceptance_keeps_the_answer_delivered() {
+    let http = spawn_http_mock(|_, body| {
+        if body.contains(PRIVATE_FOOTER) {
+            json!({"messaging_product":"whatsapp","messages":[{"detail":"private-body"}]})
+        } else {
+            json!({"messaging_product":"whatsapp","messages":[{"id":"wamid.reply"}]})
+        }
+    });
+    let answer = OutboundReply::text("private-answer".repeat(292));
+    let event = deliver_with_failed_footer(ChatTransportKind::Whatsapp, answer, http).await;
+    assert_eq!(event.field("error.type"), Some("response"));
+}
+
+#[tokio::test]
+async fn losing_the_footer_response_after_multiple_chunks_keeps_the_answer_delivered() {
+    for kind in [ChatTransportKind::Telegram, ChatTransportKind::Whatsapp] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::clone(&calls);
+        let base = serve_http(move |path, _, _| {
+            if requests.fetch_add(1, Ordering::SeqCst) >= 2 {
+                return Vec::new();
+            }
+            let body = if path.ends_with("/messages") {
+                json!({"messaging_product":"whatsapp","messages":[{"id":"wamid.reply"}]})
+            } else {
+                json!({"ok":true,"result":{"message_id":12,"chat":{"id":42}}})
+            };
+            format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").into_bytes()
+        });
+        let (driver, target) = footer_chat(kind, &base);
+        let (capture, _guard) = capture_spans();
+        let reply = OutboundReply::text("x".repeat(8192))
+            .with_footer(Some(crate::progress::Footer::Custom(PRIVATE_FOOTER.into())));
+        driver.reply(&target, reply).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let event = footer_failure_event(&capture);
+        assert_eq!(event.field("error.type"), Some("request"));
+    }
+}
+
+#[tokio::test]
+async fn refusing_answer_text_with_an_inline_or_pending_footer_still_fails_delivery() {
+    for kind in [ChatTransportKind::Telegram, ChatTransportKind::Whatsapp] {
+        for tail in [PRIVATE_FOOTER.to_owned(), "x".repeat(4096)] {
+            let http = refuse_after_first_message();
+            let (driver, target) = footer_chat(kind, &http.base);
+            let text = format!("{}{tail}", "é".repeat(4096));
+            let answer = OutboundReply::text(text)
+                .with_footer(Some(crate::progress::Footer::Custom(PRIVATE_FOOTER.into())));
+            let error = driver.reply(&target, answer).await.unwrap_err();
+            assert!(matches!(error, TransportError::PartialDelivery {
+                confirmed: 8192, failed_attachments, source,
+            } if failed_attachments.is_empty() && matches!(*source, TransportError::ReplyRefused { .. })));
+            let calls = http.calls();
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[1], calls[2]);
+            let sent: Value = serde_json::from_str(&calls[1].1).unwrap();
+            let (body, suffix) = if kind == ChatTransportKind::Whatsapp {
+                (&sent["text"]["body"], "_private-footer_")
+            } else {
+                (&sent["text"], PRIVATE_FOOTER)
+            };
+            if tail.len() == 4096 {
+                assert_eq!(body, &tail);
+            } else {
+                assert_eq!(body, &format!("{tail}\n\n{suffix}"));
+            }
+        }
+    }
 }
 
 fn footer_store(directory: &Path) -> Arc<crate::store::DurableStore> {

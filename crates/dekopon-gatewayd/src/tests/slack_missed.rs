@@ -97,6 +97,7 @@ struct Chats {
     private_became_public: bool,
     asked: Vec<Vec<Value>>,
     scripted: VecDeque<AssistantTurn>,
+    build_stdout: Option<std::os::fd::OwnedFd>,
 }
 
 impl Chats {
@@ -399,10 +400,10 @@ enum Grant {
     PicturesOnly,
 }
 
-fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
+fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixture {
     let mut run = VecDeque::new();
     let pictures = grant == Grant::PicturesWithPost || grant == Grant::PicturesOnly;
-    BrokerFixture::scripted(directory, move |request, _| {
+    BrokerFixture::scripted(directory, move |request, mut descriptors| {
         let response = match &request.request {
             BrokerRequest::ObserveGeneration => ResponseEnvelope {
                 api_version: ProtocolVersion::V1Alpha2,
@@ -461,6 +462,13 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
                     && invocation.capability.as_str() == "gateway-actions.repeat" =>
             {
                 ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new())
+            }
+            BrokerRequest::Run { word, streams, .. } if word == "build" => {
+                let streams =
+                    dekopon_broker_protocol::Streams::split_from(&mut descriptors, *streams)
+                        .unwrap();
+                slack.chats.lock().build_stdout = Some(streams.stdout);
+                rendered("", "", 0)
             }
             BrokerRequest::Run { word, .. }
                 if grant == Grant::PicturesWithPost && word == "chat" =>
@@ -585,7 +593,7 @@ impl World {
             .fallback(fake_http)
             .with_state(Arc::clone(&slack));
         tokio::spawn(async move { axum::serve(http, service).await.unwrap() });
-        let broker = brokered(directory.path(), grant);
+        let broker = brokered(directory.path(), grant, Arc::clone(&slack));
         let mut config = document(directory.path());
         config["broker"]["serverUid"] = json!(crate::current_uid());
         // Cargo sets both variables, so they stand in for tokens.
@@ -692,11 +700,15 @@ impl World {
             .len()
     }
 
-    async fn caught_up(&self, times: usize) {
+    async fn wait_for_catchup_reports(&self, times: usize) {
         self.until("the read is over", |world| {
             world.events("gateway_slack_catchup") >= times
         })
         .await;
+    }
+
+    async fn caught_up(&self, times: usize) {
+        self.wait_for_catchup_reports(times).await;
         self.settled().await;
     }
 
@@ -723,7 +735,11 @@ impl World {
             event["type"] = json!("app_mention");
             event.as_object_mut().unwrap().remove("channel_type");
         }
-        let mut frame = events_envelope(ts(message), event);
+        self.send_event(ts(message), event);
+    }
+
+    fn send_event(&self, id: &str, event: Value) {
+        let mut frame = events_envelope(id, event);
         frame["payload"]["team_id"] = json!(WORKSPACE);
         self.see(|chats| {
             chats
@@ -916,7 +932,7 @@ async fn a_message_missed_while_the_connection_was_lost_is_answered_without_a_re
             let before = world.asked().len();
             let missed = said(channel, Some(&root), ASKER, "please redo it in blue");
             world.lose_connection(loss, &[missed]).await;
-            world.caught_up(2).await;
+            world.wait_for_catchup_reports(2).await;
             world.answers(posts + 1).await;
             let turns = world.turns_since(before);
             assert_eq!(turns.len(), 1, "{channel}: {turns:#?}");
@@ -1383,6 +1399,78 @@ async fn old_marks_are_removed_without_changing_the_store_schema() {
     assert!(saved["chats"].get(DIRECT).is_none());
 }
 
+impl World {
+    async fn restart_parked(
+        &self,
+        method: &'static str,
+        channel: &'static str,
+        root: &str,
+    ) -> Running {
+        let before = self.see(|chats| {
+            chats.parked.insert((method, channel));
+            chats.calls.len()
+        });
+        // The HTTP timeout and the live wait must start at the same instant.
+        tokio::time::pause();
+        let running = self.boot();
+        yield_until("catch-up reaches the parked read", || {
+            self.see(|chats| {
+                chats.calls[before..]
+                    .iter()
+                    .any(|(name, query)| name == method && query["channel"] == channel)
+            })
+        })
+        .await;
+        assert!(
+            self.see(|chats| chats.calls[before..].iter().any(|(name, query)| {
+                name == "conversations.replies"
+                    && query["channel"] == channel
+                    && query["ts"] == root
+            }))
+        );
+        running
+    }
+
+    async fn await_ack(&self, id: &str) {
+        yield_until("the gateway acknowledges the envelope", || {
+            self.see(|chats| chats.acks.iter().any(|ack| ack == id))
+        })
+        .await;
+    }
+
+    async fn socket_round_trip(&self, id: &str) {
+        self.send_event(id, json!({"type": "user_typing"}));
+        self.await_ack(id).await;
+    }
+
+    async fn wait_out_live_deadline(&self, answered: usize) {
+        // Slack acknowledges before admission, but reads the next frame only after it.
+        self.socket_round_trip("admitted").await;
+        let tick = Duration::from_millis(1);
+        tokio::time::advance(Duration::from_secs(30) - tick).await;
+        self.socket_round_trip("still-held").await;
+        assert_eq!(self.events("gateway_slack_catchup_abandoned"), 0);
+        assert_eq!(self.events("gateway_slack_catchup"), 1);
+        assert_eq!(self.asked().len(), answered);
+        assert_eq!(self.see(|chats| chats.posts.len()), answered);
+
+        tokio::time::advance(2 * tick).await;
+        tokio::time::resume();
+        let posted = self.until("the live message is answered", |world| {
+            world.see(|chats| chats.posts.len() > answered)
+        });
+        tokio::time::timeout(Duration::from_secs(5), posted)
+            .await
+            .expect("the live message runs after the wait expires");
+        self.see(|chats| chats.parked.clear());
+        self.answers(answered + 1).await;
+        assert_eq!(self.events("gateway_slack_catchup_abandoned"), 1);
+        assert_eq!(self.events("gateway_slack_catchup_retry"), 0);
+        assert_eq!(self.events("gateway_slack_catchup_read_failed"), 0);
+        assert_eq!(self.see(|chats| chats.connections), 2);
+    }
+}
+
 #[tokio::test]
 async fn a_live_message_waits_thirty_seconds_for_a_stuck_look_then_opens_the_chat() {
     let world = World::new().await;
@@ -1395,34 +1483,27 @@ async fn a_live_message_waits_thirty_seconds_for_a_stuck_look_then_opens_the_cha
         COLLEAGUE,
         "an older question still in Slack",
     ));
-    world.see(|chats| chats.parked.insert(("conversations.replies", CHANNEL)));
-    let second = world.start().await;
+    let second = world
+        .restart_parked("conversations.replies", CHANNEL, &root)
+        .await;
     let live = said(
         CHANNEL,
         Some(&root),
         ASKER,
         "<@U0BOTBOT> proceed from this live request",
     );
-    let since = tokio::time::Instant::now();
+    let since = Instant::now();
     world.deliver(&live);
-    tokio::time::timeout(Duration::from_secs(5), world.acknowledged(&live))
-        .await
-        .unwrap();
+    world.await_ack(ts(&live)).await;
+    assert!(since.elapsed() < Duration::from_secs(5));
     let unrelated = said(CHANNEL, None, ASKER, "<@U0BOTBOT> a different thread");
     world.deliver(&unrelated);
-    world.answers(2).await;
-    assert!(world.turns_since(1)[0].contains("a different thread"));
-    tokio::time::timeout(Duration::from_secs(35), async {
-        while world.see(|chats| chats.posts.len()) < 3 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    yield_until("the other thread is answered", || {
+        world.see(|chats| chats.posts.len() >= 2)
     })
-    .await
-    .expect("a stuck page does not hold a live message indefinitely");
-    assert!(since.elapsed() >= Duration::from_secs(30));
-    assert_eq!(world.events("gateway_slack_catchup_abandoned"), 1);
-    world.see(|chats| chats.parked.clear());
-    world.answers(3).await;
+    .await;
+    assert!(world.turns_since(1)[0].contains("a different thread"));
+    world.wait_out_live_deadline(2).await;
     let turns = world.turns_since(1).join("\n");
     assert!(turns.contains("proceed from this live request"));
     assert!(!turns.contains("an older question still in Slack"));
@@ -2279,19 +2360,9 @@ async fn rows_of_a_channel_whose_kind_was_never_confirmed_are_not_released() {
         COLLEAGUE,
         "written while the channel was private",
     ));
-    world.see(|chats| {
-        chats.private_became_public = true;
-        chats.parked.insert(("conversations.info", PRIVATE));
-    });
-    let second = world.start().await;
-    world
-        .until("the replies are read and the kind is asked for", |world| {
-            world.see(|chats| {
-                chats.calls.iter().any(|(method, query)| {
-                    method == "conversations.info" && query["channel"] == PRIVATE
-                })
-            })
-        })
+    world.see(|chats| chats.private_became_public = true);
+    let second = world
+        .restart_parked("conversations.info", PRIVATE, &root)
         .await;
     let mut live = said(
         PRIVATE,
@@ -2301,21 +2372,12 @@ async fn rows_of_a_channel_whose_kind_was_never_confirmed_are_not_released() {
     );
     live["channel_type"] = json!("channel");
     world.deliver(&live);
-    tokio::time::timeout(Duration::from_secs(35), async {
-        while world.see(|chats| chats.posts.len()) < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("a stalled kind does not hold a live message indefinitely");
-    world.answers(2).await;
-    assert_eq!(world.events("gateway_slack_catchup_abandoned"), 1);
+    world.wait_out_live_deadline(1).await;
     let turns = world.turns_since(before);
     assert_eq!(turns.len(), 1, "{turns:#?}");
     assert!(turns[0].contains("proceed from this live request"));
     let prompts = world.see(|chats| json!(chats.asked).to_string());
     assert!(!prompts.contains("written while the channel was private"));
-    world.see(|chats| chats.parked.clear());
     second.stop().await;
     let journal = world.directory.path().join("journal");
     assert_ne!(

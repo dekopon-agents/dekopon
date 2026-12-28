@@ -369,7 +369,10 @@ async fn only_a_new_run_on_the_followed_pull_requests_current_commit_wakes() {
         temporary(),
         vec![final_answer("First."), final_answer("Last.")],
         settings,
-        Timing::default(),
+        Timing {
+            max_concurrent_sessions: Some(4),
+            ..Timing::default()
+        },
     )
     .await;
     deliver(address, "workflow_run", finished(1, 780, "failure"), "one").await;
@@ -600,7 +603,11 @@ async fn a_turn_a_channels_follow_started_lists_and_cancels_only_that_channels_f
             final_answer("Yours finished."),
         ],
         settings,
-        Timing::default(),
+        Timing {
+            // The GitHub turns for both pull requests can still hold permits when the chat wake fires.
+            max_concurrent_sessions: Some(3),
+            ..Timing::default()
+        },
     )
     .await;
     deliver(address, "workflow_run", finished(1, 780, "failure"), "one").await;
@@ -645,9 +652,14 @@ async fn a_turn_a_channels_follow_started_lists_and_cancels_only_that_channels_f
         "Yours finished."
     );
     let (_, request) = fixture.prompt(7).pop().unwrap();
+    assert_eq!(request.matches("finished: ").count(), 1, "{request}");
     assert!(request.contains("ci.yml #3 finished: success"), "{request}");
     assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 8);
     let directory = fixture.shutdown().await;
+    assert_eq!(
+        root.thread().transcript().authors(),
+        ["ualice", "udekopon", "udekopon"]
+    );
     let mut left = stored(directory.path())
         .iter()
         .map(|row| row["id"].as_u64().unwrap())

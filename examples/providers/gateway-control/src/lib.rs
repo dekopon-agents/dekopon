@@ -70,12 +70,12 @@ enum AgentOperation {
     Models,
     /// Run a task on another model with optional text from stdin and print its answer
     #[command(after_help = format!(
-        "Example: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  {PICKUP}\n  A subagent that runs out of time answers with what it has, and its last line says so.\n\n{MODELS_HINT}"
+        "Example: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  {PICKUP}\n  Under the answer you see how the run ended and what it used, for example [s7 completed · reviewer high · 190 s · 41k tokens].\n\n{MODELS_HINT}"
     ))]
     Spawn(SpawnInput),
     /// Message a running or ended subagent or ask your parent
     #[command(
-        after_help = format!("{PICKUP} An ended subagent prints its answer here. Use --steer only while it runs.\n\nA running subagent reads the message at its next step. A script it is running finishes first.\nMessaging a running subagent costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message 3.482913 \"r-7313\"  # answer the one that asked; its question shows this number\n  dekopon agent message 3 \"wrap it up\"  # tell every subagent in job 3\n  dekopon agent message 0 \"which release?\"")
+        after_help = format!("{PICKUP} An ended subagent prints its answer here. Use --steer only while it runs.\n\nA running subagent reads the message at its next step. A script it is running finishes first.\nMessaging a running subagent costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message s7 \"r-7313\"  # answer the ID shown in the question\n  dekopon agent message parent \"which release?\"")
     )]
     Message(MessageInput),
 }
@@ -306,7 +306,7 @@ enum Reply {
     Json,
     Answer,
     Pickup,
-    Message,
+    JobHint,
     Question,
     Logs,
     Models,
@@ -317,25 +317,18 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
         .send(request)
         .map_err(|error| match (&reply, error.code) {
             (
-                Reply::Message,
-                code @ (HttpErrorCode::Timeout
-                | HttpErrorCode::Protocol
-                | HttpErrorCode::ResponseTooLarge
-                | HttpErrorCode::Internal),
-            ) => ControlError::Uncertain(code),
-            (
                 Reply::Question,
                 code @ (HttpErrorCode::Timeout
                 | HttpErrorCode::Protocol
                 | HttpErrorCode::ResponseTooLarge
                 | HttpErrorCode::Internal),
             ) => ControlError::UncertainQuestion(code),
-            (Reply::Pickup, code) => ControlError::PickupFailed(code),
             (Reply::Logs, HttpErrorCode::Denied) => ControlError::LogsDenied,
             (Reply::Answer, HttpErrorCode::Denied) => ControlError::SpawnDenied,
-            (Reply::Message | Reply::Question, HttpErrorCode::Denied) => {
+            (Reply::JobHint | Reply::Question | Reply::Pickup, HttpErrorCode::Denied) => {
                 ControlError::MessageDenied
             }
+            (Reply::Pickup, code) => ControlError::PickupFailed(code),
             (_, code) => ControlError::Request(code),
         })?;
     if response.status != 200 {
@@ -347,7 +340,7 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
                 Reply::Json
                 | Reply::Answer
                 | Reply::Pickup
-                | Reply::Message
+                | Reply::JobHint
                 | Reply::Question
                 | Reply::Logs
                 | Reply::Models,
@@ -384,7 +377,7 @@ fn render(reply: Reply, body: &[u8], out: &mut impl io::Write) -> Result<(), Con
         }
         Reply::Logs
         | Reply::Json
-        | Reply::Message
+        | Reply::JobHint
         | Reply::Question
         | Reply::Answer
         | Reply::Pickup => out.write_all(body).map_err(output)?,
@@ -409,7 +402,6 @@ enum ControlError {
     Encode(serde_json::Error),
     EmptyMessage,
     LongMessage,
-    Uncertain(HttpErrorCode),
     UncertainQuestion(HttpErrorCode),
     Inspection(serde_json::Error),
     OperationRefused(u16, String),
@@ -426,7 +418,7 @@ impl fmt::Display for ControlError {
                 "the broker could not send the gateway control request: {code}"
             ),
             Self::SpawnDenied => f.write_str(MODELS_HINT),
-            Self::PickupFailed(code) => write!(f, "could not get the helper's answer ({code}). Check its work before starting again"),
+            Self::PickupFailed(code) => write!(f, "could not get the subagent's answer ({code}). Check its work before starting again"),
             Self::LogsDenied => f.write_str("check jobs for background answers or ask for gateway-control.agent.logs"),
             Self::MessageDenied => f.write_str(
                 "check a subagent with jobs, or put a question for the agent that started you in your final answer",
@@ -444,10 +436,6 @@ impl fmt::Display for ControlError {
                 f.write_str("the message is empty; include text after the target")
             }
             Self::LongMessage => f.write_str("the message is over 8192 bytes as JSON; shorten it"),
-            Self::Uncertain(code) => write!(
-                f,
-                "the message may or may not have been sent: {code}; check jobs before sending again"
-            ),
             Self::UncertainQuestion(code) => write!(
                 f,
                 "the question may or may not have been sent: {code}; carry on, and put it in your final answer if no answer comes"
@@ -471,8 +459,7 @@ impl Failure for ControlError {
     fn code(&self) -> Code {
         Code::new(match self {
             Self::Endpoint(_) | Self::Build(_) => "invalid-endpoint",
-            Self::Uncertain(_)
-            | Self::UncertainQuestion(_)
+            Self::UncertainQuestion(_)
             | Self::Request(_)
             | Self::SpawnDenied
             | Self::PickupFailed(_)

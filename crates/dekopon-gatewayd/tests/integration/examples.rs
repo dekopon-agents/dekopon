@@ -235,13 +235,7 @@ fn gateway_check_lists_retired_memory_keys_and_their_replacements() {
         config["routes"][0]["memory"] = json!({"mode": mode, "recall": recall});
         config["sessions"]["journal"] = json!({"path": "journal"});
         write_gateway_fixture(&path, &config.to_string());
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
-            .arg("check")
-            .arg(&path)
-            .args(["--output", "json"])
-            .env_clear()
-            .output()
-            .unwrap();
+        let output = gateway_check(&path, None);
         assert!(!output.status.success());
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let problems = report["problems"].as_array().unwrap();
@@ -287,13 +281,7 @@ fn gateway_check_refuses_a_config_directory_whose_listeners_clash() {
                 "secretEnv": "CHECK_SECRET", "subject": "drn:slack:user:t0123abc:u0123abc"}),
         ]);
         write_gateway_fixture(&directory.join("gatewayd.yaml"), &config.to_string());
-        std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
-            .arg("check")
-            .arg(&directory)
-            .args(["--output", "json"])
-            .env_clear()
-            .output()
-            .unwrap()
+        gateway_check(&directory, None)
     };
 
     let clash = check(9080);
@@ -315,21 +303,81 @@ fn gateway_check_refuses_a_config_directory_whose_listeners_clash() {
     );
 }
 
-fn assert_gateway_check_passes(
-    name: &str,
+#[test]
+fn gateway_check_refuses_a_repeated_budget_name_in_one_file() {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("gatewayd.yaml");
+    let agent = read("dekopon.yaml");
+    let second = agent.replace("conditional-writer", "reviewer");
+    write_gateway_fixture(
+        &temporary.path().join("dekopon.yaml"),
+        &format!("{agent}\n---\n{second}"),
+    );
+    let config = r#"apiVersion: dekopon.dev/gatewayd/v1alpha1
+catalogPath: dekopon.yaml
+systemInstructions: 12345
+broker: {socketPath: broker.sock, serverUid: 501}
+transports:
+  - {name: chat, kind: discordGateway, botTokenEnv: CHAT_BOT_TOKEN}
+models:
+  - name: local
+    kind: openaiCompatible
+    endpoint: http://127.0.0.1:11434/v1
+    model: "123"
+    timeoutMs: 1000
+    classes: [reasoning]
+routes:
+  - {transport: chat, conversation: {kind: [directMessage]}, agent: conditional-writer}
+  - {transport: chat, conversation: {kind: [channel]}, agent: reviewer}
+metering:
+  budgets:
+    reviewer: {meters: [{kind: fixed, limit: 100, period: 1d}]}
+    "reviewer": {meters: [{kind: rolling, limit: 200, period: 5h}]}
+"#;
+    write_gateway_fixture(
+        &path,
+        &config.replace("\"reviewer\":", "conditional-writer:"),
+    );
+    assert_gateway_check_passes("distinct budgets", &path, None);
+
+    write_gateway_fixture(&path, config);
+    let output = gateway_check(&path, None);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let [problem] = report["problems"].as_array().unwrap().as_slice() else {
+        panic!("expected one duplicate key error: {report}");
+    };
+    let problem = problem.as_str().unwrap();
+    assert!(problem.contains(path.to_str().unwrap()), "{problem}");
+    assert!(
+        problem.contains("duplicate entry with key \"reviewer\""),
+        "{problem}"
+    );
+    assert!(problem.contains("at line "), "{problem}");
+}
+
+fn gateway_check(
     config: &std::path::Path,
     catalog: Option<&std::path::Path>,
-) {
+) -> std::process::Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"));
     command.arg("check").arg(config);
     if let Some(catalog) = catalog {
         command.arg("--catalog").arg(catalog);
     }
-    let output = command
+    command
         .args(["--output", "json"])
         .env_clear()
         .output()
-        .expect("run gateway check");
+        .expect("run gateway check")
+}
+
+fn assert_gateway_check_passes(
+    name: &str,
+    config: &std::path::Path,
+    catalog: Option<&std::path::Path>,
+) {
+    let output = gateway_check(config, catalog);
     assert!(
         output.status.success(),
         "{name}: {}{}",

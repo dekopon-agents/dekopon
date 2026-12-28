@@ -3,7 +3,7 @@ use super::*;
 use crate::transport::{
     SlackRoomText,
     slack::{
-        SlackTransport,
+        SlackTransport, notification_length,
         question::{Pending, Press, Resolution},
     },
 };
@@ -187,7 +187,7 @@ fn which_format() -> Question {
     }
 }
 
-async fn asked(chat: Chat, question: Question) -> (Arc<dyn ChatDriver>, Value) {
+async fn posted(chat: Chat, question: Question) -> (Arc<dyn ChatDriver>, Value) {
     let http = spawn_http_mock(slack_handler(Vec::new()));
     let driver = slack(&http.base).driver();
     let target = inbound(chat, "").liveness.unwrap();
@@ -197,7 +197,13 @@ async fn asked(chat: Chat, question: Question) -> (Arc<dyn ChatDriver>, Value) {
         .ask(&target, pending(chat, question))
         .await
         .unwrap();
-    (driver, as_slack_returns(question_post(&http)))
+    assert_eq!(http.calls().len(), 1);
+    (driver, question_post(&http))
+}
+
+async fn asked(chat: Chat, question: Question) -> (Arc<dyn ChatDriver>, Value) {
+    let (driver, post) = posted(chat, question).await;
+    (driver, as_slack_returns(post))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -334,6 +340,132 @@ async fn a_restart_changes_nothing_a_question_showed_and_its_first_press_is_the_
         resolve(&driver, next_press(&mut restarted).await, &routes).is_none(),
         "a second press"
     );
+}
+
+fn sixteen_link_watch() -> String {
+    let mut watch = String::from("Set this GitHub watch here?\n");
+    for id in 1..=16 {
+        watch.push_str(&format!(
+            "https://github.com/acme/widget/pull/{id}: runs on the current commit ending in failure, timed_out, startup_failure, and closing, which ends this link. Passing runs stay quiet. Check now: gh pr checks {id} -R acme/widget\n"
+        ));
+    }
+    watch.push_str("Report the failing checks & include the first error for each pull request.\n");
+    for id in 1..=16 {
+        watch.push_str(&format!(
+            "#{id}: compare the logs with build <baseline-{id}>.\n"
+        ));
+    }
+    watch.push_str("\nYes also lets me set future repeating reminders and GitHub watches for you across chats. Just this once allows only this one. The other choices skip this and stop suggestions for 30 days or forever.");
+    assert!(watch.chars().count() > 4_000);
+    watch
+}
+
+fn assert_repeat_notifications(post: &Value, edit: &Value, question: &str) {
+    let labels = "Yes / Just this once / Not for 30 days / Never";
+    let (proposal, consent) = question.rsplit_once("\n\n").unwrap();
+    for (body, selection) in [(post, ""), (edit, "\nSelected: Just this once")] {
+        let text = body["text"].as_str().unwrap();
+        let full = format!("{question}\n{labels}{selection}");
+        if notification_length(&full) <= 3_000 {
+            assert_eq!(text, full);
+        } else {
+            assert!(text.starts_with(proposal.lines().next().unwrap()));
+            assert!(
+                text.ends_with(&format!("{consent}\n{labels}{selection}")),
+                "missing consent or choices in {text}"
+            );
+            assert!(text.contains("[Proposal shortened.]"));
+            assert!(notification_length(text) <= 3_000);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_repeat_offer_and_its_choice_survive_restart_in_one_message() {
+    let routes = any_chat("reviewer").await;
+    let limit = format!("{}<🔎&", "a".repeat(2_997));
+    for (proposal, count) in [
+        (sixteen_link_watch(), 2),
+        (format!("{limit}>"), 2),
+        (limit, 1),
+    ] {
+        let question = Question {
+            kind: dekopon_shell::QuestionKind::RepeatingWakes,
+            question: proposal,
+            choices: crate::wake::REPEAT_ANSWERS
+                .map(|(label, _)| label.to_owned())
+                .into(),
+            snippet: None,
+            diff_url: None,
+        };
+        let (asker, post) = posted(Chat::Group, question.clone()).await;
+        let (actions, sections) = post["blocks"].as_array().unwrap().split_last().unwrap();
+        let mut shown = String::new();
+        for block in sections {
+            assert_eq!(block["type"], "section");
+            assert_eq!(block["text"]["type"], "plain_text");
+            let part = block["text"]["text"].as_str().unwrap();
+            let length = part.chars().count();
+            assert!(
+                (1..=3_000).contains(&length),
+                "{length} characters in one section"
+            );
+            shown.push_str(part);
+        }
+        assert_eq!(shown, question.question);
+        assert_eq!(sections.len(), count);
+        assert!(notification_length(post["text"].as_str().unwrap()) <= 3_000);
+        assert_eq!(actions["type"], "actions");
+        let buttons = actions["elements"].as_array().unwrap();
+        assert_eq!(buttons.len(), 4);
+        for (button, label) in buttons.iter().zip(&question.choices) {
+            assert_eq!(button["text"]["text"], *label);
+        }
+        let message = as_slack_returns(post.clone());
+        let mut transport = gateway(vec![
+            press_frame("U2", &message, 0),
+            press_frame("U1", &message, 1),
+            press_frame("U1", &message, 1),
+            press_frame("U1", &message, 0),
+        ])
+        .await;
+        let remembered = resolve(&asker, next_press(&mut transport).await, &routes).unwrap();
+        let restarted = transport.driver();
+        let rebuilt = resolve(&restarted, next_press(&mut transport).await, &routes).unwrap();
+        assert_eq!(rebuilt.edit, remembered.edit);
+        assert!(rebuilt.choice.is_none() && remembered.choice.is_none());
+        let (selected, edited) = rebuilt.edit["blocks"]
+            .as_array()
+            .unwrap()
+            .split_last()
+            .unwrap();
+        assert_eq!(edited, sections);
+        assert_eq!(slack_size_error("chat.update", &rebuilt.edit), None);
+        let fallback = rebuilt.edit["text"].as_str().unwrap();
+        assert!(fallback.ends_with("Selected: Just this once"));
+        if shown.contains('\n') {
+            assert!(
+                sections[0]["text"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with('\n')
+            );
+            assert_repeat_notifications(&post, &rebuilt.edit, &shown);
+        }
+        assert_eq!(selected["type"], "section");
+        assert_eq!(selected["text"]["text"], "Selected: Just this once");
+        let text = rebuilt.message.unwrap().text;
+        assert!(text.contains(&format!(
+            "Question: {}\nSelected: Just this once",
+            question.text()
+        )));
+        assert!(text.contains("--asked for this one only"));
+        assert_eq!(
+            remembered.message.unwrap().text,
+            format!("{text}\nOriginal request:\nFormat the result")
+        );
+        assert!(resolve(&restarted, next_press(&mut transport).await, &routes).is_none());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

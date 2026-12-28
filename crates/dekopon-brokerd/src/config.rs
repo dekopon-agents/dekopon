@@ -483,7 +483,10 @@ pub struct BrokerChanges {
 const PROVIDER_LOCK_DIGEST: &str = "providerLockDigest";
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ConfigSnapshot(BTreeMap<String, (Disposition, serde_yaml::Value)>);
+pub(crate) struct ConfigSnapshot {
+    sources: BTreeMap<String, (Disposition, serde_yaml::Value)>,
+    authored_policies: Option<(Disposition, serde_yaml::Value)>,
+}
 
 impl ConfigSnapshot {
     fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self, ConfigError> {
@@ -505,8 +508,8 @@ impl ConfigSnapshot {
             "capabilities",
             "memories",
         ];
-        Self(
-            mapping
+        Self {
+            sources: mapping
                 .iter()
                 .filter_map(|(key, value)| {
                     let key = key.as_str()?;
@@ -518,7 +521,8 @@ impl ConfigSnapshot {
                     Some((key.to_owned(), (disposition, value.clone())))
                 })
                 .collect(),
-        )
+            authored_policies: None,
+        }
     }
 
     pub(crate) fn record_policies(&mut self, policies: &str, generated: &str) {
@@ -530,7 +534,7 @@ impl ConfigSnapshot {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        self.0.insert(
+        self.authored_policies = self.sources.insert(
             "policies".to_owned(),
             (Disposition::Swap, serde_yaml::Value::String(policy_hash)),
         );
@@ -581,7 +585,7 @@ impl ConfigSnapshot {
                 path.display()
             )));
         }
-        self.0.insert(
+        self.sources.insert(
             "providerArtifacts".to_owned(),
             (Disposition::Restart, serde_yaml::Value::Sequence(digests)),
         );
@@ -596,7 +600,7 @@ impl ConfigSnapshot {
                 )
             })
             .collect();
-        self.0.insert(
+        self.sources.insert(
             "caBundles".to_owned(),
             (Disposition::Restart, serde_yaml::Value::Sequence(bundles)),
         );
@@ -624,7 +628,7 @@ impl ConfigSnapshot {
                     ),
                 },
             })?;
-            self.0
+            self.sources
                 .insert("secretMapReferences".to_owned(), (Disposition::Swap, value));
         }
         Ok(())
@@ -632,7 +636,7 @@ impl ConfigSnapshot {
 
     pub(crate) fn record_lock(&mut self, lock: Option<&LoadedLock>) {
         if let Some(lock) = lock {
-            self.0.insert(
+            self.sources.insert(
                 PROVIDER_LOCK_DIGEST.to_owned(),
                 (
                     Disposition::Restart,
@@ -646,7 +650,7 @@ impl ConfigSnapshot {
         use sha2::{Digest as _, Sha256};
         // Arbitrary provider settings can contain private values; their contents are not evidence.
         let sources = self
-            .0
+            .sources
             .iter()
             .filter(|(key, _)| key.as_str() != "providerSettings")
             .map(|(key, (_, value))| (key, value))
@@ -666,15 +670,15 @@ impl ConfigSnapshot {
         &'a self,
         next: &'a Self,
     ) -> impl Iterator<Item = (&'a str, Disposition)> {
-        self.0
+        self.sources
             .keys()
-            .chain(next.0.keys())
+            .chain(next.sources.keys())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter_map(move |category| {
                 let null = serde_yaml::Value::Null;
-                let current = self.0.get(category);
-                let proposed = next.0.get(category);
+                let current = self.sources.get(category);
+                let proposed = next.sources.get(category);
                 let (disposition, _) = current.or(proposed)?;
                 let old = current.map_or(&null, |(_, value)| value);
                 let new = proposed.map_or(&null, |(_, value)| value);
@@ -694,8 +698,8 @@ impl ConfigSnapshot {
             Resident::Assets => "assets",
         };
         let null = serde_yaml::Value::Null;
-        self.0.get(category).map_or(&null, |(_, value)| value)
-            == next.0.get(category).map_or(&null, |(_, value)| value)
+        self.sources.get(category).map_or(&null, |(_, value)| value)
+            == next.sources.get(category).map_or(&null, |(_, value)| value)
     }
 
     pub(crate) fn restart_required(&self, next: &Self) -> Vec<String> {
@@ -812,8 +816,12 @@ impl DiffSnapshot {
         .flatten()
         .collect();
         if !skipped.is_empty() {
-            self.snapshot.0.remove(PROVIDER_LOCK_DIGEST);
-            next.snapshot.0.remove(PROVIDER_LOCK_DIGEST);
+            for snapshot in [&mut self.snapshot, &mut next.snapshot] {
+                snapshot.sources.remove(PROVIDER_LOCK_DIGEST);
+                if let Some(authored) = snapshot.authored_policies.take() {
+                    snapshot.sources.insert("policies".to_owned(), authored);
+                }
+            }
         }
         let mut changes = self.snapshot.changes(&next.snapshot);
         changes.managed_set_validation_skipped = skipped;
@@ -826,7 +834,7 @@ impl DiffSnapshot {
     ) -> Result<(), ConfigError> {
         let base = self.source.parent().ok_or(ConfigError::MissingParent)?;
         let Some((_, serde_yaml::Value::Sequence(artifacts))) =
-            self.snapshot.0.get_mut("providerArtifacts")
+            self.snapshot.sources.get_mut("providerArtifacts")
         else {
             return Ok(());
         };
@@ -1212,6 +1220,16 @@ fn resolve_future_path(path: PathBuf) -> Result<PathBuf, ConfigError> {
         source,
     })?;
     Ok(parent.join(name))
+}
+
+pub(super) async fn resolve_map_path(path: &Path) -> Result<PathBuf, ConfigError> {
+    let owned = path.to_path_buf();
+    offload(move || resolve_future_path(owned))
+        .await
+        .map_err(|join| ConfigError::ResolvePath {
+            path: path.to_path_buf(),
+            source: io::Error::other(dekopon_core::TaskOutcome::from(join)),
+        })?
 }
 
 fn expand_provider_entry(path: &Path, expected_uid: u32) -> Result<Vec<PathBuf>, ConfigError> {

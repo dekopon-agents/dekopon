@@ -73,11 +73,11 @@ impl Caller {
     }
 
     // A subagent cannot start jobs, so its own spawn blocks it, as a turn's does.
-    pub(crate) fn child(self, number: impl FnOnce(JobId) -> Option<SubagentId>) -> Option<Self> {
-        Some(Self::Subagent(match self {
-            Self::Job(id) => Parent::Free(number(id)?),
+    pub(crate) fn child(self, id: HelperId) -> Self {
+        Self::Subagent(match self {
+            Self::Job(job) => Parent::Free(SubagentId::new(job, id.0)),
             Self::Turn | Self::Subagent(_) => Parent::Blocked(self.job()),
-        }))
+        })
     }
 }
 
@@ -244,7 +244,8 @@ impl TurnCalls {
 
     pub(crate) fn freeze_for_job(&mut self, id: JobId) {
         self.caller = Caller::Job(id);
-        self.notes = Arc::new(Mutex::new("job.notes", Default::default()));
+        let notes = self.notes.lock().for_job();
+        self.notes = Arc::new(Mutex::new("job.notes", notes));
         if let Running::Turn(current) = &self.running {
             let model = Arc::clone(&current.borrow());
             self.running = Running::Selected(model);

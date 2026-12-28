@@ -5,7 +5,9 @@
     clippy::unwrap_used,
     reason = "tests spawn, join and build runtimes freely; production sites carry their own expectation"
 )]
-use dekopon_process::{CallBudget, ExitCode, JobId, JobSummary, Limits, TreeContext};
+use dekopon_process::{
+    CallBudget, ExitCode, JobId, JobSummary, Limits, SubagentHandle, TreeContext,
+};
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::mpsc, time::Duration};
 
@@ -1184,6 +1186,15 @@ fn a_huge_pattern_or_position_list_is_refused_with_the_limit() {
         assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
         assert_eq!(outcome.output, refusal);
     }
+}
+
+#[test]
+fn sort_help_shows_where_the_numeric_key_stops() {
+    let example = r"printf '1e3\n5\n' | sort -rn";
+    let help = output("sort --help");
+    assert!(help.contains(example));
+    assert!(help.contains("leading decimal"));
+    assert_eq!(output(example), "5\n1e3");
 }
 
 #[test]
@@ -2756,6 +2767,19 @@ fn bash_help_shows_how_to_quote_patterns_and_trim_an_extension() {
 }
 
 #[test]
+fn shell_help_compares_saved_output_with_a_backslash_literally() {
+    let comparison = r#"[[ $actual == "$saved" ]]"#;
+    for command in ["bash --help", "sh --help"] {
+        let help = output(command);
+        assert!(help.contains(comparison), "{command}");
+        assert!(help.contains("backslash"), "{command}");
+    }
+    let setup = r#"actual='{"text":"a\"b"}'; saved=$actual"#;
+    assert_eq!(code(&format!("{setup}; {comparison}")), 0);
+    assert_eq!(code(&format!("{setup}; [[ $actual == $saved ]]")), 1);
+}
+
+#[test]
 fn nested_parameter_expansions_have_a_ceiling_rather_than_a_stack_overflow() {
     let deep = format!("echo {}x{}", "${a:-".repeat(200), "}".repeat(200));
     let outcome = run(&deep);
@@ -3872,6 +3896,7 @@ struct StubJobs {
     waited: Mutex<Vec<JobId>>,
     evicted: Mutex<Vec<JobId>>,
     killed: Mutex<Vec<JobId>>,
+    killed_subagents: Mutex<Vec<SubagentHandle>>,
 }
 
 impl StubJobs {
@@ -4000,6 +4025,43 @@ impl JobControl for StubJobs {
     fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
         self.killed.lock().push(id);
         Ok(())
+    }
+
+    fn kill_subagent(&self, id: SubagentHandle) -> Result<(), JobRefusal> {
+        self.killed_subagents.lock().push(id);
+        Ok(())
+    }
+}
+
+#[test]
+fn an_invalid_subagent_id_stops_nothing_in_a_mixed_kill() {
+    let invoker = WithJobs::default();
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for id in ["%s7", "3.1", "parent", "s0", "s07", "s+7", "s3.1"] {
+        let outcome = shell.run(&format!("kill 1 s7 {id}"), &invoker);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{id}: {outcome:?}");
+        for hint in [
+            "`jobs`",
+            "`kill s7` stops one subagent and its work",
+            "`kill 4` or `kill %4` stops the whole job and its descendants",
+        ] {
+            assert!(outcome.output.contains(hint), "{id}: {outcome:?}");
+        }
+        assert!(invoker.jobs.killed.lock().is_empty());
+        assert!(invoker.jobs.killed_subagents.lock().is_empty());
+    }
+    let outcome = shell.run("kill %4 s7", &invoker);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(*invoker.jobs.killed.lock(), [JobId::new(4)]);
+    assert_eq!(*invoker.jobs.killed_subagents.lock(), [SubagentHandle(7)]);
+}
+
+#[test]
+fn job_only_commands_ask_for_a_job_number() {
+    for script in ["wait s7", "jobs --result s7"] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+        assert_eq!(outcome.output, "expected a job id: %N or N");
     }
 }
 
@@ -4896,6 +4958,9 @@ fn waiting_for_more_jobs_than_a_script_previews_loses_none_of_their_results() {
 
 #[test]
 fn job_help_explains_collection_and_cost() {
+    let kill = run("kill --help").output;
+    assert!(kill.contains("`kill s7` stops one subagent"));
+    assert!(kill.contains("`kill 4` stops the whole job"));
     let wait = run("wait --help").output;
     assert!(wait.contains("print what each wrote"));
     assert!(wait.contains("Files a job wrote with `> NAME` can be read after its wait."));

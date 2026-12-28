@@ -2080,6 +2080,68 @@ pub(crate) fn retry_after_from_body(body: &Value, max: Duration) -> Option<Retry
     })
 }
 
+#[derive(Clone, Copy)]
+enum MessagePurpose {
+    Reply,
+    Reaction,
+    Footer,
+}
+
+impl MessagePurpose {
+    fn reply_parts(
+        text: &str,
+        suffix: Option<&str>,
+        max: usize,
+        unit: TextUnit,
+        confirmed: Option<usize>,
+    ) -> impl Iterator<Item = (Self, Chunk)> + use<> {
+        let (chunks, standalone) = crate::progress::Footer::parts(text, suffix, max, unit);
+        let last = if confirmed.is_some() || !chunks.is_empty() {
+            Self::Footer
+        } else {
+            Self::Reply
+        };
+        chunks
+            .into_iter()
+            .map(|chunk| (Self::Reply, chunk))
+            .chain(standalone.map(|chunk| (last, chunk)))
+    }
+
+    fn retry(self) -> RateLimitRetry {
+        match self {
+            Self::Reply => RateLimitRetry::Once,
+            Self::Reaction | Self::Footer => RateLimitRetry::Never,
+        }
+    }
+
+    fn finish(self, result: Result<(), TransportError>) -> Result<(), TransportError> {
+        match self {
+            Self::Reply | Self::Reaction => result,
+            Self::Footer => {
+                let Err(error) = result else { return Ok(()) };
+                let mut status = None;
+                let mut service_code = None;
+                if let TransportError::ReplyRefused {
+                    status: http,
+                    service_code: code,
+                } = &error
+                {
+                    status = Some(*http);
+                    service_code = *code;
+                }
+                tracing::info!(
+                    event = "gateway_footer_failed",
+                    error.type = error.category(),
+                    http.response.status_code = status,
+                    service_code,
+                    "gateway.footer.failed"
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
 enum RateLimitRetry {
     Once,
     Never,
@@ -2147,19 +2209,6 @@ fn reply_body(
             Ok(Value::Null)
         }
         Err(error) => Err(TransportError::MalformedResponse(error)),
-    }
-}
-
-fn reply_refused(status: reqwest::StatusCode, service_code: Option<i64>) -> TransportError {
-    dekopon_core::warn_event!(
-        event: "gateway_reply_refused",
-        class: "service",
-        http.response.status_code = status.as_u16(),
-        service_code
-    );
-    TransportError::ReplyRefused {
-        status: status.as_u16(),
-        service_code,
     }
 }
 
