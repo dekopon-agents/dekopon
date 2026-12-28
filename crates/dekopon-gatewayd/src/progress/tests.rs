@@ -2325,6 +2325,7 @@ fn telegram_target() -> LivenessTarget {
 enum TelegramEdit {
     Disconnect,
     Withhold,
+    UnconfirmedWithDelay,
     Reply(u16, &'static str),
 }
 
@@ -2339,8 +2340,9 @@ async fn telegram_turn(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let stream = settings.settings.stream;
+    let driver = crate::tests::telegram_with(&base, LivenessMode::Native).driver();
     let mut input = inputs(
-        crate::tests::telegram_with(&base, LivenessMode::Native).driver(),
+        Arc::clone(&driver),
         ProgressDetail::Plain,
         settings,
         SessionCancellation::new(),
@@ -2401,6 +2403,10 @@ async fn telegram_turn(
                             tokio::time::resume();
                             continue;
                         }
+                        TelegramEdit::UnconfirmedWithDelay => (
+                            503,
+                            r#"{"ok":false,"error_code":503,"parameters":{"retry_after":2}}"#,
+                        ),
                         TelegramEdit::Reply(status, body) => (status, body),
                     }
                 }
@@ -2422,7 +2428,16 @@ async fn telegram_turn(
     };
     let finish = async {
         posted.notified().await;
-        policy.terminal(terminal).await
+        let delivery = policy.terminal(terminal).await;
+        if let TelegramEdit::UnconfirmedWithDelay = edit {
+            let typing = driver.typing().unwrap();
+            crate::tests::step_clock(Duration::from_secs(1)).await;
+            let skipped = typing.renew(&telegram_target()).await.unwrap_err();
+            assert_eq!(skipped.fate(), crate::transport::PostFate::Refused);
+            crate::tests::step_clock(Duration::from_secs(1)).await;
+            typing.renew(&telegram_target()).await.unwrap();
+        }
+        delivery
     };
     let delivery = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::select! {
@@ -2449,6 +2464,7 @@ async fn an_uncertain_telegram_final_edit_leaves_the_message_and_never_reposts_t
         (Withhold, true, &["deadline", "request"]),
         (Reply(200, "{"), true, &["malformed-response"]),
         (Reply(200, "{}"), false, &["response"]),
+        (TelegramEdit::UnconfirmedWithDelay, false, &["service"]),
         (
             Reply(503, r#"{"ok":false,"error_code":503}"#),
             false,

@@ -751,18 +751,25 @@ impl TelegramDriver {
 
     fn liveness_result(&self, body: Value) -> Result<Value, TransportError> {
         if body["ok"] == Value::Bool(true) {
-            *self.liveness_cooldown_until.lock() = None;
             return Ok(body);
         }
-        if let Some(retry) = retry_after_from_body(&body["parameters"], MAX_LIVENESS_COOLDOWN) {
-            *self.liveness_cooldown_until.lock() = Some(tokio::time::Instant::now() + retry.wait);
-            return Err(TransportError::Service {
-                code: "retry-after".into(),
-            });
-        }
         Err(TransportError::Service {
-            code: described(&body).into(),
+            code: if self.record_liveness_cooldown(&body) {
+                "retry-after".into()
+            } else {
+                described(&body).into()
+            },
         })
+    }
+
+    fn record_liveness_cooldown(&self, body: &Value) -> bool {
+        let Some(retry) = retry_after_from_body(&body["parameters"], MAX_LIVENESS_COOLDOWN) else {
+            return false;
+        };
+        let until = tokio::time::Instant::now() + retry.wait;
+        let mut cooldown = self.liveness_cooldown_until.lock();
+        *cooldown = (*cooldown).max(Some(until));
+        true
     }
 
     async fn post_text(
@@ -847,7 +854,11 @@ impl TelegramDriver {
                 status: status.as_u16(),
                 service_code: body["error_code"].as_i64(),
             };
-            if refusal.fate() == PostFate::Unconfirmed || body["ok"] != false {
+            if body["ok"] != false {
+                return Err(refusal);
+            }
+            if refusal.fate() == PostFate::Unconfirmed {
+                self.record_liveness_cooldown(&body);
                 return Err(refusal);
             }
         }
@@ -1390,14 +1401,22 @@ mod tests {
         }
     }
 
+    fn bot_api<H>(handler: H) -> BotApi
+    where
+        H: Fn(&str, &Value) -> Value + Send + Sync + 'static,
+    {
+        async_bot_api(move |method, body| std::future::ready(handler(&method, body)))
+    }
+
     #[allow(
         clippy::let_underscore_must_use,
         reason = "a mock that cannot finish writing its canned response leaves the driver under \
                   test without one, which is what the calling test already asserts on"
     )]
-    fn bot_api<H>(handler: H) -> BotApi
+    fn async_bot_api<H, F>(handler: H) -> BotApi
     where
-        H: Fn(&str, &Value) -> Value + Send + Sync + 'static,
+        H: Fn(String, &Value) -> F + Send + Sync + 'static,
+        F: Future<Output = Value> + Send,
     {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock endpoint binds");
         let address = listener.local_addr().expect("mock endpoint address");
@@ -1430,7 +1449,7 @@ mod tests {
                         .to_owned();
                     let body = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
                     recorded.lock().push((method.clone(), body.clone()));
-                    let encoded = serde_json::to_vec(&(*handler)(&method, &body))
+                    let encoded = serde_json::to_vec(&(*handler)(method, &body).await)
                         .expect("mock response serializes");
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1778,6 +1797,61 @@ mod tests {
             .expect_err("the cooldown prevents dispatch");
         assert_eq!(edit.fate(), PostFate::Refused);
         assert_eq!(api.methods(), ["sendChatAction"]);
+    }
+
+    #[tokio::test]
+    async fn overlapping_replies_keep_the_latest_progress_deadline() {
+        use crate::tests::step_clock;
+        use tokio::sync::Notify;
+
+        let refusal = |seconds| json!({"ok": false, "parameters": {"retry_after": seconds}});
+        for (second, remaining) in [(Some(1), 3), (None, 3), (Some(6), 6), (Some(600), 300)] {
+            let reaction_sent = Arc::new(Notify::new());
+            let typing_done = Arc::new(Notify::new());
+            let release = Arc::clone(&typing_done);
+            let api = async_bot_api(move |method, _| {
+                let reaction_sent = Arc::clone(&reaction_sent);
+                let typing_done = Arc::clone(&typing_done);
+                async move {
+                    match method.as_str() {
+                        "sendChatAction" => {
+                            reaction_sent.notified().await;
+                            refusal(4)
+                        }
+                        "setMessageReaction" => {
+                            reaction_sent.notify_one();
+                            typing_done.notified().await;
+                            second.map_or_else(|| accepted(json!(true)), refusal)
+                        }
+                        _ => accepted(json!(true)),
+                    }
+                }
+            });
+            let driver = driver(&api.base);
+            let target = target();
+            let typing = async {
+                let error = driver.renew(&target).await.unwrap_err();
+                assert!(matches!(error, TransportError::Service { code } if code == "retry-after"));
+                step_clock(Duration::from_secs(1)).await;
+                release.notify_one();
+            };
+            let ((), reaction) = tokio::join!(typing, driver.set(&target, true));
+            match second {
+                None => reaction.unwrap(),
+                Some(_) => assert!(matches!(
+                    reaction, Err(TransportError::Service { code }) if code == "retry-after"
+                )),
+            }
+
+            step_clock(Duration::from_secs(remaining - 1)).await;
+            let skipped = driver.delete(&surface()).await;
+            assert_eq!(api.methods().len(), 2, "second wait: {second:?}");
+            assert_eq!(skipped.unwrap_err().fate(), PostFate::Refused);
+
+            step_clock(Duration::from_secs(1)).await;
+            driver.delete(&surface()).await.unwrap();
+            assert_eq!(api.methods()[2..], ["deleteMessage"]);
+        }
     }
 
     #[tokio::test]
