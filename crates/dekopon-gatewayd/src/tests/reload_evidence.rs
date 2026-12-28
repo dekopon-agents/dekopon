@@ -1,6 +1,40 @@
 use super::*;
 
 #[tokio::test]
+async fn a_repeated_budget_name_is_refused_at_boot_and_on_reload() {
+    let root = catalog_root();
+    let path = root.path().join("gateway.yaml");
+    let mut yaml = serde_yaml::to_string(&document(root.path())).unwrap();
+    write_source(&path, &yaml);
+    let (active, _) = crate::boot_candidate(&path).await.unwrap();
+    yaml.push_str(
+        "metering:
+  budgets:
+    reviewer: {meters: [{kind: fixed, limit: 100, period: 1d}]}
+    reviewer: {meters: [{kind: fixed, limit: 200, period: 1d}]}
+",
+    );
+    write_source(&path, yaml);
+    for previous in [
+        None,
+        Some((&active.config, &active.sources, &active.routes)),
+    ] {
+        let (candidate, report) =
+            crate::load_candidate_against(&path, None, config::LoadMode::Boot, None, previous)
+                .await;
+        assert!(candidate.is_none());
+        assert!(
+            matches!(
+                report.problems.as_slice(),
+                [crate::GatewaydError::Config(ConfigError::Decode { path: Some(file), source })]
+                    if file == &path && source.location().is_some()
+            ),
+            "{report:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
     use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
     use dekopon_model_token_governor::{
