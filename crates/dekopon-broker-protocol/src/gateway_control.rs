@@ -42,11 +42,20 @@ pub const MAIL_SEND_ACROSS_PATH: &str = "/v1/mail/send-across";
 pub const MAIL_SEND_ACROSS_OPERATION: &str = "mail.send-across";
 pub const MAIL_WHO_PATH: &str = "/v1/mail/who";
 pub const MAIL_WHO_OPERATION: &str = "mail.who";
+pub const MODELS_CAPABILITY: &str = "gateway-control.agent.models";
 pub const MODELS_OPERATION: &str = "agent.models";
 pub const SPAWN_OPERATION: &str = "agent.spawn";
 pub const SPAWN_CAPABILITY: &str = "gateway-control.agent.spawn";
 pub const SUBAGENT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const ASSERTION_LIFETIME_SECONDS: u64 = 15;
+
+pub fn model_advice(granted: impl FnOnce(&str) -> bool) -> &'static str {
+    if granted(MODELS_CAPABILITY) {
+        "run `dekopon agent models` to see what you can use"
+    } else {
+        "Do the work yourself or ask for another model."
+    }
+}
 
 const CONTROL_TYPE: &str = "dekopon-control+jwt";
 const PUBLICATION_WINDOW: Duration = Duration::from_secs(300);

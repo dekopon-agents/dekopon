@@ -13,7 +13,8 @@ use crate::{
 use axum::{body::Body, http::Request, middleware};
 use dekopon_broker_protocol::gateway_control::{
     ConfigFile, INSPECT_OPERATION, INSPECT_PATH, LOGS_CAPABILITY, LOGS_OPERATION, LOGS_PATH,
-    MESSAGE_OPERATION, MESSAGE_PATH, MODELS_OPERATION, SPAWN_OPERATION, SUBAGENTS_PATH,
+    MESSAGE_OPERATION, MESSAGE_PATH, MODELS_CAPABILITY as MODELS, MODELS_OPERATION,
+    SPAWN_OPERATION, SUBAGENTS_PATH,
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_model_token_governor::{Cost, ModelUsage, Tokens};
@@ -26,7 +27,6 @@ mod repeats;
 const SPACE: &str = "drn:slack:channel:t0123abc:c0123abc";
 const INSPECT: &str = "gateway-control.agent.inspect";
 const MESSAGE: &str = "gateway-control.agent.message";
-const MODELS: &str = "gateway-control.agent.models";
 const ACTION: &str = "gateway-control.agent.spawn";
 const SECRET: &str = "drn:secret:control/assertion";
 
@@ -255,6 +255,128 @@ impl Mounted {
             stop_broker: self.stop_broker,
             broker_task: self.broker_task,
             received,
+        }
+    }
+}
+
+#[tokio::test]
+async fn helper_help_and_refusals_offer_only_the_callers_granted_commands() {
+    for (models, logs, messaging) in [
+        (true, false, false),
+        (false, true, true),
+        (true, true, false),
+    ] {
+        let directory = temporary();
+        let mut policy = control_policy().replace("/local-qwen", "/missing-model");
+        if logs {
+            policy.push_str(LOGS_POLICY);
+        }
+        if messaging {
+            policy.push_str(include_str!(
+                "../../../../examples/providers/gateway-control/message.cedar"
+            ));
+        }
+        if !models {
+            policy.push_str(&format!(
+                r#"@id("no-models") forbid(principal, action == Dekopon::Action::"{MODELS}", resource);"#
+            ));
+        }
+        let mounted = Mounted::with_policy(directory.path(), &policy).await;
+        let writer = ModelScript::new([
+            script_call("dekopon --help"),
+            script_call("dekopon agent --help"),
+            script_call("dekopon agent spawn --help"),
+            script_call("dekopon agent spawn --model vendor/some-model review"),
+            script_call(SPAWN),
+            script_call("dekopon agent spawn --model missing-model review & wait"),
+            script_call("dekopon agent logs --help"),
+            script_call("dekopon agent logs s0"),
+            script_call("dekopon agent message s0 hi"),
+            answer("Done."),
+        ]);
+        let runner = runner(mounted.broker.clone(), Arc::clone(&writer), 1);
+        let mut inbound = message_from(SUBJECT, "Review");
+        inbound.conversation = direct("second");
+        let room = AskingRoom::serve(mounted, runner, routes().await, Arc::default(), inbound);
+        let mut bound = route(&room.routes, "writer");
+        bound.limits.max_steps = 10;
+        bound.limits.max_capability_calls = 10;
+        room.turn(&bound, room.inbound.clone()).await;
+        room.runner.thread_owner.drain().await;
+        room.serving
+            .finish(&[("POST", "/v1/subagents/missing-model")])
+            .await;
+        let bash = writer.tools.lock()[0]
+            .iter()
+            .find(|t| t.name == "bash")
+            .unwrap()
+            .description
+            .clone();
+        let root = tool_message(&writer, 1);
+        let agent = tool_message(&writer, 2);
+        let spawn = tool_message(&writer, 3);
+        let vendor = tool_message(&writer, 4);
+        let denied = tool_message(&writer, 5);
+        let unknown = tool_message(&writer, 6);
+        let log_help = tool_message(&writer, 7);
+        let bad_log = tool_message(&writer, 8);
+        let bad_message = tool_message(&writer, 9);
+        for page in [&bash, &root] {
+            assert!(page.contains("'Check this claim.' &"), "{page}");
+        }
+        assert!(!agent.contains("[if "), "{agent}");
+        for page in [&bash, &root, &spawn, &vendor, &denied, &unknown] {
+            assert_eq!(page.contains("dekopon agent models"), models, "{page}");
+            assert!(!page.contains("[if "), "{page}");
+        }
+        for page in [&bash, &root, &log_help] {
+            for command in ["dekopon agent list", "dekopon agent logs"] {
+                assert_eq!(page.contains(command), logs, "{page}");
+            }
+        }
+        for (command, granted) in [
+            ("models", models),
+            ("list", logs),
+            ("logs", logs),
+            ("message", messaging),
+        ] {
+            assert_eq!(
+                agent
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(command)),
+                granted,
+                "{agent}"
+            );
+        }
+        for (page, example, granted) in [
+            (&bad_log, "dekopon agent list", logs),
+            (&bad_log, "dekopon agent logs", logs),
+            (&bad_message, "dekopon agent message", messaging),
+        ] {
+            assert!(page.contains("invalid value 's0'"), "{page}");
+            assert!(page.ends_with("[exit code: 2]"), "{page}");
+            assert_eq!(page.contains(example), granted, "{page}");
+        }
+        for page in [&spawn, &root] {
+            assert_eq!(page.contains("dekopon agent message"), messaging, "{page}");
+        }
+        assert!(
+            vendor.contains("use the short name, without the vendor")
+                && vendor.ends_with("[exit code: 2]"),
+            "{vendor}"
+        );
+        assert!(
+            denied.contains("a rule here refuses POST /v1/subagents/local-qwen"),
+            "{denied}"
+        );
+        assert!(unknown.contains("unknown model missing-model"), "{unknown}");
+        for refusal in [denied, unknown] {
+            assert_eq!(
+                refusal.contains("Do the work yourself or ask for another model."),
+                !models,
+                "{refusal}"
+            );
+            assert!(!refusal.contains("you can use local-qwen"), "{refusal}");
         }
     }
 }
@@ -727,8 +849,9 @@ async fn assert_spawn_ungranted(broker: &ResolvedBroker) {
         .unwrap();
     let page = &ungranted.command_word_help["dekopon"];
     assert!(
-        page.contains("dekopon agent models")
-            && page.contains("message a running or ended subagent")
+        !page.contains("dekopon agent models")
+            && !page.contains("dekopon agent message")
+            && !page.contains("dekopon agent spawn")
             && page
                 .split_once("not granted in this chat: ")
                 .is_some_and(|(_, denied)| denied.contains(MESSAGE) && denied.contains(MODELS)),
@@ -2933,12 +3056,18 @@ async fn each_ending_is_under_the_answer_once_in_the_foreground_and_after_wait()
             writer
                 .then(move |_| charged(script_call(&script), 8, 2))
                 .then(|_| answer("Done."));
-            let input = if ending == "out of tokens" {
-                999_990
+            let (input, output) = if ending == "out of tokens" {
+                (999_990, 7)
             } else {
-                23
+                (27, 3)
             };
-            reviewer.then(move |_| priced_call(script_call("true"), input, 7));
+            let total = input + output + 11;
+            reviewer.then(move |_| {
+                let mut turn = priced_call(script_call("true"), input, output);
+                turn.usage.as_mut().unwrap().cached_input_tokens =
+                    (ending != "failed").then_some(26);
+                turn
+            });
             let parent = Arc::clone(&writer);
             let live = Arc::clone(&room.calls);
             reviewer.then(move |_| {
@@ -2947,7 +3076,11 @@ async fn each_ending_is_under_the_answer_once_in_the_foreground_and_after_wait()
                     "stopped" => assert!(live.histories.only_live_child().stop()),
                     _ => {}
                 }
-                priced_call(answer(if ending == "failed" { "" } else { "Found." }), 9, 2)
+                let mut turn =
+                    priced_call(answer(if ending == "failed" { "" } else { "Found." }), 9, 2);
+                turn.usage.as_mut().unwrap().cached_input_tokens =
+                    matches!(ending, "completed" | "failed").then_some(8);
+                turn
             });
             let mut bound = route(&room.routes, "writer");
             bound.memory = MemoryPolicy::OneShot;
@@ -2987,11 +3120,13 @@ async fn each_ending_is_under_the_answer_once_in_the_foreground_and_after_wait()
             assert!(line.contains(&format!("{seconds} s")), "{line}");
             assert_eq!(subagent_field(&capture, "usage.cost"), "0.5");
             assert!(!line.contains('$'));
-            let total = input + 7 + 11;
             assert_eq!(
                 subagent_field(&capture, "usage.total_tokens"),
                 total.to_string()
             );
+            if ending != "completed" {
+                assert!(!line.contains("% cached"), "{line}");
+            }
             if ending == "timed out" {
                 assert!(line.contains("30 tokens so far"), "{line}");
             } else {
@@ -3013,7 +3148,7 @@ async fn each_ending_is_under_the_answer_once_in_the_foreground_and_after_wait()
                 );
             }
             match ending {
-                "completed" => assert!(line.ends_with(" tokens]"), "{line}"),
+                "completed" => assert!(line.ends_with("41 tokens, 83% cached]"), "{line}"),
                 "out of tokens" => assert!(
                     line.ends_with("cannot continue: the request exceeds your whole token budget. Try a smaller task]"),
                     "{line}"

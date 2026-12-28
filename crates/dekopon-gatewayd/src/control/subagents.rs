@@ -274,11 +274,11 @@ const ACCESS_CHANGED: &str = "the subagent's access changed. Check its work befo
 
 enum Unsent {
     Unavailable(HelperId),
-    Changed(String),
+    Changed(String, &'static str),
     Admitted(StatusCode, String),
     Undelivered(Undelivered),
     SteeredHelper,
-    SpawnDenied,
+    SpawnDenied(&'static str),
     Check(Unlisted),
     Child(StatusCode, String),
     Address,
@@ -299,14 +299,14 @@ impl Unsent {
     const fn name(&self) -> &'static str {
         match self {
             Self::Unavailable(_) => "unavailable",
-            Self::Changed(_) => "model-changed",
+            Self::Changed(..) => "model-changed",
             Self::Undelivered(Undelivered::AccessChanged) => "access-changed",
             Self::Undelivered(Undelivered::Mailbox(crate::children::Refused::Finished)) => {
                 "finishing"
             }
             Self::Undelivered(Undelivered::Mailbox(crate::children::Refused::Full)) => "full",
             Self::SteeredHelper => "steered-helper",
-            Self::SpawnDenied => "spawn-denied",
+            Self::SpawnDenied(_) => "spawn-denied",
             Self::Check(_) => "check-failed",
             Self::Child(..) | Self::Admitted(..) => "helper-failed",
             Self::Address | Self::Job(_) | Self::Zero => "invalid-address",
@@ -326,11 +326,9 @@ impl IntoResponse for Unsent {
                     "no subagent {id} of yours in this chat. Find the ID under the answer or in jobs"
                 ),
             ),
-            Self::Changed(name) => text(
+            Self::Changed(name, advice) => text(
                 StatusCode::CONFLICT,
-                format!(
-                    "model {name} changed or is missing. Run `dekopon agent models` and start a new subagent"
-                ),
+                format!("model {name} changed or is missing. {advice}"),
             ),
             Self::Undelivered(Undelivered::AccessChanged) => {
                 text(StatusCode::FORBIDDEN, ACCESS_CHANGED.to_owned())
@@ -346,9 +344,9 @@ impl IntoResponse for Unsent {
             Self::SteeredHelper => {
                 usage("the subagent has stopped. Send the message without --steer")
             }
-            Self::SpawnDenied => text(
+            Self::SpawnDenied(advice) => text(
                 StatusCode::FORBIDDEN,
-                "you can't start this subagent's model. Run `dekopon agent models`".to_owned(),
+                format!("you can't start this subagent's model. {advice}"),
             ),
             Self::Check(error) => {
                 dekopon_core::warn_event!(event: "gateway_pickup_check_failed", class: "broker", error: &error);
@@ -658,7 +656,12 @@ impl Sending {
                 });
             }
             Destination::Ended(spawn) => spawn,
-            Destination::Changed(name) => return Err(Unsent::Changed(name)),
+            Destination::Changed(name) => {
+                return Err(Unsent::Changed(
+                    name,
+                    model_advice(state, &self.scope).await,
+                ));
+            }
         };
         if let When::Interrupt = message.steer {
             return Err(Unsent::SteeredHelper);
@@ -684,7 +687,7 @@ impl Sending {
             result = check => result.map_err(Unsent::Check)?,
         };
         if passes != [true] {
-            return Err(Unsent::SpawnDenied);
+            return Err(Unsent::SpawnDenied(model_advice(state, &self.scope).await));
         }
         if !state
             .calls
@@ -803,7 +806,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
     let Some(model) = model else {
         return text(
             StatusCode::NOT_FOUND,
-            "unknown model; run `dekopon agent models`".to_owned(),
+            format!("unknown model. {}", model_advice(&state, &scope).await),
         );
     };
     let Ok(task) = decode::<Task>(&bytes) else {
@@ -865,15 +868,9 @@ async fn run_child(
     };
     let outcome = state
         .children
-        .run(Arc::clone(&parent), model, task)
+        .run(parent, model, task)
         .instrument(span.clone())
         .await;
-    let choices = |reason| {
-        with_choices(
-            reason,
-            state.children.available(&parent).map(|model| model.name()),
-        )
-    };
     let (status, line) = match outcome {
         Ok(answer) => return Ok(answer),
         Err(ChildRefusal::Unavailable) => (
@@ -884,11 +881,17 @@ async fn run_child(
         Err(ChildRefusal::AccessChanged) => (StatusCode::FORBIDDEN, ACCESS_CHANGED.to_owned()),
         Err(ChildRefusal::UnknownModel) => (
             StatusCode::NOT_FOUND,
-            choices(format!("unknown model {model}")),
+            format!(
+                "unknown model {model}. {}",
+                model_advice(state, scope).await
+            ),
         ),
         Err(ChildRefusal::UnbudgetedModel) => (
             StatusCode::CONFLICT,
-            choices(format!("unbudgeted model {model}")),
+            format!(
+                "unbudgeted model {model}. {}",
+                model_advice(state, scope).await
+            ),
         ),
         Err(ChildRefusal::Busy) => (StatusCode::TOO_MANY_REQUESTS, "busy".to_owned()),
         Err(ChildRefusal::OverBudget(refusal, Ok(_))) if continuing => (
@@ -936,9 +939,7 @@ async fn run_child(
         Err(ChildRefusal::Stopped(pickup)) => (
             StatusCode::BAD_GATEWAY,
             match pickup {
-                Ok(id) => format!(
-                    "subagent {id} stopped. Use `dekopon agent message {id} \"...\"` to continue."
-                ),
+                Ok(id) => format!("subagent {id} stopped. Check its work before starting again."),
                 Err(reason) => format!(
                     "subagent stopped. Cannot continue: {reason}. Check its work before starting again."
                 ),
@@ -953,35 +954,20 @@ async fn run_child(
     Err((status, refusal_line(line)))
 }
 
-fn with_choices<'a>(mut line: String, names: impl Iterator<Item = &'a str>) -> String {
-    let mut names = names.peekable();
-    if names.peek().is_none() {
-        line.push_str("; no models available, so do the work yourself");
-        return line;
-    }
-    line.push_str("; you can use ");
-    let mut separator = "";
-    while let Some(name) = names.next() {
-        if line.len() + separator.len() + name.len() > REFUSAL_BYTES {
-            let mut omitted = 1 + names.count();
-            loop {
-                let suffix = format!(" and {omitted} more in `dekopon agent models`");
-                if line.len() + suffix.len() <= REFUSAL_BYTES {
-                    line.push_str(&suffix);
-                    return line;
-                }
-                let Some(last) = line.rfind(", ") else {
-                    return line;
-                };
-                line.truncate(last);
-                omitted += 1;
+async fn model_advice(state: &Control, scope: &Scope) -> &'static str {
+    let leg = match state.calls.parent(scope) {
+        Some(parent) => match current_leg(state, scope, &parent).await {
+            Ok(leg) => leg,
+            Err(error) => {
+                dekopon_core::warn_event!(event: "gateway_helper_lookup_failed", class: "broker", error: &error);
+                None
             }
-        }
-        line.push_str(separator);
-        line.push_str(name);
-        separator = ", ";
-    }
-    line
+        },
+        None => None,
+    };
+    dekopon_broker_protocol::gateway_control::model_advice(|id| {
+        leg.is_some_and(|leg| leg.is_granted(id))
+    })
 }
 
 fn refusal_line(mut line: String) -> String {
@@ -1118,34 +1104,9 @@ async fn the_spawn_command_accepts_the_same_model_segments_as_the_listener() {
 }
 
 #[test]
-fn refusals_keep_whole_choices_and_the_next_step_in_one_provider_line() {
-    let models: Vec<_> = (0..40).map(|i| format!("{i:064}")).collect();
-    for reason in [
-        format!("unknown model {}", "x".repeat(64)),
-        format!("unbudgeted model {}", "x".repeat(64)),
-    ] {
-        let line = with_choices(reason, models.iter().map(String::as_str));
-        assert!(line.len() <= 512);
-        assert_eq!(line.lines().count(), 1);
-        let (visible, suffix) = line.split_once(" and ").unwrap();
-        let names = visible
-            .split_once("; you can use ")
-            .unwrap()
-            .1
-            .split(", ")
-            .collect::<Vec<_>>();
-        assert_eq!(names, models[..names.len()]);
-        assert_eq!(
-            suffix,
-            format!("{} more in `dekopon agent models`", 40 - names.len())
-        );
-    }
+fn refusals_fit_in_one_provider_line() {
     let line = refusal_line("issue\r\n€ ".repeat(512));
     assert!(line.len() <= 512);
     assert_eq!(line.lines().count(), 1);
     assert!(line.ends_with('…'));
-    assert_eq!(
-        with_choices("unknown".into(), std::iter::empty()),
-        "unknown; no models available, so do the work yourself"
-    );
 }

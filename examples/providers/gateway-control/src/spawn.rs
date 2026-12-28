@@ -15,6 +15,9 @@ impl TryFrom<String> for Model {
     type Error = ControlError;
 
     fn try_from(name: String) -> Result<Self, Self::Error> {
+        if name.contains('/') {
+            return Err(ControlError::QualifiedModel);
+        }
         let mut bytes = name.bytes();
         if name.len() <= 64
             && bytes

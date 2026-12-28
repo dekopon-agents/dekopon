@@ -155,6 +155,13 @@ impl Started {
         }
         if pending && tokens.is_some() {
             line.push_str(" so far");
+        } else if let (Some(total), Some(cached)) = (tokens, usage.cached)
+            && total > 0
+            && cached <= total
+        {
+            let total = u128::from(total);
+            let percent = (u128::from(cached) * 100 + total / 2) / total;
+            line.push_str(&format!(", {percent}% cached"));
         }
         note.report = Some(match unavailable {
             Some(reason) => SubagentReport::Unavailable {

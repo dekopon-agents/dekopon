@@ -1180,6 +1180,8 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
     }
 }
 
+const NO_LIST: &str = "Do the work yourself or ask for another model.";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
     use dekopon_model_token_governor::{Budget, MeterSpec, Tokens, UnixMillis};
@@ -1253,10 +1255,7 @@ async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
             (404, "unknown")
         };
         assert_eq!(status, expected);
-        assert_eq!(
-            reason,
-            format!("{prefix} model {name}; you can use second-model")
-        );
+        assert_eq!(reason, format!("{prefix} model {name}. {NO_LIST}"));
     }
     for model in listing["models"].as_array().unwrap() {
         assert_eq!(
@@ -1312,15 +1311,12 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
         (200, "child answer".to_owned())
     );
     for (model, reason) in [
-        (
-            "missing-model",
-            "unknown model missing-model; you can use local-qwen, second-model",
-        ),
-        ("local%2Dqwen", "unknown model; run `dekopon agent models`"),
+        ("missing-model", "unknown model missing-model"),
+        ("local%2Dqwen", "unknown model"),
     ] {
         assert_eq!(
             subagents.spawn(writer_scope.clone(), model, "say hi").await,
-            (404, reason.to_owned())
+            (404, format!("{reason}. {NO_LIST}"))
         );
     }
     let unregistered = Scope {
@@ -1371,10 +1367,7 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
                 "say hi"
             )
             .await,
-        (
-            409,
-            "unbudgeted model second-model; you can use local-qwen".to_owned()
-        )
+        (409, format!("unbudgeted model second-model. {NO_LIST}"))
     );
     let (status, over_budget) = subagents
         .spawn(parent_scope("reviewer", &reviewer), "local-qwen", "say hi")
@@ -2660,7 +2653,13 @@ async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
             400
         );
         fixture.broker.deny_spawn.store(true, Ordering::Release);
-        assert_eq!(send(&parent.scope).await.0, 403);
+        assert_eq!(
+            send(&parent.scope).await,
+            (
+                403,
+                format!("you can't start this subagent's model. {NO_LIST}")
+            )
+        );
         fixture.broker.deny_spawn.store(false, Ordering::Release);
         let (first, second) = tokio::join!(
             listener.message(&parent.scope, id, json!({"text":"[wait on pickup]"})),
@@ -3069,9 +3068,9 @@ async fn relaxed_continues_across_grants_and_refreshed_tools_but_names_a_changed
             .message(&later.scope, id, json!({"text":"Finish."}))
             .await;
         assert_eq!(code, 409);
-        assert!(
-            reason.contains("model local-qwen changed or is missing"),
-            "{reason}"
+        assert_eq!(
+            reason,
+            format!("model local-qwen changed or is missing. {NO_LIST}")
         );
     }
     assert_eq!(fixture.script.calls(), 3);
