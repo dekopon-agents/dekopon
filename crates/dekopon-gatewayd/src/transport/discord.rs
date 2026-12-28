@@ -1275,6 +1275,7 @@ impl DiscordTransport {
         tracking.mark_line(self.driver.marks.discord_line(&conversation, id));
         let message = InboundMessage {
             control_text,
+            request_name: None,
             slack_private_follow: false,
             slack_room_text: None,
             trigger_instructions: None,

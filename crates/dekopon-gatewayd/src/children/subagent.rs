@@ -45,7 +45,8 @@ pub(crate) enum Refused {
 }
 
 pub(crate) struct Subagent {
-    pub(super) id: HelperId,
+    pub(crate) id: HelperId,
+    pub(crate) task: Arc<str>,
     pub(super) durable: Option<super::Histories>,
     pub(super) log: Mutex<super::pickup::LiveLog>,
     pub(crate) note: Arc<Mutex<SubagentSummary>>,
@@ -90,6 +91,7 @@ impl Subagent {
         Running {
             child: Arc::new(Self {
                 id,
+                task: crate::gateway::stop::task_head(task),
                 durable,
                 log: Mutex::new("subagent.log", Default::default()),
                 note: Arc::new(Mutex::new(
@@ -222,11 +224,11 @@ impl Subagent {
         }
     }
 
-    pub(crate) fn stop(&self) {
-        self.cancel(CancelledBy::Stop);
+    pub(crate) fn stop(&self) -> bool {
+        self.cancel(CancelledBy::Stop)
     }
 
-    pub(super) fn cancel(&self, cause: CancelledBy) {
+    pub(super) fn cancel(&self, cause: CancelledBy) -> bool {
         let mut state = self.state.lock();
         match *state {
             State::Open { .. } | State::LastCall => {
@@ -234,8 +236,9 @@ impl Subagent {
                 self.stop.cancel();
                 self.end.cancel();
                 self.interrupt.send_replace(true);
+                true
             }
-            State::Stopped(..) | State::Sealed(_) => {}
+            State::Stopped(..) | State::Sealed(_) => false,
         }
     }
 

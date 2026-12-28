@@ -66,6 +66,7 @@ struct State {
 
 pub(crate) struct JobFile {
     pub(crate) id: JobId,
+    pub(super) script_head: String,
     cut_after: Option<Duration>,
     helpers: Vec<HelperId>,
     path: PathBuf,
@@ -133,6 +134,7 @@ impl JobFile {
         })?;
         Ok(Some(Arc::new(Self {
             id,
+            script_head: prefix(text),
             cut_after: None,
             helpers: Vec::new(),
             path,
@@ -371,6 +373,7 @@ impl Recovered {
         let file = Arc::new(JobFile {
             id,
             path,
+            script_head: prefix(&record.script),
             helpers: record.helpers.iter().map(|(id, _)| *id).collect(),
             cut_after: (result.outcome == JobOutcome::Interrupted).then_some(after),
             state: Mutex::new(

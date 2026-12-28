@@ -36,6 +36,7 @@ impl CutTurns {
 pub(crate) struct GoesOn {
     anchor: Anchor,
     resumed: Resumed,
+    request_name: Option<String>,
     trigger: Option<crate::transport::slack::SlackTrigger>,
 }
 
@@ -49,7 +50,10 @@ impl GoesOn {
     }
 
     pub(crate) fn inbound(self) -> InboundMessage {
-        self.anchor.cut_inbound(self.resumed, self.trigger)
+        InboundMessage {
+            request_name: self.request_name,
+            ..self.anchor.cut_inbound(self.resumed, self.trigger)
+        }
     }
 }
 
@@ -186,6 +190,39 @@ impl Cut {
             Line::Told(line) => self.told = Some(line),
             Line::Saved => self.saved = true,
         }
+    }
+
+    fn request_name(&self) -> Option<String> {
+        let anchor = &self.opening.anchor;
+        if anchor.kind != ChatTransportKind::Slack
+            || anchor.conversation.kind != ConversationKind::DirectMessage
+        {
+            return None;
+        }
+        let history = self.opening.history.as_ref()?;
+        if let Some(name) = &history.request_name {
+            return Some(crate::gateway::stop::prefix(name));
+        }
+        let request = self
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User(text) | Item::Steer(text) => Some(text.text()),
+                Item::Instruction(_)
+                | Item::Assistant(_)
+                | Item::Exchange(_)
+                | Item::Reasoning(_)
+                | Item::Asset(_)
+                | Item::Step => None,
+            })
+            .nth(history.preceding)?;
+        // Older files kept only the attributed prompt, with gateway notes after the request.
+        let words = request
+            .strip_prefix("[gateway: ")
+            .and_then(|line| line.strip_prefix(AUTHENTICATED_PARTICIPANT))
+            .and_then(|line| line.split_once("]\n"))
+            .map_or(request, |(_, words)| words);
+        words.lines().next().map(crate::gateway::stop::prefix)
     }
 
     fn began(&self) -> SystemTime {
@@ -447,6 +484,7 @@ impl Start<'_> {
 
     fn settle(&self, turns: &mut CutTurns, file: CutFile, written: SystemTime, mut cut: Cut) {
         let transport = cut.opening.anchor.transport.clone();
+        let request_name = cut.request_name();
         let saved = if cut.saved {
             Saved::InItsChat
         } else {
@@ -518,6 +556,7 @@ impl Start<'_> {
                         },
                     };
                     turns.going_on.push(GoesOn {
+                        request_name,
                         anchor,
                         resumed,
                         trigger: cut.opening.trigger,

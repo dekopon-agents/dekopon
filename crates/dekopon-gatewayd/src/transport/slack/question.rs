@@ -28,6 +28,7 @@ const CANCELLED: &str = "Question cancelled.";
 pub(crate) struct Pending {
     pub question: Question,
     pub request: String,
+    pub request_name: Option<String>,
     pub agent: AgentId,
     pub received: std::time::Instant,
     pub conversation: Conversation,
@@ -235,6 +236,7 @@ fn pending(
         .filter(|question| index < question.choices.len())
         .ok_or(Unreadable::Blocks)?;
     Ok(Box::new(Pending {
+        request_name: Some(crate::gateway::stop::prefix(&question.question)),
         question,
         request: String::new(),
         agent: origin.agent,
@@ -556,6 +558,10 @@ impl SlackReplier {
             text.push_str(&task.request);
         }
         let text = bound_inbound(&text);
+        let request_name = task
+            .request_name
+            .clone()
+            .unwrap_or_else(|| crate::gateway::stop::prefix(&task.request));
         let conversation = task.conversation.clone();
         let room = task.room;
         let private_follow = task.private_follow;
@@ -578,6 +584,7 @@ impl SlackReplier {
             slack_private_follow: private_follow,
             text,
             control_text: None,
+            request_name: Some(request_name),
             trigger_instructions: None,
             assets: Vec::new(),
             asset_overflow: false,

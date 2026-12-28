@@ -1194,14 +1194,43 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) struct HeldChild {
+        pub(crate) caller: Caller,
+        running: subagent::Running,
+    }
+
+    impl HeldChild {
+        pub(crate) fn child(&self) -> &Subagent {
+            &self.running.child
+        }
+    }
+
+    pub(crate) fn named_child(
+        jobs: &crate::jobs::Jobs,
+        turn: &HelperTurn,
+        parent: Caller,
+        id: HelperId,
+        task: &str,
+    ) -> HeldChild {
+        let caller = parent.child(|job| jobs.number_subagent(job)).unwrap();
+        let running = Subagent::launch(
+            id,
+            "local-qwen",
+            task,
+            std::time::Instant::now() + WAIT,
+            WAIT,
+            None,
+        );
+        jobs.attach(caller, turn, &running.child, &MayAsk::Ungranted);
+        HeldChild { caller, running }
+    }
+
     pub(crate) fn attached(
         jobs: &crate::jobs::Jobs,
         parent: Caller,
     ) -> (Caller, impl Send + use<>) {
-        let caller = parent.child(|job| jobs.number_subagent(job)).unwrap();
-        let running = Subagent::start("local-qwen", std::time::Instant::now() + WAIT, WAIT);
-        jobs.attach(caller, &running.child, &MayAsk::Ungranted);
-        (caller, running)
+        let child = named_child(jobs, &HelperTurn::default(), parent, HelperId(7), "check");
+        (child.caller, child)
     }
 
     pub(crate) fn idle() -> (Arc<LiveCalls>, Arc<Children>) {
