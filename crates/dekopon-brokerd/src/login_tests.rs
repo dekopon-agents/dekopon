@@ -5,7 +5,7 @@ use dekopon_broker::{
 };
 use dekopon_broker_host::{Streams, asset::AssetInputs};
 use dekopon_capability::InvocationOutcome::{self, Denied, Failed, Succeeded};
-use dekopon_core::{AttestedSubject, SecretUseProposal};
+use dekopon_core::SecretUseProposal;
 use dekopon_test_support::{CaptureLayer, provider_fixture};
 use serde_json::{Value, json};
 use tracing_subscriber::prelude::*;
@@ -90,6 +90,10 @@ impl Heard {
     fn new(request: Vec<u8>) -> Self {
         let request = String::from_utf8(request).expect("a text request");
         assert!(request.contains(" /items HTTP/1.1\r\n"), "the asked target");
+        Self::parse(&request)
+    }
+
+    fn parse(request: &str) -> Self {
         let header = |wanted: &str| {
             let mut values = request
                 .lines()
@@ -289,6 +293,14 @@ fn binding(id: &str, sink: &str, commands: &[&str], hosts: &[&str]) -> Value {
     })
 }
 
+fn chat_claim() -> Attestation {
+    tool_lists::claim(
+        "drn:slack:user:t0123abc:u0123abc",
+        "first",
+        dekopon_broker::ConversationKind::DirectMessage,
+    )
+}
+
 async fn run(
     candidate: &Candidate,
     capability: &str,
@@ -302,12 +314,7 @@ async fn run(
     request.secret_use = secret.map(|secret| SecretUseProposal::HttpBearer {
         secret: secret.parse().expect("DRN"),
     });
-    let claim = Attestation::for_subject(
-        AttestedSubject::one("drn:slack:user:t0123abc:u0123abc".parse().expect("subject"))
-            .expect("one-form subject"),
-        "reader".parse().expect("agent"),
-    )
-    .bound_to(request.id.clone());
+    let claim = chat_claim().bound_to(request.id.clone());
     let (stdout, mut reader) = std::os::unix::net::UnixStream::pair().expect("stdout pair");
     let assets = AssetInputs {
         streams: Some(Streams {
@@ -355,6 +362,174 @@ async fn visit(
 
 fn refused(message: &str) -> (InvocationOutcome, Option<String>) {
     (Denied, Some(message.to_owned()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_login_follows_the_binding_for_named_and_host_selected_requests() {
+    use crate::secrets::signed_jwt_tests::{KEY, published};
+    use dekopon_broker_protocol::{
+        AskedRequest, SendQuestion,
+        gateway_control::{
+            RequestBody, Verifier,
+            jwks::{Location, PublishedKeys},
+        },
+    };
+    use sha2::{Digest as _, Sha256};
+
+    let tls = TestTls::new();
+    let (a, b) = (Service::ok(&tls, 6), Service::ok(&tls, 1));
+    let mut deployment = Deployment::two_logins(&tls, &[&a.authority, &b.authority]);
+    let root = deployment.root.path();
+    deployment.document["http"] = json!({
+        "nonPublicHttps":[a.authority, b.authority],
+        "hostCABundles":{(a.authority.clone()):root.join("ca.pem")}
+    });
+    let jwks = root.join("jwks.json");
+    write_owner_only(&jwks, published().1.to_string().as_bytes());
+    write_owner_only(&root.join("key.pem"), KEY);
+    let issuer = "https://issuer.example";
+    let operation = "api.access";
+    deployment.secrets[0]["source"] = json!({
+        "kind":"signedJwt", "privateKey":root.join("key.pem"), "iss":issuer, "jwksUri":jwks
+    });
+    let binding = &mut deployment.secrets[0]["bindings"][0];
+    binding["operation"] = json!(operation);
+    binding["allowedMethods"] = json!(["GET", "PATCH", "DELETE", "PUT"]);
+    binding["allowedPaths"] =
+        json!([{"match":"segmentPrefix","path":"/api"},{"match":"exact","path":"/version"}]);
+    let http = &mut deployment.document["capabilities"]["http-probe"]["constraints"]["http"];
+    http["allowedMethods"] = json!(["GET", "PATCH", "DELETE", "PUT", "OPTIONS"]);
+    let origin = format!("https://{}", a.authority);
+    let query = "/api/v1/pods?labelSelector=app%3Dweb";
+    let get = json!({"uri":format!("{origin}{query}")});
+    let broker = deployment.serving().await;
+    let (closed, _) = run(&broker.active(), FETCH, get, None).await;
+    assert_eq!(closed.result.outcome, Denied);
+    deployment.secrets[0]["bindings"][0]["allowQuery"] = json!(true);
+    assert!(deployment.checked().await.problems.is_empty());
+    deployment.reload(&broker).await;
+    let active = broker.active();
+    let peer = &active.ready.identities[&crate::current_uid()];
+    let requests = [query, "/apix", "/version", "/version/more"].map(|path| AskedRequest {
+        method: "GET".into(),
+        url: format!("{origin}{path}"),
+        headers: Default::default(),
+        body: String::new(),
+    });
+    let passes = active
+        .ready
+        .broker
+        .would_pass(
+            &peer.context,
+            peer.attestor.as_ref(),
+            &chat_claim(),
+            &"ask".parse().unwrap(),
+            SendQuestion {
+                provider: "http-probe".parse().unwrap(),
+                capability: FETCH.parse().unwrap(),
+                requests: requests.into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(passes, [true, false, true, false]);
+    for (method, uri, login) in [
+        ("GET", format!("{origin}/apix"), None),
+        ("OPTIONS", format!("{origin}/api"), Some(LOGIN_A)),
+        ("GET", format!("https://{}/api", b.authority), Some(LOGIN_A)),
+    ] {
+        let (result, _) = run(&active, FETCH, json!({"method":method,"uri":uri}), login).await;
+        assert_eq!(result.result.outcome, Denied, "{method}");
+    }
+    assert!(a.api.requests.try_recv().is_err() && b.api.requests.try_recv().is_err());
+    let verifier = Verifier::new(
+        issuer.into(),
+        origin.clone(),
+        PublishedKeys::new(Location::File(jwks), reqwest::Client::new()),
+    );
+    for (method, path, body, login) in [
+        ("GET", query, "", None),
+        (
+            "PATCH",
+            "/api/v1/pods/web",
+            r#"{"enabled":true}"#,
+            Some(LOGIN_A),
+        ),
+        ("DELETE", "/api/v1/pods/web", "", None),
+        ("PUT", "/api", "{}", None),
+        ("GET", "/version", "", Some(LOGIN_A)),
+    ] {
+        let mut input = json!({"method":method,"uri":format!("{origin}{path}")});
+        let expected = if body.is_empty() {
+            RequestBody::Empty
+        } else {
+            input["headers"] = json!([{"name":"content-type","value":"application/json"}]);
+            input["body"] = json!(body);
+            RequestBody::Sha256
+        };
+        let (result, _) = run(&active, FETCH, input, login).await;
+        assert_eq!(
+            result.result.outcome, Succeeded,
+            "{method} {:?}",
+            result.result.error
+        );
+        let request = String::from_utf8(a.api.requests.try_recv().unwrap()).unwrap();
+        assert!(request.starts_with(&format!("{method} {path} HTTP/1.1\r\n")));
+        assert_eq!(request.split_once("\r\n\r\n").unwrap().1, body);
+        let authorization = Heard::parse(&request).authorization.unwrap();
+        let token = authorization.strip_prefix("Bearer ").unwrap();
+        let proof = verifier
+            .verify_http(token, operation, expected)
+            .await
+            .unwrap();
+        assert_eq!(
+            proof.body_sha256,
+            (!body.is_empty()).then(|| Sha256::digest(body).into())
+        );
+    }
+    assert!(a.api.requests.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_ca_trusts_only_its_host_and_port_alongside_global_roots() {
+    let tls = TestTls::new();
+    let global = TestTls::new();
+    let (a, b, c) = (
+        Service::ok(&tls, 1),
+        Service::ok(&tls, 1),
+        Service::ok(&global, 1),
+    );
+    let hosts = [&a, &b, &c].map(|service| service.authority.as_str());
+    let mut deployment = Deployment::new(&global, &hosts);
+    deployment.needs_none(&[FETCH, PURGE], &hosts);
+    deployment.list("http-probe", json!([NO_LOGIN]));
+    let ca = deployment.root.path().join("host.pem");
+    write_owner_only(&ca, tls.ca_pem.as_bytes());
+    deployment.document["http"]["hostCABundles"] = json!({
+        (a.authority.to_uppercase()): ca,
+        (b.authority.replace("localhost", "other.example")): ca,
+        (c.authority.clone()): ca
+    });
+    assert!(deployment.checked().await.problems.is_empty());
+    let broker = deployment.serving().await;
+    for service in [&a, &c] {
+        assert_eq!(
+            visit(&broker, FETCH, &service.authority).await,
+            (Succeeded, None)
+        );
+        assert_eq!(service.authorizations(), [None]);
+    }
+    let (_, printed) = run(
+        &broker.active(),
+        FETCH,
+        json!({"uri":format!("https://{}/items",b.authority),"catchError":true}),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&printed).unwrap(),
+        json!({"caughtError":"Tls"})
+    );
+    assert!(b.api.requests.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]

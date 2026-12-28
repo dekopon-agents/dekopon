@@ -16,8 +16,7 @@ use dekopon_broker_protocol::{
     ChatTransportKind, Conversation, ConversationKind,
     gateway_control::{RequestBody, Scope, Verifier},
 };
-use dekopon_capability::{HttpConstraints, HttpPathRule, SecretUseGrant};
-use dekopon_core::SecretSinkKind;
+use dekopon_capability::{HttpConstraints, SecretUseGrant};
 use dekopon_http_host::{
     AssertionIssuer, AssertionScope, BoundCredential, BufferedHttpClient, ErrorCode, Header,
     HttpHostCeilings, LoopbackHttpsPin, Request,
@@ -523,7 +522,7 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
     let config = assertion_map(
         &key,
         &authority,
-        &format!("[POST]{count}"),
+        &format!("[GET, POST]{count}\n        allowQuery: true"),
         SUBAGENTS_PREFIX,
     );
     write(&map, config.as_bytes()).await;
@@ -540,19 +539,18 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
         )
     });
     let file: SecretMapFile = serde_yaml::from_str(&config).unwrap();
+    let binding = &file.secrets[0].bindings[0];
     let grant = SecretUseGrant {
-        secret: ASSERTION_DRN.parse().unwrap(),
-        sink: SecretSinkKind::HttpBearer,
+        secret: file.secrets[0].drn.clone(),
+        sink: binding.sink,
         basic_username: None,
         header: None,
-        allowed_hosts: vec![authority.clone()],
-        allowed_methods: vec!["POST".to_owned()],
-        allowed_paths: vec![HttpPathRule::SegmentPrefix {
-            path: "/v1/subagents".to_owned(),
-        }],
-        allow_query: false,
-        max_injections: file.secrets[0].bindings[0].max_injections,
-        binding_id: "spawn".to_owned(),
+        allowed_hosts: binding.allowed_hosts.clone(),
+        allowed_methods: binding.allowed_methods.clone(),
+        allowed_paths: binding.allowed_paths.clone(),
+        allow_query: binding.allow_query,
+        max_injections: binding.max_injections,
+        binding_id: binding.id.clone(),
         map_revision: None,
     };
     let scope = AssertionScope::try_from(&grant).unwrap();
@@ -560,7 +558,7 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
     let mut client = BufferedHttpClient::authorized_with_secret_credential(
         HttpConstraints {
             allowed_hosts: vec![authority.clone()],
-            allowed_methods: vec!["POST".to_owned()],
+            allowed_methods: binding.allowed_methods.clone(),
             max_requests: 8,
             max_request_bytes: 4096,
             max_response_bytes: 4096,
@@ -585,7 +583,7 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
         client
             .send(Request {
                 method: "POST".to_owned(),
-                uri: format!("{audience}/v1/subagents/kimi-k3.1-pro"),
+                uri: format!("{audience}/v1/subagents/kimi-k3.1-pro?mode=brief"),
                 headers: vec![Header {
                     name: "content-type".to_owned(),
                     value: b"application/json".to_vec(),
@@ -606,7 +604,7 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
         assert_eq!(post(&body).await.unwrap().status, 200);
         let request = api.requests.recv_timeout(Duration::from_secs(5)).unwrap();
         let request = std::str::from_utf8(&request).unwrap();
-        assert!(request.starts_with("POST /v1/subagents/kimi-k3.1-pro HTTP/1.1\r\n"));
+        assert!(request.starts_with("POST /v1/subagents/kimi-k3.1-pro?mode=brief HTTP/1.1\r\n"));
         let (headers, received) = request.split_once("\r\n\r\n").unwrap();
         assert_eq!(received, body);
         let token = headers
@@ -637,36 +635,34 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
 }
 
 #[tokio::test]
-async fn an_assertion_binding_outside_exact_get_or_patch_and_prefixed_post_is_refused() {
+async fn a_signed_http_login_requires_an_operation_and_a_bearer_sink() {
     let directory = tempfile::tempdir().unwrap();
     let key = directory.path().join("signing-key.pem");
     let map = directory.path().join("map.yaml");
     write(&key, KEY).await;
-    for (methods, paths) in [
-        ("[POST]", "[{ match: exact, path: /v1/subagents }]"),
-        ("[DELETE]", "[{ match: exact, path: /v1/subagents }]"),
-        ("[DELETE]", SUBAGENTS_PREFIX),
-        ("[POST, PATCH]", SUBAGENTS_PREFIX),
-        ("[GET, PATCH]", "[{ match: exact, path: /v1/settings }]"),
-        ("[POST]\n        allowQuery: true", SUBAGENTS_PREFIX),
+    let valid = assertion_map(&key, "localhost:8443", "[GET, PATCH]", SUBAGENTS_PREFIX);
+    for invalid in [
+        valid.replace("operation: agent.spawn", ""),
+        valid.replace("operation: agent.spawn", "operation: bad operation"),
+        valid.replace("httpBearer", "httpBot"),
     ] {
-        write(
-            &map,
-            assertion_map(&key, "localhost:8443", methods, paths).as_bytes(),
-        )
-        .await;
-        let Err(SecretMapError::Validation { problems }) = load(&map, crate::current_uid()).await
-        else {
-            panic!("{methods} on {paths} must be refused");
-        };
-        assert_eq!(
-            problems,
-            [format!(
-                "{ASSERTION_DRN} binding #1 requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, \
-                 or one segment-prefix POST, with an httpBearer sink and no query"
-            )],
-            "{methods} on {paths}"
-        );
+        write(&map, invalid.as_bytes()).await;
+        for result in [
+            super::load_shapes(&map, crate::current_uid(), None, &mut Vec::new())
+                .await
+                .map(drop),
+            load(&map, crate::current_uid()).await.map(drop),
+        ] {
+            let Err(SecretMapError::Validation { problems }) = result else {
+                panic!("expected invalid signed binding");
+            };
+            assert_eq!(
+                problems,
+                [format!(
+                    "{ASSERTION_DRN} binding #1 requires a signedJwt operation of [a-z0-9._-] and an httpBearer sink"
+                )]
+            );
+        }
     }
 }
 

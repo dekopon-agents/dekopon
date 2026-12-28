@@ -1,5 +1,6 @@
 use super::*;
 use dekopon_broker::{ChatScopeClaim, ChatTransportKind, ConversationKind, Trigger};
+use dekopon_core::AttestedSubject;
 
 const ALICE: &str = "drn:slack:user:t0123abc:u0123abc";
 const BOB: &str = "drn:slack:user:t0123abc:u0123def";
@@ -31,7 +32,7 @@ fn deployment() -> Deployment {
     deployment
 }
 
-fn claim(subject: &str, id: &str, kind: ConversationKind) -> Attestation {
+pub(super) fn claim(subject: &str, id: &str, kind: ConversationKind) -> Attestation {
     let subject = subject.parse().unwrap();
     let mut conversation = crate::sample_conversation(ChatTransportKind::Slack, kind, &subject);
     conversation.id = id.to_owned();

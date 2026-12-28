@@ -120,13 +120,12 @@ bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
 
 ## Give one agent a login
 
-The broker adds the key to one agent's requests to one host; the agent never sees it. These steps
-give `starter`, from [Try it](../README.md#try-it), a key for `api.example.com`. Use your own agent,
-person, path and host, with its port unless 443. A DRN, or Dekopon resource name, is the `drn:` name
-of a secret or chat sender.
+The broker adds the key without showing it to [starter](../README.md#try-it). Substitute your agent,
+principal, paths and host (include nonstandard ports). A DRN (Dekopon resource name) names
+a secret or chat sender.
 
-1. Add this entry to your secret map, or make `secret-map.yaml`, mode `0600`, beside `broker.yaml`.
-   `path` is where step 3 saves the key: an absolute path in a folder the broker's account can write.
+1. Add this to the secret map or create `secret-map.yaml` beside `broker.yaml`, mode `0600`.
+   Use an absolute key path writable by the broker.
 
    ```yaml
    apiVersion: dekopon.dev/secret-map/v1alpha1
@@ -145,8 +144,8 @@ of a secret or chat sender.
            allowQuery: true
    ```
 
-2. Copy `http-probe-provider.wasm` from `examples/providers` into `providers`, and merge this into
-   `broker.yaml`. Only agents under `agents` get the key.
+2. Copy `examples/providers/http-probe-provider.wasm` into `providers`. Merge the following
+   into `broker.yaml`.
 
    ```yaml
    secretMapPath: secret-map.yaml
@@ -196,13 +195,33 @@ of a secret or chat sender.
    dekopon-gatewayd fauxlack post --from alice --in dalice 'run `httpprobe fetch --uri https://api.example.com/v1/me` and quote it'
    ```
 
-To change the key, repeat step 3; the next call uses it.
+Repeat step 3 to rotate the key.
 
-To take the login back, delete the permit first, or requests go out without a key; keep it if the
-agent has another `http-probe` login. Then remove the DRN from the agent. A list's first login is
-the default and the rest are picks, so if you remove the first, write the rest as `{pick: [...]}`.
-With the DRN unlisted, `check` fails until you delete its map entry. If that empties the map, delete
-it and the `secretMapPath` line. Delete `api-key` and revoke the key.
+To revoke access, remove the permit first to prevent anonymous requests, unless another
+`http-probe` login needs it. Remove the DRN from the agent. If removing the default, write
+remaining picks as `{pick: [...]}` to avoid promoting one. Delete the unlisted map entry,
+an empty map and its `secretMapPath`. Delete and revoke the key.
+
+For a private API, publish the broker's public key and configure the API to trust the issuer
+for audience `https://api.example.com`. Skip step 3. Keep the `/v1` binding for queries like
+`GET /v1/items?label=web`, add `operation: api.read` beside `sink` and replace `source` as shown.
+
+```yaml
+source:
+  kind: signedJwt
+  privateKey: /run/keys/api.pem
+  iss: https://issuer.example.com
+  jwksUri: https://issuer.example.com/jwks.json
+```
+
+In `broker.yaml`, admit private addresses and trust the CA only for this HTTPS origin.
+Restart the broker after replacing the CA file.
+
+```yaml
+http:
+  nonPublicHttps: [api.example.com:443]
+  hostCABundles: {api.example.com: /run/keys/api-ca.pem}
+```
 
 ## `secret.use` and public DRNs
 

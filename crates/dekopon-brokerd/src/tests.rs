@@ -613,6 +613,65 @@ async fn attestor_grants_and_subject_mappings_are_strictly_validated() {
     }
 }
 
+#[test]
+fn host_ca_bundles_require_a_nonempty_mapping_of_distinct_hosts_to_paths() {
+    for value in [
+        "null",
+        "[]",
+        "{}",
+        "{api.example: 1}",
+        "{api.example: null}",
+        "{api.example: [/ca.pem]}",
+        "{api.example: /a, api.example: /b}",
+    ] {
+        assert!(
+            serde_yaml::from_str::<config::HttpConfig>(&format!("hostCABundles: {value}")).is_err(),
+            "{value}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn host_ca_problems_are_named_together_at_check_and_boot() {
+    use config::{CaFileError, CaProblem, ConfigError};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("broker.yaml");
+    let missing = root.path().join("missing.pem");
+    let invalid = root.path().join("bad.pem");
+    write_owner_only(&root.path().join("cli-probe.wasm"), b"fixture");
+    write_owner_only(
+        &invalid,
+        b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    );
+    let mut document = provider_config(current_uid(), json!(["cli-probe.wasm"]));
+    document["http"] = json!({"hostCABundles": {
+        "*.example": "", "API.EXAMPLE": missing, "api.example:443": invalid
+    }});
+    write_config(&path, &document);
+    for report in [
+        super::check(&path, None, None).await,
+        candidate_or_refusal(&path, super::Mode::Boot).await.1,
+    ] {
+        let [super::BrokerdError::Config(ConfigError::InvalidHttpsConfiguration { problems })] =
+            report.problems.as_slice()
+        else {
+            panic!("{report:?}");
+        };
+        assert!(
+            matches!(problems.as_slice(), [
+            CaProblem::Authority { .. },
+            CaProblem::File { source: CaFileError::Relative, .. },
+            CaProblem::File { path: first, source: CaFileError::Read(error), .. },
+            CaProblem::Duplicate { authority },
+            CaProblem::File { path: second, source: CaFileError::Certificate(_), .. },
+        ] if first == &missing && error.kind() == std::io::ErrorKind::NotFound
+            && authority == "api.example:443" && second == &invalid),
+            "{problems:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn ca_bundles_refuse_malformed_der_at_boot_and_reload() {
     let uid = current_uid();
@@ -648,7 +707,7 @@ async fn ca_bundles_refuse_malformed_der_at_boot_and_reload() {
         ] {
             assert!(matches!(
                 config::load_in(&path, uid, mode).await,
-                Err(config::ConfigError::InvalidHttpsConfiguration)
+                Err(config::ConfigError::InvalidHttpsConfiguration { .. })
             ));
         }
     }
@@ -831,7 +890,7 @@ async fn plaintext_hosts_are_validated_at_startup() {
     write_config(&path, &private);
     assert!(matches!(
         config::load(&path, uid).await,
-        Err(config::ConfigError::InvalidHttpsConfiguration)
+        Err(config::ConfigError::InvalidHttpsConfiguration { .. })
     ));
 
     for entry in [
@@ -2139,22 +2198,24 @@ fn activation_digest_excludes_arbitrary_provider_setting_values() {
 #[tokio::test]
 async fn changed_ca_bytes_require_restart_even_with_the_same_http_path() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("cli-probe.wasm");
-    write_owner_only(&path, b"fixture");
-    let mapping = serde_yaml::from_str::<serde_yaml::Mapping>(
-        "http: {extraCABundles: [/same/path]}\nproviders: [cli-probe.wasm]\n",
-    )
-    .unwrap();
-    let mut active = config::ConfigSnapshot::from_mapping(&mapping);
-    let mut next = active.clone();
-    active
-        .record_sources("", std::slice::from_ref(&path), 0, &[b"first CA".to_vec()])
-        .await
-        .unwrap();
-    next.record_sources("", std::slice::from_ref(&path), 0, &[b"second CA".to_vec()])
-        .await
-        .unwrap();
-    assert_eq!(active.restart_required(&next), ["http"]);
+    let path = root.path().join("broker.yaml");
+    let ca = root.path().join("root.pem");
+    write_owner_only(&root.path().join("cli-probe.wasm"), b"fixture");
+    let mut document = provider_config(current_uid(), json!(["cli-probe.wasm"]));
+    for http in [
+        json!({"extraCABundles": [ca]}),
+        json!({"hostCABundles": {"api.example": ca}}),
+    ] {
+        document["http"] = http;
+        write_config(&path, &document);
+        let load = async || {
+            write_owner_only(&ca, crate::test_tls::TestTls::new().ca_pem.as_bytes());
+            config::load(&path, current_uid()).await.unwrap()
+        };
+        let active = load().await;
+        let next = load().await;
+        assert_eq!(active.snapshot.restart_required(&next.snapshot), ["http"]);
+    }
 }
 
 #[tokio::test]

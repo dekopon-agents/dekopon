@@ -3,6 +3,7 @@ use std::fmt;
 use dekopon_capability::SecretUseGrant;
 use dekopon_concurrency::{Backpressure, Queue, Receiver, Sender};
 use dekopon_core::{ProviderFailureDetail, SecretDrn};
+use reqwest::Method;
 use tokio::{sync::oneshot, time::timeout};
 
 use super::{
@@ -276,6 +277,7 @@ impl BufferedHttpClient {
                 let assertion = self.assertion_scope();
                 check_attested_body(
                     assertion,
+                    &prepared.method,
                     streamed,
                     single_content_type(&prepared.headers),
                     &prepared.body,
@@ -291,11 +293,13 @@ impl BufferedHttpClient {
 
 pub(super) fn check_attested_body(
     assertion: Option<&AssertionScope>,
+    method: &Method,
     streamed: bool,
     content_type: Option<&str>,
     body: &[u8],
 ) -> Result<(), HttpError> {
-    if assertion.is_some_and(AssertionScope::carries_body)
+    if assertion.is_some()
+        && (!body.is_empty() || matches!(*method, Method::POST | Method::PATCH))
         && (streamed
             || !content_type.is_some_and(dekopon_core::strict_json::is_json)
             || dekopon_core::strict_json::object(body).is_err())
@@ -322,7 +326,11 @@ pub(super) fn check_scope(
         }
         asked.within(secret, AskedLogin::Sends(secret.secret.clone()))?;
     }
-    if assertion.is_some_and(|scope| !scope.permits(request, streamed)) {
+    if assertion.is_some()
+        && (request.url.scheme() != "https"
+            || streamed
+            || (matches!(request.method, Method::GET | Method::HEAD) && !request.body.is_empty()))
+    {
         return Err(http_error(
             ErrorCode::Denied,
             "request is outside the assertion scope",

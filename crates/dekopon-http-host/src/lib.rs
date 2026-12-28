@@ -43,8 +43,7 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use body::BufferedBody;
 use dekopon_capability::{
-    ChatSlotValues, HttpConstraints, HttpConstraintsError, HttpPathRule, PathSegment,
-    SecretUseGrant,
+    ChatSlotValues, HttpConstraints, HttpConstraintsError, PathSegment, SecretUseGrant,
 };
 use dekopon_core::{
     MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail, Redacted, SecretBytes, SecretSinkKind,
@@ -570,6 +569,7 @@ pub struct HttpHostCeilings {
     pub max_header_bytes: usize,
     pub plaintext_hosts: PlaintextHosts,
     pub extra_ca_bundles: Arc<Vec<Vec<u8>>>,
+    pub host_ca_bundles: Arc<BTreeMap<String, Vec<u8>>>,
     pub non_public_https: Arc<Vec<NonPublicHttpsAuthority>>,
     pub loopback_https_pin: Option<LoopbackHttpsPin>,
 }
@@ -584,6 +584,7 @@ impl Default for HttpHostCeilings {
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             plaintext_hosts: PlaintextHosts::default(),
             extra_ca_bundles: Arc::new(Vec::new()),
+            host_ca_bundles: Arc::default(),
             non_public_https: Arc::new(Vec::new()),
             loopback_https_pin: None,
         }
@@ -592,6 +593,10 @@ impl Default for HttpHostCeilings {
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum ConfigurationError {
+    #[error("expected an exact HTTPS host or host:port")]
+    InvalidAuthority,
+    #[error("could not parse HTTPS authority: {reason}")]
+    AuthorityParse { reason: String },
     #[error("HTTP host ceiling {field} must be greater than zero")]
     ZeroCeiling { field: &'static str },
     #[error("HTTP authorization is not exact: {source}")]
@@ -675,61 +680,25 @@ struct HttpAssertion {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssertionScope {
-    method: Method,
-    path: HttpPathRule,
-}
-
-impl AssertionScope {
-    fn carries_body(&self) -> bool {
-        self.method != Method::GET
-    }
-
-    fn permits(&self, request: &PreparedRequest, streamed: bool) -> bool {
-        request.method == self.method
-            && request.url.scheme() == "https"
-            && self.path.matches(request.url.path())
-            && request.url.query().is_none()
-            && !streamed
-            && (self.carries_body() || request.body.is_empty())
-    }
+    may_write: bool,
 }
 
 impl TryFrom<&SecretUseGrant> for AssertionScope {
     type Error = ConfigurationError;
 
     fn try_from(grant: &SecretUseGrant) -> Result<Self, ConfigurationError> {
-        let Some((method, path)) = attested_scope(&grant.allowed_methods, &grant.allowed_paths)
-        else {
+        if grant.sink != SecretSinkKind::HttpBearer {
             return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires one exact GET or PATCH, or one segment-prefix POST",
-            });
-        };
-        if grant.sink != SecretSinkKind::HttpBearer || grant.allow_query {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires an httpBearer sink without a query",
+                reason: "an attested bearer requires an httpBearer sink",
             });
         }
         Ok(Self {
-            method,
-            path: path.clone(),
+            may_write: grant
+                .allowed_methods
+                .iter()
+                .any(|method| !matches!(method.as_str(), "GET" | "HEAD")),
         })
     }
-}
-
-fn attested_scope<'a>(
-    methods: &[String],
-    paths: &'a [HttpPathRule],
-) -> Option<(Method, &'a HttpPathRule)> {
-    let ([method], [path]) = (methods, paths) else {
-        return None;
-    };
-    let method = match (method.as_str(), path) {
-        ("GET", HttpPathRule::Exact { .. }) => Method::GET,
-        ("PATCH", HttpPathRule::Exact { .. }) => Method::PATCH,
-        ("POST", HttpPathRule::SegmentPrefix { .. }) => Method::POST,
-        _ => return None,
-    };
-    Some((method, path))
 }
 
 #[derive(Clone)]
@@ -845,10 +814,7 @@ impl BoundCredential {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
-        let body_sha256 = assertion
-            .scope
-            .carries_body()
-            .then(|| Sha256::digest(&request.body).into());
+        let body_sha256 = (!request.body.is_empty()).then(|| Sha256::digest(&request.body).into());
         let token = (assertion.issue)(
             &request.url.origin().ascii_serialization(),
             now.as_secs()..now.saturating_add(remaining).as_secs(),
@@ -1271,7 +1237,7 @@ impl std::fmt::Debug for BufferedHttpClient {
 
 #[derive(Debug)]
 struct PinnedClient {
-    host: String,
+    authority: String,
     addresses: Vec<SocketAddr>,
     client: reqwest::Client,
 }
@@ -1888,7 +1854,7 @@ impl BufferedHttpClient {
         let response = match scripted {
             Some(response) => response?,
             None => {
-                let client = self.pinned_client(&request.host, &request.addresses, remaining)?;
+                let client = self.pinned_client(&request, remaining)?;
 
                 #[allow(
                     clippy::map_err_ignore,
@@ -2003,12 +1969,13 @@ impl BufferedHttpClient {
 
     fn pinned_client(
         &mut self,
-        host: &str,
-        addresses: &[SocketAddr],
+        request: &PreparedRequest,
         budget: Duration,
     ) -> Result<reqwest::Client, HttpError> {
+        let authority = &request.authority;
+        let addresses = request.addresses.as_slice();
         if let Some(pinned) = &self.pinned_client
-            && pinned.host == host
+            && pinned.authority == *authority
             && pinned.addresses == addresses
         {
             return Ok(pinned.client.clone());
@@ -2021,26 +1988,21 @@ impl BufferedHttpClient {
                 HeaderValue::from_static("gzip, deflate"),
             )]))
             .connect_timeout(budget)
-            .resolve_to_addrs(host, addresses);
-        if self
-            .assertion_scope()
-            .is_some_and(AssertionScope::carries_body)
-        {
+            .resolve_to_addrs(&request.host, addresses);
+        if self.assertion_scope().is_some_and(|scope| scope.may_write) {
             builder = builder.retry(reqwest::retry::never());
         }
         let pinned_ca = self
             .ceilings
             .loopback_https_pin
             .as_ref()
-            .filter(|pin| {
-                pin.authority == canonical_authority(host, addresses[0].port())
-                    && addresses == [pin.address]
-            })
+            .filter(|pin| pin.authority == *authority && addresses == [pin.address])
             .map(|pin| pin.ca_pem.as_slice());
         for pem in self
             .ceilings
             .extra_ca_bundles
             .iter()
+            .chain(self.ceilings.host_ca_bundles.get(authority))
             .map(Vec::as_slice)
             .chain(pinned_ca)
         {
@@ -2052,7 +2014,7 @@ impl BufferedHttpClient {
         }
         let client = builder.build().map_err(map_reqwest_error)?;
         self.pinned_client = Some(PinnedClient {
-            host: host.to_owned(),
+            authority: authority.clone(),
             addresses: addresses.to_vec(),
             client: client.clone(),
         });
@@ -2306,6 +2268,7 @@ impl RequestRules<'_> {
         let content_type = single_content_type(&headers);
         login::check_attested_body(
             self.assertion,
+            &method,
             streamed.is_some(),
             content_type,
             &request.body,
@@ -2540,6 +2503,23 @@ fn plaintext_permitted(
     scheme != "http"
         || addresses.iter().all(|address| address.ip().is_loopback())
         || allowed.contains(host)
+}
+
+pub fn https_authority(entry: &str) -> Result<String, ConfigurationError> {
+    if entry.len() > dekopon_capability::MAX_HTTP_HOST_BYTES || !is_destination_scope(entry) {
+        return Err(ConfigurationError::InvalidAuthority);
+    }
+    let url = Url::parse(&format!("https://{entry}")).map_err(|source| {
+        ConfigurationError::AuthorityParse {
+            reason: source.to_string(),
+        }
+    })?;
+    let host = unbracketed_host(url.host_str().ok_or(ConfigurationError::InvalidAuthority)?);
+    let port = url.port().unwrap_or(DEFAULT_HTTPS_PORT);
+    if !authority_matches(entry, host, port, "https") || port == 0 {
+        return Err(ConfigurationError::InvalidAuthority);
+    }
+    Ok(canonical_authority(host, port))
 }
 
 fn authority_matches(allowed: &str, host: &str, port: u16, scheme: &str) -> bool {

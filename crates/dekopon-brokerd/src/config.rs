@@ -117,7 +117,31 @@ pub struct HttpConfig {
     pub plaintext_hosts: Vec<String>,
     #[serde(rename = "extraCABundles")]
     pub extra_ca_bundles: Vec<PathBuf>,
+    #[serde(rename = "hostCABundles", deserialize_with = "host_ca_paths")]
+    pub host_ca_bundles: BTreeMap<String, PathBuf>,
     pub non_public_https: Vec<String>,
+}
+
+fn host_ca_paths<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, PathBuf>, D::Error> {
+    let entries = serde_yaml::Mapping::deserialize(input)?;
+    if entries.is_empty() {
+        return Err(serde::de::Error::custom(
+            "expected a host to CA path mapping",
+        ));
+    }
+    entries
+        .into_iter()
+        .map(|(host, path)| match (host, path) {
+            (serde_yaml::Value::String(host), serde_yaml::Value::String(path)) => {
+                Ok((host, PathBuf::from(path)))
+            }
+            _ => Err(serde::de::Error::custom(
+                "expected a host and CA path as strings",
+            )),
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -540,12 +564,12 @@ impl ConfigSnapshot {
         );
     }
 
-    pub(crate) async fn record_sources(
+    async fn record_sources(
         &mut self,
         policies: &str,
         providers: &[PathBuf],
         locked_prefix: usize,
-        ca_bundles: &[Vec<u8>],
+        options: &BrokerHostOptions,
     ) -> Result<(), ConfigError> {
         use sha2::{Digest as _, Sha256};
         use tokio::io::AsyncReadExt as _;
@@ -589,8 +613,10 @@ impl ConfigSnapshot {
             "providerArtifacts".to_owned(),
             (Disposition::Restart, serde_yaml::Value::Sequence(digests)),
         );
-        let bundles = ca_bundles
+        let bundles = options
+            .extra_ca_bundles
             .iter()
+            .chain(options.host_ca_bundles.values())
             .map(|pem| {
                 serde_yaml::Value::String(
                     Sha256::digest(pem)
@@ -950,7 +976,7 @@ pub async fn load_in(
             &resolved.policies,
             &resolved.providers,
             resolved.locked_providers.as_ref().map_or(0, Vec::len),
-            &resolved.host_options.extra_ca_bundles,
+            &resolved.host_options,
         )
         .await?;
     resolved
@@ -1092,7 +1118,7 @@ async fn load_directory(
             &resolved.policies,
             &resolved.providers,
             resolved.locked_providers.as_ref().map_or(0, Vec::len),
-            &resolved.host_options.extra_ca_bundles,
+            &resolved.host_options,
         )
         .await?;
     resolved
@@ -1585,38 +1611,12 @@ async fn resolve(
     }
     let plaintext_hosts = PlaintextHosts::new(&config.http.plaintext_hosts)
         .map_err(|source| ConfigError::InvalidPlaintextHost { source })?;
-    if config.http.extra_ca_bundles.len() > 8 {
-        return Err(ConfigError::InvalidHttpsConfiguration);
-    }
     if config.http.non_public_https.len() > MAX_NON_PUBLIC_HTTPS {
         return Err(ConfigError::TooManyNonPublicHttps {
             maximum: MAX_NON_PUBLIC_HTTPS,
         });
     }
-    let mut extra_ca_bundles = Vec::new();
-    for path in &config.http.extra_ca_bundles {
-        if !path.is_absolute() {
-            return Err(ConfigError::InvalidHttpsConfiguration);
-        }
-        match mode {
-            LoadMode::Check | LoadMode::Diff => continue,
-            LoadMode::Boot | LoadMode::Reload { .. } => {}
-        }
-        let metadata =
-            std::fs::metadata(path).map_err(|_error| ConfigError::InvalidHttpsConfiguration)?;
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 65_536 {
-            return Err(ConfigError::InvalidHttpsConfiguration);
-        }
-        let pem = std::fs::read(path).map_err(|_error| ConfigError::InvalidHttpsConfiguration)?;
-        let mut roots = rustls::RootCertStore::empty();
-        let certificates = CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>();
-        if certificates.map_or(true, |certs| {
-            certs.is_empty() || certs.into_iter().any(|cert| roots.add(cert).is_err())
-        }) {
-            return Err(ConfigError::InvalidHttpsConfiguration);
-        }
-        extra_ca_bundles.push(pem);
-    }
+    let (extra_ca_bundles, host_ca_bundles) = config.http.ca_bundles(mode).await?;
     let mut non_public_https = Vec::new();
     for (index, authority) in config.http.non_public_https.iter().enumerate() {
         let entry = NonPublicHttpsAuthority::new(authority).map_err(|reason| {
@@ -1743,6 +1743,7 @@ async fn resolve(
             max_total_memory_bytes: config.host_limits.max_total_memory_bytes,
             plaintext_hosts: plaintext_hosts.clone(),
             extra_ca_bundles: Arc::new(extra_ca_bundles),
+            host_ca_bundles: Arc::new(host_ca_bundles),
             non_public_https: Arc::new(non_public_https),
             usage_receipts: Arc::new(config.http.usage_receipts),
             provider_settings: Arc::new(provider_settings),
@@ -1758,6 +1759,139 @@ async fn resolve(
         chat_memory: config.chat_memory.unwrap_or_default(),
         telemetry,
     })
+}
+
+#[derive(Debug, Error)]
+pub enum CaProblem {
+    #[error("http.{setting} permits at most {maximum} files")]
+    Limit {
+        setting: &'static str,
+        maximum: usize,
+    },
+    #[error("http.hostCABundles entry {entry}: {source}")]
+    Authority {
+        entry: String,
+        source: dekopon_http_host::ConfigurationError,
+    },
+    #[error("http.hostCABundles repeats {authority}")]
+    Duplicate { authority: String },
+    #[error("http.{setting} file {path}: {source}")]
+    File {
+        setting: &'static str,
+        path: PathBuf,
+        source: CaFileError,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum CaFileError {
+    #[error("use an absolute path")]
+    Relative,
+    #[error("use a regular PEM file of 1 to 65536 bytes")]
+    InvalidFile,
+    #[error("no certificates in PEM file")]
+    Empty,
+    #[error(transparent)]
+    Read(#[from] io::Error),
+    #[error(transparent)]
+    Pem(#[from] rustls::pki_types::pem::Error),
+    #[error(transparent)]
+    Certificate(#[from] rustls::Error),
+}
+
+async fn read_ca_bundle(path: &Path) -> Result<Vec<u8>, CaFileError> {
+    use tokio::io::AsyncReadExt as _;
+    const MAX_BYTES: u64 = 65_536;
+    if !path.is_absolute() {
+        return Err(CaFileError::Relative);
+    }
+    let metadata = tokio::fs::metadata(path).await?;
+    if !metadata.is_file() || !(1..=MAX_BYTES).contains(&metadata.len()) {
+        return Err(CaFileError::InvalidFile);
+    }
+    let mut pem = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut pem)
+        .await?;
+    if pem.len() as u64 > MAX_BYTES {
+        return Err(CaFileError::InvalidFile);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&pem) {
+        roots.add(cert?)?;
+    }
+    if roots.is_empty() {
+        return Err(CaFileError::Empty);
+    }
+    Ok(pem)
+}
+
+impl HttpConfig {
+    async fn ca_bundles(
+        &self,
+        mode: LoadMode<'_>,
+    ) -> Result<(Vec<Vec<u8>>, BTreeMap<String, Vec<u8>>), ConfigError> {
+        const MAX_FILES: usize = 8;
+        let mut problems = Vec::new();
+        for (setting, count) in [
+            ("extraCABundles", self.extra_ca_bundles.len()),
+            ("hostCABundles", self.host_ca_bundles.len()),
+        ] {
+            if count > MAX_FILES {
+                problems.push(CaProblem::Limit {
+                    setting,
+                    maximum: MAX_FILES,
+                });
+            }
+        }
+        let mut global = Vec::new();
+        let mut hosts = BTreeMap::new();
+        for path in self.extra_ca_bundles.iter().take(MAX_FILES) {
+            if path.is_absolute() && matches!(mode, LoadMode::Check | LoadMode::Diff) {
+                continue;
+            }
+            match read_ca_bundle(path).await {
+                Ok(pem) => global.push(pem),
+                Err(source) => problems.push(CaProblem::File {
+                    setting: "extraCABundles",
+                    path: path.clone(),
+                    source,
+                }),
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (index, (host, path)) in self.host_ca_bundles.iter().take(MAX_FILES).enumerate() {
+            let authority = match dekopon_http_host::https_authority(host) {
+                Ok(authority) if seen.insert(authority.clone()) => Some(authority),
+                Ok(authority) => {
+                    problems.push(CaProblem::Duplicate { authority });
+                    None
+                }
+                Err(source) => {
+                    problems.push(CaProblem::Authority {
+                        entry: refused_authority_label(index, host),
+                        source,
+                    });
+                    None
+                }
+            };
+            match read_ca_bundle(path).await {
+                Ok(pem) => hosts.extend(authority.map(|host| (host, pem))),
+                Err(source) => problems.push(CaProblem::File {
+                    setting: "hostCABundles",
+                    path: path.clone(),
+                    source,
+                }),
+            }
+        }
+        if problems.is_empty() {
+            Ok((global, hosts))
+        } else {
+            Err(ConfigError::InvalidHttpsConfiguration { problems })
+        }
+    }
 }
 
 // A pasted URL can carry a password or token, and this label reaches the start-up error and telemetry.
@@ -1950,8 +2084,8 @@ pub enum ConfigError {
         #[source]
         source: PlaintextHostError,
     },
-    #[error("http.extraCABundles requires absolute readable PEM files (64 KiB maximum)")]
-    InvalidHttpsConfiguration,
+    #[error("{}", dekopon_core::bounded_problems(.problems.iter().map(ToString::to_string)))]
+    InvalidHttpsConfiguration { problems: Vec<CaProblem> },
     #[error("http.nonPublicHttps has too many entries; maximum is {maximum}")]
     TooManyNonPublicHttps { maximum: usize },
     #[error("http.nonPublicHttps entry {entry} is invalid: {reason}")]
