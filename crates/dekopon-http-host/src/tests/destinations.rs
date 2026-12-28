@@ -4,15 +4,15 @@ use std::time::Duration;
 use dekopon_capability::HttpConstraints;
 use dekopon_test_support::LoopbackServer;
 
-use super::support::{grant, json_request};
+use super::support::{address, grant, header_grant, json_request, secret_grant};
 use crate::{
     BufferedHttpClient, ErrorCode, Header, HttpHostCeilings, MAX_RESOLVED_ADDRESSES,
-    PolicyViolation, Request, authority_matches, bounded_addresses,
+    PolicyViolation, Request, RequestRules, authority_matches, bounded_addresses,
     is_forbidden_public_destination,
 };
 
 #[test]
-fn matches_only_exact_authorities() {
+fn unstarred_authorities_match_only_exact_hosts() {
     assert!(authority_matches(
         "api.example.test",
         "api.example.test",
@@ -33,6 +33,91 @@ fn matches_only_exact_authorities() {
     ));
     assert!(!authority_matches("127.0.0.1", "127.0.0.1", 80, "http"));
     assert!(authority_matches("127.0.0.1:80", "127.0.0.1", 80, "http"));
+}
+
+#[test]
+fn subdomains_require_complete_labels_and_default_https() {
+    let rules = RequestRules {
+        grant: &grant("*.EXAMPLE.com".into(), "GET"),
+        secret: None,
+        logins: &[],
+        assertion: None,
+        slots: &Default::default(),
+        ceilings: &HttpHostCeilings::default(),
+        authorizer: None,
+    };
+    for uri in ["https://a.example.com/", "https://A.b.Example.com:443/"] {
+        rules.check(json_request("GET", uri, b"")).unwrap();
+    }
+    for uri in [
+        "https://example.com/",
+        "https://badexample.com/",
+        "https://a.example.com.evil.test/",
+        "https://a.example.com%2eevil.test/",
+        "https://a..example.com/",
+        "https://%2a.example.com/",
+        "https://a.example.com:8443/",
+        "http://a.example.com/",
+        "http://a.example.com:443/",
+    ] {
+        let error = rules.check(json_request("GET", uri, b"")).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Denied, "{uri}");
+    }
+}
+
+#[test]
+fn a_wildcard_cannot_hide_the_exact_logins_reserved_header() {
+    let mut grant = grant("*.example.com".into(), "GET");
+    grant.allowed_hosts.push("api.example.com".into());
+    let rules = RequestRules {
+        grant: &grant,
+        secret: None,
+        logins: &[
+            secret_grant(
+                "*.example.com",
+                dekopon_core::SecretSinkKind::Nothing,
+                None,
+                "/echo",
+            ),
+            header_grant("api.example.com"),
+        ],
+        assertion: None,
+        slots: &Default::default(),
+        ceilings: &HttpHostCeilings::default(),
+        authorizer: None,
+    };
+    let forged = |uri| Request {
+        headers: vec![Header {
+            name: "x-api-key".into(),
+            value: b"forged".to_vec(),
+        }],
+        ..json_request("GET", uri, b"")
+    };
+    rules.check(forged("https://a.example.com/echo")).unwrap();
+    let error = rules
+        .check(forged("https://api.example.com/echo"))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidHeader);
+}
+
+#[tokio::test]
+async fn a_subdomain_grant_still_refuses_private_dns_answers() {
+    let mut client = BufferedHttpClient::authorized(
+        grant("*.example.com".into(), "GET"),
+        HttpHostCeilings::default(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    client.resolver_answer = Some(vec![address("10.0.0.1", 443)]);
+    let error = client
+        .send(json_request("GET", "https://a.example.com/", b""))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Denied);
+    assert_eq!(
+        error.message,
+        "destination resolved to a non-public address"
+    );
 }
 
 #[test]
@@ -90,6 +175,11 @@ fn truncates_resolver_fan_out_instead_of_refusing_it() {
 async fn a_host_refusal_names_a_port_the_open_hosts_exclude_and_keeps_the_message_limit() {
     let many: Vec<String> = (0..40).map(|n| format!("host-{n}.example")).collect();
     for (uri, hosts, expected) in [
+        (
+            "https://example.com/",
+            vec!["*.example.com".to_owned()],
+            "example.com isn't open to this command here. Open: *.example.com".to_owned(),
+        ),
         (
             "http://a.example/",
             vec!["a.example".to_owned()],

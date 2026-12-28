@@ -43,8 +43,8 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use body::BufferedBody;
 use dekopon_capability::{
-    ChatSlotValues, HttpConstraints, HttpConstraintsError, HttpPathRule, PathSegment,
-    SecretUseGrant,
+    ChatSlotValues, HostScope, HttpConstraints, HttpConstraintsError, HttpPathRule, PathSegment,
+    SecretUseGrant, is_dns_hostname,
 };
 use dekopon_core::{
     MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail, Redacted, SecretBytes, SecretSinkKind,
@@ -535,6 +535,8 @@ impl NonPublicHttpsAuthority {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoopbackHttpsPin {
+    #[cfg(feature = "native-test")]
+    pub dns_names: Vec<String>,
     authority: String,
     address: SocketAddr,
     ca_pem: Vec<u8>,
@@ -554,6 +556,8 @@ impl LoopbackHttpsPin {
             return Err("test pin requires an exact loopback HTTPS authority and CA");
         }
         Ok(Self {
+            #[cfg(feature = "native-test")]
+            dns_names: Vec::new(),
             authority: target.authority,
             address,
             ca_pem,
@@ -791,9 +795,10 @@ impl BoundCredential {
         if destinations.is_empty() {
             return Err(invalid("at least one destination is required"));
         }
-        if !destinations
-            .iter()
-            .all(|destination| is_destination_scope(destination))
+        if HostScope::Exact
+            .invalid_destinations(&destinations)
+            .next()
+            .is_some()
         {
             return Err(invalid(
                 "destinations must be host or host:port authorities",
@@ -998,7 +1003,7 @@ impl BoundCredential {
     fn matches(&self, host: &str, port: u16, scheme: &str) -> bool {
         self.destinations
             .iter()
-            .any(|destination| authority_matches(destination, host, port, scheme))
+            .any(|destination| exact_authority_matches(destination, host, port, scheme))
     }
 
     pub fn with_egress_push(
@@ -1150,15 +1155,6 @@ pub fn destinations_cover(destinations: &[String], allowed_host: &str) -> bool {
     destinations
         .iter()
         .any(|destination| destination.trim().to_ascii_lowercase() == allowed)
-}
-
-fn is_destination_scope(value: &str) -> bool {
-    !value.is_empty()
-        && value.trim() == value
-        && !value
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-        && !value.contains(['/', '?', '#', '@', '*'])
 }
 
 #[derive(Clone, Debug)]
@@ -1986,6 +1982,13 @@ impl BufferedHttpClient {
         if let Some(answer) = self.resolver_answer.clone() {
             return resolve_destination(std::future::ready(Ok(answer.into_iter()))).await;
         }
+        #[cfg(feature = "native-test")]
+        if port == DEFAULT_HTTPS_PORT
+            && let Some(pin) = &self.ceilings.loopback_https_pin
+            && pin.dns_names.iter().any(|name| name == host)
+        {
+            return Ok(vec![pin.address]);
+        }
         resolve_destination(tokio::net::lookup_host((host, port))).await
     }
 
@@ -2222,12 +2225,13 @@ impl RequestRules<'_> {
         let login_header = self
             .secret
             .or_else(|| {
-                self.logins.iter().find(|login| {
-                    login
-                        .allowed_hosts
-                        .iter()
-                        .any(|allowed| authority_matches(allowed, &host, port, url.scheme()))
-                })
+                login::select(
+                    self.logins,
+                    |login| &login.allowed_hosts,
+                    &host,
+                    port,
+                    url.scheme(),
+                )
             })
             .and_then(|login| login.header.as_deref());
         let mut headers = HeaderMap::new();
@@ -2543,11 +2547,26 @@ fn plaintext_permitted(
 }
 
 fn authority_matches(allowed: &str, host: &str, port: u16, scheme: &str) -> bool {
-    let allowed = allowed.trim().to_ascii_lowercase();
-    allowed == canonical_authority(host, port)
+    if let Some(suffix) = allowed.strip_prefix("*.") {
+        return scheme == "https"
+            && port == DEFAULT_HTTPS_PORT
+            && host.len() > suffix.len()
+            && is_dns_hostname(host)
+            && host
+                .split_at_checked(host.len() - suffix.len())
+                .is_some_and(|(prefix, tail)| {
+                    prefix.ends_with('.') && tail.eq_ignore_ascii_case(suffix)
+                });
+    }
+    exact_authority_matches(allowed, host, port, scheme)
+}
+
+fn exact_authority_matches(allowed: &str, host: &str, port: u16, scheme: &str) -> bool {
+    let allowed = allowed.trim();
+    allowed.eq_ignore_ascii_case(&canonical_authority(host, port))
         || (scheme == "https"
-            && allowed == canonical_host(host).as_ref()
-            && port == DEFAULT_HTTPS_PORT)
+            && port == DEFAULT_HTTPS_PORT
+            && allowed.eq_ignore_ascii_case(&canonical_host(host)))
 }
 
 const LATER_HEADERS: usize = [
