@@ -49,18 +49,10 @@ pub(super) async fn turn(
     inbound: InboundMessage,
     driver: Arc<dyn ChatDriver>,
 ) {
-    let mut session = std::pin::pin!(run_session(
-        Arc::clone(runner),
-        route.clone(),
-        inbound,
-        driver
-    ));
-    while futures_util::poll!(&mut session).is_pending() {
-        advance(Duration::from_millis(1)).await;
-    }
+    run_session(Arc::clone(runner), route.clone(), inbound, driver).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_keeps_the_tool_result_after_three_attempts_and_names_the_answering_model() {
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let observed = Arc::clone(&requests);
@@ -100,7 +92,9 @@ async fn failover_keeps_the_tool_result_after_three_attempts_and_names_the_answe
     let slack_http = spawn_http_mock(slack_handler(Vec::new()));
     let driver = slack(&slack_http.base).driver();
     for (index, wait) in [0, 10, 121].into_iter().enumerate() {
+        tokio::time::pause();
         advance(Duration::from_secs(wait)).await;
+        tokio::time::resume();
         let mut inbound = message("question");
         inbound.reply = ReplyTarget::Slack {
             channel: "d0123abc".into(),
@@ -171,7 +165,7 @@ fn assert_footers(slack_http: &HttpMock) {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_stops_on_client_and_policy_errors_and_reports_only_the_last_cause() {
     for (status, body, expected, calls) in [
         (400, json!({}), FAILURE_REPLY, 1),
@@ -266,7 +260,7 @@ async fn assert_failed_renewal(token_base: &str, steps: Value, backup_calls: usi
     assert_eq!(backup.calls().len(), backup_calls);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_login_renewal_that_never_connects_goes_to_the_backup_model() {
     let closed = "http://127.0.0.1:1";
     let both = json!([{"model":"first"},{"model":"second"}]);
@@ -275,7 +269,7 @@ async fn a_login_renewal_that_never_connects_goes_to_the_backup_model() {
     assert_failed_renewal(closed, alone, 0, session::MODEL_PROVIDER_REPLY).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_login_renewal_the_service_received_is_sent_once() {
     let cut_short = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".to_vec();
     for (response, failover, backup_calls, reply) in [
@@ -306,7 +300,7 @@ async fn a_login_renewal_the_service_received_is_sent_once() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_after_rate_limiting_sticks_only_in_the_same_conversation_and_route() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&requests);
@@ -350,7 +344,7 @@ async fn failover_after_rate_limiting_sticks_only_in_the_same_conversation_and_r
     assert_eq!(driver.replies(), ["done"; 4]);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_failed_turn_returns_the_chat_to_the_first_model_and_a_stopped_one_does_not() {
     for sticky in [json!("conversation"), json!({"idleTimeoutMs": 120_000})] {
         let directory = temporary();
@@ -410,7 +404,7 @@ async fn a_failed_turn_returns_the_chat_to_the_first_model_and_a_stopped_one_doe
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_retries_only_unframed_truncation_before_output() {
     for partial in [
         b"data: {\"choices\":[".as_slice(),
@@ -454,7 +448,7 @@ pub(super) fn streaming_settings(base: &str) -> Value {
     config
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_replays_a_partial_answer_only_where_no_person_could_see_it() {
     let streaming = || RecordingDriver::default().with_stream(2_000, Duration::from_millis(10));
     for (driver, stream, calls, partial) in [
@@ -543,7 +537,7 @@ async fn failover_replays_a_partial_answer_only_where_no_person_could_see_it() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_answer_lost_out_of_sight_is_posted_once_from_the_second_try_and_the_half_forgotten() {
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let observed = Arc::clone(&requests);
@@ -579,7 +573,7 @@ async fn an_answer_lost_out_of_sight_is_posted_once_from_the_second_try_and_the_
     assert!(!remembered.contains("half half"), "{remembered}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stopping_the_second_try_at_a_lost_answer_ends_the_turn() {
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
@@ -635,7 +629,7 @@ async fn assert_stream_failover(response: Vec<u8>, attempts: usize, switches: us
     assert_eq!(driver.replies(), [reply]);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_continues_on_the_new_model_after_a_timeout() {
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
@@ -687,7 +681,7 @@ async fn stopping_the_turn_never_tries_the_next_model() {
     assert_eq!(driver.replies(), [session::STOPPED_REPLY]);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_never_bypasses_the_local_budget() {
     use dekopon_model_token_governor::{Budget, MeterSpec, Metering, Tokens, UnixMillis};
 
@@ -984,7 +978,7 @@ fn router_stream_error(chunk: &Value) -> Vec<u8> {
     format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\n").into_bytes()
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_error_from_a_named_provider_moves_on_and_is_logged_with_its_name_and_code() {
     let leaked = format!("{ECHOED_PROMPT} {ROUTER_KEY}");
     let refused = response(
@@ -1057,7 +1051,7 @@ async fn an_error_from_a_named_provider_moves_on_and_is_logged_with_its_name_and
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_empty_router_account_is_told_only_when_no_other_model_answers() {
     let error = json!({"error":{"code":402,"message":"Insufficient credits","metadata":{"error_type":"payment_required"}}});
     for failed in [response(402, error.clone()), router_stream_error(&error)] {
@@ -1070,7 +1064,7 @@ async fn an_empty_router_account_is_told_only_when_no_other_model_answers() {
     assert_eq!(moved.replies, ["done"]);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_bad_request_or_a_moderation_refusal_still_stops_at_the_first_model() {
     for metadata in [
         json!({"error_type":"invalid_request"}),
