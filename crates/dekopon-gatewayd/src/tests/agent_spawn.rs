@@ -528,6 +528,57 @@ async fn listing_tracks_the_private_thread_choice_and_a_live_failover() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_main_box_stop_names_the_subagent_spawned_by_a_serving_turn() {
+    let directory = temporary();
+    let mounted = Mounted::new(directory.path()).await;
+    let generation = CurrentGeneration::boot(routes().await, Arc::new(vec!["stop".to_owned()]));
+    let fixture = crate::children::tests::Fixture::new(true, Vec::new(), 1).await;
+    let writer = ModelScript::new([script_call(
+        "dekopon agent spawn --model local-qwen '[wait]'",
+    )]);
+    let runner = runner(mounted.broker.clone(), Arc::clone(&writer), 1);
+    let serving = mounted.serve(&generation, &fixture.live, Arc::clone(&fixture.children));
+    let driver = Arc::new(RecordingDriver::default());
+    let gateway = Gateway::serving(
+        Arc::clone(&runner),
+        generation,
+        Arc::default(),
+        Arc::new(BTreeMap::from([(
+            "dev".to_owned(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )])),
+    )
+    .with_live_calls(Arc::clone(&fixture.live));
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut hear = |ts, text| {
+        let mut inbound = super::main_box_stop::direct(("u9xyz", "second"), ts, ts, text);
+        inbound.transport = "dev".to_owned();
+        gateway.dispatch(&mut tasks, inbound);
+    };
+    hear("1700000000.000001", "Review this");
+    fixture.script.entered().await;
+    hear("1700000000.000002", "stop");
+    tasks.join_all().await;
+    runner.thread_owner.drain().await;
+    fixture.owner.drain().await;
+    serving
+        .finish(&[("POST", "/v1/subagents/local-qwen")])
+        .await;
+    assert!(fixture.script.stopped());
+    assert_eq!(writer.requests(), 1);
+    let replies = driver.replies();
+    let id = replies.iter().find_map(|reply| {
+        reply
+            .strip_prefix("Stopped 1 answer:\n• \"Review this\", with 1 subagent: s")?
+            .strip_suffix(" \"[wait]\"\nAnything I already did was not undone.")
+    });
+    assert!(
+        id.is_some_and(|id| id.parse::<u64>().is_ok()),
+        "{replies:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_followed_turn_lists_and_spawns_and_a_stop_ends_child_inference_and_commands() {
     use crate::follow::{FollowHome, FollowTable, FollowTicket};
     let directory = temporary();

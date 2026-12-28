@@ -32,7 +32,7 @@ use crate::{
     config::{self, GithubEvent},
     follow, jobs, observe_session,
     routes::RoutingTable,
-    session::{self, CancelOutcome, MessageOutcome, SessionRunner},
+    session::{self, CancelOutcome, MessageOutcome, OutsideReply, SessionRunner},
     spawn_tick,
     store::{MailAddress, MailStore, StoreFailed},
     transport::{
@@ -45,6 +45,7 @@ use crate::{
 
 pub(crate) mod quiet;
 mod reload;
+pub(crate) mod stop;
 
 pub(crate) struct Gateway {
     runner: Arc<SessionRunner>,
@@ -71,7 +72,7 @@ struct DiscordRecovery {
 
 struct Stopped {
     running: CancelOutcome,
-    cancelled: BTreeSet<String>,
+    cancelled: BTreeMap<String, session::StoppedAnswer>,
     dropped: Vec<InboundMessage>,
     jobs: Vec<jobs::StoppedJob>,
     still_ending: bool,
@@ -102,22 +103,45 @@ impl Stopped {
 
     // A cancelled turn says so in its own thread, so only the other threads need a line.
     fn by_thread(self) -> Option<(String, Vec<InboundMessage>)> {
+        const SHOWN: usize = 5;
         let mut quiet = BTreeMap::new();
         for message in self.dropped {
             let thread = message.conversation.key();
-            if !self.cancelled.contains(&thread) {
+            if !self.cancelled.contains_key(&thread) {
                 quiet.entry(thread).or_insert(message);
             }
         }
         let answers = self.cancelled.len() + quiet.len();
-        let mut jobs = 0;
+        let jobs = self.jobs.len();
+        let mut names: Vec<_> = self
+            .cancelled
+            .values()
+            .map(|answer| {
+                let mut line = format!("• \"{}\"", answer.request);
+                answer.children.describe(&mut line);
+                line
+            })
+            .chain(
+                quiet
+                    .values()
+                    .map(|message| format!("• \"{}\"", stop::prefix(&message.text))),
+            )
+            .take(SHOWN)
+            .collect();
         for job in self.jobs {
-            jobs += 1;
+            if names.len() < SHOWN {
+                let mut line = format!("• job {}, {}", job.id, job.script);
+                job.children.describe(&mut line);
+                names.push(line);
+            }
             let message = job.into_message();
             let thread = message.conversation.key();
-            if !self.cancelled.contains(&thread) {
+            if !self.cancelled.contains_key(&thread) {
                 quiet.entry(thread).or_insert(message);
             }
+        }
+        if answers + jobs > SHOWN {
+            names.push(format!("and {} more", answers + jobs - SHOWN));
         }
         let count = |number: usize, noun: &str| {
             let plural = if number == 1 { "" } else { "s" };
@@ -128,14 +152,24 @@ impl Stopped {
             .flatten()
             .collect();
         let sentences: Vec<_> = [
-            (!ended.is_empty()).then(|| format!("Stopped {}.", ended.join(" and "))),
             count(self.questions, "question").map(|questions| format!("Closed {questions}.")),
             (!ended.is_empty()).then(|| "Anything I already did was not undone.".to_owned()),
         ]
         .into_iter()
         .flatten()
         .collect();
-        (!sentences.is_empty()).then(|| (sentences.join(" "), quiet.into_values().collect()))
+        if sentences.is_empty() {
+            return None;
+        }
+        let mut summary = sentences.join(" ");
+        if !ended.is_empty() {
+            summary = format!(
+                "Stopped {}:\n{}\n{summary}",
+                ended.join(" and "),
+                names.join("\n")
+            );
+        }
+        Some((summary, quiet.into_values().collect()))
     }
 }
 
@@ -1313,12 +1347,9 @@ impl Gateway {
                 return;
             }
             if main_box {
-                if let Some((count, quiet)) = stopped.by_thread() {
-                    let lines = quiet.into_iter().map(|quiet| {
-                        let reply = session::stopped_reply(generation.routes.route(&quiet), &quiet);
-                        (quiet, reply.to_owned())
-                    });
-                    let lines = std::iter::once((message, count)).chain(lines).collect();
+                if let Some((summary, quiet)) = stopped.by_thread() {
+                    let mut lines = vec![(message, OutsideReply::Literal(summary))];
+                    lines.extend(quiet.into_iter().map(|m| stop::line(&generation.routes, m)));
                     self.say(sessions, &request.transport, lines, edits);
                     return;
                 }
@@ -1344,10 +1375,11 @@ impl Gateway {
                 return;
             }
             if opens_thread && route.is_some() {
+                let reply = OutsideReply::text(session::NOTHING_RUNNING_REPLY);
                 self.say(
                     sessions,
                     &request.transport,
-                    vec![(message, session::NOTHING_RUNNING_REPLY.to_owned())],
+                    vec![(message, reply)],
                     Vec::new(),
                 );
                 return;
@@ -1519,9 +1551,9 @@ impl Gateway {
         edits: Vec<serde_json::Value>,
     ) {
         let generation = self.active.load();
-        let reply = session::stopped_reply(generation.routes.route(&message), &message).to_owned();
         let transport = message.transport.clone();
-        self.say(tasks, &transport, vec![(message, reply)], edits);
+        let line = stop::line(&generation.routes, message);
+        self.say(tasks, &transport, vec![line], edits);
     }
 
     // One stop takes one permit whatever it ended, so a nearly full pool still tells every thread.
@@ -1529,7 +1561,7 @@ impl Gateway {
         &self,
         tasks: &mut JoinSet<()>,
         transport: &str,
-        lines: Vec<(InboundMessage, String)>,
+        lines: Vec<(InboundMessage, OutsideReply)>,
         edits: Vec<serde_json::Value>,
     ) {
         if lines.is_empty() && edits.is_empty() {
@@ -1542,7 +1574,7 @@ impl Gateway {
                 async move {
                     let _permit = permit;
                     for (message, reply) in lines {
-                        session::answer_outside_session(&driver, &message, &reply)
+                        session::deliver_outside_session(&driver, &message, reply)
                             .instrument(message.receive_span.clone())
                             .await;
                     }

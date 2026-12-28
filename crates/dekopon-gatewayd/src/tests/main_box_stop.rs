@@ -1,9 +1,12 @@
 use super::jobs_e2e::{runner_with_jobs, settled, until};
 use super::reply_attachments::{post_listing, post_proposal};
 use super::*;
-use crate::jobs::JobOwner;
+use crate::calls::Caller;
+use crate::children::{HelperId, tests::named_child};
+use crate::jobs::{JobOwner, Jobs};
 use crate::session::{Admit, NOTHING_RUNNING_REPLY, STOPPED_REPLY};
 use crate::transport::CancelRequest;
+use dekopon_agent::prompt::{ArrivalSource as _, CancellationProbe as _, Seal};
 use dekopon_broker_protocol::ChatTransportKind;
 use dekopon_process::{JobOutcome, JobState};
 
@@ -52,7 +55,12 @@ impl ChatDriver for ByThread {
     }
 }
 
-fn direct((user, channel): (&str, &str), ts: &str, root: &str, text: &str) -> InboundMessage {
+pub(super) fn direct(
+    (user, channel): (&str, &str),
+    ts: &str,
+    root: &str,
+    text: &str,
+) -> InboundMessage {
     let mut msg = message(text);
     msg.transport = TRANSPORT.to_owned();
     msg.transport_kind = ChatTransportKind::Slack;
@@ -137,7 +145,7 @@ fn line(place: &str, thread: &str, text: &str) -> (String, String) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_in_the_main_box_ends_every_thread_of_its_person_and_counts_them() {
-    for slots in [3, 8] {
+    for (slots, waiting) in [(8, false), (3, false), (3, true)] {
         let directory = temporary();
         let (broker, _observed) =
             stub_broker(directory.path(), listings(5, &["cli-probe.upper"])).await;
@@ -155,13 +163,45 @@ async fn a_stop_in_the_main_box_ends_every_thread_of_its_person_and_counts_them(
         let owner = JobOwner::of(&starts_a_job);
         desk.hear(starts_a_job);
         desk.end(1).await;
+        let review = direct(ALICE, THIRD, THIRD, "review two");
+        let other = direct(BOB, FIRST, FIRST, "someone else's review");
         desk.hear(direct(ALICE, SECOND, SECOND, "review one"));
-        desk.hear(direct(ALICE, THIRD, THIRD, "review two"));
-        desk.hear(direct(BOB, FIRST, FIRST, "someone else's review"));
+        desk.hear(review.clone());
+        desk.hear(other.clone());
         until(TIMEOUT, || models.requests() == 5).await;
 
+        let turn = runner.gate.helper_turn_for_test(&review);
+        let child = |parent, id, task| named_child(&runner.jobs, &turn, parent, HelperId(id), task);
+        let first = child(Caller::Turn, 7, "read the old exporter");
+        let nested = child(first.caller, 8, "read the new exporter");
+        let job = Caller::Job(runner.jobs.list(&owner)[0].id);
+        let background = child(job, 9, "check the build");
+        let finished = child(job, 10, "already done");
+        assert_eq!(finished.child().seal(), Seal::Sealed { leftover: 0 });
+        let prior = child(Caller::Turn, 11, "already stopped");
+        assert!(prior.child().stop());
+        let untouched = named_child(
+            &runner.jobs,
+            &runner.gate.helper_turn_for_test(&other),
+            Caller::Turn,
+            HelperId(12),
+            "private task",
+        );
+        let fourth = "1700000000.000004";
+        let queued = direct(ALICE, fourth, fourth, "waiting request");
+        if waiting {
+            desk.hear(queued.clone());
+            until(TIMEOUT, || runner.gate.waits_in_line(&queued)).await;
+        }
+
         desk.hear(direct(ALICE, STOP, STOP, "stop"));
-        desk.end(3).await;
+        for caught in [&first, &nested, &background] {
+            assert!(caught.child().is_cancelled());
+        }
+        drop((first, nested, background));
+        desk.end(3 + usize::from(waiting)).await;
+        assert!(!runner.gate.waits_in_line(&queued));
+        assert!(!untouched.child().is_cancelled());
         let jobs = settled(&runner.jobs, &owner, TIMEOUT).await;
         assert!(
             matches!(jobs.as_slice(), [job] if matches!(
@@ -170,20 +210,29 @@ async fn a_stop_in_the_main_box_ends_every_thread_of_its_person_and_counts_them(
             "{jobs:?}"
         );
         let me = ALICE.1;
+        let mut expected = vec![
+            line(me, FIRST, STOPPED_REPLY),
+            line(me, FIRST, "started"),
+            line(me, SECOND, STOPPED_REPLY),
+            line(me, THIRD, STOPPED_REPLY),
+        ];
+        let (count, extra) = if waiting {
+            expected.push(line(me, fourth, STOPPED_REPLY));
+            (3, "• \"waiting request\"\n")
+        } else {
+            (2, "")
+        };
+        expected.push(line(me, STOP, &format!(
+            "Stopped {count} answers and 1 job:\n\
+             • \"review one\"\n\
+             • \"review two\", with 2 subagents: s7 \"read the old exporter\", s8 \"read the new exporter\"\n\
+             {extra}• job 1, sleep 3600, with 1 subagent: s9 \"check the build\"\n\
+             Anything I already did was not undone."
+        )));
         assert_eq!(
             desk.driver.said(),
-            [
-                line(me, FIRST, STOPPED_REPLY),
-                line(me, FIRST, "started"),
-                line(me, SECOND, STOPPED_REPLY),
-                line(me, THIRD, STOPPED_REPLY),
-                line(
-                    me,
-                    STOP,
-                    "Stopped 2 answers and 1 job. Anything I already did was not undone."
-                ),
-            ],
-            "{slots} slots"
+            expected,
+            "{slots} slots, waiting {waiting}"
         );
         assert_eq!(models.requests(), 5, "the stop asked no model");
         assert_eq!(
@@ -268,7 +317,7 @@ async fn each_thread_counts_once_and_only_one_whose_turn_cannot_say_so_gets_a_li
             line(
                 ALICE.1,
                 STOP,
-                "Stopped 2 answers. Anything I already did was not undone."
+                "Stopped 2 answers:\n• \"one\"\n• \"and more\"\nAnything I already did was not undone."
             ),
         ]
     );
@@ -295,7 +344,7 @@ async fn a_thread_that_already_holds_a_post_still_hears_a_main_box_stop() {
                 (FIRST, "first batch"),
                 (
                     STOP,
-                    "Stopped 1 answer. Anything I already did was not undone.",
+                    "Stopped 1 answer:\n• \"send both\"\nAnything I already did was not undone.",
                 ),
                 (FIRST, STOPPED_REPLY),
             ],
@@ -429,7 +478,7 @@ async fn a_stop_in_the_main_box_reaches_a_message_waiting_for_a_place() {
             line(
                 ALICE.1,
                 STOP,
-                "Stopped 1 answer. Anything I already did was not undone."
+                "Stopped 1 answer:\n• \"review one\"\nAnything I already did was not undone."
             ),
             line(BOB.1, FIRST, "someone else's answer"),
         ]
@@ -577,7 +626,7 @@ async fn a_job_already_ending_is_not_counted_or_told_again() {
             line(
                 me,
                 STOP,
-                "Stopped 1 job. Anything I already did was not undone."
+                "Stopped 1 job:\n• job 1, sleep 3600\nAnything I already did was not undone."
             ),
             line(me, "1700000000.000010", NOTHING_RUNNING_REPLY),
         ]
@@ -646,4 +695,140 @@ async fn a_stop_word_with_nothing_to_stop_is_answered_only_where_it_opens_a_thre
         assert_eq!(desk.driver.said(), said, "{case}");
         assert_eq!(models.requests(), requests, "{case}");
     }
+}
+
+#[tokio::test]
+async fn the_summary_limits_names_but_counts_every_answer_job_and_subagent() {
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+    let runner = runner(broker, ModelScript::forbidden(), 6);
+    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let mut turns = Vec::new();
+    for number in 1..=6 {
+        let ts = format!("1700000000.{number:06}");
+        let msg = direct(ALICE, &ts, &ts, &format!("request {number}"));
+        let Admit::Admitted(turn, ..) = runner.gate.admit(
+            &route(model_config()),
+            msg,
+            crate::collection::Dispositions::new(Vec::new()),
+        ) else {
+            panic!("a free slot");
+        };
+        turns.push(turn);
+    }
+    let job = held_job(&runner);
+    let turn = turns[0].cancellation().helper_turn("test");
+    let children: Vec<_> = (1..=5)
+        .map(|id| named_child(&runner.jobs, &turn, Caller::Turn, HelperId(id), "check"))
+        .collect();
+    let mut desk = Desk::new(&runner, &routes);
+    desk.hear(direct(ALICE, STOP, STOP, "stop"));
+    desk.end(1).await;
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn.cancellation().signal().is_cancelled())
+    );
+    assert!(children.iter().all(|child| child.child().is_cancelled()));
+    assert!(job.signal.is_cancelled());
+    assert_eq!(
+        desk.driver.said(),
+        [line(
+            ALICE.1,
+            STOP,
+            "Stopped 6 answers and 1 job:\n\
+         • \"request 1\", with 5 subagents: s3 \"check\", s4 \"check\", s5 \"check\" and 2 more\n\
+         • \"request 2\"\n• \"request 3\"\n• \"request 4\"\n• \"request 5\"\n\
+         and 2 more\nAnything I already did was not undone."
+        )]
+    );
+}
+
+#[tokio::test]
+async fn slack_receives_one_short_literal_line_for_an_untrusted_request() {
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+    let runner = runner(broker, ModelScript::forbidden(), 1);
+    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let start = "<!channel> *read* & https://example.invalid/";
+    let text = format!("{start}\n{}", "界".repeat(5_000));
+    let mut request = direct(ALICE, FIRST, FIRST, &text);
+    request.control_text = Some(text.replace('&', "&amp;"));
+    let Admit::Admitted(_turn, ..) = runner.gate.admit(
+        &route(model_config()),
+        request,
+        crate::collection::Dispositions::new(Vec::new()),
+    ) else {
+        panic!("a free slot");
+    };
+    let http =
+        spawn_http_mock(|_, _| json!({"ok": true, "channel": ALICE.1, "ts": "1700000000.000100"}));
+    let drivers = BTreeMap::from([(TRANSPORT.to_owned(), slack(&http.base).driver())]);
+    let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(drivers);
+    dispatcher.dispatch(&stop_words(), direct(ALICE, STOP, STOP, "stop"));
+    dispatcher.finish_sessions().await;
+    let calls = http.calls();
+    let [(path, body)] = calls.as_slice() else {
+        panic!("{calls:?}")
+    };
+    assert_eq!(path, "/api/chat.postMessage");
+    let tail = "界".repeat(60 - start.len() - 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({
+            "channel": ALICE.1, "thread_ts": STOP,
+            "text": format!("Stopped 1 answer:\n• \"&lt;!channel&gt; *read* &amp; https://example.invalid/ {tail}…\"\nAnything I already did was not undone."),
+            "mrkdwn": false, "parse": "none", "unfurl_links": false, "unfurl_media": false
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_withdrawn_report_names_its_finished_job_once_even_after_restart() {
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+    let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+    let start = direct(ALICE, SECOND, SECOND, "earlier job");
+    let anchor = crate::wake::Anchor::for_job(&start, &journal_route()).unwrap();
+    let mut row = super::durable_store::job(&anchor, 4, 0);
+    row.phase = crate::store::JobPhase::Ended;
+    row.script_head = format!("build\n{}", "x".repeat(80));
+    let (store, _replay) = crate::wake::WakeStore::restored(
+        None,
+        Vec::new(),
+        None,
+        vec![(anchor.key(), row)],
+        crate::config::WakeBounds::default(),
+    );
+    runner.jobs = Arc::new(Jobs::new(1, Arc::clone(&runner.thread_owner)).with_ended_jobs(store));
+    let runner = Arc::new(runner);
+    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let mut arrivals = runner.jobs.take_arrivals();
+    drop(held_job(&runner));
+    let Some(crate::jobs::Arrived::Finished(notice, _ticket)) = arrivals.recv().await else {
+        panic!("the finished job has a report")
+    };
+    assert!(!notice.message_id.withdrawn());
+    let mut desk = Desk::new(&runner, &routes);
+    for ts in [STOP, "1700000000.000010"] {
+        desk.hear(direct(ALICE, ts, ts, "stop"));
+        desk.end(1).await;
+        assert!(notice.message_id.withdrawn());
+    }
+    assert_eq!(
+        desk.driver.said(),
+        [
+            line(ALICE.1, FIRST, STOPPED_REPLY),
+            line(ALICE.1, SECOND, STOPPED_REPLY),
+            line(
+                ALICE.1,
+                STOP,
+                &format!(
+                    "Stopped 2 jobs:\n• job 4, build {}…\n• job 1, sleep 3600\nAnything I already did was not undone.",
+                    "x".repeat(54)
+                )
+            ),
+            line(ALICE.1, "1700000000.000010", NOTHING_RUNNING_REPLY),
+        ]
+    );
 }

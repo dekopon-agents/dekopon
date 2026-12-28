@@ -136,13 +136,15 @@ type Records = HashMap<HelperId, Record>;
 
 #[derive(Default)]
 pub(crate) struct HelperTurn {
+    pub(crate) foreground: crate::session::Foreground,
     pub(crate) memory: Arc<str>,
     records: OnceLock<Arc<Mutex<Records>>>,
 }
 
 impl HelperTurn {
-    pub(crate) fn new(memory: &str) -> Self {
+    pub(crate) fn new(memory: &str, foreground: crate::session::Foreground) -> Self {
         Self {
+            foreground,
             memory: Arc::from(memory),
             records: OnceLock::new(),
         }

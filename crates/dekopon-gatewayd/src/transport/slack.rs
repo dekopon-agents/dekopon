@@ -1629,6 +1629,7 @@ enum Form {
 enum Formatting<'a> {
     Blocks(Option<&'a crate::progress::Footer>, Tables),
     Plain,
+    Literal,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2474,6 +2475,18 @@ impl CancelButton for SlackReplier {
 }
 
 impl TextPosts<'_> {
+    pub(crate) async fn post_literal(&self, target: &ReplyTarget) -> Result<(), TransportError> {
+        self.post(
+            target,
+            &self.reply.text,
+            Formatting::Literal,
+            &CancelSignal::never(),
+            &mut Sent::default(),
+        )
+        .await
+        .map_err(|failure| failure.after(0))
+    }
+
     async fn post(
         &self,
         target: &ReplyTarget,
@@ -2494,6 +2507,13 @@ impl TextPosts<'_> {
             }
             // Without blocks Slack still renders `text` as mrkdwn unless told not to.
             Formatting::Plain => body["mrkdwn"] = Value::Bool(false),
+            Formatting::Literal => {
+                body["text"] = Value::String(encode_slack_text(text));
+                body["mrkdwn"] = Value::Bool(false);
+                body["parse"] = json!("none");
+                body["unfurl_links"] = Value::Bool(false);
+                body["unfurl_media"] = Value::Bool(false);
+            }
         }
         if let Some(thread_ts) = thread_ts {
             body["thread_ts"] = Value::String(thread_ts.to_owned());
@@ -2504,7 +2524,9 @@ impl TextPosts<'_> {
                     .replace_kept(kept, text, &body["blocks"], stop)
                     .await?
             }
-            (Some(_) | None, Formatting::Blocks(..) | Formatting::Plain) => None,
+            (Some(_) | None, Formatting::Blocks(..) | Formatting::Plain | Formatting::Literal) => {
+                None
+            }
         };
         let timestamp = match replaced {
             Some(timestamp) => timestamp,
@@ -6488,7 +6510,7 @@ mod driver_tests {
                 (
                     json!("1700000000.000900"),
                     json!(
-                        "Stopped 1 job. Closed 1 question. Anything I already did was not undone."
+                        "Stopped 1 job:\n• job 1, sleep 3600\nClosed 1 question. Anything I already did was not undone."
                     )
                 ),
                 (

@@ -179,7 +179,7 @@ impl Subagent {
         }
     }
 
-    pub(crate) fn stop(&self) {
+    pub(crate) fn stop(&self) -> bool {
         let mut state = self.state.lock();
         match *state {
             State::Open { .. } | State::LastCall => {
@@ -187,8 +187,9 @@ impl Subagent {
                 self.stop.cancel();
                 self.end.cancel();
                 self.interrupt.send_replace(true);
+                true
             }
-            State::Stopped(..) | State::Sealed(_) => {}
+            State::Stopped(..) | State::Sealed(_) => false,
         }
     }
 
