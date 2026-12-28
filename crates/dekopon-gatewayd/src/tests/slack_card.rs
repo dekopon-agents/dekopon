@@ -1029,7 +1029,7 @@ async fn a_card_says_when_the_model_provider_is_having_trouble() {
     job.answer().await;
 }
 
-fn liveness_with(progress: ProgressSurface) -> Arc<ResolvedLiveness> {
+pub(super) fn liveness_with(progress: ProgressSurface) -> Arc<ResolvedLiveness> {
     Arc::new(ResolvedLiveness {
         settings: LivenessSettings {
             mode: LivenessMode::Native,
@@ -1041,17 +1041,17 @@ fn liveness_with(progress: ProgressSurface) -> Arc<ResolvedLiveness> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_whole_turn_draws_words_or_commands_and_only_a_plain_card_asks_for_words() {
+async fn a_shared_card_always_asks_for_words_and_draws_the_chosen_detail() {
     for (mode, detail, untagged) in [
         (ProgressSurface::Card, ProgressDetail::Plain, false),
         (ProgressSurface::Card, ProgressDetail::Plain, true),
         (ProgressSurface::Card, ProgressDetail::Detailed, false),
+        (ProgressSurface::Card, ProgressDetail::Off, false),
         (ProgressSurface::Auto, ProgressDetail::Plain, false),
         (ProgressSurface::Message, ProgressDetail::Plain, false),
         (ProgressSurface::Off, ProgressDetail::Plain, false),
     ] {
         let card = mode == ProgressSurface::Card;
-        let asks = card && detail == ProgressDetail::Plain;
         let directory = temporary();
         let listing = ResponseEnvelope::capabilities(
             vec![capability("gateway-actions.progress")],
@@ -1089,8 +1089,8 @@ async fn a_whole_turn_draws_words_or_commands_and_only_a_plain_card_asks_for_wor
         assert_eq!(tools.len(), 3);
         for offered in tools.iter() {
             let shell = offered.iter().find(|tool| tool.name == "bash").unwrap();
-            assert_eq!(shell.parameters["properties"]["doing"].is_object(), asks);
-            assert_eq!(shell.description.contains("`doing`"), asks);
+            assert_eq!(shell.parameters["properties"]["doing"].is_object(), card);
+            assert_eq!(shell.description.contains("`doing`"), card);
         }
         let told = model.prompt(0);
         assert_eq!(
@@ -1103,20 +1103,21 @@ async fn a_whole_turn_draws_words_or_commands_and_only_a_plain_card_asks_for_wor
             continue;
         }
         let posts = slack.of("chat.postMessage");
-        assert_eq!(posts.len(), 1 + usize::from(card), "{mode:?}: {posts:?}");
+        let shown = card && detail != ProgressDetail::Off;
+        assert_eq!(posts.len(), 1 + usize::from(shown), "{mode:?}: {posts:?}");
         assert_eq!(
             last(&slack, "chat.postMessage")["text"],
             ANSWER,
             "{mode:?} {untagged}"
         );
-        if card {
+        if shown {
             let shown = slack.of("chat.update").pop().unwrap_or(posts[0].clone());
             let shown = rows(&shown);
             let shown: Vec<_> = shown
                 .iter()
                 .map(|(title, state)| (title.split(" · ").next().unwrap(), state.as_str()))
                 .collect();
-            let titles = if asks {
+            let titles = if detail == ProgressDetail::Plain {
                 ["Searching the code", "Thinking it over"]
             } else {
                 ["printf found", "Running a script"]
@@ -1181,12 +1182,12 @@ async fn a_classic_direct_message_gets_its_card_beside_its_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_that_only_matched_a_trigger_gets_no_card_and_is_asked_for_no_words() {
+async fn a_message_that_only_matched_a_trigger_keeps_step_words_but_shows_no_card() {
     let link = "https://github.com/acme/widget/pull/17";
     let event = channel_message("u9xyz", "1700000000.000001", None, link);
     let (inbound, posts, asked_for_words) = turn_for(event).await;
     assert!(inbound.trigger_instructions.is_some());
-    assert!(!asked_for_words);
+    assert!(asked_for_words);
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert_eq!(posts[0]["text"], ANSWER);
 }

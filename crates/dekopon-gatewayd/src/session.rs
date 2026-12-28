@@ -68,9 +68,9 @@ use crate::{
     message_status::{Tracking, TurnEnd},
     metering::{ChatProviderGovernor, Reports},
     progress::{
-        AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ShownSign, StopCause,
-        Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, Words,
-        stopped_partway,
+        AnswerPlace, CallFailure, Delivery, ProgressDetail, ProgressInputs, ProgressPolicy,
+        ProgressShown, ShownSign, StopCause, Terminal, UNDELIVERED_REPLY, UndeliveredAnswer,
+        Visibility, WaitingSign, Words, stopped_partway,
     },
     routes::{BoundRoute, RoutingTable},
     settings::{Overrides, Owner, PrivateThread, ThreadTurn},
@@ -5356,6 +5356,10 @@ async fn session_turn(
     let detail = saved_progress_detail(runner, route, message, principal)
         .await
         .unwrap_or(route.progress_detail);
+    let card_route = ProgressShown::of(&liveness.settings) == ProgressShown::Card;
+    let step_words = card_route
+        && (message.conversation.kind != ConversationKind::DirectMessage
+            || detail == ProgressDetail::Plain);
     let (mut settings, keep_alive) = (liveness.settings, liveness.keep_alive.clone());
     let reply_optional = answer_is_optional(message);
     let mentions_only_others = message.mentions_only_others;
@@ -5383,11 +5387,11 @@ async fn session_turn(
     let detail =
         if unaddressed && settings.progress == crate::config::ProgressSurface::Card && !follow_card
         {
-            crate::progress::ProgressDetail::Off
+            ProgressDetail::Off
         } else {
             detail
         };
-    let visibility = if follow_card && detail != crate::progress::ProgressDetail::Off {
+    let visibility = if follow_card && detail != ProgressDetail::Off {
         if room_follow {
             Visibility::FollowCard
         } else {
@@ -5541,7 +5545,8 @@ async fn session_turn(
             message.liveness,
             Some(crate::transport::LivenessTarget::Slack { .. })
         );
-    let decline_offer = if route.supports_follow(&message.conversation)
+    let decline_offer = if card_route
+        || route.supports_follow(&message.conversation)
         || (message.conversation.kind != ConversationKind::DirectMessage
             && runner.thread_ownership.contains_key(&message.transport))
     {
@@ -6225,7 +6230,7 @@ async fn session_turn(
                 .with_observer(Some(SessionSteers::observer(&session_steers, history)))
                 .with_script_notes(script_notes.as_deref())
                 .with_progress(Arc::clone(&progress_sink));
-            if adapter.tracks_steps() && detail == crate::progress::ProgressDetail::Plain {
+            if step_words {
                 inputs = inputs.with_step_words();
             }
             let memory_tools = memory_journal.as_ref().map(|journal| {
@@ -7695,7 +7700,7 @@ async fn saved_progress_detail(
     route: &BoundRoute,
     message: &InboundMessage,
     principal: Option<&PrincipalId>,
-) -> Option<crate::progress::ProgressDetail> {
+) -> Option<ProgressDetail> {
     if message.transport_kind != ChatTransportKind::Slack {
         return None;
     }
