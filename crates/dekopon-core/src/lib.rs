@@ -86,7 +86,7 @@ pub use trace::{TraceId, TraceIdError};
 #[cfg(unix)]
 pub use trusted_file::{
     AncestorOwners, AncestorPolicy, FileHygieneError, FileTier, check_trusted_ancestors,
-    check_trusted_metadata, read_trusted_file,
+    check_trusted_metadata, read_trusted_file, read_trusted_file_with_handle,
 };
 pub use usage::{CallUsage, Effort};
 pub use vm::{VM_SESSION_HEADER, VmSession};
