@@ -161,13 +161,13 @@ pub(crate) struct GatewayChild(Option<std::process::Child>);
 
 impl GatewayChild {
     pub(crate) fn start(path: PathBuf) -> Self {
+        Self::fixture("tests::support::runner::gateway_subprocess", path)
+    }
+
+    pub(crate) fn fixture(test: &str, path: PathBuf) -> Self {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         let child = command
-            .args([
-                "--ignored",
-                "--exact",
-                "tests::support::runner::gateway_subprocess",
-            ])
+            .args(["--ignored", "--exact", test])
             .env("DEKOPON_GATEWAY_TEST_CONFIG", path)
             // The CI shard reads the parent's stdout as a single libtest run.
             .stdout(std::process::Stdio::null())

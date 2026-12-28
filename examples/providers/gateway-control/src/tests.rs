@@ -374,7 +374,7 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
     println!("{stdout}");
     assert!(
         stdout.trim_end().ends_with(&format!(
-            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n\nTips:\n  A long task: start the subagent with & and end your script. You can reply right away, people can write to you meanwhile, and its answer starts your next turn here.\n    gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &\n  An answer you need in this reply: leave the & out, or end with wait when there are several.\n  {PICKUP}"
+            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n\nTips:\n  A long task: start the subagent with & and end your script. You can reply right away, people can write to you meanwhile, and its answer starts your next turn here.\n    gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &\n  An answer you need in this reply: leave the & out, or end with wait when there are several.\n  {PICKUP}\n  {LOGS}"
         )),
         "{stdout}"
     );
@@ -598,5 +598,67 @@ fn native_message_preserves_the_refusal_or_reports_uncertain_delivery() {
         );
         assert_eq!(result.status, if status == 400 { 2 } else { 1 });
         assert_eq!(result.stderr, format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn list_and_logs_propose_one_read_and_only_accept_a_step_boundary() {
+    let capability = manifest::<Control>()
+        .unwrap()
+        .capabilities
+        .into_iter()
+        .find(|item| item.id.as_str() == "gateway-control.agent.logs")
+        .unwrap();
+    assert_eq!(capability.effect, EffectKind::ReadOnly);
+    for command in ["list", "logs"] {
+        let CommandRunOutcome::Rendered {
+            stdout, status: 0, ..
+        } = propose(&["agent", command, "--help"], false)
+        else {
+            panic!()
+        };
+        println!("{stdout}");
+        assert!(stdout.contains(LOGS));
+    }
+    for (args, read) in [
+        (&["agent", "list"][..], json!({"view":"list"})),
+        (&["agent", "logs", "s7"], json!({"view":"logs","id":"s7"})),
+        (
+            &["agent", "logs", "s7", "--before", "41"],
+            json!({"view":"logs","id":"s7","before":41}),
+        ),
+    ] {
+        assert_eq!(
+            propose(args, false),
+            CommandRunOutcome::Proposed {
+                capability: capability.id.clone(),
+                input: json!({"read":read}),
+                memory: None,
+                secret_use: None
+            }
+        );
+    }
+    for args in [
+        &["agent", "list", "--before", "1"][..],
+        &["agent", "logs", "s7", "--before", "0"],
+        &["agent", "logs", "s7", "--next", "2"],
+        &["agent", "logs", "0"],
+        &["agent", "logs", "s01"],
+        &["agent", "logs", "1.2"],
+    ] {
+        assert!(
+            matches!(
+                propose(args, false),
+                CommandRunOutcome::Rendered { status: 2, .. }
+            ),
+            "{args:?}"
+        );
+    }
+    for read in [
+        json!({"view":"list","before":3}),
+        json!({"view":"logs","id":"7"}),
+        json!({"view":"logs","id":"s7","extra":0}),
+    ] {
+        assert!(serde_json::from_value::<logs::Read>(read).is_err());
     }
 }

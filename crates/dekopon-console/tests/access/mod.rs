@@ -138,6 +138,15 @@ struct Deployment {
 
 impl Deployment {
     fn new(policy: &str, broker: &str, secret_map: &str) -> Self {
+        Self::with_providers(policy, broker, secret_map, ["cli-probe", "http-probe"])
+    }
+
+    fn with_providers<const N: usize>(
+        policy: &str,
+        broker: &str,
+        secret_map: &str,
+        providers: [&str; N],
+    ) -> Self {
         let root = tempfile::tempdir().expect("fixture");
         let blobs = root.path().join("checked/store/blobs/sha256");
         fs::create_dir_all(&blobs).expect("provider store");
@@ -145,7 +154,7 @@ impl Deployment {
             fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
                 .expect("private directory");
         }
-        let providers = ["cli-probe", "http-probe"].map(|provider| {
+        let providers = providers.map(|provider| {
             let name = format!("{provider}-provider.wasm");
             let component =
                 fs::read(dekopon_test_support::provider_fixture(&name)).expect("checked provider");
@@ -163,8 +172,7 @@ impl Deployment {
                 "providerId": provider,
             })
         });
-        let lock =
-            json!({"apiVersion": "dekopon.dev/provider-lock/v1alpha1", "providers": providers});
+        let lock = json!({"apiVersion": "dekopon.dev/provider-lock/v1alpha1", "providers": providers.as_slice()});
         for (name, text) in [
             ("checked/providers.lock.yaml", lock.to_string().as_str()),
             ("gateway.yaml", GATEWAY),
@@ -209,6 +217,113 @@ fn gaps(output: &Output) -> String {
     let report = stdout(output);
     let (_, gaps) = report.split_once("\n\n").expect("gaps follow the listing");
     gaps.to_owned()
+}
+
+fn watch_access(rules: &str) -> String {
+    let mut config: serde_json::Value = serde_yaml::from_str(BROKER).unwrap();
+    config["capabilities"]["gateway-actions"] = json!({
+        "constraints": {"timeoutMs": 2000},
+        "capabilities": {"gateway-actions.subscribe": {}, "gateway-actions.deliver-wake": {}}
+    });
+    for (space, id) in [("projects", "42"), ("reviews", "43")] {
+        config["principals"][space] = json!({
+            "subjects": [format!("drn:discord:channel:99:{id}")], "groups": ["people"]
+        });
+    }
+    let output = Deployment::with_providers(
+        &[PROMPT, PUBLIC, rules].concat(),
+        &config.to_string(),
+        SECRET_MAP,
+        ["cli-probe", "http-probe", "gateway-actions"],
+    )
+    .check();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(gaps(&output), PURGE_WARNING);
+    stdout(&output)
+}
+
+fn tools<'a>(report: &'a str, place: &str, person: &str) -> &'a str {
+    let chat = format!("  {place}  ");
+    let principal = format!(" -> {person} via ");
+    report
+        .lines()
+        .find(|line| line.starts_with(&chat) && line.contains(&principal))
+        .and_then(|line| line.split_once("prompt=allowed  tools="))
+        .unwrap_or_else(|| panic!("no allowed route for {person} in {place}\n{report}"))
+        .1
+}
+
+const LIMITED: &str =
+    "cli-probe.upper, gateway-actions.subscribe (conditional on watch target), http-probe.purge";
+
+#[test]
+fn watch_permits_keep_person_and_space_conditions_on_the_same_tool() {
+    let report = watch_access(
+        r#"
+@id("no-event-on-other-tools")
+forbid(principal, action == Dekopon::Action::"cli-probe.upper", resource)
+when { context has event };
+@id("one-repository")
+permit(principal == Dekopon::Principal::"ana", action == Dekopon::Action::"gateway-actions.subscribe", resource)
+when { context has event && context.event.owner == "acme" && context.event.repo == "widget" };
+@id("any-repository")
+permit(principal == Dekopon::Principal::"ben", action == Dekopon::Action::"gateway-actions.subscribe", resource);
+@id("no-github")
+permit(principal == Dekopon::Principal::"cai", action == Dekopon::Action::"gateway-actions.subscribe", resource)
+unless { context has event && context.event.source == "github" };
+@id("project-repository")
+permit(principal == Dekopon::Principal::"projects", action == Dekopon::Action::"gateway-actions.subscribe", resource)
+when { context has event && context.event.repo == "tools" && context.event has number };
+@id("review-thread")
+permit(principal == Dekopon::Principal::"reviews", action == Dekopon::Action::"gateway-actions.subscribe", resource)
+when { context has conversation && context.conversation has thread && context.conversation.thread == "77" };
+"#,
+    );
+    for (place, person, expected) in [
+        (
+            "channel */*",
+            "ana",
+            "cli-probe.upper, gateway-actions.subscribe (conditional on watch target), http-probe.conditional-write, http-probe.purge",
+        ),
+        (
+            "channel */*",
+            "ben",
+            "cli-probe.upper, gateway-actions.subscribe, http-probe.purge",
+        ),
+        ("channel */*", "cai", "cli-probe.upper, http-probe.purge"),
+        ("channel 99/42", "ben", LIMITED),
+        (
+            "thread 99/43",
+            "ana",
+            "cli-probe.upper, gateway-actions.subscribe (conditional on thread/watch target), http-probe.purge",
+        ),
+        (
+            "thread 99/43",
+            "ben",
+            "cli-probe.upper, gateway-actions.subscribe (conditional on thread), http-probe.purge",
+        ),
+    ] {
+        assert_eq!(tools(&report, place, person), expected, "{place} {person}");
+    }
+}
+
+#[test]
+fn a_repository_forbid_qualifies_a_broad_watch_permit() {
+    let report = watch_access(
+        r#"
+@id("watch")
+permit(principal, action == Dekopon::Action::"gateway-actions.subscribe", resource);
+@id("watch-two-repositories")
+forbid(principal,
+       action in [Dekopon::Action::"gateway-actions.subscribe",
+                  Dekopon::Action::"gateway-actions.deliver-wake"],
+       resource)
+when { context has event
+    && !(context.event.source == "github" && context.event.owner == "acme"
+      && ["widget", "tools"].contains(context.event.repo)) };
+"#,
+    );
+    assert_eq!(tools(&report, "channel */*", "ben"), LIMITED);
 }
 
 fn chat(

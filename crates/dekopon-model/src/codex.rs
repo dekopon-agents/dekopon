@@ -35,7 +35,7 @@ pub(crate) const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/re
 pub struct CodexClient {
     name: String,
     model: String,
-    identity: dekopon_concurrency::RwLock<ModelKey>,
+    identity: dekopon_concurrency::RwLock<Option<ModelKey>>,
     credential: Arc<CredentialFile>,
     http: InferenceHttp,
     refresh: RefreshClient,
@@ -100,10 +100,7 @@ impl CodexClient {
         let http = InferenceHttp::new(timeout, extra_ca_bundles)?;
         Ok(Self {
             name: model.clone(),
-            identity: dekopon_concurrency::RwLock::new(
-                "codex.identity",
-                ModelKey::new(crate::model::Backend::Codex, &model),
-            ),
+            identity: dekopon_concurrency::RwLock::new("codex.identity", None),
             model,
             credential,
             refresh: RefreshClient::new(http.client(), timeout),
@@ -114,7 +111,14 @@ impl CodexClient {
     }
 
     pub fn model_key(&self) -> crate::model::ModelKey {
-        self.identity.read().clone()
+        self.identity
+            .read()
+            .clone()
+            .unwrap_or_else(|| self.configured_key())
+    }
+
+    fn configured_key(&self) -> ModelKey {
+        ModelKey::new(crate::model::Backend::Codex, &self.model)
     }
 
     #[must_use]
@@ -287,15 +291,18 @@ impl CodexClient {
             .inspect_err(|_| record_phase(FailurePhase::ReadingBody))?;
         tracing::Span::current().record("output.partial", false);
         if let Some(key) = turn.model_key() {
-            *self.identity.write() = key.clone();
+            *self.identity.write() = Some(key.clone());
         }
         Ok(turn)
     }
 }
 
 impl crate::inference::ReplayModel for CodexClient {
-    fn resolved_key(&self) -> ModelKey {
-        self.model_key()
+    fn resolved_key(&self, options: &crate::model::CompletionOptions) -> ModelKey {
+        self.identity
+            .read()
+            .clone()
+            .unwrap_or_else(|| options.initial_key(self.configured_key()))
     }
     async fn exchange<'a>(
         &'a self,
@@ -2630,16 +2637,13 @@ mod tests {
         let changed = include_str!("fixtures/codex-answer.sse").replace("gpt-test", "reported-b");
         let (_directory_b, server_b, mut client_b) = fixture(vec![MockResponse::sse(&changed)]);
         client_b.model = "configured-b".to_owned();
-        client_b.identity = dekopon_concurrency::RwLock::new(
-            "codex.identity",
-            ModelKey::new(crate::model::Backend::Codex, "configured-b"),
-        );
+        let history = crate::model::history::restored(&[crate::model::assistant_message(&first)]);
         let answer = client_b
             .generate(
                 GenerateRequest {
-                    messages: &[crate::model::assistant_message(&first)],
+                    messages: &history,
                     tools: &[],
-                    options: &CompletionOptions::default(),
+                    options: &CompletionOptions::default().with_helper_history(&history),
                 },
                 &mut |_| ControlFlow::Continue(()),
                 &control(),

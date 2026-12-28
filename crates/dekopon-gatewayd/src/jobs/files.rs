@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 use crate::{
+    children::{HelperId, Histories},
     session::Folder,
     store::{AnchorRow, CameDue, Durability, Owed, millis},
     wake::SlackRoom,
@@ -29,10 +30,13 @@ struct Record {
     limit: Duration,
     output: JobTranscript,
     helper: bool,
+    #[serde(default)]
+    helpers: Vec<(HelperId, dekopon_process::SubagentSummary)>,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Line {
+    Helper(HelperId, dekopon_process::SubagentSummary),
     FailurePosted,
     Printed(JobPrint),
     Step(JobPrint),
@@ -62,7 +66,9 @@ struct State {
 
 pub(crate) struct JobFile {
     pub(crate) id: JobId,
+    pub(super) script_head: String,
     cut_after: Option<Duration>,
+    helpers: Vec<HelperId>,
     path: PathBuf,
     state: Mutex<State>,
 }
@@ -106,6 +112,7 @@ impl JobFile {
             limit,
             output: progress.transcript(),
             helper: false,
+            helpers: Vec::new(),
         };
         let path = dir.join(format!("job-{id}.jsonl"));
         let create = || -> io::Result<File> {
@@ -127,7 +134,9 @@ impl JobFile {
         })?;
         Ok(Some(Arc::new(Self {
             id,
+            script_head: prefix(text),
             cut_after: None,
+            helpers: Vec::new(),
             path,
             state: Mutex::new(
                 "job.file",
@@ -141,6 +150,10 @@ impl JobFile {
                 },
             ),
         })))
+    }
+
+    pub(crate) fn helper(&self, id: HelperId, note: dekopon_process::SubagentSummary) {
+        self.write(Line::Helper(id, note));
     }
 
     pub(super) fn print(&self, print: JobPrint) {
@@ -256,6 +269,11 @@ impl JobFile {
 impl Record {
     fn add(&mut self, line: &Line) {
         match line {
+            Line::Helper(id, note) => {
+                if !self.helpers.iter().any(|(known, _)| id == known) {
+                    self.helpers.push((*id, note.clone()));
+                }
+            }
             Line::Step(print) => {
                 self.helper = true;
                 self.output.push(print);
@@ -277,7 +295,12 @@ struct Recovered {
 }
 
 impl Recovered {
-    fn read(path: PathBuf, id: JobId, now: SystemTime) -> io::Result<Option<Self>> {
+    fn read(
+        path: PathBuf,
+        id: JobId,
+        now: SystemTime,
+        histories: &Histories,
+    ) -> io::Result<Option<Self>> {
         let input = File::open(&path)?;
         let written = input.metadata()?.modified()?;
         let mut lines = BufReader::new(input);
@@ -309,8 +332,19 @@ impl Recovered {
             match line {
                 Line::FailurePosted => failure_posted = true,
                 Line::End { after, mut result } => {
+                    let restored: std::collections::BTreeSet<_> = record
+                        .helpers
+                        .iter()
+                        .filter(|(id, _)| histories.restart_state(*id).is_some())
+                        .map(|(_, note)| &note.details.id)
+                        .collect();
                     for run in &mut Arc::make_mut(&mut result).subagents {
-                        run.details.unavailable = Some("the gateway restarted".to_owned());
+                        if run.report.is_some()
+                            && run.details.unavailable.is_none()
+                            && !restored.contains(&run.details.id)
+                        {
+                            run.details.unavailable = Some("the gateway restarted".to_owned());
+                        }
                     }
                     due.at_ms = millis(
                         record
@@ -332,7 +366,7 @@ impl Recovered {
                     };
                     owed = pending;
                 }
-                Line::Step(_) | Line::Printed(_) => record.add(&line),
+                Line::Helper(..) | Line::Step(_) | Line::Printed(_) => record.add(&line),
             }
         }
         let interrupted = end.is_none();
@@ -342,7 +376,11 @@ impl Recovered {
                 .unwrap_or_default()
                 .min(record.limit);
             let result = Arc::new(JobResult {
-                subagents: Vec::new(),
+                subagents: record
+                    .helpers
+                    .iter()
+                    .map(|(_, note)| note.clone())
+                    .collect(),
                 outcome: JobOutcome::Interrupted,
                 exit: ExitCode::CANCELLED,
                 output: record.output.output("gateway restarted"),
@@ -354,6 +392,8 @@ impl Recovered {
         let file = Arc::new(JobFile {
             id,
             path,
+            script_head: prefix(&record.script),
+            helpers: record.helpers.iter().map(|(id, _)| *id).collect(),
             cut_after: (result.outcome == JobOutcome::Interrupted).then_some(after),
             state: Mutex::new(
                 "job.file",
@@ -434,6 +474,7 @@ impl Jobs {
 
     pub(crate) async fn recover(
         self: &Arc<Self>,
+        histories: Histories,
         routes: Arc<crate::routes::RoutingTable>,
         paired: BTreeMap<JobId, dekopon_agent::wake::WakeId>,
     ) -> Vec<crate::wake::JobNotice> {
@@ -442,7 +483,7 @@ impl Jobs {
         }
         let jobs = Arc::clone(self);
         match dekopon_concurrency::offload(move || {
-            jobs.read_files(&routes, SystemTime::now(), &paired)
+            jobs.read_files(&routes, SystemTime::now(), &paired, &histories)
         })
         .await
         {
@@ -459,6 +500,7 @@ impl Jobs {
         routes: &crate::routes::RoutingTable,
         now: SystemTime,
         paired: &BTreeMap<JobId, dekopon_agent::wake::WakeId>,
+        histories: &Histories,
     ) -> Vec<crate::wake::JobNotice> {
         let (Some(dir), Some(store)) = (self.folder.directory(), &self.ended_jobs) else {
             return Vec::new();
@@ -497,7 +539,7 @@ impl Jobs {
                 continue;
             }
             drop(table);
-            match Recovered::read(entry.path(), id, now) {
+            match Recovered::read(entry.path(), id, now, histories) {
                 Ok(Some(job)) => {
                     found.insert(id, job);
                 }
@@ -562,7 +604,7 @@ impl Jobs {
                 let report = FinishedJob {
                     id: first.record.id,
                     anchor,
-                    announcement: Announcement::Restart(now),
+                    announcement: Announcement::Restart(now, histories.clone()),
                     trace: None,
                     ended: due.time(),
                     withdrawal: Withdrawal::default(),
@@ -582,7 +624,7 @@ impl Jobs {
     }
 }
 
-pub(super) fn notice(now: SystemTime, jobs: &[Arc<JobFile>]) -> String {
+pub(super) fn notice(now: SystemTime, jobs: &[Arc<JobFile>], histories: &Histories) -> String {
     let cut = jobs.iter().filter(|job| job.cut_after.is_some()).count();
     let ended = jobs.len() - cut;
     let was = if cut == 1 { "was" } else { "were" };
@@ -594,6 +636,10 @@ pub(super) fn notice(now: SystemTime, jobs: &[Arc<JobFile>]) -> String {
         let id = job.id;
         if let Some(after) = job.cut_after {
             text.push_str(&format!("job {id}, cut after {} s: `jobs --result {id}` has its script and what it had printed\n", after.as_secs()));
+            for id in &job.helpers {
+                text.push_str(&histories.restart_note(*id));
+                text.push('\n');
+            }
         } else {
             text.push_str(&format!(
                 "job {id}, ended before that: `jobs --result {id}`\n"
@@ -628,9 +674,14 @@ mod tests {
         jobs.seal();
         file.print(JobPrint::bytes(b"last".to_vec()));
         drop(admitted);
-        let job = Recovered::read(file.path.clone(), JobId::new(1), SystemTime::now())
-            .unwrap()
-            .unwrap();
+        let job = Recovered::read(
+            file.path.clone(),
+            JobId::new(1),
+            SystemTime::now(),
+            &Histories::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(job.result.outcome, JobOutcome::Interrupted);
         assert_eq!(job.result.output.fit(|_| true).unwrap().0, "first last");
     }
@@ -675,9 +726,14 @@ mod tests {
         admitted
             .run
             .finish_with_trace(done, None, tracing::Span::none());
-        let job = Recovered::read(file.path.clone(), JobId::new(1), SystemTime::now())
-            .unwrap()
-            .unwrap();
+        let job = Recovered::read(
+            file.path.clone(),
+            JobId::new(1),
+            SystemTime::now(),
+            &Histories::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             job.result.subagents[0].to_string(),
             "[s7 out of steps · reviewer high · 20 s · 10 tokens · cannot continue: the gateway restarted]"
@@ -718,7 +774,7 @@ mod tests {
             }}),
         )
         .unwrap();
-        let job = Recovered::read(path, id, SystemTime::now())
+        let job = Recovered::read(path, id, SystemTime::now(), &Histories::default())
             .unwrap()
             .unwrap();
         assert_eq!(job.result.outcome, JobOutcome::Succeeded);
@@ -750,6 +806,22 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        file.helper(
+            HelperId(7),
+            dekopon_process::SubagentSummary {
+                run: 0,
+                one_shot: None,
+                report: None,
+                details: dekopon_process::SubagentDetails {
+                    id: "s7".into(),
+                    task: "read".into(),
+                    model: "reader".into(),
+                    remaining: None,
+                    unread: 0,
+                    unavailable: None,
+                },
+            },
+        );
         file.print(JobPrint::bytes(b"first\n".to_vec()));
         for _ in 0..64 {
             file.print(JobPrint::bytes(vec![b'x'; 16_384]));
@@ -759,10 +831,22 @@ mod tests {
         drop(file);
         assert!(path.metadata().unwrap().len() < 1_048_576);
         let now = SystemTime::now();
-        let first = Recovered::read(path.clone(), id, now).unwrap().unwrap();
-        let next = Recovered::read(path, id, now + Duration::from_secs(30))
+        let first = Recovered::read(path.clone(), id, now, &Histories::default())
             .unwrap()
             .unwrap();
+        let next = Recovered::read(
+            path,
+            id,
+            now + Duration::from_secs(30),
+            &Histories::default(),
+        )
+        .unwrap()
+        .unwrap();
+        for job in [&first, &next] {
+            assert_eq!(job.result.subagents[0].details.id, "s7");
+            let report = notice(now, std::slice::from_ref(&job.file), &Histories::default());
+            assert_eq!(report.matches("s7 has no saved history").count(), 1);
+        }
         assert_eq!(first.after, next.after);
         assert_eq!(first.result, next.result);
         assert_eq!(first.result.output.receipt.bytes, 1_048_588);

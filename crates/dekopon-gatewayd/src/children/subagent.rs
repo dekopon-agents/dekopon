@@ -18,11 +18,16 @@ use tokio::sync::watch;
 use super::{HelperId, LAST_CALL};
 use crate::session::{MAILBOX_CAPACITY, MAX_INTERRUPTS};
 
+pub(super) enum CancelledBy {
+    Stop,
+    Deadline,
+}
+
 enum State {
     Open { waiting: Vec<Shown>, interrupts: u8 },
     LastCall,
     Sealed(Vec<Shown>),
-    Stopped(Vec<Shown>),
+    Stopped(Vec<Shown>, CancelledBy),
 }
 
 impl State {
@@ -40,8 +45,11 @@ pub(crate) enum Refused {
 }
 
 pub(crate) struct Subagent {
-    pub(super) id: HelperId,
     pub(super) started: std::sync::OnceLock<super::report::Started>,
+    pub(crate) id: HelperId,
+    pub(crate) task: Arc<str>,
+    pub(super) durable: Option<super::Histories>,
+    pub(super) log: Mutex<super::pickup::LiveLog>,
     pub(crate) note: Arc<Mutex<SubagentSummary>>,
     cutoff: Instant,
     budget: Duration,
@@ -68,7 +76,7 @@ impl Drop for Running {
 impl Subagent {
     #[cfg(test)]
     pub(super) fn start(model: &str, cutoff: Instant, budget: Duration) -> Running {
-        Self::launch(HelperId(7), model, "check", cutoff, budget)
+        Self::launch(HelperId(7), model, "check", cutoff, budget, None)
     }
 
     pub(super) fn launch(
@@ -77,6 +85,7 @@ impl Subagent {
         task: &str,
         cutoff: Instant,
         budget: Duration,
+        durable: Option<super::Histories>,
     ) -> Running {
         let (stop, signal) = CancelSignal::pair();
         let (end, ended) = CancelSignal::pair();
@@ -84,6 +93,9 @@ impl Subagent {
             child: Arc::new(Self {
                 id,
                 started: Default::default(),
+                task: crate::gateway::stop::task_head(task),
+                durable,
+                log: Mutex::new("subagent.log", Default::default()),
                 note: Arc::new(Mutex::new(
                     "subagent.result",
                     SubagentSummary {
@@ -141,7 +153,17 @@ impl Subagent {
             State::Open { .. } | State::LastCall => {
                 Some(self.cutoff.saturating_duration_since(now))
             }
-            State::Sealed(_) | State::Stopped(_) => None,
+            State::Sealed(_) | State::Stopped(..) => None,
+        }
+    }
+
+    pub(super) fn timed_out(&self) -> bool {
+        match *self.state.lock() {
+            State::Stopped(_, CancelledBy::Deadline) => true,
+            State::Stopped(_, CancelledBy::Stop)
+            | State::Open { .. }
+            | State::LastCall
+            | State::Sealed(_) => false,
         }
     }
 
@@ -156,6 +178,29 @@ impl Subagent {
         text: &Shown,
         sent: Option<&Sent>,
     ) -> Result<(), Refused> {
+        let accept = || self.enqueue(lands, text, sent);
+        match &self.durable {
+            Some(histories) => histories.receive(self, text, accept),
+            None => accept(),
+        }
+    }
+
+    pub(super) fn checkpoint(&self, step: dekopon_agent::prompt::HelperStep<'_>) {
+        if let Some(histories) = &self.durable {
+            histories.checkpoint(self, step);
+        }
+    }
+
+    pub(super) fn waiting(&self) -> Vec<Shown> {
+        match &*self.state.lock() {
+            State::Open { waiting, .. } | State::Sealed(waiting) | State::Stopped(waiting, _) => {
+                waiting.clone()
+            }
+            State::LastCall => Vec::new(),
+        }
+    }
+
+    fn enqueue(&self, lands: &Lands, text: &Shown, sent: Option<&Sent>) -> Result<(), Refused> {
         let mut state = self.state.lock();
         let (waiting, interrupts) = match &mut *state {
             State::Open {
@@ -169,7 +214,7 @@ impl Subagent {
         if waiting.len() >= MAILBOX_CAPACITY {
             return Err(Refused::Full);
         }
-        let receipt = sent.map(|sent| ReadReceipt::accepted(sent.clone(), self.span.clone()));
+        let receipt = sent.map(|sent| ReadReceipt::accepted(sent.clone(), &self.span));
         waiting.push(text.clone().with_receipt(receipt));
         self.note.lock().details.unread = waiting.len();
         if matches!(lands, Lands::Interrupt(_)) && *interrupts < MAX_INTERRUPTS {
@@ -181,21 +226,26 @@ impl Subagent {
 
     pub(super) fn unread(&self) -> Vec<Shown> {
         match &mut *self.state.lock() {
-            State::Sealed(messages) | State::Stopped(messages) => std::mem::take(messages),
+            State::Sealed(messages) | State::Stopped(messages, _) => std::mem::take(messages),
             State::Open { .. } | State::LastCall => Vec::new(),
         }
     }
 
-    pub(crate) fn stop(&self) {
+    pub(crate) fn stop(&self) -> bool {
+        self.cancel(CancelledBy::Stop)
+    }
+
+    pub(super) fn cancel(&self, cause: CancelledBy) -> bool {
         let mut state = self.state.lock();
         match *state {
             State::Open { .. } | State::LastCall => {
-                *state = State::Stopped(state.pending());
+                *state = State::Stopped(state.pending(), cause);
                 self.stop.cancel();
                 self.end.cancel();
                 self.interrupt.send_replace(true);
+                true
             }
-            State::Stopped(..) | State::Sealed(_) => {}
+            State::Stopped(..) | State::Sealed(_) => false,
         }
     }
 
@@ -684,7 +734,8 @@ mod tests {
         };
         running.child.stop();
         let received = tracing::info_span!("transport.receive");
-        let receipt = ReadReceipt::accepted(scene.sent.clone(), received);
+        let receipt = ReadReceipt::accepted(scene.sent.clone(), &received);
+        drop(received);
         let limits = PromptLimits {
             max_steps: 8,
             max_capability_calls: 8,
@@ -763,8 +814,17 @@ mod tests {
                 .with_cancellation(scene.child.as_ref());
             let outcome = run_prompt_session(&scene, &scene, inputs, &[]).0.unwrap();
             assert_eq!(outcome.answer, "done");
+            let pending = running.child.unread();
+            drop((scene, running));
+            if let Comes::DuringTheLastReply = comes {
+                assert_eq!(pending.len(), 1);
+                provider.force_flush().unwrap();
+                let sealed = Messages::of(exported.0.lock().clone());
+                assert_eq!(sealed.named("gateway.subagent").len(), 1);
+                assert!(sealed.reads(sealed.sends()[0]).is_empty());
+            }
             stopped.child.stop();
-            drop((scene, running, stopped));
+            drop((pending, stopped));
             provider.force_flush().unwrap();
 
             let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));

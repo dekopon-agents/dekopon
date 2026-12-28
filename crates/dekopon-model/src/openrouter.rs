@@ -42,7 +42,7 @@ pub struct OpenRouterClient {
     name: String,
     token: Redacted<String>,
     settings: Settings,
-    identity: dekopon_concurrency::RwLock<ModelKey>,
+    identity: dekopon_concurrency::RwLock<Option<ModelKey>>,
 }
 
 impl OpenRouterClient {
@@ -67,11 +67,7 @@ impl OpenRouterClient {
             http: InferenceHttp::new(timeout, extra_ca_bundles)?,
             endpoint: ENDPOINT.into(),
             name: model.clone(),
-            identity: dekopon_concurrency::RwLock::new(
-                "openrouter.identity",
-                ModelKey::new(crate::model::Backend::OpenRouter, &model)
-                    .with_reported(Some(model.clone())),
-            ),
+            identity: dekopon_concurrency::RwLock::new("openrouter.identity", None),
             model,
             token: Redacted::new(token),
             settings,
@@ -79,7 +75,15 @@ impl OpenRouterClient {
     }
 
     pub fn model_key(&self) -> crate::model::ModelKey {
-        self.identity.read().clone()
+        self.identity
+            .read()
+            .clone()
+            .unwrap_or_else(|| self.configured_key())
+    }
+
+    fn configured_key(&self) -> ModelKey {
+        ModelKey::new(crate::model::Backend::OpenRouter, &self.model)
+            .with_reported(Some(self.model.clone()))
     }
 
     #[must_use]
@@ -104,7 +108,8 @@ impl OpenRouterClient {
         &self,
         request: GenerateRequest<'_>,
     ) -> Result<Vec<u8>, InferenceError> {
-        let (chunks, _) = self.prepare_for(request, &self.model_key()).await?;
+        let key = crate::inference::ReplayModel::resolved_key(self, request.options);
+        let (chunks, _) = self.prepare_for(request, &key).await?;
         crate::body::collect(&chunks)
             .await
             .map_err(|error| TransportFailure::Body(error).into())
@@ -342,15 +347,18 @@ impl OpenRouterClient {
             .finish(identity, secrets, prefix)
             .inspect_err(|_| record_phase(FailurePhase::ReadingBody))?;
         if let Some(key) = turn.model_key() {
-            *self.identity.write() = key.clone();
+            *self.identity.write() = Some(key.clone());
         }
         Ok(turn)
     }
 }
 
 impl crate::inference::ReplayModel for OpenRouterClient {
-    fn resolved_key(&self) -> ModelKey {
-        self.model_key()
+    fn resolved_key(&self, options: &crate::model::CompletionOptions) -> ModelKey {
+        self.identity
+            .read()
+            .clone()
+            .unwrap_or_else(|| options.initial_key(self.configured_key()))
     }
     async fn exchange<'a>(
         &'a self,
