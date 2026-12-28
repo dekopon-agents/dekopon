@@ -1,3 +1,4 @@
+from collections import Counter
 import hashlib
 import importlib.util
 import io
@@ -45,6 +46,123 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(shard.partition(["z", "new", "c", "b", "a"], 2,
                                          {"a": 4.0, "b": 3.0, "c": 0.0, "z": 0.0}),
                          [["a", "c", "z"], ["b", "new"]])
+
+
+class GroupTests(unittest.TestCase):
+    def test_build_output_harness_uses_the_cargo_profile_for_dynamic_libraries(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            target = root / "target"
+            package = dict.fromkeys(shard.PKG_FIELDS)
+            package.update(id="member", name="crate", version="2.1.0-beta", authors=["One", "Two"])
+            metadata = {"target_directory": str(target), "workspace_members": ["member"], "packages": [package]}
+            binary = {"package": "crate", "executable": str(target / "debug/build/crate/hash/out/harness")}
+            messages = [{"reason": "build-script-executed", "package_id": "member",
+                         "out_dir": str(target / "debug/out"), "linked_paths": [f"native={target}/native"]}]
+            _, _, loader_dirs, _, packages = shard.cargo_runtime(root, metadata, messages, [binary])
+            self.assertEqual(binary["profile_dir"], "target/debug")
+            self.assertEqual(loader_dirs, ["target/native"])
+            self.assertEqual(packages["crate"]["CARGO_PKG_VERSION_PRE"], "beta")
+            self.assertEqual(packages["crate"]["CARGO_PKG_AUTHORS"], "One:Two")
+            self.assertEqual(packages["crate"]["OUT_DIR"], str(target / "debug/out"))
+
+    def test_workspace_plan_keeps_colliding_selectors_together_and_discovers_new_targets(self):
+        root = Path("/workspace")
+
+        def package(name, *targets):
+            entries = []
+            for kind, target, source in targets:
+                entries.append({"kind": [kind], "name": target, "src_path": str(root / source),
+                                "test": kind != "custom-build", "doctest": kind == "lib"})
+            entries.append({"kind": ["example"], "name": "untested", "src_path": str(root / name / "demo.rs"),
+                            "test": False, "doctest": False})
+            return {"id": name, "name": name, "targets": entries}
+
+        packages = [
+            package("dekopon-gatewayd", ("lib", "dekopon_gatewayd", "crates/dekopon-gatewayd/src/lib.rs"),
+                    ("test", "gateway", "crates/dekopon-gatewayd/tests/gateway.rs")),
+            package("dekopon-brokerd", ("test", "integration", "broker/tests/integration.rs")),
+            package("new", ("test", "gateway", "new/tests/gateway.rs"),
+                    ("test", "integration", "new/tests/integration.rs"), ("bin", "integration", "new/main.rs"),
+                    ("example", "integration", "new/demo.rs"), ("custom-build", "build-script", "new/build.rs")),
+        ]
+        groups = shard.group_plan(root, {"packages": packages, "workspace_members": [p["id"] for p in packages]})
+        self.assertEqual(set(groups["libraries"]), {shard.GATEWAY_LIB, "new:bin:integration:new/main.rs"})
+        self.assertEqual(set(groups["gateway"]), {shard.GATEWAY, "new:test:gateway:new/tests/gateway.rs"})
+        self.assertEqual(set(groups["docs"]), {shard.GATEWAY_LIB})
+        integrations = [groups[group] for group in shard.INTEGRATIONS]
+        self.assertCountEqual([set(group) for group in integrations], [
+            {"new:test:integration:new/tests/integration.rs",
+             "dekopon-brokerd:test:integration:broker/tests/integration.rs"},
+            {"new:example:integration:new/demo.rs"}])
+        for name in ("gateway", "libraries", *shard.INTEGRATIONS):
+            flags = shard.build_flags(groups, name)
+            self.assertEqual(list(zip(flags, flags[1:])).count(("--test", "integration")), 1)
+
+    def test_exact_batches_include_new_cases_and_reject_wrong_filtered_counts(self):
+        binary = {"id": shard.GATEWAY_LIB, "cases": CASES}
+        with patch.object(shard.profile, "load_json", return_value={"speed": 3, "ignored": 2}):
+            batches = shard.gateway_batches(binary, 2)
+        self.assertEqual(batches, [["speed"], ["ignored", "count"]])
+        output = (b"running 2 tests\ntest count ... ok\ntest ignored ... ignored\n"
+                  b"test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 1 filtered out; finished in 0.01s\n")
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            binary["executable"] = "program"
+
+            def execute(command, cwd, env, stdout, stderr):
+                self.assertEqual(command, (root / "program", "--exact", "ignored", "count"))
+                stdout.write_bytes(output)
+                return 0
+
+            with patch.object(shard, "test_environment", return_value=(root, {})), \
+                    patch.object(shard, "stream_binary", side_effect=execute) as stream:
+                result = shard.run_binary(root, {}, binary, root, 0, subset=batches[1])
+                stream.assert_called_once()
+                with self.assertRaisesRegex(shard.Error, "empty exact subset"):
+                    shard.run_binary(root, {}, binary, root, 0, subset=[])
+            result["outer"]["filtered"] = 0
+            with self.assertRaisesRegex(shard.Error, "roster"):
+                shard.checked_results(binary, result, batches[1])
+
+    def test_doctests_cover_each_workspace_library_and_all_harness_summaries(self):
+        header = "   Doc-tests crate\n"
+        passed = ("test src/lib.rs - one (line 3) ... ok\n"
+                  "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n")
+        ignored = ("test src/lib.rs - two (line 9) ... ignored, example\n"
+                   "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
+        targets = {"id": "crate"}
+        self.assertEqual(shard.doc_results(header + passed + ignored, targets),
+                         {"id": {"src/lib.rs - one (line 3)": "ok", "src/lib.rs - two (line 9)": "ignored"}})
+        for bad in (passed, header, header + passed * 2, (header + passed) * 2,
+                    header + passed.replace("1 passed", "2 passed")):
+            with self.subTest(bad=bad), self.assertRaises(shard.Error):
+                shard.doc_results(bad, targets)
+
+    def test_partial_rerun_requires_one_successful_receipt_per_group_from_this_run(self):
+        earlier = {"revision": "a", "run_id": "42", "run_attempt": "1"}
+        current = dict(earlier, run_attempt="2")
+        groups = {"gateway": {"a": "test"}, "docs": {"b": "lib"}}
+        result = {"id": "a", "exit_code": 0, "outer": shard.profile.parse_harness(HARNESS_OUTPUT.encode(), CASES)}
+        good = {"identity": earlier, "group": "gateway", "cases": {"a": CASES}, "results": [result]}
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            docs = {"identity": current, "group": "docs", "docs": {"b": {"doc": "ok"}}}
+            shard.profile.write_json(root / "group-docs.json", docs)
+            with self.assertRaisesRegex(shard.Error, "receipt set"):
+                shard.verify_groups(root, current, groups, Counter())
+            receipt = root / "group-gateway.json"
+            receipt.write_text(json.dumps(good))
+            counts = Counter()
+            shard.verify_groups(root, current, groups, counts)
+            self.assertEqual(counts, Counter(passed=2, ignored=1, measured=1))
+            for changes in ({"identity": dict(earlier, run_id="43")}, {"identity": dict(earlier, run_attempt="3")},
+                            {"group": "docs"}, {"results": []}, {"results": [result, result]},
+                            {"cases": {"a": []}}, {"cases": {"a": CASES * 2}},
+                            {"results": [dict(result, exit_code=101)]}):
+                receipt.write_text(json.dumps(dict(good, **changes)))
+                with self.subTest(changes=changes), self.assertRaises(shard.Error):
+                    shard.verify_groups(root, current, groups, Counter())
 
 
 @unittest.skipUnless(shutil.which("zstd"), "zstd is required to exercise shard artifacts")
@@ -256,6 +374,26 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
                 manifest["builder"]["exit_code"] = 101
             elif reason == "unsuccessful":
                 del manifest["builder"]
+
+    def test_gateway_must_appear_once_per_worker_with_exactly_its_assigned_cases(self):
+        self.package("raise AssertionError('must not execute')")
+        manifest = self.manifest
+        manifest["partial"] = False
+        binary = manifest["binaries"].pop(self.key)
+        binary["id"] = shard.GATEWAY_LIB
+        manifest["binaries"][shard.GATEWAY_LIB] = binary
+        batches = shard.gateway_batches(binary, 2)
+        manifest["shards"] = [dict(manifest["shards"][0], binaries=[shard.GATEWAY_LIB], gateway=batch)
+                              for batch in batches]
+        with patch.dict(os.environ, self.env, clear=True):
+            shard.check_manifest(self.root, manifest)
+            for batch in ([], batches[1], batches[0] * 2, batches[0] + ["unknown"]):
+                manifest["shards"][0]["gateway"] = batch
+                with self.subTest(batch=batch), self.assertRaisesRegex(shard.Error, "gateway subsets"):
+                    shard.check_manifest(self.root, manifest)
+            del manifest["shards"][0]["gateway"]
+            with self.assertRaisesRegex(shard.Error, "gateway subsets"):
+                shard.check_manifest(self.root, manifest)
 
     def test_rejects_different_binary_at_original_cargo_path(self):
         self.package("raise AssertionError('must not execute')")

@@ -110,6 +110,13 @@ def run_serial(command, cwd, stdout_path, stderr_path):
     return {"exit_code": exit_code, "wall_s": elapsed}, marks
 
 
+def target_identity(root, package, target):
+    kinds = set(target["kind"])
+    kind = "lib" if kinds and kinds <= KINDS else "+".join(sorted(kinds))
+    source = Path(target["src_path"]).relative_to(root).as_posix()
+    return f'{package["name"]}:{kind}:{target["name"]}:{source}', kind, source
+
+
 def workspace_artifacts(metadata, messages, root, *, require_examples=True):
     members = set(metadata["workspace_members"])
     packages = {package["id"]: package for package in metadata["packages"] if package["id"] in members}
@@ -130,11 +137,8 @@ def workspace_artifacts(metadata, messages, root, *, require_examples=True):
                     raise ProfileError("multiple Cargo artifacts for the broker fixture")
                 broker = executable
             continue
-        kinds = set(target["kind"])
-        kind = "lib" if kinds and kinds <= KINDS else "+".join(sorted(kinds))
-        source = Path(target["src_path"]).relative_to(root).as_posix()
+        binary_id, kind, source = target_identity(root, package, target)
         cwd = Path(package["manifest_path"]).parent.relative_to(root).as_posix()
-        binary_id = f'{package["name"]}:{kind}:{target["name"]}:{source}'
         if binary_id in binaries or executable in executable_paths:
             raise ProfileError(f"duplicate Cargo test artifact: {binary_id} ({executable})")
         binaries[binary_id] = {
@@ -290,8 +294,12 @@ def list_cases(output):
     return entries
 
 
-def parse_harness(output, cases, selected_name=None, marks=()):
-    expected = {case["name"]: case for case in cases if selected_name is None or case["name"] == selected_name}
+def parse_harness(output, cases, selected_name=None, marks=(), *, subset=None):
+    if selected_name is not None:
+        subset = {selected_name}
+    elif subset is not None:
+        subset = set(subset)
+    expected = {case["name"]: case for case in cases if subset is None or case["name"] in subset}
     run = None
     pending = None
     rows = []
