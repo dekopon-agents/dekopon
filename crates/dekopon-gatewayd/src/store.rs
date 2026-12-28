@@ -1,3 +1,4 @@
+mod helpers;
 mod lock;
 mod mail;
 mod record;
@@ -41,6 +42,8 @@ const FIRST_SERVED: &str = "first-served";
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("a saved helper conversation could not be encoded or decoded")]
+    Helper(#[from] serde_json::Error),
     #[error("{}", io_failure(path.as_deref(), *kind))]
     Io {
         path: Option<PathBuf>,
@@ -90,6 +93,7 @@ pub enum StoreError {
 impl StoreError {
     pub(crate) const fn category(&self) -> &'static str {
         match self {
+            Self::Helper(_) => "helper",
             Self::Io { .. } => "io",
             Self::Sqlite { .. } => "sqlite",
             Self::Owned { .. } => "owned",
@@ -106,7 +110,8 @@ impl StoreError {
             Self::Io { path, .. } | Self::Sqlite { path, .. } => {
                 path.get_or_insert_with(|| file.to_path_buf());
             }
-            Self::Owned { .. }
+            Self::Helper(_)
+            | Self::Owned { .. }
             | Self::SchemaTooNew { .. }
             | Self::MigrationFailed { .. }
             | Self::UpgradeUndone { .. }

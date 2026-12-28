@@ -1808,6 +1808,7 @@ impl JobControl for ProbeJobs {
             .start_seed(seed, &tree)?
             .run(leg.as_ref(), &tree);
         *self.result.lock() = Some(Arc::new(dekopon_shell::JobResult {
+            subagents: Vec::new(),
             outcome: dekopon_process::JobOutcome::Failed,
             exit: outcome.exit_code,
             output: outcome.output.settle_job(|_| dekopon_shell::Kept::Nowhere),

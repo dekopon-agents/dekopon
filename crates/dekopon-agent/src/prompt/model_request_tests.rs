@@ -324,7 +324,7 @@ fn accounting_model_turn_carries_the_calling_agent_when_the_embedder_supplied_on
 }
 
 #[test]
-fn pickup_preserves_intervening_directions_and_rejects_a_different_model_or_tools() {
+fn pickup_refreshes_instructions_and_tools_but_refuses_a_different_model() {
     use crate::prompt::PromptError;
     use dekopon_model::model::{Backend, ModelKey};
 
@@ -335,7 +335,9 @@ fn pickup_preserves_intervening_directions_and_rejects_a_different_model_or_tool
         let (outcome, _) = run_prompt_session(
             &model,
             &runtime,
-            SessionInputs::new(direction, limits(4, 4)).with_checkpoint(&mut checkpoint),
+            SessionInputs::new(direction, limits(4, 4))
+                .with_system(Some("old"))
+                .with_checkpoint(&mut checkpoint),
             &[],
         );
         assert!(matches!(outcome, Err(PromptError::Model(_))));
@@ -369,15 +371,22 @@ fn pickup_preserves_intervening_directions_and_rejects_a_different_model_or_tool
         &runtime,
         SessionInputs::new("finish", limits(4, 4))
             .with_step_words()
+            .with_system(Some("new"))
             .with_checkpoint(&mut checkpoint),
         &[],
     );
-    assert!(matches!(result, Err(PromptError::IncompatibleHistory)));
-    assert_eq!(model.observed_messages.lock().len(), previous + 1);
+    assert!(matches!(result, Err(PromptError::Model(_))));
+    let seen = model.observed_messages.lock();
+    assert_eq!(seen.len(), previous + 2);
+    assert_eq!(seen[previous + 1][0], ModelMessage::system("new"));
+    assert_eq!(
+        &seen[previous + 1][1..=seen[previous].len()],
+        &seen[previous]
+    );
 }
 
 #[test]
-fn pickup_counts_an_empty_completion_against_the_step_limit() {
+fn pickup_starts_with_a_fresh_step_limit() {
     use super::PromptError;
     let runtime = RecordingRuntime::new(0);
     for maximum in [1, 2] {
@@ -390,10 +399,6 @@ fn pickup_counts_an_empty_completion_against_the_step_limit() {
             &[],
         );
         assert!(matches!(failed, Err(PromptError::EmptyAnswer)));
-        if maximum == 1 {
-            assert!(checkpoint.is_none());
-            continue;
-        }
         assert!(checkpoint.is_some());
         let (resumed, _) = run_prompt_session(
             &model,
@@ -401,10 +406,38 @@ fn pickup_counts_an_empty_completion_against_the_step_limit() {
             SessionInputs::new("finish", limits(maximum, 1)).with_checkpoint(&mut checkpoint),
             &[],
         );
-        assert_eq!(resumed.unwrap().model_turns, 2);
+        assert_eq!(resumed.unwrap().model_turns, 1);
         let seen = model.observed_messages.lock();
         let mut expected = seen[0].clone();
         expected.push(ModelMessage::user("finish"));
         assert_eq!(seen[1], expected);
     }
+}
+
+#[test]
+fn a_step_limited_answer_can_use_all_its_steps_again_without_repeating_the_script() {
+    let runtime = RecordingRuntime::new(0);
+    let model = ScriptedModel::new([
+        script_call("a", "echo once"),
+        answer("partial"),
+        answer("done"),
+    ]);
+    let mut checkpoint = None;
+    for (direction, expected) in [("work", "partial"), ("finish", "done")] {
+        let (result, _) = run_prompt_session(
+            &model,
+            &runtime,
+            SessionInputs::new(direction, limits(1, 4)).with_checkpoint(&mut checkpoint),
+            &[],
+        );
+        let answer = result.unwrap();
+        assert_eq!(answer.answer, expected);
+        assert_eq!(answer.limit.is_some(), expected == "partial");
+    }
+    let seen = model.observed_messages.lock();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(runtime.scripts.lock().as_slice(), ["echo once"]);
+    assert_eq!(seen[2][..seen[1].len()], seen[1]);
+    assert_eq!(seen[2][seen[1].len()].content(), Some("partial"));
+    assert_eq!(seen[2].last(), Some(&ModelMessage::user("finish")));
 }

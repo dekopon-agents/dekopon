@@ -165,6 +165,7 @@ fn pending(chat: Chat, question: Question) -> Box<Pending> {
     let message = inbound(chat, "Format the result");
     Box::new(Pending {
         question,
+        request_name: None,
         request: message.text.clone(),
         agent: "reviewer".parse().unwrap(),
         received: std::time::Instant::now(),

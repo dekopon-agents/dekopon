@@ -218,6 +218,8 @@ impl JobOutput {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JobResult {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<dekopon_process::SubagentSummary>,
     pub outcome: JobOutcome,
     pub exit: ExitCode,
     pub output: JobOutput,
@@ -334,7 +336,7 @@ impl JobControl for LocalJobs {
                     id,
                     text,
                     state,
-                    subagents: Vec::new(),
+                    subagents: result.subagents.clone(),
                 },
                 Arc::clone(&result),
             ),

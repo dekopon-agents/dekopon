@@ -16,8 +16,8 @@ use dekopon_broker_host::{
 use dekopon_broker_protocol::{
     ChatScopeClaim, ChatTransportKind, CommandRunOutcome, Conversation, ConversationKind, Trigger,
     gateway_control::{
-        ConfirmedKey, ControlKey, MESSAGE_OPERATION, MODELS_OPERATION, SPAWN_OPERATION,
-        SUBAGENT_MAX_REQUEST_BYTES, Scope, thumbprint,
+        ConfirmedKey, ControlKey, LOGS_OPERATION, MESSAGE_OPERATION, MODELS_OPERATION,
+        SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES, Scope, thumbprint,
     },
 };
 use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
@@ -834,7 +834,7 @@ async fn mounted_broker(
     .unwrap()
 }
 
-struct Subagents {
+pub(crate) struct Subagents {
     router: Router,
     client: reqwest::Client,
     origin: String,
@@ -850,7 +850,7 @@ impl Drop for Subagents {
 }
 
 impl Subagents {
-    async fn serve(fixture: &crate::children::tests::Fixture) -> Self {
+    pub(crate) async fn serve(fixture: &crate::children::tests::Fixture) -> Self {
         let directory = crate::tests::temporary();
         let tls = rcgen::generate_simple_self_signed(vec!["control.test".to_owned()]).unwrap();
         let certificate = tls.cert.pem();
@@ -913,7 +913,51 @@ impl Subagents {
         (response.status().as_u16(), response.text().await.unwrap())
     }
 
-    async fn message(&self, scope: &Scope, job: &str, body: serde_json::Value) -> (u16, String) {
+    async fn traced_message(&self, scope: &Scope, id: &str, text: &str) -> (u16, String) {
+        let bytes = serde_json::to_vec(&json!({"text":text})).unwrap();
+        let token = self.token(MESSAGE_OPERATION, scope.clone(), &bytes);
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{MESSAGE_PATH}/{id}"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(bytes))
+            .unwrap();
+        let response = tower_service::Service::call(&mut self.router.clone(), request)
+            .await
+            .unwrap();
+        (
+            response.status().as_u16(),
+            String::from_utf8(
+                axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn read_request(&self, scope: &Scope, body: serde_json::Value) -> reqwest::RequestBuilder {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        self.client
+            .post(format!("{}{LOGS_PATH}", self.origin))
+            .bearer_auth(self.token(LOGS_OPERATION, scope.clone(), &bytes))
+            .header("content-type", "application/json")
+            .body(bytes)
+    }
+
+    async fn read(&self, scope: &Scope, body: serde_json::Value) -> (u16, String) {
+        let response = self.read_request(scope, body).send().await.unwrap();
+        (response.status().as_u16(), response.text().await.unwrap())
+    }
+
+    pub(crate) async fn message(
+        &self,
+        scope: &Scope,
+        job: &str,
+        body: serde_json::Value,
+    ) -> (u16, String) {
         let bytes = serde_json::to_vec(&body).unwrap();
         let response = self
             .client
@@ -1037,12 +1081,14 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
             body.len()
         ).into_bytes()
     };
+    let diagnostic = format!("unsupported\nlevel {}: choose medium", "€".repeat(1500));
     let vendor = LoopbackServer::sequence([
         response("task\n too\tlong"),
-        response(&format!("unsupported\nlevel {}", "€".repeat(500))),
+        response(&diagnostic),
         response("task too long"),
     ]);
     let fixture = crate::children::tests::Fixture::with_vendor(&vendor.url()).await;
+    fixture.broker.logs.store(true, Ordering::Release);
     let capture = CaptureLayer::new();
     let _subscriber = tracing_subscriber::registry()
         .with(capture.clone())
@@ -1060,13 +1106,17 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
             .await;
         assert_eq!(status, 502, "{line}");
         assert!(line.len() <= 512);
-        let (_, line) = helper_failure(&line);
+        let (id, line) = helper_failure(&line);
+        let (status, log) = listener.read(&scope, json!({"view":"logs","id":id})).await;
+        assert_eq!(status, 200, "{log}");
+        assert!(log.contains("failed after"), "{log}");
         if effort == "none" {
             assert_eq!(
                 line,
                 format!("local-qwen failed at effort none: HTTP 400: task too long{advice}")
             );
         } else {
+            assert!(log.ends_with(&diagnostic), "{log}");
             assert!(line.len() <= 512);
             assert_eq!(line.lines().count(), 1);
             assert!(
@@ -2461,11 +2511,18 @@ async fn pickup_after_settled_calls<const N: usize>(failures: [Vec<u8>; N]) -> S
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pickup_after_a_token_refusal_keeps_stdin_and_only_the_admitted_direction() {
+async fn pickup_after_a_token_refusal_keeps_stdin_and_every_direction() {
     use dekopon_model_token_governor::{
         Budget, Call, Estimate, MeterSpec, Metering, Outcome, Tokens, Via,
     };
 
+    use crate::tests::{Messages, attribute, exporting_provider};
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+    let (provider, exported) = exporting_provider();
+    let _subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-test")))
+        .set_default();
     let limit = Tokens(1_000_000);
     let budget = Budget::new(
         "writer".parse().unwrap(),
@@ -2476,7 +2533,8 @@ async fn pickup_after_a_token_refusal_keeps_stdin_and_only_the_admitted_directio
         }],
         (Metering::system_clock())(),
     );
-    let fixture = crate::children::tests::Fixture::new(false, vec![budget], 1).await;
+    let mut fixture = crate::children::tests::Fixture::new(false, vec![budget], 1).await;
+    fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
     fixture.broker.messaging.store(true, Ordering::Release);
     let listener = Subagents::serve(&fixture).await;
     let tree = fixture.tree(Duration::from_secs(60));
@@ -2487,6 +2545,7 @@ async fn pickup_after_a_token_refusal_keeps_stdin_and_only_the_admitted_directio
         .await;
     assert_eq!(status, 502);
     let id = helper_failure(&line).0;
+    fixture.drain().await;
     let held = fixture
         .metering()
         .admit_past_limit(
@@ -2503,30 +2562,76 @@ async fn pickup_after_a_token_refusal_keeps_stdin_and_only_the_admitted_directio
             },
         )
         .unwrap();
-    let send = |text: &str| listener.message(&parent.scope, id, json!({"text": text}));
-    let (status, refusal) = send("Refused direction").await;
+    drop(parent);
+    let later = fixture.register(
+        &local_claim("writer"),
+        &fixture.tree(Duration::from_secs(60)),
+    );
+    let other = fixture.subagent_of(&later.scope);
+    assert_eq!(
+        listener.traced_message(&other.scope, id, "sibling").await.0,
+        404
+    );
+    fixture.broker.deny_spawn.store(true, Ordering::Release);
+    assert_eq!(
+        listener.traced_message(&later.scope, id, "denied").await.0,
+        403
+    );
+    fixture.broker.deny_spawn.store(false, Ordering::Release);
+    let (status, refusal) = listener
+        .traced_message(&later.scope, id, "Refused direction")
+        .await;
     assert_eq!(status, 502, "{refusal}");
-    assert!(refusal.contains("token budget"), "{refusal}");
+    assert!(
+        refusal.starts_with("message kept; the model request was refused:")
+            && refusal.contains("token budget"),
+        "{refusal}"
+    );
     assert_eq!(fixture.script.calls(), 1);
+    fixture.drain().await;
     held.settle(Outcome::NotSent);
-    assert_eq!(send("Finish.").await, (200, "child answer".into()));
+    assert_eq!(
+        listener
+            .traced_message(&later.scope, id, "[fail again]")
+            .await
+            .0,
+        502
+    );
+    fixture.drain().await;
+    provider.force_flush().unwrap();
+    let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));
+    let sends = messages.sends();
+    assert_eq!(sends.len(), 4);
+    for (send, count) in sends.into_iter().zip([0, 0, 1, 1]) {
+        assert_eq!(
+            attribute(send, "agent.message.receivers").unwrap(),
+            count.to_string()
+        );
+        let reads = messages.reads(send);
+        assert_eq!(reads.len(), count);
+        assert!(reads.iter().all(|(outcome, _)| outcome == "read"));
+    }
     let prompts = fixture.script.prompts.lock();
     assert_eq!(prompts.len(), 2);
     assert!(prompts[0].contains("only copy of the input"));
     let mut expected: Vec<serde_json::Value> = serde_json::from_str(&prompts[0]).unwrap();
     expected.push(json!(dekopon_model::model::ModelMessage::user(
-        "[message from your parent agent]\nFinish."
+        "[message from your parent agent]\nRefused direction"
+    )));
+    expected.push(json!(dekopon_model::model::ModelMessage::user(
+        "[message from your parent agent]\n[fail again]"
     )));
     assert_eq!(
         serde_json::from_str::<Vec<serde_json::Value>>(&prompts[1]).unwrap(),
         expected
     );
-    assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+    assert!(fixture.live.histories.retained.load(Ordering::Relaxed) > 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
-    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
+    let mut fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
+    fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
     fixture.broker.messaging.store(true, Ordering::Release);
     let listener = Subagents::serve(&fixture).await;
     let tree = fixture.tree(Duration::from_secs(60));
@@ -2543,7 +2648,29 @@ async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
             .message(&parent.scope, "s7", json!({"text":"Finish."}))
             .await;
         assert_eq!(unknown.0, 404);
+        let unknown = (
+            404,
+            format!(
+                "no subagent {id} of yours in this chat. Find the ID under the answer or in jobs"
+            ),
+        );
         assert_eq!(send(&other.scope).await, unknown);
+        let sibling = fixture.subagent_of(&root.scope);
+        assert_eq!(send(&sibling.scope).await, unknown);
+        let mut stranger = local_claim("writer");
+        stranger.subjects =
+            dekopon_core::AttestedSubject::one("drn:slack:user:t0123abc:u0other".parse().unwrap())
+                .unwrap();
+        let another = fixture.register(&stranger, &tree);
+        assert_eq!(send(&another.scope).await, unknown);
+        let mut chat = local_claim("writer");
+        chat.scope.as_mut().unwrap().conversation = crate::children::tests::direct("elsewhere");
+        let another = fixture.register(&chat, &tree);
+        assert_eq!(send(&another.scope).await, unknown);
+        let mut agent = local_claim("writer");
+        agent.agent = "reviewer".parse().unwrap();
+        let another = fixture.register(&agent, &tree);
+        assert_eq!(send(&another.scope).await, unknown);
         let foreign = Scope {
             principal: "bob".parse().unwrap(),
             ..parent.scope.clone()
@@ -2559,17 +2686,35 @@ async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
         fixture.broker.deny_spawn.store(true, Ordering::Release);
         assert_eq!(send(&parent.scope).await.0, 403);
         fixture.broker.deny_spawn.store(false, Ordering::Release);
-        let (a, b) = tokio::join!(send(&parent.scope), send(&parent.scope));
-        let (winner, loser) = if a.0 == 200 { (a, b) } else { (b, a) };
-        assert_eq!(winner, (200, "child answer".into()));
-        assert_eq!(loser, unknown);
-        assert_eq!(send(&parent.scope).await, unknown);
+        let (first, second) = tokio::join!(
+            listener.message(&parent.scope, id, json!({"text":"[wait on pickup]"})),
+            async {
+                fixture.script.entered().await;
+                listener
+                    .message(&parent.scope, id, json!({"text":"correction","steer":true}))
+                    .await
+            }
+        );
+        assert_eq!(first, (200, "child answer".into()));
+        assert_eq!(
+            second,
+            (200, format!("{id} accepted the message for its next step"))
+        );
+        assert!(
+            fixture
+                .script
+                .prompts
+                .lock()
+                .last()
+                .unwrap()
+                .contains("correction")
+        );
     }
-    assert_eq!(fixture.script.calls(), 4);
+    assert_eq!(fixture.script.calls(), 6);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pickup_refuses_changed_tool_access_and_forgets_the_record_with_its_parent() {
+async fn paranoid_refuses_changed_tool_access_and_one_shot_cannot_continue_next_turn() {
     let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
     fixture.broker.messaging.store(true, Ordering::Release);
     let listener = Subagents::serve(&fixture).await;
@@ -2586,12 +2731,12 @@ async fn pickup_refuses_changed_tool_access_and_forgets_the_record_with_its_pare
             "the helper's access changed. Check its work before starting again".into()
         )
     );
-    assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+    assert!(fixture.live.histories.retained.load(Ordering::Relaxed) > 0);
     let (_, ended) = fail().await;
     let scope = parent.scope.clone();
-    assert!(fixture.live.retained.load(Ordering::Relaxed) > 0);
+    assert!(fixture.live.histories.retained.load(Ordering::Relaxed) > 0);
     drop(parent);
-    assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.live.histories.retained.load(Ordering::Relaxed), 0);
     let id = helper_failure(&ended).0;
     let later = fixture.register(&local_claim("writer"), &tree);
     for caller in [&scope, &later.scope] {
@@ -2606,10 +2751,134 @@ async fn pickup_refuses_changed_tool_access_and_forgets_the_record_with_its_pare
     assert_eq!(fixture.script.calls(), 2);
 }
 
+#[test]
+fn a_jobs_log_grant_checks_follow_the_request_trace_or_the_registered_parent() {
+    use dekopon_broker_protocol::{BrokerRequest, TraceParent};
+
+    crate::tests::traced(async {
+        let (job, scope) = crate::jobs::tests::Job::with_call().await;
+        let listener = Subagents::serve(&job.fixture).await;
+        let broker = &job.fixture.broker;
+        broker.logs.store(true, Ordering::Release);
+        let parent = job.fixture.live.parent(&scope).unwrap();
+        let incoming = TraceParent::new([1; 16], [2; 8], 1).unwrap();
+        let (status, line) = listener.spawn(scope.clone(), "local-qwen", "[fail]").await;
+        assert_eq!(status, 502, "{line}");
+        let id = helper_failure(&line).0;
+        broker.requests.lock().clear();
+        for granted in [true, false] {
+            broker.logs.store(granted, Ordering::Release);
+            for body in [json!({"view":"list"}), json!({"view":"logs","id":id})] {
+                let request = listener.read_request(&scope, body);
+                let (request, trace) = if granted {
+                    (request, parent.origin.identifiers.trace())
+                } else {
+                    (
+                        request.header("traceparent", incoming.to_string()),
+                        incoming.trace(),
+                    )
+                };
+                let response = request.send().await.unwrap();
+                assert_eq!(response.status().as_u16(), if granted { 200 } else { 403 });
+                let requests = std::mem::take(&mut *broker.requests.lock());
+                assert_eq!(requests.len(), 1);
+                let BrokerRequest::Capabilities { trace_parent, .. } = requests[0].request else {
+                    panic!("expected a grant check")
+                };
+                assert_eq!(trace_parent.map(|p| p.trace()), Some(trace));
+            }
+        }
+        drop(parent);
+        job.stop().await;
+    });
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn stop_cancels_a_pickup_and_prevents_another_one() {
-    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
+async fn signed_log_reads_require_the_current_grant_and_direct_parent() {
+    let mut fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
+    fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
+    fixture.broker.logs.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let root = fixture.register(&local_claim("writer"), &tree);
+    let nested = fixture.subagent_of(&root.scope);
+    let sibling = fixture.subagent_of(&root.scope);
+    let (_, line) = listener
+        .spawn(nested.scope.clone(), "local-qwen", "[fail]")
+        .await;
+    let id = helper_failure(&line).0;
+    let list = json!({"view":"list"});
+    let read = json!({"view":"logs","id":id});
+    let missing = (
+        404,
+        format!("no subagent {id} of yours in this chat. Run `dekopon agent list`"),
+    );
+    for other in [&root, &sibling] {
+        assert_eq!(
+            listener.read(&other.scope, list.clone()).await,
+            (200, "No subagents of yours in this chat.".into())
+        );
+        assert_eq!(listener.read(&other.scope, read.clone()).await, missing);
+    }
+    let scope = &nested.scope;
+    for invalid in [
+        json!({"view":"list","id":id}),
+        json!({"view":"logs","id":"0"}),
+        json!({"view":"logs","id":id,"before":0}),
+        json!({"view":"logs","id":id,"next":2}),
+    ] {
+        assert_eq!(listener.read(scope, invalid).await.0, 400);
+    }
+    let original = listener.read(scope, read.clone()).await;
+    assert_eq!(original.0, 200);
+    assert!(original.1.contains("timed out after"), "{original:?}");
+    fixture.broker.workspace.store(true, Ordering::Release);
+    assert_eq!(listener.read(scope, read.clone()).await, missing);
+    assert_eq!(
+        listener.read(scope, list.clone()).await,
+        (200, "No subagents of yours in this chat.".into())
+    );
+    fixture.broker.relaxed.store(true, Ordering::Release);
+    assert_eq!(listener.read(scope, read.clone()).await, original);
+    fixture.broker.logs.store(false, Ordering::Release);
+    for body in [list, read] {
+        assert_eq!(listener.read(scope, body).await.0, 403);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_cancels_a_pickup_but_a_later_turn_continues_it() {
+    stopped_pickup(AfterStop::Resume).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_a_stopped_pickup_records_unread_under_the_original_reader() {
+    stopped_pickup(AfterStop::Forget).await;
+}
+
+enum AfterStop {
+    Resume,
+    Forget,
+}
+
+async fn stopped_pickup(after: AfterStop) {
+    use crate::tests::{Messages, attribute, exporting_provider};
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+
+    const DETAIL: &str = "unread detail";
+    let (provider, exported) = exporting_provider();
+    let _subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-test")))
+        .set_default();
+    let snapshot = || {
+        provider.force_flush().unwrap();
+        Messages::of(exported.0.lock().clone())
+    };
+    let mut fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
+    fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
     fixture.broker.messaging.store(true, Ordering::Release);
+    fixture.broker.logs.store(true, Ordering::Release);
     let listener = Subagents::serve(&fixture).await;
     let (cancel, signal) = dekopon_process::CancelSignal::pair();
     let tree = fixture
@@ -2619,23 +2888,108 @@ async fn stop_cancels_a_pickup_and_prevents_another_one() {
     let fail = || listener.spawn(parent.scope.clone(), "local-qwen", "[fail]");
     let (_, first) = fail().await;
     let (_, second) = fail().await;
-    let send = |line| {
-        listener.message(
-            &parent.scope,
-            helper_failure(line).0,
-            json!({"text":"[wait on pickup]"}),
-        )
-    };
+    let send =
+        |line| listener.traced_message(&parent.scope, helper_failure(line).0, "[wait on pickup]");
     let stop = async {
         fixture.script.entered().await;
+        let sent = listener
+            .traced_message(&parent.scope, helper_failure(&first).0, DETAIL)
+            .await;
+        assert_eq!(sent.0, 200, "{sent:?}");
         cancel.cancel();
     };
     let (result, ()) = tokio::join!(send(&first), stop);
     assert_eq!(result, (502, "cancelled".into()));
     assert_eq!(send(&second).await.0, 404);
     assert_eq!(fixture.script.calls(), 3);
+    let notes = Arc::clone(&fixture.call(&parent).origin.notes);
     drop(parent);
-    assert_eq!(fixture.live.retained.load(Ordering::Relaxed), 0);
+    fixture.drain().await;
+    let runs = notes.lock().runs.snapshot();
+    assert_eq!(runs.len(), 2);
+    let stopped = runs
+        .iter()
+        .find(|run| run.id == helper_failure(&first).0)
+        .unwrap();
+    assert_eq!(stopped.unread, 1);
+    assert!(stopped.to_string().contains("1 message unread"));
+    let tree = fixture.tree(Duration::from_secs(60));
+    let later = fixture.register(&local_claim("writer"), &tree);
+    let read = json!({"view":"logs","id":stopped.id});
+    let (status, log) = listener.read(&later.scope, read.clone()).await;
+    assert_eq!(status, 200, "{log}");
+    assert!(
+        log.contains(DETAIL) && log.contains("stopped after"),
+        "{log}"
+    );
+    let pending = snapshot();
+    let run = |messages: &Messages, outcome: &str| {
+        let runs = messages.named("gateway.subagent");
+        let mut matching = runs
+            .iter()
+            .filter(|span| attribute(span, "subagent.outcome").as_deref() == Some(outcome));
+        let reader = matching.next().expect("the ended run was exported");
+        assert!(matching.next().is_none());
+        reader.span_context.clone()
+    };
+    let original = run(&pending, "cancelled");
+    let sends = pending.sends();
+    let send = sends
+        .iter()
+        .find(|send| attribute(send, "agent.message.outcome").as_deref() == Some("accepted"))
+        .unwrap();
+    assert_eq!(
+        attribute(send, "agent.message.to").as_deref(),
+        Some(stopped.id.as_str())
+    );
+    assert_eq!(
+        attribute(send, "agent.message.receivers").as_deref(),
+        Some("1")
+    );
+    assert!(pending.receipts(send).is_empty());
+    pending.assert_leave_out(DETAIL);
+
+    let (outcome, reader) = match after {
+        AfterStop::Forget => ("unread", original),
+        AfterStop::Resume => {
+            let response = listener
+                .traced_message(&later.scope, &stopped.id, "correction")
+                .await;
+            assert_eq!(response, (200, "child answer".into()));
+            fixture.drain().await;
+            let (_, continued) = listener.read(&later.scope, read).await;
+            assert!(
+                continued.starts_with(log.split_once("stopped after").unwrap().0),
+                "{continued}"
+            );
+            assert_eq!(continued.matches(DETAIL).count(), 1);
+            let prompts = fixture.script.prompts.lock();
+            assert_eq!(prompts[3].matches("[wait on pickup]").count(), 1);
+            assert_eq!(prompts[3].matches(DETAIL).count(), 1);
+            assert_eq!(prompts[3].matches("correction").count(), 1);
+            assert!(prompts[3].find(DETAIL).unwrap() < prompts[3].find("correction").unwrap());
+            let resumed = snapshot();
+            let reader = run(&resumed, "answer");
+            assert_eq!(resumed.receipts(send).len(), 1);
+            ("read", reader)
+        }
+    };
+    fixture
+        .live
+        .histories
+        .forget(&fixture.call(&later).origin.turn.memory);
+    assert_eq!(fixture.live.histories.retained.load(Ordering::Relaxed), 0);
+    let forgotten = snapshot();
+    let receipts = forgotten.receipts(send);
+    assert_eq!(receipts.len(), 1);
+    let receipt = receipts[0];
+    assert_eq!(
+        attribute(receipt, "agent.message.outcome").as_deref(),
+        Some(outcome)
+    );
+    assert_eq!(receipt.parent_span_id, reader.span_id());
+    assert_eq!(receipt.span_context.trace_id(), reader.trace_id());
+    forgotten.assert_leave_out(DETAIL);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2647,6 +3001,7 @@ async fn a_busy_gateway_leaves_the_helper_available_for_pickup() {
     let parent = fixture.register(&local_claim("writer"), &tree);
     let spawn = |task| listener.spawn(parent.scope.clone(), "local-qwen", task);
     let (_, failure) = spawn("[fail]").await;
+    fixture.drain().await;
     let id = helper_failure(&failure).0;
     let send = || listener.message(&parent.scope, id, json!({"text":"Finish."}));
     let busy = async {
@@ -2658,6 +3013,7 @@ async fn a_busy_gateway_leaves_the_helper_available_for_pickup() {
     let (other, refused) = tokio::join!(spawn("[pause]"), busy);
     assert_eq!(other.0, 200);
     assert_eq!(refused.0, 429);
+    fixture.drain().await;
     assert_eq!(send().await, (200, "child answer".into()));
 }
 
@@ -2676,4 +3032,152 @@ async fn a_signed_pickup_with_spawn_access_still_needs_the_message_grant() {
         .await;
     assert_eq!(refused.0, 403);
     assert_eq!(fixture.script.calls(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relaxed_continues_across_grants_and_refreshed_tools_but_names_a_changed_model() {
+    let mut fixture = crate::children::tests::Fixture::new(false, Vec::new(), 2).await;
+    fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
+    fixture.broker.messaging.store(true, Ordering::Release);
+    fixture.broker.relaxed.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let parent = || {
+        fixture.register(
+            &local_claim("writer"),
+            &fixture.tree(Duration::from_secs(60)),
+        )
+    };
+    let first = parent();
+    let (_, line) = listener
+        .spawn(first.scope.clone(), "local-qwen", "[fail]")
+        .await;
+    let id = helper_failure(&line).0;
+    drop(first);
+    for workspace in [true, false] {
+        fixture.broker.workspace.store(workspace, Ordering::Release);
+        let later = parent();
+        assert_eq!(
+            listener
+                .message(&later.scope, id, json!({"text":"Finish."}))
+                .await,
+            (200, "child answer".into())
+        );
+    }
+    {
+        let tools = fixture.script.descriptions.lock();
+        assert_ne!(tools[0], tools[1]);
+        assert_eq!(tools[0], tools[2]);
+        let prompts = fixture.script.prompts.lock();
+        assert!(!prompts[0].contains("including unpushed changes"));
+        assert!(prompts[1].contains("including unpushed changes"));
+        assert!(!prompts[2].contains("including unpushed changes"));
+        assert_eq!(prompts[2].matches("Finish.").count(), 2);
+        assert_eq!(prompts[2].matches("child answer").count(), 1);
+    }
+    let models = &mut Arc::get_mut(&mut fixture.routes).unwrap().models;
+    let other = Arc::clone(&models["second-model"]);
+    models.insert("local-qwen".into(), other);
+    for missing in [false, true] {
+        if missing {
+            Arc::get_mut(&mut fixture.routes)
+                .unwrap()
+                .models
+                .remove("local-qwen");
+        }
+        let later = fixture.register(
+            &local_claim("writer"),
+            &fixture.tree(Duration::from_secs(60)),
+        );
+        let (code, reason) = listener
+            .message(&later.scope, id, json!({"text":"Finish."}))
+            .await;
+        assert_eq!(code, 409);
+        assert!(
+            reason.contains("model local-qwen changed or is missing"),
+            "{reason}"
+        );
+    }
+    assert_eq!(fixture.script.calls(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_resumption_keeps_the_opening_and_steer_on_budget_refusal() {
+    use dekopon_model_token_governor::{
+        Budget, Call, Estimate, MeterSpec, Metering, Outcome, Tokens, Via,
+    };
+
+    let limit = Tokens(1_000_000);
+    let budget = Budget::new(
+        "writer".parse().unwrap(),
+        None,
+        &[MeterSpec::Session {
+            limit,
+            length: Duration::from_secs(3600),
+        }],
+        (Metering::system_clock())(),
+    );
+    let (job, scope) = crate::jobs::tests::Job::budgeted(budget).await;
+    let fixture = &job.fixture;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(fixture).await;
+    let (_, line) = listener.spawn(scope.clone(), "local-qwen", "[fail]").await;
+    let id = helper_failure(&line).0;
+    let (response, held) = tokio::join!(
+        listener.message(&scope, id, json!({"text":"[wait on pickup]"})),
+        async {
+            fixture.script.entered().await;
+            let held = fixture
+                .metering()
+                .admit_past_limit(
+                    Call {
+                        agent: scope.agent.clone(),
+                        model: "local-qwen".into(),
+                        backend: "openai-compatible",
+                        via: Via::Agent,
+                        effort: None,
+                    },
+                    Estimate {
+                        input: limit,
+                        output_reserve: Tokens(0),
+                    },
+                )
+                .unwrap();
+
+            let steer = listener
+                .message(&scope, id, json!({"text":"correction","steer":true}))
+                .await;
+            assert_eq!(
+                steer,
+                (200, format!("{id} accepted the message for its next step"))
+            );
+            held
+        }
+    );
+    assert_eq!(response.0, 502, "{response:?}");
+    assert!(
+        response
+            .1
+            .starts_with("message kept; the model request was refused:"),
+        "{response:?}"
+    );
+    held.settle(Outcome::NotSent);
+    assert_eq!(
+        listener
+            .message(&scope, id, json!({"text":"next direction"}))
+            .await,
+        (200, "child answer".into())
+    );
+    {
+        let prompts = fixture.script.prompts.lock();
+        assert_eq!(prompts.len(), 3);
+        let last = &prompts[2];
+        let mut start = 0;
+        for text in ["[fail]", "[wait on pickup]", "correction", "next direction"] {
+            assert_eq!(last.matches(text).count(), 1, "{last}");
+            let position = last.find(text).unwrap();
+            assert!(position > start);
+            start = position;
+        }
+    }
+    job.stop().await;
 }

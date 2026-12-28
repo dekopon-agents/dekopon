@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use dekopon_core::{CapabilityId, PrincipalId, SecretDrn, SecretSinkKind, Subject};
+use dekopon_core::{
+    CapabilityId, PrincipalId, SecretDrn, SecretSinkKind, Subject, github::SUBSCRIBE_CAPABILITY,
+};
 use dekopon_policy::{
     Access, ChatPartition, PolicyRequest, PolicyTarget, RequestError, SecretSelection, Unknown,
 };
@@ -117,7 +119,13 @@ impl Broker {
                     Ok::<_, RequestError>(access.union(evaluate(target.clone(), fields)?))
                 })
             };
-            let access = reach(unknown)?;
+            let access = if id.as_str() == SUBSCRIBE_CAPABILITY {
+                let mut fields = unknown.to_vec();
+                fields.push(Unknown::WatchTarget);
+                reach(&fields)?
+            } else {
+                reach(unknown)?
+            };
             if access == Access::Denied {
                 continue;
             }

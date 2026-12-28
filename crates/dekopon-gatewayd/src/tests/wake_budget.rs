@@ -148,7 +148,6 @@ async fn what_comes_due_over_budget_says_so_once_and_runs_late_once_the_budget_h
 async fn a_job_that_ends_over_budget_says_so_once_and_its_result_is_read_late() {
     for by_channel in [false, true] {
         let (mut room, models) = room_with([spent(), spent(), Ok(answer("built"))]);
-        let serving = room.serve().await;
         let mut inbound = wakes::slack_message("start it");
         if by_channel {
             inbound = owned_slack_message("start it", false);
@@ -156,7 +155,9 @@ async fn a_job_that_ends_over_budget_says_so_once_and_its_result_is_read_late() 
             let space = channel_anchor().subject().clone();
             inbound.subject = dekopon_core::AttestedSubject::one(space).unwrap();
         }
+        // Finish admission before startup recovery can see the file without its live row.
         room.ends_for(&inbound, "make build");
+        let serving = room.serve().await;
         room.until(|| !room.chat.posted().is_empty()).await;
         let line = waits("Job 1 ended.", "I'll look at it then.");
         assert_eq!(room.chat.posted(), [line.as_str()]);
@@ -185,13 +186,12 @@ async fn a_restart_in_the_wait_posts_no_second_line_and_keeps_the_due_time() {
     for is_job in [false, true] {
         let (mut room, _models) = room_with([hours()]);
         let set = SystemTime::now() - Duration::from_secs(5 * 3_600);
-        if !is_job {
+        if is_job {
+            room.ends("make build");
+        } else {
             once(&room.store, anchor(), "call mom", set);
         }
         let serving = room.serve().await;
-        if is_job {
-            room.ends("make build");
-        }
         room.until(|| {
             room.store
                 .next_at()
@@ -281,21 +281,24 @@ fn a_repeat_that_comes_due_again_in_the_wait_runs_one_late_turn() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_cancelled_or_a_job_stopped_in_the_wait_runs_no_turn() {
-    for is_job in [false, true] {
-        let (mut room, models) = room_with([spent(), Ok(answer("too late"))]);
-        let id = (!is_job).then(|| once(&room.store, anchor(), "call mom", Room::past()));
-        let serving = room.serve().await;
-        let inbound = wakes::slack_message("start it");
-        if is_job {
-            room.ends_for(&inbound, "make build");
-        }
-        room.until(|| {
-            room.store
-                .next_at()
-                .is_some_and(|at| at > SystemTime::now())
-        })
-        .await;
-        let line = room.chat.posted().remove(0);
+    for (is_job, line) in [
+        (false, waiting_reminder("call mom")),
+        (true, waits("Job 1 ended.", "I'll look at it then.")),
+    ] {
+        let (room, models) = room_with([spent(), Ok(answer("too late"))]);
+        let (id, offered) = if is_job {
+            (None, end_jobs(&room, &["make build"]).await)
+        } else {
+            let id = once(&room.store, anchor(), "call mom", Room::past());
+            let reminder = due(&room.store, SystemTime::now()).remove(0);
+            let offered = (reminder.fired.into_inbound(), Some(reminder.ticket));
+            (Some(id), vec![offered])
+        };
+        let before = SystemTime::now();
+        run_together(&room, offered).await;
+        let retry = room.store.next_at().expect("waiting for budget");
+        assert!((before + WAIT..=SystemTime::now() + WAIT).contains(&retry));
+        assert_eq!(room.chat.posted(), [line.as_str()]);
         let mut said = vec![line.as_str()];
         match id {
             Some(id) => {
@@ -303,16 +306,30 @@ async fn a_reminder_cancelled_or_a_job_stopped_in_the_wait_runs_no_turn() {
                 assert_eq!(cancelled, dekopon_agent::wake::CancelledWake::BeforeItsTurn);
             }
             None => {
-                serving.stop_work_of(&inbound).await;
+                assert_eq!(room.owed_jobs(), 1);
+                let config = resolved(room.directory.path(), &room.document).await;
+                let routes =
+                    Arc::new(RoutingTable::bind(&config, &reviewer_and_planner()).unwrap());
+                let stop = crate::transport::CancelRequest::of(&wakes::slack_message("stop"));
+                let mut dispatcher =
+                    Dispatcher::new(&room.runner, &routes).with_drivers(BTreeMap::from([(
+                        stop.transport.clone(),
+                        Arc::clone(&room.chat) as Arc<dyn ChatDriver>,
+                    )]));
+                dispatcher.press_stop(&stop);
+                tokio::time::timeout(GRACE, dispatcher.finish_sessions())
+                    .await
+                    .unwrap();
                 said.push(HALTED);
             }
         }
-        tokio::time::sleep(WAIT * 2).await;
-        room.posted_once_and_settled(&said).await;
+        let due = room.store.take_due(retry).unwrap();
+        assert!(due.fired.is_empty() && due.jobs.is_empty() && due.ticks.is_empty());
+        assert!(room.store.next_at().is_none());
+        assert_eq!(room.chat.posted(), said);
         assert_eq!(models.requests(), 1);
         assert!(wakes::stored_wakes(&room.store).is_empty());
         assert_eq!(room.owed_jobs(), 0);
-        serving.stop().await;
     }
 }
 
@@ -341,8 +358,8 @@ async fn a_line_the_chat_did_not_take_is_posted_at_the_next_offer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn work_too_big_for_the_whole_budget_says_so_and_ends() {
     let (mut room, models) = room_with([refused(Retry::Never), refused(Retry::Never)]);
-    let serving = room.serve().await;
     room.ends("make build");
+    let serving = room.serve().await;
     room.until(|| !room.chat.posted().is_empty()).await;
     once(&room.store, anchor(), "call mom", Room::past());
     serving.notice_new_wakes().await;

@@ -90,7 +90,7 @@ impl Control {
     ) -> Result<CommandResult, CommandFailure> {
         let act = Message::Act {
             span: current_span(),
-            in_job: tree.job_assets.is_some(),
+            in_job: tree.job_artifacts.is_some(),
             word,
             argv: argv.to_vec(),
         };
@@ -319,7 +319,7 @@ impl CapabilityInvoker for Gateway {
             .tell(&Message::ReturnSteps(tree.take_unused_steps()));
         let message = Message::Run {
             span: current_span(),
-            in_job: tree.job_assets.is_some(),
+            in_job: tree.job_artifacts.is_some(),
             call,
         };
         let mut sending = vec![streams.stdout.as_fd()];
@@ -327,14 +327,15 @@ impl CapabilityInvoker for Gateway {
         match self.control.ask::<Answer>(&message, &sending) {
             Ok(Ok((
                 Answer {
+                    subagents,
                     ran,
                     result,
                     assets,
                 },
                 _,
             ))) => {
-                if let Some(job) = &tree.job_assets {
-                    job.apply(assets);
+                if let Some(job) = &tree.job_artifacts {
+                    job.apply(assets, subagents);
                 }
                 match ran {
                     Ran::Invoked { capability } => RunResult::Invoked {

@@ -12,7 +12,7 @@ use tokio::{sync::watch, time};
 struct CancelledBeforeModel;
 
 impl ReplayModel for CancelledBeforeModel {
-    fn resolved_key(&self) -> ModelKey {
+    fn resolved_key(&self, _: &CompletionOptions) -> ModelKey {
         ModelKey::fixture()
     }
 
@@ -105,7 +105,7 @@ async fn held_text_ends_the_retry_before_model_verification() {
 struct MismatchAfterVerification(std::sync::atomic::AtomicUsize);
 
 impl ReplayModel for MismatchAfterVerification {
-    fn resolved_key(&self) -> ModelKey {
+    fn resolved_key(&self, _: &CompletionOptions) -> ModelKey {
         ModelKey::fixture()
     }
     async fn exchange<'a>(

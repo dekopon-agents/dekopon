@@ -2,28 +2,43 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        Arc,
+        Arc, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use dekopon_agent::{
     BrokerLeg,
-    arrival::Speaker,
-    meta::EffectiveCapabilityView,
-    prompt::FailedRequest,
+    arrival::{Arrival as _, Shown, Speaker},
+    prompt::{CancellationProbe as _, HelperRequest, HelperStep},
     receipt::{ReadReceipt, Sent},
 };
-use dekopon_broker_protocol::Attestation;
+use dekopon_broker_protocol::{ContinuityPolicy, gateway_control::MESSAGE_CAPABILITY};
 use dekopon_concurrency::Mutex;
-use dekopon_core::{CapabilityId, Effort, PrincipalId};
+use dekopon_core::{AgentId, Effort};
 use dekopon_model::model::ModelMessage;
 use dekopon_shell::CapabilityInvoker as _;
 
-use super::{AnswerBy, ChildRefusal, ParentCall, Task, failed, prompt};
-use crate::metering::measure;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+use super::{AnswerBy, ChildRefusal, ParentCall, Refused, Subagent, Task, failed, prompt};
+use crate::{
+    calls::Caller,
+    jobs::{JobOwner, Jobs, MayAsk},
+    memory::record::GrantDigest,
+    metering::measure,
+    store::{DurableStore, StoreError, StoreFailed},
+};
+
+mod logs;
+use logs::Ending;
+pub(super) use logs::LiveLog;
+pub(crate) use logs::LogError;
+
+const LIFETIME: Duration = Duration::from_secs(24 * 3600);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub(crate) struct HelperId(pub(crate) u64);
 
 impl fmt::Display for HelperId {
@@ -34,129 +49,900 @@ impl fmt::Display for HelperId {
 
 pub(crate) enum Assignment {
     Start(Task, String),
-    Continue(Arc<Spawn>, String, Option<Sent>),
+    Continue(Arc<Spawn>, String, Option<ReadReceipt>),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Spawn {
     pub(crate) model: String,
+    configuration: [u8; 32],
     pub(crate) body: Arc<str>,
-    id: HelperId,
+    pub(crate) id: HelperId,
+    task: Arc<str>,
     pub(super) effort: Option<Effort>,
     pub(super) cache_key: String,
 }
 
-#[derive(PartialEq, serde::Serialize)]
-struct Rights {
-    capabilities: Vec<EffectiveCapabilityView>,
-    space: Option<Vec<CapabilityId>>,
+fn fingerprint(model: &crate::config::ModelConfig) -> Result<[u8; 32], serde_json::Error> {
+    use sha2::{Digest as _, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(model)?);
+    for bundle in model.ca_bundles() {
+        digest.update((bundle.expose().len() as u64).to_le_bytes());
+        digest.update(bundle.expose().as_bytes());
+    }
+    Ok(digest.finalize().into())
 }
 
-impl Rights {
-    fn of(leg: &BrokerLeg) -> Self {
-        Self {
-            capabilities: leg.effective_capabilities(),
-            space: leg.space_grants().map(<[_]>::to_vec),
-        }
+impl Spawn {
+    fn bytes(&self) -> usize {
+        self.task.len() + self.body.len() + self.model.len() + self.cache_key.len()
     }
+}
+
+pub(super) struct Launch<'a> {
+    pub(super) jobs: &'a Jobs,
+    pub(super) caller: Caller,
+    pub(super) may_ask: MayAsk,
+    pub(super) model: dekopon_model::model::ModelKey,
 }
 
 pub(super) struct Attempt {
     pub(super) prompt: String,
     pub(super) receipt: Option<ReadReceipt>,
-    pub(super) spawn: Spawn,
-    pub(super) checkpoint: Option<FailedRequest>,
-    pub(super) charge: Option<Charge>,
+    pub(super) spawn: Arc<Spawn>,
+    pub(super) checkpoint: Option<HelperRequest>,
+}
+
+pub(super) struct Pending {
+    id: HelperId,
+    child: Arc<Subagent>,
+    saved: Result<Box<Saved>, Unavailable>,
+}
+
+struct Saved {
+    request: HelperRequest,
+    pending: Vec<Shown>,
+    ended: SystemTime,
+}
+
+enum Phase {
+    Live {
+        child: Weak<Subagent>,
+        answers: AnswerBy,
+    },
+    Ended(Box<Saved>),
+    Lost {
+        ended: SystemTime,
+        reason: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    started: SystemTime,
+    state: AtRestart,
+    waiting: Vec<HelperId>,
+    owner: JobOwner,
+    memory: Arc<str>,
+    room: Option<Arc<str>>,
+    agent: AgentId,
+    parent: Option<HelperId>,
+    grant: GrantDigest,
+    spawn: Arc<Spawn>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum AtRestart {
+    Running,
+    Cancelled(Ending),
+    Ended(Ending),
+}
+
+impl AtRestart {
+    fn ending(&self) -> &Ending {
+        match self {
+            Self::Running => &Ending::Stopped,
+            Self::Cancelled(ending) | Self::Ended(ending) => ending,
+        }
+    }
+}
+
+impl Identity {
+    fn bytes(&self) -> usize {
+        self.owner.bytes()
+            + self.agent.as_str().len()
+            + self.memory.len()
+            + self.room.as_deref().map_or(0, str::len)
+            + self.spawn.bytes()
+            + self.state.ending().detail().len()
+    }
+}
+
+struct Record {
+    identity: Identity,
+    turn: Option<Weak<HelperTurn>>,
+    phase: Phase,
+    charge: Charge,
+}
+
+impl Record {
+    fn owned(&self, parent: &ParentCall) -> bool {
+        self.identity.parent == parent.origin.parent
+            && parent.claim.as_ref().is_some_and(|claim| {
+                self.identity.agent == claim.agent
+                    && JobOwner::from_claim(claim).as_ref() == Some(&self.identity.owner)
+            })
+            && match (&self.turn, parent.origin.route.memory.window()) {
+                (Some(turn), None) => turn.ptr_eq(&Arc::downgrade(&parent.origin.turn)),
+                (None, Some(_)) => true,
+                (None, None) | (Some(_), Some(_)) => false,
+            }
+    }
+
+    fn accepts(&self, leg: &BrokerLeg) -> bool {
+        leg.is_granted(MESSAGE_CAPABILITY) && self.continuous(required_grant(leg).as_ref())
+    }
+
+    fn continuous(&self, required: Option<&GrantDigest>) -> bool {
+        required.is_none_or(|grant| self.identity.grant == *grant)
+    }
+
+    fn fresh(&self, now: SystemTime) -> bool {
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.strong_count() == 0)
+        {
+            return false;
+        }
+        let ended = match &self.phase {
+            Phase::Live { child, .. } => return child.strong_count() > 0,
+            Phase::Ended(saved) => saved.ended,
+            Phase::Lost { ended, .. } => *ended,
+        };
+        now.duration_since(ended).unwrap_or_default() < LIFETIME
+    }
+}
+
+fn required_grant(leg: &BrokerLeg) -> Option<GrantDigest> {
+    match leg.continuity_policy() {
+        ContinuityPolicy::Relaxed => None,
+        ContinuityPolicy::Paranoid => Some(GrantDigest::of(&leg.granted())),
+    }
+}
+
+type Records = HashMap<HelperId, Record>;
+
+#[derive(Default)]
+pub(crate) struct HelperTurn {
+    pub(crate) foreground: crate::session::Foreground,
+    pub(crate) memory: Arc<str>,
+    room: OnceLock<Arc<str>>,
+    records: OnceLock<Arc<Mutex<Records>>>,
+    file: Weak<crate::session::TurnFile>,
+}
+
+impl HelperTurn {
+    pub(crate) fn new(
+        memory: &str,
+        foreground: crate::session::Foreground,
+        file: Weak<crate::session::TurnFile>,
+    ) -> Self {
+        Self {
+            foreground,
+            memory: Arc::from(memory),
+            room: OnceLock::new(),
+            records: OnceLock::new(),
+            file,
+        }
+    }
+
+    pub(super) fn helper(&self, id: HelperId) {
+        if let Some(file) = self.file.upgrade() {
+            file.helper(id);
+        }
+    }
+}
+
+impl Drop for HelperTurn {
+    fn drop(&mut self) {
+        if let Some(records) = self.records.get() {
+            records.lock().retain(|_, record| {
+                record
+                    .turn
+                    .as_ref()
+                    .is_none_or(|turn| turn.strong_count() > 0)
+            });
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Histories {
+    store: Option<Arc<DurableStore>>,
+    records: Arc<Mutex<Records>>,
+    pub(crate) retained: Arc<AtomicUsize>,
+}
+
+impl Default for Histories {
+    fn default() -> Self {
+        Self {
+            store: None,
+            records: Arc::new(Mutex::new("children.histories", Records::new())),
+            retained: Arc::default(),
+        }
+    }
+}
+
+pub(crate) enum Undelivered {
+    AccessChanged,
+    Mailbox(Refused),
+}
+
+enum Opening {
+    Start(Task),
+    Resume {
+        direction: String,
+        request: HelperRequest,
+        receipt: Option<ReadReceipt>,
+    },
+}
+
+impl Opening {
+    fn attempt(self, spawn: Arc<Spawn>, answers: AnswerBy) -> Attempt {
+        match self {
+            Opening::Start(task) => Attempt {
+                spawn,
+                prompt: prompt(task, answers),
+                checkpoint: None,
+                receipt: None,
+            },
+            Opening::Resume {
+                direction,
+                request,
+                receipt,
+            } => Attempt {
+                spawn,
+                prompt: Speaker::ParentAgent(answers).render(&direction),
+                checkpoint: Some(request),
+                receipt,
+            },
+        }
+    }
+}
+
+pub(crate) enum Destination {
+    Live(Arc<Spawn>),
+    Ended(Arc<Spawn>),
+    Changed(String),
 }
 
 impl Assignment {
-    pub(super) fn open(
-        self,
-        model: &str,
-        leg: &BrokerLeg,
-        answers: AnswerBy,
-        failures: &Failures,
-    ) -> Result<Attempt, ChildRefusal> {
+    pub(super) fn identity(&self) -> Result<(HelperId, &str), ChildRefusal> {
         match self {
-            Self::Start(task, body) => Ok(Attempt {
-                spawn: Spawn {
-                    model: model.to_owned(),
-                    id: HelperId(getrandom::u64().map_err(failed)?.max(1)),
+            Self::Start(task, _) => Ok((
+                HelperId(getrandom::u64().map_err(failed)?.max(1)),
+                &task.task,
+            )),
+            Self::Continue(spawn, ..) => Ok((spawn.id, &spawn.task)),
+        }
+    }
+}
+
+impl Histories {
+    pub(super) fn for_turn(&self, memory: crate::config::MemoryPolicy) -> Option<Self> {
+        (self.store.is_some() && memory.window().is_some()).then(|| self.clone())
+    }
+
+    pub(super) fn receive(
+        &self,
+        child: &Subagent,
+        text: &Shown,
+        accept: impl FnOnce() -> Result<(), Refused>,
+    ) -> Result<(), Refused> {
+        let mut records = self.records.lock();
+        let Some(record) = records.get(&child.id) else {
+            return Err(Refused::Finished);
+        };
+        let bytes = record.charge.bytes + text.text().len();
+        accept()?;
+        if self.keep(&mut records, child.id, bytes)
+            && let Some(store) = &self.store
+            && let Err(StoreFailed) = store.helper_message(child.id, text.text())
+        {
+            child.stop();
+            return Err(Refused::Finished);
+        }
+        Ok(())
+    }
+
+    pub(super) fn checkpoint(&self, child: &Subagent, step: HelperStep<'_>) {
+        let request = encode(step);
+        let mut records = self.records.lock();
+        let waiting = child.waiting();
+        let pending = waiting.iter().map(Shown::text).collect::<Vec<_>>();
+        self.write(&mut records, child, request, &pending);
+    }
+
+    fn write(
+        &self,
+        records: &mut Records,
+        child: &Subagent,
+        request: Result<String, Unavailable>,
+        pending: &[&str],
+    ) {
+        let id = child.id;
+        let Some(record) = records.get(&id) else {
+            return;
+        };
+        let request = match request {
+            Ok(request) => request,
+            Err(error) => {
+                dekopon_core::warn_event!(event: "helper_history_unavailable", class: "history", error: &error);
+                self.erase(id);
+                return;
+            }
+        };
+        let bytes = record.identity.bytes()
+            + request.len()
+            + pending.iter().map(|message| message.len()).sum::<usize>();
+        if self.keep(records, id, bytes)
+            && let Some(store) = &self.store
+            && let Some(record) = records.get(&id)
+            && let Err(StoreFailed) = store.save_helper(id, &record.identity, &request, pending)
+        {
+            child.stop();
+        }
+    }
+
+    fn resize(&self, records: &mut Records, id: HelperId, bytes: usize) -> Result<(), Unavailable> {
+        if bytes > Charge::PER_HELPER {
+            return Err(Unavailable::TooLarge);
+        }
+        let current = records
+            .get(&id)
+            .ok_or(Unavailable::Incomplete)?
+            .charge
+            .bytes;
+        let mut extra = self.reserve(records, bytes.saturating_sub(current))?;
+        let charge = &mut records.get_mut(&id).ok_or(Unavailable::Incomplete)?.charge;
+        charge
+            .total
+            .fetch_sub(current.saturating_sub(bytes), Ordering::Relaxed);
+        charge.bytes = bytes;
+        extra.bytes = 0;
+        Ok(())
+    }
+
+    fn keep(&self, records: &mut Records, id: HelperId, bytes: usize) -> bool {
+        match self.resize(records, id, bytes) {
+            Ok(()) => true,
+            Err(error) => {
+                dekopon_core::warn_event!(event: "helper_history_unavailable", class: "history", error: &error);
+                self.erase(id);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn restore(store: Arc<DurableStore>, now: SystemTime) -> Result<Self, StoreError> {
+        let histories = Self {
+            store: Some(Arc::clone(&store)),
+            ..Self::default()
+        };
+        store.read_helpers(now - LIFETIME, |identity, request, pending, updated| {
+            histories.restore_entry(identity, request, pending, updated)
+        })?;
+        Ok(histories)
+    }
+
+    fn restore_entry(
+        &self,
+        identity: &str,
+        request: &str,
+        pending: &str,
+        updated: u64,
+    ) -> Result<bool, serde_json::Error> {
+        let mut identity: Identity = serde_json::from_str(identity)?;
+        let mut request: HelperRequest = serde_json::from_str(request)?;
+        let mut note = String::new();
+        for id in identity.waiting.drain(..) {
+            note.push_str(&format!(
+                "\nThis script called {id}. Check its work with dekopon agent message {id} \"...\"."
+            ));
+        }
+        request.interrupted(&note);
+        let pending = serde_json::from_str::<Vec<String>>(pending)?
+            .into_iter()
+            .map(Shown::new)
+            .collect();
+        let saved = Saved {
+            request,
+            pending,
+            ended: UNIX_EPOCH + Duration::from_millis(updated),
+        };
+        let charge = saved
+            .bytes()
+            .and_then(|bytes| Charge::reserve(&self.retained, identity.bytes() + bytes));
+        match charge {
+            Ok(charge) => {
+                self.records.lock().insert(
+                    identity.spawn.id,
+                    Record {
+                        identity,
+                        phase: Phase::Ended(Box::new(saved)),
+                        charge,
+                        turn: None,
+                    },
+                );
+                Ok(true)
+            }
+            Err(error) => {
+                dekopon_core::warn_event!(event: "helper_history_unavailable", class: "history", error: &error);
+                Ok(false)
+            }
+        }
+    }
+
+    pub(crate) fn restart_note(&self, id: HelperId) -> String {
+        let records = self.records.lock();
+        let Some(record) = records.get(&id).filter(|record| match record.phase {
+            Phase::Live { .. } | Phase::Ended(_) => true,
+            Phase::Lost { .. } => false,
+        }) else {
+            return format!("{id} has no saved history. Check what ran before starting again.");
+        };
+        let state = match record.identity.state {
+            AtRestart::Running | AtRestart::Cancelled(_) => "stopped when the gateway restarted",
+            AtRestart::Ended(_) => "ended",
+        };
+        format!("{id} {state}. Continue with dekopon agent message {id} \"...\".")
+    }
+
+    pub(crate) fn open_room(&self, turn: &HelperTurn, room: &str) {
+        let mut records = self.records.lock();
+        if turn.room.set(Arc::from(room)).is_err() {
+            return;
+        }
+        // Each turn allocates its own stem, even when several turns share a journal.
+        let ids: Vec<_> = records
+            .iter()
+            .filter_map(|(id, record)| {
+                (Arc::ptr_eq(&record.identity.memory, &turn.memory)
+                    && record.identity.room.is_none())
+                .then_some(*id)
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(store) = &self.store
+            && let Err(StoreFailed) = store.open_helper_room(&ids, room)
+        {
+            return;
+        }
+        for id in ids {
+            let Some(record) = records.get_mut(&id) else {
+                continue;
+            };
+            record.identity.room = turn.room.get().cloned();
+            let bytes = record.charge.bytes + room.len();
+            if !self.keep(&mut records, id, bytes) {
+                records.remove(&id);
+            }
+        }
+    }
+
+    pub(crate) fn forget(&self, memory: &str) {
+        let mut records = self.records.lock();
+        if let Some(store) = &self.store
+            && let Err(StoreFailed) = store.forget_helpers(memory)
+        {
+            return;
+        }
+        records.retain(|_, record| {
+            record.identity.memory.as_ref() != memory
+                && record.identity.room.as_deref() != Some(memory)
+        });
+    }
+
+    fn expire(&self, records: &mut Records) {
+        let now = SystemTime::now();
+        records.retain(|id, record| {
+            if record.fresh(now) {
+                return true;
+            }
+            if record.turn.is_none() {
+                self.erase(*id);
+            }
+            false
+        });
+    }
+
+    fn erase(&self, id: HelperId) {
+        if let Some(store) = &self.store {
+            match store.remove_helper(id) {
+                Ok(()) | Err(StoreFailed) => {}
+            }
+        }
+    }
+
+    pub(crate) fn lookup(&self, id: HelperId, parent: &ParentCall) -> Option<Destination> {
+        let records = self.records.lock();
+        let record = records
+            .get(&id)
+            .filter(|record| record.owned(parent) && record.fresh(SystemTime::now()))?;
+        let model = &record.identity.spawn.model;
+        if !parent.origin.routes.models.get(model).is_some_and(|config| {
+            fingerprint(config).inspect_err(|error| {
+                dekopon_core::warn_event!(event: "helper_model_unavailable", class: "configuration", error: error);
+            }).is_ok_and(|key| key == record.identity.spawn.configuration)
+        }) {
+            return Some(Destination::Changed(model.clone()));
+        }
+        let spawn = Arc::clone(&record.identity.spawn);
+        Some(match record.phase {
+            Phase::Live { .. } => Destination::Live(spawn),
+            Phase::Ended(_) => Destination::Ended(spawn),
+            Phase::Lost { .. } => return None,
+        })
+    }
+
+    pub(crate) fn deliver(
+        &self,
+        spawn: &Arc<Spawn>,
+        leg: &BrokerLeg,
+        mut message: crate::session::FromParent,
+        sent: Option<&Sent>,
+    ) -> Result<(), Undelivered> {
+        let records = self.records.lock();
+        let record = records
+            .get(&spawn.id)
+            .filter(|r| Arc::ptr_eq(&r.identity.spawn, spawn))
+            .ok_or(Undelivered::Mailbox(Refused::Finished))?;
+        if !record.accepts(leg) {
+            return Err(Undelivered::AccessChanged);
+        }
+        match &record.phase {
+            Phase::Live { child, answers } => {
+                let child = child
+                    .upgrade()
+                    .ok_or(Undelivered::Mailbox(Refused::Finished))?;
+                message.answers = *answers;
+                drop(records);
+                let lands = message.lands();
+                let text = message
+                    .words()
+                    .at_arrival()
+                    .ok_or(Undelivered::Mailbox(Refused::Finished))?;
+                child
+                    .arrive(&lands, &Shown::new(text), sent)
+                    .map_err(Undelivered::Mailbox)?;
+                child.answered();
+                Ok(())
+            }
+            Phase::Ended(_) | Phase::Lost { .. } => Err(Undelivered::Mailbox(Refused::Finished)),
+        }
+    }
+
+    pub(super) fn open(
+        &self,
+        assignment: Assignment,
+        parent: &ParentCall,
+        leg: &BrokerLeg,
+        child: &Arc<Subagent>,
+        launch: Launch<'_>,
+    ) -> Result<Attempt, ChildRefusal> {
+        let id = child.id;
+        let claim = parent.claim.as_ref().ok_or(ChildRefusal::Unavailable)?;
+        let owner = JobOwner::from_claim(claim).ok_or(ChildRefusal::Unavailable)?;
+        let grant = GrantDigest::of(&leg.granted());
+        let mut records = self.records.lock();
+        self.expire(&mut records);
+        if parent.tree.is_cancelled() || child.remaining(Instant::now()).is_none() {
+            return Err(ChildRefusal::Cancelled);
+        }
+        let mut memory = Arc::clone(&parent.origin.turn.memory);
+        let mut room = parent.origin.turn.room.get().cloned();
+        let (spawn, charge, opening) = match assignment {
+            Assignment::Start(task, body) => {
+                if records.contains_key(&id) {
+                    return Err(ChildRefusal::Unavailable);
+                }
+                let note = child.note.lock();
+                let spawn = Arc::new(Spawn {
+                    model: note.model.clone(),
+                    configuration: fingerprint(
+                        parent
+                            .origin
+                            .routes
+                            .models
+                            .get(&note.model)
+                            .ok_or(ChildRefusal::UnknownModel)?,
+                    )
+                    .map_err(failed)?,
+                    id,
+                    task: Arc::clone(&child.task),
                     body: body.into(),
                     effort: task.effort,
                     cache_key: crate::cache_key::for_subagent().map_err(failed)?,
-                },
-                prompt: prompt(task, answers),
-                receipt: None,
-                checkpoint: None,
-                charge: None,
-            }),
-            Self::Continue(spawn, direction, sent) => {
-                let saved = failures.take(&spawn).ok_or(ChildRefusal::Unavailable)?;
-                if saved.rights != Rights::of(leg)
-                    || leg.participant().map(|user| &user.principal) != Some(&saved.principal)
-                    || !leg.is_granted(dekopon_broker_protocol::gateway_control::MESSAGE_CAPABILITY)
-                {
+                });
+                let bytes = spawn.bytes()
+                    + owner.bytes()
+                    + claim.agent.as_str().len()
+                    + memory.len()
+                    + room.as_deref().map_or(0, str::len);
+                let charge = self.reserve(&mut records, bytes).map_err(failed)?;
+                (spawn, charge, Opening::Start(task))
+            }
+            Assignment::Continue(spawn, direction, receipt) => {
+                let record = records
+                    .get(&id)
+                    .filter(|r| r.owned(parent))
+                    .ok_or(ChildRefusal::Unavailable)?;
+                match record.phase {
+                    Phase::Ended(_) if Arc::ptr_eq(&record.identity.spawn, &spawn) => {}
+                    Phase::Lost { .. } => return Err(ChildRefusal::Unavailable),
+                    Phase::Ended(_) | Phase::Live { .. } => return Err(ChildRefusal::Finishing),
+                }
+                if !record.accepts(leg) {
                     return Err(ChildRefusal::AccessChanged);
                 }
-                Ok(Attempt {
-                    spawn: (*spawn).clone(),
-                    prompt: Speaker::ParentAgent(answers).render(&direction),
-                    receipt: sent.map(|sent| ReadReceipt::accepted(sent, tracing::Span::current())),
-                    checkpoint: Some(saved.request),
-                    charge: Some(saved.charge),
-                })
+                let record = records.remove(&id).ok_or(ChildRefusal::Unavailable)?;
+                if record.identity.room.is_some() {
+                    memory = record.identity.memory;
+                    room = record.identity.room;
+                } else if record.identity.memory != memory {
+                    room = Some(record.identity.memory);
+                }
+                let saved = match record.phase {
+                    Phase::Ended(saved) => saved,
+                    Phase::Live { .. } | Phase::Lost { .. } => return Err(ChildRefusal::Finishing),
+                };
+                let Saved {
+                    mut request,
+                    pending,
+                    ..
+                } = *saved;
+                for shown in pending {
+                    request.append_unread(shown);
+                }
+                if let Some(receipt) = &receipt {
+                    receipt.accept();
+                }
+                (
+                    Arc::new((*spawn).clone()),
+                    record.charge,
+                    Opening::Resume {
+                        direction,
+                        request,
+                        receipt,
+                    },
+                )
+            }
+        };
+        let answers =
+            launch
+                .jobs
+                .attach(launch.caller, &parent.origin.turn, child, &launch.may_ask);
+        records.insert(
+            id,
+            Record {
+                identity: Identity {
+                    started: SystemTime::now(),
+                    state: AtRestart::Running,
+                    waiting: Vec::new(),
+                    owner,
+                    memory,
+                    room,
+                    grant,
+                    agent: claim.agent.clone(),
+                    parent: parent.origin.parent,
+                    spawn: Arc::clone(&spawn),
+                },
+                turn: parent.origin.route.memory.window().is_none().then(|| {
+                    let turn = &parent.origin.turn;
+                    turn.records.get_or_init(|| Arc::clone(&self.records));
+                    Arc::downgrade(turn)
+                }),
+                phase: Phase::Live {
+                    child: Arc::downgrade(child),
+                    answers,
+                },
+                charge,
+            },
+        );
+        parent
+            .origin
+            .notes
+            .lock()
+            .runs
+            .record(Arc::clone(&child.note));
+        if let Some(job) = &parent.tree.job_artifacts {
+            job.record_subagent(Arc::clone(&child.note));
+        }
+        let attempt = opening.attempt(spawn, answers);
+        if child.durable.is_some() {
+            match &attempt.checkpoint {
+                Some(request) => self.write(
+                    &mut records,
+                    child,
+                    encode(request.step()),
+                    &[&attempt.prompt],
+                ),
+                None => self.write(
+                    &mut records,
+                    child,
+                    encode(HelperRequest::opening(launch.model, &attempt.prompt).step()),
+                    &[],
+                ),
+            }
+            self.record_wait(parent, child, launch.jobs);
+        }
+        Ok(attempt)
+    }
+
+    fn record_wait(&self, parent: &ParentCall, child: &Subagent, jobs: &Jobs) {
+        let id = child.id;
+        match parent.origin.caller {
+            Caller::Turn => parent.origin.turn.helper(id),
+            Caller::Job(job) => {
+                if let Some(file) = jobs.file_for(job) {
+                    file.helper(id, child.note.lock().clone());
+                }
+            }
+            Caller::Subagent(_) => {
+                if let Some(parent) = parent.origin.parent
+                    && let Some(store) = &self.store
+                    && let Err(StoreFailed) = store.waiting_for_helper(parent, id)
+                {
+                    child.stop();
+                }
             }
         }
     }
 }
 
-pub(crate) struct Saved {
-    spawn: Arc<Spawn>,
-    request: FailedRequest,
-    rights: Rights,
-    claim: Attestation,
-    principal: PrincipalId,
-    charge: Charge,
+fn encode(step: HelperStep<'_>) -> Result<String, Unavailable> {
+    if measure(&step)? > Charge::PER_HELPER {
+        return Err(Unavailable::TooLarge);
+    }
+    Ok(serde_json::to_string(&step)?)
 }
 
 impl Saved {
-    pub(super) fn new(
-        leg: &BrokerLeg,
-        total: &Arc<AtomicUsize>,
-        spawn: Spawn,
-        request: FailedRequest,
-        previous: Option<Charge>,
-    ) -> Result<Box<Self>, Unavailable> {
-        if leg.has_uncertain_call() {
-            return Err(Unavailable::Uncertain);
+    fn bytes(&self) -> Result<usize, Unavailable> {
+        check_exchanges(self.request.messages())?;
+        Ok(measure(&self.request.step())?
+            + self
+                .pending
+                .iter()
+                .map(|message| message.text().len())
+                .sum::<usize>())
+    }
+}
+
+impl Histories {
+    pub(super) fn finish(
+        &self,
+        attempt: Attempt,
+        child: Arc<Subagent>,
+        outcome: &Result<super::PromptOutcome, super::PromptError>,
+    ) -> Pending {
+        let id = child.id;
+        let ending = Ending::of(outcome, &child);
+        let pending = child.unread();
+        let saved = (|| {
+            let request = attempt.checkpoint.ok_or(Unavailable::Incomplete)?;
+            let saved = Box::new(Saved {
+                request,
+                pending,
+                ended: SystemTime::now(),
+            });
+            let bytes = saved.bytes()?;
+            let mut records = self.records.lock();
+            let record = records.get_mut(&id).ok_or(Unavailable::Incomplete)?;
+            record.identity.state = if child.is_cancelled() {
+                AtRestart::Cancelled(ending)
+            } else {
+                AtRestart::Ended(ending)
+            };
+            let bytes = bytes + record.identity.bytes();
+            self.resize(&mut records, id, bytes)?;
+            if let Some(store) = &self.store
+                && child.durable.is_some()
+            {
+                let record = records.get(&id).ok_or(Unavailable::Incomplete)?;
+                let request = serde_json::to_string(&saved.request.step())?;
+                let pending = saved.pending.iter().map(Shown::text).collect::<Vec<_>>();
+                store
+                    .save_helper(id, &record.identity, &request, &pending)
+                    .map_err(|StoreFailed| Unavailable::Store)?;
+            }
+            Ok(saved)
+        })()
+        .inspect_err(|error: &Unavailable| {
+            if child.durable.is_some() {
+                self.erase(id);
+            }
+            child.note.lock().unavailable = Some(error.to_string());
+        });
+        Pending { id, child, saved }
+    }
+
+    pub(super) fn publish(&self, pending: Pending) -> Result<HelperId, Unavailable> {
+        let Pending { id, child, saved } = pending;
+        let mut records = self.records.lock();
+        let record = records.get_mut(&id).ok_or(Unavailable::Incomplete)?;
+        match &record.phase {
+            Phase::Live { child: running, .. } if running.ptr_eq(&Arc::downgrade(&child)) => {}
+            Phase::Live { .. } | Phase::Ended(_) | Phase::Lost { .. } => {
+                return Err(Unavailable::Incomplete);
+            }
+        };
+        match saved {
+            Ok(saved) => {
+                record.phase = Phase::Ended(saved);
+                Ok(id)
+            }
+            Err(error) => {
+                let mut record = records.remove(&id).ok_or(Unavailable::Incomplete)?;
+                drop(record.charge);
+                record.charge = Charge::reserve(&self.retained, record.identity.bytes())?;
+                record.phase = Phase::Lost {
+                    ended: SystemTime::now(),
+                    reason: error.to_string(),
+                };
+                records.insert(id, record);
+                Err(error)
+            }
         }
-        let claim = leg.attestation().ok_or(Unavailable::Incomplete)?;
-        let principal = &leg.participant().ok_or(Unavailable::Incomplete)?.principal;
-        let rights = Rights::of(leg);
-        let bytes = check_exchanges(request.messages())?
-            + measure(&(&request, &rights, claim, principal))?
-            + spawn.body.len()
-            + spawn.model.len()
-            + spawn.cache_key.len();
-        Ok(Box::new(Self {
-            spawn: Arc::new(spawn),
-            request,
-            rights,
-            claim: claim.clone(),
-            principal: principal.clone(),
-            charge: match previous.filter(|charge| charge.bytes == bytes) {
-                Some(charge) => charge,
-                None => Charge::reserve(total, bytes)?,
-            },
-        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_only_lost_metadata(&self) {
+        let records = self.records.lock();
+        assert_eq!(records.len(), 1);
+        let record = records.values().next().unwrap();
+        assert!(matches!(record.phase, Phase::Lost { .. }));
+        assert_eq!(
+            self.retained.load(Ordering::Relaxed),
+            record.identity.bytes()
+        );
+    }
+
+    fn reserve(&self, records: &mut Records, bytes: usize) -> Result<Charge, Unavailable> {
+        loop {
+            match Charge::reserve(&self.retained, bytes) {
+                Err(Unavailable::Full) => {
+                    let oldest = records
+                        .iter()
+                        .filter_map(|(id, record)| match &record.phase {
+                            Phase::Live { .. } => None,
+                            Phase::Ended(saved) => Some((*id, saved.ended)),
+                            Phase::Lost { ended, .. } => Some((*id, *ended)),
+                        })
+                        .min_by_key(|(_, ended)| *ended)
+                        .ok_or(Unavailable::Full)?;
+                    if let Some(record) = records.remove(&oldest.0)
+                        && record.turn.is_none()
+                    {
+                        self.erase(oldest.0);
+                    }
+                }
+                result => return result,
+            }
+        }
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Unavailable {
-    #[error("a call may have taken effect")]
-    Uncertain,
+    #[error("the gateway could not save the helper's history")]
+    Store,
     #[error("the helper's history is incomplete")]
     Incomplete,
     #[error("the helper's history exceeds 4 MiB")]
@@ -198,9 +984,9 @@ impl Drop for Charge {
     }
 }
 
-fn check_exchanges(messages: &[ModelMessage]) -> Result<usize, Unavailable> {
+fn check_exchanges(messages: &[ModelMessage]) -> Result<(), Unavailable> {
     let mut pending: std::slice::Iter<dekopon_model::model::ModelToolCall> = [].iter();
-    let mut extra = 0;
+
     for message in messages {
         match message {
             ModelMessage::ToolResults { tool_call_id, .. } => {
@@ -211,10 +997,6 @@ fn check_exchanges(messages: &[ModelMessage]) -> Result<usize, Unavailable> {
             _ if pending.len() != 0 => return Err(Unavailable::Incomplete),
             ModelMessage::Assistant { turn } => {
                 pending = turn.tool_calls.iter();
-                extra += measure(&turn.model_key())?;
-                for block in turn.opaque_reasoning()? {
-                    extra += block.bytes().len();
-                }
             }
             ModelMessage::Journal { .. } => return Err(Unavailable::Incomplete),
             ModelMessage::System { .. } | ModelMessage::User { .. } => {}
@@ -223,49 +1005,60 @@ fn check_exchanges(messages: &[ModelMessage]) -> Result<usize, Unavailable> {
     if pending.len() != 0 {
         return Err(Unavailable::Incomplete);
     }
-    Ok(extra)
-}
-
-pub(crate) struct Failures(Mutex<HashMap<HelperId, Box<Saved>>>);
-
-impl Default for Failures {
-    fn default() -> Self {
-        Self(Mutex::new("children.failed", HashMap::new()))
-    }
-}
-
-impl Failures {
-    pub(crate) fn clear(&self) {
-        self.0.lock().clear();
-    }
-
-    pub(super) fn keep(&self, saved: Box<Saved>) -> HelperId {
-        let id = saved.spawn.id;
-        self.0.lock().insert(id, saved);
-        id
-    }
-
-    pub(crate) fn lookup(&self, id: HelperId, parent: &ParentCall) -> Option<Arc<Spawn>> {
-        let records = self.0.lock();
-        let saved = records.get(&id)?;
-        (parent.claim.as_ref() == Some(&saved.claim)
-            && parent.principal.as_ref() == Some(&saved.principal))
-        .then(|| Arc::clone(&saved.spawn))
-    }
-
-    fn take(&self, spawn: &Arc<Spawn>) -> Option<Box<Saved>> {
-        let id = spawn.id;
-        let mut records = self.0.lock();
-        if !Arc::ptr_eq(&records.get(&id)?.spawn, spawn) {
-            return None;
-        }
-        records.remove(&id)
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_idle_histories_expire_and_the_oldest_is_evicted_first() {
+        use crate::children::tests::{Fixture, claim, direct, task};
+        let fixture = Fixture::new(false, Vec::new(), 2).await;
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &claim(
+                "writer",
+                dekopon_broker_protocol::ChatTransportKind::Local,
+                direct("second"),
+                None,
+            ),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
+        for text in ["first", "second"] {
+            fixture
+                .children
+                .run(Arc::clone(&parent), "local-qwen", task(text))
+                .await
+                .unwrap();
+        }
+        let histories = &fixture.live.histories;
+        let runs = parent.origin.notes.lock().runs.snapshot();
+        let first = HelperId(runs[0].id[1..].parse().unwrap());
+        let last = HelperId(runs[1].id[1..].parse().unwrap());
+        assert!(histories.lookup(first, &parent).is_some());
+        assert!(Histories::default().lookup(first, &parent).is_none());
+        {
+            let mut records = histories.records.lock();
+            let Phase::Ended(saved) = &records[&first].phase else {
+                panic!()
+            };
+            let ended = saved.ended;
+            assert!(records[&first].fresh(ended + Duration::from_secs(23 * 3600)));
+            assert!(!records[&first].fresh(ended + Duration::from_secs(24 * 3600)));
+            let total = &fixture.live.histories.retained;
+            let _held: Vec<_> = (0..15)
+                .map(|_| Charge::reserve(total, Charge::PER_HELPER).unwrap())
+                .collect();
+            let _rest =
+                Charge::reserve(total, Charge::TOTAL - total.load(Ordering::Relaxed)).unwrap();
+            let _new = histories.reserve(&mut records, 1).unwrap();
+            assert!(!records.contains_key(&first));
+            assert!(records.contains_key(&last));
+        }
+    }
 
     #[test]
     fn pickup_reserves_whole_histories_and_releases_the_space_on_drop() {

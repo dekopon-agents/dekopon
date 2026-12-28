@@ -304,6 +304,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
     let receipt = received.in_scope(|| receive_span(ChatTransportKind::Github));
     let message = InboundMessage {
         control_text: None,
+        request_name: None,
         slack_private_follow: false,
         slack_room_text: None,
         trigger_instructions: None,

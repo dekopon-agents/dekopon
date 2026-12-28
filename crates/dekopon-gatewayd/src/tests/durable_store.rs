@@ -488,10 +488,13 @@ fn a_newer_schema_or_an_unupgradable_record_fails_boot_listing_every_one() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     drop(acquire(&path));
-    raw(&path).pragma_update(None, "user_version", 8).unwrap();
+    let newer = SchemaVersion::CURRENT.number() + 1;
+    raw(&path)
+        .pragma_update(None, "user_version", newer)
+        .unwrap();
     assert!(matches!(
         DurableStore::acquire(&settings(&path)),
-        Err(StoreError::SchemaTooNew { found, known }) if found == SchemaVersion::new(8) && known == SchemaVersion::CURRENT
+        Err(StoreError::SchemaTooNew { found, known }) if found == SchemaVersion::new(newer) && known == SchemaVersion::CURRENT
     ));
     raw(&path)
         .pragma_update(None, "user_version", SchemaVersion::CURRENT.number())

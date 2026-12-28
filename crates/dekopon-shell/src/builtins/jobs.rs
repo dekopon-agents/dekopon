@@ -86,6 +86,17 @@ pub(crate) fn jobs(
                 "truncated": false,
                 "assets": finished.into_iter().flat_map(|job| &job.assets).map(|id| format!("chat-asset:{id}")).collect::<Vec<_>>(),
             });
+            let subagents = match finished {
+                Some(job) => job.subagents.clone(),
+                None => control(context)
+                    .list()
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .map_or_else(Vec::new, |row| row.subagents),
+            };
+            if !subagents.is_empty() {
+                value["subagents"] = serde_json::json!(subagents);
+            }
             if let JobRead::Recovered { script, .. } = &result {
                 value["script"] = serde_json::json!(script);
             }
@@ -109,34 +120,30 @@ pub(crate) fn jobs(
                 return row.id.to_string();
             }
             let text = crate::job::head(&row.text);
-            match row.state {
+            let mut line = match row.state {
                 JobState::Running { elapsed } => {
-                    let mut line = format!("[{}] running {}s", row.id, elapsed.as_secs());
-                    for child in row.subagents {
-                        line.push_str(&format!(
-                            " [subagent {} {}s left]",
-                            child.model,
-                            child.remaining.as_secs()
-                        ));
-                    }
-                    format!("{line} {text}")
+                    format!("[{}] running {}s", row.id, elapsed.as_secs())
                 }
                 JobState::Finished {
                     outcome: dekopon_process::JobOutcome::Interrupted,
                     after,
                     ..
-                } => format!("[{}] interrupted {}s {text}", row.id, after.as_secs()),
+                } => format!("[{}] interrupted {}s", row.id, after.as_secs()),
                 JobState::Finished {
                     outcome,
                     exit,
                     after,
                 } => format!(
-                    "[{}] {outcome} exit {} after {}s {text}",
+                    "[{}] {outcome} exit {} after {}s",
                     row.id,
                     exit.get(),
                     after.as_secs()
                 ),
+            };
+            for child in row.subagents {
+                line.push_str(&format!(" {child}"));
             }
+            format!("{line} {text}")
         })
         .collect();
     let mut result = CommandResult::lines(lines);
@@ -169,6 +176,9 @@ pub(crate) fn wait(
     for (id, answer) in ids.into_iter().zip(answers) {
         match answer {
             Ok(JobWait::Exited(result)) => {
+                if let Some(job) = &context.budget.tree().job_artifacts {
+                    job.collect_subagents(&result.subagents);
+                }
                 status = result.exit;
                 context.jobs.ready.push((id, Collection::Exited(result)));
             }

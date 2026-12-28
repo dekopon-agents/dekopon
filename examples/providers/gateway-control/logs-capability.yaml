@@ -1,0 +1,4 @@
+gateway-control.agent.logs:
+  constraints:
+    http:
+      maxResponseBytes: 66560

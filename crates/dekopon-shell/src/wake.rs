@@ -862,7 +862,7 @@ pub(crate) fn wake(
         {
             Err(WakeRefusal::NoButtons)
         }
-        Recurrence::Requested | Recurrence::Suggested if tree.job_assets.is_some() => {
+        Recurrence::Requested | Recurrence::Suggested if tree.job_artifacts.is_some() => {
             Err(WakeRefusal::NoButtons)
         }
         Recurrence::Other | Recurrence::Requested | Recurrence::Suggested => match action {

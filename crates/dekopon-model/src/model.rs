@@ -44,7 +44,7 @@ pub enum ContentPart {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(serde::Serialize, Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioFormat {
     Wav,
@@ -486,13 +486,17 @@ pub struct AssistantTurn {
     continuation: Continuation,
 }
 
-#[derive(Clone, PartialEq)]
+pub mod history;
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Continuation {
     Portable {
         model: Option<Box<ModelKey>>,
     },
     OpenRouter {
         client: Box<ModelKey>,
+        #[serde(with = "history::router")]
         state: crate::openrouter::Replay,
     },
     Codex {
@@ -546,6 +550,10 @@ impl ModelKey {
 
     pub fn reported(&self) -> Option<&str> {
         self.reported.as_ref().map(|model| model.0.as_str())
+    }
+
+    pub fn same_upstream(&self, other: &Self) -> bool {
+        self.backend == other.backend && self.upstream == other.upstream
     }
 
     pub fn is_for(&self, backend: Backend, upstream: &str) -> bool {
@@ -738,6 +746,7 @@ impl Default for LiveText {
 pub struct CompletionOptions {
     pub effort: Option<dekopon_core::Effort>,
     live_text: LiveText,
+    helper_model: Option<ModelKey>,
     prompt_cache_key: Option<String>,
     stable_prefix: Option<usize>,
     stable_system: Option<usize>,
@@ -761,6 +770,26 @@ pub struct SessionConversation {
 }
 
 impl CompletionOptions {
+    #[must_use]
+    pub fn with_helper_history(mut self, messages: &[ModelMessage]) -> Self {
+        self.helper_model = messages.iter().rev().find_map(|message| match message {
+            ModelMessage::Assistant { turn } => turn.model_key().cloned(),
+            ModelMessage::User { .. }
+            | ModelMessage::System { .. }
+            | ModelMessage::ToolResults { .. }
+            | ModelMessage::Journal { .. } => None,
+        });
+        self
+    }
+
+    pub(crate) fn initial_key(&self, configured: ModelKey) -> ModelKey {
+        self.helper_model
+            .as_ref()
+            .filter(|saved| saved.same_upstream(&configured))
+            .cloned()
+            .unwrap_or(configured)
+    }
+
     #[must_use]
     pub const fn with_effort(mut self, effort: Option<dekopon_core::Effort>) -> Self {
         self.effort = effort;

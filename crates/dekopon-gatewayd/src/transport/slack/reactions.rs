@@ -266,6 +266,7 @@ impl SlackTransport {
                 slack_private_follow: false,
                 text,
                 control_text: Some(String::new()),
+                request_name: None,
                 trigger_instructions: Some(SlackTrigger::ThumbsUp(turn.agent.clone())),
                 assets: Vec::new(),
                 asset_overflow: false,

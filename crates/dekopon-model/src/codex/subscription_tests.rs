@@ -645,6 +645,36 @@ async fn subscription_model_replays_reasoning_and_correlates_tool_results() {
     .expect("tool turn");
     assert_eq!(tool_turn.tool_calls[0].id.as_str(), "call_1");
     messages.push(crate::model::assistant_message(&tool_turn));
+    let mut restored = crate::model::history::restored(&messages);
+    let mut original = messages.clone();
+    for history in [&mut original, &mut restored] {
+        history.push(ModelMessage::tool("call_1", "cut, may have taken effect"));
+        history.push(ModelMessage::user("check the write"));
+    }
+    let cold = CodexClient::with_endpoints(
+        "gpt-test",
+        Some(&path),
+        Duration::from_secs(2),
+        ChatGptEndpoints::local(&server.base_url()),
+        format!("{}/responses", server.base_url()),
+        &[],
+    )
+    .unwrap();
+    let mut bodies = Vec::new();
+    for (client, history) in [(&model, &original), (&cold, &restored)] {
+        let options = CompletionOptions::default().with_helper_history(history);
+        let identity = crate::inference::ReplayModel::resolved_key(client, &options);
+        let body = super::build_request_body("gpt-test", history, &tools, &options, &identity)
+            .await
+            .unwrap();
+        let bytes = crate::body::collect(&body.chunks().unwrap()).await.unwrap();
+        bodies.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+    }
+    let [expected, actual] = &bodies[..] else {
+        panic!()
+    };
+    assert_eq!(actual, expected);
+    assert_eq!(actual["input"][1]["future_field"], "preserved");
     messages.push(ModelMessage::tool("call_1", r#"{"message":"hello"}"#));
     let answer = generate_turn(
         &model,
