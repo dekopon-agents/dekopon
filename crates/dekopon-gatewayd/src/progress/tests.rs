@@ -98,6 +98,7 @@ struct Recorder {
     post_attempts: AtomicU32,
     posts: AtomicU32,
     refuse_reply: Mutex<Option<TransportError>>,
+    reported_missing: Mutex<Option<usize>>,
 }
 
 impl Recorder {
@@ -459,6 +460,27 @@ impl ChatDriver for TestDriver {
         self.recorder
             .push(Call::SlackReply(Sent::of(&reply, thread_ts.as_deref())));
         self.recorder.refuse_reply.lock().take().map_or(Ok(()), Err)
+    }
+
+    async fn send(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        receipt: &mut crate::transport::receipt::Receipt,
+    ) -> Result<(), TransportError> {
+        use crate::transport::receipt::{Attempt, Part};
+        if let Some(index) = self.recorder.reported_missing.lock().take() {
+            receipt
+                .sending(Part::File {
+                    index,
+                    caption: None,
+                })
+                .mark(Attempt::Refused);
+            receipt.refusals_reported();
+        }
+        let mut sending = receipt.sending(Part::Batch(reply.text.len()));
+        sending.mark(Attempt::Unconfirmed);
+        sending.finish(self.reply(target, reply).await)
     }
 
     fn typing(&self) -> Option<&dyn TypingLease> {
@@ -4154,13 +4176,8 @@ async fn an_image_answer_whose_edit_is_refused_keeps_its_images_and_a_late_or_lo
 #[tokio::test(start_paused = true)]
 async fn a_failure_line_slack_refuses_is_not_reported_as_an_undelivered_answer() {
     let (mut policy, _sink, recorder) = start_slack();
-    *recorder.refuse_reply.lock() = Some(TransportError::Undelivered {
-        confirmed: 0,
-        fate: crate::transport::PostFate::Refused,
-        files: crate::transport::PostFate::Refused,
-        source: Box::new(TransportError::Service {
-            code: "msg_too_long".into(),
-        }),
+    *recorder.refuse_reply.lock() = Some(TransportError::Service {
+        code: "msg_too_long".into(),
     });
     let delivered = policy
         .terminal(Terminal::Failed("the failure line".to_owned()))
@@ -4176,23 +4193,17 @@ async fn a_failure_line_slack_refuses_is_not_reported_as_an_undelivered_answer()
 
 #[tokio::test(start_paused = true)]
 async fn a_failed_image_upload_under_a_finalized_answer_reports_the_missing_images() {
-    for (refusal, missing) in [
-        (
-            TransportError::AttachmentsMissing { failed: vec![1] },
-            vec![1],
-        ),
-        (
-            TransportError::Service {
-                code: "internal_error".into(),
-            },
-            vec![0, 1],
-        ),
-    ] {
+    for (reported, missing) in [(Some(1), vec![1]), (None, vec![0, 1])] {
         let (mut policy, sink, recorder) = start_slack();
         sink.emit(started());
         sink.emit(answered_with_tool(1));
         settle().await;
-        *recorder.refuse_reply.lock() = Some(refusal);
+        *recorder.reported_missing.lock() = reported;
+        if reported.is_none() {
+            *recorder.refuse_reply.lock() = Some(TransportError::Service {
+                code: "internal_error".into(),
+            });
+        }
 
         let delivered = policy
             .terminal(Terminal::Answered(image_answer("done", 2)))
@@ -4210,10 +4221,15 @@ async fn a_failed_image_upload_under_a_finalized_answer_reports_the_missing_imag
                 .collect::<Vec<_>>(),
             missing
         );
-        assert_eq!(
-            recorder.writes()[1..],
-            [finalized_text("done"), images_in_thread(2)]
-        );
+        let mut expected = vec![finalized_text("done"), images_in_thread(2)];
+        if reported.is_none() {
+            expected.push(Call::SlackReply(Sent {
+                text: "Not attached: asset-1.png, asset-2.png".to_owned(),
+                thread_ts: Some(SLACK_THREAD.to_owned()),
+                ..Sent::default()
+            }));
+        }
+        assert_eq!(recorder.writes()[1..], expected);
         assert_eq!(policy.accepted_text().as_deref(), Some("done"));
     }
 }

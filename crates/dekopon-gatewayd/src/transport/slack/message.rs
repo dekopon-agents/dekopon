@@ -7,7 +7,7 @@ use super::{
     SlackReplier, Tables, answer_blocks, canonical_timestamp, fits_update, footer_uuid, may_pass,
     notification_text, refusal, warn_table_refused,
 };
-use crate::transport::{PostFate, ReplyTarget, TransportError};
+use crate::transport::{ReplyTarget, TransportError, receipt::Receipt};
 
 // Slack attaches a share to its message after confirming the upload.
 const SHARE_LOOKUP_DELAYS: [Duration; 4] = [
@@ -17,13 +17,22 @@ const SHARE_LOOKUP_DELAYS: [Duration; 4] = [
     Duration::from_secs(2),
 ];
 
-#[derive(Default)]
-pub(crate) struct Sent {
+pub(crate) struct Sent<'a> {
     pub(crate) rate_limit_wait: Duration,
     pub(super) messages: Vec<String>,
     pub(super) share: Option<String>,
-    pub(crate) files: PostFate,
-    pub(crate) receipt: crate::transport::receipt::Receipt,
+    pub(crate) receipt: &'a mut Receipt,
+}
+
+impl<'a> Sent<'a> {
+    pub(crate) fn new(receipt: &'a mut Receipt) -> Self {
+        Self {
+            rate_limit_wait: Duration::ZERO,
+            messages: Vec::new(),
+            share: None,
+            receipt,
+        }
+    }
 }
 
 impl SlackReplier {
@@ -83,7 +92,7 @@ impl SlackReplier {
     pub(crate) async fn name_posts(
         &self,
         target: &ReplyTarget,
-        sent: Sent,
+        sent: Sent<'_>,
         posted: &mut Vec<PostedMessage>,
     ) {
         let ReplyTarget::Slack { channel, .. } = target else {

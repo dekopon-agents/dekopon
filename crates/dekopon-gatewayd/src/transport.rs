@@ -1548,26 +1548,14 @@ pub enum TransportError {
     Response,
     #[error("chat service response was not valid JSON")]
     MalformedResponse(#[source] serde_json::Error),
-    #[error("answer delivery stopped after {confirmed} bytes")]
-    AnswerStopped { confirmed: usize },
-    #[error("chat service did not take the answer ({confirmed} bytes confirmed)")]
-    Undelivered {
-        confirmed: usize,
-        fate: PostFate,
-        files: PostFate,
-        #[source]
-        source: Box<TransportError>,
-    },
+    #[error("answer delivery stopped")]
+    AnswerStopped,
     #[error("the chat service may have taken this")]
     Unclear(#[source] Box<TransportError>),
     #[error("the target belongs to another chat service or has no usable ID, so nothing was sent")]
     Misaddressed,
     #[error("chat service did not take the media, so its message was not sent")]
     MediaUpload(#[source] Box<TransportError>),
-    #[error("chat service posted the reply without {} of its attachments", failed.len())]
-    AttachmentsMissing { failed: Vec<usize> },
-    #[error("chat service posted the reply but gave no clear answer about its attachments")]
-    AttachmentsUnconfirmed,
     #[error("chat transport connection attempt exceeded its deadline")]
     ConnectTimeout,
     #[error("chat transport recovery exhausted after {failures} failures")]
@@ -1607,7 +1595,6 @@ impl TransportError {
     // Whether the service can have taken the message whose post ended this way.
     pub(crate) fn fate(&self) -> PostFate {
         match self {
-            Self::Undelivered { fate, .. } => *fate,
             Self::ReplyRefused { status, .. } => refusal_fate(*status),
             // Only a connection that never opened proves the service never saw the request.
             Self::Request(source) => {
@@ -1620,19 +1607,16 @@ impl TransportError {
                     PostFate::Unconfirmed
                 }
             }
-            Self::Response
-            | Self::MalformedResponse(_)
-            | Self::Io(_)
-            | Self::AttachmentsMissing { .. }
-            | Self::AttachmentsUnconfirmed
-            | Self::Unclear(_) => PostFate::Unconfirmed,
+            Self::Response | Self::MalformedResponse(_) | Self::Io(_) | Self::Unclear(_) => {
+                PostFate::Unconfirmed
+            }
             Self::MediaUpload(_)
             | Self::Misaddressed
             | Self::Service { .. }
             | Self::RestCooldown
             | Self::ProgressCooldown
             | Self::Closed
-            | Self::AnswerStopped { .. }
+            | Self::AnswerStopped
             | Self::Attachment(_)
             | Self::AttachmentTask { .. }
             | Self::AssetType { .. }
@@ -1675,10 +1659,7 @@ impl TransportError {
             Self::DisallowedIntents => "disallowed-intents",
             Self::Response => "response",
             Self::MalformedResponse(_) => "malformed-response",
-            Self::AnswerStopped { .. } => "answer-stopped",
-            Self::Undelivered { .. } => "undelivered",
-            Self::AttachmentsMissing { .. } => "attachments-missing",
-            Self::AttachmentsUnconfirmed => "attachments-unconfirmed",
+            Self::AnswerStopped => "answer-stopped",
             Self::Closed => "closed",
             Self::ConnectTimeout => "connect-timeout",
             Self::RecoveryExhausted { .. } => "recovery-exhausted",

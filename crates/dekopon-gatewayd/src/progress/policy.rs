@@ -38,7 +38,7 @@ use crate::{
         ChatDriver, LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageRef, NativeStatus,
         OutboundReply, PostFate, ReplyTarget, Status, StreamedText, TextStream, TransportError,
         deadline::within,
-        receipt::{Attempt, Part, Receipt},
+        receipt::{Attempt, Receipt},
         slack::{
             Sent, SlackReplier, StreamFailure,
             card::{Phase, Steps},
@@ -346,7 +346,7 @@ impl Coordination {
                     delivered.push_str(&format!("\n[attached {file}]"));
                 }
             }
-            let owed = receipt.files_line();
+            let owed = receipt.take_files_line();
             self.posts.lock().receipts.push(PostReceipt::Confirmed {
                 text: delivered,
                 owed,
@@ -718,7 +718,7 @@ impl ProgressPolicy {
                         () = stop.cancelled() => {}
                         () = tree.cancelled() => {}
                         _ = within(tree.remaining(), async {
-                            if let Some(line) = receipt.files_line() {
+                            if let Some(line) = receipt.take_files_line() {
                                 Delivery::send(&*driver, &target, OutboundReply::text(line)).await;
                             }
                         }) => {}
@@ -740,7 +740,8 @@ impl ProgressPolicy {
             let Some(slack) = driver.slack() else {
                 return PostError::Unavailable.into();
             };
-            let mut sent = Sent::default();
+            let mut receipt = Receipt::default();
+            let mut sent = Sent::new(&mut receipt);
             let outcome = runtime.block_on(async {
                 tokio::select! {
                     biased;
@@ -750,24 +751,14 @@ impl ProgressPolicy {
                     ) => {
                         result.unwrap_or(Err(PostError::Unclear {
                             cause: "deadline",
-                            files: sent.files,
                         }))
                     }
                     () = tree.cancelled() => Err(PostError::Unclear {
                         cause: "cancelled",
-                        files: sent.files,
                     }),
                 }
             });
-            if let Err(PostError::Unclear { files, .. }) = &outcome {
-                sent.receipt
-                    .sending(Part::Batch(text.len()))
-                    .mark((*files).into());
-                sent.receipt
-                    .sending(Part::Words(text.len()))
-                    .mark(Attempt::Unconfirmed);
-            }
-            let files = coordination.record_post(text, &files, &mut sent.receipt);
+            let files = coordination.record_post(text, &files, sent.receipt);
             let rate_limit_wait = sent.rate_limit_wait;
             // The post has landed by now, so running out of time here only leaves it unnamed.
             let mut messages = Vec::new();
@@ -2664,10 +2655,7 @@ impl Live {
     ) -> Delivery {
         self.reply = thread.clone();
         let reply = OutboundReply::with_images(String::new(), images);
-        let mut receipt = Receipt::of(&reply);
-        receipt
-            .sending(Part::Words(self.sent.as_ref().map_or(0, String::len)))
-            .mark(Attempt::Confirmed);
+        let receipt = Receipt::after_edit(&reply, self.sent.as_ref().map_or(0, String::len));
         send_answer(&*self.driver, &self.cancellation, thread, reply, receipt).await
     }
 
@@ -2896,10 +2884,11 @@ async fn send_answer(
 ) -> Delivery {
     let result = if let Some(slack) = driver.slack() {
         cancellation.start_delivery();
-        let sending = receipt.sending(Part::Batch(reply.text.len()));
-        let result = slack.answer(target, reply, cancellation).await;
+        let result = slack
+            .answer(target, reply, cancellation, &mut Sent::new(&mut receipt))
+            .await;
         cancellation.finish_delivery();
-        sending.finish(result)
+        result
     } else {
         driver.send(target, reply, &mut receipt).await
     };

@@ -224,12 +224,15 @@ async fn an_answer_stopped_while_it_waits_out_anothers_pause_is_never_sent() {
     };
     let slack = driver.slack().expect("a Slack driver");
     let (thread, reply) = (thread("d0456def"), OutboundReply::text("never sent"));
-    let (answered, ()) = tokio::join!(slack.answer(&thread, reply, &cancellation), stopping);
+    let mut receipt = crate::transport::receipt::Receipt::of(&reply);
+    let mut sent = crate::transport::slack::Sent::new(&mut receipt);
+    let (answered, ()) = tokio::join!(
+        slack.answer(&thread, reply, &cancellation, &mut sent),
+        stopping
+    );
+    assert_eq!(receipt.confirmed(), 0);
     assert!(
-        matches!(
-            answered,
-            Err(TransportError::AnswerStopped { confirmed: 0 })
-        ),
+        matches!(answered, Err(TransportError::AnswerStopped)),
         "{answered:?}"
     );
     pass(PAUSE).await;
