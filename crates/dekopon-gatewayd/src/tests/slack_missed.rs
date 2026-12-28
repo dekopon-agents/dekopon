@@ -1136,6 +1136,61 @@ async fn a_live_stop_withdraws_the_senders_request_still_in_the_read() {
 }
 
 #[tokio::test]
+async fn a_dm_stop_withdrawing_a_message_names_running_work_only_when_live() {
+    for (live, working) in [(false, true), (true, false), (true, true)] {
+        let world = World::new().await;
+        let running = world.start().await;
+        let root = world.seed_direct().await;
+        if working {
+            world.see(|chats| chats.parked.insert(("model", "")));
+            let work = said(DIRECT, Some(&root), ASKER, "review the draft");
+            world.post(&work);
+            world.deliver(&work);
+            world
+                .until("the turn is running", |world| world.asked().len() == 2)
+                .await;
+        }
+        world.disconnect(Loss::Dropped).await;
+        world.post(&said(DIRECT, None, ASKER, "send the draft"));
+        let stop = said(DIRECT, None, ASKER, "stop");
+        world.post(&stop);
+        world.see(|chats| {
+            chats.parked.insert(("conversations.history", DIRECT));
+            chats.parked.remove(&("apps.connections.open", ""));
+        });
+        world.connected(2).await;
+        if live {
+            world.deliver(&stop);
+            world.acknowledged(&stop).await;
+        }
+        world.see(|chats| chats.parked.remove(&("conversations.history", DIRECT)));
+        world.caught_up(2).await;
+        assert_eq!(world.asked().len(), 1 + usize::from(working));
+        assert_eq!(
+            world.events("gateway_session_stop_requested"),
+            usize::from(working)
+        );
+        world.see(|chats| {
+            let replies: Vec<_> = chats
+                .posts
+                .iter()
+                .filter(|post| post["thread_ts"] == ts(&stop))
+                .map(|post| post["text"].as_str().unwrap())
+                .collect();
+            if live && working {
+                assert_eq!(
+                    replies,
+                    ["Stopped 1 answer:\n• \"review the draft\"\nAnything I already did was not undone."]
+                );
+            } else {
+                assert!(replies.is_empty(), "{replies:?}");
+            }
+        });
+        running.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn two_marked_group_threads_each_get_a_turn() {
     let world = World::new().await;
     let first = world.start().await;
