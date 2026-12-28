@@ -2848,6 +2848,33 @@ async fn signed_log_reads_require_the_current_grant_and_direct_parent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_cancels_a_pickup_but_a_later_turn_continues_it() {
+    stopped_pickup(AfterStop::Resume).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_a_stopped_pickup_records_unread_under_the_original_reader() {
+    stopped_pickup(AfterStop::Forget).await;
+}
+
+enum AfterStop {
+    Resume,
+    Forget,
+}
+
+async fn stopped_pickup(after: AfterStop) {
+    use crate::tests::{Messages, attribute, exporting_provider};
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+
+    const DETAIL: &str = "unread detail";
+    let (provider, exported) = exporting_provider();
+    let _subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-test")))
+        .set_default();
+    let snapshot = || {
+        provider.force_flush().unwrap();
+        Messages::of(exported.0.lock().clone())
+    };
     let mut fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
     fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
     fixture.broker.messaging.store(true, Ordering::Release);
@@ -2861,21 +2888,12 @@ async fn stop_cancels_a_pickup_but_a_later_turn_continues_it() {
     let fail = || listener.spawn(parent.scope.clone(), "local-qwen", "[fail]");
     let (_, first) = fail().await;
     let (_, second) = fail().await;
-    let send = |line| {
-        listener.message(
-            &parent.scope,
-            helper_failure(line).0,
-            json!({"text":"[wait on pickup]"}),
-        )
-    };
+    let send =
+        |line| listener.traced_message(&parent.scope, helper_failure(line).0, "[wait on pickup]");
     let stop = async {
         fixture.script.entered().await;
         let sent = listener
-            .message(
-                &parent.scope,
-                helper_failure(&first).0,
-                json!({"text":"unread detail"}),
-            )
+            .traced_message(&parent.scope, helper_failure(&first).0, DETAIL)
             .await;
         assert_eq!(sent.0, 200, "{sent:?}");
         cancel.cancel();
@@ -2901,28 +2919,77 @@ async fn stop_cancels_a_pickup_but_a_later_turn_continues_it() {
     let (status, log) = listener.read(&later.scope, read.clone()).await;
     assert_eq!(status, 200, "{log}");
     assert!(
-        log.contains("unread detail") && log.contains("stopped after"),
+        log.contains(DETAIL) && log.contains("stopped after"),
         "{log}"
     );
-    let response = listener
-        .message(
-            &later.scope,
-            helper_failure(&first).0,
-            json!({"text":"correction"}),
-        )
-        .await;
-    assert_eq!(response, (200, "child answer".into()));
-    let (_, continued) = listener.read(&later.scope, read).await;
-    assert!(
-        continued.starts_with(log.split_once("stopped after").unwrap().0),
-        "{continued}"
+    let pending = snapshot();
+    let run = |messages: &Messages, outcome: &str| {
+        let runs = messages.named("gateway.subagent");
+        let mut matching = runs
+            .iter()
+            .filter(|span| attribute(span, "subagent.outcome").as_deref() == Some(outcome));
+        let reader = matching.next().expect("the ended run was exported");
+        assert!(matching.next().is_none());
+        reader.span_context.clone()
+    };
+    let original = run(&pending, "cancelled");
+    let sends = pending.sends();
+    let send = sends
+        .iter()
+        .find(|send| attribute(send, "agent.message.outcome").as_deref() == Some("accepted"))
+        .unwrap();
+    assert_eq!(
+        attribute(send, "agent.message.to").as_deref(),
+        Some(stopped.id.as_str())
     );
-    assert_eq!(continued.matches("unread detail").count(), 1);
-    let prompts = fixture.script.prompts.lock();
-    assert_eq!(prompts[3].matches("[wait on pickup]").count(), 1);
-    assert_eq!(prompts[3].matches("unread detail").count(), 1);
-    assert_eq!(prompts[3].matches("correction").count(), 1);
-    assert!(prompts[3].find("unread detail").unwrap() < prompts[3].find("correction").unwrap());
+    assert_eq!(
+        attribute(send, "agent.message.receivers").as_deref(),
+        Some("1")
+    );
+    assert!(pending.receipts(send).is_empty());
+    pending.assert_leave_out(DETAIL);
+
+    let (outcome, reader) = match after {
+        AfterStop::Forget => ("unread", original),
+        AfterStop::Resume => {
+            let response = listener
+                .traced_message(&later.scope, &stopped.id, "correction")
+                .await;
+            assert_eq!(response, (200, "child answer".into()));
+            fixture.drain().await;
+            let (_, continued) = listener.read(&later.scope, read).await;
+            assert!(
+                continued.starts_with(log.split_once("stopped after").unwrap().0),
+                "{continued}"
+            );
+            assert_eq!(continued.matches(DETAIL).count(), 1);
+            let prompts = fixture.script.prompts.lock();
+            assert_eq!(prompts[3].matches("[wait on pickup]").count(), 1);
+            assert_eq!(prompts[3].matches(DETAIL).count(), 1);
+            assert_eq!(prompts[3].matches("correction").count(), 1);
+            assert!(prompts[3].find(DETAIL).unwrap() < prompts[3].find("correction").unwrap());
+            let resumed = snapshot();
+            let reader = run(&resumed, "answer");
+            assert_eq!(resumed.receipts(send).len(), 1);
+            ("read", reader)
+        }
+    };
+    fixture
+        .live
+        .histories
+        .forget(&fixture.call(&later).origin.turn.memory);
+    assert_eq!(fixture.live.histories.retained.load(Ordering::Relaxed), 0);
+    let forgotten = snapshot();
+    let receipts = forgotten.receipts(send);
+    assert_eq!(receipts.len(), 1);
+    let receipt = receipts[0];
+    assert_eq!(
+        attribute(receipt, "agent.message.outcome").as_deref(),
+        Some(outcome)
+    );
+    assert_eq!(receipt.parent_span_id, reader.span_id());
+    assert_eq!(receipt.span_context.trace_id(), reader.trace_id());
+    forgotten.assert_leave_out(DETAIL);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2934,6 +3001,7 @@ async fn a_busy_gateway_leaves_the_helper_available_for_pickup() {
     let parent = fixture.register(&local_claim("writer"), &tree);
     let spawn = |task| listener.spawn(parent.scope.clone(), "local-qwen", task);
     let (_, failure) = spawn("[fail]").await;
+    fixture.drain().await;
     let id = helper_failure(&failure).0;
     let send = || listener.message(&parent.scope, id, json!({"text":"Finish."}));
     let busy = async {
@@ -2945,6 +3013,7 @@ async fn a_busy_gateway_leaves_the_helper_available_for_pickup() {
     let (other, refused) = tokio::join!(spawn("[pause]"), busy);
     assert_eq!(other.0, 200);
     assert_eq!(refused.0, 429);
+    fixture.drain().await;
     assert_eq!(send().await, (200, "child answer".into()));
 }
 

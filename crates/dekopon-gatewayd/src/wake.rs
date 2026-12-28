@@ -392,7 +392,7 @@ impl Anchor {
             asked_in,
         );
         if let MessageId::Subagent { receipt, .. } = &mut message.message_id {
-            *receipt = sent.map(|sent| ReadReceipt::offered(sent, message.receive_span.clone()));
+            *receipt = sent.map(|sent| ReadReceipt::offered(sent, &message.receive_span));
         }
         self.in_its_chat(message, shown)
     }
@@ -459,6 +459,7 @@ impl Anchor {
         }
         InboundMessage {
             control_text: None,
+            request_name: None,
             slack_private_follow: false,
             slack_room_text: None,
             trigger_instructions: None,

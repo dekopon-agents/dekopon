@@ -383,6 +383,7 @@ fn condition(unknown: &BTreeSet<Unknown>) -> String {
             Unknown::Subject => "repository name",
             Unknown::Github => "GitHub event",
             Unknown::Request => "request",
+            Unknown::WatchTarget => "watch target",
         })
         .collect::<Vec<_>>()
         .join("/")

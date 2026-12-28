@@ -1981,6 +1981,7 @@ async fn files_follow_the_streamed_answer_and_a_question_or_a_quiet_ending_remov
             snippet: None,
             diff_url: None,
         },
+        request_name: None,
         request: asking.text,
         agent: "reviewer".parse().unwrap(),
         received: std::time::Instant::now(),
