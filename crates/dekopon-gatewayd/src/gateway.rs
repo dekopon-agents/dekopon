@@ -1346,16 +1346,19 @@ impl Gateway {
             if let Some(route) = followable.filter(|_| !room_stop) {
                 for_chat = self.stop_follow(sessions, route, &message, cause);
             }
-            if missed || withdrew {
+            if missed || (withdrew && !main_box) {
                 self.say(sessions, &request.transport, Vec::new(), edits);
                 message.tracking.taken();
                 return;
-            }
-            if main_box {
+            } else if main_box {
                 if let Some((summary, quiet)) = stopped.by_thread() {
                     let mut lines = vec![(message, OutsideReply::Literal(summary))];
                     lines.extend(quiet.into_iter().map(|m| stop::line(&generation.routes, m)));
                     self.say(sessions, &request.transport, lines, edits);
+                    return;
+                }
+                if withdrew {
+                    message.tracking.taken();
                     return;
                 }
             } else {
