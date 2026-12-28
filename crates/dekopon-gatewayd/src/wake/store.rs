@@ -1448,12 +1448,14 @@ impl WakeStore {
                 let SubscriptionRequest {
                     links,
                     conclusions,
+                    branches,
                     note,
                     ..
                 } = request;
                 if let Some(wake) = wakes.iter_mut().find(|wake| Some(wake.id) == found) {
                     if let WakeKind::Subscription(subscription) = &mut wake.kind {
                         subscription.conclusions = conclusions;
+                        subscription.branches = branches;
                     }
                     let previous_note = std::mem::replace(&mut wake.note, note);
                     wake.next_at = now + expiry;
@@ -1477,7 +1479,7 @@ impl WakeStore {
                     note,
                     next_at: now + expiry,
                     retry_at: None,
-                    kind: WakeKind::Subscription(Subscription::new(links, conclusions)),
+                    kind: WakeKind::Subscription(Subscription::new(links, conclusions, branches)),
                     run_as,
                     pending: None,
                 };

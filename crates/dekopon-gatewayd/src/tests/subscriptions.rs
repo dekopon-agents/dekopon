@@ -47,6 +47,7 @@ pub(super) fn request(
     dekopon_agent::wake::SubscriptionRequest {
         links: vec![dekopon_core::github::GithubLink::Pull(target)],
         conclusions: vec![],
+        branches: vec![],
         note,
         consent: dekopon_agent::wake::WatchConsent::Requested,
     }
@@ -71,6 +72,7 @@ pub(super) fn follow(store: &WakeStore, anchor: Anchor, now: SystemTime) -> Subs
 pub(super) fn report(news: News) -> PullRequestReport {
     let PullRequestRef { repository, number } = subscription_target("acme/widget", 17);
     PullRequestReport {
+        local: None,
         repository,
         numbers: vec![number],
         news,
@@ -987,6 +989,35 @@ async fn a_repository_whose_runs_no_route_lists_is_refused_with_the_timed_form()
 }
 
 #[tokio::test]
+async fn workflow_and_branch_links_need_workflow_run_before_consent() {
+    let directory = temporary();
+    let message = wakes::slack_message("follow");
+    let wakes = session_wakes(
+        directory.path(),
+        &message,
+        json!(["pull_request"]),
+        json!(["acme.widget"]),
+    )
+    .await
+    .with_speaker(&message, None);
+    for page in ["actions/workflows/ci.yml", "tree/main", "commits/main"] {
+        let mut watch = request(subscription_target("acme/widget", 17), "note".into());
+        watch.links = vec![
+            format!("https://github.com/acme/widget/{page}")
+                .parse()
+                .unwrap(),
+        ];
+        watch.consent = dekopon_agent::wake::WatchConsent::Suggested;
+        let expected = WakeRefusal::NotSent {
+            link: watch.links[0].clone(),
+            kind: "workflow runs",
+            owner: "acme".into(),
+        };
+        assert_eq!(wakes.subscribe(watch).unwrap_err(), expected);
+    }
+}
+
+#[tokio::test]
 async fn a_whatsapp_follow_ends_while_its_last_turn_can_still_be_sent() {
     let mut message = wakes::slack_message("follow");
     message.transport_kind = dekopon_broker_protocol::ChatTransportKind::Whatsapp;
@@ -1040,6 +1071,7 @@ pub(super) fn subscription_wake() -> InboundMessage {
         origin: crate::wake::WakeOrigin::Subscription(
             crate::pr_subscription::Subscription::new(
                 request(subscription_target("acme/widget", 17), String::new()).links,
+                Vec::new(),
                 Vec::new(),
             )
             .all(),
