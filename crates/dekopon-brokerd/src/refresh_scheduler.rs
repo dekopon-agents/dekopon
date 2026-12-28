@@ -1,8 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    future::Future,
+    future::{Future, poll_fn},
     path::PathBuf,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -44,9 +45,22 @@ where
     F: Future<Output = Result<(), BrokerdError>>,
     C: Fn() -> secrets::ScheduledCatalog,
 {
-    tokio::pin!(server);
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    serve_with_ticks(server, catalog, deadline, now_seconds, |cx| {
+        interval.poll_tick(cx).map(drop)
+    })
+    .await
+}
+
+pub(crate) async fn serve_with_ticks(
+    server: impl Future<Output = Result<(), BrokerdError>>,
+    catalog: impl Fn() -> secrets::ScheduledCatalog,
+    deadline: ShutdownDeadline,
+    now_seconds: Arc<dyn Fn() -> u64 + Send + Sync>,
+    mut poll_tick: impl FnMut(&mut Context<'_>) -> Poll<()>,
+) -> Result<(), BrokerdError> {
+    tokio::pin!(server);
     let mut retry = BTreeMap::<PathBuf, (u64, Retry)>::new();
     let mut unreadable = BTreeSet::<PathBuf>::new();
     let mut attempts = JoinSet::<Result<(), SourceError>>::new();
@@ -55,7 +69,7 @@ where
         tokio::select! {
             biased;
             result = &mut server => return result,
-            _ = interval.tick() => {}
+            _ = poll_fn(&mut poll_tick) => {}
         }
         let current = catalog();
         let new_generation = generation
@@ -109,6 +123,9 @@ where
             };
             if !due {
                 continue;
+            }
+            if !current.same_generation(&catalog()) {
+                break;
             }
             attempts.spawn(
                 current

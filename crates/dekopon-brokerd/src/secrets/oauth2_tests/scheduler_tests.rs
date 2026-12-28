@@ -1,4 +1,4 @@
-use std::{sync::atomic::AtomicU64, time::Duration};
+use std::{cell::Cell, sync::atomic::AtomicU64, task::Poll, time::Duration};
 
 use super::*;
 use crate::{ShutdownDeadline, refresh_scheduler, secrets::ScheduledCatalog};
@@ -343,63 +343,81 @@ async fn refresh_saved(path: &Path, at: u64) {
     }
 }
 
-fn scheduled_seed(path: &Path, seed: &Path, api: &TokenApi) -> ScheduledCatalog {
+fn scheduled_seed_entry(path: &Path, seed: &Path, api: &TokenApi) -> MapResolver {
     let mut entry = resolver(path, &api.endpoint, &["one"]);
     let mut source = source_value(path, &api.endpoint);
     source["refresh"] = json!("scheduled");
     source["seedPath"] = json!(seed);
     entry.entries.get_mut(&drn("one")).unwrap().source = serde_json::from_value(source).unwrap();
+    entry
+}
+
+fn scheduled_seed(path: &Path, seed: &Path, api: &TokenApi) -> ScheduledCatalog {
     ScheduledCatalog {
-        resolver: Some(Arc::new(entry)),
+        resolver: Some(Arc::new(scheduled_seed_entry(path, seed, api))),
     }
 }
 
-async fn run_ticks(api: &TokenApi, ticks: &[(u64, &ScheduledCatalog, usize)], failures: &[&str]) {
+async fn drive_ticks(
+    times: impl Iterator<Item = u64>,
+    catalog: impl Fn(usize) -> ScheduledCatalog,
+    after_tick: impl Fn(usize),
+) -> CaptureLayer {
     let capture = CaptureLayer::new();
-    let next = std::cell::Cell::new(0);
+    let mut ticks = times.enumerate();
+    let current = Cell::new(None);
     let now = Arc::new(AtomicU64::new(0));
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let scheduler = refresh_scheduler::serve_with_clock(
+    let scheduler = refresh_scheduler::serve_with_ticks(
         async {
             stopped.await.expect("stop");
             Ok(())
         },
-        || {
-            let index = next.get();
-            next.set(index + 1);
-            let Some(&(time, catalog, _)) = ticks.get(index) else {
-                return ScheduledCatalog::default();
-            };
-            now.store(time, Ordering::SeqCst);
-            catalog.clone()
-        },
+        || catalog(current.get().expect("active tick")),
         ShutdownDeadline::default(),
         Arc::new({
             let now = Arc::clone(&now);
             move || now.load(Ordering::SeqCst)
         }),
+        |_| {
+            if let Some(index) = current.take() {
+                after_tick(index);
+            }
+            let Some((index, time)) = ticks.next() else {
+                return Poll::Pending;
+            };
+            current.set(Some(index));
+            now.store(time, Ordering::SeqCst);
+            Poll::Ready(())
+        },
     )
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()));
     tokio::pin!(scheduler);
     let bound = std::time::Instant::now() + Duration::from_secs(20);
-    for index in 0..=ticks.len() {
-        // The next catalog lookup proves the previous tick finished, even when it sent nothing.
-        while next.get() == index {
-            assert!(
-                std::time::Instant::now() < bound,
-                "waiting for tick {index}"
-            );
-            tokio::task::yield_now().await;
-            assert!(futures_util::poll!(&mut scheduler).is_pending());
-        }
-        if index > 0 {
-            let (time, _, expected) = ticks[index - 1];
-            assert_eq!(api.requests().len(), expected, "after tick at {time}");
-        }
-        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+    loop {
+        assert!(futures_util::poll!(&mut scheduler).is_pending());
+        let Some(index) = current.get() else { break };
+        assert!(
+            std::time::Instant::now() < bound,
+            "waiting for tick {index}"
+        );
+        tokio::task::yield_now().await;
     }
     stop.send(()).expect("stop receiver");
     scheduler.await.unwrap();
+    capture
+}
+
+async fn run_ticks(api: &TokenApi, ticks: &[(u64, &ScheduledCatalog, usize)], failures: &[&str]) {
+    let capture = drive_ticks(
+        ticks.iter().map(|tick| tick.0),
+        |index| ticks[index].1.clone(),
+        |index| {
+            let (time, _, expected) = ticks[index];
+            assert_eq!(api.requests().len(), expected, "after tick at {time}");
+        },
+    )
+    .await;
     assert!(
         !capture
             .records()
