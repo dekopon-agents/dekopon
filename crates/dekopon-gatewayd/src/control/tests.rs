@@ -2540,6 +2540,7 @@ async fn pickup_after_a_token_refusal_keeps_stdin_and_every_direction() {
         .await;
     assert_eq!(status, 502);
     let id = helper_failure(&line).0;
+    fixture.drain().await;
     let held = fixture
         .metering()
         .admit_past_limit(
@@ -2582,6 +2583,7 @@ async fn pickup_after_a_token_refusal_keeps_stdin_and_every_direction() {
         "{refusal}"
     );
     assert_eq!(fixture.script.calls(), 1);
+    fixture.drain().await;
     held.settle(Outcome::NotSent);
     assert_eq!(
         listener
@@ -2590,6 +2592,7 @@ async fn pickup_after_a_token_refusal_keeps_stdin_and_every_direction() {
             .0,
         502
     );
+    fixture.drain().await;
     provider.force_flush().unwrap();
     let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));
     let sends = messages.sends();
