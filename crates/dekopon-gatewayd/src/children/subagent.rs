@@ -107,7 +107,7 @@ impl Subagent {
                         details: SubagentDetails {
                             id: id.to_string(),
                             model: model.to_owned(),
-                            task: task.chars().take(40).collect(),
+                            task: task.trim_start().chars().take(40).collect(),
                             remaining: None,
                             unread: 0,
                             unavailable: None,
