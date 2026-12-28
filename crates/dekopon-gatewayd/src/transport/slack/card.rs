@@ -160,8 +160,13 @@ impl Steps {
             }
             ProgressEvent::Note { text, .. } => self.note(text),
             // A failure can still reach the person as an answer, which must not finish the card.
-            ProgressEvent::Failed { .. } => {
-                self.failed = true;
+            ProgressEvent::Failed { .. }
+            | ProgressEvent::Cancelled { .. }
+            | ProgressEvent::Finished { .. } => {
+                if let Some(checklist) = &mut self.checklist {
+                    checklist.plan.observe_end(event);
+                }
+                self.failed |= matches!(event, ProgressEvent::Failed { .. });
                 false
             }
             ProgressEvent::Started { .. }
@@ -173,9 +178,7 @@ impl Steps {
             | ProgressEvent::Answered { .. }
             | ProgressEvent::ToolFinished { .. }
             | ProgressEvent::Attachment { .. }
-            | ProgressEvent::KeepAlive { .. }
-            | ProgressEvent::Cancelled { .. }
-            | ProgressEvent::Finished { .. } => false,
+            | ProgressEvent::KeepAlive { .. } => false,
         }
     }
 
@@ -202,6 +205,12 @@ impl Steps {
             step.item = item;
         }
         advanced
+    }
+
+    pub(crate) fn end_item(&mut self) {
+        if let Some(checklist) = &mut self.checklist {
+            checklist.plan.end_item();
+        }
     }
 
     pub(crate) fn unmoved(&self, note: &ProgressNote) -> Option<String> {
@@ -275,7 +284,7 @@ impl Steps {
                     plan.tasks()
                         .enumerate()
                         .map(|(item, (title, status))| Task {
-                            title: title.to_owned(),
+                            title,
                             status,
                             listed: listed(on_card, item, phase),
                         })
@@ -420,7 +429,7 @@ impl Card {
     }
 }
 
-fn clock(elapsed: Duration) -> String {
+pub(super) fn clock(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
         (0, 0, seconds) => format!("{seconds}s"),
