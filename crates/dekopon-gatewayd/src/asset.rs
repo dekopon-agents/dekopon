@@ -2142,8 +2142,10 @@ impl Waiter {
             started.max(self.joined)
         });
         allowance.place = allowance.place.saturating_sub(started - self.joined);
-        let completion =
-            tokio::time::timeout_at(started + allowance.download, self.completion()).await;
+        let completion = tokio::time::timeout_at(started + allowance.download, self.completion());
+        #[cfg(test)]
+        let completion = resolve_tests::observe_download(completion);
+        let completion = completion.await;
         allowance.download = allowance.download.saturating_sub(started.elapsed());
         completion.map_err(|_elapsed| AssetFailure::TimedOut)?
     }
