@@ -1,6 +1,8 @@
 name: Release
 
 on:
+  schedule:
+    - cron: "17 6 * * *"
   push:
     tags:
       - "v*.*.*"
@@ -34,6 +36,8 @@ jobs:
   validate:
     name: validate release
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.daily.outputs.tag || inputs.tag }}
     steps:
       # A manual recovery can target a release older than these helper files. Stage the automation
       # from the workflow revision before replacing the worktree with the immutable release tag.
@@ -42,7 +46,17 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
+      - name: Select the latest release missing crates
+        if: github.event_name == 'schedule'
+        id: daily
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(python3 -B .github/scripts/daily_crates.py)
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Stage release automation
+        if: env.RELEASE_TAG != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -55,13 +69,16 @@ jobs:
             .github/scripts/verify-release-metadata.py \
             "$automation/"
       - name: Check out release tag
+        if: env.RELEASE_TAG != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - name: Install Rust
+        if: env.RELEASE_TAG != ''
         run: rustup toolchain install
       - name: Verify release metadata
+        if: env.RELEASE_TAG != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -563,13 +580,13 @@ jobs:
             -f event_type=core-release -f "client_payload[tag]=$TAG"
           echo "Dispatched the website re-pin to \`$TAG\`." >> "$GITHUB_STEP_SUMMARY"
 
-  # Publishing to crates.io is paused: a release tag publishes everything else. workflow_dispatch
-  # with publish_to_crates publishes an existing tag and skips versions crates.io already holds.
   verify-crates:
     name: verify crates.io packages
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_to_crates }}
+    if: needs.validate.outputs.tag != '' && (github.event_name == 'schedule' || inputs.publish_to_crates)
     needs: validate
     runs-on: ubuntu-24.04
+    env: &crate-tag
+      RELEASE_TAG: ${{ needs.validate.outputs.tag }}
     outputs:
       digests: ${{ steps.package.outputs.digests }}
     steps:
@@ -586,7 +603,7 @@ jobs:
         name: Check out release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - &select-crates
         name: Select release crates
@@ -622,7 +639,8 @@ jobs:
 
   crates-io:
     name: publish crates.io packages
-    needs: verify-crates
+    needs: [validate, verify-crates]
+    env: *crate-tag
     runs-on: ubuntu-24.04
     environment: crates-io
     permissions:

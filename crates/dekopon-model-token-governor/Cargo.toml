@@ -2,6 +2,7 @@
 name = "dekopon-model-token-governor"
 description = "Token budgets and per-call metering for Dekopon model traffic"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

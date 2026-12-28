@@ -2,6 +2,7 @@
 name = "dekopon-model-auth"
 description = "ChatGPT and Claude subscription logins for Dekopon, refreshed in place"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

@@ -1,9 +1,15 @@
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import textwrap
 import unittest
+from io import BytesIO
+from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+
+from daily_crates import PLAN, daily_tag
 
 
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows/release.yml"
@@ -39,6 +45,66 @@ cargo() {
 }
 sleep() { echo "sleep $*" >> calls; }
 """
+
+
+class DailyCratesTests(unittest.TestCase):
+    def setUp(self):
+        self.plan = PLAN.read_text()
+        self.releases = [
+            dict(tagName="v1.2.2", isDraft=False, publishedAt="2026-01-01T10:00:00Z"),
+            dict(tagName="v1.2.4", isDraft=True, publishedAt=None),
+            dict(tagName="dekopon-chart-1.2.3", isDraft=False, publishedAt="2026-01-03T10:00:00Z"),
+            dict(tagName="v1.2.3", isDraft=False, publishedAt="2026-01-02T10:00:00Z"),
+        ]
+        self.checked = []
+
+    def select(self, missing=(), error=None):
+        def registry(request, timeout):
+            if error:
+                raise error
+            crate = request.full_url.split("/")[-1]
+            self.assertEqual(request.full_url, f"https://index.crates.io/de/ko/{crate}")
+            self.checked.append(crate)
+            index = b'{"vers":"1.2.0"}\n'
+            if crate not in missing:
+                index += b'{"vers":"1.2.3"}\n'
+            return BytesIO(index)
+
+        with (
+            patch("daily_crates.gh", side_effect=[json.dumps(self.releases), self.plan]) as gh,
+            patch("daily_crates.urlopen", registry),
+        ):
+            tag = daily_tag()
+            self.assertTrue(gh.call_args.args[-1].endswith("release-crates.txt?ref=v1.2.3"))
+            return tag
+
+    def test_only_newest_published_core_release_is_considered_across_gaps(self):
+        self.assertEqual(self.select(missing=self.plan.splitlines()), "v1.2.3")
+
+    def test_without_a_published_core_release_there_is_nothing_to_check(self):
+        with patch("daily_crates.gh", return_value=json.dumps(self.releases[1:3])):
+            self.assertEqual(daily_tag(), "")
+
+    def test_complete_plan_skips_even_when_older_releases_are_missing(self):
+        self.assertEqual(self.select(), "")
+        names = [name for name in self.plan.splitlines() if name.startswith("dekopon-")]
+        self.assertCountEqual(self.checked, names)
+
+    def test_published_sdk_does_not_hide_a_missing_broker(self):
+        self.assertEqual(self.select(missing=["dekopon-broker"]), "v1.2.3")
+
+    def test_pre_change_plan_is_skipped_before_contacting_the_registry(self):
+        self.plan += "dekopon-agent\n"
+        self.assertEqual(self.select(), "")
+        self.assertEqual(self.checked, [])
+
+    def test_registry_failures_are_not_missing_versions(self):
+        unavailable = HTTPError("https://index.crates.io", 503, "unavailable", {}, BytesIO())
+        self.addCleanup(unavailable.close)
+        for error in [URLError("unreachable"), unavailable]:
+            with self.subTest(error=error), self.assertRaises(type(error)) as raised:
+                self.select(error=error)
+            self.assertIs(raised.exception, error)
 
 
 class PublishCratesTests(unittest.TestCase):
