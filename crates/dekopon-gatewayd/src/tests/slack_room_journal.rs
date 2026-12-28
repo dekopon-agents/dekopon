@@ -5207,7 +5207,7 @@ fn edit_call(base: Option<u64>) -> AssistantTurn {
     })
 }
 
-fn said(user: &str, id: &str, root: &str, text: &str) -> InboundMessage {
+pub(super) fn said(user: &str, id: &str, root: &str, text: &str) -> InboundMessage {
     let mut inbound = room_message(user, id, root, text);
     inbound.assets.clear();
     inbound
@@ -6746,13 +6746,13 @@ async fn one_speakers_waiting_group_posts_start_one_turn_as_separate_messages() 
     }
 }
 
-const SHARED_ROOMS: [(ConversationKind, MemoryLevel); 3] = [
+pub(super) const SHARED_ROOMS: [(ConversationKind, MemoryLevel); 3] = [
     (ConversationKind::GroupDirectMessage, MemoryLevel::Channel),
     (ConversationKind::GroupDirectMessage, MemoryLevel::Thread),
     (ConversationKind::Thread, MemoryLevel::Thread),
 ];
 
-fn shared_room<const N: usize>(
+pub(super) fn shared_room<const N: usize>(
     (kind, level): (ConversationKind, MemoryLevel),
     mut posts: [InboundMessage; N],
 ) -> (crate::routes::BoundRoute, [InboundMessage; N]) {
