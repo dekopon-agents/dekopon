@@ -56,6 +56,8 @@ pub(crate) struct Spawn {
     pub(crate) body: Arc<str>,
     pub(crate) id: HelperId,
     task: Arc<str>,
+    #[serde(default)]
+    run: u64,
     pub(super) effort: Option<Effort>,
     pub(super) cache_key: String,
 }
@@ -82,6 +84,48 @@ pub(super) struct Launch<'a> {
     pub(super) caller: Caller,
     pub(super) may_ask: MayAsk,
     pub(super) model: dekopon_model::model::ModelKey,
+    pub(super) tally: &'a Arc<crate::progress::Tally>,
+    pub(super) default_effort: Option<Effort>,
+}
+
+impl Launch<'_> {
+    fn attach(
+        &self,
+        parent: &ParentCall,
+        child: &Arc<Subagent>,
+        spawn: &Spawn,
+        leg: &BrokerLeg,
+        one_shot: Option<dekopon_process::SubagentTurn>,
+    ) -> AnswerBy {
+        {
+            let mut note = child.note.lock();
+            note.run = spawn.run;
+            note.one_shot = one_shot;
+        }
+        let started = child.started.get_or_init(|| {
+            super::report::Started::new(
+                Arc::clone(self.tally),
+                spawn.effort.or(self.default_effort),
+                leg,
+            )
+        });
+        started.trace(&tracing::Span::current(), child.id);
+        let answers = self
+            .jobs
+            .attach(self.caller, &parent.origin.turn, child, &self.may_ask);
+        parent
+            .origin
+            .notes
+            .lock()
+            .runs
+            .record(Arc::clone(&child.note));
+        if parent.origin.parent.is_none()
+            && let Some(job) = &parent.tree.job_artifacts
+        {
+            job.record_subagent(Arc::clone(&child.note));
+        }
+        answers
+    }
 }
 
 pub(super) struct Attempt {
@@ -333,6 +377,16 @@ impl Assignment {
 }
 
 impl Histories {
+    #[cfg(test)]
+    pub(crate) fn only_live_child(&self) -> Arc<Subagent> {
+        let records = self.records.lock();
+        assert_eq!(records.len(), 1);
+        match &records.values().next().unwrap().phase {
+            Phase::Live { child, .. } => child.upgrade().unwrap(),
+            Phase::Ended(_) | Phase::Lost { .. } => panic!("expected a running subagent"),
+        }
+    }
+
     pub(super) fn for_turn(&self, memory: crate::config::MemoryPolicy) -> Option<Self> {
         (self.store.is_some() && memory.window().is_some()).then(|| self.clone())
     }
@@ -487,17 +541,21 @@ impl Histories {
         }
     }
 
-    pub(crate) fn restart_note(&self, id: HelperId) -> String {
+    pub(crate) fn restart_state(&self, id: HelperId) -> Option<&'static str> {
         let records = self.records.lock();
-        let Some(record) = records.get(&id).filter(|record| match record.phase {
+        let record = records.get(&id).filter(|record| match record.phase {
             Phase::Live { .. } | Phase::Ended(_) => true,
             Phase::Lost { .. } => false,
-        }) else {
-            return format!("{id} has no saved history. Check what ran before starting again.");
-        };
-        let state = match record.identity.state {
+        })?;
+        Some(match record.identity.state {
             AtRestart::Running | AtRestart::Cancelled(_) => "stopped when the gateway restarted",
             AtRestart::Ended(_) => "ended",
+        })
+    }
+
+    pub(crate) fn restart_note(&self, id: HelperId) -> String {
+        let Some(state) = self.restart_state(id) else {
+            return format!("{id} has no saved history. Check what ran before starting again.");
         };
         format!("{id} {state}. Continue with dekopon agent message {id} \"...\".")
     }
@@ -681,7 +739,7 @@ impl Histories {
                 if records.contains_key(&id) {
                     return Err(ChildRefusal::Unavailable);
                 }
-                let note = child.note.lock();
+                let note = &child.note.lock().details;
                 let spawn = Arc::new(Spawn {
                     model: note.model.clone(),
                     configuration: fingerprint(
@@ -695,6 +753,7 @@ impl Histories {
                     .map_err(failed)?,
                     id,
                     task: Arc::clone(&child.task),
+                    run: 0,
                     body: body.into(),
                     effort: task.effort,
                     cache_key: crate::cache_key::for_subagent().map_err(failed)?,
@@ -743,7 +802,10 @@ impl Histories {
                     receipt.accept();
                 }
                 (
-                    Arc::new((*spawn).clone()),
+                    Arc::new(Spawn {
+                        run: spawn.run + 1,
+                        ..(*spawn).clone()
+                    }),
                     record.charge,
                     Opening::Resume {
                         direction,
@@ -753,10 +815,13 @@ impl Histories {
                 )
             }
         };
-        let answers =
-            launch
-                .jobs
-                .attach(launch.caller, &parent.origin.turn, child, &launch.may_ask);
+        let turn = parent.origin.route.memory.window().is_none().then(|| {
+            let turn = &parent.origin.turn;
+            turn.records.get_or_init(|| Arc::clone(&self.records));
+            Arc::downgrade(turn)
+        });
+        let one_shot = turn.as_ref().map(|_| parent.origin.notes.lock().turn);
+        let answers = launch.attach(parent, child, &spawn, leg, one_shot);
         records.insert(
             id,
             Record {
@@ -772,11 +837,7 @@ impl Histories {
                     parent: parent.origin.parent,
                     spawn: Arc::clone(&spawn),
                 },
-                turn: parent.origin.route.memory.window().is_none().then(|| {
-                    let turn = &parent.origin.turn;
-                    turn.records.get_or_init(|| Arc::clone(&self.records));
-                    Arc::downgrade(turn)
-                }),
+                turn,
                 phase: Phase::Live {
                     child: Arc::downgrade(child),
                     job: parent.origin.caller.job(),
@@ -784,15 +845,6 @@ impl Histories {
                 charge,
             },
         );
-        parent
-            .origin
-            .notes
-            .lock()
-            .runs
-            .record(Arc::clone(&child.note));
-        if let Some(job) = &parent.tree.job_artifacts {
-            job.record_subagent(Arc::clone(&child.note));
-        }
         let attempt = opening.attempt(spawn, answers);
         if child.durable.is_some() {
             match &attempt.checkpoint {
@@ -893,16 +945,23 @@ impl Histories {
             }
             Ok(saved)
         })()
-        .inspect_err(|error: &Unavailable| {
+        .inspect_err(|_: &Unavailable| {
             if child.durable.is_some() {
                 self.erase(id);
             }
-            child.note.lock().unavailable = Some(error.to_string());
         });
         Pending { id, child, saved }
     }
 
     pub(super) fn publish(&self, pending: Pending) -> Result<HelperId, Unavailable> {
+        let note = Arc::clone(&pending.child.note);
+        self.save(pending).inspect_err(|error| {
+            note.lock().details.unavailable = Some(error.to_string());
+            dekopon_core::warn_event!(event: "helper_history_unavailable", class: "history", error: error);
+        })
+    }
+
+    fn save(&self, pending: Pending) -> Result<HelperId, Unavailable> {
         let Pending { id, child, saved } = pending;
         let mut records = self.records.lock();
         let record = records.get_mut(&id).ok_or(Unavailable::Incomplete)?;
@@ -1065,8 +1124,8 @@ mod tests {
         }
         let histories = &fixture.live.histories;
         let runs = parent.origin.notes.lock().runs.snapshot();
-        let first = HelperId(runs[0].id[1..].parse().unwrap());
-        let last = HelperId(runs[1].id[1..].parse().unwrap());
+        let first = HelperId(runs[0].details.id[1..].parse().unwrap());
+        let last = HelperId(runs[1].details.id[1..].parse().unwrap());
         assert!(histories.lookup(first, &parent).is_some());
         assert!(Histories::default().lookup(first, &parent).is_none());
         {

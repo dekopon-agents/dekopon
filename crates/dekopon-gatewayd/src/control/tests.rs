@@ -1088,6 +1088,10 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
         response("task too long"),
     ]);
     let fixture = crate::children::tests::Fixture::with_vendor(&vendor.url()).await;
+    fixture
+        .broker
+        .messaging
+        .store(true, std::sync::atomic::Ordering::Release);
     fixture.broker.logs.store(true, Ordering::Release);
     let capture = CaptureLayer::new();
     let _subscriber = tracing_subscriber::registry()
@@ -1131,6 +1135,22 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
         helper_failure(&line).1,
         "model request failed: HTTP 400: task too long"
     );
+    let runs = fixture.call(&parent).origin.notes.lock().runs.snapshot();
+    let line = runs[1].to_string();
+    let id = &runs[1].details.id;
+    assert_eq!(line.lines().count(), 1);
+    assert!(
+        line.starts_with(&format!("[{id} failed: unsupported level €")),
+        "{line}"
+    );
+    assert!(line.contains("… · local-qwen max · "), "{line}");
+    assert!(
+        line.ends_with(&format!(
+            r#"tokens unknown · dekopon agent message {id} "..." goes on from here]"#
+        )),
+        "{line}"
+    );
+    assert!(runs[2].to_string().contains(" · local-qwen medium · "));
     let expected = ["none", "max", "medium"];
     for level in expected {
         let request = vendor.request_text();
@@ -2862,16 +2882,16 @@ async fn stopped_pickup(after: AfterStop) {
     drop(parent);
     fixture.drain().await;
     let runs = notes.lock().runs.snapshot();
-    assert_eq!(runs.len(), 2);
+    assert_eq!(runs.len(), 3);
     let stopped = runs
         .iter()
-        .find(|run| run.id == helper_failure(&first).0)
+        .rfind(|run| run.details.id == helper_failure(&first).0)
         .unwrap();
-    assert_eq!(stopped.unread, 1);
+    assert_eq!(stopped.details.unread, 1);
     assert!(stopped.to_string().contains("1 message unread"));
     let tree = fixture.tree(Duration::from_secs(60));
     let later = fixture.register(&local_claim("writer"), &tree);
-    let read = json!({"view":"logs","id":stopped.id});
+    let read = json!({"view":"logs","id":stopped.details.id});
     let (status, log) = listener.read(&later.scope, read.clone()).await;
     assert_eq!(status, 200, "{log}");
     assert!(
@@ -2888,7 +2908,7 @@ async fn stopped_pickup(after: AfterStop) {
         assert!(matching.next().is_none());
         reader.span_context.clone()
     };
-    let original = run(&pending, "cancelled");
+    let original = run(&pending, "stopped");
     let sends = pending.sends();
     let send = sends
         .iter()
@@ -2896,7 +2916,7 @@ async fn stopped_pickup(after: AfterStop) {
         .unwrap();
     assert_eq!(
         attribute(send, "agent.message.to").as_deref(),
-        Some(stopped.id.as_str())
+        Some(stopped.details.id.as_str())
     );
     assert_eq!(
         attribute(send, "agent.message.receivers").as_deref(),
@@ -2909,7 +2929,7 @@ async fn stopped_pickup(after: AfterStop) {
         AfterStop::Forget => ("unread", original),
         AfterStop::Resume => {
             let response = listener
-                .traced_message(&later.scope, &stopped.id, "correction")
+                .traced_message(&later.scope, &stopped.details.id, "correction")
                 .await;
             assert_eq!(response, (200, "child answer".into()));
             fixture.drain().await;
@@ -2925,7 +2945,7 @@ async fn stopped_pickup(after: AfterStop) {
             assert_eq!(prompts[3].matches("correction").count(), 1);
             assert!(prompts[3].find(DETAIL).unwrap() < prompts[3].find("correction").unwrap());
             let resumed = snapshot();
-            let reader = run(&resumed, "answer");
+            let reader = run(&resumed, "completed");
             assert_eq!(resumed.receipts(send).len(), 1);
             ("read", reader)
         }

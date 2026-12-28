@@ -244,7 +244,8 @@ impl TurnCalls {
 
     pub(crate) fn freeze_for_job(&mut self, id: JobId) {
         self.caller = Caller::Job(id);
-        self.notes = Arc::new(Mutex::new("job.notes", Default::default()));
+        let notes = self.notes.lock().for_job();
+        self.notes = Arc::new(Mutex::new("job.notes", notes));
         if let Running::Turn(current) = &self.running {
             let model = Arc::clone(&current.borrow());
             self.running = Running::Selected(model);

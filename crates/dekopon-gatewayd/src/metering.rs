@@ -462,6 +462,9 @@ impl ChatModel for ChatProviderGovernor {
                 call: &self.call,
                 estimate,
                 admitted: &|| {
+                    if let Some(Reports::Helping { tally, .. }) = &self.reports {
+                        tally.admitted();
+                    }
                     if let Some(Reports::Answering {
                         news: Some(news), ..
                     }) = &self.reports
