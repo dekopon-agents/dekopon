@@ -44,8 +44,19 @@ impl ProviderCredentials {
 #[serde(default, deny_unknown_fields)]
 struct Roles {
     default: BTreeSet<SecretDrn>,
-    pick: BTreeSet<SecretDrn>,
+    pick: BTreeSet<Pick>,
     egress: BTreeSet<SecretDrn>,
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct Pick(SecretDrn);
+
+impl<'de> Deserialize<'de> for Pick {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        SecretDrn::parse_entry(String::deserialize(input)?)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl<'de> Deserialize<'de> for ProviderCredentials {
@@ -64,7 +75,7 @@ impl<'de> Deserialize<'de> for ProviderCredentials {
             ) -> Result<Self::Value, A::Error> {
                 let mut credentials = ProviderCredentials::default();
                 credentials.default.extend(list.next_element()?);
-                while let Some(secret) = list.next_element()? {
+                while let Some(Pick(secret)) = list.next_element()? {
                     credentials.pick.insert(secret);
                 }
                 Ok(credentials)
@@ -81,7 +92,7 @@ impl<'de> Deserialize<'de> for ProviderCredentials {
                 } = Roles::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
                 Ok(ProviderCredentials {
                     default,
-                    pick,
+                    pick: pick.into_iter().map(|Pick(secret)| secret).collect(),
                     egress,
                 })
             }

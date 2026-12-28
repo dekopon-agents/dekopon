@@ -643,14 +643,19 @@ pub trait SecretResolver: Send + Sync + fmt::Debug {
     }
 
     // Every slot of a command passes this before any of them is signed.
-    fn check_vm_site(&self, _secret: &SecretDrn, _site: Option<&str>) -> Result<(), VmLoginError> {
+    fn check_vm_site(
+        &self,
+        _entry: &SecretDrn,
+        _slot: &dekopon_core::VmPrecondition,
+    ) -> Result<(), VmLoginError> {
         Err(VmLoginError::Unavailable)
     }
 
     async fn vm_login(
         &self,
-        _secret: &SecretDrn,
-        _site: Option<&str>,
+        _entry: &SecretDrn,
+        _slot: &dekopon_core::VmPrecondition,
+        _context: &AuthenticatedContext,
     ) -> Result<IssuedToken, VmLoginError> {
         Err(VmLoginError::Unavailable)
     }
@@ -872,6 +877,19 @@ impl SecretCatalog {
             }
         }
         Ok(())
+    }
+
+    fn vm_binding(
+        &self,
+        capability: &CapabilityId,
+        requested: &SecretDrn,
+    ) -> Option<&SecretUseBinding> {
+        let entry = if self.drns().any(|name| name == requested) {
+            requested
+        } else {
+            self.drns().find(|name| name.role(requested).is_some())?
+        };
+        self.binding_for_sink(capability, entry, SecretSinkKind::VmPrecondition)
     }
 
     fn binding_for_sink(
@@ -1769,7 +1787,7 @@ impl Broker {
         let mut denied = None;
         let mut denial = None;
         let mut closed = BTreeSet::new();
-        let mut check = |selected: Option<&credentials::SelectedSecret<'_>>| {
+        let mut check = |secret: &SecretDrn, selected: Option<&credentials::SelectedSecret<'_>>| {
             let Some(selected) = selected else {
                 return LoginAccess::Refused;
             };
@@ -1778,7 +1796,7 @@ impl Broker {
                 context,
                 capability,
                 &decision.set,
-                (&binding.secret, binding.sink),
+                (secret, binding.sink),
                 selected.selection,
             );
             decision.errors_present |= evaluated.errors_present;
@@ -1791,33 +1809,30 @@ impl Broker {
             }
             denied = Some(evaluated.github_denial);
             PolicyDenial::merge(&mut denial, evaluated.denial);
-            closed.insert(binding.secret.clone());
-            LoginAccess::Refused
+            closed.insert(secret.clone());
+            if binding.secret.family_prefix().is_some() {
+                LoginAccess::RoleRefused
+            } else {
+                LoginAccess::Refused
+            }
         };
-        let access = check(selected.as_ref());
+        let access = check(&secret_use.secret, selected.as_ref());
         let refused = match (access, naming) {
             (LoginAccess::Open, _) => None,
-            (LoginAccess::Refused, LoginNaming::Named) => {
+            (LoginAccess::Refused | LoginAccess::RoleRefused, LoginNaming::Named) => {
                 Some(self.unusable_login(context, capability, secret_use))
             }
-            (LoginAccess::Refused, LoginNaming::Unnamed) => {
+            (LoginAccess::Refused | LoginAccess::RoleRefused, LoginNaming::Unnamed) => {
                 Some(dekopon_broker_host::LOGIN_CLOSED.to_owned())
             }
         };
         let detail = if let SecretUseForm::VmPreconditions { preconditions } = &secret_use.form {
             vm_preconditions::Failures::check(refused, preconditions, |login| {
-                let binding = self.secrets.binding_for_sink(
-                    capability,
-                    &login.secret,
-                    SecretSinkKind::VmPrecondition,
-                );
-                check(
-                    binding
-                        .and_then(|binding| {
-                            self.select_binding(context.actor(), capability, binding)
-                        })
-                        .as_ref(),
-                )
+                let selected = self
+                    .secrets
+                    .vm_binding(capability, &login.secret)
+                    .and_then(|binding| self.select_binding(context.actor(), capability, binding));
+                check(&login.secret, selected.as_ref())
             })
             .detail(preconditions)
         } else {
@@ -3322,7 +3337,7 @@ impl Broker {
         let grant = grant.ok_or(CredentialFailure::Binding)?;
         if let SecretUseForm::VmPreconditions { preconditions } = &secret_use.form {
             return self
-                .resolve_preconditions(invocation, capability, grant, preconditions)
+                .resolve_preconditions(context, invocation, capability, grant, preconditions)
                 .await
                 .map(Some);
         }

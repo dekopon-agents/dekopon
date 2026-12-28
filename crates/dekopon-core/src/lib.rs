@@ -329,6 +329,31 @@ identifier!(MemoryName, "memory", "A validated memory name.");
 pub struct SecretDrn(String);
 
 impl SecretDrn {
+    pub fn parse_entry(mut value: String) -> Result<Self, SecretDrnError> {
+        value.make_ascii_lowercase();
+        validate_secret_drn(value.strip_suffix("/*").unwrap_or(&value), value.len())?;
+        Ok(Self(value))
+    }
+
+    #[must_use]
+    pub fn family_prefix(&self) -> Option<&str> {
+        self.0.strip_suffix("/*")
+    }
+
+    #[must_use]
+    pub fn role<'a>(&self, requested: &'a Self) -> Option<&'a str> {
+        requested
+            .as_str()
+            .strip_prefix(self.family_prefix()?)?
+            .strip_prefix('/')
+    }
+
+    pub fn parents(&self) -> impl Iterator<Item = Self> + '_ {
+        self.0
+            .match_indices('/')
+            .map(|(end, _)| Self(self.0[..end].to_owned()))
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -354,7 +379,7 @@ impl TryFrom<String> for SecretDrn {
 
     fn try_from(mut value: String) -> Result<Self, Self::Error> {
         value.make_ascii_lowercase();
-        validate_secret_drn(&value)?;
+        validate_secret_drn(&value, value.len())?;
         Ok(Self(value))
     }
 }
@@ -368,14 +393,14 @@ impl<'de> Deserialize<'de> for SecretDrn {
     }
 }
 
-fn validate_secret_drn(value: &str) -> Result<(), SecretDrnError> {
-    if value.len() > MAX_SECRET_DRN_LENGTH {
+fn validate_secret_drn(concrete: &str, length: usize) -> Result<(), SecretDrnError> {
+    if length > MAX_SECRET_DRN_LENGTH {
         return Err(SecretDrnError::TooLong {
-            length: value.len(),
+            length,
             maximum: MAX_SECRET_DRN_LENGTH,
         });
     }
-    let path = value
+    let path = concrete
         .strip_prefix("drn:secret:")
         .ok_or(SecretDrnError::Malformed)?;
     if path

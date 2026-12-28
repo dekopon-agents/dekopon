@@ -2019,7 +2019,7 @@ fn policy_world(
             .filter(|(_, capability)| capability.effect == EffectKind::ReadOnly)
             .map(|(_, capability)| capability.id.clone()),
     )
-    .with_secrets(listed_secrets(agents).cloned());
+    .with_listed_secrets(listed_secrets(agents).cloned());
     Ok(match secrets {
         Secrets::Loaded(catalog, _) | Secrets::Shapes(catalog) => {
             world.with_secrets(catalog.drns().cloned())
