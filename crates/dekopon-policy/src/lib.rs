@@ -818,28 +818,8 @@ impl PolicyEngine {
     }
 
     pub fn could_follow(&self, request: PolicyRequest) -> Result<bool, RequestError> {
-        let event = RestrictedExpression::new_record([
-            (
-                "source".to_owned(),
-                RestrictedExpression::new_string("github".to_owned()),
-            ),
-            (
-                "owner".to_owned(),
-                RestrictedExpression::new_unknown("owner"),
-            ),
-            ("repo".to_owned(), RestrictedExpression::new_unknown("repo")),
-            (
-                "number".to_owned(),
-                RestrictedExpression::new_unknown("number"),
-            ),
-        ])
-        .map_err(|source| RequestError::Context {
-            message: source.to_string(),
-        })?;
-        let (request, _) = self.build_request(
-            request,
-            RequestFacts::Preview(vec![("event".to_owned(), event)]),
-        )?;
+        let (request, _) =
+            self.build_request(request, RequestFacts::Preview(vec![watch_event()?]))?;
         let response =
             self.authorizer
                 .is_authorized_partial(&request, &self.policies, &self.entities);
@@ -884,6 +864,9 @@ impl PolicyEngine {
         }
         if unknown.contains(&Unknown::Subject) {
             request.context.subject = None;
+        }
+        if unknown.contains(&Unknown::WatchTarget) {
+            extra.push(watch_event()?);
         }
         for key in [Unknown::Subject, Unknown::Github, Unknown::Request] {
             let name = key.name();
@@ -1137,6 +1120,7 @@ pub enum Unknown {
     Subject,
     Github,
     Request,
+    WatchTarget,
 }
 
 impl Unknown {
@@ -1148,8 +1132,29 @@ impl Unknown {
             Self::Subject => "subject",
             Self::Github => "github",
             Self::Request => "request",
+            Self::WatchTarget => "event",
         }
     }
+}
+
+fn watch_event() -> Result<(String, RestrictedExpression), RequestError> {
+    let name = Unknown::WatchTarget.name();
+    let source = (
+        "source".to_owned(),
+        RestrictedExpression::new_string("github".to_owned()),
+    );
+    let target = ["owner", "repo", "number"].map(|field| {
+        (
+            field.to_owned(),
+            RestrictedExpression::new_unknown(format!("{name}.{field}")),
+        )
+    });
+    let event = RestrictedExpression::new_record(std::iter::once(source).chain(target)).map_err(
+        |source| RequestError::Context {
+            message: source.to_string(),
+        },
+    )?;
+    Ok((name.to_owned(), event))
 }
 
 fn residual_fields(expr: &serde_json::Value, unknown: &[Unknown], fields: &mut BTreeSet<Unknown>) {
@@ -1160,7 +1165,8 @@ fn residual_fields(expr: &serde_json::Value, unknown: &[Unknown], fields: &mut B
                 .get("unknown")
                 .and_then(|call| call[0]["Value"].as_str())
             {
-                fields.extend(unknown.iter().copied().filter(|field| field.name() == name));
+                let root = name.split_once('.').map_or(name, |(root, _)| root);
+                fields.extend(unknown.iter().copied().filter(|field| field.name() == root));
             }
             for child in object.values() {
                 residual_fields(child, unknown, fields);
