@@ -644,6 +644,17 @@ impl HelperRequest {
         }
     }
 
+    pub fn command(call: &ModelToolCall) -> String {
+        let function = &call.function;
+        if function.name == SCRIPT_TOOL_NAME {
+            match script_argument(&function.name, &function.arguments) {
+                Ok(arguments) => return arguments.command,
+                Err(error) => tracing::debug!(%error, "helper.command.invalid"),
+            }
+        }
+        format!("{} {}", function.name, function.arguments)
+    }
+
     pub fn append_unread(&mut self, shown: Shown) {
         if let Some(receipt) = shown.receipt {
             receipt.read();
@@ -681,9 +692,14 @@ impl ScriptNotes {
     }
 }
 
+struct Checkpoint<'a> {
+    saved: Option<&'a mut Option<HelperRequest>>,
+    observe: &'a dyn Fn(&[ModelMessage]),
+}
+
 pub struct SessionInputs<'a> {
     notes: Option<&'a dekopon_concurrency::Mutex<ScriptNotes>>,
-    checkpoint: Option<&'a mut Option<HelperRequest>>,
+    checkpoint: Checkpoint<'a>,
     save_step: Option<&'a dyn Fn(HelperStep<'_>)>,
     prompt: &'a str,
     receipt: Option<ReadReceipt>,
@@ -729,7 +745,13 @@ impl<'a> SessionInputs<'a> {
 
     #[must_use]
     pub fn with_checkpoint(mut self, checkpoint: &'a mut Option<HelperRequest>) -> Self {
-        self.checkpoint = Some(checkpoint);
+        self.checkpoint.saved = Some(checkpoint);
+        self
+    }
+
+    #[must_use]
+    pub fn observing_checkpoint(mut self, observe: &'a dyn Fn(&[ModelMessage])) -> Self {
+        self.checkpoint.observe = observe;
         self
     }
 
@@ -750,7 +772,10 @@ impl<'a> SessionInputs<'a> {
         Self {
             prompt,
             notes: None,
-            checkpoint: None,
+            checkpoint: Checkpoint {
+                saved: None,
+                observe: &|_| {},
+            },
             save_step: None,
             receipt: None,
             earlier: &[],
@@ -1003,7 +1028,7 @@ impl ReplyNotice {
 
 struct SessionExtensions<'a> {
     notes: Option<&'a dekopon_concurrency::Mutex<ScriptNotes>>,
-    checkpoint: Option<&'a mut Option<HelperRequest>>,
+    checkpoint: Checkpoint<'a>,
     save_step: Option<&'a dyn Fn(HelperStep<'_>)>,
     receipt: Option<ReadReceipt>,
     record: &'a mut RecordBuilder,
@@ -1253,18 +1278,22 @@ fn run_turns<R>(
 where
     R: ScriptRuntime + ?Sized,
 {
-    let mut checkpoint = extensions.checkpoint;
-    if let Some(Some(saved)) = &mut checkpoint {
+    let Checkpoint { mut saved, observe } = extensions.checkpoint;
+    if let Some(Some(saved)) = &mut saved {
         lease.unsent = std::mem::take(&mut saved.unsent);
     }
     let extensions = SessionExtensions {
-        checkpoint: checkpoint.as_deref_mut(),
+        checkpoint: Checkpoint {
+            saved: saved.as_deref_mut(),
+            observe,
+        },
         ..extensions
     };
     let result = turns(model, runtime, messages, limits, extensions, &mut lease);
-    if let Some(slot) = checkpoint {
+    if let Some(slot) = saved {
         lease.enter_request();
         if let Some(saved) = slot {
+            observe(saved.messages());
             saved.unsent = std::mem::take(&mut lease.unsent);
         }
     }
@@ -1382,11 +1411,12 @@ where
     let mut models = Vec::new();
     let mut completed_turns = 0;
     let resumed = checkpoint
+        .saved
         .as_deref()
         .and_then(Option::as_ref)
         .map(|saved| options.clone().with_helper_history(saved.messages()));
     let options = resumed.as_ref().unwrap_or(options);
-    let messages = if let Some(slot) = checkpoint {
+    let messages = if let Some(slot) = checkpoint.saved {
         if let Some(saved) = slot {
             if !saved.model.same_upstream(&model.model_key()) {
                 return Err(PromptError::IncompatibleHistory);
@@ -1474,6 +1504,7 @@ where
             check_cancelled(cancellation)?;
         }
         lease.enter_request();
+        (checkpoint.observe)(messages);
         let model_span = tracing::info_span!(
             "prompt.model_turn",
             model.turn = model_turns,
@@ -1870,6 +1901,9 @@ where
             }));
         };
         for (position, call) in turn.tool_calls.iter().enumerate() {
+            if position > 0 {
+                (checkpoint.observe)(messages);
+            }
             check_cancelled(cancellation).inspect_err(|_| undispatched(messages, position))?;
             let name = call.function.name.as_str();
             let arguments = call.function.arguments.as_str();

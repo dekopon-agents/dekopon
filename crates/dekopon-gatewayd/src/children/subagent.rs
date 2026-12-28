@@ -18,11 +18,16 @@ use tokio::sync::watch;
 use super::{HelperId, LAST_CALL};
 use crate::session::{MAILBOX_CAPACITY, MAX_INTERRUPTS};
 
+pub(super) enum CancelledBy {
+    Stop,
+    Deadline,
+}
+
 enum State {
     Open { waiting: Vec<Shown>, interrupts: u8 },
     LastCall,
     Sealed(Vec<Shown>),
-    Stopped(Vec<Shown>),
+    Stopped(Vec<Shown>, CancelledBy),
 }
 
 impl State {
@@ -42,6 +47,7 @@ pub(crate) enum Refused {
 pub(crate) struct Subagent {
     pub(super) id: HelperId,
     pub(super) durable: Option<super::Histories>,
+    pub(super) log: Mutex<super::pickup::LiveLog>,
     pub(crate) note: Arc<Mutex<SubagentSummary>>,
     cutoff: Instant,
     budget: Duration,
@@ -85,6 +91,7 @@ impl Subagent {
             child: Arc::new(Self {
                 id,
                 durable,
+                log: Mutex::new("subagent.log", Default::default()),
                 note: Arc::new(Mutex::new(
                     "subagent.result",
                     SubagentSummary {
@@ -137,7 +144,17 @@ impl Subagent {
             State::Open { .. } | State::LastCall => {
                 Some(self.cutoff.saturating_duration_since(now))
             }
-            State::Sealed(_) | State::Stopped(_) => None,
+            State::Sealed(_) | State::Stopped(..) => None,
+        }
+    }
+
+    pub(super) fn timed_out(&self) -> bool {
+        match *self.state.lock() {
+            State::Stopped(_, CancelledBy::Deadline) => true,
+            State::Stopped(_, CancelledBy::Stop)
+            | State::Open { .. }
+            | State::LastCall
+            | State::Sealed(_) => false,
         }
     }
 
@@ -167,7 +184,7 @@ impl Subagent {
 
     pub(super) fn waiting(&self) -> Vec<Shown> {
         match &*self.state.lock() {
-            State::Open { waiting, .. } | State::Sealed(waiting) | State::Stopped(waiting) => {
+            State::Open { waiting, .. } | State::Sealed(waiting) | State::Stopped(waiting, _) => {
                 waiting.clone()
             }
             State::LastCall => Vec::new(),
@@ -200,16 +217,20 @@ impl Subagent {
 
     pub(super) fn unread(&self) -> Vec<Shown> {
         match &mut *self.state.lock() {
-            State::Sealed(messages) | State::Stopped(messages) => std::mem::take(messages),
+            State::Sealed(messages) | State::Stopped(messages, _) => std::mem::take(messages),
             State::Open { .. } | State::LastCall => Vec::new(),
         }
     }
 
     pub(crate) fn stop(&self) {
+        self.cancel(CancelledBy::Stop);
+    }
+
+    pub(super) fn cancel(&self, cause: CancelledBy) {
         let mut state = self.state.lock();
         match *state {
             State::Open { .. } | State::LastCall => {
-                *state = State::Stopped(state.pending());
+                *state = State::Stopped(state.pending(), cause);
                 self.stop.cancel();
                 self.end.cancel();
                 self.interrupt.send_replace(true);

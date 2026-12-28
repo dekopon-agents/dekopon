@@ -1401,7 +1401,7 @@ pub(crate) fn router_answer(text: &str) -> String {
     )
 }
 
-fn router_reasoned_call(call: &str, command: &str, sentinel: &str) -> String {
+pub(crate) fn router_reasoned_call(call: &str, command: &str, sentinel: &str) -> String {
     router_sse(json!({"model":"vendor/model","choices":[{"delta":{
         "reasoning_details":[
             {"index":0,"type":"reasoning.text","id":"r0","text":format!("plain-{sentinel}"),"signature":null},
@@ -1413,14 +1413,14 @@ fn router_reasoned_call(call: &str, command: &str, sentinel: &str) -> String {
 
 type Gate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
-struct Router {
+pub(crate) struct Router {
     endpoint: String,
     client: std::sync::OnceLock<Arc<dekopon_model::inference::ModelClient>>,
     gate: Mutex<Option<Gate>>,
 }
 
 impl Router {
-    fn new(vendor: &Vendor) -> Self {
+    pub(crate) fn new(vendor: &Vendor) -> Self {
         Self {
             endpoint: vendor.endpoint.clone(),
             client: std::sync::OnceLock::new(),

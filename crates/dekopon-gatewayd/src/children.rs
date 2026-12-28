@@ -96,7 +96,7 @@ pub(crate) enum ModelFailure {
 
 mod pickup;
 pub(crate) use pickup::{
-    Assignment, Destination, HelperId, HelperTurn, Histories, Unavailable, Undelivered,
+    Assignment, Destination, HelperId, HelperTurn, Histories, LogError, Unavailable, Undelivered,
 };
 
 mod subagent;
@@ -182,6 +182,7 @@ impl Children {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
             () = tokio::time::sleep_until(cutoff) => {
+                running.child.cancel(subagent::CancelledBy::Deadline);
                 Err(ChildRefusal::Deadline(budget))
             },
             answer = self.child(&parent, config, task, ticket, &running) => answer,
@@ -307,7 +308,9 @@ impl Children {
                             .with_effort(attempt.spawn.effort)
                             .with_prompt_cache_key(&attempt.spawn.cache_key);
                         let save = |step: dekopon_agent::prompt::HelperStep<'_>| child.checkpoint(step);
+                        let observe = |messages: &[_]| child.log.lock().update(messages);
                         let inputs = SessionInputs::new(&attempt.prompt, limits)
+                            .observing_checkpoint(&observe)
                             .with_system(instructions.as_deref())
                             .with_skills(&skills)
                             .with_steering(child.as_ref())
@@ -318,9 +321,8 @@ impl Children {
                             .with_checkpoint(&mut attempt.checkpoint)
                             .with_step_writer(&save)
                             .with_receipt(attempt.receipt.take());
-                        let (outcome, _captured) =
-                            run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
-                        let pending = live.histories.finish(attempt, child);
+                        let outcome = run_prompt_session(model.as_ref(), &runtime, inputs, &[]).0;
+                        let pending = live.histories.finish(attempt, child, &outcome);
                         Ok::<_, ChildRefusal>(move || {
                             let history = live.histories.publish(pending);
                             if let Err(error) = &history {
@@ -462,7 +464,7 @@ pub(crate) mod tests {
         Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
         Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits,
         ProtocolVersion, RequestEnvelope, ResponseEnvelope, RunOutcome, Trigger,
-        gateway_control::Scope,
+        gateway_control::{LOGS_CAPABILITY, Scope},
     };
     use dekopon_config::LocalCatalog;
     use dekopon_core::{AttestedSubject, InvocationId};
@@ -693,6 +695,7 @@ pub(crate) mod tests {
         pub(crate) deny_spawn: Arc<AtomicBool>,
         pub(crate) comments: Arc<Mutex<Vec<String>>>,
         pub(crate) messaging: Arc<AtomicBool>,
+        pub(crate) logs: Arc<AtomicBool>,
         held: Arc<Notify>,
         pub(crate) closed: Arc<AtomicBool>,
         server: tokio::task::JoinHandle<()>,
@@ -717,12 +720,14 @@ pub(crate) mod tests {
             let workspace = Arc::new(AtomicBool::new(false));
             let relaxed = Arc::new(AtomicBool::new(false));
             let messaging = Arc::new(AtomicBool::new(false));
+            let logs = Arc::new(AtomicBool::new(false));
             let server = tokio::spawn({
                 let comments = Arc::clone(&comments);
                 let deny_spawn = Arc::clone(&deny_spawn);
                 let workspace = Arc::clone(&workspace);
                 let relaxed = Arc::clone(&relaxed);
                 let messaging = Arc::clone(&messaging);
+                let logs = Arc::clone(&logs);
                 let requests = Arc::clone(&requests);
                 let held = Arc::clone(&held);
                 let closed = Arc::clone(&closed);
@@ -736,6 +741,7 @@ pub(crate) mod tests {
                         let workspace = workspace.load(Ordering::Acquire);
                         let relaxed = relaxed.load(Ordering::Acquire);
                         let messaging = messaging.load(Ordering::Acquire);
+                        let logs = logs.load(Ordering::Acquire);
                         tokio::spawn(async move {
                             let mut stream = DescriptorStream::new(stream);
                             let Ok((request, _descriptors)) = stream
@@ -767,26 +773,23 @@ pub(crate) mod tests {
                                     },
                                 }
                             } else if !run {
+                                let (word, help) = if workspace {
+                                    ("fs", "inspect directories")
+                                } else {
+                                    ("probe", "check a result")
+                                };
                                 ResponseEnvelope::chat_capabilities(
-                                    [(workspace, "fs.read"), (messaging, MESSAGE_CAPABILITY)]
-                                        .into_iter()
-                                        .filter(|(granted, _)| *granted)
-                                        .map(|(_, id)| crate::tests::capability(id))
-                                        .collect(),
-                                    if workspace {
-                                        vec!["fs".to_owned()]
-                                    } else {
-                                        vec!["probe".to_owned()]
-                                    },
-                                    BTreeMap::from([(
-                                        if workspace { "fs" } else { "probe" }.into(),
-                                        if workspace {
-                                            "inspect directories"
-                                        } else {
-                                            "check a result"
-                                        }
-                                        .into(),
-                                    )]),
+                                    [
+                                        (workspace, "fs.read"),
+                                        (messaging, MESSAGE_CAPABILITY),
+                                        (logs, LOGS_CAPABILITY),
+                                    ]
+                                    .into_iter()
+                                    .filter(|(granted, _)| *granted)
+                                    .map(|(_, id)| crate::tests::capability(id))
+                                    .collect(),
+                                    vec![word.to_owned()],
+                                    BTreeMap::from([(word.into(), help.into())]),
                                     Some("alice".parse().unwrap()),
                                 )
                                 .with_continuity_policy(
@@ -849,6 +852,7 @@ pub(crate) mod tests {
                 relaxed,
                 workspace,
                 messaging,
+                logs,
                 requests,
                 held,
                 closed,
@@ -1250,6 +1254,7 @@ pub(crate) mod tests {
             let mut fixture = Fixture::new(true, Vec::new(), 1).await;
             fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
             fixture.broker.messaging.store(true, Ordering::Release);
+            fixture.broker.logs.store(true, Ordering::Release);
             let model = crate::tests::ModelScript::new([
                 crate::tests::script_call("probe create unique-write"),
                 crate::tests::answer("continued"),
@@ -1287,6 +1292,19 @@ pub(crate) mod tests {
             fixture.drain().await;
             let turn = fixture.register(&claim, &fixture.tree(Duration::from_secs(60)));
             let parent = fixture.call(&turn);
+            let leg = BrokerLeg::connect(fixture.children.client().unwrap(), parent.claim.clone())
+                .await
+                .unwrap();
+            let log = fixture
+                .live
+                .histories
+                .logs(&parent, &leg, id, None)
+                .unwrap();
+            let ending = match stop {
+                Stop::ParentCancel | Stop::Dropped => "stopped after",
+                Stop::Cutoff => "timed out after",
+            };
+            assert!(log.contains(ending), "{log}");
             let next = follow_up(&fixture, &parent, id);
             assert_eq!(
                 fixture
@@ -1403,6 +1421,51 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn logs_omit_private_reasoning_replayed_to_the_model() {
+        use crate::tests::memory::{Router, router_answer, router_reasoned_call, vendor};
+
+        let vendor = vendor(vec![
+            router_reasoned_call("one", "echo visible", "reasoning-only"),
+            router_answer("done"),
+        ])
+        .await;
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        fixture.broker.logs.store(true, Ordering::Release);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Router::new(&vendor))));
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
+        fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("review"))
+            .await
+            .unwrap();
+        let leg = BrokerLeg::connect(fixture.children.client().unwrap(), parent.claim.clone())
+            .await
+            .unwrap();
+        let log = fixture
+            .live
+            .histories
+            .logs(&parent, &leg, first_id(&parent), None)
+            .unwrap();
+        assert!(
+            vendor.bodies.lock()[1]
+                .to_string()
+                .contains("cipher-reasoning-only")
+        );
+        assert!(
+            log.contains("$ echo visible\n   visible")
+                && log.contains("done")
+                && !log.contains("reasoning-only"),
+            "{log}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn pickup_refuses_a_history_that_only_fits_if_the_assistant_is_truncated() {
         let mut fixture = Fixture::new(false, Vec::new(), 1).await;
         let mut call = crate::tests::script_call("echo settled");
@@ -1427,7 +1490,7 @@ pub(crate) mod tests {
             ),
             "{result:?}"
         );
-        assert_eq!(fixture.live.histories.retained.load(Ordering::Relaxed), 0);
+        fixture.live.histories.assert_only_lost_metadata();
         let restored = Histories::restore(store, std::time::SystemTime::now()).unwrap();
         assert_eq!(restored.retained.load(Ordering::Relaxed), 0);
     }

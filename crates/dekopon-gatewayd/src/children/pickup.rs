@@ -31,6 +31,11 @@ use crate::{
     store::{DurableStore, StoreError, StoreFailed},
 };
 
+mod logs;
+use logs::Ending;
+pub(super) use logs::LiveLog;
+pub(crate) use logs::LogError;
+
 const LIFETIME: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -108,11 +113,16 @@ enum Phase {
         answers: AnswerBy,
     },
     Ended(Box<Saved>),
+    Lost {
+        ended: SystemTime,
+        reason: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
+    started: SystemTime,
     state: AtRestart,
     waiting: Vec<HelperId>,
     owner: JobOwner,
@@ -127,7 +137,17 @@ struct Identity {
 #[derive(Serialize, Deserialize)]
 enum AtRestart {
     Running,
-    Ended,
+    Cancelled(Ending),
+    Ended(Ending),
+}
+
+impl AtRestart {
+    fn ending(&self) -> &Ending {
+        match self {
+            Self::Running => &Ending::Stopped,
+            Self::Cancelled(ending) | Self::Ended(ending) => ending,
+        }
+    }
 }
 
 impl Identity {
@@ -137,6 +157,7 @@ impl Identity {
             + self.memory.len()
             + self.room.as_deref().map_or(0, str::len)
             + self.spawn.bytes()
+            + self.state.ending().detail().len()
     }
 }
 
@@ -162,13 +183,11 @@ impl Record {
     }
 
     fn accepts(&self, leg: &BrokerLeg) -> bool {
-        leg.is_granted(MESSAGE_CAPABILITY)
-            && match leg.continuity_policy() {
-                ContinuityPolicy::Relaxed => true,
-                ContinuityPolicy::Paranoid => {
-                    self.identity.grant == GrantDigest::of(&leg.granted())
-                }
-            }
+        leg.is_granted(MESSAGE_CAPABILITY) && self.continuous(required_grant(leg).as_ref())
+    }
+
+    fn continuous(&self, required: Option<&GrantDigest>) -> bool {
+        required.is_none_or(|grant| self.identity.grant == *grant)
     }
 
     fn fresh(&self, now: SystemTime) -> bool {
@@ -179,10 +198,19 @@ impl Record {
         {
             return false;
         }
-        match &self.phase {
-            Phase::Live { child, .. } => child.strong_count() > 0,
-            Phase::Ended(saved) => now.duration_since(saved.ended).unwrap_or_default() < LIFETIME,
-        }
+        let ended = match &self.phase {
+            Phase::Live { child, .. } => return child.strong_count() > 0,
+            Phase::Ended(saved) => saved.ended,
+            Phase::Lost { ended, .. } => *ended,
+        };
+        now.duration_since(ended).unwrap_or_default() < LIFETIME
+    }
+}
+
+fn required_grant(leg: &BrokerLeg) -> Option<GrantDigest> {
+    match leg.continuity_policy() {
+        ContinuityPolicy::Relaxed => None,
+        ContinuityPolicy::Paranoid => Some(GrantDigest::of(&leg.granted())),
     }
 }
 
@@ -455,12 +483,15 @@ impl Histories {
 
     pub(crate) fn restart_note(&self, id: HelperId) -> String {
         let records = self.records.lock();
-        let Some(record) = records.get(&id) else {
+        let Some(record) = records.get(&id).filter(|record| match record.phase {
+            Phase::Live { .. } | Phase::Ended(_) => true,
+            Phase::Lost { .. } => false,
+        }) else {
             return format!("{id} has no saved history. Check what ran before starting again.");
         };
         let state = match record.identity.state {
-            AtRestart::Running => "stopped when the gateway restarted",
-            AtRestart::Ended => "ended",
+            AtRestart::Running | AtRestart::Cancelled(_) => "stopped when the gateway restarted",
+            AtRestart::Ended(_) => "ended",
         };
         format!("{id} {state}. Continue with dekopon agent message {id} \"...\".")
     }
@@ -550,6 +581,7 @@ impl Histories {
         Some(match record.phase {
             Phase::Live { .. } => Destination::Live(spawn),
             Phase::Ended(_) => Destination::Ended(spawn),
+            Phase::Lost { .. } => return None,
         })
     }
 
@@ -586,7 +618,7 @@ impl Histories {
                 child.answered();
                 Ok(())
             }
-            Phase::Ended(_) => Err(Undelivered::Mailbox(Refused::Finished)),
+            Phase::Ended(_) | Phase::Lost { .. } => Err(Undelivered::Mailbox(Refused::Finished)),
         }
     }
 
@@ -647,6 +679,7 @@ impl Histories {
                     .ok_or(ChildRefusal::Unavailable)?;
                 match record.phase {
                     Phase::Ended(_) if Arc::ptr_eq(&record.identity.spawn, &spawn) => {}
+                    Phase::Lost { .. } => return Err(ChildRefusal::Unavailable),
                     Phase::Ended(_) | Phase::Live { .. } => return Err(ChildRefusal::Finishing),
                 }
                 if !record.accepts(leg) {
@@ -661,7 +694,7 @@ impl Histories {
                 }
                 let saved = match record.phase {
                     Phase::Ended(saved) => saved,
-                    Phase::Live { .. } => return Err(ChildRefusal::Finishing),
+                    Phase::Live { .. } | Phase::Lost { .. } => return Err(ChildRefusal::Finishing),
                 };
                 let Saved {
                     mut request,
@@ -690,6 +723,7 @@ impl Histories {
             id,
             Record {
                 identity: Identity {
+                    started: SystemTime::now(),
                     state: AtRestart::Running,
                     waiting: Vec::new(),
                     owner,
@@ -783,8 +817,14 @@ impl Saved {
 }
 
 impl Histories {
-    pub(super) fn finish(&self, attempt: Attempt, child: Arc<Subagent>) -> Pending {
+    pub(super) fn finish(
+        &self,
+        attempt: Attempt,
+        child: Arc<Subagent>,
+        outcome: &Result<super::PromptOutcome, super::PromptError>,
+    ) -> Pending {
         let id = child.id;
+        let ending = Ending::of(outcome, &child);
         let pending = child.unread();
         let saved = (|| {
             let request = attempt.checkpoint.ok_or(Unavailable::Incomplete)?;
@@ -796,9 +836,11 @@ impl Histories {
             let bytes = saved.bytes()?;
             let mut records = self.records.lock();
             let record = records.get_mut(&id).ok_or(Unavailable::Incomplete)?;
-            if !child.is_cancelled() {
-                record.identity.state = AtRestart::Ended;
-            }
+            record.identity.state = if child.is_cancelled() {
+                AtRestart::Cancelled(ending)
+            } else {
+                AtRestart::Ended(ending)
+            };
             let bytes = bytes + record.identity.bytes();
             self.resize(&mut records, id, bytes)?;
             if let Some(store) = &self.store
@@ -828,7 +870,9 @@ impl Histories {
         let record = records.get_mut(&id).ok_or(Unavailable::Incomplete)?;
         match &record.phase {
             Phase::Live { child: running, .. } if running.ptr_eq(&Arc::downgrade(&child)) => {}
-            Phase::Live { .. } | Phase::Ended(_) => return Err(Unavailable::Incomplete),
+            Phase::Live { .. } | Phase::Ended(_) | Phase::Lost { .. } => {
+                return Err(Unavailable::Incomplete);
+            }
         };
         match saved {
             Ok(saved) => {
@@ -836,10 +880,29 @@ impl Histories {
                 Ok(id)
             }
             Err(error) => {
-                records.remove(&id);
+                let mut record = records.remove(&id).ok_or(Unavailable::Incomplete)?;
+                drop(record.charge);
+                record.charge = Charge::reserve(&self.retained, record.identity.bytes())?;
+                record.phase = Phase::Lost {
+                    ended: SystemTime::now(),
+                    reason: error.to_string(),
+                };
+                records.insert(id, record);
                 Err(error)
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_only_lost_metadata(&self) {
+        let records = self.records.lock();
+        assert_eq!(records.len(), 1);
+        let record = records.values().next().unwrap();
+        assert!(matches!(record.phase, Phase::Lost { .. }));
+        assert_eq!(
+            self.retained.load(Ordering::Relaxed),
+            record.identity.bytes()
+        );
     }
 
     fn reserve(&self, records: &mut Records, bytes: usize) -> Result<Charge, Unavailable> {
@@ -851,6 +914,7 @@ impl Histories {
                         .filter_map(|(id, record)| match &record.phase {
                             Phase::Live { .. } => None,
                             Phase::Ended(saved) => Some((*id, saved.ended)),
+                            Phase::Lost { ended, .. } => Some((*id, *ended)),
                         })
                         .min_by_key(|(_, ended)| *ended)
                         .ok_or(Unavailable::Full)?;

@@ -32,7 +32,17 @@ impl BoundedDisplay {
 
 #[must_use]
 pub fn bounded_display(value: &impl fmt::Display) -> BoundedDisplay {
+    render(value, MAX_ATTRIBUTE_BYTES)
+}
+
+#[must_use]
+pub fn display_with_limit(value: &impl fmt::Display, maximum: usize) -> String {
+    render(value, maximum).text
+}
+
+fn render(value: &impl fmt::Display, maximum: usize) -> BoundedDisplay {
     let mut sink = BoundedSink {
+        maximum,
         text: String::new(),
         bytes: 0,
         cut: false,
@@ -46,6 +56,7 @@ pub fn bounded_display(value: &impl fmt::Display) -> BoundedDisplay {
         mut text,
         bytes,
         cut,
+        ..
     } = sink;
     if cut {
         text.push_str(TRUNCATION_MARKER);
@@ -54,6 +65,7 @@ pub fn bounded_display(value: &impl fmt::Display) -> BoundedDisplay {
 }
 
 struct BoundedSink {
+    maximum: usize,
     text: String,
     bytes: usize,
     cut: bool,
@@ -65,7 +77,7 @@ impl fmt::Write for BoundedSink {
         if self.cut {
             return Ok(());
         }
-        let remaining = MAX_ATTRIBUTE_BYTES - self.text.len();
+        let remaining = self.maximum - self.text.len();
         if fragment.len() <= remaining {
             self.text.push_str(fragment);
         } else {
@@ -165,6 +177,7 @@ mod tests {
 
             for chunk in [1, 7, MAX_ATTRIBUTE_BYTES] {
                 let mut sink = BoundedSink {
+                    maximum: MAX_ATTRIBUTE_BYTES,
                     text: String::new(),
                     bytes: 0,
                     cut: false,
@@ -199,6 +212,7 @@ mod tests {
     fn a_value_far_past_the_bound_never_buffers_more_than_the_bound() {
         let fragment = "x".repeat(64 * 1024);
         let mut sink = BoundedSink {
+            maximum: MAX_ATTRIBUTE_BYTES,
             text: String::new(),
             bytes: 0,
             cut: false,
