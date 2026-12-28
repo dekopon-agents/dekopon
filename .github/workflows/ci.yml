@@ -1,17 +1,20 @@
 name: CI
 
-# Branch protection makes this the pre-merge gate. The resulting main commit warms read-only
-# PR caches; it does not repeat test execution or publication validation.
+# Pull requests and each push to main run the full set of checks selected by changed paths.
+# To keep merges moving, the queue repeats only formatting, Clippy and the release CLI check.
+# The main run catches interactions between changes after they land.
 on:
   pull_request:
   merge_group:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -36,8 +39,8 @@ jobs:
         id: classify
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           if ! git cat-file -e "$BASE_SHA^{commit}" || ! git cat-file -e "$HEAD_SHA^{commit}"; then
@@ -49,8 +52,6 @@ jobs:
   quality_checks:
     name: Queue format and lint
     timeout-minutes: 15
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_rust != 'false' }}
     runs-on: ubuntu-24.04
     env:
       SCCACHE_BASEDIRS: ${{ github.workspace }}
@@ -85,8 +86,6 @@ jobs:
   release_check:
     name: Queue release check
     timeout-minutes: 15
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_rust != 'false' }}
     runs-on: ubuntu-24.04
     env:
       SCCACHE_BASEDIRS: ${{ github.workspace }}
@@ -120,7 +119,7 @@ jobs:
     name: Provider examples
     timeout-minutes: 15
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_rust != 'false' }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_rust != 'false' }}
     runs-on: ubuntu-24.04
     env:
       SCCACHE_BASEDIRS: ${{ github.workspace }}
@@ -171,7 +170,7 @@ jobs:
     name: Dependencies and documentation
     timeout-minutes: 15
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_rust != 'false' }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_rust != 'false' }}
     runs-on: ubuntu-24.04
     env:
       SCCACHE_BASEDIRS: ${{ github.workspace }}
@@ -248,7 +247,7 @@ jobs:
   test:
     name: Native tests (${{ matrix.group }})
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_rust != 'false' }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_rust != 'false' }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     strategy:
@@ -296,7 +295,7 @@ jobs:
   arm64_components:
     name: broker-host components (Linux ARM64)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_rust != 'false' }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_rust != 'false' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -326,7 +325,7 @@ jobs:
   docs:
     name: documentation checks
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_docs != 'false' }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_docs != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -355,7 +354,7 @@ jobs:
   quality:
     name: quality (stable)
     needs: [changes, quality_checks, release_check, examples, extra, test, arm64_components, docs]
-    if: ${{ always() && !cancelled() && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_docs != 'false') }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - name: Require stable quality lanes
@@ -372,11 +371,14 @@ jobs:
           DOCS_RESULT: ${{ needs.docs.result }}
         run: |
           set -euo pipefail
+          test "$CHECKS_RESULT" = success
+          test "$RELEASE_RESULT" = success
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            exit 0
+          fi
           if [ "$RUN_RUST" != false ]; then
-            test "$RELEASE_RESULT" = success
             test "$EXAMPLES_RESULT" = success
             test "$EXTRA_RESULT" = success
-            test "$CHECKS_RESULT" = success
             test "$TESTS_RESULT" = success
             test "$ARM64_RESULT" = success
           fi
@@ -387,7 +389,7 @@ jobs:
   otel-e2e:
     name: OTLP OpenObserve smoke test
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_otel != 'false' }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_otel != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # Reads the mirrored OpenObserve image from this organization's registry. Narrower than the
@@ -438,7 +440,7 @@ jobs:
   package:
     name: package crates
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_build != 'false' || needs.changes.outputs.run_chart != 'false') }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_build != 'false' || needs.changes.outputs.run_chart != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -512,7 +514,7 @@ jobs:
   cli-smoke:
     name: CLI smoke tests
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_chart != 'false') }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_chart != 'false') }}
     runs-on: ubuntu-24.04
     env:
       SCCACHE_BASEDIRS: ${{ github.workspace }}
@@ -598,7 +600,7 @@ jobs:
   deny:
     name: dependency policy
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_build != 'false' }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_build != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -626,7 +628,7 @@ jobs:
   chart:
     name: helm chart
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_chart != 'false' }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_chart != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source and release tags
@@ -917,7 +919,7 @@ jobs:
   chart_permissions:
     name: Check chart permissions with the built broker
     needs: [changes, cli-smoke]
-    if: ${{ !cancelled() && needs.changes.outputs.run_chart != 'false' }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_chart != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -938,3 +940,19 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/broker/dekopon-brokerd"
           PLATFORM=linux/amd64 BROKER_BINARY="$RUNNER_TEMP/broker/dekopon-brokerd" \
             charts/dekopon/ci/verify-init-permissions.sh
+
+  queue_trial:
+    name: Queue receipt timing
+    needs: [changes, quality_checks, release_check]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all queue results
+        env:
+          CHECKS: ${{ needs.quality_checks.result }}
+          RELEASE: ${{ needs.release_check.result }}
+          CLASSIFY: ${{ needs.changes.result }}
+        run: |
+          test "$CLASSIFY" = success
+          test "$CHECKS" = success
+          test "$RELEASE" = success

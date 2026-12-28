@@ -1,5 +1,4 @@
 """Time disjoint Cargo targets in place. Temporary experiment, never merge."""
-import hashlib
 import os
 from pathlib import Path
 import json
@@ -14,12 +13,30 @@ elif group == "libraries":
     subprocess.run([*cargo, "--workspace", "--exclude", "dekopon-gatewayd", "--lib", "--bins"], check=True)
 elif group.startswith("part"):
     # Keep one process for hundreds of cases. --exact prevents prefix overlaps.
-    command = [*cargo, "-p", "dekopon-gatewayd", "--lib", "--"]
-    def part(name):
-        return int(hashlib.sha256(name.encode()).hexdigest(), 16) % 6
+    # Match the SDK feature union of workspace --all-features.
+    built = subprocess.check_output([*cargo, "-p", "dekopon-gatewayd", "-p", "dekopon-provider-sdk",
+                                     "--lib", "--no-run", "--message-format=json-render-diagnostics"], text=True)
+    records = [json.loads(line) for line in built.splitlines()]
+    binary, = [r["executable"] for r in records if r.get("executable") and r["target"]["name"] == "dekopon_gatewayd"]
+    command = [binary]
+    import runpy
+    metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
+    gateway, = [pkg for pkg in metadata["packages"] if pkg["name"] == "dekopon-gatewayd"]
+    os.environ.update(runpy.run_path("scripts/shard-tests.py")["package_environment"](gateway))
+    root = Path.cwd()
+    os.environ.update(CARGO_MANIFEST_DIR=str(root / "crates/dekopon-gatewayd"),
+                      CARGO_MANIFEST_PATH=str(root / "crates/dekopon-gatewayd/Cargo.toml"))
+    os.chdir(root / "crates/dekopon-gatewayd")
     discovered = subprocess.check_output([*command, "--list"], text=True)
     names = [s.rsplit(": ", 1)[0] for s in discovered.splitlines() if s.endswith((": test", ": benchmark"))]
-    batch = [n for n in names if part(n) == int(group[-1])]
+    times = json.loads((root / "scripts/trial-times.json").read_text())
+    partitions = [[] for _ in range(6)]
+    costs = [0] * len(partitions)
+    for name in sorted(names, key=lambda n: (-times.get(n, 5), n)):
+        index = costs.index(min(costs))
+        partitions[index].append(name)
+        costs[index] += times.get(name, 5)
+    batch = partitions[int(group[-1])]
     if not batch or len(names) != len(set(names)):
         sys.exit("invalid test roster")
     result = subprocess.run([*command, "--exact", *batch], stdout=subprocess.PIPE, text=True)
