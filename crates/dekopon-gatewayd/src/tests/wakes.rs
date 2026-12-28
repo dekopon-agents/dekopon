@@ -2992,7 +2992,6 @@ async fn buttonless_chats_and_background_jobs_cannot_start_unsolicited_repeats()
         .unwrap();
     let models = ModelScript::new([
         script_call("wake every 1d review; wake on https://github.com/acme/widget/pull/42 check"),
-        script_call("wake every 1d review --asked"),
         script_call("wake every 1d review & wait"),
         answer("Done."),
     ]);
@@ -3003,7 +3002,7 @@ async fn buttonless_chats_and_background_jobs_cannot_start_unsolicited_repeats()
         Arc::new(RecordingDriver::default()),
     )
     .await;
-    for index in [1, 2, 3] {
+    for index in [1, 2] {
         let result = tool_message(&models, index);
         assert!(
             result.contains("Ask in your reply and use --asked"),

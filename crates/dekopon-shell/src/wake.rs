@@ -14,6 +14,7 @@ use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Iso8601};
 
 use crate::{
+    QuestionKind,
     builtins::{BuiltinContext, CommandFailure, CommandResult},
     script_process::HostWord,
 };
@@ -973,7 +974,14 @@ pub(crate) fn wake(
     let text = match result {
         Err(WakeRefusal::Offer(question)) => {
             let questions = context.invoker.questions().ok_or_else(|| {
-                CommandFailure::usage(format!("wake: {}", WakeRefusal::NoButtons))
+                match question.kind {
+                    QuestionKind::ConfirmRepeat(_) => CommandFailure::usage(
+                        "wake: This person's saved choice requires a button press to confirm this request. This chat has no buttons. Continue without setting it.",
+                    ),
+                    QuestionKind::Ask | QuestionKind::RepeatingWakes => {
+                        CommandFailure::usage(format!("wake: {}", WakeRefusal::NoButtons))
+                    }
+                }
             })?;
             return questions.offer(*question, context.invoker.participant_handle());
         }
