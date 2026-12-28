@@ -1440,6 +1440,7 @@ pub(crate) mod tests {
         let Err(ChildRefusal::Model { pickup: Ok(id), .. }) = result else {
             panic!("{result:?}")
         };
+        fixture.drain().await;
         let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, &parent) else {
             panic!()
         };
