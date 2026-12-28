@@ -1,3 +1,4 @@
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use std::{fmt, num::NonZeroU64, str::FromStr};
 use thiserror::Error;
@@ -225,6 +226,19 @@ string_fact!(GithubWord, |v: &str| !v.is_empty()
     && v.bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)));
 
+string_fact!(WorkflowFile, |v: &str| v.len() <= 255
+    && !v.contains('/')
+    && !v.chars().any(char::is_control)
+    && (v.ends_with(".yml") || v.ends_with(".yaml")));
+
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+const BRANCH_PATH: &AsciiSet = &SEGMENT.remove(b'/');
+
 pub const FOLLOW_CAPABILITY: &str = "gateway-actions.follow";
 pub const SUBSCRIBE_CAPABILITY: &str = "gateway-actions.subscribe";
 pub const DELIVER_WAKE_CAPABILITY: &str = "gateway-actions.deliver-wake";
@@ -290,6 +304,14 @@ pub enum GithubLink {
         id: GithubId,
         attempt: Option<GithubNumber>,
     },
+    Workflow {
+        repository: RepoFullName,
+        file: WorkflowFile,
+    },
+    Branch {
+        repository: RepoFullName,
+        branch: GitRefName,
+    },
     Discussion(PullRequestRef),
 }
 
@@ -313,7 +335,9 @@ impl GithubLink {
             Self::Pull(target) | Self::Issue(target) | Self::Discussion(target) => {
                 WakeEvent::Numbered(target.clone())
             }
-            Self::Run { repository, .. } => WakeEvent::Repository {
+            Self::Run { repository, .. }
+            | Self::Workflow { repository, .. }
+            | Self::Branch { repository, .. } => WakeEvent::Repository {
                 repository: repository.clone(),
             },
         }
@@ -322,7 +346,11 @@ impl GithubLink {
     pub const fn capability(&self) -> &'static str {
         match self {
             Self::Pull(_) => SUBSCRIBE_CAPABILITY,
-            Self::Issue(_) | Self::Run { .. } | Self::Discussion(_) => FOLLOW_CAPABILITY,
+            Self::Issue(_)
+            | Self::Run { .. }
+            | Self::Workflow { .. }
+            | Self::Branch { .. }
+            | Self::Discussion(_) => FOLLOW_CAPABILITY,
         }
     }
 }
@@ -334,6 +362,16 @@ impl fmt::Display for GithubLink {
             Self::Pull(t) => write!(f, "{}/pull/{}", t.repository, t.number),
             Self::Issue(t) => write!(f, "{}/issues/{}", t.repository, t.number),
             Self::Discussion(t) => write!(f, "{}/discussions/{}", t.repository, t.number),
+            Self::Workflow { repository, file } => write!(
+                f,
+                "{repository}/actions/workflows/{}",
+                utf8_percent_encode(file.as_str(), SEGMENT)
+            ),
+            Self::Branch { repository, branch } => write!(
+                f,
+                "{repository}/tree/{}",
+                utf8_percent_encode(branch.as_str(), BRANCH_PATH)
+            ),
             Self::Run {
                 repository,
                 id,
@@ -357,6 +395,12 @@ pub enum LinkError {
     Query,
     #[error("invalid owner or repository")]
     Repository(#[from] GithubFactError),
+    #[error("invalid UTF-8 in the link: {0}")]
+    Encoding(#[from] std::str::Utf8Error),
+    #[error("invalid branch name")]
+    Branch(#[source] GithubFactError),
+    #[error("expected a workflow file ending in .yml or .yaml")]
+    Workflow(#[source] GithubFactError),
     #[error("invalid GitHub number")]
     Number(#[from] GithubNumberError),
     #[error("invalid decimal: {0}")]
@@ -399,6 +443,22 @@ impl FromStr for GithubLink {
             }
             ["issues", n] => Ok(Self::Issue(target(n)?)),
             ["discussions", n] if fragment.is_none() => Ok(Self::Discussion(target(n)?)),
+            ["actions", "workflows", file] if fragment.is_none() => Ok(Self::Workflow {
+                repository,
+                file: WorkflowFile::new(&percent_decode_str(file).decode_utf8()?)
+                    .map_err(LinkError::Workflow)?,
+            }),
+            ["tree" | "commits", tail @ ..] if fragment.is_none() => {
+                let path = tail.join("/");
+                let name = percent_decode_str(&path).decode_utf8()?;
+                if name.starts_with('/') || name.ends_with('/') {
+                    return Err(LinkError::Path);
+                }
+                Ok(Self::Branch {
+                    repository,
+                    branch: GitRefName::new(&name).map_err(LinkError::Branch)?,
+                })
+            }
             ["actions", "runs", id, tail @ ..] if fragment.is_none() => {
                 let attempt = match tail {
                     [] => None,

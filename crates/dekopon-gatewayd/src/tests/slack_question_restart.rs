@@ -346,7 +346,7 @@ fn sixteen_link_watch(note: &str) -> String {
     let mut watch = String::from("Set this GitHub watch here?\n");
     for id in 1..=16 {
         watch.push_str(&format!(
-            "https://github.com/acme/widget/pull/{id}: runs on the current commit ending in failure, timed_out, startup_failure, and closing, which ends this link. Passing runs stay quiet. Check now: gh pr checks {id} -R acme/widget\n"
+            "https://github.com/acme/widget/pull/{id}: runs on the current commit ending in failure, timed_out, startup_failure, and closing, which ends this link. Passing runs stay quiet. To hear passes too, add success to --where conclusion. Check now: gh pr checks {id} -R acme/widget\n"
         ));
     }
     watch.push_str(note);

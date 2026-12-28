@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use dekopon_core::github::{
-    FOLLOW_CAPABILITY, GithubLink, GithubWord, PullRequestRef, SUBSCRIBE_CAPABILITY,
+    FOLLOW_CAPABILITY, GitRefName, GithubLink, GithubWord, PullRequestRef, SUBSCRIBE_CAPABILITY,
 };
 use dekopon_process::{ExitCode, LimitExceeded, TreeContext};
 use serde_json::Value;
@@ -37,7 +37,7 @@ fn checks_watch_for(pull_request: &PullRequestRef) -> String {
 
 pub(crate) const HELP: &str = concat!("wake COMMAND
   at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
-  on URL... [--where conclusion=VALUE[,VALUE]] NOTE [--asked]  Watch 1 to 16 GitHub links together.
+  on URL... [--where branch=NAME] [--where conclusion=VALUE[,VALUE]] NOTE [--asked]  Watch 1 to 16 GitHub links together.
   when SCRIPT --every T --for T [--post] NOTE  Watch until ready or time runs out.
   list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
   cancel ID                           Cancel a pending wake. A turn that has already started goes on.
@@ -54,9 +54,12 @@ WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:0
 
 The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm. A repeat keeps its time in UTC, so it moves an hour when the person's clocks change. Times missed while the gateway was down come once, late, and then it's back on time.
 
+    wake on https://github.com/owner/repo/tree/main 'Tell me here when the build on main breaks.'
     wake on https://github.com/owner/repo/pull/42 'Fix what failed.'
 
-Pull requests wake on failure, timed_out or startup_failure on the current commit and end on closing. Use --where conclusion=success,failure to replace that set. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Comments stay quiet. Give the same links to renew with a new note and filter. For forks and merge queues use a script:
+/tree/main or /commits/main follows every workflow on exactly that branch, including any slashes in the name. /actions/workflows/ci.yml follows that file on the default branch. Use --where branch=release/1.2 to replace the workflow branch. Both links ignore forks and keep watching until cancellation or expiry.
+
+Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Comments stay quiet. Give the same links to renew with a new note and filter. For forks and merge queues use a script:
 
     ", checks_watch!(), "
 
@@ -460,7 +463,7 @@ fn repeat_interval(value: &str) -> Result<NonZeroU32, InvalidWhen> {
     NonZeroU32::new(seconds).ok_or(InvalidWhen::Duration)
 }
 
-const FORMS: &str = "Use 1 to 16 links like https://github.com/owner/repo/pull/42, /issues/42 or /actions/runs/981[/attempts/2] and one quoted note. Leave off queries.";
+const FORMS: &str = "Use 1 to 16 links like https://github.com/owner/repo/pull/42, /issues/42, /actions/runs/981[/attempts/2], /actions/workflows/ci.yml, /tree/main or /commits/main and one quoted note. Leave off queries.";
 
 #[derive(Parser)]
 #[command(
@@ -475,7 +478,7 @@ enum WakeCall {
     On {
         values: Vec<String>,
         #[arg(long = "where")]
-        filter: Option<String>,
+        filter: Vec<String>,
         #[arg(long)]
         asked: bool,
     },
@@ -498,6 +501,7 @@ enum BasicCall {
 pub struct SubscriptionRequest {
     pub links: Vec<GithubLink>,
     pub conclusions: Vec<GithubWord>,
+    pub branches: Vec<GitRefName>,
     pub note: String,
     pub consent: WatchConsent,
 }
@@ -510,11 +514,7 @@ pub enum WatchConsent {
 }
 
 impl SubscriptionRequest {
-    fn read(
-        values: Vec<String>,
-        filter: Option<&str>,
-        asked: bool,
-    ) -> Result<Self, CommandFailure> {
+    fn read(values: Vec<String>, filters: &[String], asked: bool) -> Result<Self, CommandFailure> {
         let (urls, notes): (Vec<_>, Vec<_>) =
             values.into_iter().partition(|s| s.starts_with("https://"));
         if urls.is_empty() {
@@ -540,29 +540,61 @@ impl SubscriptionRequest {
         let [note] = notes.try_into().map_err(|notes: Vec<String>| {
             CommandFailure::usage(format!("Got these notes: {notes:?}. {FORMS}"))
         })?;
-        if filter.is_some() && !links.iter().any(|link| matches!(link, GithubLink::Pull(_))) {
-            return Err(CommandFailure::usage(
-                "--where conclusion needs a pull request. Leave off --where or add a /pull/42 link.",
-            ));
+        let workflow = links
+            .iter()
+            .any(|link| matches!(link, GithubLink::Workflow { .. }));
+        let mut choices = None;
+        let mut branches = Vec::new();
+        for filter in filters {
+            match filter.split_once('=') {
+                Some(("branch", values)) if branches.is_empty() => {
+                    if !workflow {
+                        return Err(CommandFailure::usage(
+                            "--where branch needs a workflow. Leave it off or add an /actions/workflows/ci.yml link.",
+                        ));
+                    }
+                    for value in values.split(',') {
+                        branches.push(GitRefName::new(value).map_err(|error| {
+                            CommandFailure::usage(format!(
+                                "{value:?}: {error}. Use --where branch=release/1.2."
+                            ))
+                        })?);
+                    }
+                }
+                Some(("conclusion", values)) if choices.is_none() => {
+                    if !workflow
+                        && !links.iter().any(|link| {
+                            matches!(link, GithubLink::Pull(_) | GithubLink::Branch { .. })
+                        })
+                    {
+                        return Err(CommandFailure::usage(
+                            "--where conclusion needs a pull request, workflow or branch. Leave it off or add a /pull/42 link.",
+                        ));
+                    }
+                    choices = Some(values);
+                }
+                _ => {
+                    return Err(CommandFailure::usage(
+                        "Use --where branch=main and --where conclusion=success,failure at most once each.",
+                    ));
+                }
+            }
         }
-        let choices = filter.unwrap_or("conclusion=failure,timed_out,startup_failure");
-        let Some(values) = choices.strip_prefix("conclusion=") else {
-            return Err(CommandFailure::usage(
-                "Use --where conclusion=success,failure.",
-            ));
-        };
         let mut conclusions = Vec::new();
-        for value in values.split(',') {
-            let word = GithubWord::new(value).map_err(|error| {
+        for value in choices
+            .unwrap_or("failure,timed_out,startup_failure")
+            .split(',')
+        {
+            conclusions.push(GithubWord::new(value).map_err(|error| {
                 CommandFailure::usage(format!(
                     "{value:?}: {error}. Use --where conclusion=success,failure."
                 ))
-            })?;
-            conclusions.push(word);
+            })?);
         }
         Ok(Self {
             links,
             conclusions,
+            branches,
             note,
             consent: if asked {
                 WatchConsent::Requested
@@ -573,21 +605,45 @@ impl SubscriptionRequest {
     }
 
     pub fn description(&self) -> String {
+        let conclusions = self
+            .conclusions
+            .iter()
+            .map(GithubWord::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let quiet = if self.conclusions.iter().any(|c| c.as_str() == "success") {
+            ""
+        } else {
+            " Passing runs stay quiet. To hear passes too, add success to --where conclusion."
+        };
+        let quoted = |word: &str| word.replace('\'', "'\\''");
         let mut lines = Vec::new();
         for link in &self.links {
             let detail = match link {
-                GithubLink::Pull(pr) => {
-                    let conclusions = self
-                        .conclusions
-                        .iter()
-                        .map(GithubWord::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let quiet = if self.conclusions.iter().any(|c| c.as_str() == "success") {
-                        ""
+                GithubLink::Workflow { repository, file } => {
+                    let branches = if self.branches.is_empty() {
+                        "the default branch".to_owned()
                     } else {
-                        " Passing runs stay quiet."
+                        self.branches
+                            .iter()
+                            .map(GitRefName::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     };
+                    let reference = self.branches.first().map_or_else(String::new, |branch| {
+                        format!(" --ref '{}'", quoted(branch.as_str()))
+                    });
+                    format!(
+                        "runs of this workflow on {branches} in {repository} ending in {conclusions}. Forks stay quiet.{quiet} Check the file: gh repo read-file '.github/workflows/{}' -R {repository}{reference}",
+                        quoted(file.as_str())
+                    )
+                }
+                GithubLink::Branch { repository, branch } => format!(
+                    "only branch {} in {repository} counts. Any workflow ending in {conclusions} wakes you. Forks stay quiet.{quiet} Check the branch: gh api 'repos/{repository}/branches/{}'",
+                    branch.as_str(),
+                    quoted(branch.as_str())
+                ),
+                GithubLink::Pull(pr) => {
                     format!(
                         "runs on the current commit ending in {conclusions}, and closing, which ends this link.{quiet} Check now: gh pr checks {} -R {}",
                         pr.number, pr.repository
@@ -622,7 +678,7 @@ fn following(
     let description = request.description();
     let fallback = request.links.iter().find_map(|link| match link {
         GithubLink::Pull(pr) => Some(format!("\nRuns from forks and merge queues name no pull request and aren't heard by its link. Use: {}", checks_watch_for(pr))),
-        GithubLink::Issue(_) | GithubLink::Run { .. } | GithubLink::Discussion(_) => None,
+        GithubLink::Issue(_) | GithubLink::Run { .. } | GithubLink::Workflow { .. } | GithubLink::Branch { .. } | GithubLink::Discussion(_) => None,
     }).unwrap_or_default();
     let (summary, before) = match registrar.subscribe(request)? {
         Subscribed::New(summary) => (summary, String::new()),
@@ -817,7 +873,7 @@ pub(crate) fn wake(
             filter,
             asked,
         } => {
-            let mut request = SubscriptionRequest::read(values, filter.as_deref(), asked)?;
+            let mut request = SubscriptionRequest::read(values, &filter, asked)?;
             if !asked && context.invoker.questions().is_none() {
                 request.consent = WatchConsent::NoButtons;
             }
@@ -972,10 +1028,17 @@ mod tests {
             ("pull/42#discussion", "pull/42"),
             ("issues/42#comment", "issues/42"),
             ("actions/runs/981/job/7", "actions/runs/981"),
+            ("actions/workflows/CI.yaml", "actions/workflows/CI.yaml"),
+            ("tree/release/1.2", "tree/release/1.2"),
+            ("tree/release%2F1.2", "tree/release/1.2"),
+            ("commits/release/1.2", "tree/release/1.2"),
+            ("commits/release%2f1.2", "tree/release/1.2"),
+            ("tree/Main/src/%23%252F", "tree/Main/src/%23%252F"),
         ] {
             let link: super::GithubLink = format!("https://github.com/Owner/Repo/{page}")
                 .parse()
                 .unwrap();
+            assert_eq!(link.to_string().parse::<super::GithubLink>().unwrap(), link);
             assert_eq!(
                 link.to_string(),
                 format!("https://github.com/owner/repo/{resource}")
@@ -985,7 +1048,7 @@ mod tests {
             .map(|id| format!("https://github.com/owner/repo/pull/{id}"))
             .collect();
         urls.insert(7, "check".to_owned());
-        let request = super::SubscriptionRequest::read(urls, None, false).unwrap();
+        let request = super::SubscriptionRequest::read(urls, &[], false).unwrap();
         assert_eq!(request.links.len(), 16);
         assert_eq!(request.note, "check");
         assert_eq!(
@@ -1045,7 +1108,7 @@ mod tests {
                         values,
                         filter,
                         asked,
-                    } => super::SubscriptionRequest::read(values, filter.as_deref(), asked)
+                    } => super::SubscriptionRequest::read(values, &filter, asked)
                         .unwrap()
                         .links[0]
                         .capability(),

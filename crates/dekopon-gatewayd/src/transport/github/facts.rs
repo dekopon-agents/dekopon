@@ -2,7 +2,9 @@ use super::GithubEvent as E;
 use dekopon_core::github::{self, *};
 use serde_json::Value;
 
-use crate::pr_subscription::{FinishedRun, News, PullRequestReport, RunAttempt};
+use crate::pr_subscription::{FinishedRun, LocalRun, News, PullRequestReport, RunAttempt};
+
+const WORKFLOWS: &str = ".github/workflows/";
 
 fn text<T>(
     root: &Value,
@@ -67,6 +69,7 @@ fn pull_requests(root: &Value, repository: GithubId) -> Option<BoundedVec<Github
     BoundedVec::new(numbers).ok()
 }
 pub(super) fn report(root: &Value, event: &github::GithubEvent) -> Option<PullRequestReport> {
+    let mut local = None;
     let (numbers, news) = match (event.event, event.action.as_ref()?.as_str(), &event.target) {
         (E::Issues, "closed", Target::Issue { .. }) => (vec![event.number?], News::IssueClosed),
         (E::PullRequest, "closed", Target::PullRequest { pull_request }) => (
@@ -89,6 +92,17 @@ pub(super) fn report(root: &Value, event: &github::GithubEvent) -> Option<PullRe
                 })
                 .filter_map(|pr| number(pr, "/number"))
                 .collect();
+            if id(body, "/head_repository/id") == Some(event.repository.id)
+                && let Some(branch) = &event.author_set.head_ref
+            {
+                local = Some(LocalRun {
+                    branch: branch.clone(),
+                    default_branch: reference(root, "/repository/default_branch"),
+                    workflow: text(body, "/path", |path| {
+                        WorkflowFile::new(path.strip_prefix(WORKFLOWS).ok_or(GithubFactError)?)
+                    }),
+                });
+            }
             let path = reference(body, "/path");
             let finished = FinishedRun {
                 run: RunAttempt {
@@ -109,6 +123,7 @@ pub(super) fn report(root: &Value, event: &github::GithubEvent) -> Option<PullRe
         _ => return None,
     };
     Some(PullRequestReport {
+        local,
         repository: event.repository.full_name.clone(),
         numbers,
         news,
@@ -412,8 +427,7 @@ pub(super) fn parse(root: &Value, event: E, delivery: &str) -> Option<github::Gi
         E::WorkflowRun => {
             let r = root.get("workflow_run")?;
             run_author(r, &mut author)?;
-            author.run_path =
-                reference(r, "/path").filter(|p| p.as_str().starts_with(".github/workflows/"));
+            author.run_path = reference(r, "/path").filter(|p| p.as_str().starts_with(WORKFLOWS));
             at = r.get("updated_at").and_then(timestamp);
             Target::Run {
                 run: RunFacts {

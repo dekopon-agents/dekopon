@@ -1001,7 +1001,9 @@ impl SessionWakes {
                 needs(GithubEvent::PullRequest, "pull requests")
             }
             GithubLink::Issue(_) => needs(GithubEvent::Issues, "issues"),
-            GithubLink::Run { .. } => needs(GithubEvent::WorkflowRun, "workflow runs"),
+            GithubLink::Run { .. } | GithubLink::Workflow { .. } | GithubLink::Branch { .. } => {
+                needs(GithubEvent::WorkflowRun, "workflow runs")
+            }
             GithubLink::Discussion(_) => {
                 needs(GithubEvent::Discussion, "discussions")?;
                 Err(WakeRefusal::Discussion(link.clone()))

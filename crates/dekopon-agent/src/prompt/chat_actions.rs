@@ -248,8 +248,11 @@ fn invalid_watches_explain_the_supported_forms_without_invoking_or_asking() {
         format!("{repo}/issues"),
         format!("{repo}/blob/main/file"),
         format!("{repo}/commit/abc"),
-        format!("{repo}/tree/main"),
-        format!("{repo}/actions/workflows/ci.yml"),
+        format!("{repo}/tree/"),
+        format!("{repo}/commits/%FF"),
+        format!("{repo}/tree/main?filter=all"),
+        format!("{repo}/actions/workflows/"),
+        format!("{repo}/actions/workflows/sub%2Fci.yml"),
         format!("{repo}/pull/42?filter=all"),
         format!("{repo}/issues/0"),
         format!("{repo}/actions/runs/1/attempts/0"),
@@ -267,12 +270,23 @@ fn invalid_watches_explain_the_supported_forms_without_invoking_or_asking() {
             "/pull/42",
             "/issues/42",
             "/actions/runs/981[/attempts/2]",
+            "/actions/workflows/ci.yml",
+            "/tree/main",
+            "/commits/main",
         ] {
             assert!(result.output.contains(hint), "{form}: {result:?}");
         }
     }
     for (link, filter, hint) in [
         ("issues/42", "conclusion=success", "needs a pull request"),
+        ("tree/main", "branch=other", "needs a workflow"),
+        ("pull/42", "branch=main", "needs a workflow"),
+        ("actions/workflows/ci.yml", "branch=", "Use --where branch"),
+        (
+            "actions/workflows/ci.yml",
+            "branch=main --where branch=other",
+            "at most once",
+        ),
         ("pull/42", "status=completed", "Use --where"),
         ("pull/42", "conclusion=success,", "Use --where"),
     ] {
