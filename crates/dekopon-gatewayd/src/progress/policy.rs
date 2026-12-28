@@ -65,10 +65,13 @@ pub(super) enum Finalizing {
 }
 
 enum EditFailure {
-    Late,
-    Skipped,
-    Refused(&'static str),
-    MayHaveLanded(TransportError),
+    Refused(TransportError),
+    Unconfirmed(EditCause),
+}
+
+enum EditCause {
+    Deadline,
+    Reply(TransportError),
 }
 
 impl EditFailure {
@@ -77,23 +80,18 @@ impl EditFailure {
     ) -> Result<(), Self> {
         match edited {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(TransportError::Undelivered {
-                fate: PostFate::Unconfirmed,
-                source,
-                ..
-            })) => Err(Self::MayHaveLanded(*source)),
-            Ok(Err(TransportError::ProgressCooldown)) => Err(Self::Skipped),
-            Ok(Err(error)) => Err(Self::Refused(error.category())),
-            Err(_elapsed) => Err(Self::Late),
+            Ok(Err(error)) => Err(match error.fate() {
+                PostFate::Refused => Self::Refused(error),
+                PostFate::Unconfirmed => Self::Unconfirmed(EditCause::Reply(error)),
+            }),
+            Err(_elapsed) => Err(Self::Unconfirmed(EditCause::Deadline)),
         }
     }
 
     fn category(&self) -> &'static str {
         match self {
-            Self::Late => DEADLINE_MISSED,
-            Self::Skipped => TransportError::ProgressCooldown.category(),
-            Self::Refused(category) => category,
-            Self::MayHaveLanded(source) => source.category(),
+            Self::Unconfirmed(EditCause::Deadline) => DEADLINE_MISSED,
+            Self::Refused(error) | Self::Unconfirmed(EditCause::Reply(error)) => error.category(),
         }
     }
 }
@@ -261,7 +259,7 @@ struct Coordination {
     state: AtomicU8,
     changed: Notify,
     accepted: dekopon_concurrency::Mutex<Option<String>>,
-    posts: dekopon_concurrency::Mutex<Vec<PostReceipt>>,
+    posts: dekopon_concurrency::Mutex<Posts>,
     reminder: dekopon_concurrency::Mutex<Reminder>,
 }
 
@@ -278,10 +276,16 @@ impl Default for Coordination {
             state: AtomicU8::default(),
             changed: Notify::new(),
             accepted: dekopon_concurrency::Mutex::new("progress.accepted", None),
-            posts: dekopon_concurrency::Mutex::new("progress.posts", Vec::new()),
+            posts: dekopon_concurrency::Mutex::new("progress.posts", Posts::default()),
             reminder: dekopon_concurrency::Mutex::new("progress.reminder", Reminder::Absent),
         }
     }
+}
+
+#[derive(Default)]
+struct Posts {
+    receipts: Vec<PostReceipt>,
+    sending: usize,
 }
 
 enum PostReceipt {
@@ -291,7 +295,33 @@ enum PostReceipt {
 
 impl Coordination {
     fn has_posts(&self) -> bool {
-        !self.posts.lock().is_empty()
+        !self.posts.lock().receipts.is_empty()
+    }
+
+    // Cancellation can reach the renderer before the sending thread records whether dispatch began.
+    async fn posted_since(&self, count: usize) -> bool {
+        let deadline = Instant::now() + CALL_DEADLINE;
+        loop {
+            let changed = {
+                let posts = self.posts.lock();
+                if posts.receipts.len() > count {
+                    return true;
+                }
+                if posts.sending == 0 {
+                    return false;
+                }
+                self.changed.notified()
+            };
+            let receipt = dekopon_concurrency::wait("progress.post_receipt", changed);
+            if let Err(error) = tokio::time::timeout_at(deadline, receipt).await {
+                tracing::debug!(
+                    event = "gateway_post_receipt_timeout",
+                    %error,
+                    "gateway.post.receipt.timeout"
+                );
+                return true;
+            }
+        }
     }
 
     fn take_failure_line(&self, reason: &str) -> Option<String> {
@@ -317,13 +347,14 @@ impl Coordination {
             Err(PostError::FilesUnclear) => {
                 self.posts
                     .lock()
+                    .receipts
                     .push(PostReceipt::Confirmed(text.to_owned()));
                 return;
             }
             Err(
                 PostError::Unclear { .. } | PostError::Unconfirmed { .. } | PostError::Interrupted,
             ) => {
-                self.posts.lock().push(PostReceipt::Unclear);
+                self.posts.lock().receipts.push(PostReceipt::Unclear);
                 return;
             }
             Err(
@@ -341,7 +372,10 @@ impl Coordination {
                 delivered.push_str(&format!("\n[attached {file}]"));
             }
         }
-        self.posts.lock().push(PostReceipt::Confirmed(delivered));
+        self.posts
+            .lock()
+            .receipts
+            .push(PostReceipt::Confirmed(delivered));
     }
 
     fn seal(&self) {
@@ -686,6 +720,7 @@ impl ProgressPolicy {
                 .collect();
             let reply = OutboundReply::with_images(text.to_owned(), images);
             if service != PostService::Slack {
+                coordination.posts.lock().sending += 1;
                 let outcome = runtime.block_on(async {
                     let mut dispatch = MessageDispatch::Preparing;
                     tokio::select! {
@@ -706,6 +741,10 @@ impl ProgressPolicy {
                     })
                 });
                 coordination.record_post(text, files, &outcome);
+                coordination.posts.lock().sending -= 1;
+                if !coordination.running() {
+                    coordination.changed.notify_waiters();
+                }
                 return PostReport {
                     messages: Vec::new(),
                     rate_limit_wait: Duration::ZERO,
@@ -766,6 +805,7 @@ impl ProgressPolicy {
     pub(crate) fn posted_text(&self) -> Option<String> {
         let posts = self.coordination.posts.lock();
         let confirmed = posts
+            .receipts
             .iter()
             .filter_map(|receipt| match receipt {
                 PostReceipt::Confirmed(text) => Some(text.as_str()),
@@ -1169,6 +1209,8 @@ impl Delivery {
                     | TransportError::NonUtf8Credential { .. }
                     | TransportError::Request(_)
                     | TransportError::MediaUpload(_)
+                    | TransportError::Unclear(_)
+                    | TransportError::Misaddressed
                     | TransportError::Service { .. }
                     | TransportError::ReplyRefused { .. }
                     | TransportError::SessionStartLimit { .. }
@@ -1231,6 +1273,12 @@ enum Reaction {
     Finished(Result<(), CallFailure>),
 }
 
+#[derive(Default)]
+struct Position {
+    steers: u32,
+    posts: usize,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "the existing renderer independently tracks each native surface's attempted writes"
@@ -1257,7 +1305,7 @@ struct Live {
     plan: Option<watch::Receiver<Option<Plan>>>,
     cards: Option<Cards>,
     live_answer: Option<LiveAnswer>,
-    steers_at_post: u32,
+    position_at_post: Position,
     streaming: bool,
     visibility: Visibility,
     answer: AnswerPlace,
@@ -1317,7 +1365,7 @@ impl Live {
             plan: None,
             cards: None,
             live_answer: None,
-            steers_at_post: 0,
+            position_at_post: Position::default(),
             streaming: false,
             visibility: inputs.visibility,
             answer: inputs.answer,
@@ -1352,6 +1400,13 @@ impl Live {
             sent: None,
             preview: None,
             sign: inputs.sign,
+        }
+    }
+
+    fn position(&self) -> Position {
+        Position {
+            steers: self.counters.steers.load(Ordering::Relaxed),
+            posts: self.coordination.posts.lock().receipts.len(),
         }
     }
 
@@ -1776,7 +1831,9 @@ impl Live {
         self.state.elapsed = now.saturating_duration_since(self.started);
         let text = self.line(line);
         let creating = status_text.is_none() && self.message.is_none();
-        let steers_at_post = self.counters.steers.load(Ordering::Relaxed);
+        if creating {
+            self.position_at_post = self.position();
+        }
         let outcome = if let Some(status_text) = status_text {
             self.status_text = StatusTextState::Showing;
             self.counters
@@ -1816,7 +1873,6 @@ impl Live {
             Ok(posted) => {
                 breaker.succeeded();
                 if let Some(message) = posted {
-                    self.steers_at_post = steers_at_post;
                     self.message = Some(message);
                 }
                 tracing::debug!(
@@ -1917,7 +1973,9 @@ impl Live {
         let chars = text.text.as_str().chars().count();
         let cancel = self.cancel_control();
         let creating = self.message.is_none();
-        let steers_at_post = self.counters.steers.load(Ordering::Relaxed);
+        if creating {
+            self.position_at_post = self.position();
+        }
         let outcome = self
             .counters
             .bounded(stream.show(&target, self.message.as_ref(), &text, cancel))
@@ -1927,9 +1985,6 @@ impl Live {
         match outcome {
             Ok(message) => {
                 self.breakers.stream.succeeded();
-                if creating {
-                    self.steers_at_post = steers_at_post;
-                }
                 self.message = Some(message);
                 self.streaming = true;
                 tracing::debug!(
@@ -2649,13 +2704,20 @@ impl Live {
             Ok(delivery) => return delivery,
             Err(reply) => reply,
         };
+        if self.message.is_none() {
+            return self.deliver_as(reply, finalizing).await;
+        }
         let moved = match self.answer {
             AnswerPlace::Reply => true,
             AnswerPlace::Progress => {
-                self.counters.steers.load(Ordering::Relaxed) > self.steers_at_post
+                self.counters.steers.load(Ordering::Relaxed) > self.position_at_post.steers
+                    || self
+                        .coordination
+                        .posted_since(self.position_at_post.posts)
+                        .await
             }
         };
-        if self.message.is_some() && (moved || reply.replaces.is_some()) {
+        if moved || reply.replaces.is_some() {
             self.discard().await;
             return self.deliver_as(reply, finalizing).await;
         }
@@ -2717,10 +2779,10 @@ impl Live {
                 }
                 Some(Err(failure)) => {
                     match &failure {
-                        EditFailure::Skipped => self.counters.skipped(),
-                        EditFailure::Late
-                        | EditFailure::Refused(_)
-                        | EditFailure::MayHaveLanded(_) => tracing::debug!(
+                        EditFailure::Refused(TransportError::ProgressCooldown) => {
+                            self.counters.skipped()
+                        }
+                        EditFailure::Refused(_) | EditFailure::Unconfirmed(_) => tracing::debug!(
                             event = "gateway_progress_rendered",
                             transport = %self.transport,
                             primitive = "finalize",
@@ -2729,39 +2791,22 @@ impl Live {
                             "gateway.progress.rendered"
                         ),
                     }
-                    let may_have_landed = match message.target {
-                        LivenessTarget::Slack { .. }
-                        | LivenessTarget::Discord { .. }
-                        | LivenessTarget::Telegram { .. } => true,
-                        LivenessTarget::Fauxlack { .. } | LivenessTarget::WhatsApp { .. } => false,
-                    };
-                    match (failure, finalizing) {
-                        // The edit may still land, so the progress message is left as it is and the
-                        // answer is not posted again.
-                        (EditFailure::MayHaveLanded(source), Finalizing::Answer) => {
+                    match (&failure, finalizing) {
+                        (EditFailure::Unconfirmed(cause), Finalizing::Answer) => {
                             self.message = None;
-                            return Delivery::unconfirmed(
-                                source.category(),
-                                UndeliveredAnswer::said(&source, self.reply.service()),
-                            );
+                            let said = match cause {
+                                EditCause::Deadline => DEADLINE_MISSED.to_owned(),
+                                EditCause::Reply(source) => {
+                                    UndeliveredAnswer::said(source, self.reply.service())
+                                }
+                            };
+                            return Delivery::unconfirmed(failure.category(), said);
                         }
-                        (EditFailure::Late, Finalizing::Answer) if may_have_landed => {
+                        (EditFailure::Unconfirmed(EditCause::Deadline), Finalizing::Line) => {
                             self.message = None;
-                            return Delivery::unconfirmed(
-                                DEADLINE_MISSED,
-                                DEADLINE_MISSED.to_owned(),
-                            );
                         }
-                        (EditFailure::Late, _) => {
-                            self.message = None;
-                            return self.deliver_as(reply, finalizing).await;
-                        }
-                        (
-                            EditFailure::Skipped
-                            | EditFailure::Refused(_)
-                            | EditFailure::MayHaveLanded(_),
-                            _,
-                        ) => {}
+                        (EditFailure::Unconfirmed(EditCause::Reply(_)), Finalizing::Line)
+                        | (EditFailure::Refused(_), _) => {}
                     }
                 }
                 None => {}

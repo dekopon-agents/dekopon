@@ -1116,7 +1116,7 @@ impl SlackTransport {
         &mut self,
         channel: &str,
     ) -> Result<SlackChannelKind, ChannelKindLookupError> {
-        if channel.is_empty() || !channel.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        if !valid_channel(channel) {
             return Err(ChannelKindLookupError::InvalidChannelId);
         }
         const METHOD: &str = "conversations.info";
@@ -1666,6 +1666,7 @@ impl PostFailure {
     fn after(self, confirmed: usize) -> TransportError {
         match self {
             Self::Stopped => TransportError::AnswerStopped { confirmed },
+            Self::Lost(_, TransportError::Misaddressed) => TransportError::Misaddressed,
             Self::Lost(fate, source) => TransportError::Undelivered {
                 confirmed,
                 fate,
@@ -2178,8 +2179,7 @@ impl ChatHistory for SlackReplier {
         let channel = conversation.id.to_ascii_uppercase();
         if !canonical_timestamp(root)
             || !canonical_timestamp(message_ts)
-            || channel.is_empty()
-            || !channel.bytes().all(|b| b.is_ascii_alphanumeric())
+            || !valid_channel(&channel)
         {
             return Ok(None);
         }
@@ -2365,6 +2365,34 @@ impl SteerAck for SlackReplier {
     }
 }
 
+fn valid_channel(channel: &str) -> bool {
+    !channel.is_empty() && channel.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn reply_address(target: &ReplyTarget) -> Result<(&str, Option<&str>), TransportError> {
+    let ReplyTarget::Slack { channel, thread_ts } = target else {
+        return Err(TransportError::Misaddressed);
+    };
+    if !valid_channel(channel)
+        || thread_ts
+            .as_deref()
+            .is_some_and(|ts| !canonical_timestamp(ts))
+    {
+        return Err(TransportError::Misaddressed);
+    }
+    Ok((channel, thread_ts.as_deref()))
+}
+
+fn progress_channel(message: &MessageRef) -> Result<&str, TransportError> {
+    let LivenessTarget::Slack { channel_id, .. } = &message.target else {
+        return Err(TransportError::Misaddressed);
+    };
+    if !valid_channel(channel_id) || !canonical_timestamp(&message.id) {
+        return Err(TransportError::Misaddressed);
+    }
+    Ok(channel_id)
+}
+
 #[async_trait]
 impl ProgressMessage for SlackReplier {
     fn limits(&self) -> ProgressLimits {
@@ -2381,7 +2409,7 @@ impl ProgressMessage for SlackReplier {
         cancel: bool,
     ) -> Result<MessageRef, TransportError> {
         let LivenessTarget::Slack { thread_ts, .. } = target else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
         let mut body = self.progress_body(target, text, cancel)?;
         body["thread_ts"] = json!(thread_ts);
@@ -2395,6 +2423,7 @@ impl ProgressMessage for SlackReplier {
         text: &ProgressText,
         cancel: bool,
     ) -> Result<(), TransportError> {
+        progress_channel(message)?;
         let mut body = self.progress_body(&message.target, text, cancel)?;
         body["ts"] = json!(message.id);
         self.liveness_call("chat.update", &body).await.map(|_| ())
@@ -2406,6 +2435,7 @@ impl ProgressMessage for SlackReplier {
         text: &ProgressText,
     ) -> Result<(), TransportError> {
         const METHOD: &str = "chat.update";
+        progress_channel(message)?;
         let mut body = self.progress_body(&message.target, text, false)?;
         body["ts"] = json!(message.id);
         let request = self.json_request(METHOD, &body)?;
@@ -2415,9 +2445,7 @@ impl ProgressMessage for SlackReplier {
     }
 
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
-        let LivenessTarget::Slack { channel_id, .. } = &message.target else {
-            return Err(TransportError::Response);
-        };
+        let channel_id = progress_channel(message)?;
         self.remove(
             "chat.delete",
             &json!({ "channel": channel_id, "ts": message.id }),
@@ -2431,9 +2459,7 @@ impl ProgressMessage for SlackReplier {
         message: &MessageRef,
         reply: &OutboundReply,
     ) -> Result<(), TransportError> {
-        let LivenessTarget::Slack { channel_id, .. } = &message.target else {
-            return Err(TransportError::Response);
-        };
+        let channel_id = progress_channel(message)?;
         if !reply.images.is_empty() {
             return Err(TransportError::Service {
                 code: "answer-has-attachments".into(),
@@ -2506,9 +2532,7 @@ impl TextPosts<'_> {
         sent: &mut Sent,
     ) -> Result<(), PostFailure> {
         let refused = |error| PostFailure::Lost(PostFate::Refused, error);
-        let ReplyTarget::Slack { channel, thread_ts } = target else {
-            return Err(refused(TransportError::Response));
-        };
+        let (channel, thread_ts) = reply_address(target).map_err(refused)?;
         let mut body = json!({ "channel": channel, "text": text });
         match formatting {
             Formatting::Blocks(footer, tables) => {
@@ -2548,8 +2572,7 @@ impl TextPosts<'_> {
         };
         self.driver
             .remember_answer(channel, &timestamp, text, self.reply.slack_turn.as_ref());
-        self.driver
-            .remember_posted(channel, thread_ts.as_deref(), &timestamp);
+        self.driver.remember_posted(channel, thread_ts, &timestamp);
         sent.messages.push(timestamp);
         Ok(())
     }
@@ -2721,9 +2744,7 @@ impl SlackReplier {
         sent: &mut Sent,
     ) -> Result<(), TransportError> {
         let mut images = super::hydration::ImageQueue::new(std::mem::take(&mut reply.images));
-        let ReplyTarget::Slack { channel, thread_ts } = target else {
-            return Err(TransportError::Response);
-        };
+        let (channel, thread_ts) = reply_address(target)?;
         let names = images.filenames();
         let mut uploaded = Vec::with_capacity(names.len());
         let mut missing = Vec::new();
@@ -2775,7 +2796,7 @@ impl SlackReplier {
                 return Err(TransportError::AnswerStopped { confirmed: 0 });
             }
             let shared = self
-                .share_files(channel, thread_ts.as_deref(), &reply, &files.uploaded, sent)
+                .share_files(channel, thread_ts, &reply, &files.uploaded, sent)
                 .await;
             match shared {
                 Ok(()) => return files.shared(sent),
@@ -2819,9 +2840,7 @@ impl SlackReplier {
         stop: ShareStop<'_>,
         sent: &mut Sent,
     ) -> Result<(), TransportError> {
-        let ReplyTarget::Slack { channel, thread_ts } = target else {
-            return Err(TransportError::Response);
-        };
+        let (channel, thread_ts) = reply_address(target)?;
         let posts = |reply| TextPosts {
             driver: self,
             reply,
@@ -2839,7 +2858,7 @@ impl SlackReplier {
         let shared = self
             .share_files(
                 channel,
-                thread_ts.as_deref(),
+                thread_ts,
                 &OutboundReply::text(String::new()),
                 &files.uploaded,
                 sent,
@@ -3180,16 +3199,14 @@ impl SlackReplier {
         text: &ProgressText,
         cancel: bool,
     ) -> Result<MessageRef, TransportError> {
-        let ReplyTarget::Slack { thread_ts, .. } = reply else {
-            return Err(TransportError::Response);
-        };
+        let (_, thread_ts) = reply_address(reply)?;
         let mut body = self.progress_body(target, text, cancel)?;
         if let Some(thread_ts) = thread_ts {
             body["thread_ts"] = json!(thread_ts);
         }
         // Tells a refused post from one that may have landed, which is never sent again.
         let answer = self.change_message("chat.postMessage", &body).await?;
-        self.posted_progress(target, thread_ts.as_deref(), &answer)
+        self.posted_progress(target, thread_ts, &answer)
     }
 
     fn posted_progress(
@@ -3199,7 +3216,7 @@ impl SlackReplier {
         answer: &Value,
     ) -> Result<MessageRef, TransportError> {
         let LivenessTarget::Slack { channel_id, .. } = target else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
         let (Some(posted_channel), Some(timestamp)) =
             (answer["channel"].as_str(), answer["ts"].as_str())
@@ -3229,7 +3246,7 @@ impl SlackReplier {
             ..
         } = target
         else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
         let mut blocks = vec![match text {
             ProgressText::Line(line) => markdown_block(line),
@@ -3331,18 +3348,11 @@ impl SlackReplier {
             .await
     }
 
-    // A change that may have reached Slack comes back as `Undelivered` and `Unconfirmed`, so an
-    // answer's edit is never sent again.
     async fn change_message(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
         let request = self.json_request(method, body)?;
         let sent = self.pauses.send(Call::now(method), || request.try_clone());
         sent.await.map_err(|failed| match failed {
-            Failed::Unclear(source) => TransportError::Undelivered {
-                confirmed: 0,
-                fate: PostFate::Unconfirmed,
-                files: PostFate::Refused,
-                source: Box::new(source),
-            },
+            Failed::Unclear(source) => TransportError::Unclear(Box::new(source)),
             Failed::Refused { .. } | Failed::Paused | Failed::Stopped => failed.into(),
         })
     }
@@ -3904,6 +3914,8 @@ impl PermanentReactionError {
             | TransportError::Subject(_)
             | TransportError::AnswerStopped { .. }
             | TransportError::Undelivered { .. }
+            | TransportError::Unclear(_)
+            | TransportError::Misaddressed
             | TransportError::Entropy(_) => None,
         }
     }
@@ -7557,7 +7569,16 @@ mod driver_tests {
                 "/api/chat.update" => (status, json!({"ok": false, "error": code})),
                 _ => accepting(path, body),
             });
-            edit_answer(&mock, &text).await.unwrap_err();
+            let error = edit_answer(&mock, &text).await.unwrap_err();
+            if code == "internal_error" || status == 503 {
+                assert!(
+                    matches!(
+                        error,
+                        dekopon_agent::attachment::MessageError::Unclear { cause: "service" }
+                    ),
+                    "{error:?}"
+                );
+            }
             assert_eq!(edits(&mock).len(), 1, "{status} {code}");
         }
     }

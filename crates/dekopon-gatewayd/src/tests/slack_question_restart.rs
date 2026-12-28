@@ -342,26 +342,62 @@ async fn a_restart_changes_nothing_a_question_showed_and_its_first_press_is_the_
     );
 }
 
-fn sixteen_link_watch() -> String {
+fn sixteen_link_watch(note: &str) -> String {
     let mut watch = String::from("Set this GitHub watch here?\n");
     for id in 1..=16 {
         watch.push_str(&format!(
-            "https://github.com/acme/widget/pull/{id}: runs on the current commit ending in failure, timed_out, startup_failure, and closing, which ends this link. Passing runs stay quiet. Check now: gh pr checks {id} -R acme/widget\n"
+            "https://github.com/acme/widget/pull/{id}: runs on the current commit ending in failure, timed_out, startup_failure, and closing, which ends this link. Passing runs stay quiet. To hear passes too, add success to --where conclusion. Check now: gh pr checks {id} -R acme/widget\n"
         ));
     }
-    watch.push_str("Report the failing checks & include the first error for each pull request.\n");
+    watch.push_str(note);
+    watch.push_str("\n\nYes also lets me set future repeating reminders and GitHub watches for you across chats. Just this once allows only this one. The other choices skip this and stop suggestions for 30 days or forever.");
+    watch
+}
+
+fn long_watch() -> String {
+    let mut note = String::from(
+        "Report the failing checks & include the first error for each pull request.\n",
+    );
     for id in 1..=16 {
-        watch.push_str(&format!(
+        note.push_str(&format!(
             "#{id}: compare the logs with build <baseline-{id}>.\n"
         ));
     }
-    watch.push_str("\nYes also lets me set future repeating reminders and GitHub watches for you across chats. Just this once allows only this one. The other choices skip this and stop suggestions for 30 days or forever.");
+    let watch = sixteen_link_watch(note.trim_end());
     assert!(watch.chars().count() > 4_000);
     watch
 }
 
+const REPEAT_LABELS: [&str; 4] = ["Yes", "Just this once", "Not for 30 days", "Never"];
+
+fn assert_repeat_offer<'a>(post: &'a Value, question: &str) -> &'a [Value] {
+    let (actions, sections) = post["blocks"].as_array().unwrap().split_last().unwrap();
+    let mut shown = String::new();
+    for block in sections {
+        assert_eq!(block["type"], "section");
+        assert_eq!(block["text"]["type"], "plain_text");
+        let part = block["text"]["text"].as_str().unwrap();
+        let length = part.chars().count();
+        assert!(
+            (1..=3_000).contains(&length),
+            "{length} characters in one section"
+        );
+        shown.push_str(part);
+    }
+    assert_eq!(shown, question);
+    assert!(notification_length(post["text"].as_str().unwrap()) <= 3_000);
+    assert_eq!(actions["type"], "actions");
+    let buttons = actions["elements"].as_array().unwrap();
+    assert_eq!(buttons.len(), REPEAT_LABELS.len());
+    for (button, label) in buttons.iter().zip(REPEAT_LABELS) {
+        assert_eq!(button["type"], "button");
+        assert_eq!(button["text"]["text"], label);
+    }
+    sections
+}
+
 fn assert_repeat_notifications(post: &Value, edit: &Value, question: &str) {
-    let labels = "Yes / Just this once / Not for 30 days / Never";
+    let labels = REPEAT_LABELS.join(" / ");
     let (proposal, consent) = question.rsplit_once("\n\n").unwrap();
     for (body, selection) in [(post, ""), (edit, "\nSelected: Just this once")] {
         let text = body["text"].as_str().unwrap();
@@ -384,11 +420,7 @@ fn assert_repeat_notifications(post: &Value, edit: &Value, question: &str) {
 async fn a_long_repeat_offer_and_its_choice_survive_restart_in_one_message() {
     let routes = any_chat("reviewer").await;
     let limit = format!("{}<🔎&", "a".repeat(2_997));
-    for (proposal, count) in [
-        (sixteen_link_watch(), 2),
-        (format!("{limit}>"), 2),
-        (limit, 1),
-    ] {
+    for (proposal, count) in [(long_watch(), 2), (format!("{limit}>"), 2), (limit, 1)] {
         let question = Question {
             kind: dekopon_shell::QuestionKind::RepeatingWakes,
             question: proposal,
@@ -399,28 +431,8 @@ async fn a_long_repeat_offer_and_its_choice_survive_restart_in_one_message() {
             diff_url: None,
         };
         let (asker, post) = posted(Chat::Group, question.clone()).await;
-        let (actions, sections) = post["blocks"].as_array().unwrap().split_last().unwrap();
-        let mut shown = String::new();
-        for block in sections {
-            assert_eq!(block["type"], "section");
-            assert_eq!(block["text"]["type"], "plain_text");
-            let part = block["text"]["text"].as_str().unwrap();
-            let length = part.chars().count();
-            assert!(
-                (1..=3_000).contains(&length),
-                "{length} characters in one section"
-            );
-            shown.push_str(part);
-        }
-        assert_eq!(shown, question.question);
+        let sections = assert_repeat_offer(&post, &question.question);
         assert_eq!(sections.len(), count);
-        assert!(notification_length(post["text"].as_str().unwrap()) <= 3_000);
-        assert_eq!(actions["type"], "actions");
-        let buttons = actions["elements"].as_array().unwrap();
-        assert_eq!(buttons.len(), 4);
-        for (button, label) in buttons.iter().zip(&question.choices) {
-            assert_eq!(button["text"]["text"], *label);
-        }
         let message = as_slack_returns(post.clone());
         let mut transport = gateway(vec![
             press_frame("U2", &message, 0),
@@ -443,14 +455,14 @@ async fn a_long_repeat_offer_and_its_choice_survive_restart_in_one_message() {
         assert_eq!(slack_size_error("chat.update", &rebuilt.edit), None);
         let fallback = rebuilt.edit["text"].as_str().unwrap();
         assert!(fallback.ends_with("Selected: Just this once"));
-        if shown.contains('\n') {
+        if question.question.contains('\n') {
             assert!(
                 sections[0]["text"]["text"]
                     .as_str()
                     .unwrap()
                     .ends_with('\n')
             );
-            assert_repeat_notifications(&post, &rebuilt.edit, &shown);
+            assert_repeat_notifications(&post, &rebuilt.edit, &question.question);
         }
         assert_eq!(selected["type"], "section");
         assert_eq!(selected["text"]["text"], "Selected: Just this once");
