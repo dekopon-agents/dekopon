@@ -41,6 +41,7 @@ pub(crate) enum Refused {
 
 pub(crate) struct Subagent {
     pub(super) id: HelperId,
+    pub(super) log: Mutex<super::pickup::LiveLog>,
     pub(crate) note: Arc<Mutex<SubagentSummary>>,
     cutoff: Instant,
     budget: Duration,
@@ -82,6 +83,7 @@ impl Subagent {
         Running {
             child: Arc::new(Self {
                 id,
+                log: Mutex::new("subagent.log", Default::default()),
                 note: Arc::new(Mutex::new(
                     "subagent.result",
                     SubagentSummary {
@@ -136,6 +138,10 @@ impl Subagent {
             }
             State::Sealed(_) | State::Stopped(_) => None,
         }
+    }
+
+    pub(super) fn timed_out(&self) -> bool {
+        Instant::now() >= self.cutoff
     }
 
     fn past_limit(&self, now: Instant) -> Option<Duration> {

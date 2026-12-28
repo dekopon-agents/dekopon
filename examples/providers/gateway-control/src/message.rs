@@ -34,6 +34,45 @@ impl fmt::Display for AddressError {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub(super) struct Helper(String);
+
+#[derive(Debug)]
+pub(super) struct HelperError(AddressError);
+
+impl std::error::Error for HelperError {}
+
+impl fmt::Display for HelperError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let AddressError::Number(error) = &self.0 {
+            write!(f, "{error}; ")?;
+        }
+        f.write_str("copy a subagent ID such as s7 from dekopon agent list")
+    }
+}
+
+impl FromStr for Helper {
+    type Err = HelperError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.to_owned().try_into()
+    }
+}
+
+impl TryFrom<String> for Helper {
+    type Error = HelperError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        match text.parse().map_err(HelperError)? {
+            Address::Helper(_) => Ok(Self(text)),
+            Address::Parent | Address::Job(_) | Address::Subagent(..) => {
+                Err(HelperError(AddressError::Respelled))
+            }
+        }
+    }
+}
+
 impl FromStr for Address {
     type Err = AddressError;
 

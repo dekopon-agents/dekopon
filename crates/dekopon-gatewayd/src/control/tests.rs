@@ -16,8 +16,8 @@ use dekopon_broker_host::{
 use dekopon_broker_protocol::{
     ChatScopeClaim, ChatTransportKind, CommandRunOutcome, Conversation, ConversationKind, Trigger,
     gateway_control::{
-        ConfirmedKey, ControlKey, MESSAGE_OPERATION, MODELS_OPERATION, SPAWN_OPERATION,
-        SUBAGENT_MAX_REQUEST_BYTES, Scope, thumbprint,
+        ConfirmedKey, ControlKey, LOGS_OPERATION, MESSAGE_OPERATION, MODELS_OPERATION,
+        SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES, Scope, thumbprint,
     },
 };
 use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
@@ -938,6 +938,20 @@ impl Subagents {
         )
     }
 
+    async fn read(&self, scope: &Scope, body: serde_json::Value) -> (u16, String) {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let response = self
+            .client
+            .post(format!("{}{LOGS_PATH}", self.origin))
+            .bearer_auth(self.token(LOGS_OPERATION, scope.clone(), &bytes))
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        (response.status().as_u16(), response.text().await.unwrap())
+    }
+
     async fn message(&self, scope: &Scope, job: &str, body: serde_json::Value) -> (u16, String) {
         let bytes = serde_json::to_vec(&body).unwrap();
         let response = self
@@ -1068,6 +1082,7 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
         response("task too long"),
     ]);
     let fixture = crate::children::tests::Fixture::with_vendor(&vendor.url()).await;
+    fixture.broker.logs.store(true, Ordering::Release);
     let capture = CaptureLayer::new();
     let _subscriber = tracing_subscriber::registry()
         .with(capture.clone())
@@ -1085,13 +1100,17 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
             .await;
         assert_eq!(status, 502, "{line}");
         assert!(line.len() <= 512);
-        let (_, line) = helper_failure(&line);
+        let (id, line) = helper_failure(&line);
+        let (status, log) = listener.read(&scope, json!({"view":"logs","id":id})).await;
+        assert_eq!(status, 200, "{log}");
+        assert!(log.contains("failed after"), "{log}");
         if effort == "none" {
             assert_eq!(
                 line,
                 format!("local-qwen failed at effort none: HTTP 400: task too long{advice}")
             );
         } else {
+            assert!(log.ends_with(&"€".repeat(500)), "{log}");
             assert!(line.len() <= 512);
             assert_eq!(line.lines().count(), 1);
             assert!(
@@ -2724,10 +2743,64 @@ async fn paranoid_refuses_changed_tool_access_and_one_shot_cannot_continue_next_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn signed_log_reads_require_the_current_grant_and_direct_parent() {
+    let mut fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
+    fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
+    fixture.broker.logs.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let root = fixture.register(&local_claim("writer"), &tree);
+    let nested = fixture.subagent_of(&root.scope);
+    let sibling = fixture.subagent_of(&root.scope);
+    let (_, line) = listener
+        .spawn(nested.scope.clone(), "local-qwen", "[fail]")
+        .await;
+    let id = helper_failure(&line).0;
+    let list = json!({"view":"list"});
+    let read = json!({"view":"logs","id":id});
+    let missing = (
+        404,
+        format!("no subagent {id} of yours in this chat. Run `dekopon agent list`"),
+    );
+    for other in [&root, &sibling] {
+        assert_eq!(
+            listener.read(&other.scope, list.clone()).await,
+            (200, "No subagents of yours in this chat.".into())
+        );
+        assert_eq!(listener.read(&other.scope, read.clone()).await, missing);
+    }
+    let scope = &nested.scope;
+    for invalid in [
+        json!({"view":"list","id":id}),
+        json!({"view":"logs","id":"0"}),
+        json!({"view":"logs","id":id,"before":0}),
+        json!({"view":"logs","id":id,"next":2}),
+    ] {
+        assert_eq!(listener.read(scope, invalid).await.0, 400);
+    }
+    let original = listener.read(scope, read.clone()).await;
+    assert_eq!(original.0, 200);
+    assert!(original.1.contains("timed out after"), "{original:?}");
+    fixture.broker.workspace.store(true, Ordering::Release);
+    assert_eq!(listener.read(scope, read.clone()).await, missing);
+    assert_eq!(
+        listener.read(scope, list.clone()).await,
+        (200, "No subagents of yours in this chat.".into())
+    );
+    fixture.broker.relaxed.store(true, Ordering::Release);
+    assert_eq!(listener.read(scope, read.clone()).await, original);
+    fixture.broker.logs.store(false, Ordering::Release);
+    for body in [list, read] {
+        assert_eq!(listener.read(scope, body).await.0, 403);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stop_cancels_a_pickup_but_a_later_turn_continues_it() {
     let mut fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
     fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
     fixture.broker.messaging.store(true, Ordering::Release);
+    fixture.broker.logs.store(true, Ordering::Release);
     let listener = Subagents::serve(&fixture).await;
     let (cancel, signal) = dekopon_process::CancelSignal::pair();
     let tree = fixture
@@ -2773,6 +2846,13 @@ async fn stop_cancels_a_pickup_but_a_later_turn_continues_it() {
     assert!(stopped.to_string().contains("1 message unread"));
     let tree = fixture.tree(Duration::from_secs(60));
     let later = fixture.register(&local_claim("writer"), &tree);
+    let read = json!({"view":"logs","id":stopped.id});
+    let (status, log) = listener.read(&later.scope, read.clone()).await;
+    assert_eq!(status, 200, "{log}");
+    assert!(
+        log.contains("unread detail") && log.contains("stopped after"),
+        "{log}"
+    );
     let response = listener
         .message(
             &later.scope,
@@ -2781,6 +2861,12 @@ async fn stop_cancels_a_pickup_but_a_later_turn_continues_it() {
         )
         .await;
     assert_eq!(response, (200, "child answer".into()));
+    let (_, continued) = listener.read(&later.scope, read).await;
+    assert!(
+        continued.starts_with(log.split_once("stopped after").unwrap().0),
+        "{continued}"
+    );
+    assert_eq!(continued.matches("unread detail").count(), 1);
     let prompts = fixture.script.prompts.lock();
     assert_eq!(prompts[3].matches("[wait on pickup]").count(), 1);
     assert_eq!(prompts[3].matches("unread detail").count(), 1);
