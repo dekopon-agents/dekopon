@@ -518,6 +518,27 @@ impl MessageId {
         }
     }
 
+    pub(crate) const fn subscription_turn(&self) -> Option<(WakeId, &crate::wake::WakeTurn)> {
+        match self {
+            Self::Wake {
+                id,
+                origin: WakeOrigin::Subscription(_),
+                owed: Owed::Turn,
+                turn,
+                ..
+            } => Some((*id, turn)),
+            Self::Wake { .. }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Untagged(_)
+            | Self::Subagent { .. }
+            | Self::Job { .. }
+            | Self::Resumed(_) => None,
+        }
+    }
+
     pub(crate) const fn wake_origin(&self) -> Option<&WakeOrigin> {
         match self {
             Self::Wake { origin, .. } => Some(origin),

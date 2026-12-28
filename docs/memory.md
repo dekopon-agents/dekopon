@@ -2,19 +2,21 @@
 
 ## The journal and its summaries
 
-After replying, the gateway journals persistent turns when storage is configured.
+With storage configured, the gateway journals persistent turns after replying.
 Outside Slack rooms it keeps requests and opening notes as sent, delivered replies, reasoning
-and tool exchanges. File lists stay with their messages even after files expire.
-Each turn records stops and failed or uncertain delivery for the next request, even across restarts.
+and tool exchanges. File lists outlive expired files.
 Slack room records keep authored text, delivered replies, tool exchanges and room notices.
 They exclude unsent drafts and keep messages as sent only without forwarded text.
 Records and running turns are unencrypted files under the gateway's UID, removed whole by age, per-agent size or
 [forgetting](#reading-back-and-pinning).
 
-`summaries: {}` on the route or agent enables background summaries.
-The gateway writes each record's summary parts through the route's model or `summaries.model`.
+History preserves stops and uncertain or failed delivery across restarts.
+An interrupted reminder runs again. GitHub watches forget events when the first model
+request passes its budget check. Once the gateway saves that deletion, the watch won’t
+replay them. Chat history and traces keep their own records.
+
+Background summaries use the route's model or `summaries.model`, outside the agent's token budget.
 Neither replies nor turns wait. Failed parts stay failed.
-Summary calls are metered outside the agent's token budget.
 
 ## The ladder
 

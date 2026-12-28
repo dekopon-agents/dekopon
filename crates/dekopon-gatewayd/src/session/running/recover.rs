@@ -452,6 +452,10 @@ impl Start<'_> {
             note(&path, &Line::Saved);
         }
         let own_row = match &cut.opening.origin {
+            Origin::Subscription { id } => {
+                turns.wakes.insert(*id);
+                false
+            }
             Origin::Wake { id } => {
                 turns.wakes.insert(*id);
                 true
@@ -531,7 +535,10 @@ impl Start<'_> {
             origin @ (Origin::Message { .. } | Origin::Press { .. } | Origin::Event(_)) => {
                 origin.clone()
             }
-            Origin::Wake { .. } | Origin::Job { .. } | Origin::Subagent => return None,
+            Origin::Subscription { .. }
+            | Origin::Wake { .. }
+            | Origin::Job { .. }
+            | Origin::Subagent => return None,
         };
         Some((anchor, origin))
     }
@@ -663,7 +670,7 @@ impl Start<'_> {
         };
         // A row of its own runs a reminder again under the same id.
         let once = match &cut.opening.origin {
-            Origin::Wake { .. } | Origin::Job { .. } => false,
+            Origin::Subscription { .. } | Origin::Wake { .. } | Origin::Job { .. } => false,
             Origin::Message { .. }
             | Origin::Press { .. }
             | Origin::Followed { .. }

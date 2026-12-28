@@ -27,7 +27,7 @@ use super::{
 use crate::{
     config::WakeBounds,
     jobs::FinishedJob,
-    pr_subscription::{News, PullRequestReport, Subscription, Words},
+    pr_subscription::{Ending, News, PullRequestReport, Subscription, Words},
     store::{
         AnchorRow, CameDue, Change, CheckOutput, CheckState, ConversationKey, Durability,
         DurableStore, JobPhase, JobRow, Owed, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed,
@@ -116,10 +116,19 @@ impl Pending {
         }
     }
 
+    fn admitted(&self) -> bool {
+        match self.offer {
+            Offer::Admitted => self.delivery.owed == Owed::Turn,
+            Offer::InFlight | Offer::At(_) => false,
+        }
+    }
+
     fn ends_with_digest(&self) -> bool {
         match (self.delivery.digest_check, self.offer) {
             (CheckState::Failed, Offer::At(_)) => true,
-            (CheckState::Failed, Offer::InFlight) | (CheckState::Ready, _) => false,
+            (CheckState::Failed, Offer::InFlight | Offer::Admitted) | (CheckState::Ready, _) => {
+                false
+            }
         }
     }
 }
@@ -127,20 +136,21 @@ impl Pending {
 #[derive(Clone, Copy, Debug)]
 enum Offer {
     InFlight,
+    Admitted,
     At(SystemTime),
 }
 
 impl Offer {
     fn due(self, now: SystemTime) -> bool {
         match self {
-            Self::InFlight => false,
+            Self::InFlight | Self::Admitted => false,
             Self::At(at) => at <= now,
         }
     }
 
     const fn at(self) -> Option<SystemTime> {
         match self {
-            Self::InFlight => None,
+            Self::InFlight | Self::Admitted => None,
             Self::At(at) => Some(at),
         }
     }
@@ -225,7 +235,7 @@ impl Wake {
         let WakeKind::Subscription(subscription) = &mut self.kind else {
             return;
         };
-        if !subscription.has_news() {
+        if !subscription.has_news() || self.pending.as_ref().is_some_and(Pending::admitted) {
             return;
         }
         let words = subscription.words(self.id, &self.note);
@@ -248,6 +258,7 @@ impl Wake {
             Some(pending) => {
                 let taken = match (&pending.delivery.owed, pending.offer) {
                     (Owed::Post(_) | Owed::Finding(_), _) => false,
+                    (Owed::Turn, Offer::Admitted) => false,
                     (Owed::Turn, Offer::At(_)) => true,
                     (Owed::Turn, Offer::InFlight) => pending.turn.retell(&Words {
                         text: late_note(pending.delivery.due, now) + &words.text,
@@ -268,11 +279,8 @@ impl Wake {
         self.pending = None;
         match &mut self.kind {
             WakeKind::Subscription(subscription) => {
-                let ended = subscription.end().is_some();
                 subscription.settle_told();
-                let over = ended && !subscription.has_news();
-                self.tell_news(now);
-                !over
+                subscription.end().is_none() || subscription.has_news()
             }
             WakeKind::Repeat(repeat) => {
                 self.next_at = repeat.next_after(self.next_at, now);
@@ -334,7 +342,11 @@ impl Wake {
 
     fn durable(&self) -> bool {
         match self.anchor.durability {
-            Durability::Durable => true,
+            Durability::Durable => !self.subscription().is_some_and(|subscription| {
+                subscription.end().is_some()
+                    && !subscription.has_news()
+                    && self.pending.as_ref().is_some_and(Pending::admitted)
+            }),
             Durability::Memory => false,
         }
     }
@@ -350,9 +362,9 @@ impl Wake {
 
     fn settled_as(&self) -> WakeOperation {
         match self.subscription().and_then(Subscription::end) {
-            Some(News::Closed { .. }) => WakeOperation::Closed,
-            Some(News::Expired) => WakeOperation::Expired,
-            Some(News::RunFinished(_)) | None => WakeOperation::Fired,
+            Some(Ending::Closed) => WakeOperation::Closed,
+            Some(Ending::Expired) => WakeOperation::Expired,
+            None => WakeOperation::Fired,
         }
     }
 
@@ -494,7 +506,7 @@ impl Wake {
                 WakeKind::Once => WakeRowKind::Once,
                 WakeKind::Repeat(repeat) => WakeRowKind::Repeat(repeat.clone()),
                 WakeKind::Subscription(subscription) => {
-                    WakeRowKind::Subscription(subscription.clone())
+                    WakeRowKind::Subscription(Box::new(subscription.clone()))
                 }
                 WakeKind::Watch {
                     probe,
@@ -517,7 +529,14 @@ impl Wake {
             pending: self
                 .pending
                 .as_ref()
-                .map(|pending| pending.delivery.clone()),
+                .filter(|pending| !pending.admitted())
+                .map(|pending| {
+                    let mut delivery = pending.delivery.clone();
+                    if self.subscription().is_some() {
+                        delivery.text.clear();
+                    }
+                    delivery
+                }),
         }
     }
 
@@ -545,7 +564,7 @@ impl Wake {
             WakeRowKind::Watch(row) => watch(row, WatchPurpose::Ordinary),
             WakeRowKind::Digest(row) if space => watch(row, WatchPurpose::Digest),
             WakeRowKind::Digest(_) => return None,
-            WakeRowKind::Subscription(subscription) => WakeKind::Subscription(subscription),
+            WakeRowKind::Subscription(subscription) => WakeKind::Subscription(*subscription),
         };
         let mut wake = Self {
             id: row.id,
@@ -578,12 +597,46 @@ impl Wake {
                 return None;
             }
         }
-        wake.tell_news(SystemTime::now());
+        // A saved prompt fixes an older offer's prefix even when more runs are queued behind it.
+        if wake
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.delivery.text.is_empty())
+        {
+            wake.tell_news(SystemTime::now());
+        }
         Some(wake)
     }
 }
 
 impl WakeRow {
+    pub(crate) fn bound_news(&mut self) -> bool {
+        let WakeRowKind::Subscription(subscription) = &mut self.kind else {
+            return false;
+        };
+        let dropped = subscription.bound();
+        let Some(pending) = &mut self.pending else {
+            return dropped;
+        };
+        if !subscription.has_news() || pending.text.is_empty() {
+            return dropped;
+        }
+        if let Owed::Post(post) = &mut pending.owed {
+            subscription.settle_told();
+            let reason = post
+                .strip_prefix(&format!("Reminder: {}\n\n", pending.notice))
+                .unwrap_or(crate::progress::UNDELIVERED_REPLY);
+            *post = super::reminder_text(&self.note, reason);
+            pending.text.clear();
+        } else if dropped {
+            pending.text.clear();
+        } else if pending.notice == self.note {
+            return false;
+        }
+        pending.notice.clone_from(&self.note);
+        true
+    }
+
     // The ending is never saved, so a chat given back to its agent before the post lands keeps its watch.
     pub(crate) fn under_another_agent(mut self) -> Option<Self> {
         let mut ended_subscription = None;
@@ -997,6 +1050,38 @@ struct State {
     next_id: u32,
 }
 
+pub(crate) struct NewsAdmission {
+    store: Arc<WakeStore>,
+    id: WakeId,
+    turn: WakeTurn,
+    saved: std::sync::OnceLock<Result<(), StoreFailed>>,
+}
+
+impl NewsAdmission {
+    pub(crate) fn for_message(
+        store: &Arc<WakeStore>,
+        message: &InboundMessage,
+    ) -> Option<Arc<Self>> {
+        let (id, turn) = message.message_id.subscription_turn()?;
+        Some(Arc::new(Self {
+            store: Arc::clone(store),
+            id,
+            turn: turn.clone(),
+            saved: Default::default(),
+        }))
+    }
+
+    pub(crate) fn admit(&self) -> Result<(), StoreFailed> {
+        *self
+            .saved
+            .get_or_init(|| self.store.admit_news(self.id, &self.turn))
+    }
+
+    pub(crate) fn admitted(&self) -> bool {
+        self.saved.get() == Some(&Ok(()))
+    }
+}
+
 pub(crate) struct WakeStore {
     durable: Option<Arc<DurableStore>>,
     bounds: WakeBounds,
@@ -1391,6 +1476,23 @@ impl WakeStore {
         Ok(())
     }
 
+    fn admit_news(&self, id: WakeId, turn: &WakeTurn) -> Result<(), StoreFailed> {
+        self.mutate(Wake::settled_as, |wakes| {
+            let Some(wake) = wakes.iter_mut().find(|wake| wake.id == id) else {
+                return;
+            };
+            if let WakeKind::Subscription(subscription) = &mut wake.kind
+                && let Some(pending) = &mut wake.pending
+                && pending.turn == *turn
+            {
+                subscription.settle_told();
+                pending.delivery.text.clear();
+                pending.delivery.cut = None;
+                pending.offer = Offer::Admitted;
+            }
+        })
+    }
+
     pub(crate) const fn bounds(&self) -> WakeBounds {
         self.bounds
     }
@@ -1613,6 +1715,7 @@ impl WakeStore {
         let state = self.state.lock();
         let wakes = state.wakes.iter().filter_map(|wake| match &wake.pending {
             Some(pending) => pending.offer.at(),
+            None if wake.subscription().is_some_and(Subscription::has_news) => Some(UNIX_EPOCH),
             None => Some(wake.due_at()),
         });
         let jobs = state.jobs.iter().filter_map(EndedJob::next_at);
@@ -1637,7 +1740,7 @@ impl WakeStore {
                     if wake
                         .pending
                         .as_ref()
-                        .is_some_and(|pending| pending.offer.due(now))
+                        .is_none_or(|pending| pending.offer.due(now))
                     {
                         wake.tell_news(now);
                     }
@@ -1940,14 +2043,17 @@ impl WakeStore {
         let mut state = self.state.lock();
         match delivered {
             Delivered::Wake(id) => {
-                if let Some(pending) = state
-                    .wakes
-                    .iter_mut()
-                    .find(|wake| wake.id == id)
-                    .and_then(|wake| wake.pending.as_mut())
+                if let Some(index) = state.wakes.iter().position(|wake| wake.id == id)
+                    && let Some(pending) = &mut state.wakes[index].pending
                 {
-                    pending.offer = at;
-                    pending.turn = WakeTurn::default();
+                    if pending.admitted() {
+                        if !state.wakes[index].settled(SystemTime::now()) {
+                            state.wakes.remove(index);
+                        }
+                    } else {
+                        pending.offer = at;
+                        pending.turn = WakeTurn::default();
+                    }
                 }
             }
             Delivered::Job(id) => {

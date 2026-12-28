@@ -104,11 +104,10 @@ async fn what_comes_due_over_budget_says_so_once_and_runs_late_once_the_budget_h
     let one_time: Schedules = |store, anchor| {
         once(store, anchor, "call mom", Room::past());
     };
-    let cases: [(Schedules, usize, &str); 4] = [
+    let cases: [(Schedules, usize, &str); 3] = [
         (one_time, 0, "wake 1 fired"),
         (watched, 0, "wake 1 fired"),
         (checked_daily, 1, "wake 1 fired"),
-        (followed, 1, "there is news of"),
     ];
     for (schedule, kept, opening) in cases {
         for anchor in [anchor(), channel_anchor()] {
@@ -417,31 +416,92 @@ async fn a_remembered_chat_holds_the_reminder_once_when_its_late_turn_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reminder_waits_out_a_real_budget_that_refills() {
-    let (mut room, models) = room_with([Ok(answer("done"))]);
-    let refill = 200_000_000;
+async fn reminders_and_watch_news_wait_out_a_real_budget_that_refills() {
+    use std::sync::atomic::AtomicI64;
+    for (watch, target) in [
+        (false, anchor()),
+        (true, anchor()),
+        (true, channel_anchor()),
+    ] {
+        let (mut room, models) = room_with([Ok(answer("done"))]);
+        let start = UnixMillis::now();
+        let now = Arc::new(AtomicI64::new(start.0));
+        let clock = Arc::clone(&now);
+        let refill = 200_000_000;
+        let budget = Budget::new(
+            "reviewer".parse().unwrap(),
+            None,
+            &[MeterSpec::Credit {
+                capacity: Tokens(refill),
+                refill: Tokens(refill),
+                per: Duration::from_secs(3_600),
+                initial: Tokens(0),
+            }],
+            start,
+        );
+        Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(Metering::new(
+            vec![budget],
+            Arc::new(move || UnixMillis(clock.load(Ordering::Relaxed))),
+        ));
+        if watch {
+            followed(&room.store, target);
+        } else {
+            once(&room.store, target, "call mom", Room::past());
+        }
+        let serving = room.serve().await;
+        room.until(|| !room.chat.posted().is_empty()).await;
+        if watch {
+            assert_eq!(models.requests(), 0);
+            assert_eq!(
+                wakes::stored_wakes(&room.store)[0]["kind"]["news"][0]["run"]["id"],
+                1
+            );
+        }
+        now.store(start.0 + 3_600_000, Ordering::Relaxed);
+        room.until(|| models.requests() == 1).await;
+        room.posted_once_and_settled(&[&room.chat.posted()[0], "done"])
+            .await;
+        let line = room.chat.posted().remove(0);
+        assert!(line.starts_with("Reminder: call mom\n\nI'm at "), "{line}");
+        assert!(line.contains("It has room again in "), "{line}");
+        assert!(request(&models, 0).contains(LATE));
+        if watch {
+            assert!(request(&models, 0).contains("#1 finished"));
+            let row = &wakes::stored_wakes(&room.store)[0];
+            assert!(row.get("pending").is_none());
+            assert!(row["kind"].get("news").is_none());
+        }
+        serving.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn news_too_large_for_the_whole_budget_waits_with_one_notice() {
+    let (mut limited, models) = room_with([Ok(answer("done"))]);
     let budget = Budget::new(
         "reviewer".parse().unwrap(),
         None,
-        &[MeterSpec::Credit {
-            capacity: Tokens(refill),
-            refill: Tokens(refill),
-            per: Duration::from_secs(3_600),
-            initial: Tokens(0),
+        &[MeterSpec::Rolling {
+            limit: Tokens(1),
+            period: DAY,
         }],
         UnixMillis::now(),
     );
-    Arc::get_mut(&mut room.runner).unwrap().metering =
+    Arc::get_mut(&mut limited.runner).unwrap().metering =
         Arc::new(Metering::new(vec![budget], Metering::system_clock()));
-    once(&room.store, anchor(), "call mom", Room::past());
-    let serving = room.serve().await;
-    room.until(|| models.requests() == 1).await;
-    room.posted_once_and_settled(&[&room.chat.posted()[0], "done"])
-        .await;
-    let line = room.chat.posted().remove(0);
-    assert!(line.starts_with("Reminder: call mom\n\nI'm at "), "{line}");
-    assert!(line.contains("It has room again in "), "{line}");
-    assert!(request(&models, 0).contains(LATE));
+    followed(&limited.store, anchor());
+    let serving = limited.serve().await;
+    limited.offered(4).await;
+    assert_eq!(models.requests(), 0);
+    assert_eq!(limited.chat.posted().len(), 1);
+    serving.stop().await;
+
+    let directory = limited.into_directory();
+    let mut next = room(socket(directory.path()), directory, &models);
+    let serving = next.serve().await;
+    next.posted_once_and_settled(&["done"]).await;
+    assert_eq!(models.requests(), 1);
+    assert!(request(&models, 0).contains("#1 finished"));
     serving.stop().await;
 }
 

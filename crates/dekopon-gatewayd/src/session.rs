@@ -995,10 +995,7 @@ impl Running {
                 Lands::Rides if native => Selection::Take,
                 Lands::RidesWith(who) if native && self.has(who) => Selection::Take,
                 Lands::Interrupt(who) | Lands::NextStep(who)
-                    if compatible
-                        && self.company.accepts(&part.plan.voice)
-                        && !behind
-                        && !early =>
+                    if compatible && self.company.accepts(&part.plan) && !behind && !early =>
                 {
                     if self.lead == *who
                         || (part.scope == JoinScope::CurrentTurn
@@ -1040,6 +1037,7 @@ impl Running {
     ) -> Option<Self> {
         let lead = plan.starts()?.clone();
         let company = match plan.lands {
+            Lands::OwnTurn(_) if message.message_id.subscription_turn().is_some() => Company::Posts,
             Lands::OwnTurn(_) => Company::Alone,
             Lands::Interrupt(_) | Lands::NextStep(_) | Lands::NextTurn(_) => match plan.voice {
                 Voice::Result => Company::Results,
@@ -1075,15 +1073,17 @@ impl Running {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Company {
     Open,
+    Posts,
     Results,
     Alone,
 }
 
 impl Company {
-    fn accepts(self, voice: &Voice) -> bool {
+    fn accepts(self, plan: &Plan) -> bool {
         match self {
             Self::Open => true,
-            Self::Results => *voice == Voice::Result,
+            Self::Posts => plan.post(),
+            Self::Results => plan.voice == Voice::Result,
             Self::Alone => false,
         }
     }
@@ -3404,7 +3404,6 @@ async fn run_admitted(
     .instrument(session_span)
     .await;
     if stopped_by == Some(CancelSource::Restart) {
-        // The next start saves the turn and settles nothing before it has: every notice it had comes again.
         if !turn.began() {
             message.tracking.leave_for_readback();
         }
@@ -5700,6 +5699,11 @@ async fn session_turn(
         .resumed()
         .map(running::Resumed::carried)
         .unwrap_or_default();
+    let news = runner
+        .wakes
+        .as_ref()
+        .and_then(|store| crate::wake::store::NewsAdmission::for_message(store, message));
+    let admission = news.clone();
     let run = move || {
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = blocking_span.enter();
@@ -5712,7 +5716,10 @@ async fn session_turn(
                             &metering,
                             &agent_id,
                             config,
-                            Some(Reports::Answering(Arc::clone(&adapter))),
+                            Some(Reports::Answering {
+                                progress: Arc::clone(&adapter),
+                                news: admission.clone(),
+                            }),
                         )
                     })
             };
@@ -6458,8 +6465,17 @@ async fn session_turn(
 
     let endings = std::mem::take(&mut *turn.endings.lock());
     let repeated_failure = refused.is_none() && endings.repeats_failure();
+    let admitted_news = news.as_ref().is_some_and(|news| news.admitted());
     let postponed = match (receipts.deliveries.first(), &refused) {
-        (Some(ticket), Some(refused)) => postponed(ticket, refused).await,
+        _ if admitted_news => None,
+        (Some(ticket), Some(refused)) => {
+            let reoffer = runner
+                .wakes
+                .as_ref()
+                .filter(|_| news.is_some())
+                .map(|store| store.reoffer_after());
+            postponed(ticket, refused, reoffer).await
+        }
         (None, _) | (_, None) => None,
     };
     let terminal_refusal = endings.opening.alone() && matches!(postponed, Some(Postponed::Ends(_)));
@@ -6891,7 +6907,9 @@ async fn session_turn(
         ) => AssetDeliveryDisposition::Failed,
         (Err(_), _) => AssetDeliveryDisposition::Abandoned,
     });
-    let disposition = if unread && (delivered || repeated_failure) {
+    let disposition = if news.is_some() && !admitted_news {
+        DeliveryDisposition::Rejected
+    } else if unread && (delivered || repeated_failure) {
         DeliveryDisposition::Unread
     } else if unread {
         DeliveryDisposition::Rejected
@@ -6903,7 +6921,9 @@ async fn session_turn(
                 DeliveryDisposition::Unposted(crate::wake::reminder_text(note, UNDELIVERED_REPLY))
             }
             Some(_) | None => match unposted_reminder(&progress) {
-                DeliveryDisposition::Unposted(_) if model_away => DeliveryDisposition::Rejected,
+                DeliveryDisposition::Unposted(_) if model_away && !admitted_news => {
+                    DeliveryDisposition::Rejected
+                }
                 delivery => delivery,
             },
         }
@@ -7202,6 +7222,7 @@ enum Postponed {
 async fn postponed(
     ticket: &crate::wake::DeliveryTicket,
     &Refused { refusal, at }: &Refused<'_>,
+    reoffer_news: Option<Duration>,
 ) -> Option<Postponed> {
     let (promised, waited) = ticket.promised().await?;
     match (refusal.retry, promised.announced(), waited) {
@@ -7216,7 +7237,13 @@ async fn postponed(
                 line: Some(promised.waits(refusal)),
             })
         }
-        (Retry::Never, Announced::InChat, _) => Some(Postponed::Ends(promised.ends(refusal))),
+        (Retry::Never, Announced::InChat, _) => Some(match reoffer_news {
+            Some(delay) => Postponed::Waits {
+                until: at + delay,
+                line: (waited != Some(WaitLine::Said)).then(|| promised.ends(refusal)),
+            },
+            None => Postponed::Ends(promised.ends(refusal)),
+        }),
         (Retry::Never, Announced::Silent, _) => None,
     }
 }
@@ -7230,7 +7257,7 @@ async fn settle_refused(
     for JoinedEnding { id, reply, ticket } in joined {
         runner.jobs.report_refused(id);
         let Some(refused) = refused else { continue };
-        let delivery = match postponed(&ticket, refused).await {
+        let delivery = match postponed(&ticket, refused, None).await {
             Some(Postponed::Waits { until, line }) => {
                 let said = match &line {
                     Some(line) => post(driver, &reply, line).await.may_have_landed(),

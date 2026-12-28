@@ -51,7 +51,7 @@ pub(super) fn follow(store: &WakeStore, anchor: Anchor, now: SystemTime) -> Subs
     }
 }
 
-fn report(news: News) -> PullRequestReport {
+pub(super) fn report(news: News) -> PullRequestReport {
     let PullRequestRef { repository, number } = subscription_target("acme/widget", 17);
     PullRequestReport {
         repository,
@@ -236,6 +236,76 @@ fn runs_heard_during_a_turn_share_the_next_one() {
     ticket.settle(HANDLED).unwrap();
     assert!(store.take_due(SystemTime::now()).unwrap().fired.is_empty());
     assert_eq!(wakes::stored_wakes(&store).len(), 1);
+}
+
+#[test]
+fn overflow_counts_only_waiting_runs_and_keeps_a_closing() {
+    for close in [false, true] {
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        let now = SystemTime::now();
+        follow(&store, subscription_anchor(), now);
+        store.hear(&finished(1, 1), now).unwrap();
+        let delivery = only(store.take_due(now).unwrap());
+        let message = delivery.fired.into_inbound();
+        let admission = crate::wake::store::NewsAdmission::for_message(&store, &message).unwrap();
+        let MessageId::Wake { turn, .. } = message.message_id else {
+            panic!("a wake")
+        };
+        turn.start_retold();
+        if !close {
+            admission.admit().unwrap();
+        }
+        for id in 2..=41 {
+            store.hear(&finished(id, 1), now).unwrap();
+            let row = &wakes::stored_wakes(&store)[0];
+            assert!(row["kind"]["news"].as_array().unwrap().len() <= 32);
+            assert!(store.take_due(now).unwrap().fired.is_empty());
+        }
+        if close {
+            store
+                .hear(&report(News::Closed { merged: true }), now)
+                .unwrap();
+        }
+        admission.admit().unwrap();
+        delivery.ticket.settle(HANDLED).unwrap();
+        let next = only(store.take_due(SystemTime::now()).unwrap());
+        assert!(wakes::stored_wakes(&store)[0].get("pending").is_some());
+        let (text, ticket) = begun(next);
+        let omitted = 8 + usize::from(close);
+        assert!(
+            text.contains(&format!("{omitted} earlier runs also finished")),
+            "{text}"
+        );
+        assert_eq!(text.matches(" finished:").count(), 40 - omitted);
+        for id in 2..=41 {
+            assert_eq!(text.contains(&format!("#{id} finished")), id > omitted + 1);
+        }
+        assert_eq!(text.contains("It was merged"), close);
+        ticket.settle(HANDLED).unwrap();
+        assert_eq!(wakes::stored_wakes(&store).is_empty(), close);
+    }
+}
+
+#[test]
+fn only_the_last_256_run_attempts_are_remembered_across_restart() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    follow(&store, subscription_anchor(), now);
+    for id in 1..=257 {
+        store.hear(&finished(id, 1), now).unwrap();
+    }
+    let (_, ticket) = begun(only(store.take_due(now).unwrap()));
+    ticket.settle(HANDLED).unwrap();
+    let bounds = store.bounds();
+    drop(store);
+    let store = wakes::restored_wakes(directory.path(), bounds);
+    assert!(store.follows(&finished(1, 1), now));
+    assert!(store.follows(&finished(2, 2), now));
+    for id in 2..=257 {
+        assert!(!store.follows(&finished(id, 1), now));
+    }
 }
 
 #[test]
