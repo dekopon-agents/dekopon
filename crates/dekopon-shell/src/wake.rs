@@ -45,7 +45,8 @@ pub(crate) const HELP: &str = concat!("wake COMMAND
   subscriptions cancel ID             Stop following one.
 
 Use --asked on every or pr only when this person asked for it in this conversation, e.g. wake every 1d 'Review open pull requests.' --asked
-Otherwise the gateway uses their choice or asks with buttons, ending this turn. Each reminder or finished run can cost a turn.
+\"I keep forgetting to stretch\" is a hint. Leave --asked off so the gateway uses their choice or asks with buttons, ending this turn.
+After Never or Not for 30 days, even --asked needs a button press. Each reminder or finished run can cost a turn.
 
 WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:00-05:00. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts are read-only. $PREV holds the previous output.
 
@@ -100,7 +101,7 @@ impl fmt::Display for WakeId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub enum When {
     In(Duration),
     At(SystemTime),

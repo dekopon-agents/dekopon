@@ -268,9 +268,15 @@ impl InputRefusal {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct QuestionAnswer {
+    pub id: String,
+    pub repeat_once: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MessageId {
     Native(String),
-    QuestionAnswer(String),
+    QuestionAnswer(QuestionAnswer),
     Github(Box<dekopon_core::github::GithubBatch>),
     Follow(String, u64),
     // Nobody has decided yet whether the agent listens to this one.
@@ -310,6 +316,10 @@ fn unposted_room_id(at: std::time::SystemTime, source: std::fmt::Arguments<'_>) 
 }
 
 impl MessageId {
+    pub(crate) fn question_answer(id: String, repeat_once: Option<[u8; 32]>) -> Self {
+        Self::QuestionAnswer(QuestionAnswer { id, repeat_once })
+    }
+
     pub(crate) fn withdrawn(&self) -> bool {
         match self {
             Self::Subagent { ended, .. } => ended.is_cancelled(),
@@ -425,7 +435,7 @@ impl MessageId {
     pub(crate) fn room_id(&self) -> Option<String> {
         match self {
             Self::Native(id)
-            | Self::QuestionAnswer(id)
+            | Self::QuestionAnswer(QuestionAnswer { id, .. })
             | Self::Follow(id, _)
             | Self::Untagged(id) => Some(id.clone()),
             Self::Subagent { asker, asked, .. } => Some(unposted_room_id(
@@ -442,7 +452,7 @@ impl MessageId {
     pub(crate) fn native_id(&self) -> Option<&str> {
         match self {
             Self::Native(id)
-            | Self::QuestionAnswer(id)
+            | Self::QuestionAnswer(QuestionAnswer { id, .. })
             | Self::Follow(id, _)
             | Self::Untagged(id) => Some(id),
             Self::Github(_)
@@ -579,7 +589,7 @@ impl fmt::Display for MessageId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Native(id)
-            | Self::QuestionAnswer(id)
+            | Self::QuestionAnswer(QuestionAnswer { id, .. })
             | Self::Follow(id, _)
             | Self::Untagged(id) => formatter.write_str(id),
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),

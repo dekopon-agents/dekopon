@@ -7869,7 +7869,7 @@ fn chat_claim_for(
                     Some(DeliveryIdentity::new(batch.lead().delivery.as_str()))
                 }
                 MessageId::Native(id)
-                | MessageId::QuestionAnswer(id)
+                | MessageId::QuestionAnswer(crate::transport::QuestionAnswer { id, .. })
                 | MessageId::Follow(id, _)
                 | MessageId::Untagged(id) => Some(DeliveryIdentity::new(id)),
                 MessageId::Resumed(resumed) => resumed.origin.delivery().map(DeliveryIdentity::new),

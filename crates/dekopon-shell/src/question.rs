@@ -96,6 +96,7 @@ pub enum QuestionKind {
     #[default]
     Ask,
     RepeatingWakes,
+    ConfirmRepeat([u8; 32]),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Parser)]

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    settings::RepeatPolicy,
+    settings::{Patch, RepeatChoice, RepeatPolicy},
     tests::{
         slack_room_journal::mapped,
         wakes::{stored_wakes, wake_store},
@@ -278,6 +278,19 @@ async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_c
                 );
             }
         }
+        if index >= 2 {
+            let requested = turn(
+                path,
+                &routes,
+                "alice",
+                inbound(Chat::Direct, "Follow it"),
+                &format!("{FOLLOW} --asked"),
+            )
+            .await;
+            assert_eq!(requested.posts.len(), 1);
+            assert!(stored_wakes(&wake_store(path)).is_empty());
+            continue;
+        }
         let explicit = turn(
             path,
             &routes,
@@ -293,10 +306,128 @@ async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_c
                 && result.contains("Following acme/widget#42"),
             "{result}"
         );
-        assert_eq!(
-            stored_wakes(&wake_store(path)).len(),
-            2 + usize::from(index < 2)
-        );
+        assert_eq!(stored_wakes(&wake_store(path)).len(), 3);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requested_reminders_need_a_fresh_answer_after_a_no() {
+    requested_after_no(Chat::Direct, "wake every 1d review").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requested_watches_need_a_fresh_answer_after_a_no() {
+    requested_after_no(Chat::Group, FOLLOW).await;
+}
+
+fn saved_policy(path: &Path, routes: &RoutingTable) -> RepeatPolicy {
+    wake_store(path)
+        .durable_for_test()
+        .unwrap()
+        .settings(&"alice".parse().unwrap(), &routes.routes()[0].agent)
+        .unwrap()
+        .repeating_wakes(SystemTime::now())
+}
+
+async fn confirm_after_no(
+    path: &Path,
+    routes: &Arc<RoutingTable>,
+    chat: Chat,
+    choice: RepeatChoice,
+    requested: &str,
+    index: usize,
+) -> InboundMessage {
+    wake_store(path)
+        .durable_for_test()
+        .unwrap()
+        .patch_settings(
+            &"alice".parse().unwrap(),
+            &routes.routes()[0].agent,
+            Patch::repeating_wakes(choice),
+        )
+        .unwrap();
+    let before = saved_policy(path, routes);
+    let offer = turn(
+        path,
+        routes,
+        "alice",
+        inbound(chat, "Please set it"),
+        requested,
+    )
+    .await;
+    assert!(
+        stored_wakes(&wake_store(path)).is_empty(),
+        "{choice:?} {requested}"
+    );
+    let [post] = offer.posts.as_slice() else {
+        panic!("expected one offer: {:?}", offer.posts);
+    };
+    let buttons = post["blocks"][1]["elements"].as_array().unwrap();
+    assert_eq!(
+        buttons
+            .iter()
+            .map(|b| b["text"]["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["Yes", "Just this once", "Not for 30 days", "Never"]
+    );
+    let message = press(path, routes, as_slack_returns(post.clone()), index).await;
+    assert!(stored_wakes(&wake_store(path)).is_empty());
+    let saved = saved_policy(path, routes);
+    match index {
+        0 => assert_eq!(saved, RepeatPolicy::Yes),
+        1 => {
+            assert!(message.text.contains("--asked for this one only"));
+            assert_eq!(saved, before);
+        }
+        2 => assert!(matches!(saved, RepeatPolicy::NotUntil(_))),
+        _ => assert_eq!(saved, RepeatPolicy::Never),
+    }
+    message
+}
+
+async fn requested_after_no(chat: Chat, command: &str) {
+    let routes = routes().await;
+    let requested = format!("{command} --asked");
+    for choice in [RepeatChoice::Never, RepeatChoice::NotFor30Days] {
+        for index in 0..4 {
+            let directory = temporary();
+            let path = directory.path();
+            let message = confirm_after_no(path, &routes, chat, choice, &requested, index).await;
+            let saved = saved_policy(path, &routes);
+            let rerun = if index == 1 { &requested } else { command };
+            let resumed = turn(path, &routes, "alice", message, rerun).await;
+            assert!(resumed.posts.is_empty());
+            assert_eq!(
+                stored_wakes(&wake_store(path)).len(),
+                usize::from(index < 2)
+            );
+            assert_eq!(saved_policy(path, &routes), saved);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn just_this_once_covers_only_one_matching_command_in_the_answer_turn() {
+    let routes = routes().await;
+    let repeat = "wake every 1d review --asked";
+    let check = "wake every 1d review --asked --script 'echo ready'";
+    let follow = format!("{FOLLOW} --asked");
+    for (proposal, rerun, count) in [
+        (repeat, format!("{repeat}; {repeat}"), 1),
+        (repeat, repeat.replace("1d", "1h"), 0),
+        (repeat, repeat.replace("review", "stretch"), 0),
+        (repeat, format!("{repeat} --from 5m"), 0),
+        (&follow, follow.replace("#42", "#43"), 0),
+        (check, format!("{check} --post"), 0),
+        (check, check.replace("ready", "changed"), 0),
+    ] {
+        let directory = temporary();
+        let path = directory.path();
+        let message =
+            confirm_after_no(path, &routes, Chat::Group, RepeatChoice::Never, proposal, 1).await;
+        let resumed = turn(path, &routes, "alice", message, &rerun).await;
+        assert_eq!(resumed.posts.len(), 1, "{rerun}");
+        assert_eq!(stored_wakes(&wake_store(path)).len(), count, "{rerun}");
     }
 }
 

@@ -162,7 +162,8 @@ async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_gran
         "The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm.",
         "Leave clocks and ages out of what the script prints.",
         "Use --asked on every or pr only when this person asked for it in this conversation",
-        "Otherwise the gateway uses their choice or asks with buttons, ending this turn.",
+        r#""I keep forgetting to stretch" is a hint. Leave --asked off so the gateway uses their choice or asks with buttons, ending this turn."#,
+        "After Never or Not for 30 days, even --asked needs a button press.",
     ] {
         assert!(pages[0].contains(advice), "{}", pages[0]);
     }
@@ -2969,11 +2970,27 @@ async fn a_failed_wake_authorization_reports_the_broker_error_without_scheduling
 #[tokio::test(flavor = "multi_thread")]
 async fn buttonless_chats_and_background_jobs_cannot_start_unsolicited_repeats() {
     let directory = temporary();
-    let (broker, _observed) =
-        host_stub_broker(directory.path(), vec![probe_listing(), probe_listing()]).await;
+    let (broker, _observed) = host_stub_broker(
+        directory.path(),
+        vec![
+            super::slack_room_journal::mapped("alice", "cli-probe.upper"),
+            probe_listing(),
+        ],
+    )
+    .await;
     let store = wake_store(directory.path());
+    store
+        .durable_for_test()
+        .unwrap()
+        .patch_settings(
+            &"alice".parse().unwrap(),
+            &journal_route().agent,
+            crate::settings::Patch::repeating_wakes(crate::settings::RepeatChoice::Never),
+        )
+        .unwrap();
     let models = ModelScript::new([
         script_call("wake every 1d review; wake pr acme/widget#42 check"),
+        script_call("wake every 1d review --asked"),
         script_call("wake every 1d review & wait"),
         answer("Done."),
     ]);
@@ -2984,7 +3001,7 @@ async fn buttonless_chats_and_background_jobs_cannot_start_unsolicited_repeats()
         Arc::new(RecordingDriver::default()),
     )
     .await;
-    for (index, count) in [(1, 2), (2, 1)] {
+    for (index, count) in [(1, 2), (2, 1), (3, 1)] {
         let result = tool_message(&models, index);
         assert_eq!(
             result.matches("Ask in your reply and use --asked").count(),

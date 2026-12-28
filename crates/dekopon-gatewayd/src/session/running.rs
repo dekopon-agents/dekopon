@@ -85,7 +85,9 @@ impl Origin {
     fn of(route: &BoundRoute, message: &InboundMessage) -> Self {
         match &message.message_id {
             MessageId::Native(id) | MessageId::Untagged(id) => Self::Message { id: id.clone() },
-            MessageId::QuestionAnswer(id) => Self::Press { id: id.clone() },
+            MessageId::QuestionAnswer(answer) => Self::Press {
+                id: answer.id.clone(),
+            },
             MessageId::Follow(id, invitation) => Self::Followed {
                 id: id.clone(),
                 key: route.follow_key(&message.conversation),
