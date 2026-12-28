@@ -69,6 +69,7 @@ pub(crate) async fn tell(driver: Arc<dyn ChatDriver>, telling: Telling) {
 }
 
 pub(crate) struct Start<'a> {
+    pub(crate) histories: &'a crate::children::Histories,
     pub(crate) folder: &'a Arc<Folder>,
     pub(crate) journal: Option<&'a Journal>,
     pub(crate) follow: Option<&'a Arc<FollowTable>>,
@@ -80,6 +81,7 @@ struct Cut {
     opening: Opening,
     items: Vec<Item>,
     script: Option<Call>,
+    helpers: Vec<crate::children::HelperId>,
     script_cut: bool,
     forgot: bool,
     took: Vec<Took>,
@@ -117,6 +119,7 @@ impl Cut {
             opening,
             items: Vec::new(),
             script: None,
+            helpers: Vec::new(),
             script_cut: false,
             forgot: false,
             took: Vec::new(),
@@ -157,7 +160,11 @@ impl Cut {
                     }
                 }
             }
-            Line::Script(call) => self.script = Some(call),
+            Line::Script(call) => {
+                self.helpers.clear();
+                self.script = Some(call);
+            }
+            Line::Helper(id) => self.helpers.push(id),
             Line::Interrupted => self.script_cut = true,
             Line::Forgot => self.forgot = true,
             Line::Took(took) => self.took.extend(took),
@@ -203,7 +210,12 @@ impl Cut {
     }
 
     // The turn as its items and steers stood when it was cut, before a chat's own shape is given to it.
-    fn captured(&mut self, history: &History, now: SystemTime) -> CapturedTurn {
+    fn captured(
+        &mut self,
+        history: &History,
+        now: SystemTime,
+        histories: &crate::children::Histories,
+    ) -> CapturedTurn {
         let cap = history.cap;
         let mut original = std::mem::take(&mut self.items);
         if let Some(Call {
@@ -213,10 +225,14 @@ impl Cut {
         }) = self.script.take()
         {
             self.script_cut = true;
-            let text = format!(
+            let mut text = format!(
                 "[gateway: dekopon restarted at {} and cut this script. Any of its commands may have taken effect. Subagents it waited for in the foreground stopped with it.]",
                 humantime::format_rfc3339_seconds(now)
             );
+            for id in self.helpers.drain(..) {
+                text.push('\n');
+                text.push_str(&histories.restart_note(id));
+            }
             original.push(Item::Exchange(Exchange {
                 call: Call {
                     id,
@@ -268,7 +284,8 @@ impl Cut {
         &self,
         mut captured: CapturedTurn,
         room: Option<Vec<Option<(String, String)>>>,
-        (history, now): (&History, SystemTime),
+        history: &History,
+        start: &Start<'_>,
     ) -> CapturedTurn {
         let cap = history.cap;
         let in_room = room.is_some();
@@ -292,9 +309,17 @@ impl Cut {
                 }
                 .filter(|shown| !shown.is_empty());
                 let mut captured = stopped_record(captured, shown, cap);
+                if self.script_cut {
+                    for id in &self.helpers {
+                        captured.original.push(Item::Steer(Kept::new(
+                            &start.histories.restart_note(*id),
+                            cap,
+                        )));
+                    }
+                }
                 captured
                     .original
-                    .push(Item::Steer(Kept::new(&self.note(now), cap)));
+                    .push(Item::Steer(Kept::new(&self.note(start.now), cap)));
                 captured
             }
         }
@@ -547,9 +572,9 @@ impl Start<'_> {
         let Some(history) = cut.opening.history.clone() else {
             return Saved::Nowhere(Vec::new());
         };
-        let captured = cut.captured(&history, self.now);
+        let captured = cut.captured(&history, self.now, self.histories);
         let in_room = history.shared.as_ref().map(|shared| shared.opening.clone());
-        let record = cut.ended(captured.clone(), in_room, (&history, self.now));
+        let record = cut.ended(captured.clone(), in_room, &history, self);
         if self
             .route(cut)
             .is_some_and(|route| route.memory.window().is_none())
@@ -613,7 +638,7 @@ impl Start<'_> {
                 .take(history.preceding)
                 .chain([Some((opens.message.message_id.clone(), opens.text.clone()))])
                 .collect();
-            let record = cut.ended(captured, Some(opening), (&history, self.now));
+            let record = cut.ended(captured, Some(opening), &history, self);
             self.append(
                 journal,
                 cut,

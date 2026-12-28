@@ -11,7 +11,7 @@ pub struct Settings {
     pub cache: Option<Cache>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(serde::Serialize, Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Generation {
     pub max_output_tokens: Option<NonZeroU32>,
@@ -28,7 +28,7 @@ impl Generation {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(serde::Serialize, Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Routing {
     pub allow_fallbacks: Option<bool>,
@@ -36,7 +36,7 @@ pub struct Routing {
     pub only: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(serde::Serialize, Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Cache {
     pub style: CacheStyle,

@@ -1,3 +1,4 @@
+mod logs;
 mod message;
 mod models;
 mod spawn;
@@ -20,6 +21,8 @@ use spawn::{Spawn, SpawnInput};
 
 const MODELS_HINT: &str = "run `dekopon agent models` to see what you can use";
 
+const LOGS: &str = "Run `dekopon agent list`, then `dekopon agent logs s7` with an ID it shows. Each costs one call and returns up to 64 KiB. Pipe through grep or tail to keep less in chat.";
+
 const PICKUP: &str = "Find the ID under the answer or in `jobs`. Run `dekopon agent message s7 \"Which test covers it?\"` to steer its next step or continue on the same model with your remaining budget. Use & for a background answer.";
 
 struct Control;
@@ -29,7 +32,7 @@ struct Control;
     name = "dekopon",
     version,
     about = Control::DESCRIPTION,
-    after_help = format!("Examples:\n  dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n\nTips:\n  A long task: start the subagent with & and end your script. You can reply right away, people can write to you meanwhile, and its answer starts your next turn here.\n    gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &\n  An answer you need in this reply: leave the & out, or end with wait when there are several.\n  {PICKUP}")
+    after_help = format!("Examples:\n  dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n\nTips:\n  A long task: start the subagent with & and end your script. You can reply right away, people can write to you meanwhile, and its answer starts your next turn here.\n    gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &\n  An answer you need in this reply: leave the & out, or end with wait when there are several.\n  {PICKUP}\n  {LOGS}")
 )]
 struct Command {
     #[command(subcommand)]
@@ -52,6 +55,12 @@ enum Resource {
 
 #[derive(Subcommand)]
 enum AgentOperation {
+    /// List your running and ended subagents in this chat, newest first
+    #[command(after_help = LOGS)]
+    List,
+    /// Read a subagent's messages, commands, results and replies, including completed steps while it runs
+    #[command(after_help = format!("{LOGS}\nFor older steps, follow the first line, for example `dekopon agent logs s7 --before 41`."))]
+    Logs(logs::Log),
     /// Show this route's model and limits or check which config files are live
     #[command(
         after_help = "To check a merged change, pipe the long list through grep.\n  dekopon agent inspect --config | grep ' routes.yaml$'\nCompare column two with the file's sha from GitHub Contents at the merged revision."
@@ -98,6 +107,7 @@ impl Provider for Control {
         Spawn,
         models::Models,
         Message,
+        logs::Logs,
     );
 
     fn propose(args: Self::Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
@@ -108,6 +118,16 @@ impl Provider for Control {
             Resource::Agent {
                 operation: AgentOperation::Message(input),
             } => Proposal::to::<Message>(input),
+            Resource::Agent {
+                operation: AgentOperation::List,
+            } => Proposal::to::<logs::Logs>(logs::Input {
+                read: logs::Read::List {},
+            }),
+            Resource::Agent {
+                operation: AgentOperation::Logs(input),
+            } => Proposal::to::<logs::Logs>(logs::Input {
+                read: logs::Read::Logs(input),
+            }),
             Resource::Agent {
                 operation: AgentOperation::Models,
             } => Proposal::to::<models::Models>(Input {}),
@@ -288,6 +308,7 @@ enum Reply {
     Pickup,
     JobHint,
     Question,
+    Logs,
     Models,
 }
 
@@ -302,6 +323,7 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
                 | HttpErrorCode::ResponseTooLarge
                 | HttpErrorCode::Internal),
             ) => ControlError::UncertainQuestion(code),
+            (Reply::Logs, HttpErrorCode::Denied) => ControlError::LogsDenied,
             (Reply::Answer, HttpErrorCode::Denied) => ControlError::SpawnDenied,
             (Reply::JobHint | Reply::Question | Reply::Pickup, HttpErrorCode::Denied) => {
                 ControlError::MessageDenied
@@ -320,6 +342,7 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
                 | Reply::Pickup
                 | Reply::JobHint
                 | Reply::Question
+                | Reply::Logs
                 | Reply::Models,
                 _,
             ) => spawn::refusal(response),
@@ -352,9 +375,12 @@ fn render(reply: Reply, body: &[u8], out: &mut impl io::Write) -> Result<(), Con
                 serde_json::from_slice::<models::Listing>(body).map_err(ControlError::Listing)?;
             return write!(out, "{listing}").map_err(output);
         }
-        Reply::Json | Reply::JobHint | Reply::Question | Reply::Answer | Reply::Pickup => {
-            out.write_all(body).map_err(output)?
-        }
+        Reply::Logs
+        | Reply::Json
+        | Reply::JobHint
+        | Reply::Question
+        | Reply::Answer
+        | Reply::Pickup => out.write_all(body).map_err(output)?,
     }
     out.write_all(b"\n").map_err(output)
 }
@@ -368,6 +394,7 @@ enum ControlError {
     InvalidModel,
     SpawnDenied,
     MessageDenied,
+    LogsDenied,
     PickupFailed(HttpErrorCode),
     Listing(serde_json::Error),
     Input(io::ErrorKind),
@@ -392,6 +419,7 @@ impl fmt::Display for ControlError {
             ),
             Self::SpawnDenied => f.write_str(MODELS_HINT),
             Self::PickupFailed(code) => write!(f, "could not get the subagent's answer ({code}). Check its work before starting again"),
+            Self::LogsDenied => f.write_str("check jobs for background answers or ask for gateway-control.agent.logs"),
             Self::MessageDenied => f.write_str(
                 "check a subagent with jobs, or put a question for the agent that started you in your final answer",
             ),
@@ -435,6 +463,7 @@ impl Failure for ControlError {
             | Self::Request(_)
             | Self::SpawnDenied
             | Self::PickupFailed(_)
+            | Self::LogsDenied
             | Self::MessageDenied => "http-failed",
             Self::Listing(_) => "invalid-response",
             Self::InvalidModel

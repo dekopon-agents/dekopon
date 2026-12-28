@@ -18,11 +18,18 @@ use tokio::sync::watch;
 use super::{HelperId, LAST_CALL};
 use crate::session::{MAILBOX_CAPACITY, MAX_INTERRUPTS};
 
+#[derive(PartialEq)]
+pub(super) enum CancelledBy {
+    Stop,
+    Deadline,
+    Store,
+}
+
 enum State {
     Open { waiting: Vec<Shown>, interrupts: u8 },
     LastCall,
     Sealed(Vec<Shown>),
-    Stopped(Vec<Shown>),
+    Stopped(Vec<Shown>, CancelledBy),
 }
 
 impl State {
@@ -41,6 +48,8 @@ pub(crate) enum Refused {
 
 pub(crate) struct Subagent {
     pub(crate) id: HelperId,
+    pub(super) durable: Option<super::Histories>,
+    pub(super) log: Mutex<super::pickup::LiveLog>,
     pub(crate) note: Arc<Mutex<SubagentSummary>>,
     cutoff: Instant,
     budget: Duration,
@@ -67,7 +76,7 @@ impl Drop for Running {
 impl Subagent {
     #[cfg(test)]
     pub(super) fn start(model: &str, cutoff: Instant, budget: Duration) -> Running {
-        Self::launch(HelperId(7), model, "check", cutoff, budget)
+        Self::launch(HelperId(7), model, "check", cutoff, budget, None)
     }
 
     pub(super) fn launch(
@@ -76,12 +85,15 @@ impl Subagent {
         task: &str,
         cutoff: Instant,
         budget: Duration,
+        durable: Option<super::Histories>,
     ) -> Running {
         let (stop, signal) = CancelSignal::pair();
         let (end, ended) = CancelSignal::pair();
         Running {
             child: Arc::new(Self {
                 id,
+                durable,
+                log: Mutex::new("subagent.log", Default::default()),
                 note: Arc::new(Mutex::new(
                     "subagent.result",
                     SubagentSummary {
@@ -134,7 +146,18 @@ impl Subagent {
             State::Open { .. } | State::LastCall => {
                 Some(self.cutoff.saturating_duration_since(now))
             }
-            State::Sealed(_) | State::Stopped(_) => None,
+            State::Sealed(_) | State::Stopped(..) => None,
+        }
+    }
+
+    pub(super) fn timed_out(&self) -> bool {
+        self.cancelled_by(CancelledBy::Deadline)
+    }
+
+    pub(super) fn cancelled_by(&self, cause: CancelledBy) -> bool {
+        match &*self.state.lock() {
+            State::Stopped(_, by) => *by == cause,
+            State::Open { .. } | State::LastCall | State::Sealed(_) => false,
         }
     }
 
@@ -149,6 +172,29 @@ impl Subagent {
         text: &Shown,
         sent: Option<&Sent>,
     ) -> Result<(), Refused> {
+        let accept = || self.enqueue(lands, text, sent);
+        match &self.durable {
+            Some(histories) => histories.receive(self, text, accept),
+            None => accept(),
+        }
+    }
+
+    pub(super) fn checkpoint(&self, step: dekopon_agent::prompt::HelperStep<'_>) {
+        if let Some(histories) = &self.durable {
+            histories.checkpoint(self, step);
+        }
+    }
+
+    pub(super) fn waiting(&self) -> Vec<Shown> {
+        match &*self.state.lock() {
+            State::Open { waiting, .. } | State::Sealed(waiting) | State::Stopped(waiting, _) => {
+                waiting.clone()
+            }
+            State::LastCall => Vec::new(),
+        }
+    }
+
+    fn enqueue(&self, lands: &Lands, text: &Shown, sent: Option<&Sent>) -> Result<(), Refused> {
         let mut state = self.state.lock();
         let (waiting, interrupts) = match &mut *state {
             State::Open {
@@ -174,16 +220,20 @@ impl Subagent {
 
     pub(super) fn unread(&self) -> Vec<Shown> {
         match &mut *self.state.lock() {
-            State::Sealed(messages) | State::Stopped(messages) => std::mem::take(messages),
+            State::Sealed(messages) | State::Stopped(messages, _) => std::mem::take(messages),
             State::Open { .. } | State::LastCall => Vec::new(),
         }
     }
 
     pub(crate) fn stop(&self) -> bool {
+        self.cancel(CancelledBy::Stop)
+    }
+
+    pub(super) fn cancel(&self, cause: CancelledBy) -> bool {
         let mut state = self.state.lock();
         match *state {
             State::Open { .. } | State::LastCall => {
-                *state = State::Stopped(state.pending());
+                *state = State::Stopped(state.pending(), cause);
                 self.stop.cancel();
                 self.end.cancel();
                 self.interrupt.send_replace(true);

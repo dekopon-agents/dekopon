@@ -45,7 +45,8 @@ pub(crate) use files::JobFile;
 
 const WAIT_SLICE: Duration = Duration::from_millis(250);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct JobOwner {
     transport: String,
     conversation: String,
@@ -53,10 +54,12 @@ pub(crate) struct JobOwner {
     keeper: Keeper,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 struct RunId(u64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Keeper {
     Conversation,
     Run(RunId),
@@ -1581,7 +1584,7 @@ impl Withdrawal {
 #[derive(Clone)]
 enum Announcement {
     Live { body: String, receipt: JobNotice },
-    Restart(std::time::SystemTime),
+    Restart(std::time::SystemTime, crate::children::Histories),
 }
 
 #[derive(Clone)]
@@ -1641,7 +1644,9 @@ impl FinishedJob {
     pub(crate) fn message(&self, late: &str) -> InboundMessage {
         let (mut body, mut notice) = match &self.announcement {
             Announcement::Live { body, receipt } => (body.clone(), Some(receipt.clone())),
-            Announcement::Restart(at) => (files::notice(*at, &self.files), None),
+            Announcement::Restart(at, histories) => {
+                (files::notice(*at, &self.files, histories), None)
+            }
         };
         if !late.is_empty() {
             if let Some(notice) = &mut notice {
@@ -2731,7 +2736,12 @@ pub(crate) mod tests {
             .with_ended_jobs(crate::wake::WakeStore::in_memory(
                 crate::config::WakeBounds::default(),
             ));
-        let reports = jobs.read_files(&routes, std::time::SystemTime::now(), &BTreeMap::new());
+        let reports = jobs.read_files(
+            &routes,
+            std::time::SystemTime::now(),
+            &BTreeMap::new(),
+            &crate::children::Histories::default(),
+        );
         assert_eq!(reports.len(), 1);
         let id = JobId::new(1);
         let JobRead::Recovered { result, .. } = jobs.result(&job.owner, id, None).unwrap() else {
