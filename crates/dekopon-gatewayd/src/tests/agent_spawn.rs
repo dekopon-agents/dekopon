@@ -139,12 +139,16 @@ struct Serving {
 }
 
 impl Serving {
-    async fn finish(self, expected: &[(&str, &str)]) {
+    async fn stop(self) -> Vec<(String, String)> {
         self.stop_tls.send(()).unwrap();
         self.server.await.unwrap();
         self.stop_broker.send(()).unwrap();
         self.broker_task.await.unwrap();
-        let received = self.received.lock();
+        std::mem::take(&mut *self.received.lock())
+    }
+
+    async fn finish(self, expected: &[(&str, &str)]) {
+        let received = self.stop().await;
         let actual = received
             .iter()
             .map(|(method, path)| (method.as_str(), path.as_str()))
@@ -1332,6 +1336,16 @@ impl AskingRoom {
         driver: Arc<dyn ChatDriver>,
         done: impl FnOnce() + Send + 'static,
     ) {
+        self.serve_until(driver, Some(self.inbound.clone()), done)
+            .await;
+    }
+
+    async fn serve_until(
+        &self,
+        driver: Arc<dyn ChatDriver>,
+        inbound: Option<InboundMessage>,
+        done: impl FnOnce() + Send + 'static,
+    ) {
         let gateway = Gateway::serving(
             Arc::clone(&self.runner),
             self.generation.clone(),
@@ -1343,9 +1357,11 @@ impl AskingRoom {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let served =
             tokio::spawn(gateway.serve(receiver, shutdown_on(stopped), Duration::from_secs(5)));
-        sender
-            .try_send(TransportEvent::Message(Box::new(self.inbound.clone())))
-            .unwrap();
+        if let Some(message) = inbound {
+            sender
+                .try_send(TransportEvent::Message(Box::new(message)))
+                .unwrap();
+        }
         tokio::task::spawn_blocking(done).await.unwrap();
         stop.send(()).unwrap();
         assert!(matches!(
@@ -2934,6 +2950,125 @@ async fn a_shared_turn_stopped_for_shutdown_names_the_helper_it_was_waiting_for(
         r#"{id} stopped when the gateway restarted. Continue with dekopon agent message {id} \"...\"."#
     );
     assert_eq!(saved.matches(&note).count(), 1, "{saved}");
+}
+
+async fn job_room(root: &Path, writer: &Arc<Steps>, reviewer: &Arc<Steps>) -> AskingRoom {
+    use repeats::{Chat, post, slack_routes};
+
+    let mounted = Mounted::with_policy(root, &asking_policy()).await;
+    let models = Arc::new(Models {
+        writer: Arc::new(Arc::clone(writer)),
+        reviewer: Arc::new(Arc::clone(reviewer)),
+    });
+    let mut runner = journaled_runner(mounted.broker.clone(), models, &root.join("journal"));
+    let session = Arc::get_mut(&mut runner).unwrap();
+    let offers = super::wakes::wake_store(root);
+    let store = Arc::clone(offers.durable_for_test().unwrap());
+    session.running = crate::session::Folder::new(Some(root.join("running")));
+    session.jobs = Arc::new(
+        crate::jobs::Jobs::new(2, Arc::clone(&session.thread_owner))
+            .with_folder(Arc::clone(&session.running), offers.reserved_job_ids())
+            .with_ended_jobs(offers),
+    );
+    session.durable = Some(Arc::clone(&store));
+    let calls = Arc::new(LiveCalls::new(
+        crate::children::Histories::restore(store, SystemTime::now()).unwrap(),
+    ));
+    let routes = slack_routes(root, Chat::Direct).await;
+    let inbound = post(Chat::Direct, 9, "1700000000.000001", "Review the draft.");
+    AskingRoom::serve(mounted, runner, routes, calls, inbound)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_jobs_restart_notice_resumes_its_subagent_without_repeating_the_tool() {
+    const RESULT: &str = "local-qwen  qwen3 [you]\n[exit code: 0]";
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen review &"))
+        .then(|_| answer("Started."));
+    reviewer
+        .then(|_| script_call("dekopon agent models"))
+        .then(|_| script_call("sleep 60"));
+    let id = {
+        let room = job_room(directory.path(), &writer, &reviewer).await;
+        let settled = room.settled();
+        let working = Arc::clone(&reviewer);
+        let jobs = Arc::clone(&room.runner.jobs);
+        room.converse_with(Arc::clone(&room.driver) as Arc<dyn ChatDriver>, move || {
+            settled(1);
+            wait_for("the subagent saw the tool result", || working.asked() == 2);
+            assert_eq!(jobs.activity().running, 1);
+        })
+        .await;
+        room.serving
+            .finish(&[
+                ("POST", "/v1/subagents/local-qwen"),
+                ("GET", SUBAGENTS_PATH),
+            ])
+            .await;
+        assert_eq!(room.driver.replies(), ["Started."]);
+        assert_eq!(reviewer.last(1), RESULT);
+        let jobs = room
+            .runner
+            .jobs
+            .list(&crate::jobs::JobOwner::of(&room.inbound));
+        jobs[0].subagents[0].id.clone()
+    };
+
+    let room = job_room(directory.path(), &writer, &reviewer).await;
+    let waiting = Arc::clone(&reviewer);
+    let jobs = Arc::clone(&room.runner.jobs);
+    writer
+        .then(move |prompt| {
+            assert_eq!(jobs.activity().running, 0);
+            assert_eq!(waiting.asked(), 2);
+            let Some((_, advice)) = prompt.last().unwrap().1.split_once("Continue with ") else {
+                return answer("No continuation offered.");
+            };
+            let (command, _) = advice.split_once(" \"...\"").unwrap();
+            script_call(&format!("{command} 'Finish.'"))
+        })
+        .then(|_| answer("Done."));
+    reviewer.then(|_| answer("Checked."));
+    let settled = room.settled();
+    room.serve_until(
+        Arc::clone(&room.driver) as Arc<dyn ChatDriver>,
+        None,
+        move || settled(1),
+    )
+    .await;
+    let requests = room.serving.stop().await;
+    assert!(
+        writer
+            .prompt(2)
+            .iter()
+            .any(|(role, text)| role == "assistant" && text == "Started.")
+    );
+    let notice = writer.last(2);
+    assert!(notice.contains("job 1, cut after"), "{notice}");
+    assert!(notice.contains(&id), "{notice}");
+    let note = format!(
+        r#"{id} stopped when the gateway restarted. Continue with dekopon agent message {id} "..."."#
+    );
+    assert_eq!(notice.matches(&note).count(), 1, "{notice}");
+    assert_eq!(requests, [("POST".into(), format!("{MESSAGE_PATH}/{id}"))]);
+    assert_eq!(reviewer.asked(), 3);
+    let resumed = reviewer.prompt(2);
+    assert_eq!(
+        resumed
+            .iter()
+            .filter(|(role, text)| role == "tool" && text == RESULT)
+            .count(),
+        1
+    );
+    assert!(resumed.last().unwrap().1.ends_with("Finish."));
+    assert!(
+        writer.last(3).starts_with("Checked.\n[exit code: 0]"),
+        "{}",
+        writer.last(3)
+    );
+    assert_eq!(room.driver.replies(), ["Done."]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
