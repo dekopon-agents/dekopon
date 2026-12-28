@@ -345,7 +345,10 @@ async fn only_a_new_run_on_the_followed_pull_requests_current_commit_wakes() {
         temporary(),
         vec![final_answer("First."), final_answer("Last.")],
         settings,
-        Timing::default(),
+        Timing {
+            max_concurrent_sessions: Some(4),
+            ..Timing::default()
+        },
     )
     .await;
     deliver(address, "workflow_run", finished(1, 780, "failure"), "one").await;
