@@ -1295,9 +1295,25 @@ impl<'a> CallLine<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum MessageDispatch {
     Preparing,
     Started,
+}
+
+impl MessageDispatch {
+    async fn send(
+        &mut self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let previous = std::mem::replace(self, Self::Started);
+        let response = request.send().await?;
+        let status = response.status();
+        if !status.is_success() && refusal_fate(status.as_u16()) == PostFate::Refused {
+            *self = previous;
+        }
+        Ok(response)
+    }
 }
 
 #[async_trait]
@@ -1570,16 +1586,20 @@ fn request_failed(source: reqwest::Error) -> TransportError {
     TransportError::Request(Box::new(source.without_url()))
 }
 
+fn refusal_fate(status: u16) -> PostFate {
+    match status {
+        500..=599 => PostFate::Unconfirmed,
+        _ => PostFate::Refused,
+    }
+}
+
 impl TransportError {
     // Whether the service can have taken the message whose post ended this way.
     pub(crate) fn fate(&self) -> PostFate {
         match self {
             Self::Undelivered { fate, .. } => *fate,
             Self::PartialDelivery { source, .. } => source.fate(),
-            Self::ReplyRefused { status, .. } => match status {
-                500..=599 => PostFate::Unconfirmed,
-                _ => PostFate::Refused,
-            },
+            Self::ReplyRefused { status, .. } => refusal_fate(*status),
             // Only a connection that never opened proves the service never saw the request.
             Self::Request(source) => {
                 if source
@@ -2058,6 +2078,8 @@ impl RateLimitRetry {
             return false;
         }
         let delay = delay.unwrap_or(Duration::from_secs(1));
+        #[cfg(test)]
+        tracing::info!(event = "rate_limit_wait");
         tokio::time::sleep(delay.min(Self::LIMIT)).await;
         true
     }

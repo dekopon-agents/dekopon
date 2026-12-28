@@ -795,7 +795,12 @@ impl WhatsappDriver {
         )
     }
 
-    async fn send_text(&self, recipient: &str, body: &str) -> Result<(), TransportError> {
+    async fn send_text(
+        &self,
+        recipient: &str,
+        body: &str,
+        dispatch: &mut MessageDispatch,
+    ) -> Result<(), TransportError> {
         self.send_message(
             &json!({
                 "messaging_product": "whatsapp",
@@ -805,6 +810,7 @@ impl WhatsappDriver {
                 "text": { "preview_url": false, "body": body }
             }),
             RateLimitRetry::Once,
+            dispatch,
         )
         .await
     }
@@ -813,10 +819,11 @@ impl WhatsappDriver {
         &self,
         body: &Value,
         retry: RateLimitRetry,
+        dispatch: &mut MessageDispatch,
     ) -> Result<(), TransportError> {
         let payload = axum::body::Bytes::from(body.to_string());
         let value = self
-            .post(retry, || {
+            .post(retry, dispatch, || {
                 Ok(self
                     .http
                     .post(self.messages_url())
@@ -838,21 +845,27 @@ impl WhatsappDriver {
     async fn post(
         &self,
         mut retry: RateLimitRetry,
+        dispatch: &mut MessageDispatch,
         request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
     ) -> Result<Value, TransportError> {
         loop {
-            let response = request()
+            let request = request()
                 .map_err(media::request_failed)?
-                .bearer_auth(self.access_token.expose())
-                .send()
+                .bearer_auth(self.access_token.expose());
+            let previous = *dispatch;
+            let response = dispatch
+                .send(request)
                 .await
                 .map_err(media::request_failed)?;
             let status = response.status();
             let header = super::retry_after_header(&response);
             let body = super::reply_body(status, bounded_response(response).await)?;
             let error = &body["error"];
-            if status.is_success() && error.is_null() {
-                return Ok(body);
+            if status.is_success() {
+                if error.is_null() {
+                    return Ok(body);
+                }
+                *dispatch = previous;
             }
             let code = error["code"].as_i64();
             let throttled = status == StatusCode::TOO_MANY_REQUESTS
@@ -940,6 +953,7 @@ impl WhatsappDriver {
                 "reaction": { "message_id": inbound_message_id, "emoji": emoji }
             }),
             RateLimitRetry::Never,
+            &mut MessageDispatch::Preparing,
         )
         .await
     }
@@ -1044,8 +1058,7 @@ impl ChatDriver for WhatsappDriver {
             MAX_WHATSAPP_TEXT_CHARS,
             TextUnit::Scalar,
         ) {
-            *dispatch = MessageDispatch::Started;
-            if let Err(error) = self.send_text(recipient, &chunk.text).await {
+            if let Err(error) = self.send_text(recipient, &chunk.text, dispatch).await {
                 return Err(self.reply_failure(error, accepted, confirmed, total..total));
             }
             accepted += 1;

@@ -1641,16 +1641,13 @@ enum LimitScope {
 struct Cooldowns {
     global: Option<Instant>,
     routes: HashMap<Route, Instant>,
-    #[cfg(test)]
-    waiting: Arc<tokio::sync::Notify>,
 }
 
 #[cfg(test)]
 impl DiscordTransport {
-    pub(crate) fn cool_posts(&self, channel: &str, wait: Duration) -> Arc<tokio::sync::Notify> {
+    pub(crate) fn cool_posts(&self, channel: &str, wait: Duration) {
         let mut cooldowns = self.driver.rest_cooldowns.lock();
         cooldowns.begin(&Route::new(Call::Post, channel), LimitScope::Route, wait);
-        Arc::clone(&cooldowns.waiting)
     }
 }
 
@@ -2435,16 +2432,17 @@ impl DiscordDriver {
                 break;
             }
             #[cfg(test)]
-            self.rest_cooldowns.lock().waiting.notify_one();
+            tracing::info!(event = "rate_limit_wait");
             tokio::time::sleep(wait).await;
         }
         if self.rest_cooldown(route).is_some() {
             return Err(TransportError::RestCooldown);
         }
-        if let Some(dispatch) = dispatch {
-            *dispatch = MessageDispatch::Started;
+        match dispatch {
+            Some(dispatch) => dispatch.send(request).await,
+            None => request.send().await,
         }
-        request.send().await.map_err(super::request_failed)
+        .map_err(super::request_failed)
     }
 
     async fn rate_limit(

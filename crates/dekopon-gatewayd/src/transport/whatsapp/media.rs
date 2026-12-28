@@ -598,24 +598,28 @@ impl WhatsappDriver {
         let result = async {
             let bytes = axum::body::Bytes::from(image.bytes);
             let uploaded = self
-                .post(RateLimitRetry::Once, || {
-                    let part = reqwest::multipart::Part::stream_with_length(
-                        bytes.clone(),
-                        bytes.len() as u64,
-                    )
-                    .file_name(image.filename.clone())
-                    .mime_str(&image.media_type)?;
-                    let form = reqwest::multipart::Form::new()
-                        .text("messaging_product", "whatsapp")
-                        .part("file", part);
-                    Ok(self
-                        .http
-                        .post(format!(
-                            "{}/{}/{}/media",
-                            self.endpoint, self.version, self.phone_number_id
-                        ))
-                        .multipart(form))
-                })
+                .post(
+                    RateLimitRetry::Once,
+                    &mut MessageDispatch::Preparing,
+                    || {
+                        let part = reqwest::multipart::Part::stream_with_length(
+                            bytes.clone(),
+                            bytes.len() as u64,
+                        )
+                        .file_name(image.filename.clone())
+                        .mime_str(&image.media_type)?;
+                        let form = reqwest::multipart::Form::new()
+                            .text("messaging_product", "whatsapp")
+                            .part("file", part);
+                        Ok(self
+                            .http
+                            .post(format!(
+                                "{}/{}/{}/media",
+                                self.endpoint, self.version, self.phone_number_id
+                            ))
+                            .multipart(form))
+                    },
+                )
                 .await?;
             uploaded
                 .get("id")
@@ -646,8 +650,8 @@ impl WhatsappDriver {
             if let Some(caption) = caption {
                 payload[kind]["caption"] = json!(caption);
             }
-            *dispatch = MessageDispatch::Started;
-            self.send_message(&payload, RateLimitRetry::Once).await
+            self.send_message(&payload, RateLimitRetry::Once, dispatch)
+                .await
         }
         .instrument(send.clone())
         .await;
