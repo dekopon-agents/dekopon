@@ -56,7 +56,7 @@ use crate::{
     },
     gateway::{
         quiet::Activity,
-        stop::{StoppedChildren, prefix},
+        stop::{StoppedChildren, request_name},
     },
     jobs::{JobContext, JobFile, TurnQuestions},
     journal::{self, Journal},
@@ -1081,7 +1081,7 @@ impl Running {
             lead,
             company,
             native_conversation: message.conversation.clone(),
-            request: prefix(&message.text),
+            request: request_name(message),
             cancellation: SessionCancellation::new(),
             aborts: 0,
             asked_at: message.asked_at(),
@@ -1454,6 +1454,12 @@ impl SessionGate {
             record_admission(&message, MessageOutcome::Busy.label(), 0, Some("saturated"));
             return Admit::Saturated(message, receipts);
         };
+        if message.transport_kind == ChatTransportKind::Slack
+            && message.conversation.kind == ConversationKind::DirectMessage
+            && message.request_name.is_none()
+        {
+            message.request_name = Some(request_name(&message));
+        }
         let plan = Plan::request(route, &mut message);
         let refusable = refused_when_full(&message);
         let takes_place = takes_a_waiting_place(&message) && !refusable;
@@ -2781,11 +2787,13 @@ fn participant_label(source: &str, speaker: &SessionParticipant) -> String {
     }
 }
 
+const AUTHENTICATED_PARTICIPANT: &str = "authenticated participant:";
+
 fn attribution_header(participant: Option<&SessionParticipant>) -> String {
     match participant {
         Some(speaker) => format!(
             "{}\n",
-            participant_label("authenticated participant:", speaker)
+            participant_label(AUTHENTICATED_PARTICIPANT, speaker)
         ),
         None => "[gateway: unmapped participant]\n".to_owned(),
     }
@@ -5756,6 +5764,7 @@ async fn session_turn(
         granted: granted.clone(),
         cap: capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
         preceding,
+        request_name: message.request_name.clone(),
         relaxed: match &audience {
             Audience::Relaxed => true,
             Audience::Grant(_) | Audience::SlackRoom(_) => false,
@@ -6633,6 +6642,7 @@ async fn session_turn(
                     let mut task = crate::transport::slack::question::Pending {
                         question,
                         request: String::new(),
+                        request_name: message.request_name.clone(),
                         received: message.asked_at().into_std(),
                         agent: route.agent.clone(),
                         conversation: message.conversation.clone(),
@@ -6645,6 +6655,7 @@ async fn session_turn(
                         // The press runs as this person, so nobody else's words may pass for theirs.
                         Some(person) => {
                             let request = steers.words_of(&person.subject);
+                            task.request_name = None;
                             task.received = person.received;
                             task.subject = person.subject;
                             task.user_id = Some(person.user_id);

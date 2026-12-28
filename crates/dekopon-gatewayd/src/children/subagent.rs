@@ -40,7 +40,8 @@ pub(crate) enum Refused {
 }
 
 pub(crate) struct Subagent {
-    pub(super) id: HelperId,
+    pub(crate) id: HelperId,
+    pub(crate) task: Arc<str>,
     pub(crate) note: Arc<Mutex<SubagentSummary>>,
     cutoff: Instant,
     budget: Duration,
@@ -82,6 +83,7 @@ impl Subagent {
         Running {
             child: Arc::new(Self {
                 id,
+                task: crate::gateway::stop::task_head(task),
                 note: Arc::new(Mutex::new(
                     "subagent.result",
                     SubagentSummary {

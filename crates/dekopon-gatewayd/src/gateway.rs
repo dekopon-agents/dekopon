@@ -124,13 +124,13 @@ impl Stopped {
             .chain(
                 quiet
                     .values()
-                    .map(|message| format!("• \"{}\"", stop::prefix(&message.text))),
+                    .map(|message| format!("• \"{}\"", stop::request_name(message))),
             )
             .take(SHOWN)
             .collect();
         for job in self.jobs {
             if names.len() < SHOWN {
-                let mut line = format!("• job {}, {}", job.id, job.script);
+                let mut line = format!("• {}", stop::job_name(job.id, &job.script));
                 job.children.describe(&mut line);
                 names.push(line);
             }
@@ -2124,6 +2124,7 @@ impl Gateway {
             format!("{late}[gateway: {headline}]\n{}", row.script_head),
             None,
         );
+        message.request_name = Some(stop::job_name(row.id, &stop::prefix(&row.script_head)));
         job.withdrawal.covers(&mut message);
         self.start_notice(sessions, owed_by_job(message, owed), Some(ticket));
     }

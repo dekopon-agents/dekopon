@@ -939,6 +939,7 @@ impl SlackTransport {
             conversation,
             message_id: MessageId::Native(ts.to_owned()),
             control_text: Some(projection.control),
+            request_name: None,
             slack_private_follow: false,
             // Any private-channel turn carries its room text, since its turn may start the follow
             // that makes its thread a room, and that room's journal must begin with it.
@@ -1037,6 +1038,7 @@ impl SlackTransport {
             message_id: MessageId::Native(ts.to_owned()),
             text: bound_inbound(text.trim_start_matches('\n')),
             control_text: Some(bound_inbound(control.trim_start_matches('\n'))),
+            request_name: None,
             slack_private_follow: false,
             slack_room_text: None,
             assets,
@@ -6176,6 +6178,7 @@ mod driver_tests {
                 snippet: None,
                 diff_url: None,
             },
+            request_name: None,
             request: "Format the result".to_owned(),
             agent: "reviewer".parse().unwrap(),
             received: std::time::Instant::now(),
@@ -6207,6 +6210,7 @@ mod driver_tests {
                 snippet: None,
                 diff_url: None,
             },
+            request_name: None,
             request: "Format the result".to_owned(),
             agent: "reviewer".parse().unwrap(),
             received: std::time::Instant::now(),

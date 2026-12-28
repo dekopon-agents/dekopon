@@ -57,6 +57,7 @@ fn pending(channel: &str) -> Box<Pending> {
             snippet: None,
             diff_url: None,
         },
+        request_name: None,
         request: "Format the result".to_owned(),
         agent: "reviewer".parse().unwrap(),
         received: std::time::Instant::now(),

@@ -15,6 +15,32 @@ pub(super) fn line(
     (message, OutsideReply::text(reply))
 }
 
+pub(crate) fn request_name(message: &InboundMessage) -> String {
+    if let Some(name) = &message.request_name {
+        return name.clone();
+    }
+    if message.text.trim().is_empty()
+        && let Some(file) = message.assets.first()
+    {
+        return prefix(&file.name);
+    }
+    prefix(&message.text)
+}
+
+pub(crate) fn job_name(id: dekopon_process::JobId, script: &str) -> String {
+    format!("job {id}, {script}")
+}
+
+const NAME_CHARS: usize = 60;
+
+pub(crate) fn task_head(task: &str) -> Arc<str> {
+    let end = task
+        .char_indices()
+        .nth(NAME_CHARS + 1)
+        .map_or(task.len(), |(i, _)| i);
+    Arc::from(&task[..end])
+}
+
 pub(crate) fn prefix(text: &str) -> String {
     let mut chars = text.trim_start().chars().map(|ch| {
         if ch.is_control() || ch.is_whitespace() {
@@ -23,7 +49,7 @@ pub(crate) fn prefix(text: &str) -> String {
             ch
         }
     });
-    let mut name: String = chars.by_ref().take(60).collect();
+    let mut name: String = chars.by_ref().take(NAME_CHARS).collect();
     if chars.next().is_some() {
         name.push('…');
     }
@@ -43,9 +69,8 @@ impl StoppedChildren {
             if child.stop() {
                 self.count += 1;
                 if self.names.len() < 3 {
-                    let note = child.note.lock();
                     self.names
-                        .push(format!("{} \"{}\"", note.id, prefix(&note.task)));
+                        .push(format!("{} \"{}\"", child.id, prefix(&child.task)));
                 }
             }
         }

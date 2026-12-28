@@ -90,7 +90,7 @@ fn elsewhere(kind: ConversationKind, addressed: bool, root: &str, text: &str) ->
     msg
 }
 
-async fn slack_routes(directory: &Path, routed: &[&str]) -> Arc<RoutingTable> {
+fn slack_document(directory: &Path, routed: &[&str]) -> Value {
     let mut doc = document(directory);
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
@@ -98,7 +98,11 @@ async fn slack_routes(directory: &Path, routed: &[&str]) -> Arc<RoutingTable> {
         "agent": "reviewer", "memory": {"mode": "oneShot"},
         "limits": {"backgroundJobMaxRuntimeMs": 3_600_000}});
     doc["sessions"] = json!({"wakes": {}});
-    let config = resolved(directory, &doc).await;
+    doc
+}
+
+async fn slack_routes(directory: &Path, routed: &[&str]) -> Arc<RoutingTable> {
+    let config = resolved(directory, &slack_document(directory, routed)).await;
     Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("route binds"))
 }
 
@@ -171,8 +175,13 @@ async fn a_stop_in_the_main_box_ends_every_thread_of_its_person_and_counts_them(
         until(TIMEOUT, || models.requests() == 5).await;
 
         let turn = runner.gate.helper_turn_for_test(&review);
-        let child = |parent, id, task| named_child(&runner.jobs, &turn, parent, HelperId(id), task);
-        let first = child(Caller::Turn, 7, "read the old exporter");
+        let child =
+            |parent, id, task: &str| named_child(&runner.jobs, &turn, parent, HelperId(id), task);
+        let first = child(
+            Caller::Turn,
+            7,
+            &format!("read the old exporter\n{}", "界".repeat(80)),
+        );
         let nested = child(first.caller, 8, "read the new exporter");
         let job = Caller::Job(runner.jobs.list(&owner)[0].id);
         let background = child(job, 9, "check the build");
@@ -225,9 +234,9 @@ async fn a_stop_in_the_main_box_ends_every_thread_of_its_person_and_counts_them(
         expected.push(line(me, STOP, &format!(
             "Stopped {count} answers and 1 job:\n\
              • \"review one\"\n\
-             • \"review two\", with 2 subagents: s7 \"read the old exporter\", s8 \"read the new exporter\"\n\
+             • \"review two\", with 2 subagents: s7 \"read the old exporter {}…\", s8 \"read the new exporter\"\n\
              {extra}• job 1, sleep 3600, with 1 subagent: s9 \"check the build\"\n\
-             Anything I already did was not undone."
+             Anything I already did was not undone.", "界".repeat(38)
         )));
         assert_eq!(
             desk.driver.said(),
@@ -462,7 +471,13 @@ async fn a_stop_in_the_main_box_reaches_a_message_waiting_for_a_place() {
     let mut desk = Desk::new(&runner, &routes);
     desk.hear(direct(BOB, FIRST, FIRST, "someone else's review"));
     model.wait_until_entered().await;
-    let waiting = direct(ALICE, FIRST, FIRST, "review one");
+    let mut waiting = direct(ALICE, FIRST, FIRST, "");
+    waiting.assets.push(crate::asset::PendingAsset {
+        name: "review\none.pdf".to_owned(),
+        mime: "application/pdf".to_owned(),
+        size: Some(42),
+        source: None,
+    });
     desk.hear(waiting.clone());
     until(TIMEOUT, || runner.gate.waits_in_line(&waiting)).await;
 
@@ -478,7 +493,7 @@ async fn a_stop_in_the_main_box_reaches_a_message_waiting_for_a_place() {
             line(
                 ALICE.1,
                 STOP,
-                "Stopped 1 answer:\n• \"review one\"\nAnything I already did was not undone."
+                "Stopped 1 answer:\n• \"review one.pdf\"\nAnything I already did was not undone."
             ),
             line(BOB.1, FIRST, "someone else's answer"),
         ]
@@ -830,5 +845,100 @@ async fn a_withdrawn_report_names_its_finished_job_once_even_after_restart() {
             ),
             line(ALICE.1, "1700000000.000010", NOTHING_RUNNING_REPLY),
         ]
+    );
+}
+
+#[tokio::test]
+async fn a_main_box_stop_counts_every_job_in_one_restart_report_and_replies_once() {
+    let directory = temporary();
+    let path = directory.path();
+    let (broker, _observed) = stub_broker(path, Vec::new()).await;
+    let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+    let mut doc = slack_document(path, &["directMessage"]);
+    doc["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
+    doc["sessions"]["memory"] = json!({"path": path.join("journal")});
+    doc["sessions"]["assets"] = json!({"path": path.join("assets")});
+    let config = resolved(path, &doc).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    let jobs = || {
+        Arc::new(
+            Jobs::new(2, Arc::clone(&runner.thread_owner))
+                .with_folder(
+                    crate::session::Folder::beside(&path.join("state.sqlite")),
+                    None,
+                )
+                .with_ended_jobs(crate::wake::WakeStore::in_memory(
+                    crate::config::WakeBounds::default(),
+                )),
+        )
+    };
+    let before = jobs();
+    let start = direct(ALICE, FIRST, FIRST, "run both");
+    for script in ["make one", "make two"] {
+        drop(
+            before
+                .admit(
+                    (JobOwner::of(&start), start.received_at.into_std()),
+                    crate::wake::Anchor::for_job(&start, &journal_route()).unwrap(),
+                    None,
+                    Arc::from(script),
+                    &runner.shell_threads,
+                )
+                .unwrap(),
+        );
+    }
+    drop(before);
+    runner.jobs = jobs();
+    let runner = Arc::new(runner);
+    let reports = runner
+        .jobs
+        .recover(Arc::clone(&routes), BTreeMap::new())
+        .await;
+    assert_eq!(reports.len(), 1);
+    let mut desk = Desk::new(&runner, &routes);
+    desk.hear(direct(ALICE, STOP, STOP, "stop"));
+    desk.end(1).await;
+    assert!(reports[0].report.withdrawal().is_withdrawn());
+    assert_eq!(
+        desk.driver.said(),
+        [
+            line(ALICE.1, FIRST, STOPPED_REPLY),
+            line(
+                ALICE.1,
+                STOP,
+                "Stopped 2 jobs:\n• job 1, make one\n• job 2, make two\nAnything I already did was not undone."
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_main_box_stop_names_a_report_turn_by_job_number_and_command() {
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+    let runner = runner(broker, ModelScript::forbidden(), 1);
+    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let mut arrivals = runner.jobs.take_arrivals();
+    drop(held_job(&runner));
+    let Some(crate::jobs::Arrived::Finished(notice, _)) = arrivals.recv().await else {
+        panic!("the job finishes")
+    };
+    let Admit::Admitted(_turn, ..) = runner.gate.admit(
+        &journal_route(),
+        notice,
+        crate::collection::Dispositions::new(Vec::new()),
+    ) else {
+        panic!("a report turn starts")
+    };
+    let mut desk = Desk::new(&runner, &routes);
+    desk.hear(direct(ALICE, STOP, STOP, "stop"));
+    desk.end(1).await;
+    assert_eq!(
+        desk.driver.said(),
+        [line(
+            ALICE.1,
+            STOP,
+            "Stopped 1 answer:\n• \"job 1, sleep 3600\"\nAnything I already did was not undone."
+        ),]
     );
 }

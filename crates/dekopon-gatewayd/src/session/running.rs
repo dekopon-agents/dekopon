@@ -221,6 +221,8 @@ pub(super) struct History {
     pub(super) cap: usize,
     // How many lines of the request come before the message that began it.
     pub(super) preceding: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) request_name: Option<String>,
     #[serde(default)]
     pub(super) relaxed: bool,
     #[serde(default)]

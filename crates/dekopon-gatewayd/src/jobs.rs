@@ -1187,26 +1187,31 @@ impl Jobs {
                 };
                 in_scope && report.is_stopped_by(request)
             });
-            stopped.extend(withdrawn.into_iter().filter_map(|report| {
-                let anchor = report.anchor()?.clone();
-                let (id, script) = match report {
-                    JobReport::Finished(job) => match job.announcement {
-                        Announcement::Live { script, .. } => (job.id, script),
-                        Announcement::Restart(_) => {
-                            let file = job.files.first()?;
-                            (file.id, file.script_head.clone())
-                        }
-                    },
-                    JobReport::Restored(job) => (job.row.id, prefix(&job.row.script_head)),
+            for report in withdrawn {
+                let Some(anchor) = report.anchor() else {
+                    continue;
                 };
-                Some(StoppedJob {
-                    id,
-                    script,
-                    children: StoppedChildren::default(),
-                    was_ending: false,
-                    anchor,
-                })
-            }));
+                let mut record = |id, script| {
+                    stopped.push(StoppedJob {
+                        id,
+                        script,
+                        children: StoppedChildren::default(),
+                        was_ending: false,
+                        anchor: anchor.clone(),
+                    })
+                };
+                match &report {
+                    JobReport::Finished(job) => {
+                        for (id, script) in job.scripts() {
+                            record(id, script.to_owned());
+                            if request.via != dekopon_agent::CancelVia::MainBox {
+                                break;
+                            }
+                        }
+                    }
+                    JobReport::Restored(job) => record(job.row.id, prefix(&job.row.script_head)),
+                }
+            }
         }
         (stopped, untold)
     }
@@ -1767,6 +1772,18 @@ impl FinishedJob {
         }
     }
 
+    fn scripts(&self) -> impl Iterator<Item = (JobId, &str)> {
+        let (live, files) = match &self.announcement {
+            Announcement::Live { script, .. } => (Some((self.id, script.as_str())), &[][..]),
+            Announcement::Restart(_) => (None, self.files()),
+        };
+        live.into_iter().chain(
+            files
+                .iter()
+                .map(|file| (file.id, file.script_head.as_str())),
+        )
+    }
+
     pub(crate) fn message(&self, late: &str) -> InboundMessage {
         let (mut body, mut notice) = match &self.announcement {
             Announcement::Live { body, receipt, .. } => (body.clone(), Some(receipt.clone())),
@@ -1782,6 +1799,10 @@ impl FinishedJob {
             }
         }
         let mut message = self.anchor.job_inbound(self.id, body, self.trace);
+        message.request_name = self
+            .scripts()
+            .next()
+            .map(|(id, script)| crate::gateway::stop::job_name(id, script));
         if let MessageId::Job { receipt, ended, .. } = &mut message.message_id {
             *receipt = notice;
             // A room knows a notice offered again by this time.

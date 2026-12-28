@@ -298,7 +298,7 @@ impl Histories {
                         .cloned()
                         .ok_or(ChildRefusal::UnknownModel)?,
                     id,
-                    task: Arc::from(note.task.as_str()),
+                    task: Arc::clone(&child.task),
                     body: body.into(),
                     effort: task.effort,
                     cache_key: crate::cache_key::for_subagent().map_err(failed)?,
