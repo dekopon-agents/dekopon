@@ -517,23 +517,20 @@ impl ProgressPolicy {
         });
         let mut cards = None;
         let mut shown_plan = None;
-        let notes = match shown {
-            ProgressShown::Card
-                if inputs.detail != ProgressDetail::Off
-                    && inputs.driver.slack().is_some()
-                    && let Some(start) = inputs.visibility.card_start() =>
-            {
+        let notes = match (shown, inputs.driver.slack()) {
+            (_, Some(_)) if inputs.detail == ProgressDetail::Off => Notes::Hidden,
+            (ProgressShown::Card, Some(_)) if let Some(start) = inputs.visibility.card_start() => {
                 let (steps, taken) = watch::channel(Steps::new(inputs.detail, start));
                 cards = Some(Cards::new(taken));
                 Notes::Card(steps)
             }
-            ProgressShown::Line if inputs.driver.slack().is_some() => {
+            (ProgressShown::Line, Some(_)) => {
                 let (plan, receiver) = watch::channel(None);
                 shown_plan = Some(receiver);
                 Notes::Plan(plan)
             }
-            ProgressShown::Line => Notes::Line,
-            ProgressShown::Card | ProgressShown::Nothing => Notes::Hidden,
+            (ProgressShown::Line, None) => Notes::Line,
+            (ProgressShown::Card | ProgressShown::Nothing, _) => Notes::Hidden,
         };
         let live_answer = writes_live_answer(
             inputs.driver.as_ref(),
@@ -1334,8 +1331,11 @@ impl Live {
                 self.render(Line::Status, false).await;
             }
             ProgressEvent::Attachment { .. } => self.render(Line::Status, false).await,
-            ProgressEvent::Note { .. } if self.draws_card() => {}
             ProgressEvent::Note { text, eta } => {
+                match self.counters.notes {
+                    Notes::Hidden | Notes::Card(_) => return,
+                    Notes::Line | Notes::Plan(_) => {}
+                }
                 if self.plan_started() {
                     self.state.note = None;
                     if self

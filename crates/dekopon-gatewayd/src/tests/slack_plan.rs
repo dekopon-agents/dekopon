@@ -630,36 +630,32 @@ async fn a_checklist_note_that_moves_nothing_says_what_shows_and_what_moves_it()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hidden_notes_explain_why_nothing_shows_and_still_exit_zero() {
-    let mut reminder = inbound();
-    reminder.liveness = None;
-    reminder.thread_continuation = None;
-    reminder.message_id = MessageId::Wake {
-        due: SystemTime::now(),
-        id: dekopon_agent::wake::WakeId(1),
-        notice: "scheduled".into(),
-        origin: crate::wake::WakeOrigin::Scheduled,
-        owed: crate::wake::Owed::Turn,
-        turn: crate::wake::WakeTurn::default(),
+    use crate::{config::LivenessMode::Native, store::CheckState, wake::WakeOrigin};
+    use ProgressDetail::{Off, Plain};
+    use ProgressSurface::{Auto, Card, Message};
+
+    let wake = |origin| InboundMessage {
+        liveness: None,
+        thread_continuation: None,
+        message_id: MessageId::Wake {
+            due: SystemTime::now(),
+            id: dekopon_agent::wake::WakeId(1),
+            notice: "scheduled".into(),
+            origin,
+            owed: crate::wake::Owed::Turn,
+            turn: crate::wake::WakeTurn::default(),
+        },
+        ..inbound()
     };
+    let watch = WakeOrigin::Repeat(Some(CheckState::Ready));
     for (message, mode, progress, detail) in [
-        (
-            reminder,
-            LivenessMode::Native,
-            ProgressSurface::Message,
-            ProgressDetail::Plain,
-        ),
-        (
-            inbound(),
-            LivenessMode::Off,
-            ProgressSurface::Auto,
-            ProgressDetail::Plain,
-        ),
-        (
-            inbound(),
-            LivenessMode::Native,
-            ProgressSurface::Card,
-            ProgressDetail::Off,
-        ),
+        (wake(WakeOrigin::Scheduled), Native, Message, Plain),
+        (wake(watch), Native, Card, Plain),
+        (inbound(), LivenessMode::Off, Auto, Plain),
+        (inbound(), Native, Card, Off),
+        (inbound(), Native, Message, Off),
+        (inbound(), Native, Auto, Off),
+        (inbound(), Native, ProgressSurface::Off, Off),
     ] {
         let settings = LivenessSettings {
             mode,
