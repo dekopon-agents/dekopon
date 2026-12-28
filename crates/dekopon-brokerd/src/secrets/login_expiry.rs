@@ -6,7 +6,8 @@ use dekopon_model_auth::claude::setup_token;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{
-    HARD_MAX_SOURCE_RESPONSE_BYTES, MapResolver, ScheduledCatalog, SecretSource, file_category,
+    DocumentFormat, HARD_MAX_SOURCE_RESPONSE_BYTES, MapResolver, Projection, ScheduledCatalog,
+    SecretSource, file_category,
 };
 
 const HOUR: u64 = 3600;
@@ -35,11 +36,22 @@ enum Unknown {
     Date(#[from] time::error::Format),
 }
 
+impl Projection {
+    const fn preserves_login(&self) -> bool {
+        match self.format {
+            DocumentFormat::Raw | DocumentFormat::Utf8 => {
+                self.pointer.is_none() && !self.decode_base64
+            }
+            DocumentFormat::Json | DocumentFormat::Yaml => false,
+        }
+    }
+}
+
 impl MapResolver {
     fn login_files(&self) -> impl Iterator<Item = (&SecretDrn, &Path)> {
         self.entries.iter().filter_map(|(drn, entry)| {
             if let SecretSource::SecureFile { path } = &entry.source
-                && entry.projection.is_raw()
+                && entry.projection.preserves_login()
             {
                 Some((drn, path.as_path()))
             } else {

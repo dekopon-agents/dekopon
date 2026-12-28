@@ -321,44 +321,122 @@ async fn a_service_refusal_reaches_the_command_once_with_its_code() {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum FinalEdit {
-    Accepted,
-    Refused,
-    Withheld,
-    Disconnected,
-    ServerError,
+enum DiscordTurn {
+    NoPost,
+    EarlierPost,
+    EditRefused,
+    EditWithheld,
+    EditDisconnected,
+    EditServerError,
+    TwoPosts,
+    Stream,
+    PostRefused,
+    PostUnclear,
+    AnswerUnclear,
+    StopDuringPost,
+    Failure,
 }
 
 #[tokio::test]
-async fn a_discord_post_leaves_the_live_answer_to_finish_in_place() {
-    discord_live_answer(FinalEdit::Accepted).await;
-    discord_live_answer(FinalEdit::Refused).await;
+async fn a_discord_answer_follows_both_posts_and_replaces_the_progress_message() {
+    discord_live_answer(DiscordTurn::TwoPosts).await;
+}
+
+#[tokio::test]
+async fn a_discord_stream_started_before_both_posts_finishes_below_them() {
+    discord_live_answer(DiscordTurn::Stream).await;
+}
+
+#[tokio::test]
+async fn a_discord_answer_stays_in_place_without_a_post_or_after_a_refusal() {
+    discord_live_answer(DiscordTurn::NoPost).await;
+    discord_live_answer(DiscordTurn::EditRefused).await;
+    discord_live_answer(DiscordTurn::PostRefused).await;
+    discord_live_answer(DiscordTurn::EarlierPost).await;
 }
 
 #[tokio::test]
 async fn an_uncertain_discord_final_edit_never_reposts_the_answer_or_deletes_the_message() {
-    discord_live_answer(FinalEdit::Withheld).await;
-    discord_live_answer(FinalEdit::Disconnected).await;
-    discord_live_answer(FinalEdit::ServerError).await;
+    discord_live_answer(DiscordTurn::EditWithheld).await;
+    discord_live_answer(DiscordTurn::EditDisconnected).await;
+    discord_live_answer(DiscordTurn::EditServerError).await;
 }
 
-async fn discord_live_answer(edit: FinalEdit) {
+#[tokio::test]
+async fn a_possible_discord_post_moves_the_answer_below_it() {
+    discord_live_answer(DiscordTurn::PostUnclear).await;
+}
+
+#[tokio::test]
+async fn an_uncertain_new_discord_answer_gets_only_a_delivery_notice() {
+    discord_live_answer(DiscordTurn::AnswerUnclear).await;
+}
+
+#[tokio::test]
+async fn a_discord_stop_line_follows_a_post_interrupted_during_delivery() {
+    discord_live_answer(DiscordTurn::StopDuringPost).await;
+}
+
+#[tokio::test]
+async fn a_discord_failure_line_follows_the_post_and_keeps_the_partial_answer() {
+    discord_live_answer(DiscordTurn::Failure).await;
+}
+
+async fn discord_runner(
+    turn: DiscordTurn,
+    directory: &std::path::Path,
+    showing: std::sync::mpsc::Receiver<()>,
+) -> (Arc<SessionRunner>, Option<Arc<InterruptibleModel>>) {
+    use DiscordTurn::*;
+    let mut replies = vec![listing(&[Discord])];
+    let mut turns = Vec::new();
+    let posts: &[&str] = match turn {
+        NoPost | EditRefused | EditWithheld | EditDisconnected | EditServerError => &[],
+        TwoPosts | Stream => &["first", "second"],
+        EarlierPost | PostRefused | PostUnclear | AnswerUnclear | StopDuringPost | Failure => {
+            &["first"]
+        }
+    };
+    if !posts.is_empty() {
+        let script = posts
+            .iter()
+            .map(|text| {
+                replies.push(proposal(Discord, text));
+                format!("chat discord message post {text}")
+            })
+            .collect::<Vec<_>>()
+            .join(" && ");
+        turns.push(script_call(&script));
+    }
+    if !matches!(turn, Failure | StopDuringPost) {
+        turns.push(answer("finished"));
+    }
+    let (broker, _) = stub_broker(directory, replies).await;
+    let mut earlier = None;
+    let model: Arc<dyn ModelFactory> = if matches!(turn, EarlierPost) {
+        let model = InterruptibleModel::at_request(turns, 2);
+        earlier = Some(Arc::clone(&model));
+        Arc::new(model)
+    } else {
+        let mut written = BTreeMap::from([(0, vec!["draft".to_owned()])]);
+        if matches!(turn, Stream) {
+            written.insert(1, vec!["finishing".to_owned()]);
+        }
+        Arc::new(super::slack_stream::PostsThenStreams {
+            script: ModelScript::new(turns),
+            written,
+            showing: Arc::new(Mutex::new(showing)),
+        })
+    };
+    (runner_with(broker, model, 1), earlier)
+}
+
+async fn discord_live_answer(turn: DiscordTurn) {
+    use DiscordTurn::*;
     use tokio::io::AsyncWriteExt as _;
     let directory = temporary();
-    let (broker, _) = stub_broker(
-        directory.path(),
-        vec![listing(&[Discord]), proposal(Discord, "update")],
-    )
-    .await;
     let (shown, showing) = std::sync::mpsc::channel();
-    let model = super::slack_stream::PostsThenStreams {
-        script: ModelScript::new([
-            script_call("chat discord message post update"),
-            answer("finished"),
-        ]),
-        written: BTreeMap::from([(0, vec!["Working".to_owned()])]),
-        showing: Arc::new(Mutex::new(showing)),
-    };
+    let (runner, earlier) = discord_runner(turn, directory.path(), showing).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let mut inbound = ask(Discord, ConversationKind::Channel);
@@ -367,24 +445,82 @@ async fn discord_live_answer(edit: FinalEdit) {
         message_id: DISCORD_MESSAGE.into(),
         conversation_id: inbound.conversation.key(),
     });
-    let session = run_session(
-        runner_with(broker, Arc::new(model), 1),
-        route(model_config()),
-        inbound,
-        driver(Discord, &base),
+    let mut route = route(model_config());
+    let stream = !matches!(turn, TwoPosts);
+    route.indicators.insert(
+        ConversationKind::Channel,
+        Arc::new(ResolvedLiveness {
+            settings: LivenessSettings {
+                mode: LivenessMode::Native,
+                progress: ProgressSurface::Message,
+                stream,
+                ..LivenessSettings::default()
+            },
+            ..ResolvedLiveness::default()
+        }),
     );
+    let cancel = crate::transport::CancelRequest::of(&inbound);
+    let session = run_session(Arc::clone(&runner), route, inbound, driver(Discord, &base));
     let messages = format!("/api/v10/channels/{DISCORD_CHANNEL}/messages");
     let edits = format!("{messages}/444444444444444444");
     let mut writes = Vec::new();
     let serve = async {
         let mut withheld = None;
+        let mut typing = None;
+        let mut showing_draft = false;
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let (path, headers, body) = read_http_request_parts(&mut socket).await.unwrap();
             let mut status = "200 OK";
+            let mut response = accepted(&path, &body);
+            if let Some(model) = &earlier
+                && path.ends_with("/typing")
+            {
+                if writes.is_empty() {
+                    typing = Some(socket);
+                    continue;
+                }
+                model.wait_until_entered().await;
+            }
             if path == messages {
                 assert!(headers.starts_with("POST "));
-                writes.push(body.clone());
+                let sent = payload(&body);
+                let text = sent["embeds"][0]["description"]
+                    .as_str()
+                    .or_else(|| sent["content"].as_str())
+                    .unwrap();
+                if sent.get("components").is_some() {
+                    if stream {
+                        assert!(sent["embeds"][0]["description"].is_string());
+                    } else {
+                        assert_eq!(sent["content"], "Working on it…");
+                    }
+                    writes.push("progress".to_owned());
+                    if let Some(model) = &earlier {
+                        model.release();
+                    }
+                } else {
+                    let text = text
+                        .split_once("\n\n-# ")
+                        .map_or(text, |(answer, _)| answer);
+                    writes.push(text.to_owned());
+                    response["id"] = json!(format!("55555555555555555{}", writes.len()));
+                    match (turn, text) {
+                        (PostRefused, "first") => status = "403 Forbidden",
+                        (PostUnclear, "first") | (AnswerUnclear, "finished") => {
+                            status = "503 Service Unavailable"
+                        }
+                        (StopDuringPost, "first") => {
+                            assert_eq!(
+                                runner.gate.cancel(&cancel).running,
+                                CancelOutcome::Cancelled
+                            );
+                            withheld = Some(socket);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
             } else if path == edits && headers.starts_with("DELETE ") {
                 writes.push("delete".into());
             } else if path.starts_with(&messages) {
@@ -392,27 +528,21 @@ async fn discord_live_answer(edit: FinalEdit) {
                 assert!(headers.starts_with("PATCH "));
                 if body.contains("finished") {
                     writes.push("final edit".into());
-                    match edit {
-                        FinalEdit::Accepted => {}
-                        FinalEdit::Refused => status = "403 Forbidden",
-                        FinalEdit::ServerError => status = "503 Service Unavailable",
-                        FinalEdit::Disconnected => continue,
-                        FinalEdit::Withheld => {
+                    match turn {
+                        EditRefused => status = "403 Forbidden",
+                        EditServerError => status = "503 Service Unavailable",
+                        EditDisconnected => continue,
+                        EditWithheld => {
                             assert!(withheld.replace(socket).is_none());
                             tokio::time::pause();
                             tokio::time::advance(Duration::from_secs(3)).await;
                             tokio::time::resume();
                             continue;
                         }
+                        NoPost | EarlierPost | TwoPosts | Stream | PostRefused | PostUnclear
+                        | AnswerUnclear | StopDuringPost | Failure => {}
                     }
                 }
-            }
-            if body.contains("Working") {
-                shown.send(()).unwrap();
-            }
-            let mut response = accepted(&path, &body);
-            if body.contains("update") {
-                response["id"] = json!("555555555555555555");
             }
             socket
                 .write_all(
@@ -420,6 +550,19 @@ async fn discord_live_answer(edit: FinalEdit) {
                 )
                 .await
                 .unwrap();
+            drop(socket);
+            if let (Some(model), Some(mut held)) = (&earlier, typing.take()) {
+                model.wait_until_entered().await;
+                held.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            if !showing_draft && body.contains(if stream { "draft" } else { "Working on it…" }) {
+                showing_draft = true;
+                shown.send(()).unwrap();
+            } else if body.contains("finishing") {
+                shown.send(()).unwrap();
+            }
         }
     };
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -430,26 +573,29 @@ async fn discord_live_answer(edit: FinalEdit) {
     })
     .await
     .expect("turn ends");
-    assert!(writes[0].contains("Working"), "{writes:?}");
-    assert_eq!(payload(&writes[1])["content"], "update");
-    assert_eq!(writes[2], "final edit");
-    let follow_up = &writes[3..];
-    match edit {
-        FinalEdit::Accepted => assert!(follow_up.is_empty(), "{writes:?}"),
-        FinalEdit::Refused => {
-            assert_eq!(follow_up.len(), 2, "{writes:?}");
-            assert_eq!(follow_up[0], "delete");
-            assert!(follow_up[1].contains("finished"), "{writes:?}");
+    assert_discord_writes(turn, &writes);
+}
+
+fn assert_discord_writes(turn: DiscordTurn, writes: &[String]) {
+    use DiscordTurn::*;
+    let notice = "I may not have delivered my answer.";
+    let stopped = format!("draft\n\n{}", crate::session::STOPPED_REPLY);
+    let failed = format!("draft\n\n{FAILURE_REPLY}");
+    let expected = match turn {
+        TwoPosts | Stream => vec!["progress", "first", "second", "delete", "finished"],
+        PostRefused => vec!["progress", "first", "final edit"],
+        PostUnclear => vec!["progress", "first", "delete", "finished"],
+        AnswerUnclear => vec!["progress", "first", "delete", "finished", notice],
+        StopDuringPost => vec!["progress", "first", "delete", &stopped],
+        Failure => vec!["progress", "first", "delete", &failed],
+        EarlierPost => vec!["first", "progress", "final edit"],
+        NoPost => vec!["progress", "final edit"],
+        EditRefused => vec!["progress", "final edit", "delete", "finished"],
+        EditWithheld | EditDisconnected | EditServerError => {
+            vec!["progress", "final edit", notice]
         }
-        FinalEdit::Withheld | FinalEdit::Disconnected | FinalEdit::ServerError => {
-            assert_eq!(follow_up.len(), 1, "{edit:?}: {writes:?}");
-            assert_eq!(
-                payload(&follow_up[0])["content"],
-                "I may not have delivered my answer.",
-                "{edit:?}: {writes:?}"
-            );
-        }
-    }
+    };
+    assert_eq!(writes, expected, "{turn:?}");
 }
 
 #[tokio::test]
