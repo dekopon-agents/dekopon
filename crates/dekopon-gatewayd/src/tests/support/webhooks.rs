@@ -27,6 +27,8 @@ pub(crate) async fn post_signed(
     request.send().await.expect("signed POST")
 }
 
+pub(crate) const WHATSAPP_ACCESS_TOKEN: &str = "access";
+
 pub(crate) fn whatsapp_transport(
     name: &str,
     address: std::net::SocketAddr,
@@ -43,7 +45,7 @@ pub(crate) fn whatsapp_transport(
         api_base.into(),
         app_secret.into(),
         "verify".into(),
-        "access".into(),
+        WHATSAPP_ACCESS_TOKEN.into(),
     )
     .expect("WhatsApp transport builds")
 }
