@@ -431,6 +431,37 @@ fn indexed_merges_preserve_first_seen_order_and_unindexed_reasoning() {
 }
 
 #[tokio::test]
+async fn only_mistral_requests_reuse_the_session_id_as_the_prompt_cache_key() {
+    let keyed = CompletionOptions::default().with_prompt_cache_key("conversation-7");
+    let key = json!("conversation-7");
+    for (model, options, session_id, cache_key) in [
+        ("mistralai/model", &keyed, Some(&key), Some(&key)),
+        ("mistralai-other/model", &keyed, Some(&key), None),
+        ("mistralai/model", &CompletionOptions::default(), None, None),
+    ] {
+        let client = OpenRouterClient::new(
+            model,
+            "synthetic-key".into(),
+            Duration::from_secs(3),
+            Settings::default(),
+            &[],
+        )
+        .unwrap();
+        let request = client
+            .prepare(GenerateRequest {
+                messages: &[ModelMessage::user("go")],
+                tools: &[],
+                options,
+            })
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&request).unwrap();
+        assert_eq!(body.get("session_id"), session_id);
+        assert_eq!(body.get("prompt_cache_key"), cache_key);
+    }
+}
+
+#[tokio::test]
 async fn omitted_optional_controls_stay_absent_and_authored_controls_map_exactly() {
     for settings in [
         Settings::default(),
