@@ -73,11 +73,11 @@ impl Caller {
     }
 
     // A subagent cannot start jobs, so its own spawn blocks it, as a turn's does.
-    pub(crate) fn child(self, number: impl FnOnce(JobId) -> Option<SubagentId>) -> Option<Self> {
-        Some(Self::Subagent(match self {
-            Self::Job(id) => Parent::Free(number(id)?),
+    pub(crate) fn child(self, id: HelperId) -> Self {
+        Self::Subagent(match self {
+            Self::Job(job) => Parent::Free(SubagentId::new(job, id.0)),
             Self::Turn | Self::Subagent(_) => Parent::Blocked(self.job()),
-        }))
+        })
     }
 }
 

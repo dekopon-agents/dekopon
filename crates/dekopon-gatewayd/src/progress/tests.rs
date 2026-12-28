@@ -4148,7 +4148,7 @@ fn a_helper_that_ends_before_its_own_helper_makes_a_floor() {
     adapter.emit(finished());
     assert_eq!(
         adapter.take_footer().unwrap().line(),
-        "$0.09+, helpers $0.09+"
+        "$0.09+, subagents $0.09+"
     );
 }
 

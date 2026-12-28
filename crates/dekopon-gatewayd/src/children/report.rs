@@ -35,7 +35,7 @@ impl<'a> Ending<'a> {
             Err(ChildRefusal::Deadline(_)) => Self::Time,
             Err(ChildRefusal::OverBudget(refusal, _)) => Self::Tokens(refusal.retry),
             Err(ChildRefusal::Steps(_)) => Self::Steps,
-            Err(ChildRefusal::Cancelled) => Self::Stopped,
+            Err(ChildRefusal::Cancelled | ChildRefusal::Stopped(_)) => Self::Stopped,
             Err(ChildRefusal::Model { failure, .. }) => Self::Failed(match failure {
                 ModelFailure::AtEffort { words, .. } => words,
                 ModelFailure::Other(reason) => reason,

@@ -204,8 +204,8 @@ impl Bill {
         let total = self.total.print();
         Some(match (self.working, self.helpers.priced) {
             (false, None) => total,
-            (false, Some(_)) => format!("{total}, helpers {}", self.helpers.print()),
-            (true, _) => format!("{total}, helpers so far {}", self.helpers.print()),
+            (false, Some(_)) => format!("{total}, subagents {}", self.helpers.print()),
+            (true, _) => format!("{total}, subagents so far {}", self.helpers.print()),
         })
     }
 }

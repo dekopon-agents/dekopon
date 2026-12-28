@@ -6922,7 +6922,7 @@ async fn a_question_that_opens_a_room_turn_recalls_the_room_and_is_recorded_in_i
         asked.await.unwrap();
         run(later).await;
 
-        let shown = "[message from your subagent in job 1; answer with `dekopon agent message 1.1 \"...\"`]\nwhich release?";
+        let shown = "[message from your subagent s1; answer with `dekopon agent message s1 \"...\"`]\nwhich release?";
         let recalled = joined(&models.prompt(1));
         assert!(recalled.contains("r-7313"), "{case}: {recalled}");
         assert!(recalled.contains(shown), "{case}: {recalled}");

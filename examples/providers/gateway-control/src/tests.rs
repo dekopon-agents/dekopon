@@ -40,7 +40,7 @@ fn only_spawn_accepts_piped_text_and_proposes_a_write_without_a_secret() {
     for args in [
         &["agent", "inspect"][..],
         &["agent", "models"],
-        &["agent", "message", "3", "wrap it up"],
+        &["agent", "message", "s7", "wrap it up"],
         &["settings", "show"],
         &["settings", "patch", "--json", "{}"],
     ] {
@@ -137,7 +137,7 @@ impl Port for Gateway {
             .strip_prefix("https://gateway.example/control/v1/arrivals/message/")
         {
             assert_eq!(request.method, "POST");
-            assert!(matches!(job, "0" | "3" | "3.482913" | "s7"), "{job}");
+            assert!(matches!(job, "parent" | "3" | "s7"), "{job}");
             assert_eq!(
                 request.headers,
                 [Header::text("content-type", "application/json").unwrap()]
@@ -484,11 +484,11 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         ),
         (
             &["agent", "message", "--help"],
-            "0 is the agent that started you",
+            "Use parent for the agent that started you",
         ),
         (
             &["agent", "message", "--help"],
-            "3.482913 is only the one whose question shows 3.482913",
+            "answer the ID shown in the question",
         ),
         (
             &["agent", "message", "--help"],
@@ -504,13 +504,13 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         println!("{stdout}");
         assert!(stdout.contains(wanted), "{stdout}");
     }
-    for to in ["s7", "3", "3.10"] {
+    for to in ["s7", "3", "parent"] {
         assert!(matches!(
             propose(&["agent", "message", to, "r-7313"], false),
             CommandRunOutcome::Proposed { input, .. } if input["job"] == to
         ));
     }
-    let mut args = vec!["agent", "message", "3", "wrap it up"];
+    let mut args = vec!["agent", "message", "s7", "wrap it up"];
     for steer in [false, true] {
         if steer {
             args.push("--steer");
@@ -525,18 +525,18 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
             panic!("no message proposal")
         };
         assert_eq!(capability.as_str(), "gateway-control.agent.message");
-        assert_eq!(input, json!({"job":"3","text":"wrap it up","steer":steer}));
+        assert_eq!(input, json!({"job":"s7","text":"wrap it up","steer":steer}));
         assert!(secret_use.is_none());
     }
-    let question = propose(&["agent", "message", "0", "which release?"], false);
+    let question = propose(&["agent", "message", "parent", "which release?"], false);
     assert!(matches!(
         question,
         CommandRunOutcome::Proposed { input, .. }
-            if input == json!({"job":"0","text":"which release?","steer":false})
+            if input == json!({"job":"parent","text":"which release?","steer":false})
     ));
     for job in [
-        "-1", "+1", "00", "01", "3/a", "3?", "3.", "3./a", ".1", "0.1", "1.0", "1.01", "1.+1",
-        "3.1.1", "s", "s0", "s01", "s3.1", "s+1",
+        "3.1", "0", "-1", "+1", "00", "01", "3/a", "3?", "3.", "3./a", ".1", "0.1", "1.0", "1.01",
+        "1.+1", "3.1.1", "s", "s0", "s01", "s3.1", "s+1",
     ] {
         let CommandRunOutcome::Rendered {
             stderr, status: 2, ..
@@ -546,7 +546,11 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         };
         assert!(
             job == "-1"
-                || stderr.contains("copy the target as shown, such as s7, 3, 3.482913 or 0"),
+                || stderr.contains(if job == "0" {
+                    "dekopon agent message parent"
+                } else {
+                    "dekopon agent message s7"
+                }),
             "{stderr}"
         );
     }
@@ -554,28 +558,22 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
 
 #[test]
 fn native_message_preserves_the_refusal_or_reports_uncertain_delivery() {
-    let reason = "job 3 has finished; read it with jobs --result 3";
+    let reason =
+        "job 3 has s41 \"Check the docs\" and s42 \"Check the tests\"; message one by its ID";
     for (job, status, expected) in [
-        (
-            "s7",
-            400,
-            "use a job number from jobs, the number a subagent's question shows, or 0 for the agent that started you",
-        ),
+        ("3", 400, reason),
         (
             "s7",
             0,
-            "could not get the helper's answer (timeout). Check its work before starting again",
+            "could not get the subagent's answer (timeout). Check its work before starting again",
         ),
-        ("3", 409, reason),
-        ("3.482913", 409, reason),
         (
-            "3",
-            0,
-            "the message may or may not have been sent: timeout; check jobs before sending again",
+            "parent",
+            409,
+            "the script that started you is waiting for you to finish; put this in your final answer",
         ),
-        ("0", 409, reason),
         (
-            "0",
+            "parent",
             0,
             "the question may or may not have been sent: timeout; carry on, and put it in your final answer if no answer comes",
         ),

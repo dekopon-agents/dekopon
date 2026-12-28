@@ -730,8 +730,8 @@ struct ScriptReport {
     message: usize,
     exchange: crate::memory::ExchangeIndex,
     runs: Vec<dekopon_process::SubagentSummary>,
-    output_bytes: usize,
-    preview: Option<(String, dekopon_core::spool::Receipt)>,
+    suffix: std::ops::Range<usize>,
+    receipt: Option<dekopon_core::spool::Receipt>,
     exit: RecordedOutcome,
     uncertain: bool,
 }
@@ -750,18 +750,12 @@ impl ScriptReport {
                 suffix.push('\n');
                 suffix.push_str(CUT_COMMAND);
             }
-            if content.get(self.output_bytes..) == Some(&suffix) {
+            if content.get(self.suffix.clone()) == Some(&suffix) {
                 return;
             }
-            content.truncate(self.output_bytes);
-            content.push_str(&suffix);
-            match self.preview {
-                Some((mut preview, receipt)) => {
-                    preview.push_str(&suffix);
-                    record.revise_result(self.exchange, &preview, self.exit, Some(receipt));
-                }
-                None => record.revise_result(self.exchange, content, self.exit, None),
-            }
+            let end = self.suffix.start + suffix.len();
+            content.replace_range(self.suffix, &suffix);
+            record.revise_result(self.exchange, &content[..end], self.exit, self.receipt);
         }
     }
 }
@@ -2132,7 +2126,7 @@ where
                     suffix.push('\n');
                     suffix.push_str(CUT_COMMAND);
                 }
-                let preview = if let Some(whole) = outcome.whole.take() {
+                let (mut text, receipt) = if let Some(whole) = outcome.whole.take() {
                     let kept = if whole.copy().is_none() {
                         Kept::Nowhere
                     } else if stopped.is_err() {
@@ -2143,27 +2137,25 @@ where
                         runtime.keep_output(&whole, arguments.participant.as_deref())
                     };
                     let (preview, receipt) = whole.settle(kept);
-                    outcome.output = format!("{preview}\n{receipt}");
-                    Some((preview, receipt))
+                    (preview, Some(receipt))
                 } else {
-                    None
+                    (format_script_outcome(&outcome), None)
                 };
-                let mut text = format_script_outcome(&outcome);
-                let output_bytes = text.len();
+                let start = text.len();
                 text.push_str(&suffix);
-                let exchange = match &preview {
-                    Some((preview, receipt)) => record.exchange_with_receipt(
-                        call, &format!("{preview}{suffix}"), exit, Some(receipt.clone()),
-                    ),
-                    None => record.exchange_with_receipt(call, &text, exit, None),
-                };
+                let end = text.len();
+                if let Some(receipt) = &receipt {
+                    outcome.output = format!("{text}\n{receipt}");
+                    text = format_script_outcome(&outcome);
+                }
+                let exchange = record.exchange_with_receipt(call, &text[..end], exit, receipt.clone());
                 if let Some(runs) = pending {
                     reports.push(ScriptReport {
                         message: messages.len(),
                         exchange,
                         runs,
-                        output_bytes,
-                        preview,
+                        suffix: start..end,
+                        receipt,
                         exit,
                         uncertain,
                     });
@@ -3300,7 +3292,7 @@ Run a saved script with `bash NAME ARGS`; `source NAME` keeps its functions.";
 
 #[derive(Debug, Error)]
 pub enum PromptError {
-    #[error("the helper's model changed. Check its work before starting again")]
+    #[error("the subagent's model changed. Check its work before starting again")]
     IncompatibleHistory,
     #[error("prompt session was cancelled")]
     Cancelled,

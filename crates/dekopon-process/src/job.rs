@@ -23,32 +23,39 @@ impl fmt::Display for JobId {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct SubagentHandle(pub u64);
+
+impl fmt::Display for SubagentHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "s{}", self.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct SubagentId {
     job: JobId,
-    number: u64,
+    handle: SubagentHandle,
 }
 
 impl SubagentId {
     #[must_use]
     pub const fn new(job: JobId, number: u64) -> Self {
-        Self { job, number }
+        Self {
+            job,
+            handle: SubagentHandle(number),
+        }
     }
 
     #[must_use]
     pub const fn job(self) -> JobId {
         self.job
     }
-
-    #[must_use]
-    pub const fn number(self) -> u64 {
-        self.number
-    }
 }
 
 impl fmt::Display for SubagentId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}.{}", self.job, self.number)
+        self.handle.fmt(formatter)
     }
 }
 

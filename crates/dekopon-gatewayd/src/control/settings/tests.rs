@@ -93,7 +93,7 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
     let proposed = json(patch(&router, &signer, &owner, preview).await).await;
     assert_eq!(
         proposed["effective"]["footerPreview"],
-        "queue 180 s · 10 s · 🔥 (retry ☃️) · effort high · 1234 tokens · $0.12, helpers $0.09"
+        "queue 180 s · 10 s · 🔥 (retry ☃️) · effort high · 1234 tokens · $0.12, subagents $0.09"
     );
     assert_eq!(
         before["effective"]["footerPreview"],

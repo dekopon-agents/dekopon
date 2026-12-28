@@ -18,11 +18,14 @@ use dekopon_broker_protocol::{ContinuityPolicy, gateway_control::MESSAGE_CAPABIL
 use dekopon_concurrency::Mutex;
 use dekopon_core::{AgentId, Effort};
 use dekopon_model::model::ModelMessage;
-use dekopon_shell::CapabilityInvoker as _;
+use dekopon_shell::{CapabilityInvoker as _, JobRefusal};
 
 use serde::{Deserialize, Serialize};
 
-use super::{AnswerBy, ChildRefusal, ParentCall, Refused, Subagent, Task, failed, prompt};
+use super::{
+    AnswerBy, ChildRefusal, ParentCall, Refused, Subagent, Task, failed, prompt,
+    subagent::CancelledBy,
+};
 use crate::{
     calls::Caller,
     jobs::{JobOwner, Jobs, MayAsk},
@@ -38,14 +41,7 @@ pub(crate) use logs::LogError;
 
 const LIFETIME: Duration = Duration::from_secs(24 * 3600);
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub(crate) struct HelperId(pub(crate) u64);
-
-impl fmt::Display for HelperId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "s{}", self.0)
-    }
-}
+pub(crate) use dekopon_process::SubagentHandle as HelperId;
 
 pub(crate) enum Assignment {
     Start(Task, String),
@@ -154,7 +150,7 @@ struct Saved {
 enum Phase {
     Live {
         child: Weak<Subagent>,
-        answers: AnswerBy,
+        job: Option<dekopon_process::JobId>,
     },
     Ended(Box<Saved>),
     Lost {
@@ -219,11 +215,15 @@ impl Record {
                 self.identity.agent == claim.agent
                     && JobOwner::from_claim(claim).as_ref() == Some(&self.identity.owner)
             })
-            && match (&self.turn, parent.origin.route.memory.window()) {
-                (Some(turn), None) => turn.ptr_eq(&Arc::downgrade(&parent.origin.turn)),
-                (None, Some(_)) => true,
-                (None, None) | (Some(_), Some(_)) => false,
-            }
+            && self.in_memory(&parent.origin.turn, parent.origin.route.memory)
+    }
+
+    fn in_memory(&self, turn: &Arc<HelperTurn>, memory: crate::config::MemoryPolicy) -> bool {
+        match (&self.turn, memory.window()) {
+            (Some(saved), None) => saved.ptr_eq(&Arc::downgrade(turn)),
+            (None, Some(_)) => true,
+            (None, None) | (Some(_), Some(_)) => false,
+        }
     }
 
     fn accepts(&self, leg: &BrokerLeg) -> bool {
@@ -407,7 +407,7 @@ impl Histories {
             && let Some(store) = &self.store
             && let Err(StoreFailed) = store.helper_message(child.id, text.text())
         {
-            child.stop();
+            child.cancel(CancelledBy::Store);
             return Err(Refused::Finished);
         }
         Ok(())
@@ -448,7 +448,7 @@ impl Histories {
             && let Some(record) = records.get(&id)
             && let Err(StoreFailed) = store.save_helper(id, &record.identity, &request, pending)
         {
-            child.stop();
+            child.cancel(CancelledBy::Store);
         }
     }
 
@@ -628,6 +628,34 @@ impl Histories {
         }
     }
 
+    pub(crate) fn stop_outside_job(
+        &self,
+        id: HelperId,
+        owner: &JobOwner,
+        turn: &Arc<HelperTurn>,
+        route: &crate::routes::BoundRoute,
+    ) -> Option<Result<(), JobRefusal>> {
+        let records = self.records.lock();
+        let record = records.get(&id).filter(|record| {
+            record.identity.owner == *owner
+                && record.identity.agent == route.agent
+                && record.identity.parent.is_none()
+                && record.in_memory(turn, route.memory)
+                && record.fresh(SystemTime::now())
+        })?;
+        match &record.phase {
+            Phase::Live { job: Some(_), .. } => None,
+            Phase::Live { job: None, child }
+                if child.upgrade().is_some_and(|child| child.stop()) =>
+            {
+                Some(Ok(()))
+            }
+            Phase::Live { job: None, .. } | Phase::Ended(_) | Phase::Lost { .. } => {
+                Some(Err(JobRefusal::SubagentEnded(id)))
+            }
+        }
+    }
+
     pub(crate) fn lookup(&self, id: HelperId, parent: &ParentCall) -> Option<Destination> {
         let records = self.records.lock();
         let record = records
@@ -653,6 +681,7 @@ impl Histories {
         &self,
         spawn: &Arc<Spawn>,
         leg: &BrokerLeg,
+        jobs: &Jobs,
         mut message: crate::session::FromParent,
         sent: Option<&Sent>,
     ) -> Result<(), Undelivered> {
@@ -665,11 +694,11 @@ impl Histories {
             return Err(Undelivered::AccessChanged);
         }
         match &record.phase {
-            Phase::Live { child, answers } => {
+            Phase::Live { child, job } => {
                 let child = child
                     .upgrade()
                     .ok_or(Undelivered::Mailbox(Refused::Finished))?;
-                message.answers = *answers;
+                message.answers = jobs.answers(*job, &child);
                 drop(records);
                 let lands = message.lands();
                 let text = message
@@ -811,7 +840,7 @@ impl Histories {
                 turn,
                 phase: Phase::Live {
                     child: Arc::downgrade(child),
-                    answers,
+                    job: parent.origin.caller.job(),
                 },
                 charge,
             },
@@ -851,7 +880,7 @@ impl Histories {
                     && let Some(store) = &self.store
                     && let Err(StoreFailed) = store.waiting_for_helper(parent, id)
                 {
-                    child.stop();
+                    child.cancel(CancelledBy::Store);
                 }
             }
         }
@@ -1000,15 +1029,15 @@ impl Histories {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Unavailable {
-    #[error("the gateway could not save the helper's history")]
+    #[error("the gateway could not save the subagent's history")]
     Store,
-    #[error("the helper's history is incomplete")]
+    #[error("the subagent's history is incomplete")]
     Incomplete,
-    #[error("the helper's history exceeds 4 MiB")]
+    #[error("the subagent's history exceeds 4 MiB")]
     TooLarge,
-    #[error("helper histories would exceed 64 MiB")]
+    #[error("subagent histories would exceed 64 MiB")]
     Full,
-    #[error("the helper's history could not be measured")]
+    #[error("the subagent's history could not be measured")]
     Measure(#[from] serde_json::Error),
 }
 

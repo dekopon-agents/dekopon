@@ -80,6 +80,7 @@ pub(crate) enum ChildRefusal {
     Deadline(Duration),
     Steps(u32),
     Cancelled,
+    Stopped(Result<HelperId, Unavailable>),
     Model {
         pickup: Result<HelperId, Unavailable>,
         failure: ModelFailure,
@@ -251,11 +252,7 @@ impl Children {
         running: &subagent::Running,
     ) -> Result<PromptOutcome, ChildRefusal> {
         let helper = parent.origin.tally.helper();
-        let caller = parent
-            .origin
-            .caller
-            .child(|job| self.jobs.number_subagent(job))
-            .ok_or(ChildRefusal::Cancelled)?;
+        let caller = parent.origin.caller.child(running.child.id);
         let notes = Arc::new(dekopon_concurrency::Mutex::new(
             "child.notes",
             Default::default(),
@@ -387,6 +384,9 @@ impl Children {
                 running.child.note.lock().details.unavailable =
                     Some(Unavailable::Incomplete.to_string());
             })??;
+        if running.child.cancelled_by(subagent::CancelledBy::Stop) && !parent.tree.is_cancelled() {
+            return Err(ChildRefusal::Stopped(result.history));
+        }
         let outcome = result
             .outcome
             .map_err(|error| refusal(error, result.effort, result.history))?;
@@ -456,7 +456,7 @@ fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
     };
     let asking = match answers {
         AnswerBy::Message => {
-            ". The agent that started you can answer a question: `dekopon agent message 0 \"...\"`. \
+            ". The agent that started you can answer a question: `dekopon agent message parent \"...\"`. \
              The answer comes at one of your next steps or not at all, and your time keeps running, \
              so carry on with what you can"
         }
@@ -675,7 +675,7 @@ pub(crate) mod tests {
                     usage,
                 ))
             } else if prompt.contains("[pause]")
-                && !prompt.contains("[message from your parent agent]")
+                && !prompt.contains("[message from your parent agent")
             {
                 self.script.entered.notify_one();
                 self.runtime.block_on(async {
@@ -689,7 +689,7 @@ pub(crate) mod tests {
                     usage,
                 ))
             } else if prompt.contains("[wait on pickup]") && !prompt.contains("correction")
-                || prompt.contains("[wait]") && !prompt.contains("[message from your parent agent]")
+                || prompt.contains("[wait]") && !prompt.contains("[message from your parent agent")
             {
                 self.script.entered.notify_one();
                 let mut cancel = self.cancel.clone();
@@ -1168,15 +1168,37 @@ pub(crate) mod tests {
             self.live.parent(&parent.scope).unwrap()
         }
 
+        pub(crate) fn call_id(&self, parent: &Scope) -> String {
+            self.live
+                .parent(parent)
+                .unwrap()
+                .origin
+                .notes
+                .lock()
+                .runs
+                .snapshot()
+                .last()
+                .unwrap()
+                .details
+                .id
+                .clone()
+        }
+
         pub(crate) fn subagent_of(&self, parent: &Scope) -> Parent {
             self.subagent_with_id(parent, HelperId(getrandom::u64().unwrap()))
         }
 
         fn subagent_with_id(&self, parent: &Scope, id: HelperId) -> Parent {
             let call = self.live.parent(parent).unwrap();
-            let (caller, running) = attached(&self.children.jobs, call.origin.caller);
+            let child = named_child(
+                &self.children.jobs,
+                &call.origin.turn,
+                call.origin.caller,
+                id,
+                "check",
+            );
             let origin = Origin {
-                caller,
+                caller: child.caller,
                 parent: Some(id),
                 notes: Arc::new(dekopon_concurrency::Mutex::new(
                     "test.notes",
@@ -1204,7 +1226,7 @@ pub(crate) mod tests {
                 },
                 invocation,
                 identifiers,
-                _registered: Box::new((registered, running)),
+                _registered: Box::new((registered, child)),
             }
         }
 
@@ -1242,7 +1264,7 @@ pub(crate) mod tests {
         id: HelperId,
         task: &str,
     ) -> HeldChild {
-        let caller = parent.child(|job| jobs.number_subagent(job)).unwrap();
+        let caller = parent.child(id);
         let running = Subagent::launch(
             id,
             "local-qwen",
