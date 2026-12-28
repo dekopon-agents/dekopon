@@ -413,6 +413,7 @@ async fn run(inputs: RefreshInputs, span: tracing::Span) -> Result<Vec<u8>, Sour
                     | SourceError::Timeout
                     | SourceError::Transport
                     | SourceError::Rejected
+                    | SourceError::TemporarilyRejected
                     | SourceError::Missing
                     | SourceError::Integrity
                     | SourceError::BootstrapReflected
@@ -656,16 +657,32 @@ fn refusal(status: reqwest::StatusCode, body: &[u8], refresh: &Redacted<String>)
     let response = serde_json::from_slice::<ErrorResponse>(body);
     let code = response.as_ref().map(|value| value.error.as_str());
     let reauthorize = code.is_ok_and(|value| super::REAUTHORIZATION_CODES.contains(&value));
+    let temporary = code.is_ok_and(|value| {
+        matches!(
+            value,
+            "server_error"
+                | "temporarily_unavailable"
+                | "rate_limited"
+                | "rate_limit_exceeded"
+                | "too_many_requests"
+        )
+    });
     let failure = if status.is_client_error() && reauthorize {
         SourceError::ReauthorizationRequired
     } else if status.is_server_error() {
         SourceError::Transport
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || (status.is_client_error() && temporary)
+    {
+        SourceError::TemporarilyRejected
     } else {
         SourceError::Rejected
     };
     // The server can echo credentials even in the error field.
     let known = code.ok().filter(|value| {
         (reauthorize
+            || temporary
             || matches!(
                 *value,
                 "invalid_request"
@@ -674,12 +691,7 @@ fn refusal(status: reqwest::StatusCode, body: &[u8], refresh: &Redacted<String>)
                     | "unsupported_grant_type"
                     | "invalid_scope"
                     | "access_denied"
-                    | "server_error"
-                    | "temporarily_unavailable"
                     | "unknown_client"
-                    | "rate_limited"
-                    | "rate_limit_exceeded"
-                    | "too_many_requests"
             ))
             && !super::bootstrap_reflected(value.as_bytes(), &[refresh.expose()])
     });
