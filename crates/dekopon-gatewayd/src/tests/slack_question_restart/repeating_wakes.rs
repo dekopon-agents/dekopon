@@ -461,7 +461,7 @@ async fn buttonless_chats_explain_why_requested_reminders_and_watches_need_confi
         let result = tool_message(&model, 1);
         let stored = stored_wakes(&wake_store(path));
         if choice.is_some() {
-            let refusal = "wake: This person's saved choice requires a button press to confirm this request. This chat has no buttons. Continue without setting it.";
+            let refusal = "wake: This person's saved choice requires a button press to confirm this request. This turn cannot show confirmation buttons. Continue without setting it.";
             assert_eq!(
                 result,
                 format!("{refusal}\n{refusal}\n[exit code: 2]"),
