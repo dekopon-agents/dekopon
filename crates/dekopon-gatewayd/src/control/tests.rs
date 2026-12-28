@@ -2934,6 +2934,7 @@ async fn a_busy_gateway_leaves_the_helper_available_for_pickup() {
     let parent = fixture.register(&local_claim("writer"), &tree);
     let spawn = |task| listener.spawn(parent.scope.clone(), "local-qwen", task);
     let (_, failure) = spawn("[fail]").await;
+    fixture.drain().await;
     let id = helper_failure(&failure).0;
     let send = || listener.message(&parent.scope, id, json!({"text":"Finish."}));
     let busy = async {
@@ -2945,6 +2946,7 @@ async fn a_busy_gateway_leaves_the_helper_available_for_pickup() {
     let (other, refused) = tokio::join!(spawn("[pause]"), busy);
     assert_eq!(other.0, 200);
     assert_eq!(refused.0, 429);
+    fixture.drain().await;
     assert_eq!(send().await, (200, "child answer".into()));
 }
 

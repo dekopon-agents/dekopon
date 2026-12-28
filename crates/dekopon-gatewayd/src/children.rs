@@ -1424,6 +1424,7 @@ pub(crate) mod tests {
             .run(Arc::clone(&parent), "local-qwen", task("review"))
             .await;
         assert!(matches!(result, Err(ChildRefusal::Failed(_))), "{result:?}");
+        fixture.drain().await;
         let next = follow_up(&fixture, &parent, first_id(&parent));
         assert_eq!(
             fixture
