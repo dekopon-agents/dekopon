@@ -56,7 +56,7 @@ use crate::{
     },
     gateway::{
         quiet::Activity,
-        stop::{StoppedChildren, request_name},
+        stop::{StoppedChildren, names_requests, request_name},
     },
     jobs::{JobContext, JobFile, TurnQuestions},
     journal::{self, Journal},
@@ -1454,8 +1454,7 @@ impl SessionGate {
             record_admission(&message, MessageOutcome::Busy.label(), 0, Some("saturated"));
             return Admit::Saturated(message, receipts);
         };
-        if message.transport_kind == ChatTransportKind::Slack
-            && message.conversation.kind == ConversationKind::DirectMessage
+        if names_requests(message.transport_kind, message.conversation.kind)
             && message.request_name.is_none()
         {
             message.request_name = Some(request_name(&message));
