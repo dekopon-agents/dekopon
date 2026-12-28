@@ -197,10 +197,20 @@ async fn only_the_openers_request_read_in_the_question_turn_allows_requested_rep
         if chat == Chat::Mapped {
             assert!(read.contains("handle p1"), "{read}");
         }
-        let result = writer.last(6);
+        let prompt = writer.prompt(6);
+        let [_, (call, _), (role, result)] = prompt
+            .array_windows::<3>()
+            .find(|[(role, text), ..]| role == "user" && text == &read)
+            .unwrap_or_else(|| panic!("{chat:?}: missing exchange after {read}"));
+        assert_eq!(call, "assistant");
+        assert_eq!(role, "tool");
         assert!(result.ends_with("[exit code: 0]"), "{chat:?}: {result}");
         if chat != Chat::Queued {
-            assert_eq!(result.matches(REFUSAL).count(), 2, "{result}");
+            let (suggestion, waited) = result
+                .split_once("\n[2]\n")
+                .unwrap_or_else(|| panic!("{chat:?}: missing background job in {result}"));
+            assert_eq!(suggestion.matches(REFUSAL).count(), 1, "{result}");
+            assert_eq!(waited.matches(REFUSAL).count(), 1, "{result}");
         }
         assert!(question_posts(&http).is_empty());
         assert_stored(&store, chat, command);
