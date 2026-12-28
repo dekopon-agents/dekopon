@@ -953,6 +953,7 @@ impl JobCopy {
 }
 
 pub(crate) struct JobRan {
+    pub(crate) subagents: Vec<dekopon_process::SubagentSummary>,
     pub(crate) assets: Vec<u64>,
     pub(crate) files: Option<Stored>,
     pub(crate) exit_code: ExitCode,
@@ -977,7 +978,7 @@ fn evaluate_job(
         statement,
         scope,
     } = job;
-    let assets = dekopon_process::JobAssets::default();
+    let artifacts = dekopon_process::JobArtifacts::default();
     let limits = budget.limits;
     let (nesting, local, output) = match &execution {
         Execution::Root => (
@@ -1002,7 +1003,7 @@ fn evaluate_job(
     let mut evaluator = Evaluator {
         script,
         invoker,
-        budget: budget.for_job(assets.clone()),
+        budget: budget.for_job(artifacts.clone()),
         nesting,
         limits,
         output,
@@ -1050,7 +1051,8 @@ fn evaluate_job(
     evaluator.output.finish();
     (
         JobRan {
-            assets: assets.take(),
+            assets: artifacts.take(),
+            subagents: artifacts.subagents(),
             files,
             exit_code,
             output: evaluator.output,
@@ -2401,7 +2403,7 @@ impl<'a> Evaluator<'a> {
         }
         let exit = ran.exit_code;
         let result = crate::JobResult {
-            subagents: Vec::new(),
+            subagents: ran.subagents,
             exit,
             outcome: match limit {
                 Some(LimitExceeded::Cancelled) => JobOutcome::Cancelled,

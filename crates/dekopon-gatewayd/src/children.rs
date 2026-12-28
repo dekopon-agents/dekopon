@@ -1133,7 +1133,10 @@ pub(crate) mod tests {
             let origin = Origin {
                 caller,
                 parent: Some(HelperId(getrandom::u64().unwrap())),
-                notes: Arc::new(dekopon_concurrency::Mutex::new("test.notes", Vec::new())),
+                notes: Arc::new(dekopon_concurrency::Mutex::new(
+                    "test.notes",
+                    Default::default(),
+                )),
                 ..(*call.origin).clone()
             };
             let identifiers = origin.identifiers.clone();
@@ -1217,7 +1220,7 @@ pub(crate) mod tests {
 
     fn first_id(parent: &ParentCall) -> HelperId {
         HelperId(
-            parent.origin.notes.lock()[0].lock().id[1..]
+            parent.origin.notes.lock().runs.snapshot()[0].id[1..]
                 .parse()
                 .unwrap(),
         )

@@ -104,6 +104,56 @@ pub struct SubagentSummary {
     pub unavailable: Option<String>,
 }
 
+#[derive(Debug)]
+enum Note {
+    Live(Arc<dekopon_concurrency::Mutex<SubagentSummary>>),
+    Finished(SubagentSummary),
+}
+
+#[derive(Debug, Default)]
+pub struct SubagentNotes {
+    entries: Vec<Note>,
+    positions: std::collections::BTreeMap<String, usize>,
+}
+
+impl SubagentNotes {
+    pub fn record(&mut self, note: Arc<dekopon_concurrency::Mutex<SubagentSummary>>) {
+        let id = note.lock().id.clone();
+        self.put(id, Note::Live(note));
+    }
+
+    pub fn update(&mut self, summary: SubagentSummary) {
+        self.put(summary.id.clone(), Note::Finished(summary));
+    }
+
+    fn put(&mut self, id: String, note: Note) {
+        let position = *self.positions.entry(id).or_insert(self.entries.len());
+        if position == self.entries.len() {
+            self.entries.push(note);
+        } else {
+            self.entries[position] = note;
+        }
+    }
+
+    pub fn collect(&mut self, summaries: &[SubagentSummary]) {
+        for summary in summaries {
+            if !self.positions.contains_key(&summary.id) {
+                self.update(summary.clone());
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<SubagentSummary> {
+        self.entries
+            .iter()
+            .map(|note| match note {
+                Note::Live(current) => current.lock().clone(),
+                Note::Finished(summary) => summary.clone(),
+            })
+            .collect()
+    }
+}
+
 impl fmt::Display for SubagentSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "[{} {}", self.id, self.model)?;

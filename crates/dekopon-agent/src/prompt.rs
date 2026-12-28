@@ -254,7 +254,7 @@ struct MailboxLease<'a> {
     unsent: Unsent,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize)]
 struct Unsent {
     replies: Vec<String>,
     read_since: Expects,
@@ -583,6 +583,7 @@ pub enum DeclineOffer {
 
 #[derive(serde::Serialize)]
 pub struct HelperRequest {
+    unsent: Unsent,
     model: dekopon_model::model::ModelKey,
     messages: Vec<ModelMessage>,
 }
@@ -600,7 +601,30 @@ impl HelperRequest {
     }
 }
 
-pub type ScriptNotes = Vec<Arc<dekopon_concurrency::Mutex<dekopon_process::SubagentSummary>>>;
+#[derive(Default)]
+pub struct ScriptNotes {
+    pub runs: dekopon_process::SubagentNotes,
+    history: String,
+    history_limit: usize,
+}
+
+impl ScriptNotes {
+    pub fn remember(&mut self, limits: HistoryLimits) {
+        self.history_limit = limits.max_bytes;
+    }
+
+    fn finish_script(&mut self) -> String {
+        let mut suffix = String::new();
+        for run in std::mem::take(&mut self.runs).snapshot() {
+            let line = format!("\n{run}");
+            if self.history.len() + line.len() <= self.history_limit {
+                self.history.push_str(&line);
+            }
+            suffix.push_str(&line);
+        }
+        suffix
+    }
+}
 
 pub struct SessionInputs<'a> {
     notes: Option<&'a dekopon_concurrency::Mutex<ScriptNotes>>,
@@ -1164,10 +1188,20 @@ fn run_turns<R>(
 where
     R: ScriptRuntime + ?Sized,
 {
-    let retaining = extensions.checkpoint.is_some();
+    let mut checkpoint = extensions.checkpoint;
+    if let Some(Some(saved)) = &mut checkpoint {
+        lease.unsent = std::mem::take(&mut saved.unsent);
+    }
+    let extensions = SessionExtensions {
+        checkpoint: checkpoint.as_deref_mut(),
+        ..extensions
+    };
     let result = turns(model, runtime, messages, limits, extensions, &mut lease);
-    if retaining {
+    if let Some(slot) = checkpoint {
         lease.enter_request();
+        if let Some(saved) = slot {
+            saved.unsent = std::mem::take(&mut lease.unsent);
+        }
     }
     match lease.seal() {
         Seal::Stopped => Err(PromptError::Cancelled),
@@ -1297,6 +1331,7 @@ where
         lease.enter_request();
         &mut slot
             .insert(HelperRequest {
+                unsent: Unsent::default(),
                 model: model.model_key(),
                 messages,
             })
@@ -1883,9 +1918,7 @@ where
                 let exit = RecordedOutcome::Exit(outcome.exit_code.get());
                 let mut suffix = String::new();
                 if let Some(notes) = notes {
-                    for run in std::mem::take(&mut *notes.lock()) {
-                        suffix.push_str(&format!("\n{}", *run.lock()));
-                    }
+                    suffix = notes.lock().finish_script();
                     if runtime.take_uncertain_call() {
                         suffix.push_str("\n[gateway: a command was cut before its result and may have taken effect]");
                     }

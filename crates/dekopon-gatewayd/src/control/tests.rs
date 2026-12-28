@@ -2760,16 +2760,17 @@ async fn stop_cancels_a_pickup_but_a_later_turn_continues_it() {
     assert_eq!(result, (502, "cancelled".into()));
     assert_eq!(send(&second).await.0, 404);
     assert_eq!(fixture.script.calls(), 3);
-    let runs = fixture.call(&parent).origin.notes.lock().clone();
+    let notes = Arc::clone(&fixture.call(&parent).origin.notes);
     drop(parent);
     fixture.drain().await;
-    assert!(
-        runs.last()
-            .unwrap()
-            .lock()
-            .to_string()
-            .contains("1 message unread")
-    );
+    let runs = notes.lock().runs.snapshot();
+    assert_eq!(runs.len(), 2);
+    let stopped = runs
+        .iter()
+        .find(|run| run.id == helper_failure(&first).0)
+        .unwrap();
+    assert_eq!(stopped.unread, 1);
+    assert!(stopped.to_string().contains("1 message unread"));
     let tree = fixture.tree(Duration::from_secs(60));
     let later = fixture.register(&local_claim("writer"), &tree);
     let response = listener

@@ -1394,7 +1394,7 @@ impl BrokerLeg {
                         outcome.removed,
                         outcome.sent,
                         (capability, invocation),
-                        tree.job_assets.as_ref(),
+                        tree.job_artifacts.as_ref(),
                     )
                 } else if !outcome.attached.is_empty()
                     || !outcome.removed.is_empty()

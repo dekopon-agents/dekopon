@@ -176,6 +176,9 @@ pub(crate) fn wait(
     for (id, answer) in ids.into_iter().zip(answers) {
         match answer {
             Ok(JobWait::Exited(result)) => {
+                if let Some(job) = &context.budget.tree().job_artifacts {
+                    job.collect_subagents(&result.subagents);
+                }
                 status = result.exit;
                 context.jobs.ready.push((id, Collection::Exited(result)));
             }

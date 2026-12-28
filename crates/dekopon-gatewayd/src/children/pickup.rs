@@ -14,7 +14,7 @@ use dekopon_agent::{
     prompt::HelperRequest,
     receipt::{ReadReceipt, Sent},
 };
-use dekopon_broker_protocol::{Attestation, ContinuityPolicy, gateway_control::MESSAGE_CAPABILITY};
+use dekopon_broker_protocol::{ContinuityPolicy, gateway_control::MESSAGE_CAPABILITY};
 use dekopon_concurrency::Mutex;
 use dekopon_core::{AgentId, Effort};
 use dekopon_model::model::ModelMessage;
@@ -83,6 +83,7 @@ enum Phase {
 
 struct Record {
     owner: JobOwner,
+    memory: Arc<str>,
     agent: AgentId,
     parent: Option<HelperId>,
     turn: Option<Weak<HelperTurn>>,
@@ -134,11 +135,23 @@ impl Record {
 type Records = HashMap<HelperId, Record>;
 
 #[derive(Default)]
-pub(crate) struct HelperTurn(OnceLock<Arc<Mutex<Records>>>);
+pub(crate) struct HelperTurn {
+    pub(crate) memory: Arc<str>,
+    records: OnceLock<Arc<Mutex<Records>>>,
+}
+
+impl HelperTurn {
+    pub(crate) fn new(memory: &str) -> Self {
+        Self {
+            memory: Arc::from(memory),
+            records: OnceLock::new(),
+        }
+    }
+}
 
 impl Drop for HelperTurn {
     fn drop(&mut self) {
-        if let Some(records) = self.0.get() {
+        if let Some(records) = self.records.get() {
             let now = Instant::now();
             records.lock().retain(|_, record| record.fresh(now));
         }
@@ -192,12 +205,10 @@ impl Assignment {
 }
 
 impl Histories {
-    pub(crate) fn forget(&self, claim: &Attestation) {
-        if let Some(owner) = JobOwner::from_claim(claim) {
-            self.records
-                .lock()
-                .retain(|_, record| record.agent != claim.agent || !record.owner.same_chat(&owner));
-        }
+    pub(crate) fn forget(&self, memory: &str) {
+        self.records
+            .lock()
+            .retain(|_, record| record.memory.as_ref() != memory);
     }
 
     pub(crate) fn lookup(&self, id: HelperId, parent: &ParentCall) -> Option<Destination> {
@@ -290,7 +301,10 @@ impl Histories {
                     effort: task.effort,
                     cache_key: crate::cache_key::for_subagent().map_err(failed)?,
                 });
-                let bytes = spawn.bytes() + owner.bytes() + claim.agent.as_str().len();
+                let bytes = spawn.bytes()
+                    + owner.bytes()
+                    + claim.agent.as_str().len()
+                    + parent.origin.turn.memory.len();
                 let charge = reserve(&mut records, &self.retained, bytes).map_err(failed)?;
                 (spawn, charge, Opening::Start(task))
             }
@@ -338,11 +352,12 @@ impl Histories {
             id,
             Record {
                 owner,
+                memory: Arc::clone(&parent.origin.turn.memory),
                 grant,
                 agent: claim.agent.clone(),
                 turn: parent.origin.route.memory.window().is_none().then(|| {
                     let turn = &parent.origin.turn;
-                    turn.0.get_or_init(|| Arc::clone(&self.records));
+                    turn.records.get_or_init(|| Arc::clone(&self.records));
                     Arc::downgrade(turn)
                 }),
                 parent: parent.origin.parent,
@@ -354,7 +369,15 @@ impl Histories {
                 charge,
             },
         );
-        parent.origin.notes.lock().push(Arc::clone(&child.note));
+        parent
+            .origin
+            .notes
+            .lock()
+            .runs
+            .record(Arc::clone(&child.note));
+        if let Some(job) = &parent.tree.job_artifacts {
+            job.record_subagent(Arc::clone(&child.note));
+        }
         Ok(match opening {
             Opening::Start(task) => Attempt {
                 spawn,
@@ -413,7 +436,10 @@ impl Histories {
         let mut record = records.remove(&id).ok_or(Unavailable::Incomplete)?;
         let (saved, charge) = saved
             .and_then(|(saved, bytes)| {
-                let bytes = bytes + record.owner.bytes() + record.agent.as_str().len();
+                let bytes = bytes
+                    + record.owner.bytes()
+                    + record.agent.as_str().len()
+                    + record.memory.len();
                 drop(record.charge);
                 Ok((saved, reserve(&mut records, &self.retained, bytes)?))
             })
@@ -548,9 +574,9 @@ mod tests {
                 .unwrap();
         }
         let histories = &fixture.live.histories;
-        let runs = parent.origin.notes.lock().clone();
-        let first = HelperId(runs[0].lock().id[1..].parse().unwrap());
-        let last = HelperId(runs[1].lock().id[1..].parse().unwrap());
+        let runs = parent.origin.notes.lock().runs.snapshot();
+        let first = HelperId(runs[0].id[1..].parse().unwrap());
+        let last = HelperId(runs[1].id[1..].parse().unwrap());
         assert!(histories.lookup(first, &parent).is_some());
         assert!(Histories::default().lookup(first, &parent).is_none());
         {

@@ -92,10 +92,6 @@ impl JobOwner {
         })
     }
 
-    pub(crate) fn same_chat(&self, other: &Self) -> bool {
-        self.transport == other.transport && self.conversation == other.conversation
-    }
-
     pub(crate) fn bytes(&self) -> usize {
         self.transport.len() + self.conversation.len() + self.subject.len()
     }
@@ -373,15 +369,16 @@ impl Row {
 
     fn subagents(&self, now: Instant) -> Vec<dekopon_process::SubagentSummary> {
         match &self.state {
-            RowState::Running { subagents, .. } => subagents
-                .iter()
-                .map(|entry| {
+            RowState::Running { subagents, .. } => {
+                let mut notes = dekopon_process::SubagentNotes::default();
+                for entry in subagents {
                     let mut summary = entry.note.lock().clone();
                     summary.remaining =
                         entry.child.upgrade().and_then(|child| child.remaining(now));
-                    summary
-                })
-                .collect(),
+                    notes.update(summary);
+                }
+                notes.snapshot()
+            }
             RowState::Finished { result, .. } => result.subagents.clone(),
         }
     }
@@ -786,8 +783,16 @@ impl Jobs {
             };
             let now = Instant::now();
             let (scope, assets) = ended.assets.unzip();
+            let mut subagents = row.subagents(now);
+            let attached: BTreeSet<_> = subagents.iter().map(|entry| entry.id.clone()).collect();
+            subagents.extend(
+                ended
+                    .subagents
+                    .into_iter()
+                    .filter(|entry| !attached.contains(&entry.id)),
+            );
             let result = Arc::new(JobResult {
-                subagents: row.subagents(now),
+                subagents,
                 outcome,
                 exit: ended.exit,
                 output: ended.output,
@@ -1864,6 +1869,7 @@ enum Ending {
 }
 
 struct Ended {
+    subagents: Vec<dekopon_process::SubagentSummary>,
     exit: ExitCode,
     output: JobOutput,
     assets: Option<(Arc<AssetAccess>, Vec<u64>)>,
@@ -1873,6 +1879,7 @@ struct Ended {
 impl Ended {
     fn abandoned(message: &str) -> Self {
         Self {
+            subagents: Vec::new(),
             exit: ExitCode::FAILURE,
             output: JobOutput::inline(
                 message.to_owned(),
@@ -2222,6 +2229,10 @@ impl JobContext {
         let outcome = seed.run(&leg, &tree);
         let expired = tree.expired();
         Ended {
+            subagents: self
+                .calls
+                .as_ref()
+                .map_or_else(Vec::new, |(calls, _)| calls.notes.lock().runs.snapshot()),
             exit: outcome.exit_code,
             output: outcome
                 .output
@@ -2443,12 +2454,7 @@ impl JobControl for JobContext {
         if let Some((calls, _)) = &self.calls {
             for result in &results {
                 if let Ok(JobWait::Exited(result)) = result {
-                    calls.notes.lock().extend(
-                        result
-                            .subagents
-                            .iter()
-                            .map(|summary| Arc::new(Mutex::new("job.subagent", summary.clone()))),
-                    );
+                    calls.notes.lock().runs.collect(&result.subagents);
                 }
             }
         }

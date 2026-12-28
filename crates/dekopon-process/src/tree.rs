@@ -96,32 +96,54 @@ pub enum AssetChange {
 }
 
 #[derive(Clone, Debug)]
-pub struct JobAssets(Arc<dekopon_concurrency::Mutex<Vec<AssetChange>>>);
+pub struct JobArtifacts(Arc<dekopon_concurrency::Mutex<Changes>>);
 
-impl Default for JobAssets {
+#[derive(Debug, Default)]
+struct Changes {
+    assets: Vec<AssetChange>,
+    subagents: crate::SubagentNotes,
+}
+
+impl Default for JobArtifacts {
     fn default() -> Self {
         Self(Arc::new(dekopon_concurrency::Mutex::new(
-            "job.assets",
-            Vec::new(),
+            "job.artifacts",
+            Changes::default(),
         )))
     }
 }
 
-impl JobAssets {
+impl JobArtifacts {
     pub fn record(&self, id: u64) {
-        self.0.lock().push(AssetChange::Attached(id));
+        self.0.lock().assets.push(AssetChange::Attached(id));
     }
 
     pub fn remove(&self, id: u64) {
-        self.0.lock().push(AssetChange::Removed(id));
+        self.0.lock().assets.push(AssetChange::Removed(id));
     }
 
     pub fn take_changes(&self) -> Vec<AssetChange> {
-        std::mem::take(&mut *self.0.lock())
+        std::mem::take(&mut self.0.lock().assets)
     }
 
-    pub fn apply(&self, changes: Vec<AssetChange>) {
-        self.0.lock().extend(changes);
+    pub fn apply(&self, changes: Vec<AssetChange>, subagents: Vec<crate::SubagentSummary>) {
+        let mut job = self.0.lock();
+        job.assets.extend(changes);
+        for summary in subagents {
+            job.subagents.update(summary);
+        }
+    }
+
+    pub fn record_subagent(&self, note: Arc<dekopon_concurrency::Mutex<crate::SubagentSummary>>) {
+        self.0.lock().subagents.record(note);
+    }
+
+    pub fn collect_subagents(&self, summaries: &[crate::SubagentSummary]) {
+        self.0.lock().subagents.collect(summaries);
+    }
+
+    pub fn subagents(&self) -> Vec<crate::SubagentSummary> {
+        self.0.lock().subagents.snapshot()
     }
 
     pub fn take(&self) -> Vec<u64> {
@@ -273,7 +295,7 @@ pub struct TreeContext {
     limits: Limits,
     threads: ShellThreads,
     usage: UsageMeter,
-    pub job_assets: Option<JobAssets>,
+    pub job_artifacts: Option<JobArtifacts>,
     pub tool_output: Option<Arc<dekopon_core::tool_output::Strategy>>,
     pub process: Option<ProcessLink>,
 }
@@ -291,7 +313,7 @@ impl TreeContext {
             limits,
             threads,
             usage: UsageMeter::default(),
-            job_assets: None,
+            job_artifacts: None,
             tool_output: None,
             process: None,
         }

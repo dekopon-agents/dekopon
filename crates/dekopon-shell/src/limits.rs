@@ -11,7 +11,7 @@ use crate::window::{Counts, Window, ceiling};
 use dekopon_concurrency::{Mutex, MutexGuard};
 use dekopon_core::spool::{CopyStatus, Receipt};
 use dekopon_core::tool_output::{Form, Keep, Strategy, Text, Unit};
-use dekopon_process::{JobAssets, JobId, LimitExceeded, Limits, TreeContext};
+use dekopon_process::{JobArtifacts, JobId, LimitExceeded, Limits, TreeContext};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -121,9 +121,9 @@ impl Budget {
         }
     }
 
-    pub(crate) fn for_job(&self, assets: JobAssets) -> Self {
+    pub(crate) fn for_job(&self, artifacts: JobArtifacts) -> Self {
         let mut job = self.fork().read_by(Audience::Model);
-        job.tree.job_assets = Some(assets);
+        job.tree.job_artifacts = Some(artifacts);
         job
     }
 

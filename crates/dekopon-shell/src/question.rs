@@ -55,7 +55,7 @@ pub(crate) fn ask(
     let questions = context
         .invoker
         .questions()
-        .filter(|_| context.budget.tree().job_assets.is_none())
+        .filter(|_| context.budget.tree().job_artifacts.is_none())
         .ok_or_else(|| {
             CommandFailure::usage(
                 "ask: this turn cannot show buttons. Ask in the text of your reply instead.",

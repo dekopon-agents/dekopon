@@ -1180,6 +1180,18 @@ impl AskingRoom {
         }
     }
 
+    async fn turn(&self, bound: &crate::routes::BoundRoute, inbound: InboundMessage) {
+        run_session_serving(
+            Arc::clone(&self.runner),
+            bound.clone(),
+            (inbound, Default::default()),
+            Arc::clone(&self.driver) as Arc<dyn ChatDriver>,
+            self.generation.load().serving(Some(&self.calls)),
+            |_, _| None,
+        )
+        .await;
+    }
+
     fn settled(&self) -> impl Fn(usize) + Clone + Send + 'static {
         let (runner, driver, inbound) = (
             Arc::clone(&self.runner),
@@ -2430,6 +2442,191 @@ fn run_id(text: &str) -> &str {
         .filter_map(|line| line.split_once(' '))
         .find_map(|(id, _)| id.strip_prefix('s')?.parse::<u64>().ok().map(|_| id))
         .unwrap_or_else(|| panic!("no subagent ID in {text}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_without_a_journal_remembers_the_id_without_replaying_script_output() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let mut room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+    Arc::get_mut(&mut room.runner).unwrap().journal = None;
+    let mut bound = route(&room.routes, "writer");
+    bound.memory = MemoryPolicy::Persistent(window());
+    bound.memory_knobs = Some(knobs(window()));
+    writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen review"))
+        .then(|_| answer("Checked."))
+        .then(|_| answer("Done."));
+    reviewer.then(|_| answer("private-output"));
+    room.turn(&bound, room.inbound.clone()).await;
+    let mut later = room.inbound.clone();
+    later.text = "Who checked?".into();
+    later.message_id = MessageId::Native("follow-up".into());
+    room.turn(&bound, later).await;
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen")])
+        .await;
+    let first = writer.last(1);
+    let id = run_id(&first);
+    let history = writer.prompt(2);
+    assert!(history.iter().any(|(_, text)| text == "Checked."));
+    assert!(
+        history
+            .iter()
+            .all(|(_, text)| !text.contains("private-output"))
+    );
+    let line = format!(r#"[{id} local-qwen "review"]"#);
+    assert_eq!(
+        history
+            .iter()
+            .filter(|(_, text)| text.contains(&line))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_foreground_fallback_files_only_its_own_subagent_with_the_job() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+    let mut bound = route(&room.routes, "writer");
+    bound.limits.max_steps = 8;
+    bound.limits.max_capability_calls = 8;
+    writer
+        .then(|_| script_call("sleep 60 & sleep 60 & dekopon agent spawn --model local-qwen unrelated; dekopon agent spawn --model local-qwen review &"))
+        .then(|_| script_call("jobs"))
+        .then(|_| script_call("wait 3 3"))
+        .then(|_| script_call("jobs --result 3"))
+        .then(|_| answer("Done."));
+    reviewer
+        .then(|_| answer("Other."))
+        .then(|_| answer("Checked."));
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.jobs.seal();
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen"); 2])
+        .await;
+    let start = writer.last(1);
+    assert!(start.contains("all 2 background slots are busy"), "{start}");
+    let line = start
+        .lines()
+        .find(|line| line.ends_with(r#" "review"]"#))
+        .unwrap();
+    let id = run_id(line);
+    for output in [writer.last(2), writer.last(3), writer.last(4)] {
+        assert_eq!(output.matches(id).count(), 1, "{output}");
+        assert!(!output.contains("unrelated"), "{output}");
+    }
+    assert!(writer.last(3).contains("Checked."));
+    assert!(writer.last(4).contains("Checked."));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_in_a_job_passes_the_subagent_summary_to_its_parent_once() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+    let mut bound = route(&room.routes, "writer");
+    bound.limits.max_steps = 8;
+    writer
+        .then(|_| {
+            script_call("{ dekopon agent spawn --model local-qwen review & wait; } & wait 1 1")
+        })
+        .then(|_| script_call("jobs --result 1"))
+        .then(|_| answer("Done."));
+    reviewer.then(|_| answer("Checked."));
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen")])
+        .await;
+    let wait = writer.last(1);
+    assert!(wait.contains("Checked."), "{wait}");
+    let id = run_id(&wait);
+    assert_eq!(wait.matches(id).count(), 1);
+    assert!(writer.last(2).contains(id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forgetting_across_pooled_threads_drops_a_thread_owned_subagent() {
+    use dekopon_agent::memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME, Forgetting};
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+    let mut bound = route(&room.routes, "writer");
+    let memory = MemoryWindow {
+        level: crate::config::MemoryLevel::Channel,
+        ..window()
+    };
+    bound.memory = MemoryPolicy::Persistent(memory);
+    bound.memory_knobs = Some(crate::config::MemoryKnobs {
+        forgetting: Forgetting::On,
+        ..knobs(memory)
+    });
+    bound.limits.max_steps = 8;
+    writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen review"))
+        .then(|_| answer("Checked."));
+    reviewer
+        .then(|_| answer("Draft checked."))
+        .then(|_| answer("unexpected"));
+    let post = |id, root, text| {
+        let mut msg = super::slack_room_journal::room_message("u9xyz", id, root, text);
+        msg.transport.clone_from(&bound.transport);
+        msg.assets.clear();
+        msg
+    };
+    let root = "1700000000.000001";
+    let other = "1700000000.000002";
+    room.turn(&bound, post(root, root, "Review the draft."))
+        .await;
+    let id = run_id(&writer.last(1)).to_owned();
+    let send = format!("dekopon agent message {id} continue");
+    writer
+        .then({
+            let send = send.clone();
+            move |_| script_call(&send)
+        })
+        .then(|_| tool_call("find", FIND_TOOL_NAME, json!({"terms":["draft"]})))
+        .then(|_| {
+            tool_call(
+                "forget",
+                FORGET_TOOL_NAME,
+                json!({"topic":"draft","recordIds":[1]}),
+            )
+        })
+        .then(|_| answer("Removed."))
+        .then(move |_| script_call(&send))
+        .then(|_| answer("Done."));
+    room.turn(&bound, post(other, other, "Forget the draft."))
+        .await;
+    room.turn(&bound, post("1700000000.000003", root, "Continue."))
+        .await;
+    room.runner.thread_owner.drain().await;
+    let path = format!("{MESSAGE_PATH}/{id}");
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", &path),
+            ("POST", &path),
+        ])
+        .await;
+    assert!(
+        writer.last(5).contains("Removed 1 records"),
+        "{}",
+        writer.last(5)
+    );
+    for index in [3, 7] {
+        assert!(
+            writer.last(index).contains("of yours in this chat"),
+            "{}",
+            writer.last(index)
+        );
+    }
+    assert_eq!(reviewer.asked(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
