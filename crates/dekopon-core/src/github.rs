@@ -225,6 +225,7 @@ string_fact!(GithubWord, |v: &str| !v.is_empty()
     && v.bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)));
 
+pub const FOLLOW_CAPABILITY: &str = "gateway-actions.follow";
 pub const SUBSCRIBE_CAPABILITY: &str = "gateway-actions.subscribe";
 pub const DELIVER_WAKE_CAPABILITY: &str = "gateway-actions.deliver-wake";
 
@@ -261,6 +262,148 @@ impl FromStr for PullRequestRef {
                 .map_err(|GithubFactError| PullRequestRefError)?,
             number: GithubNumber::new(number).map_err(|GithubNumberError| PullRequestRefError)?,
         })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum WakeEvent {
+    Numbered(PullRequestRef),
+    Repository { repository: RepoFullName },
+}
+
+impl WakeEvent {
+    pub fn repository(&self) -> &RepoFullName {
+        match self {
+            Self::Numbered(target) => &target.repository,
+            Self::Repository { repository } => repository,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GithubLink {
+    Pull(PullRequestRef),
+    Issue(PullRequestRef),
+    Run {
+        repository: RepoFullName,
+        id: GithubId,
+        attempt: Option<GithubNumber>,
+    },
+    Discussion(PullRequestRef),
+}
+
+impl GithubLink {
+    pub fn event(&self) -> WakeEvent {
+        match self {
+            Self::Pull(target) | Self::Issue(target) | Self::Discussion(target) => {
+                WakeEvent::Numbered(target.clone())
+            }
+            Self::Run { repository, .. } => WakeEvent::Repository {
+                repository: repository.clone(),
+            },
+        }
+    }
+
+    pub const fn capability(&self) -> &'static str {
+        match self {
+            Self::Pull(_) => SUBSCRIBE_CAPABILITY,
+            Self::Issue(_) | Self::Run { .. } | Self::Discussion(_) => FOLLOW_CAPABILITY,
+        }
+    }
+}
+
+impl fmt::Display for GithubLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("https://github.com/")?;
+        match self {
+            Self::Pull(t) => write!(f, "{}/pull/{}", t.repository, t.number),
+            Self::Issue(t) => write!(f, "{}/issues/{}", t.repository, t.number),
+            Self::Discussion(t) => write!(f, "{}/discussions/{}", t.repository, t.number),
+            Self::Run {
+                repository,
+                id,
+                attempt,
+            } => {
+                write!(f, "{repository}/actions/runs/{id}")?;
+                if let Some(attempt) = attempt {
+                    write!(f, "/attempts/{attempt}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum LinkError {
+    #[error("unsupported GitHub URL")]
+    Path,
+    #[error("a query could filter the watch")]
+    Query,
+    #[error("invalid owner or repository")]
+    Repository(#[from] GithubFactError),
+    #[error("invalid GitHub number")]
+    Number(#[from] GithubNumberError),
+    #[error("invalid decimal: {0}")]
+    Decimal(#[from] std::num::ParseIntError),
+}
+
+impl FromStr for GithubLink {
+    type Err = LinkError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let path = value.strip_prefix("https://").ok_or(LinkError::Path)?;
+        let (host, path) = path.split_once('/').ok_or(LinkError::Path)?;
+        if !host.eq_ignore_ascii_case("github.com") {
+            return Err(LinkError::Path);
+        }
+        let (path, fragment) = path
+            .split_once('#')
+            .map_or((path, None), |(path, f)| (path, Some(f)));
+        if path.contains('?') {
+            return Err(LinkError::Query);
+        }
+        let mut parts = path.strip_suffix('/').unwrap_or(path).split('/');
+        let owner = parts.next().ok_or(LinkError::Path)?;
+        let repo = parts.next().ok_or(LinkError::Path)?;
+        let repository = RepoFullName::new(&format!("{owner}/{repo}").to_ascii_lowercase())?;
+        let number = |n: &str| -> Result<GithubNumber, LinkError> {
+            if !n.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(LinkError::Path);
+            }
+            Ok(GithubNumber::new(n.parse()?)?)
+        };
+        let target = |n: &str| -> Result<_, LinkError> {
+            Ok(PullRequestRef {
+                repository: repository.clone(),
+                number: number(n)?,
+            })
+        };
+        match parts.collect::<Vec<_>>().as_slice() {
+            ["pull", n] | ["pull", n, "files" | "changes" | "commits" | "checks"] => {
+                Ok(Self::Pull(target(n)?))
+            }
+            ["issues", n] => Ok(Self::Issue(target(n)?)),
+            ["discussions", n] if fragment.is_none() => Ok(Self::Discussion(target(n)?)),
+            ["actions", "runs", id, tail @ ..] if fragment.is_none() => {
+                let attempt = match tail {
+                    [] => None,
+                    ["attempts", n] => Some(number(n)?),
+                    ["job", n] => {
+                        number(n)?;
+                        None
+                    }
+                    _ => return Err(LinkError::Path),
+                };
+                Ok(Self::Run {
+                    id: GithubId::new(number(id)?.into())?,
+                    repository,
+                    attempt,
+                })
+            }
+            _ => Err(LinkError::Path),
+        }
     }
 }
 

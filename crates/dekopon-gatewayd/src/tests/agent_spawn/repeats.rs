@@ -8,7 +8,7 @@ use crate::tests::{
 const REFUSAL: &str = "Ask in your reply and use --asked";
 const OTHER: &str = "Another person's request";
 const EVERY: &str = "wake every 1d review --asked";
-const PR: &str = "wake pr acme/widget#42 review --asked";
+const PR: &str = "wake on https://github.com/acme/widget/pull/42 review --asked";
 const REQUEST: &str = "Remind me daily to review and follow acme/widget#42.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

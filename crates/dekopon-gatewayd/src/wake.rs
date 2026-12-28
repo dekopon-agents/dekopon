@@ -66,12 +66,12 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
 pub(crate) enum WakeOrigin {
     Scheduled,
     Repeat(Option<CheckState>),
-    Subscription(dekopon_core::github::PullRequestRef),
+    Subscription(Box<crate::pr_subscription::Batch>),
     Digest(CheckState),
 }
 
 impl WakeOrigin {
-    pub(crate) const fn pull_request(&self) -> Option<&dekopon_core::github::PullRequestRef> {
+    pub(crate) const fn batch(&self) -> Option<&crate::pr_subscription::Batch> {
         match self {
             Self::Subscription(target) => Some(target),
             Self::Scheduled | Self::Repeat(_) | Self::Digest(_) => None,
@@ -790,7 +790,7 @@ impl SessionWakes {
             RepeatPolicy::Ask => Err(WakeRefusal::Offer(Box::new(dekopon_shell::Question {
                 kind: dekopon_shell::QuestionKind::RepeatingWakes,
                 question: format!(
-                    "{}\n\nYes also lets me set future repeating reminders and pull request watches for you across chats. Just this once allows only this one. The other choices skip this and stop suggestions for 30 days or forever.",
+                    "{}\n\nYes also lets me set future repeating reminders and GitHub watches for you across chats. Just this once allows only this one. The other choices skip this and stop suggestions for 30 days or forever.",
                     proposal()
                 ),
                 choices: REPEAT_ANSWERS.map(|(label, _)| label.to_owned()).into(),
@@ -933,28 +933,72 @@ impl SessionWakes {
     }
 }
 
+impl SessionWakes {
+    fn check_link(&self, link: &dekopon_core::github::GithubLink) -> Result<(), WakeRefusal> {
+        use crate::config::GithubEvent;
+        use dekopon_core::github::GithubLink;
+        let target = link.event();
+        let repo = target.repository();
+        let needs = |event, kind| {
+            if self.routes.hears(repo, event) {
+                return Ok(());
+            }
+            let owner = repo
+                .as_str()
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            Err(WakeRefusal::NotSent {
+                link: link.clone(),
+                kind,
+                owner,
+            })
+        };
+        match link {
+            GithubLink::Pull(pr) => {
+                if !self.routes.hears(repo, GithubEvent::WorkflowRun) {
+                    return Err(WakeRefusal::RunsNotRouted(pr.clone()));
+                }
+                needs(GithubEvent::PullRequest, "pull requests")
+            }
+            GithubLink::Issue(_) => needs(GithubEvent::Issues, "issues"),
+            GithubLink::Run { .. } => needs(GithubEvent::WorkflowRun, "workflow runs"),
+            GithubLink::Discussion(_) => {
+                needs(GithubEvent::Discussion, "discussions")?;
+                Err(WakeRefusal::Discussion(link.clone()))
+            }
+        }
+    }
+}
 impl WakeRegistrar for SessionWakes {
     fn subscribe(
         &self,
         request: dekopon_agent::wake::SubscriptionRequest,
     ) -> Result<Subscribed, WakeRefusal> {
-        let dekopon_agent::wake::SubscriptionRequest {
-            pull_request,
-            note,
-            asked,
-        } = request;
-        self.check_attendance(asked)?;
+        use dekopon_agent::wake::WatchConsent;
+        self.check_attendance(matches!(request.consent, WatchConsent::Requested))?;
         let anchor = self.scheduling_anchor()?;
-        self.check(&note, Duration::ZERO)?;
-        if !self.routes.hears_runs(&pull_request.repository) {
-            return Err(WakeRefusal::RunsNotRouted(pull_request));
+        self.check(&request.note, Duration::ZERO)?;
+        for link in &request.links {
+            self.check_link(link)?;
         }
-        if !asked {
-            self.consent(|| format!("Follow {pull_request} here each time a workflow run finishes, until it closes or the watch expires?\n{note}"))?;
+        if !matches!(request.consent, WatchConsent::Requested) {
+            self.store.check_links(&anchor, &request.links)?;
+            if matches!(request.consent, WatchConsent::NoButtons) {
+                return Err(WakeRefusal::NoButtons);
+            }
+            self.consent(|| {
+                format!(
+                    "Set this GitHub watch here?\n{}\n{}",
+                    request.description(),
+                    request.note
+                )
+            })?;
         }
         self.store.subscribe(
             anchor,
-            (pull_request, note),
+            request,
             SystemTime::now(),
             self.subscription_expiry(),
         )
@@ -968,9 +1012,13 @@ impl WakeRegistrar for SessionWakes {
         ))
     }
 
-    fn cancel_subscription(&self, id: WakeId) -> Result<CancelledWake, WakeRefusal> {
+    fn cancel_subscription(
+        &self,
+        id: WakeId,
+        link: Option<&dekopon_core::github::GithubLink>,
+    ) -> Result<CancelledWake, WakeRefusal> {
         self.store
-            .cancel_subscription(&self.anchor, self.followed_space().as_ref(), id)
+            .cancel_subscription(&self.anchor, self.followed_space().as_ref(), id, link)
     }
 
     fn schedule(

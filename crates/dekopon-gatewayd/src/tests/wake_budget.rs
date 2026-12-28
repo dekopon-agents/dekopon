@@ -91,7 +91,12 @@ fn followed(store: &WakeStore, anchor: Anchor) {
     let target = crate::tests::subscriptions::subscription_target("acme/widget", 17);
     let now = SystemTime::now();
     store
-        .subscribe(anchor, (target, "call mom".to_owned()), now, DAY)
+        .subscribe(
+            anchor,
+            subscriptions::request(target, "call mom".to_owned()),
+            now,
+            DAY,
+        )
         .unwrap();
     store
         .hear(&crate::tests::subscriptions::finished(1, 1), now)

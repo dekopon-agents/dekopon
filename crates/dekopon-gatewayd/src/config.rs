@@ -498,6 +498,8 @@ pub enum TransportConfig {
     },
     GithubWebhook {
         name: String,
+        #[serde(default, deserialize_with = "receives_present")]
+        receives: Option<BTreeMap<String, Vec<GithubEvent>>>,
         bind: SocketAddr,
         secret_env: String,
     },
@@ -626,6 +628,7 @@ impl TransportConfig {
             } => vec![app_secret_env, verify_token_env, access_token_env],
             Self::GithubWebhook {
                 name: _,
+                receives: _,
                 bind: _,
                 secret_env,
             }
@@ -1279,6 +1282,20 @@ fn resolve_failover(
         return None;
     }
     configured.map(|_| RouteFailover { steps, sticky })
+}
+
+fn receives_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, Vec<GithubEvent>>>, D::Error> {
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    if !value.is_mapping() {
+        return Err(serde::de::Error::custom(
+            "receives must map owners to events",
+        ));
+    }
+    serde_yaml::from_value(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 fn github_events_present<'de, D: serde::Deserializer<'de>>(
@@ -2493,7 +2510,24 @@ fn resolve_with_service(
             check_env_name(variable, &mut problems);
         }
         match &mut transport {
-            TransportConfig::GithubWebhook { bind, .. } => {
+            TransportConfig::GithubWebhook { bind, receives, .. } => {
+                if let Some(owners) = receives {
+                    for (owner, events) in std::mem::take(owners) {
+                        let key = owner.to_ascii_lowercase();
+                        if dekopon_core::github::RepoFullName::new(&format!("{key}/repo")).is_err()
+                            || events
+                                .iter()
+                                .enumerate()
+                                .any(|(i, event)| events[..i].contains(event))
+                            || owners.insert(key, events).is_some()
+                        {
+                            problems.push(ConfigProblem::InvalidReceives {
+                                name: name.clone(),
+                                owner,
+                            });
+                        }
+                    }
+                }
                 github_binds.push((name.clone(), *bind));
                 if bind.port() == 0 {
                     problems.push(ConfigProblem::InvalidGithubBind { name: name.clone() });
@@ -3767,6 +3801,8 @@ pub enum ConfigProblem {
     },
     #[error("GitHub transport {name:?} must bind an explicit nonzero port")]
     InvalidGithubBind { name: String },
+    #[error("githubWebhook {name} receives.{owner}: use a valid, unique owner and unique events")]
+    InvalidReceives { name: String, owner: String },
     #[error("GitHub transport {name:?} must bind the same address as a WhatsApp transport")]
     GithubBindNotShared { name: String },
     #[error(

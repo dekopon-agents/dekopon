@@ -993,7 +993,7 @@ where
             "This is a daily space digest. Verify the waiting items through granted reads. Post one concise threaded summary only for changed, nonempty items; otherwise call decline_chat_reply, including after read work. Name GitHub logins as plain text, never as chat mentions.",
         ],
         ReplyMode::QuietFollow => &[
-            "A pull request you follow started this turn. Follow your saved note. If it needs nothing said yet, call decline_chat_reply, even after investigating through granted reads.",
+            "A GitHub watch started this turn. Follow your saved note. If it needs nothing said yet, call decline_chat_reply, even after investigating through granted reads.",
         ],
     };
     let mut trailing = turn_notice.and_then(|notice| companion(Opening::Memory(notice)));

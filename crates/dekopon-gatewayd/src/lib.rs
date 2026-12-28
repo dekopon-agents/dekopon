@@ -1664,6 +1664,7 @@ fn prepare(config: &ResolvedConfig, routes: &RoutingTable) -> Result<Prepared, G
     let mut github_mounts = HashMap::new();
     for spec in &config.transports {
         if let TransportConfig::GithubWebhook {
+            receives: _,
             name,
             bind,
             secret_env,
@@ -1746,6 +1747,7 @@ fn build_transport(
             ))
         }
         TransportConfig::GithubWebhook {
+            receives: _,
             name,
             secret_env,
             bind,

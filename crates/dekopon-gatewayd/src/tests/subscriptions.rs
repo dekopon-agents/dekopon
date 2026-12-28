@@ -40,10 +40,27 @@ pub(super) fn subscription_target(repo: &str, number: u64) -> PullRequestRef {
 
 pub(super) const FOLLOWED: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
+pub(super) fn request(
+    target: PullRequestRef,
+    note: String,
+) -> dekopon_agent::wake::SubscriptionRequest {
+    dekopon_agent::wake::SubscriptionRequest {
+        links: vec![dekopon_core::github::GithubLink::Pull(target)],
+        conclusions: vec![],
+        note,
+        consent: dekopon_agent::wake::WatchConsent::Requested,
+    }
+}
+
 pub(super) fn follow(store: &WakeStore, anchor: Anchor, now: SystemTime) -> SubscriptionSummary {
     let target = subscription_target("acme/widget", 17);
     match store
-        .subscribe(anchor, (target, "say how it went".into()), now, FOLLOWED)
+        .subscribe(
+            anchor,
+            request(target, "say how it went".into()),
+            now,
+            FOLLOWED,
+        )
         .unwrap()
     {
         Subscribed::New(summary) => summary,
@@ -79,14 +96,15 @@ fn only(due: crate::wake::store::Due) -> crate::wake::Delivery {
     fired.pop().unwrap()
 }
 
-fn begun(delivery: crate::wake::Delivery) -> (String, crate::wake::DeliveryTicket) {
+fn begun(
+    store: &WakeStore,
+    delivery: crate::wake::Delivery,
+) -> (String, crate::wake::DeliveryTicket) {
     let message = delivery.fired.into_inbound();
-    let MessageId::Wake { turn, .. } = &message.message_id else {
+    let MessageId::Wake { id, turn, .. } = &message.message_id else {
         panic!("a wake")
     };
-    let text = turn
-        .start_retold()
-        .map_or_else(|| message.text.clone(), |words| words.text);
+    let text = store.start_news(*id, turn).unwrap().text;
     (text, delivery.ticket)
 }
 
@@ -101,7 +119,7 @@ fn the_sixty_fifth_subscription_is_refused_per_agent_across_channels() {
     let ask = |anchor: Anchor, number| {
         store.subscribe(
             anchor,
-            (subscription_target("acme/widget", number), "note".into()),
+            request(subscription_target("acme/widget", number), "note".into()),
             now,
             FOLLOWED,
         )
@@ -133,11 +151,11 @@ fn following_the_same_pull_request_again_renews_it_and_hands_back_the_old_note()
     let now = SystemTime::now();
     let first = follow(&store, subscription_anchor(), now);
     let later = now + Duration::from_secs(60);
-    let target = first.pull_request.clone();
+    let target = subscription_target("acme/widget", 17);
     let again = store
         .subscribe(
             subscription_anchor(),
-            (target, "new note".into()),
+            request(target, "new note".into()),
             later,
             FOLLOWED,
         )
@@ -171,7 +189,7 @@ fn a_follow_whose_time_runs_out_gets_one_last_turn_that_says_so() {
             .is_empty()
     );
     assert!(!store.follows(&finished(1, 1), ended));
-    let (text, ticket) = begun(only(store.take_due(ended).unwrap()));
+    let (text, ticket) = begun(&store, only(store.take_due(ended).unwrap()));
     assert!(text.contains("say how it went"), "{text}");
     assert!(text.contains("Time ran out"), "{text}");
     ticket.settle(HANDLED).unwrap();
@@ -201,7 +219,7 @@ fn a_closed_pull_request_gets_one_last_turn_with_the_runs_still_untold() {
         .hear(&report(News::Closed { merged: true }), now)
         .unwrap();
     assert!(!store.follows(&finished(2, 1), now));
-    let (text, ticket) = begun(only(store.take_due(now).unwrap()));
+    let (text, ticket) = begun(&store, only(store.take_due(now).unwrap()));
     assert!(text.contains("ci.yml #1 finished: failure"), "{text}");
     assert!(text.contains("It was merged"), "{text}");
     ticket.settle(HANDLED).unwrap();
@@ -217,13 +235,13 @@ fn runs_heard_during_a_turn_share_the_next_one() {
     let now = SystemTime::now();
     follow(&store, subscription_anchor(), now);
     store.hear(&finished(1, 1), now).unwrap();
-    let (first, ticket) = begun(only(store.take_due(now).unwrap()));
+    let (first, ticket) = begun(&store, only(store.take_due(now).unwrap()));
     for id in [2, 3] {
         store.hear(&finished(id, 1), now).unwrap();
     }
     assert!(store.take_due(now).unwrap().fired.is_empty());
     ticket.settle(HANDLED).unwrap();
-    let (second, ticket) = begun(only(store.take_due(SystemTime::now()).unwrap()));
+    let (second, ticket) = begun(&store, only(store.take_due(SystemTime::now()).unwrap()));
     assert!(
         first.contains("#1 finished") && !first.contains("#2"),
         "{first}"
@@ -252,7 +270,7 @@ fn overflow_counts_only_waiting_runs_and_keeps_a_closing() {
         let MessageId::Wake { turn, .. } = message.message_id else {
             panic!("a wake")
         };
-        turn.start_retold();
+        assert!(turn.starts());
         if !close {
             admission.admit().unwrap();
         }
@@ -271,10 +289,10 @@ fn overflow_counts_only_waiting_runs_and_keeps_a_closing() {
         delivery.ticket.settle(HANDLED).unwrap();
         let next = only(store.take_due(SystemTime::now()).unwrap());
         assert!(wakes::stored_wakes(&store)[0].get("pending").is_some());
-        let (text, ticket) = begun(next);
+        let (text, ticket) = begun(&store, next);
         let omitted = 8 + usize::from(close);
         assert!(
-            text.contains(&format!("{omitted} earlier runs also finished")),
+            text.contains(&format!("{omitted} earlier events omitted")),
             "{text}"
         );
         assert_eq!(text.matches(" finished:").count(), 40 - omitted);
@@ -296,7 +314,7 @@ fn only_the_last_256_run_attempts_are_remembered_across_restart() {
     for id in 1..=257 {
         store.hear(&finished(id, 1), now).unwrap();
     }
-    let (_, ticket) = begun(only(store.take_due(now).unwrap()));
+    let (_, ticket) = begun(&store, only(store.take_due(now).unwrap()));
     ticket.settle(HANDLED).unwrap();
     let bounds = store.bounds();
     drop(store);
@@ -317,7 +335,7 @@ fn a_run_heard_while_a_turn_waits_in_line_joins_that_turn() {
     store.hear(&finished(1, 1), now).unwrap();
     let waiting = only(store.take_due(now).unwrap());
     store.hear(&finished(2, 1), now).unwrap();
-    let (text, ticket) = begun(waiting);
+    let (text, ticket) = begun(&store, waiting);
     assert!(
         text.contains("#1 finished") && text.contains("#2 finished"),
         "{text}"
@@ -333,13 +351,13 @@ fn a_turn_that_could_not_run_is_offered_again_with_what_came_in_since() {
     let now = SystemTime::now();
     follow(&store, subscription_anchor(), now);
     store.hear(&finished(1, 1), now).unwrap();
-    let (_, ticket) = begun(only(store.take_due(now).unwrap()));
+    let (_, ticket) = begun(&store, only(store.take_due(now).unwrap()));
     store.hear(&finished(2, 1), now).unwrap();
     ticket
         .settle(crate::wake::DeliveryDisposition::Rejected)
         .unwrap();
     let again = store.next_at().unwrap();
-    let (text, ticket) = begun(only(store.take_due(again).unwrap()));
+    let (text, ticket) = begun(&store, only(store.take_due(again).unwrap()));
     assert!(
         text.contains("#1 finished") && text.contains("#2 finished"),
         "{text}"
@@ -355,13 +373,21 @@ fn a_repeated_run_is_heard_once_and_a_new_attempt_again_even_after_a_restart() {
     let now = SystemTime::now();
     follow(&store, subscription_anchor(), now);
     store.hear(&finished(1, 1), now).unwrap();
-    let (_, ticket) = begun(only(store.take_due(now).unwrap()));
+    let (_, ticket) = begun(&store, only(store.take_due(now).unwrap()));
     ticket.settle(HANDLED).unwrap();
     let bounds = store.bounds();
     drop(store);
     let store = wakes::restored_wakes(directory.path(), bounds);
     assert!(!store.follows(&finished(1, 1), now));
     assert!(store.follows(&finished(1, 2), now));
+}
+
+fn copy_wakes(directory: &Path, killed: &Path) {
+    fs::create_dir(killed.join("wakes")).unwrap();
+    for file in fs::read_dir(directory.join("wakes")).unwrap() {
+        let file = file.unwrap();
+        fs::copy(file.path(), killed.join("wakes").join(file.file_name())).unwrap();
+    }
 }
 
 #[test]
@@ -372,21 +398,13 @@ fn a_gateway_killed_after_saving_a_run_or_during_its_turn_tells_every_run_after_
         let now = SystemTime::now();
         follow(&store, subscription_anchor(), now);
         store.hear(&finished(1, 1), now).unwrap();
-        let _turn = killed_during_a_turn.then(|| begun(only(store.take_due(now).unwrap())));
+        let _turn = killed_during_a_turn.then(|| begun(&store, only(store.take_due(now).unwrap())));
         store.hear(&finished(2, 1), now).unwrap();
         let killed = temporary();
-        fs::create_dir(killed.path().join("wakes")).unwrap();
-        for file in fs::read_dir(directory.path().join("wakes")).unwrap() {
-            let file = file.unwrap();
-            fs::copy(
-                file.path(),
-                killed.path().join("wakes").join(file.file_name()),
-            )
-            .unwrap();
-        }
+        copy_wakes(directory.path(), killed.path());
         let store = wakes::restored_wakes(killed.path(), store.bounds());
         let due = store.next_at().unwrap();
-        let (text, ticket) = begun(only(store.take_due(due).unwrap()));
+        let (text, ticket) = begun(&store, only(store.take_due(due).unwrap()));
         assert!(
             text.contains("#1 finished") && text.contains("#2 finished"),
             "{text}"
@@ -409,7 +427,7 @@ fn a_direct_messages_follow_is_the_persons_to_list_and_cancel() {
     let store = wakes::restored_wakes(directory.path(), bounds);
     assert_eq!(store.list_subscriptions(&person, None, now).len(), 1);
     assert_eq!(
-        store.cancel_subscription(&space, Some(&space), id),
+        store.cancel_subscription(&space, Some(&space), id, None),
         Err(WakeRefusal::NotFound)
     );
     assert_eq!(
@@ -417,10 +435,87 @@ fn a_direct_messages_follow_is_the_persons_to_list_and_cancel() {
         Err(WakeRefusal::NotFound)
     );
     assert_eq!(
-        store.cancel_subscription(&person, None, id),
+        store.cancel_subscription(&person, None, id, None),
         Ok(CancelledWake::BeforeItsTurn)
     );
     assert!(wakes::stored_wakes(&store).is_empty());
+}
+
+#[test]
+fn removing_a_link_drops_only_its_waiting_events_even_after_restart() {
+    for shared in [false, true] {
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        let anchor = subscription_anchor();
+        let now = SystemTime::now();
+        let mut watch = request(subscription_target("acme/widget", 17), "note".into());
+        let pr = watch.links[0].clone();
+        let issue = "https://github.com/acme/widget/issues/42".parse().unwrap();
+        watch.links.push(issue);
+        if shared {
+            watch.links.push(
+                "https://github.com/acme/widget/actions/runs/1"
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        let Subscribed::New(summary) = store
+            .subscribe(anchor.clone(), watch, now, FOLLOWED)
+            .unwrap()
+        else {
+            panic!("new watch")
+        };
+        let id = summary.id;
+        store.hear(&finished(1, 1), now).unwrap();
+        let waiting = only(store.take_due(now).unwrap());
+        store.hear(&finished(2, 1), now).unwrap();
+        let other =
+            Anchor::from_inbound(&wakes::slack_message("follow"), &journal_route()).unwrap();
+        assert_eq!(
+            store.cancel_subscription(&other, None, id, Some(&pr)),
+            Err(WakeRefusal::NotFound)
+        );
+        assert_eq!(
+            store.cancel_subscription(&anchor, Some(&anchor), id, Some(&pr)),
+            Ok(CancelledWake::LinkRemoved)
+        );
+        let killed = temporary();
+        copy_wakes(directory.path(), killed.path());
+        let restored = wakes::restored_wakes(killed.path(), store.bounds());
+        let due = restored.take_due(now + Duration::from_secs(60)).unwrap();
+        if shared {
+            for (active, waiting) in [(&store, waiting), (&restored, only(due))] {
+                let (text, ticket) = begun(active, waiting);
+                assert!(
+                    text.contains("/actions/runs/1") && text.matches("#1 finished").count() == 1,
+                    "{text}"
+                );
+                assert!(
+                    !text.contains("/pull/") && !text.contains("#2 finished"),
+                    "{text}"
+                );
+                ticket.settle(HANDLED).unwrap();
+            }
+        } else {
+            assert!(due.fired.is_empty());
+            let message = waiting.fired.into_inbound();
+            let MessageId::Wake { turn, .. } = &message.message_id else {
+                panic!("a wake")
+            };
+            assert!(store.start_news(id, turn).is_none());
+            assert!(!message.message_id.starts_its_turn());
+            waiting.ticket.settle(HANDLED).unwrap();
+        }
+        for active in [&store, &restored] {
+            let remaining = active.list_subscriptions(&anchor, Some(&anchor), now);
+            assert_eq!(remaining[0].links, summary.links[1..2]);
+            assert_eq!(
+                active.cancel_subscription(&anchor, Some(&anchor), id, Some(&summary.links[1])),
+                Ok(CancelledWake::BeforeItsTurn)
+            );
+            assert!(wakes::stored_wakes(active).is_empty());
+        }
+    }
 }
 
 #[test]
@@ -437,7 +532,7 @@ fn a_follow_cancelled_while_its_turn_waits_never_starts_it() {
     } = only(store.take_due(now).unwrap());
     let waiting = fired.into_inbound();
     assert_eq!(
-        store.cancel_subscription(&anchor, Some(&anchor), id),
+        store.cancel_subscription(&anchor, Some(&anchor), id, None),
         Ok(CancelledWake::BeforeItsTurn)
     );
     assert!(!waiting.message_id.starts_its_turn());
@@ -482,11 +577,10 @@ async fn asks_to_follow(
         None,
     )
     .with_speaker(message, None)
-    .subscribe(dekopon_agent::wake::SubscriptionRequest {
-        pull_request: subscription_target("acme/widget", 17),
-        note: "note".into(),
-        asked: true,
-    })
+    .subscribe(request(
+        subscription_target("acme/widget", 17),
+        "note".into(),
+    ))
 }
 
 #[tokio::test]
@@ -562,7 +656,13 @@ pub(super) fn subscription_wake() -> InboundMessage {
         due: std::time::SystemTime::now(),
         id: dekopon_agent::wake::WakeId(1),
         notice: "review".into(),
-        origin: crate::wake::WakeOrigin::Subscription(subscription_target("acme/widget", 17)),
+        origin: crate::wake::WakeOrigin::Subscription(
+            crate::pr_subscription::Subscription::new(
+                request(subscription_target("acme/widget", 17), String::new()).links,
+                Vec::new(),
+            )
+            .all(),
+        ),
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
     };
@@ -725,7 +825,7 @@ fn news_that_joins_a_late_turn_keeps_the_gateways_note_about_the_wait() {
     let now = SystemTime::now();
     follow(&store, subscription_anchor(), now);
     store.hear(&finished(1, 1), now).unwrap();
-    let (text, ticket) = begun(only(store.take_due(now).unwrap()));
+    let (text, ticket) = begun(&store, only(store.take_due(now).unwrap()));
     assert!(text.starts_with("[gateway: there is news of"), "{text}");
     let wait = Duration::from_secs(3600);
     ticket
@@ -738,7 +838,7 @@ fn news_that_joins_a_late_turn_keeps_the_gateways_note_about_the_wait() {
     assert!(store.take_due(now + wait / 2).unwrap().fired.is_empty());
     let late = only(store.take_due(SystemTime::now() + wait).unwrap());
     store.hear(&finished(3, 1), now + wait).unwrap();
-    let (text, ticket) = begun(late);
+    let (text, ticket) = begun(&store, late);
     assert!(text.starts_with("[gateway: this was due at "), "{text}");
     for run in ["#1", "#2", "#3"] {
         assert!(text.contains(run), "{run}: {text}");

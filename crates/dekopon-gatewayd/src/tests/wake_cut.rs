@@ -194,6 +194,7 @@ async fn a_cut_watch_turn_stays_only_in_history_and_a_remembered_run_wakes_nobod
                     rows[0]["kind"],
                     json!({
                         "type":"subscription", "target":{"repository":"acme/widget","number":17},
+                        "lastHeardMs":rows[0]["kind"]["lastHeardMs"].as_u64().unwrap(),
                         "heard":[{"id":1, "attempt":1}]
                     })
                 );
@@ -488,7 +489,7 @@ async fn an_old_partly_told_batch_replays_its_offer_or_post_before_the_next_run(
             assert!(first.contains(&run(told)));
             assert!(!first.contains(&run(next)));
             if told == 32 {
-                assert!(first.contains("1 earlier runs also finished"));
+                assert!(first.contains("1 earlier events omitted"));
                 assert!(!first.contains(&run(1)));
                 assert_eq!(first.matches(" finished:").count(), 31);
             }

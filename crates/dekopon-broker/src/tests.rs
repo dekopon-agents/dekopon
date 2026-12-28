@@ -24,12 +24,16 @@ fn only_wake_actions_consume_a_complete_pull_request_target() {
     let take = |action: &CapabilityId, input: &mut serde_json::Value| {
         super::take_wake_event(action, input).map_err(|refusal| refusal.reason)
     };
-    let target: dekopon_core::github::PullRequestRef = "acme/widget#42".parse().unwrap();
+    let target = dekopon_core::github::WakeEvent::Numbered("acme/widget#42".parse().unwrap());
     let mut input = json!(target);
     let watch = "gateway-actions.watch".parse().unwrap();
     assert_eq!(take(&watch, &mut input).unwrap(), None);
     assert_eq!(input, json!(target));
-    for action in ["gateway-actions.subscribe", "gateway-actions.deliver-wake"] {
+    for action in [
+        "gateway-actions.subscribe",
+        "gateway-actions.follow",
+        "gateway-actions.deliver-wake",
+    ] {
         let capability = action.parse().unwrap();
         let mut input = json!(target);
         assert_eq!(
@@ -38,8 +42,22 @@ fn only_wake_actions_consume_a_complete_pull_request_target() {
         );
         assert_eq!(input, json!({}));
         assert_eq!(take(&capability, &mut input).unwrap(), None);
+        let mut run = json!({"repository":"acme/widget"});
+        if action == "gateway-actions.subscribe" {
+            assert_eq!(
+                take(&capability, &mut run).unwrap_err(),
+                "invalid-wake-target"
+            );
+        } else {
+            assert_eq!(
+                take(&capability, &mut run).unwrap(),
+                Some(dekopon_core::github::WakeEvent::Repository {
+                    repository: dekopon_core::github::RepoFullName::new("acme/widget").unwrap()
+                })
+            );
+        }
         for mut invalid in [
-            json!({"repository":"acme/widget"}),
+            json!({"repository":"acme/widget","number":null}),
             json!({"repository":"acme/widget", "number":42, "repo":"other"}),
             json!({"repository":"acme/widget", "number":0}),
             json!(["acme/widget", 42]),

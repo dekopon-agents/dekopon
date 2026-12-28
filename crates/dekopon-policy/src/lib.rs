@@ -502,7 +502,7 @@ pub struct PolicyContext {
     pub started_by: Option<String>,
     pub conversation: Option<PolicyConversation>,
     pub github: Option<serde_json::Value>,
-    pub event: Option<dekopon_core::github::PullRequestRef>,
+    pub event: Option<dekopon_core::github::WakeEvent>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -818,7 +818,8 @@ impl PolicyEngine {
     }
 
     pub fn could_follow(&self, request: PolicyRequest) -> Result<bool, RequestError> {
-        let event = RestrictedExpression::new_record([
+        let numbered_only = matches!(&request.target, PolicyTarget::Capability { capability, .. } if capability.as_str() == dekopon_core::github::SUBSCRIBE_CAPABILITY);
+        let fields = [
             (
                 "source".to_owned(),
                 RestrictedExpression::new_string("github".to_owned()),
@@ -828,23 +829,33 @@ impl PolicyEngine {
                 RestrictedExpression::new_unknown("owner"),
             ),
             ("repo".to_owned(), RestrictedExpression::new_unknown("repo")),
-            (
-                "number".to_owned(),
-                RestrictedExpression::new_unknown("number"),
-            ),
-        ])
-        .map_err(|source| RequestError::Context {
-            message: source.to_string(),
-        })?;
-        let (request, _) = self.build_request(
-            request,
-            RequestFacts::Preview(vec![("event".to_owned(), event)]),
-        )?;
-        let response =
-            self.authorizer
-                .is_authorized_partial(&request, &self.policies, &self.entities);
-        Ok(response.definitely_errored().next().is_none()
-            && response.decision() != Some(Decision::Deny))
+        ];
+        let number = (
+            "number".to_owned(),
+            RestrictedExpression::new_unknown("number"),
+        );
+        for extra in [Some(number), None] {
+            if extra.is_none() && numbered_only {
+                break;
+            }
+            let event = RestrictedExpression::new_record(fields.iter().cloned().chain(extra))
+                .map_err(|source| RequestError::Context {
+                    message: source.to_string(),
+                })?;
+            let (request, _) = self.build_request(
+                request.clone(),
+                RequestFacts::Preview(vec![("event".to_owned(), event)]),
+            )?;
+            let response =
+                self.authorizer
+                    .is_authorized_partial(&request, &self.policies, &self.entities);
+            if response.definitely_errored().next().is_none()
+                && response.decision() != Some(Decision::Deny)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn preview(
@@ -1045,20 +1056,16 @@ impl PolicyEngine {
             attributes.insert("conversation".to_owned(), fields.into());
         }
         if let Some(event) = context.event {
-            let (owner, repo) =
-                event
-                    .repository
-                    .as_str()
-                    .split_once('/')
-                    .ok_or_else(|| RequestError::Context {
-                        message: "expected a GitHub owner and repository".to_owned(),
-                    })?;
-            attributes.insert(
-                "event".to_owned(),
-                json!({
-                    "source": "github", "owner": owner, "repo": repo, "number": event.number,
-                }),
-            );
+            let (owner, repo) = event.repository().as_str().split_once('/').ok_or_else(|| {
+                RequestError::Context {
+                    message: "expected a GitHub owner and repository".to_owned(),
+                }
+            })?;
+            let mut facts = json!({"source": "github", "owner": owner, "repo": repo});
+            if let dekopon_core::github::WakeEvent::Numbered(target) = event {
+                facts["number"] = json!(target.number);
+            }
+            attributes.insert("event".to_owned(), facts);
         }
         let github_schema = if let Some(github) = context.github {
             attributes.insert("github".to_owned(), github);
