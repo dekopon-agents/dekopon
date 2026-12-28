@@ -3989,6 +3989,34 @@ fn priced(dollars: f64) -> Option<dekopon_model_token_governor::ModelUsage> {
 }
 
 #[test]
+fn an_unreported_attempt_leaves_a_gap_only_if_it_began_answering_or_succeeded() {
+    use dekopon_model::inference::AttemptOutcome::{Cancelled, Failed, Succeeded};
+    let mut began = untimed();
+    began.first_content = Some(tokio::time::Instant::now());
+    for (outcome, timing, total) in [
+        (Failed(None), untimed(), Some(42)),
+        (Cancelled(None), untimed(), Some(42)),
+        (Failed(None), began, None),
+        (Cancelled(None), began, None),
+        (Succeeded(None), untimed(), None),
+    ] {
+        let tally = super::Tally::default();
+        tally.admitted();
+        tally.call(outcome, timing);
+        assert!(!tally.usage().pending);
+        assert_eq!(tally.usage().tokens, None);
+        tally.call(
+            Succeeded(Some(dekopon_model_token_governor::ModelUsage {
+                total_tokens: Some(42),
+                ..Default::default()
+            })),
+            untimed(),
+        );
+        assert_eq!(tally.usage().tokens, total);
+    }
+}
+
+#[test]
 fn failed_attempts_count_their_price_and_a_paid_call_without_one_makes_a_floor() {
     use dekopon_model::inference::{
         AttemptOutcome::{self, Cancelled, Failed, Succeeded},

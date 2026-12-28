@@ -118,8 +118,8 @@ mod job;
 pub mod pipe;
 pub use exit::ExitCode;
 pub use job::{
-    JobId, JobOutcome, JobState, JobSummary, SubagentDetails, SubagentId, SubagentNotes,
-    SubagentReport, SubagentSummary,
+    JobId, JobOutcome, JobState, JobSummary, SubagentDetails, SubagentId, SubagentLimit,
+    SubagentNotes, SubagentReport, SubagentSummary, SubagentTurn,
 };
 
 #[cfg(test)]

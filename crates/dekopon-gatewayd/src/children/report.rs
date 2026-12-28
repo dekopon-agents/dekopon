@@ -6,21 +6,17 @@ use dekopon_agent::{
 };
 use dekopon_broker_protocol::gateway_control::MESSAGE_CAPABILITY;
 use dekopon_core::Effort;
+use dekopon_model_token_governor::Retry;
 use dekopon_process::SubagentReport;
 use dekopon_shell::CapabilityInvoker as _;
 
-use super::{ChildRefusal, HelperId, ModelFailure, ParentCall, Subagent};
+use super::{ChildRefusal, HelperId, ModelFailure, Subagent};
 use crate::progress::Tally;
-
-pub(super) enum Deadline {
-    Parent,
-    Broker,
-}
 
 pub(super) enum Ending<'a> {
     Completed,
     Time,
-    Tokens,
+    Tokens(Retry),
     Steps,
     Failed(&'a str),
     Stopped,
@@ -30,14 +26,14 @@ pub(super) enum Ending<'a> {
 impl<'a> Ending<'a> {
     pub(super) fn of(outcome: &'a Result<PromptOutcome, ChildRefusal>) -> Self {
         match outcome {
-            Ok(result) => match result.limit {
+            Ok(result) => match &result.limit {
                 None => Self::Completed,
                 Some(Limit::Time { .. }) => Self::Time,
-                Some(Limit::Tokens(_)) => Self::Tokens,
+                Some(Limit::Tokens(refusal)) => Self::Tokens(refusal.retry),
                 Some(Limit::Steps { .. }) => Self::Steps,
             },
             Err(ChildRefusal::Deadline(_)) => Self::Time,
-            Err(ChildRefusal::OverBudget(..)) => Self::Tokens,
+            Err(ChildRefusal::OverBudget(refusal, _)) => Self::Tokens(refusal.retry),
             Err(ChildRefusal::Steps(_)) => Self::Steps,
             Err(ChildRefusal::Cancelled) => Self::Stopped,
             Err(ChildRefusal::Model { failure, .. }) => Self::Failed(match failure {
@@ -58,7 +54,7 @@ impl<'a> Ending<'a> {
         match self {
             Self::Completed => "completed",
             Self::Time => "timed out",
-            Self::Tokens => "out of tokens",
+            Self::Tokens(_) => "out of tokens",
             Self::Steps => "out of steps",
             Self::Failed(_) => "failed",
             Self::Stopped => "stopped",
@@ -90,10 +86,8 @@ impl Started {
     pub(super) fn report(
         &self,
         child: &Subagent,
-        parent: &ParentCall,
         outcome: &Result<PromptOutcome, ChildRefusal>,
         elapsed: Duration,
-        deadline: Deadline,
     ) {
         let ending = Ending::of(outcome);
         let usage = self.tally.usage();
@@ -103,22 +97,20 @@ impl Started {
         let mut line = ending.label().to_owned();
         let seconds = elapsed.as_secs();
         let mut duration = format!(" · {seconds} s");
-        let mut unavailable = if !self.messaging {
-            Some("agent message isn't granted")
-        } else if parent.tree.calls().is_spent() {
-            Some("your capability calls ran out")
-        } else {
-            None
-        };
+        let mut unavailable = (!self.messaging).then_some("agent message isn't granted");
         match ending {
             Ending::Time => {
                 line.push_str(&format!(" after {seconds} s"));
                 duration.clear();
-                if let Deadline::Parent = deadline {
-                    unavailable = Some("your time ran out");
-                }
             }
-            Ending::Tokens => unavailable = Some("your token budget ran out"),
+            Ending::Tokens(retry) => {
+                unavailable = Some(match retry {
+                    Retry::After(_) => "your token budget ran out",
+                    Retry::Never => {
+                        "the request exceeds your whole token budget. Try a smaller task"
+                    }
+                })
+            }
             Ending::Failed(reason) => {
                 let limit = reason.floor_char_boundary(192.min(reason.len()));
                 line.push_str(": ");
@@ -143,7 +135,7 @@ impl Started {
             && match ending {
                 Ending::Time | Ending::Stopped => true,
                 Ending::Completed
-                | Ending::Tokens
+                | Ending::Tokens(_)
                 | Ending::Steps
                 | Ending::Failed(_)
                 | Ending::Refused(_) => false,

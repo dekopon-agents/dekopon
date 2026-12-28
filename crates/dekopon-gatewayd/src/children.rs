@@ -174,12 +174,7 @@ impl Children {
         {
             return Err(ChildRefusal::UnbudgetedModel);
         }
-        let remaining = parent.tree.remaining();
-        let (window, deadline) = if remaining <= self.broker.frame.io_timeout {
-            (remaining, report::Deadline::Parent)
-        } else {
-            (self.broker.frame.io_timeout, report::Deadline::Broker)
-        };
+        let window = parent.tree.remaining().min(self.broker.frame.io_timeout);
         let budget = window.saturating_sub(CUTOFF_MARGIN);
         if budget.is_zero() {
             return Err(ChildRefusal::Deadline(budget));
@@ -201,7 +196,7 @@ impl Children {
             answer = self.child(&parent, config, task, ticket, &running) => answer,
         };
         if let Some(run) = running.child.started.get() {
-            run.report(&running.child, &parent, &outcome, start.elapsed(), deadline);
+            run.report(&running.child, &outcome, start.elapsed());
         }
         outcome
     }
@@ -1308,11 +1303,9 @@ pub(crate) mod tests {
             ));
             if let Stop::Cutoff = stop {
                 let runs = parent.origin.notes.lock().runs.snapshot();
-                assert!(
-                    runs[0]
-                        .to_string()
-                        .ends_with("cannot continue: your time ran out]")
-                );
+                assert!(runs[0].to_string().ends_with(&format!(
+                    r#"dekopon agent message {id} "..." goes on from here]"#
+                )));
             }
             drop((parent, turn));
             fixture.drain().await;
@@ -1551,12 +1544,35 @@ pub(crate) mod tests {
         Arc::get_mut(&mut fixture.children).unwrap().models =
             Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
 
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
         let answer = fixture
-            .writer(Duration::from_secs(60), task("count the files"))
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("count the files"))
             .await
             .unwrap();
-
         assert_eq!(answer, "two files read");
+        let refused = fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("check again"))
+            .await;
+        assert!(
+            matches!(refused, Err(ChildRefusal::OverBudget(..))),
+            "{refused:?}"
+        );
+        let runs = parent.origin.notes.lock().runs.snapshot();
+        assert_eq!(runs.len(), 2);
+        for run in runs {
+            let line = run.to_string();
+            assert!(
+                line.ends_with("cannot continue: your token budget ran out]"),
+                "{line}"
+            );
+        }
         assert_eq!(model.requests(), 2);
     }
 
@@ -1590,10 +1606,8 @@ pub(crate) mod tests {
             .await;
         running.child.started.get().unwrap().report(
             &running.child,
-            &parent,
             &outcome,
             Duration::from_secs(240),
-            report::Deadline::Broker,
         );
         assert_eq!(
             running.child.note.lock().to_string(),

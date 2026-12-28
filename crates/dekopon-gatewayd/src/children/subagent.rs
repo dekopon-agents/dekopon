@@ -88,6 +88,7 @@ impl Subagent {
                     "subagent.result",
                     SubagentSummary {
                         run: 0,
+                        one_shot: None,
                         report: None,
                         details: SubagentDetails {
                             id: id.to_string(),

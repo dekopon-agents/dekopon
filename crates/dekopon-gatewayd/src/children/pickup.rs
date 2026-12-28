@@ -362,7 +362,17 @@ impl Histories {
                 )
             }
         };
-        child.note.lock().run = spawn.run;
+        let turn = parent.origin.route.memory.window().is_none().then(|| {
+            let turn = &parent.origin.turn;
+            turn.records.get_or_init(|| Arc::clone(&self.records));
+            Arc::downgrade(turn)
+        });
+        let one_shot = turn.as_ref().map(|_| parent.origin.notes.lock().turn);
+        {
+            let mut note = child.note.lock();
+            note.run = spawn.run;
+            note.one_shot = one_shot;
+        }
         let answers = attach(&spawn);
         records.insert(
             id,
@@ -371,11 +381,7 @@ impl Histories {
                 memory: Arc::clone(&parent.origin.turn.memory),
                 grant,
                 agent: claim.agent.clone(),
-                turn: parent.origin.route.memory.window().is_none().then(|| {
-                    let turn = &parent.origin.turn;
-                    turn.records.get_or_init(|| Arc::clone(&self.records));
-                    Arc::downgrade(turn)
-                }),
+                turn,
                 parent: parent.origin.parent,
                 spawn: Arc::clone(&spawn),
                 phase: Phase::Live {

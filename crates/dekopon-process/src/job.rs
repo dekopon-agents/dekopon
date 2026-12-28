@@ -94,6 +94,23 @@ pub enum JobState {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SubagentTurn(u64);
+
+impl Default for SubagentTurn {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum SubagentLimit {
+    Time,
+    Calls,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SubagentSummary {
     #[serde(flatten)]
@@ -101,6 +118,7 @@ pub struct SubagentSummary {
     #[serde(default)]
     pub run: u64,
     pub report: Option<SubagentReport>,
+    pub one_shot: Option<SubagentTurn>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -114,10 +132,22 @@ impl SubagentSummary {
     fn key(&self) -> (String, u64) {
         (self.details.id.clone(), self.run)
     }
-}
 
-impl fmt::Display for SubagentSummary {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    pub fn for_parent(
+        &self,
+        turn: Option<SubagentTurn>,
+        limit: Option<SubagentLimit>,
+    ) -> impl fmt::Display {
+        fmt::from_fn(move |f| self.write_line(f, turn, limit))
+    }
+
+    fn write_line(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        turn: Option<SubagentTurn>,
+        limit: Option<SubagentLimit>,
+    ) -> fmt::Result {
+        use fmt::Display as _;
         let Some(report) = &self.report else {
             return self.details.fmt(f);
         };
@@ -129,18 +159,35 @@ impl fmt::Display for SubagentSummary {
         let id = &self.details.id;
         write!(f, "[{id} {text}")?;
         self.details.write_unread(f)?;
-        match (report, &self.details.unavailable) {
-            (SubagentReport::Unavailable { reason, .. }, _)
-            | (SubagentReport::Completed(_) | SubagentReport::Interrupted(_), Some(reason)) => {
-                write!(f, " · cannot continue: {reason}")?;
+        let unavailable = self.details.unavailable.as_deref().or_else(|| {
+            if self.one_shot.is_some() && self.one_shot != turn {
+                return Some("the turn that started this helper ended");
             }
+            match report {
+                SubagentReport::Unavailable { reason, .. } => Some(reason.as_str()),
+                SubagentReport::Completed(_) | SubagentReport::Interrupted(_) => {
+                    limit.map(|limit| match limit {
+                        SubagentLimit::Time => "your time ran out",
+                        SubagentLimit::Calls => "your capability calls ran out",
+                    })
+                }
+            }
+        });
+        match (report, unavailable) {
+            (_, Some(reason)) => write!(f, " · cannot continue: {reason}")?,
             (SubagentReport::Interrupted(_), None) => write!(
                 f,
                 r#" · dekopon agent message {id} "..." goes on from here"#
             )?,
-            (SubagentReport::Completed(_), None) => {}
+            (SubagentReport::Completed(_) | SubagentReport::Unavailable { .. }, None) => {}
         }
         f.write_str("]")
+    }
+}
+
+impl fmt::Display for SubagentSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_line(f, self.one_shot, None)
     }
 }
 

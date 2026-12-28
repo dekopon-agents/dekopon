@@ -2322,7 +2322,7 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
         })
         .then(|_| answer("Done."));
     let reviewer = ModelScript::results([
-        Ok(charged(script_call("echo hidden-result"), 100, 25)),
+        Ok(script_call("echo hidden-result")),
         Err(InferenceError::DeadlineExceeded),
         Ok(charged(answer("all done"), 200, 30)),
         Ok(charged(answer("checked"), 40, 4)),
@@ -2356,7 +2356,9 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
     );
     assert_eq!(resumed.matches(&format!("[{id} completed · ")).count(), 2);
     assert!(
-        resumed.contains(&format!(" s · 230 tokens]\n[{id} completed · ")),
+        resumed.contains(&format!(
+            " s · 230 tokens · cannot continue: your capability calls ran out]\n[{id} completed · "
+        )),
         "{resumed}"
     );
     assert!(
@@ -2550,6 +2552,7 @@ async fn each_ending_is_under_the_answer_once_in_the_foreground_and_after_wait()
                 priced_call(answer(if ending == "failed" { "" } else { "Found." }), 9, 2)
             });
             let mut bound = route(&room.routes, "writer");
+            bound.memory = MemoryPolicy::OneShot;
             bound.limits.max_steps = if ending == "out of steps" { 1 } else { 8 };
             bound.limits.max_capability_calls = 8;
             room.turn(&bound, room.inbound.clone()).await;
@@ -2614,7 +2617,7 @@ async fn each_ending_is_under_the_answer_once_in_the_foreground_and_after_wait()
             match ending {
                 "completed" => assert!(line.ends_with(" tokens]"), "{line}"),
                 "out of tokens" => assert!(
-                    line.ends_with("cannot continue: your token budget ran out]"),
+                    line.ends_with("cannot continue: the request exceeds your whole token budget. Try a smaller task]"),
                     "{line}"
                 ),
                 _ => assert!(
@@ -2627,6 +2630,244 @@ async fn each_ending_is_under_the_answer_once_in_the_foreground_and_after_wait()
             assert!(room.driver.replies()[0].starts_with("Done."));
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_notice_and_wait_use_the_receiving_turn_for_pickup() {
+    for memory in [MemoryPolicy::OneShot, MemoryPolicy::Persistent(window())] {
+        let directory = temporary();
+        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+        let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+        let mut bound = route(&room.routes, "writer");
+        bound.memory = memory;
+        bound.limits.max_steps = 8;
+        bound.limits.max_capability_calls = if memory.window().is_some() { 1 } else { 2 };
+        let mut notices = room.runner.jobs.take_notices();
+        writer
+            .then(|_| script_call(&format!("{SPAWN} &")))
+            .then(|_| answer("Started."))
+            .then(|_| script_call("wait 1"));
+        let settled = room.settled();
+        reviewer.then(move |_| {
+            settled(1);
+            answer("")
+        });
+        if memory.window().is_some() {
+            writer.then(|prompt| {
+                let id = run_id(&prompt.last().unwrap().1);
+                script_call(&format!("dekopon agent message {id} 'Finish.'"))
+            });
+            reviewer.then(|_| answer("Finished."));
+        }
+        writer.then(|_| answer("Done."));
+        room.turn(&bound, room.inbound.clone()).await;
+        let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        room.turn(&bound, notice).await;
+        room.runner.thread_owner.drain().await;
+        let wait = writer.last(3);
+        let id = run_id(&wait);
+        let notice = writer.last(2);
+        let mut requests = vec![("POST", "/v1/subagents/local-qwen")];
+        let path = format!("{MESSAGE_PATH}/{id}");
+        let advice = if memory.window().is_some() {
+            requests.push(("POST", &path));
+            assert!(
+                writer.last(4).starts_with("Finished."),
+                "{}",
+                writer.last(4)
+            );
+            format!(r#"dekopon agent message {id} "..." goes on from here]"#)
+        } else {
+            "cannot continue: the turn that started this helper ended]".to_owned()
+        };
+        room.serving.finish(&requests).await;
+        for text in [&notice, &wait] {
+            let line = text
+                .lines()
+                .find(|line| line.starts_with(&format!("[{id} failed:")))
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(line.ends_with(&advice), "{line}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_notice_joining_its_starting_turn_uses_that_turns_remaining_calls() {
+    for calls in [1, 2] {
+        let directory = temporary();
+        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+        let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+        let mut bound = route(&room.routes, "writer");
+        bound.memory = MemoryPolicy::OneShot;
+        bound.limits.max_capability_calls = calls;
+        let mut notices = room.runner.jobs.take_notices();
+        let (gate, post) = (room.runner.gate.clone(), room.inbound.clone());
+        writer
+            .then(|_| script_call(&format!("{SPAWN} &")))
+            .then(move |_| {
+                wait_for("the result waits", || gate.has_waiting(&post));
+                script_call("true")
+            })
+            .then(|_| answer("Done."));
+        let parent = Arc::clone(&writer);
+        reviewer.then(move |_| {
+            wait_for("the parent sees the job ID", || parent.asked() > 1);
+            answer("")
+        });
+        tokio::join!(room.turn(&bound, room.inbound.clone()), async {
+            let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                room.runner
+                    .gate
+                    .admit(&bound, notice, Dispositions::new(Vec::new())),
+                Admit::Steered
+            ));
+        });
+        room.runner.thread_owner.drain().await;
+        room.serving
+            .finish(&[("POST", "/v1/subagents/local-qwen")])
+            .await;
+        let text = writer.last(2);
+        let id = run_id(&text);
+        let advice = if calls == 1 {
+            "cannot continue: your capability calls ran out]".to_owned()
+        } else {
+            format!(r#"dekopon agent message {id} "..." goes on from here]"#)
+        };
+        assert!(text.contains(&advice), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn pickup_checks_calls_after_the_whole_script() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+    let mut bound = route(&room.routes, "writer");
+    bound.limits.max_capability_calls = 2;
+    writer
+        .then(|_| script_call(&format!("{SPAWN}; {SPAWN}")))
+        .then(|_| answer("Done."));
+    reviewer.then(|_| answer("")).then(|_| answer("Checked."));
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen"); 2])
+        .await;
+    let output = writer.last(1);
+    let first = output
+        .lines()
+        .find(|line| line.contains(" failed: "))
+        .unwrap();
+    assert!(
+        first.ends_with("cannot continue: your capability calls ran out]"),
+        "{output}"
+    );
+    assert!(!output.contains("goes on from here"), "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_script_timeout_allows_pickup_in_the_next_script_of_the_same_turn() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::metered(
+        directory.path(),
+        &writer,
+        Arc::new(Arc::clone(&reviewer)),
+        None,
+    )
+    .await;
+    let mut bound = route(&room.routes, "writer");
+    bound.memory = MemoryPolicy::OneShot;
+    bound.script_timeout = Duration::from_secs(8);
+    bound.limits.max_capability_calls = 4;
+    bound.limits.max_steps = 8;
+    let live = Arc::clone(&room.calls);
+    let parent = Arc::clone(&writer);
+    let (send, worker) = std::sync::mpsc::sync_channel(1);
+    reviewer
+        .then(move |_| {
+            send.send(Arc::downgrade(&live.histories.only_live_child()))
+                .unwrap();
+            wait_for("the parent sees the timeout", || parent.asked() > 1);
+            answer("Too late.")
+        })
+        .then(|_| answer("Continued."));
+    writer
+        .then(|_| script_call(SPAWN))
+        .then(move |prompt| {
+            let id = run_id(&prompt.last().unwrap().1);
+            let child = worker.recv_timeout(Duration::from_secs(5)).unwrap();
+            wait_for("the timed out worker has published its history", || {
+                child.strong_count() == 0
+            });
+            script_call(&format!("dekopon agent message {id} 'Finish.'"))
+        })
+        .then(|_| answer("Done."));
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.thread_owner.drain().await;
+    let timeout = writer.last(1);
+    let id = run_id(&timeout);
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", &format!("{MESSAGE_PATH}/{id}")),
+        ])
+        .await;
+    assert!(
+        writer.last(2).starts_with("Continued."),
+        "{}",
+        writer.last(2)
+    );
+    assert!(
+        timeout.contains(&format!("[{id} timed out after ")),
+        "{timeout}"
+    );
+    assert!(
+        timeout.ends_with(&format!(
+            r#"dekopon agent message {id} "..." goes on from here]"#
+        )),
+        "{timeout}"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_after_a_paid_request_preserves_its_tokens_and_cost() {
+    let capture = CaptureLayer::new();
+    let _subscriber = tracing_subscriber::registry()
+        .with(capture.clone())
+        .set_default();
+    let directory = temporary();
+    let writer = Arc::new(Steps::default());
+    writer
+        .then(|_| script_call(SPAWN))
+        .then(|_| answer("Done."));
+    let reviewer = ModelScript::results([
+        Ok(priced_call(script_call("true"), 8_000, 1_000)),
+        Err(dekopon_model::error::ProviderFailure::new(503, "slow down").into()),
+    ]);
+    let room = AskingRoom::metered(directory.path(), &writer, Arc::new(reviewer), None).await;
+    let mut bound = route(&room.routes, "writer");
+    bound.limits.max_capability_calls = 8;
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen")])
+        .await;
+    let result = writer.last(1);
+    let line = result.lines().last().unwrap();
+    assert!(
+        line.contains("failed: model request failed: HTTP 503") && line.contains(" · 9k tokens · "),
+        "{result}"
+    );
+    assert_eq!(subagent_field(&capture, "usage.total_tokens"), "9000");
+    assert_eq!(subagent_field(&capture, "usage.cost"), "0.25");
 }
 
 #[tokio::test]
@@ -2693,6 +2934,8 @@ async fn retries_and_cancelled_requests_count_once_and_nested_work_stays_with_it
             };
             match self.0.asked() {
                 0 => {
+                    (budget.admitted)()?;
+                    (budget.report)(AttemptOutcome::Failed(None), timing, Some(Duration::ZERO));
                     (budget.admitted)()?;
                     (budget.report)(
                         AttemptOutcome::Failed(partial(7)),

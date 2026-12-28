@@ -661,6 +661,7 @@ mod tests {
                     unavailable: None,
                 },
                 run: 2,
+                one_shot: None,
                 report: Some(dekopon_process::SubagentReport::Interrupted(
                     "out of steps · reviewer high · 20 s · 10 tokens".into(),
                 )),

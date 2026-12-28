@@ -603,6 +603,7 @@ impl HelperRequest {
 
 #[derive(Default)]
 pub struct ScriptNotes {
+    pub turn: dekopon_process::SubagentTurn,
     pub runs: dekopon_process::SubagentNotes,
     history: String,
     history_limit: usize,
@@ -613,10 +614,17 @@ impl ScriptNotes {
         self.history_limit = limits.max_bytes;
     }
 
-    fn finish_script(&mut self) -> String {
+    pub fn for_job(&self) -> Self {
+        Self {
+            turn: self.turn,
+            ..Self::default()
+        }
+    }
+
+    fn finish_script(&mut self, limit: Option<dekopon_process::SubagentLimit>) -> String {
         let mut suffix = String::new();
         for run in std::mem::take(&mut self.runs).snapshot() {
-            let line = format!("\n{run}");
+            let line = format!("\n{}", run.for_parent(Some(self.turn), limit));
             if self.history.len() + line.len() <= self.history_limit {
                 self.history.push_str(&line);
             }
@@ -1918,7 +1926,24 @@ where
                 let exit = RecordedOutcome::Exit(outcome.exit_code.get());
                 let mut suffix = String::new();
                 if let Some(notes) = notes {
-                    suffix = notes.lock().finish_script();
+                    let limit = if cancellation.is_some_and(|probe| match probe.cancel_source() {
+                        Some(CancelSource::Budget {
+                            limit: crate::BudgetLimit::WallClock,
+                        }) => true,
+                        Some(
+                            CancelSource::User { .. }
+                            | CancelSource::Operator
+                            | CancelSource::Restart,
+                        )
+                        | None => probe.out_of_time().is_some(),
+                    }) {
+                        Some(dekopon_process::SubagentLimit::Time)
+                    } else if runtime.capability_calls_used() >= limits.max_capability_calls {
+                        Some(dekopon_process::SubagentLimit::Calls)
+                    } else {
+                        None
+                    };
+                    suffix = notes.lock().finish_script(limit);
                     if runtime.take_uncertain_call() {
                         suffix.push_str("\n[gateway: a command was cut before its result and may have taken effect]");
                     }

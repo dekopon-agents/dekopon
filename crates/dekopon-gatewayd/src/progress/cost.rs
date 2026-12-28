@@ -11,22 +11,26 @@ pub(super) struct Spent {
 }
 
 impl Spent {
-    fn of(outcome: AttemptOutcome, timing: AttemptTiming) -> (Self, Option<u64>) {
-        let (usage, paid) = match outcome {
-            AttemptOutcome::Succeeded(usage) => (usage, true),
+    fn of(outcome: AttemptOutcome, timing: AttemptTiming) -> Option<(Self, Option<u64>)> {
+        let usage = match outcome {
             // A call refused before it began to answer is not charged, so it leaves no gap.
-            AttemptOutcome::Cancelled(usage) | AttemptOutcome::Failed(usage) => {
-                (usage, usage.is_some() || timing.first_content.is_some())
+            AttemptOutcome::Cancelled(None) | AttemptOutcome::Failed(None)
+                if timing.first_content.is_none() =>
+            {
+                return None;
             }
+            AttemptOutcome::Succeeded(usage)
+            | AttemptOutcome::Cancelled(usage)
+            | AttemptOutcome::Failed(usage) => usage,
         };
         let priced = usage.and_then(|usage| usage.cost);
-        (
+        Some((
             Self {
                 priced,
-                unpriced: paid && priced.is_none(),
+                unpriced: priced.is_none(),
             },
             usage.and_then(tokens),
-        )
+        ))
     }
 
     fn and(self, other: Self) -> Self {
@@ -121,9 +125,11 @@ impl Tally {
 
     pub(crate) fn call(&self, outcome: AttemptOutcome, timing: AttemptTiming) {
         let mut sums = self.0.lock();
-        let (spent, tokens) = Spent::of(outcome, timing);
-        sums.own = sums.own.and(spent);
         sums.pending = false;
+        let Some((spent, tokens)) = Spent::of(outcome, timing) else {
+            return;
+        };
+        sums.own = sums.own.and(spent);
         sums.reported = match sums.reported {
             Reported::NoCalls => tokens,
             Reported::Total(n) => tokens.and_then(|m| n.checked_add(m)),
