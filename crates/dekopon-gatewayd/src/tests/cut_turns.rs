@@ -982,7 +982,7 @@ async fn cut_queued_picture(how: End, grant: Grant) -> World {
     world.say(&said(DIRECT, None, ASKER, "draw the bars"));
     world.asleep(3).await;
     assert!(
-        world.shown().contains("chat-asset:1 queued"),
+        world.shown().contains("chat-asset:1 will be attached"),
         "{}",
         world.shown()
     );
@@ -997,18 +997,18 @@ async fn a_resumed_reply_explains_the_empty_queue_and_does_not_start_an_upload()
         for (grant, promise) in [
             (
                 Grant::PicturesWithPost,
-                "pending the next `chat slack message post` or final answer",
+                "will be attached to your next `chat slack message post` or final answer (1 of 10); not sent yet",
             ),
             (
                 Grant::PicturesOnly,
-                "it is delivered after your final answer",
+                "will be attached to your final answer (1 of 10); not sent yet",
             ),
         ] {
             let world = cut_queued_picture(how, grant).await;
             let before = world.shown();
             let receipt = before
                 .lines()
-                .find(|line| line.contains("chat-asset:1 queued"))
+                .find(|line| line.contains("chat-asset:1 will be attached"))
                 .unwrap();
             assert!(receipt.contains(promise), "{receipt}");
             let second = world.start().await;
