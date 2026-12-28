@@ -23,6 +23,7 @@ pub(crate) struct Sent {
     pub(super) messages: Vec<String>,
     pub(super) share: Option<String>,
     pub(crate) files: PostFate,
+    pub(crate) receipt: crate::transport::receipt::Receipt,
 }
 
 impl SlackReplier {

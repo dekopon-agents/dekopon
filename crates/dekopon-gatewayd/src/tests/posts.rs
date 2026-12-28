@@ -842,7 +842,11 @@ async fn whatsapp_keeps_the_accepted_caption_and_marks_only_the_uncertain_file_u
     )
     .await;
     assert!(tool_message(&model, 1).contains("WhatsApp accepted part of the post"));
-    assert_eq!(http.calls().len(), 5);
+    assert_eq!(http.calls().len(), 6);
+    assert_eq!(
+        payload(&http.calls()[4].1)["text"]["body"],
+        "I may not have attached: asset-2.png."
+    );
     inbound.message_id = MessageId::Native("next".into());
     run_session(runner, journal_route(), inbound, driver).await;
     assert!(
@@ -877,21 +881,25 @@ fn tool_output(capture: &dekopon_test_support::CaptureLayer) -> String {
 async fn run_holding(
     listener: tokio::net::TcpListener,
     hold: &str,
+    occurrence: usize,
     session: impl Future<Output = ()>,
     stop: impl Future<Output = ()>,
 ) -> Vec<(String, String)> {
     use tokio::io::AsyncWriteExt as _;
     let mut calls = Vec::new();
     let mut stop = Some(stop);
+    let mut seen = 0;
     let serve = async {
         let mut held = None;
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let (path, _, body) = read_http_request_parts(&mut socket).await.unwrap();
             let response = accepted(&path, &body);
-            let withhold = path == hold;
+            seen += usize::from(path == hold);
             calls.push((path, body));
-            if withhold && let Some(stop) = stop.take() {
+            if seen == occurrence
+                && let Some(stop) = stop.take()
+            {
                 assert!(held.replace(socket).is_none());
                 stop.await;
                 continue;
@@ -951,7 +959,7 @@ async fn stopping_a_whatsapp_upload_leaves_the_file_unsent_and_preserves_earlier
             inbound.clone(),
             driver(WhatsApp, &base),
         );
-        let calls = run_holding(listener, hold, session, async {
+        let calls = run_holding(listener, hold, 1, session, async {
             assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
         })
         .await;
@@ -1077,6 +1085,7 @@ async fn a_discord_post_cancelled_in_cooldown_before_progress_handles_stop_gets_
     let calls = with_clock_guard(run_holding(
         listener,
         &typing,
+        1,
         session,
         cancel_in_cooldown(&capture, &runner, &stop),
     ))
@@ -1152,9 +1161,10 @@ async fn stopping_during_whatsapp_backoff_preserves_possible_or_prior_acceptance
     stop_during_retry(WhatsApp, 2, 429).await;
 }
 
-async fn stop_during_retry(service: PostService, files: usize, status: u16) {
-    let (capture, _guard) = capture_spans();
-    let directory = temporary();
+fn photo_post(
+    service: PostService,
+    files: usize,
+) -> (Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>, String) {
     let mut replies = vec![plain_response(listing(&[service]))];
     let mut script = String::new();
     for id in 1..=files {
@@ -1168,6 +1178,119 @@ async fn stop_during_retry(service: PostService, files: usize, status: u16) {
     }
     replies.push(plain_response(proposal(service, "update")));
     script.push_str(&format!("{} update", command(service)));
+    (replies, script)
+}
+
+#[tokio::test]
+async fn an_interrupted_third_whatsapp_message_leaves_the_first_two_confirmed() {
+    const MESSAGES: &str = "/v23.0/456/messages";
+    for stop in [false, true] {
+        let (capture, _guard) = capture_spans();
+        let directory = temporary();
+        let (mut replies, script) = photo_post(WhatsApp, 3);
+        replies.push(plain_response(listing(&[WhatsApp])));
+        let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+        let mut steps = vec![script_call(&script)];
+        if !stop {
+            steps.push(answer("last"));
+        }
+        steps.push(answer("next"));
+        let model = ModelScript::new(steps);
+        let runner = runner(broker, Arc::clone(&model), 1);
+        let mut inbound = ask(WhatsApp, ConversationKind::DirectMessage);
+        let cancel = crate::transport::CancelRequest::of(&inbound);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut route = journal_route();
+        route.script_timeout = Duration::from_secs(5);
+        let session = run_session(
+            Arc::clone(&runner),
+            route,
+            inbound.clone(),
+            driver(WhatsApp, &base),
+        );
+        let calls = run_holding(listener, MESSAGES, 3, session, async {
+            if stop {
+                assert_eq!(
+                    runner.gate.cancel(&cancel).running,
+                    CancelOutcome::Cancelled
+                );
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(6)).await;
+                tokio::time::resume();
+            }
+        })
+        .await;
+        let output = tool_output(&capture);
+        let expected = if stop {
+            "Stopped while sending. Delivery unclear. Do not retry."
+        } else {
+            "Delivery unclear (deadline). Do not retry this post."
+        };
+        assert!(output.contains(expected), "{output}");
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(path, body)| path == MESSAGES && payload(body)["type"] == "image")
+                .count(),
+            3
+        );
+        let notices: Vec<_> = calls
+            .iter()
+            .filter(|(path, _)| path == MESSAGES)
+            .map(|(_, body)| payload(body))
+            .filter_map(|body| body["text"]["body"].as_str().map(str::to_owned))
+            .filter(|text| text.contains("attached:"))
+            .collect();
+        assert_eq!(
+            notices,
+            ["I may not have attached: asset-3.png."],
+            "stop={stop}"
+        );
+        let audit = capture.events_where(
+            "dekopon_agent::audit",
+            &[("audit.event", "agent.asset.send")],
+        );
+        assert_eq!(audit.len(), 3);
+        for file in &audit[..2] {
+            assert_eq!(file.field("dispatched"), Some("true"));
+            assert_eq!(file.field("error"), None);
+        }
+        assert_eq!(audit[2].field("error"), Some("delivery unconfirmed"));
+        inbound.message_id = MessageId::Native("next".into());
+        let http = spawn_http_mock(accepted);
+        let next = model.requests();
+        run_session(
+            runner,
+            journal_route(),
+            inbound,
+            driver(WhatsApp, &http.base),
+        )
+        .await;
+        let history = model.prompt(next);
+        let warnings: Vec<_> = history
+            .iter()
+            .flat_map(|(_, text)| text.lines())
+            .filter(|line| line.contains("a previous asset send"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{history:?}");
+        assert!(
+            warnings[0].contains("may not have arrived: asset-3.png (chat-asset:3)."),
+            "{history:?}"
+        );
+        assert!(
+            history.iter().any(|(role, text)| role == "assistant"
+                && text.starts_with("update\n[attached chat-asset:1]\n[attached chat-asset:2]")),
+            "{history:?}"
+        );
+    }
+}
+
+async fn stop_during_retry(service: PostService, files: usize, status: u16) {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let (replies, script) = photo_post(service, files);
     let (broker, _) = stub_broker_assets(directory.path(), replies).await;
     let model = ModelScript::new([script_call(&script)]);
     let runner = runner(broker, Arc::clone(&model), 1);
@@ -1236,11 +1359,20 @@ async fn stop_during_retry(service: PostService, files: usize, status: u16) {
             output.contains("Stopped while sending. Delivery unclear. Do not retry."),
             "{output}"
         );
-        assert_eq!(audit[0].field("error"), Some("delivery unconfirmed"));
-        assert!(
-            messages[files..]
-                .iter()
-                .all(|body| body["text"]["body"] == crate::session::STOPPED_REPLY)
-        );
+        if status == 503 {
+            assert_eq!(audit[0].field("error"), Some("delivery unconfirmed"));
+        } else {
+            assert_eq!(audit[0].field("dispatched"), Some("true"));
+            assert_eq!(audit[0].field("error"), None);
+            assert_eq!(audit[1].field("error"), Some("upload failed"));
+        }
+        let mut lines = messages[files..]
+            .iter()
+            .map(|body| body["text"]["body"].as_str().unwrap())
+            .filter(|line| *line != crate::session::STOPPED_REPLY);
+        if files == 2 {
+            assert_eq!(lines.next(), Some("Not attached: asset-2.png"));
+        }
+        assert_eq!(lines.next(), None);
     }
 }

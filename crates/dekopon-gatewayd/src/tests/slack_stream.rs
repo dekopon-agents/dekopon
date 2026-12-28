@@ -688,7 +688,7 @@ async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showi
         );
         assert_eq!(accepted.as_deref(), Some(shown), "{case}");
         assert!(
-            matches!(delivery, crate::progress::Delivery::Stopped { confirmed } if confirmed == shown.len()),
+            matches!(delivery.words, crate::progress::Words::Stopped { confirmed } if confirmed == shown.len()),
             "{case}: {delivery:?}"
         );
     }
@@ -729,8 +729,8 @@ async fn a_reader_stop_at_the_last_write_keeps_only_the_preview_and_sends_no_fil
             })
         );
         assert_eq!(
-            delivery,
-            crate::progress::Delivery::Stopped {
+            delivery.words,
+            crate::progress::Words::Stopped {
                 confirmed: shown.len()
             }
         );
@@ -764,8 +764,8 @@ async fn a_reader_stop_on_the_removal_retry_prevents_replacement_and_upload() {
     assert_eq!(slack.of("chat.stopStream").len(), 2);
     assert!(slack.of("files.getUploadURLExternal").is_empty());
     assert_eq!(
-        delivery,
-        crate::progress::Delivery::Stopped {
+        delivery.words,
+        crate::progress::Words::Stopped {
             confirmed: shown.len()
         }
     );
@@ -810,8 +810,8 @@ async fn a_stopped_preview_is_never_reposted_when_the_edit_is_uncertain_or_refus
         }
         let delivery = finish.await.unwrap();
         assert_eq!(
-            delivery,
-            crate::progress::Delivery::Stopped {
+            delivery.words,
+            crate::progress::Words::Stopped {
                 confirmed: shown.len()
             }
         );
@@ -942,7 +942,7 @@ async fn a_stop_is_refused_once_the_whole_answer_is_on_its_way_into_the_chat() {
         pass(PAUSE).await;
         let delivery = answering.await.expect("the turn ends");
         assert!(
-            !matches!(delivery, crate::progress::Delivery::Stopped { .. }),
+            !matches!(delivery.words, crate::progress::Words::Stopped { .. }),
             "{delivery:?}"
         );
         for message in slack.thread() {
@@ -1199,10 +1199,7 @@ async fn a_streamed_message_slack_will_not_delete_becomes_the_start_of_the_reply
             reply.images = generated_images(1);
         }
         let delivery = turn.end(Terminal::Answered(reply)).await;
-        assert!(
-            matches!(delivery, crate::progress::Delivery::Delivered),
-            "{case:?}"
-        );
+        assert!(delivery.accepted(), "{case:?}");
         settle().await;
         assert_eq!(slack.of("chat.startStream").len(), 1, "{case:?}");
         assert_eq!(
@@ -1241,8 +1238,8 @@ async fn an_edit_of_a_kept_message_that_may_have_landed_is_not_followed_by_a_sec
     let delivery = turn.end(Terminal::Answered(reply)).await;
     assert!(
         matches!(
-            delivery,
-            crate::progress::Delivery::Undelivered {
+            delivery.words,
+            crate::progress::Words::Lost {
                 answer: crate::progress::UndeliveredAnswer {
                     fate: crate::transport::PostFate::Unconfirmed,
                     ..
@@ -1971,7 +1968,7 @@ async fn files_follow_the_streamed_answer_and_a_question_or_a_quiet_ending_remov
     let mut reply = signed(&answer);
     reply.images = generated_images(1);
     let delivery = turn.end(Terminal::Answered(reply)).await;
-    assert!(matches!(delivery, crate::progress::Delivery::Delivered));
+    assert!(delivery.accepted());
     let shares = slack.of("files.completeUploadExternal");
     assert_eq!(shares.len(), 1);
     assert_eq!(shares[0]["channel_id"], CHANNEL);

@@ -8,7 +8,7 @@ use std::{
 use dekopon_agent::{
     BrokerLeg, BrokerLegError, CancelSource, CancelVia, IdSequence, ProgressEvent, ProgressSink,
     ShellRuntime,
-    attachment::{AssetDeliveryDisposition, ChatAssetInputs, PostService, ReplyAttachments},
+    attachment::{ChatAssetInputs, FilesOutcome, PostService, ReplyAttachments},
     meta::{AgentConfigView, MemoryConfigView, MemoryLevelView, SessionConfigView, SkillView},
     prompt::{
         ArrivalSource, CancellationProbe, ConversationTurn, Handoff, History, Limit, Listener,
@@ -69,7 +69,7 @@ use crate::{
     metering::{ChatProviderGovernor, Reports},
     progress::{
         AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ShownSign, StopCause,
-        Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, UnsentFiles, Visibility, WaitingSign,
+        Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, Words,
         stopped_partway,
     },
     routes::{BoundRoute, RoutingTable},
@@ -6359,6 +6359,9 @@ async fn session_turn(
         .await;
 
     participant_worker.finish().await;
+    for line in progress.take_post_notices() {
+        Delivery::send(&**driver, &message.reply, OutboundReply::text(line)).await;
+    }
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
     let opens_room = slack_history::opens_private_room(route, message, &deferred);
     let stop_keys: Vec<_> = (!shared_room)
@@ -7024,16 +7027,13 @@ async fn session_turn(
     }
     let delivery = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
     if cancellation.source() == Some(CancelSource::Restart) && !delivery.accepted() {
-        let shown = match &delivery {
-            Delivery::Undelivered { answer, .. } if answer.fate == PostFate::Unconfirmed => {
+        let shown = match &delivery.words {
+            Words::Lost { answer, .. } if answer.fate == PostFate::Unconfirmed => {
                 running::Shown::Unknown
             }
-            Delivery::Undelivered { .. }
-            | Delivery::Stopped { .. }
-            | Delivery::NotDelivered
-            | Delivery::Delivered
-            | Delivery::MissingAttachments(_)
-            | Delivery::UnconfirmedAttachments => shown_part(&progress),
+            Words::Lost { .. } | Words::Stopped { .. } | Words::Unsaid | Words::Arrived => {
+                shown_part(&progress)
+            }
         };
         return cut(&turn, shown).await;
     }
@@ -7059,22 +7059,19 @@ async fn session_turn(
     }
     settle_refused(runner, driver, endings.joined, refused.as_ref()).await;
     // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
-    let notice = match &delivery {
-        Delivery::Undelivered { answer, .. } => match asked {
+    let notice = match &delivery.words {
+        Words::Lost { answer, .. } => match asked {
             Some(question) => Some(PendingNotice::question(answer, &question, asked_in)),
             None => answered.then(|| PendingNotice::of(answer.notice())),
         },
-        Delivery::Stopped { confirmed } => {
+        Words::Stopped { confirmed } => {
             if answered {
                 let by = cancellation.source().unwrap_or(CancelSource::Operator);
                 remember(runner, &stop_keys, stopped_partway(by, *confirmed));
             }
             None
         }
-        Delivery::Delivered
-        | Delivery::MissingAttachments(_)
-        | Delivery::UnconfirmedAttachments
-        | Delivery::NotDelivered => None,
+        Words::Arrived | Words::Unsaid => None,
     };
     if let Some(notice) = notice {
         runner.pending_notices.lock().insert(key.clone(), notice);
@@ -7129,47 +7126,15 @@ async fn session_turn(
         Ok(outcome) => Some(outcome.answer.as_str()),
         Err(_) => posts.as_deref(),
     };
-    let stopped = matches!(delivery, Delivery::Stopped { .. });
+    let stopped = matches!(delivery.words, Words::Stopped { .. });
     let turn_failure = outcome.as_ref().err().map(SessionError::category);
     let model_away =
         !progress.model_answered() && outcome.as_ref().is_err_and(SessionError::model_unavailable);
     let reply_failure = delivery.failure();
     // The turn's record saves the files this leaves undelivered.
-    attachments.finish(match (&outcome, delivery) {
-        (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
-        (Ok(_), Delivery::MissingAttachments(failed)) => AssetDeliveryDisposition::Partial {
-            failed,
-            unconfirmed: None,
-        },
-        (
-            Ok(_),
-            Delivery::Undelivered {
-                answer,
-                files: UnsentFiles::Only(failed),
-                ..
-            },
-        ) => AssetDeliveryDisposition::Partial {
-            unconfirmed: UnsentFiles::unconfirmed_index(answer.fate, &failed),
-            failed,
-        },
-        (
-            Ok(_),
-            Delivery::UnconfirmedAttachments
-            | Delivery::Undelivered {
-                files: UnsentFiles::All(PostFate::Unconfirmed),
-                ..
-            },
-        ) => AssetDeliveryDisposition::Unconfirmed,
-        (
-            Ok(_),
-            Delivery::Stopped { .. }
-            | Delivery::Undelivered {
-                files: UnsentFiles::All(PostFate::Refused),
-                ..
-            }
-            | Delivery::NotDelivered,
-        ) => AssetDeliveryDisposition::Failed,
-        (Err(_), _) => AssetDeliveryDisposition::Abandoned,
+    attachments.finish(match &outcome {
+        Ok(_) => FilesOutcome::Tried(delivery.files),
+        Err(_) => FilesOutcome::Abandoned,
     });
     let disposition = if news == WatchNews::Waiting {
         DeliveryDisposition::Rejected
@@ -7956,21 +7921,22 @@ pub(crate) async fn deliver_outside_session(
     message: &InboundMessage,
     reply: OutsideReply,
 ) {
-    let result = match reply {
+    let delivery = match reply {
         OutsideReply::Text(text) => {
-            driver
-                .reply(&message.reply, OutboundReply::text(text))
-                .await
+            Delivery::send(&**driver, &message.reply, OutboundReply::text(text)).await
         }
         OutsideReply::Literal(text) => {
             let reply = OutboundReply::text(text);
             match driver.text_posts(&reply) {
-                Some(posts) => posts.post_literal(&message.reply).await,
-                None => driver.reply(&message.reply, reply).await,
+                Some(posts) => Delivery::single(
+                    posts.post_literal(&message.reply).await,
+                    message.reply.service(),
+                ),
+                None => Delivery::send(&**driver, &message.reply, reply).await,
             }
         }
     };
-    let outcome = if Delivery::of(result, message.reply.service()) == Delivery::Delivered {
+    let outcome = if delivery.accepted() {
         MessageOutcome::Answered
     } else {
         MessageOutcome::ReplyFailed
@@ -7979,14 +7945,11 @@ pub(crate) async fn deliver_outside_session(
 }
 
 async fn answer(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str) -> bool {
-    post(driver, &message.reply, text).await == Delivery::Delivered
+    post(driver, &message.reply, text).await.accepted()
 }
 
 async fn post(driver: &Arc<dyn ChatDriver>, reply: &ReplyTarget, text: &str) -> Delivery {
-    let result = driver
-        .reply(reply, OutboundReply::text(bound_outbound(text)))
-        .await;
-    Delivery::of(result, reply.service())
+    Delivery::send(&**driver, reply, OutboundReply::text(bound_outbound(text))).await
 }
 
 async fn post_failure(
@@ -7996,7 +7959,7 @@ async fn post_failure(
 ) -> DeliveryDisposition {
     let text = message.reply.bound_to_one_message(text);
     let posted = post(driver, &message.reply, &text).await;
-    if posted == Delivery::Delivered {
+    if posted.accepted() {
         reply_delivered(MessageOutcome::Failed);
     }
     settled_post(&posted)

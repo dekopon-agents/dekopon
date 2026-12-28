@@ -15,7 +15,7 @@ impl Chat<'_> {
         let text = self.message.reply.bound_to_one_message(text);
         let posted = post(driver, &self.message.reply, &text).await;
         let delivery = settled_post(&posted);
-        if posted != Delivery::Delivered {
+        if !posted.accepted() {
             return Ended {
                 span_failure: posted.failure(),
                 delivery,

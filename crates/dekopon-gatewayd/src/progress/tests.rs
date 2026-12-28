@@ -2590,8 +2590,8 @@ async fn an_uncertain_telegram_final_edit_leaves_the_message_and_never_reposts_t
         );
         assert!(
             matches!(
-                delivery,
-                super::Delivery::Undelivered {
+                delivery.words,
+                super::Words::Lost {
                     confirmed: 0,
                     cause,
                     answer: super::UndeliveredAnswer {
@@ -2622,7 +2622,7 @@ async fn telegram_replies_normally_when_an_edit_is_refused_or_cannot_fit() {
             Terminal::Answered(OutboundReply::text("finished")),
         )
         .await;
-        assert_eq!(delivery, super::Delivery::Delivered);
+        assert!(delivery.accepted());
         assert_eq!(
             writes,
             [
@@ -2639,7 +2639,7 @@ async fn telegram_replies_normally_when_an_edit_is_refused_or_cannot_fit() {
         Terminal::Answered(OutboundReply::text(format!("{long}y"))),
     )
     .await;
-    assert_eq!(delivery, super::Delivery::Delivered);
+    assert!(delivery.accepted());
     assert_eq!(
         writes,
         [Call::Delete, Call::Reply(long), Call::Reply("y".into())]
@@ -2658,7 +2658,7 @@ async fn telegram_treats_an_unchanged_final_edit_as_delivered() {
         Terminal::Answered(OutboundReply::text("finished")),
     )
     .await;
-    assert_eq!(delivery, super::Delivery::Delivered);
+    assert!(delivery.accepted());
     assert_eq!(writes, [Call::Edit("finished".into())]);
 }
 
@@ -2666,7 +2666,7 @@ async fn telegram_treats_an_unchanged_final_edit_as_delivered() {
 async fn an_uncertain_telegram_stop_edit_still_sends_the_stopped_line() {
     let stop = Terminal::Stopped(StopCause::Cancelled(CancelSource::Operator));
     let (delivery, writes) = telegram_turn(TelegramEdit::Disconnect, liveness(false), stop).await;
-    assert_eq!(delivery, super::Delivery::Delivered);
+    assert!(delivery.accepted());
     assert_eq!(
         writes,
         [
@@ -2681,7 +2681,7 @@ async fn an_uncertain_telegram_stop_edit_still_sends_the_stopped_line() {
 async fn a_telegram_stop_edit_past_its_deadline_posts_the_stopped_line_without_deleting() {
     let stop = Terminal::Stopped(StopCause::Cancelled(CancelSource::Operator));
     let (delivery, writes) = failed_edit(telegram_target(), None, stop).await;
-    assert_eq!(delivery, super::Delivery::Delivered);
+    assert!(delivery.accepted());
     assert_eq!(
         writes,
         [
@@ -4060,7 +4060,7 @@ async fn an_image_answer_becomes_its_progress_post_and_threads_the_images_under_
         .terminal(Terminal::Answered(image_answer("done", 1)))
         .await;
 
-    assert_eq!(delivered, crate::progress::Delivery::Delivered);
+    assert!(delivered.accepted());
     let writes = recorder.writes();
     assert!(matches!(writes[0], Call::Post(_)), "{writes:?}");
     assert_eq!(writes[1..], [finalized_text("done"), images_in_thread(1)]);
@@ -4086,7 +4086,7 @@ async fn an_image_answer_moves_below_a_steer_or_past_the_post_limit_as_before() 
             .terminal(Terminal::Answered(image_answer(text, 1)))
             .await;
 
-        assert_eq!(delivered, crate::progress::Delivery::Delivered);
+        assert!(delivered.accepted());
         let below = Call::SlackReply(Sent {
             text: text.to_owned(),
             footer: Some(answer_footer().line().to_owned()),
@@ -4129,7 +4129,7 @@ async fn an_image_answer_whose_edit_is_refused_keeps_its_images_and_a_late_or_lo
                 }),
             ]
         } else {
-            let crate::progress::Delivery::Undelivered { answer, .. } = &delivered else {
+            let crate::progress::Words::Lost { answer, .. } = &delivered.words else {
                 panic!("{case}: {delivered:?}");
             };
             assert_eq!(
@@ -4198,9 +4198,17 @@ async fn a_failed_image_upload_under_a_finalized_answer_reports_the_missing_imag
             .terminal(Terminal::Answered(image_answer("done", 2)))
             .await;
 
+        assert!(delivered.accepted());
         assert_eq!(
-            delivered,
-            crate::progress::Delivery::MissingAttachments(missing)
+            delivered
+                .files
+                .iter()
+                .enumerate()
+                .filter_map(
+                    |(i, file)| (*file == dekopon_agent::attachment::Attempt::Refused).then_some(i)
+                )
+                .collect::<Vec<_>>(),
+            missing
         );
         assert_eq!(
             recorder.writes()[1..],
