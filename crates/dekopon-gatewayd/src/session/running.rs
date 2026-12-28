@@ -4,7 +4,7 @@ use std::{
     io::{self, Write as _},
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{OnceLock, atomic::AtomicBool},
 };
 
 use dekopon_agent::memory::{Call, Item, Kept, TurnLine};
@@ -357,6 +357,7 @@ impl Folder {
             tracking: message.tracking.clone(),
             endings: Mutex::new("session.endings", Endings::default()),
             jobs: Mutex::new("turn.jobs", Vec::new()),
+            opening_room: OnceLock::new(),
             state: Mutex::new("running.file", State::Waiting(None, Vec::new())),
         })
     }
@@ -650,9 +651,16 @@ impl Open {
     }
 }
 
+pub(super) struct OpeningRoom {
+    pub(super) helpers: Arc<crate::children::HelperTurn>,
+    pub(super) histories: crate::children::Histories,
+    pub(super) stem: String,
+}
+
 // The turn's own thread appends each line and nothing syncs it: a crash of the gateway keeps every
 // line, and a power cut may lose the last ones.
 pub(crate) struct TurnFile {
+    pub(super) opening_room: OnceLock<OpeningRoom>,
     folder: Arc<Folder>,
     asked: AtomicBool,
     said: AtomicBool,
@@ -675,6 +683,7 @@ impl Default for TurnFile {
             state: Mutex::new("running.file", State::Ended),
             endings: Mutex::new("session.endings", Endings::default()),
             jobs: Mutex::new("turn.jobs", Vec::new()),
+            opening_room: OnceLock::new(),
         }
     }
 }
@@ -817,6 +826,9 @@ impl TurnFile {
     }
 
     pub(crate) fn follows(&self, key: &str) {
+        if let Some(room) = self.opening_room.get() {
+            room.histories.open_room(&room.helpers, &room.stem);
+        }
         self.write(Line::Follow(key.to_owned()));
     }
 

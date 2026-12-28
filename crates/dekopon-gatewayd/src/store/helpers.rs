@@ -51,10 +51,25 @@ impl DurableStore {
         })
     }
 
+    pub(crate) fn open_helper_room(&self, ids: &[HelperId], room: &str) -> Result<(), StoreFailed> {
+        self.serving(|db| {
+            let tx = db.transaction()?;
+            for id in ids {
+                tx.execute(
+                    "UPDATE helper_histories SET identity = json_set(identity, '$.room', ?2) WHERE id = ?1",
+                    params![id.to_string(), room],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn forget_helpers(&self, memory: &str) -> Result<(), StoreFailed> {
         self.serving(|db| {
             db.execute(
-                "DELETE FROM helper_histories WHERE json_extract(identity, '$.memory') = ?1",
+                "DELETE FROM helper_histories WHERE json_extract(identity, '$.memory') = ?1
+                 OR json_extract(identity, '$.room') = ?1",
                 [memory],
             )?;
             Ok(())

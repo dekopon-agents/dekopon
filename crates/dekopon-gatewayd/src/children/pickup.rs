@@ -117,6 +117,7 @@ struct Identity {
     waiting: Vec<HelperId>,
     owner: JobOwner,
     memory: Arc<str>,
+    room: Option<Arc<str>>,
     agent: AgentId,
     parent: Option<HelperId>,
     grant: GrantDigest,
@@ -131,7 +132,11 @@ enum AtRestart {
 
 impl Identity {
     fn bytes(&self) -> usize {
-        self.owner.bytes() + self.agent.as_str().len() + self.memory.len() + self.spawn.bytes()
+        self.owner.bytes()
+            + self.agent.as_str().len()
+            + self.memory.len()
+            + self.room.as_deref().map_or(0, str::len)
+            + self.spawn.bytes()
     }
 }
 
@@ -186,6 +191,7 @@ type Records = HashMap<HelperId, Record>;
 #[derive(Default)]
 pub(crate) struct HelperTurn {
     pub(crate) memory: Arc<str>,
+    room: OnceLock<Arc<str>>,
     records: OnceLock<Arc<Mutex<Records>>>,
     file: Weak<crate::session::TurnFile>,
 }
@@ -194,6 +200,7 @@ impl HelperTurn {
     pub(crate) fn new(memory: &str, file: &Arc<crate::session::TurnFile>) -> Self {
         Self {
             memory: Arc::from(memory),
+            room: OnceLock::new(),
             records: OnceLock::new(),
             file: Arc::downgrade(file),
         }
@@ -458,6 +465,40 @@ impl Histories {
         format!("{id} {state}. Continue with dekopon agent message {id} \"...\".")
     }
 
+    pub(crate) fn open_room(&self, turn: &HelperTurn, room: &str) {
+        let mut records = self.records.lock();
+        if turn.room.set(Arc::from(room)).is_err() {
+            return;
+        }
+        // Each turn allocates its own stem, even when several turns share a journal.
+        let ids: Vec<_> = records
+            .iter()
+            .filter_map(|(id, record)| {
+                (Arc::ptr_eq(&record.identity.memory, &turn.memory)
+                    && record.identity.room.is_none())
+                .then_some(*id)
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(store) = &self.store
+            && let Err(StoreFailed) = store.open_helper_room(&ids, room)
+        {
+            return;
+        }
+        for id in ids {
+            let Some(record) = records.get_mut(&id) else {
+                continue;
+            };
+            record.identity.room = turn.room.get().cloned();
+            let bytes = record.charge.bytes + room.len();
+            if !self.keep(&mut records, id, bytes) {
+                records.remove(&id);
+            }
+        }
+    }
+
     pub(crate) fn forget(&self, memory: &str) {
         let mut records = self.records.lock();
         if let Some(store) = &self.store
@@ -465,7 +506,10 @@ impl Histories {
         {
             return;
         }
-        records.retain(|_, record| record.identity.memory.as_ref() != memory);
+        records.retain(|_, record| {
+            record.identity.memory.as_ref() != memory
+                && record.identity.room.as_deref() != Some(memory)
+        });
     }
 
     fn expire(&self, records: &mut Records) {
@@ -563,6 +607,8 @@ impl Histories {
         if parent.tree.is_cancelled() || child.remaining(Instant::now()).is_none() {
             return Err(ChildRefusal::Cancelled);
         }
+        let mut memory = Arc::clone(&parent.origin.turn.memory);
+        let mut room = parent.origin.turn.room.get().cloned();
         let (spawn, charge, opening) = match assignment {
             Assignment::Start(task, body) => {
                 if records.contains_key(&id) {
@@ -589,7 +635,8 @@ impl Histories {
                 let bytes = spawn.bytes()
                     + owner.bytes()
                     + claim.agent.as_str().len()
-                    + parent.origin.turn.memory.len();
+                    + memory.len()
+                    + room.as_deref().map_or(0, str::len);
                 let charge = self.reserve(&mut records, bytes).map_err(failed)?;
                 (spawn, charge, Opening::Start(task))
             }
@@ -606,6 +653,12 @@ impl Histories {
                     return Err(ChildRefusal::AccessChanged);
                 }
                 let record = records.remove(&id).ok_or(ChildRefusal::Unavailable)?;
+                if record.identity.room.is_some() {
+                    memory = record.identity.memory;
+                    room = record.identity.room;
+                } else if record.identity.memory != memory {
+                    room = Some(record.identity.memory);
+                }
                 let saved = match record.phase {
                     Phase::Ended(saved) => saved,
                     Phase::Live { .. } => return Err(ChildRefusal::Finishing),
@@ -640,7 +693,8 @@ impl Histories {
                     state: AtRestart::Running,
                     waiting: Vec::new(),
                     owner,
-                    memory: Arc::clone(&parent.origin.turn.memory),
+                    memory,
+                    room,
                     grant,
                     agent: claim.agent.clone(),
                     parent: parent.origin.parent,
@@ -683,24 +737,29 @@ impl Histories {
                     &[],
                 ),
             }
-            match parent.origin.caller {
-                Caller::Turn => parent.origin.turn.helper(id),
-                Caller::Job(job) => {
-                    if let Some(file) = launch.jobs.file_for(job) {
-                        file.helper(id, child.note.lock().clone());
-                    }
+            self.record_wait(parent, child, launch.jobs);
+        }
+        Ok(attempt)
+    }
+
+    fn record_wait(&self, parent: &ParentCall, child: &Subagent, jobs: &Jobs) {
+        let id = child.id;
+        match parent.origin.caller {
+            Caller::Turn => parent.origin.turn.helper(id),
+            Caller::Job(job) => {
+                if let Some(file) = jobs.file_for(job) {
+                    file.helper(id, child.note.lock().clone());
                 }
-                Caller::Subagent(_) => {
-                    if let Some(parent) = parent.origin.parent
-                        && let Some(store) = &self.store
-                        && let Err(StoreFailed) = store.waiting_for_helper(parent, id)
-                    {
-                        child.stop();
-                    }
+            }
+            Caller::Subagent(_) => {
+                if let Some(parent) = parent.origin.parent
+                    && let Some(store) = &self.store
+                    && let Err(StoreFailed) = store.waiting_for_helper(parent, id)
+                {
+                    child.stop();
                 }
             }
         }
-        Ok(attempt)
     }
 }
 

@@ -484,9 +484,16 @@ async fn a_cut_request_in_a_shared_chat_goes_on_in_the_same_history() {
             );
             world.asleep_in(&request).await;
             first.end().await;
+            world.append(&[json!({"helper": 7})]);
             let second = world.start().await;
             world.answers(3).await;
             assert_eq!(world.posted()[1..], [GOES_ON, "answer 4"]);
+            let shown = world.shown();
+            assert_eq!(
+                shown.matches("s7 has no saved history").count(),
+                1,
+                "{shown}"
+            );
             world
                 .next_speaker_reads(channel, &root, "file the notes")
                 .await;

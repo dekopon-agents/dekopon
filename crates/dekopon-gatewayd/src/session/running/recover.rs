@@ -229,9 +229,9 @@ impl Cut {
                 "[gateway: dekopon restarted at {} and cut this script. Any of its commands may have taken effect. Helpers it waited for in the foreground stopped with it.]",
                 humantime::format_rfc3339_seconds(now)
             );
-            for id in &self.helpers {
+            for id in self.helpers.drain(..) {
                 text.push('\n');
-                text.push_str(&histories.restart_note(*id));
+                text.push_str(&histories.restart_note(id));
             }
             original.push(Item::Exchange(Exchange {
                 call: Call {
@@ -245,10 +245,6 @@ impl Cut {
                     receipt: None,
                 },
             }));
-        } else if self.script_cut && !self.helpers.is_empty() {
-            for id in &self.helpers {
-                original.push(Item::Steer(Kept::new(&histories.restart_note(*id), cap)));
-            }
         }
         let read = original
             .iter()
@@ -288,7 +284,8 @@ impl Cut {
         &self,
         mut captured: CapturedTurn,
         room: Option<Vec<Option<(String, String)>>>,
-        (history, now): (&History, SystemTime),
+        history: &History,
+        start: &Start<'_>,
     ) -> CapturedTurn {
         let cap = history.cap;
         let in_room = room.is_some();
@@ -312,9 +309,17 @@ impl Cut {
                 }
                 .filter(|shown| !shown.is_empty());
                 let mut captured = stopped_record(captured, shown, cap);
+                if self.script_cut {
+                    for id in &self.helpers {
+                        captured.original.push(Item::Steer(Kept::new(
+                            &start.histories.restart_note(*id),
+                            cap,
+                        )));
+                    }
+                }
                 captured
                     .original
-                    .push(Item::Steer(Kept::new(&self.note(now), cap)));
+                    .push(Item::Steer(Kept::new(&self.note(start.now), cap)));
                 captured
             }
         }
@@ -569,7 +574,7 @@ impl Start<'_> {
         };
         let captured = cut.captured(&history, self.now, self.histories);
         let in_room = history.shared.as_ref().map(|shared| shared.opening.clone());
-        let record = cut.ended(captured.clone(), in_room, (&history, self.now));
+        let record = cut.ended(captured.clone(), in_room, &history, self);
         if self
             .route(cut)
             .is_some_and(|route| route.memory.window().is_none())
@@ -633,7 +638,7 @@ impl Start<'_> {
                 .take(history.preceding)
                 .chain([Some((opens.message.message_id.clone(), opens.text.clone()))])
                 .collect();
-            let record = cut.ended(captured, Some(opening), (&history, self.now));
+            let record = cut.ended(captured, Some(opening), &history, self);
             self.append(
                 journal,
                 cut,
