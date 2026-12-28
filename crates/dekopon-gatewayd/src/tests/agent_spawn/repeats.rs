@@ -12,13 +12,13 @@ const PR: &str = "wake pr acme/widget#42 review --asked";
 const REQUEST: &str = "Remind me daily to review and follow acme/widget#42.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Chat {
+pub(super) enum Chat {
     Direct,
     Mapped,
     Queued,
 }
 
-async fn slack_routes(root: &Path, chat: Chat) -> Arc<RoutingTable> {
+pub(super) async fn slack_routes(root: &Path, chat: Chat) -> Arc<RoutingTable> {
     let mut doc = document(root);
     let mut model = doc["models"][0].clone();
     model["name"] = json!("second-model");
@@ -44,7 +44,7 @@ async fn slack_routes(root: &Path, chat: Chat) -> Arc<RoutingTable> {
     Arc::new(RoutingTable::bind(&resolved(root, &doc).await, &catalog).unwrap())
 }
 
-fn post(chat: Chat, user: usize, id: &str, text: &str) -> InboundMessage {
+pub(super) fn post(chat: Chat, user: usize, id: &str, text: &str) -> InboundMessage {
     let mut post = speaker(user, text);
     post.transport = "dev".into();
     post.message_id = MessageId::Native(id.into());
