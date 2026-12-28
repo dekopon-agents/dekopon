@@ -35,12 +35,13 @@ env:
 
 jobs:
   wasmtime_optimization:
-    name: Wasmtime optimization (${{ matrix.os }})
+    name: Wasmtime optimization (${{ matrix.os }}, ${{ matrix.subset }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
+        subset: ${{ fromJSON(github.event_name == 'pull_request' && '["host","broker","daemon"]' || '["all"]') }}
         os: ${{ fromJSON(inputs.runners || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
     steps:
       - name: Check out source
@@ -66,7 +67,17 @@ jobs:
       - name: Fetch released provider fixtures and build the gateway's two
         run: ci/fetch-external-provider-components.sh examples/providers
       - name: Test optimized broker and component host
-        run: cargo --config .cargo/wasmtime-optimization.toml test --locked -p dekopon-broker-host -p dekopon-broker -p dekopon-brokerd --all-features
+        env:
+          SUBSET: ${{ matrix.subset }}
+        run: |
+          case "$SUBSET" in
+            host) set -- -p dekopon-broker-host ;;
+            broker) set -- -p dekopon-broker ;;
+            daemon) set -- -p dekopon-brokerd ;;
+            all) set -- -p dekopon-broker-host -p dekopon-broker -p dekopon-brokerd ;;
+            *) exit 1 ;;
+          esac
+          cargo --config .cargo/wasmtime-optimization.toml test --locked "$@" --all-features
       - name: Build optimized release CLIs
         if: github.event_name != 'pull_request'
         run: cargo --config .cargo/wasmtime-optimization.toml build --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console
