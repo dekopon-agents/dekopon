@@ -325,7 +325,7 @@ impl DiscordDriver {
         if let Some(before) = before {
             request = request.query(&[("before", before)]);
         }
-        let response = self.send_rest(&route, request).await?;
+        let response = self.send_rest(&route, request, None).await?;
         let status = response.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             self.rate_limit(&route, response).await?;

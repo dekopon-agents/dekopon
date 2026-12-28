@@ -35,8 +35,9 @@ use crate::{
     },
     session::{PickUp, SessionCancellation, TurnFile},
     transport::{
-        ChatDriver, LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageRef, NativeStatus,
-        OutboundReply, PostFate, ReplyTarget, Status, StreamedText, TextStream, TransportError,
+        ChatDriver, LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageDispatch, MessageRef,
+        NativeStatus, OutboundReply, PostFate, ReplyTarget, Status, StreamedText, TextStream,
+        TransportError,
         deadline::within,
         slack::{
             Sent, SlackReplier, StreamFailure,
@@ -668,15 +669,23 @@ impl ProgressPolicy {
             let reply = OutboundReply::with_images(text.to_owned(), images);
             if service != PostService::Slack {
                 let outcome = runtime.block_on(async {
+                    let mut dispatch = MessageDispatch::Preparing;
                     tokio::select! {
                         biased;
-                        () = stop.cancelled() => Err(PostError::Interrupted),
-                        () = tree.cancelled() => Err(PostError::Interrupted),
-                        result = within(tree.remaining(), driver.reply(&target, reply)) => match result {
+                        () = stop.cancelled() => {}
+                        () = tree.cancelled() => {}
+                        result = within(
+                            tree.remaining(),
+                            driver.reply_with_dispatch(&target, reply, &mut dispatch),
+                        ) => return match result {
                             Ok(result) => result.map_err(|error| post_failure(error, &target)),
                             Err(_elapsed) => Err(PostError::Unconfirmed { cause: "deadline".to_owned() }),
                         },
                     }
+                    Err(match dispatch {
+                        MessageDispatch::Preparing => PostError::Stopped,
+                        MessageDispatch::Started => PostError::Interrupted,
+                    })
                 });
                 coordination.record_post(text, files, &outcome);
                 return PostReport {

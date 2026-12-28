@@ -25,9 +25,9 @@ use crate::{
     transport::{
         AckToken, Arrival, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, InputRefusal, LinkPreviews, LivenessTarget,
-        MessageId, MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry,
-        ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit,
-        TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
+        MessageDispatch, MessageId, MessageRef, OutboundReply, ProgressLimits, ProgressMessage,
+        RateLimitRetry, ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream,
+        TextUnit, TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
         bound_inbound, credential_client, floor_boundary, jitter_below,
         limits::discord::{
             ATTACHMENTS_PER_REPLY, MAX_ATTACHMENTS, MAX_DESCRIPTION, MAX_MESSAGE_CHARS,
@@ -1643,6 +1643,14 @@ struct Cooldowns {
     routes: HashMap<Route, Instant>,
 }
 
+#[cfg(test)]
+impl DiscordTransport {
+    pub(crate) fn cool_posts(&self, channel: &str, wait: Duration) {
+        let mut cooldowns = self.driver.rest_cooldowns.lock();
+        cooldowns.begin(&Route::new(Call::Post, channel), LimitScope::Route, wait);
+    }
+}
+
 impl Cooldowns {
     fn begin(&mut self, route: &Route, scope: LimitScope, wait: Duration) {
         let now = Instant::now();
@@ -1694,6 +1702,16 @@ impl ChatDriver for DiscordDriver {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
+        self.reply_with_dispatch(target, reply, &mut MessageDispatch::Preparing)
+            .await
+    }
+
+    async fn reply_with_dispatch(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        dispatch: &mut MessageDispatch,
+    ) -> Result<(), TransportError> {
         super::hydration::validate_file_types(&reply.images)?;
         let posts = answer_posts(&reply);
         let mut images = super::hydration::ImageQueue::new(reply.images);
@@ -1718,10 +1736,15 @@ impl ChatDriver for DiscordDriver {
                 });
             }
             let result = if images.is_empty() {
-                self.create_message(channel_id, &body).await
+                self.create_message(channel_id, &body, dispatch).await
             } else {
-                self.create_message_with_images(channel_id, &body, std::mem::take(&mut images))
-                    .await
+                self.create_message_with_images(
+                    channel_id,
+                    &body,
+                    std::mem::take(&mut images),
+                    dispatch,
+                )
+                .await
             };
             match (result, arrived) {
                 (Ok(()), _) => arrived = Some(confirms),
@@ -2243,7 +2266,12 @@ impl DiscordDriver {
             })
     }
 
-    async fn create_message(&self, channel_id: &str, body: &Value) -> Result<(), TransportError> {
+    async fn create_message(
+        &self,
+        channel_id: &str,
+        body: &Value,
+        dispatch: &mut MessageDispatch,
+    ) -> Result<(), TransportError> {
         let url = format!(
             "{}/api/v{API_VERSION}/channels/{channel_id}/messages",
             self.endpoint
@@ -2252,7 +2280,7 @@ impl DiscordDriver {
         let encoded = encode(body)?;
         let mut retry = RateLimitRetry::Once;
         loop {
-            let response = self.post_message(&route, &url, &encoded).await?;
+            let response = self.post_message(&route, &url, &encoded, dispatch).await?;
             let Some(response) = self.post_result(&route, response, &mut retry).await? else {
                 continue;
             };
@@ -2272,6 +2300,7 @@ impl DiscordDriver {
         channel_id: &str,
         body: &Value,
         mut images: super::hydration::ImageQueue,
+        dispatch: &mut MessageDispatch,
     ) -> Result<(), TransportError> {
         let url = format!(
             "{}/api/v{API_VERSION}/channels/{channel_id}/messages",
@@ -2322,6 +2351,7 @@ impl DiscordDriver {
                         .post(&url)
                         .header("authorization", format!("Bot {}", self.token.expose()))
                         .multipart(form),
+                    Some(dispatch),
                 )
                 .await?;
             let Some(response) = self.post_result(&route, response, &mut retry).await? else {
@@ -2374,6 +2404,7 @@ impl DiscordDriver {
         route: &Route,
         url: &str,
         encoded: &[u8],
+        dispatch: &mut MessageDispatch,
     ) -> Result<reqwest::Response, TransportError> {
         self.send_rest(
             route,
@@ -2382,6 +2413,7 @@ impl DiscordDriver {
                 .header("authorization", format!("Bot {}", self.token.expose()))
                 .header("content-type", "application/json")
                 .body(encoded.to_vec()),
+            Some(dispatch),
         )
         .await
     }
@@ -2390,6 +2422,7 @@ impl DiscordDriver {
         &self,
         route: &Route,
         request: reqwest::RequestBuilder,
+        dispatch: Option<&mut MessageDispatch>,
     ) -> Result<reqwest::Response, TransportError> {
         for _ in 0..MAX_REST_COOLDOWN_WAITS {
             let Some(wait) = self.rest_cooldown(route) else {
@@ -2398,12 +2431,18 @@ impl DiscordDriver {
             if wait > MAX_RATE_LIMIT_WAIT {
                 break;
             }
+            #[cfg(test)]
+            tracing::info!(event = "rate_limit_wait");
             tokio::time::sleep(wait).await;
         }
         if self.rest_cooldown(route).is_some() {
             return Err(TransportError::RestCooldown);
         }
-        request.send().await.map_err(super::request_failed)
+        match dispatch {
+            Some(dispatch) => dispatch.send(request).await,
+            None => request.send().await,
+        }
+        .map_err(super::request_failed)
     }
 
     async fn rate_limit(
@@ -3823,7 +3862,9 @@ mod unit_tests {
             (429, json!({"retry_after":1, "global":true}).to_string()),
         ]);
         let driver = driver(&endpoint);
-        let post = driver.create_message("100", &json!({})).await;
+        let post = driver
+            .create_message("100", &json!({}), &mut super::MessageDispatch::Preparing)
+            .await;
         assert!(matches!(
             post,
             Err(TransportError::ReplyRefused {
@@ -3839,7 +3880,10 @@ mod unit_tests {
         let refresh = driver.refresh_asset_url("300", "200", "400").await;
         assert!(matches!(refresh, Err(TransportError::Service { code }) if code == "http-429"));
         assert_eq!(driver.rest_cooldowns.lock().global, Some(until));
-        let other = driver.create_message("300", &json!({})).await.unwrap_err();
+        let other = driver
+            .create_message("300", &json!({}), &mut super::MessageDispatch::Preparing)
+            .await
+            .unwrap_err();
         assert!(matches!(other, TransportError::RestCooldown));
         assert_eq!(other.category(), "rest-cooldown");
         let edit = driver
@@ -3911,7 +3955,12 @@ mod unit_tests {
             let progress = driver.progress().unwrap();
             assert!(lookup(Call::FetchChannel, "channels/100").await.is_err());
             assert!(lookup(Call::FetchRoles, "guilds/100/roles").await.is_err());
-            assert!(driver.create_message("100", &json!({})).await.is_err());
+            assert!(
+                driver
+                    .create_message("100", &json!({}), &mut super::MessageDispatch::Preparing)
+                    .await
+                    .is_err()
+            );
             [
                 driver.set(&target, true).await,
                 driver.set(&target, false).await,
