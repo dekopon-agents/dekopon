@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use dekopon_broker::LoginFailure;
 use dekopon_concurrency::offload;
 use tokio::{task::JoinSet, time::MissedTickBehavior};
 use tracing::instrument::WithSubscriber as _;
@@ -16,6 +17,11 @@ use crate::{
 };
 
 const TICK: Duration = Duration::from_secs(5 * 60);
+
+enum Retry {
+    Seed,
+    WhenDue,
+}
 
 pub(crate) async fn serve<F, C>(
     server: F,
@@ -42,7 +48,7 @@ where
     tokio::pin!(server);
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut retry = BTreeMap::<PathBuf, u64>::new();
+    let mut retry = BTreeMap::<PathBuf, (u64, Retry)>::new();
     let mut unreadable = BTreeSet::<PathBuf>::new();
     let mut attempts = JoinSet::<Result<(), SourceError>>::new();
     let mut generation: Option<secrets::ScheduledCatalog> = None;
@@ -65,18 +71,19 @@ where
         retry.retain(|record, _| entries.iter().any(|(_, path, _)| path == record));
         unreadable.retain(|record| entries.iter().any(|(_, path, _)| path == record));
         for (drn, path, has_seed) in entries {
-            let seed_on_boot = new_generation && has_seed;
             let now = now_seconds();
-            if retry.get(&path).is_some_and(|until| now < *until) {
-                continue;
-            }
+            let check_seed = match retry.get(&path) {
+                Some((until, _)) if now < *until => continue,
+                Some((_, Retry::Seed)) => has_seed,
+                Some((_, Retry::WhenDue)) | None => new_generation && has_seed,
+            };
             let uid = crate::socket::current_uid();
             let record = path.clone();
             let inspected = offload(move || oauth2::due_at(&record, uid)).await;
             let due = match inspected {
                 Ok(Ok(due)) => {
                     unreadable.remove(&path);
-                    due.is_some_and(|due| due <= now) || seed_on_boot
+                    due.is_some_and(|due| due <= now) || check_seed
                 }
                 Ok(Err(error)) => {
                     if unreadable.insert(path.clone()) && !new_generation {
@@ -134,7 +141,12 @@ where
                                 error: &error,
                                 credential = %drn
                             );
-                            retry.insert(path, now.saturating_add(oauth2::retry_seconds()));
+                            let next = if check_seed && error.failure() == LoginFailure::Unanswered {
+                                Retry::Seed
+                            } else {
+                                Retry::WhenDue
+                            };
+                            retry.insert(path, (now.saturating_add(oauth2::retry_seconds()), next));
                         }
                     }
                 }

@@ -3724,7 +3724,7 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
 }
 
 impl SourceError {
-    const fn failure(&self) -> LoginFailure {
+    pub(crate) const fn failure(&self) -> LoginFailure {
         match self {
             Self::Timeout | Self::Transport => LoginFailure::Unanswered,
             Self::Rejected => LoginFailure::Refused,
