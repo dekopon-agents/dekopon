@@ -467,7 +467,7 @@ impl ChatModel for ChatProviderGovernor {
                     }) = &self.reports
                     {
                         news.admit()
-                            .map_err(|StoreFailed| InferenceError::Cancelled)?;
+                            .map_err(|StoreFailed| InferenceError::Unsaved(Unsaved))?;
                     }
                     Ok(())
                 },

@@ -663,7 +663,13 @@ async fn acquire_store(
     for (_, row) in rows.wakes {
         restored.reserved = restored.reserved.max(Some(row.id));
         let kept = match answering(&row.anchor) {
-            Some(route) if route.agent == row.anchor.agent => route.stores_memory().then_some(row),
+            Some(route) if route.agent == row.anchor.agent => match &row.kind {
+                store::WakeRowKind::Subscription(_) => Some(row),
+                store::WakeRowKind::Once
+                | store::WakeRowKind::Watch(_)
+                | store::WakeRowKind::Repeat(_)
+                | store::WakeRowKind::Digest(_) => route.stores_memory().then_some(row),
+            },
             Some(_) => row.under_another_agent(),
             None => {
                 dekopon_core::warn_event!(

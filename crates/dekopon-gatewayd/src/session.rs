@@ -1037,8 +1037,10 @@ impl Running {
     ) -> Option<Self> {
         let lead = plan.starts()?.clone();
         let company = match plan.lands {
-            Lands::OwnTurn(_) if message.message_id.subscription_turn().is_some() => Company::Posts,
-            Lands::OwnTurn(_) => Company::Alone,
+            Lands::OwnTurn(_) => match message.message_id.subscription_turn() {
+                Some((_, turn)) => Company::Watch(turn.clone()),
+                None => Company::Alone,
+            },
             Lands::Interrupt(_) | Lands::NextStep(_) | Lands::NextTurn(_) => match plan.voice {
                 Voice::Result => Company::Results,
                 Voice::Said(_) | Voice::Fact | Voice::Mail => Company::Open,
@@ -1070,19 +1072,18 @@ impl Running {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
 enum Company {
     Open,
-    Posts,
+    Watch(crate::wake::WakeTurn),
     Results,
     Alone,
 }
 
 impl Company {
-    fn accepts(self, plan: &Plan) -> bool {
+    fn accepts(&self, plan: &Plan) -> bool {
         match self {
             Self::Open => true,
-            Self::Posts => plan.post(),
+            Self::Watch(turn) => turn.admitted() && plan.post(),
             Self::Results => plan.voice == Voice::Result,
             Self::Alone => false,
         }
@@ -5699,11 +5700,10 @@ async fn session_turn(
         .resumed()
         .map(running::Resumed::carried)
         .unwrap_or_default();
-    let news = runner
+    let admission = runner
         .wakes
         .as_ref()
         .and_then(|store| crate::wake::store::NewsAdmission::for_message(store, message));
-    let admission = news.clone();
     let run = move || {
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = blocking_span.enter();
@@ -6137,6 +6137,11 @@ async fn session_turn(
         .into_iter()
         .chain((shared_room || opens_room).then_some(room_key))
         .collect();
+    let news = match message.message_id.subscription_turn() {
+        Some((_, turn)) if turn.admitted() => WatchNews::Admitted,
+        Some(_) => WatchNews::Waiting,
+        None => WatchNews::None,
+    };
     let never_reached_a_model = match &result {
         Ok(turn) => turn.request.is_some(),
         Err(failure) => failure.never_ran(),
@@ -6177,7 +6182,7 @@ async fn session_turn(
                             participant: participant.as_ref(),
                             posts: steers.posts(),
                             deferred,
-                            delivery: stop_delivery(runner, &turn, by, &progress),
+                            delivery: stop_delivery(runner, &turn, by, &progress, news),
                         },
                     )
                     .await;
@@ -6191,7 +6196,8 @@ async fn session_turn(
                 error: &failure,
                 failure = failure.category()
             );
-            let offer_again = failure.never_ran() && message.message_id.is_reoffered();
+            let offer_again = news == WatchNews::Waiting
+                || (failure.never_ran() && message.message_id.is_reoffered());
             let terminal = if offer_again {
                 Terminal::Silent
             } else if room_follow {
@@ -6418,7 +6424,7 @@ async fn session_turn(
     let resumed_with_input =
         message.message_id.resumed().is_some() && !steers.raw_texts.lock().is_empty();
     if let Some(by) = stopped_by {
-        let delivery = stop_delivery(runner, &turn, by, &progress);
+        let delivery = stop_delivery(runner, &turn, by, &progress, news);
         if delivery != DeliveryDisposition::Unread || resumed_with_input {
             commit_turn(&mut deferred, captured, stop_reply.as_deref());
         }
@@ -6465,14 +6471,13 @@ async fn session_turn(
 
     let endings = std::mem::take(&mut *turn.endings.lock());
     let repeated_failure = refused.is_none() && endings.repeats_failure();
-    let admitted_news = news.as_ref().is_some_and(|news| news.admitted());
     let postponed = match (receipts.deliveries.first(), &refused) {
-        _ if admitted_news => None,
+        _ if news == WatchNews::Admitted => None,
         (Some(ticket), Some(refused)) => {
             let reoffer = runner
                 .wakes
                 .as_ref()
-                .filter(|_| news.is_some())
+                .filter(|_| news == WatchNews::Waiting)
                 .map(|store| store.reoffer_after());
             postponed(ticket, refused, reoffer).await
         }
@@ -6907,9 +6912,9 @@ async fn session_turn(
         ) => AssetDeliveryDisposition::Failed,
         (Err(_), _) => AssetDeliveryDisposition::Abandoned,
     });
-    let disposition = if news.is_some() && !admitted_news {
+    let disposition = if news == WatchNews::Waiting {
         DeliveryDisposition::Rejected
-    } else if unread && (delivered || repeated_failure) {
+    } else if unread && (delivered || repeated_failure || news == WatchNews::Admitted) {
         DeliveryDisposition::Unread
     } else if unread {
         DeliveryDisposition::Rejected
@@ -6921,7 +6926,7 @@ async fn session_turn(
                 DeliveryDisposition::Unposted(crate::wake::reminder_text(note, UNDELIVERED_REPLY))
             }
             Some(_) | None => match unposted_reminder(&progress) {
-                DeliveryDisposition::Unposted(_) if model_away && !admitted_news => {
+                DeliveryDisposition::Unposted(_) if model_away && news != WatchNews::Admitted => {
                     DeliveryDisposition::Rejected
                 }
                 delivery => delivery,
@@ -7277,19 +7282,33 @@ async fn settle_refused(
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WatchNews {
+    None,
+    Waiting,
+    Admitted,
+}
+
 fn stop_delivery(
     runner: &SessionRunner,
     turn: &TurnFile,
     by: CancelSource,
     progress: &ProgressPolicy,
+    news: WatchNews,
 ) -> DeliveryDisposition {
+    if news == WatchNews::Waiting {
+        return DeliveryDisposition::Rejected;
+    }
     if let CancelSource::Budget { .. } = by {
         let Endings { opening, joined } = std::mem::take(&mut *turn.endings.lock());
         for job in joined {
             runner.jobs.report_refused(job.id);
         }
         if !opening.files().is_empty() {
-            return if opening.alone() || progress.shown_answer().is_some() {
+            return if opening.alone()
+                || news == WatchNews::Admitted
+                || progress.shown_answer().is_some()
+            {
                 DeliveryDisposition::Unread
             } else {
                 DeliveryDisposition::Rejected

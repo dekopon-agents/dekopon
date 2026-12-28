@@ -341,13 +341,13 @@ impl Wake {
     }
 
     fn durable(&self) -> bool {
-        match self.anchor.durability {
-            Durability::Durable => !self.subscription().is_some_and(|subscription| {
-                subscription.end().is_some()
-                    && !subscription.has_news()
-                    && self.pending.as_ref().is_some_and(Pending::admitted)
-            }),
-            Durability::Memory => false,
+        match self.subscription() {
+            Some(subscription) => {
+                subscription.end().is_none()
+                    || subscription.has_news()
+                    || !self.pending.as_ref().is_some_and(Pending::admitted)
+            }
+            None => self.anchor.durability == Durability::Durable,
         }
     }
 
@@ -629,7 +629,7 @@ impl WakeRow {
             *post = super::reminder_text(&self.note, reason);
             pending.text.clear();
         } else if dropped {
-            pending.text.clear();
+            pending.text = subscription.told_words(self.id, &self.note).text;
         } else if pending.notice == self.note {
             return false;
         }
@@ -639,6 +639,7 @@ impl WakeRow {
 
     // The ending is never saved, so a chat given back to its agent before the post lands keeps its watch.
     pub(crate) fn under_another_agent(mut self) -> Option<Self> {
+        let mut news = None;
         let mut ended_subscription = None;
         let ended = match self.kind {
             WakeRowKind::Once => return Some(self),
@@ -651,6 +652,9 @@ impl WakeRow {
                 "This daily digest has ended because this chat got another agent"
             }
             WakeRowKind::Subscription(subscription) => {
+                if subscription.has_news() {
+                    news = Some(subscription.notice(&self.note));
+                }
                 ended_subscription = Some(subscription.target);
                 "This pull request is no longer followed because this chat got another agent"
             }
@@ -660,7 +664,7 @@ impl WakeRow {
             None => (self.note.clone(), Owed::Turn),
         };
         let post = match owed {
-            Owed::Turn => format!("{ended}: {notice}"),
+            Owed::Turn => format!("{ended}: {}", news.as_deref().unwrap_or(&notice)),
             Owed::Post(text) | Owed::Finding(text) => format!("{text}\n\n{ended}."),
         };
         self.kind = WakeRowKind::Once;
@@ -1054,7 +1058,6 @@ pub(crate) struct NewsAdmission {
     store: Arc<WakeStore>,
     id: WakeId,
     turn: WakeTurn,
-    saved: std::sync::OnceLock<Result<(), StoreFailed>>,
 }
 
 impl NewsAdmission {
@@ -1067,18 +1070,12 @@ impl NewsAdmission {
             store: Arc::clone(store),
             id,
             turn: turn.clone(),
-            saved: Default::default(),
         }))
     }
 
     pub(crate) fn admit(&self) -> Result<(), StoreFailed> {
-        *self
-            .saved
-            .get_or_init(|| self.store.admit_news(self.id, &self.turn))
-    }
-
-    pub(crate) fn admitted(&self) -> bool {
-        self.saved.get() == Some(&Ok(()))
+        self.turn
+            .admit(|| self.store.admit_news(self.id, &self.turn))
     }
 }
 

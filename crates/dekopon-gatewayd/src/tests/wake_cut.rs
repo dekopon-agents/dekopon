@@ -307,10 +307,19 @@ async fn a_person_who_wrote_into_a_cut_watch_turn_can_continue_only_with_history
                 InterruptibleModel::at_request([script_call(FILED), script_call("sleep 60")], 2);
             let mut room = open(temporary(), Arc::new(Arc::clone(&model)));
             room.document["routes"][0]["steering"] = json!("abort");
-            if !history {
+            if history {
+                watching(&room);
+            } else {
                 room.document["routes"][0]["memory"] = json!({"mode":"oneShot"});
+                let target =
+                    Anchor::from_inbound(&wakes::slack_message("follow"), &route(model_config()))
+                        .unwrap();
+                let now = SystemTime::now();
+                subscriptions::follow(&room.store, target, now);
+                room.store
+                    .hear(&subscriptions::finished(1, 1), now)
+                    .unwrap();
             }
-            watching(&room);
             let serving = room.serve().await;
             model.wait_until_entered().await;
             let row = &wakes::stored_wakes(&room.store)[0];
@@ -434,22 +443,21 @@ async fn a_closing_owes_only_the_note_and_failure_after_a_refused_answer_or_prog
 
 #[tokio::test]
 async fn an_old_partly_told_batch_replays_its_offer_or_post_before_the_next_run() {
-    for owed in [false, true] {
+    for (owed, told) in [(false, 1), (true, 1), (false, 32)] {
         let models = ModelScript::new([answer("first"), answer("next")]);
         let room = open(temporary(), Arc::new(Arc::clone(&models)));
         watching(&room);
         let mut row = wakes::stored_wakes(&room.store).remove(0);
         let commit = "a".repeat(40);
-        let line = format!("ci.yml #1 finished: failure on commit {commit} (run id 1)");
+        let run = |id| format!("ci.yml #{id} finished: failure on commit {commit} (run id {id})");
+        let line = (1..=told).map(run).collect::<Vec<_>>().join("\n- ");
         let notice = format!("say how it went\n\nacme/widget#17:\n- {line}");
+        let next = told + 1;
         row["kind"] = json!({
             "type":"subscription", "target":{"repository":"acme/widget","number":17},
-            "heard":[{"id":1,"attempt":1},{"id":2,"attempt":1}],
-            "news":[
-                {"type":"runFinished","run":{"id":1,"attempt":1},"workflow":"ci.yml","number":1,"conclusion":"failure","commit":commit},
-                {"type":"runFinished","run":{"id":2,"attempt":1},"workflow":"ci.yml","number":2,"conclusion":"failure","commit":commit}
-            ],
-            "told":1
+            "heard":(1..=next).map(|id| json!({"id":id,"attempt":1})).collect::<Vec<_>>(),
+            "news":(1..=next).map(|id| subscriptions::finished(id,1).news).collect::<Vec<_>>(),
+            "told":told
         });
         row["pending"]["text"] = json!(format!(
             "[gateway: there is news of acme/widget#17, which you follow. Your note from then:]\nsay how it went\n[gateway: what GitHub reported:]\n- {line}\n[gateway: Other runs on this commit may still be going: `gh pr checks 17 -R acme/widget` shows them all. You still follow it as subscription 1 and will wake for the next one, so if the note needs them all, call decline_chat_reply until the last.]"
@@ -477,15 +485,20 @@ async fn an_old_partly_told_batch_replays_its_offer_or_post_before_the_next_run(
             room.posted_once_and_settled(&["first", "next"]).await;
             let prompt = models.prompt(0);
             let first = &prompt.last().unwrap().1;
-            assert!(first.contains(&line));
-            assert!(!first.contains("#2 finished"));
+            assert!(first.contains(&run(told)));
+            assert!(!first.contains(&run(next)));
+            if told == 32 {
+                assert!(first.contains("1 earlier runs also finished"));
+                assert!(!first.contains(&run(1)));
+                assert_eq!(first.matches(" finished:").count(), 31);
+            }
         }
         let last = usize::from(!owed);
         assert_eq!(models.requests(), last + 1);
         let prompt = models.prompt(last);
         let second = &prompt.last().unwrap().1;
-        assert!(second.contains("#2 finished"));
-        assert!(!second.contains("#1 finished"));
+        assert!(second.contains(&run(next)));
+        assert_eq!(second.matches(" finished:").count(), 1);
         assert!(
             wakes::stored_wakes(&room.store)[0]["kind"]
                 .get("news")

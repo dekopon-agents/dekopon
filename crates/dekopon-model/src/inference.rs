@@ -53,7 +53,10 @@ impl CallBudget<'_> {
             Spending::PastLimit => self.metering.admit_past_limit(call, self.estimate),
         }
         .map_err(InferenceError::from)?;
-        (self.admitted)()?;
+        if let Err(error) = (self.admitted)() {
+            admission.settle_with_kind(Outcome::NotSent, error.kind().as_str());
+            return Err(error);
+        }
         Ok(admission)
     }
 }

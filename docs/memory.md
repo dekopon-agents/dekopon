@@ -11,9 +11,9 @@ Records and running turns are unencrypted files under the gateway's UID, removed
 [forgetting](#reading-back-and-pinning).
 
 History preserves stops and uncertain or failed delivery across restarts.
-An interrupted reminder runs again. GitHub watches forget events when the first model
-request passes its budget check. Once the gateway saves that deletion, the watch won’t
-replay them. Chat history and traces keep their own records.
+Interrupted reminders run again. Durable GitHub watches survive restarts even without
+chat history. They forget events when the first model request passes its budget check.
+Saving that deletion prevents replay. History and traces keep their copies.
 
 Background summaries use the route's model or `summaries.model`, outside the agent's token budget.
 Neither replies nor turns wait. Failed parts stay failed.

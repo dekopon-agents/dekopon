@@ -168,27 +168,56 @@ impl Subscription {
         self.told = self.omitted.saturating_add(self.news.len());
     }
 
+    fn retained_told(&self) -> usize {
+        self.told.saturating_sub(self.omitted).min(self.news.len())
+    }
+
     pub(crate) fn settle_told(&mut self) {
+        let retained = self.retained_told();
         let told = std::mem::take(&mut self.told);
-        let retained = told.saturating_sub(self.omitted).min(self.news.len());
         self.omitted = self.omitted.saturating_sub(told);
         if let Some(last) = self.news.drain(..retained).next_back() {
             self.ended = last.ending();
         }
     }
 
-    pub(crate) fn words(&self, id: WakeId, note: &str) -> Words {
-        let PullRequestRef { repository, number } = &self.target;
-        let earlier = self.omitted;
+    fn lines(news: &[News], earlier: usize) -> String {
         let mut lines = String::new();
         if earlier > 0 {
             lines.push_str(&format!("\n- {earlier} earlier runs also finished"));
         }
-        for news in &self.news {
+        for event in news {
             lines.push_str("\n- ");
-            lines.push_str(&news.line());
+            lines.push_str(&event.line());
         }
-        let after = match self.end() {
+        lines
+    }
+
+    pub(crate) fn notice(&self, note: &str) -> String {
+        format!(
+            "{note}\n\n{}:{}",
+            self.target,
+            Self::lines(&self.news, self.omitted)
+        )
+    }
+
+    pub(crate) fn told_words(&self, id: WakeId, note: &str) -> Words {
+        self.describe(
+            id,
+            note,
+            &self.news[..self.retained_told()],
+            self.omitted.min(self.told),
+        )
+    }
+
+    pub(crate) fn words(&self, id: WakeId, note: &str) -> Words {
+        self.describe(id, note, &self.news, self.omitted)
+    }
+
+    fn describe(&self, id: WakeId, note: &str, news: &[News], earlier: usize) -> Words {
+        let PullRequestRef { repository, number } = &self.target;
+        let lines = Self::lines(news, earlier);
+        let after = match news.last().and_then(News::ending) {
             Some(_) => "Nothing more about it will wake you here.".to_owned(),
             None => format!(
                 "Other runs on this commit may still be going: `gh pr checks {number} -R {repository}` shows them all. You still follow it as subscription {id} and will wake for the next one, so if the note needs them all, call decline_chat_reply until the last."
