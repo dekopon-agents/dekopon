@@ -282,7 +282,7 @@ impl Default for Coordination {
 }
 
 enum PostReceipt {
-    Confirmed(String),
+    Confirmed { text: String, owed: Option<String> },
     Unclear,
 }
 
@@ -303,7 +303,7 @@ impl Coordination {
         &self,
         text: &str,
         files: &[AttachmentReference],
-        receipt: &Receipt,
+        receipt: &mut Receipt,
     ) -> Vec<Attempt> {
         let attempts = receipt.files();
         if receipt.has_confirmed() {
@@ -314,7 +314,11 @@ impl Coordination {
                     delivered.push_str(&format!("\n[attached {file}]"));
                 }
             }
-            self.posts.lock().push(PostReceipt::Confirmed(delivered));
+            let owed = receipt.files_line();
+            self.posts.lock().push(PostReceipt::Confirmed {
+                text: delivered,
+                owed,
+            });
         } else if receipt.may_have_landed() {
             self.posts.lock().push(PostReceipt::Unclear);
         }
@@ -669,28 +673,29 @@ impl ProgressPolicy {
                         () = tree.cancelled() => None,
                         result = within(tree.remaining(), driver.send(&target, reply, &mut receipt)) => Some(result),
                     };
-                    match result {
-                        Some(Ok(result)) => {
-                            let outcome = result.map_err(|error| post_failure(error, &target, &receipt));
+                    let error = match result {
+                        Some(Ok(Ok(()))) => return Ok(()),
+                        Some(Ok(Err(error))) => post_failure(error, &target, &receipt),
+                        Some(Err(_elapsed)) => return Err(PostError::Unconfirmed { cause: "deadline".to_owned() }),
+                        None if receipt.may_have_landed() => return Err(PostError::Interrupted),
+                        None => return Err(PostError::Stopped),
+                    };
+                    tokio::select! {
+                        biased;
+                        () = stop.cancelled() => {}
+                        () = tree.cancelled() => {}
+                        _ = within(tree.remaining(), async {
                             if let Some(line) = receipt.files_line() {
-                                tokio::select! {
-                                    biased;
-                                    () = stop.cancelled() => {}
-                                    () = tree.cancelled() => {}
-                                    _ = within(tree.remaining(), Delivery::send(&*driver, &target, OutboundReply::text(line))) => {}
-                                }
+                                Delivery::send(&*driver, &target, OutboundReply::text(line)).await;
                             }
-                            outcome
-                        }
-                        Some(Err(_elapsed)) => Err(PostError::Unconfirmed { cause: "deadline".to_owned() }),
-                        None if receipt.may_have_landed() => Err(PostError::Interrupted),
-                        None => Err(PostError::Stopped),
+                        }) => {}
                     }
+                    Err(error)
                 });
                 return PostReport {
                     messages: Vec::new(),
                     rate_limit_wait: Duration::ZERO,
-                    files: coordination.record_post(text, &files, &receipt),
+                    files: coordination.record_post(text, &files, &mut receipt),
                     outcome,
                 };
             }
@@ -724,7 +729,7 @@ impl ProgressPolicy {
                     .sending(Part::Words(text.len()))
                     .mark(Attempt::Unconfirmed);
             }
-            let files = coordination.record_post(text, &files, &sent.receipt);
+            let files = coordination.record_post(text, &files, &mut sent.receipt);
             let rate_limit_wait = sent.rate_limit_wait;
             // The post has landed by now, so running out of time here only leaves it unnamed.
             let mut messages = Vec::new();
@@ -754,12 +759,24 @@ impl ProgressPolicy {
         }
     }
 
+    pub(crate) fn take_post_notices(&self) -> Vec<String> {
+        self.coordination
+            .posts
+            .lock()
+            .iter_mut()
+            .filter_map(|post| match post {
+                PostReceipt::Confirmed { owed, .. } => owed.take(),
+                PostReceipt::Unclear => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn posted_text(&self) -> Option<String> {
         let posts = self.coordination.posts.lock();
         let confirmed = posts
             .iter()
             .filter_map(|receipt| match receipt {
-                PostReceipt::Confirmed(text) => Some(text.as_str()),
+                PostReceipt::Confirmed { text, .. } => Some(text.as_str()),
                 PostReceipt::Unclear => None,
             })
             .collect::<Vec<_>>();

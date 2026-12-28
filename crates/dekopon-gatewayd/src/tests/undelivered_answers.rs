@@ -296,6 +296,60 @@ async fn an_answer_whose_line_fails_too_is_still_told_to_the_next_turn() {
 }
 
 #[tokio::test]
+async fn only_a_confirmed_retry_resolves_an_uncertain_photo_and_caption() {
+    use crate::transport::receipt::{Attempt, Receipt};
+
+    for (service, throttle) in [
+        (
+            Service::Telegram,
+            json!({"ok":false, "error_code":429, "parameters":{"retry_after":0}}),
+        ),
+        (
+            Service::WhatsApp,
+            json!({"error":{"code":130429, "retry_after":0}}),
+        ),
+    ] {
+        for (retry, expected) in [(429, Attempt::Unconfirmed), (200, Attempt::Confirmed)] {
+            let messages = AtomicUsize::new(0);
+            let busy = throttle.to_string();
+            let http = spawn_raw_http_mock(move |path| {
+                let (status, body) = if path.ends_with("/media") {
+                    (200, service.body(200, path).to_string())
+                } else if messages.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (503, busy.clone())
+                } else {
+                    (retry, service.body(retry, path).to_string())
+                };
+                (status, "application/json", body.into_bytes())
+            });
+            let reply = OutboundReply::with_images("caption", generated_images(1));
+            let mut receipt = Receipt::of(&reply);
+            let sent = service
+                .driver(&http.base)
+                .send(&service.target(), reply, &mut receipt)
+                .await;
+            if retry == 429 {
+                assert!(matches!(
+                    sent,
+                    Err(TransportError::ReplyRefused { status: 429, .. })
+                ));
+            } else {
+                sent.expect("the retry was accepted");
+            }
+            assert_eq!(
+                http.calls()
+                    .iter()
+                    .filter(|(path, _)| !path.ends_with("/media"))
+                    .count(),
+                2
+            );
+            assert_eq!(receipt.files(), [expected], "{service:?}");
+            assert_eq!(receipt.rest(), expected, "{service:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn discord_applies_one_response_to_every_file_in_the_message() {
     use dekopon_agent::attachment::Attempt;
     let service = Service::Discord;

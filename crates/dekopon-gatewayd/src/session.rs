@@ -6359,6 +6359,9 @@ async fn session_turn(
         .await;
 
     participant_worker.finish().await;
+    for line in progress.take_post_notices() {
+        Delivery::send(&**driver, &message.reply, OutboundReply::text(line)).await;
+    }
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
     let opens_room = slack_history::opens_private_room(route, message, &deferred);
     let stop_keys: Vec<_> = (!shared_room)

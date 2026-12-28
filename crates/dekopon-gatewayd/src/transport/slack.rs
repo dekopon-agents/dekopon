@@ -6141,6 +6141,34 @@ mod driver_tests {
     }
 
     #[tokio::test]
+    async fn a_missing_file_notice_under_a_finalized_answer_is_not_repeated_after_silence() {
+        const LINE: &str = "Not attached: asset-1.png, asset-2.png";
+        for refused in [
+            "/api/files.getUploadURLExternal",
+            "/api/files.completeUploadExternal",
+        ] {
+            let mock = spawn_files_mock(move |path, body| {
+                if path == refused {
+                    Some((200, json!({"ok": false, "error": "access_denied"})))
+                } else if path == "/api/chat.postMessage" && body["text"] == LINE {
+                    Some((0, Value::Null))
+                } else {
+                    None
+                }
+            });
+            let delivery = finish_after_progress(
+                &mock,
+                crate::session::SessionCancellation::new(),
+                crate::progress::Terminal::Answered(two_kittens()),
+            )
+            .await;
+            assert!(delivery.accepted());
+            assert_eq!(delivery.files, [super::receipt::Attempt::Refused; 2]);
+            assert_eq!(&posted_texts(&mock)[1..], [LINE], "{refused}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_throttled_progress_call_is_never_retried_and_suppresses_the_next_one() {
         let mock = spawn_slack_mock(|_, _| (429, json!({ "ok": false, "error": "ratelimited" })));
         let replier = replier(&mock.base, SlackExperience::Classic);

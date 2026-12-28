@@ -1,6 +1,6 @@
 pub(crate) use dekopon_agent::attachment::Attempt;
 
-use super::{OutboundReply, RateLimitRetry, TextUnit, TransportError};
+use super::{OutboundReply, PostFate, RateLimitRetry, TextUnit, TransportError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Part {
@@ -48,6 +48,7 @@ impl Receipt {
         Sending {
             receipt: self,
             part,
+            prior: Attempt::Held,
         }
     }
 
@@ -117,7 +118,7 @@ impl Receipt {
             }
             if self.rest != Attempt::Confirmed {
                 self.rest = (*fate).into();
-            } else if *fate == super::PostFate::Unconfirmed {
+            } else if *files == PostFate::Unconfirmed {
                 return;
             }
         } else if let TransportError::AnswerStopped { confirmed } = error {
@@ -154,16 +155,21 @@ pub(super) fn may_not_have_attached(names: &str) -> String {
 pub(crate) struct Sending<'a> {
     receipt: &'a mut Receipt,
     part: Part,
+    prior: Attempt,
 }
 
 impl Sending<'_> {
     pub(crate) fn mark(&mut self, attempt: Attempt) {
+        if self.prior == Attempt::Unconfirmed && !attempt.may_have_landed() {
+            return;
+        }
         let receipt = &mut self.receipt;
         let through = match self.part {
             Part::Words(end) => Some(end),
             Part::File { index, caption } => {
                 receipt.files[index].attempt = attempt;
                 caption
+                    .or_else(|| (receipt.length == 0 && attempt == Attempt::Confirmed).then_some(0))
             }
             Part::Batch(end) => {
                 for file in &mut receipt.files {
@@ -211,9 +217,11 @@ impl Sending<'_> {
         self.mark(Attempt::Unconfirmed);
         let response = request.send().await?;
         let status = response.status();
-        if !status.is_success() && super::refusal_fate(status.as_u16()) == super::PostFate::Refused
-        {
-            self.mark(Attempt::Held);
+        if !status.is_success() {
+            match super::refusal_fate(status.as_u16()) {
+                PostFate::Refused => self.mark(Attempt::Held),
+                PostFate::Unconfirmed => self.prior = Attempt::Unconfirmed,
+            }
         }
         Ok(response)
     }

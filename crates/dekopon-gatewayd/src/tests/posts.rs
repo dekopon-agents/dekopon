@@ -1090,6 +1090,18 @@ async fn an_interrupted_third_whatsapp_message_leaves_the_first_two_confirmed() 
                 .count(),
             3
         );
+        let notices: Vec<_> = calls
+            .iter()
+            .filter(|(path, _)| path == MESSAGES)
+            .map(|(_, body)| payload(body))
+            .filter_map(|body| body["text"]["body"].as_str().map(str::to_owned))
+            .filter(|text| text.contains("attached:"))
+            .collect();
+        assert_eq!(
+            notices,
+            ["I may not have attached: asset-3.png."],
+            "stop={stop}"
+        );
         let audit = capture.events_where(
             "dekopon_agent::audit",
             &[("audit.event", "agent.asset.send")],
@@ -1208,10 +1220,13 @@ async fn stop_during_retry(service: PostService, files: usize, status: u16) {
             assert_eq!(audit[0].field("error"), None);
             assert_eq!(audit[1].field("error"), Some("upload failed"));
         }
-        assert!(
-            messages[files..]
-                .iter()
-                .all(|body| body["text"]["body"] == crate::session::STOPPED_REPLY)
-        );
+        let mut lines = messages[files..]
+            .iter()
+            .map(|body| body["text"]["body"].as_str().unwrap())
+            .filter(|line| *line != crate::session::STOPPED_REPLY);
+        if files == 2 {
+            assert_eq!(lines.next(), Some("Not attached: asset-2.png"));
+        }
+        assert_eq!(lines.next(), None);
     }
 }
