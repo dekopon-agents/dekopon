@@ -1601,7 +1601,9 @@ impl SessionGate {
     #[cfg(test)]
     pub(crate) fn helper_turn_for_test(&self, message: &InboundMessage) -> HelperTurn {
         match self.in_flight.lock().holders.get(&admission_key(message)) {
-            Some(Holder::Session(mailbox)) => mailbox.active[0].cancellation.helper_turn("test"),
+            Some(Holder::Session(mailbox)) => mailbox.active[0]
+                .cancellation
+                .helper_turn("test", Weak::new()),
             Some(Holder::Probe) | None => panic!("a running turn"),
         }
     }
@@ -2382,8 +2384,8 @@ impl SessionCancellation {
         }
     }
 
-    pub(crate) fn helper_turn(&self, memory: &str) -> HelperTurn {
-        HelperTurn::new(memory, Foreground(Arc::downgrade(&self.state)))
+    pub(crate) fn helper_turn(&self, memory: &str, file: Weak<TurnFile>) -> HelperTurn {
+        HelperTurn::new(memory, Foreground(Arc::downgrade(&self.state)), file)
     }
 
     pub(crate) fn model_watch(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -5437,9 +5439,24 @@ async fn session_turn(
     let session_attachments = Arc::clone(&attachments);
     let progress_sink = Arc::clone(&sink) as Arc<dyn ProgressSink>;
     let calls = CallBudget::new(limits.max_capability_calls);
+    let opens =
+        slack_history::opening_post(route, message, participant.as_ref()).map(|(message, text)| {
+            running::Opens {
+                stem: room_key.journal_stem(),
+                message,
+                text,
+            }
+        });
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
-        calls.turn = Arc::new(cancellation.helper_turn(&memory_stem));
+        calls.turn = Arc::new(cancellation.helper_turn(&memory_stem, Arc::downgrade(&turn)));
+        if let Some(opens) = &opens {
+            turn.opening_room.get_or_init(|| running::OpeningRoom {
+                helpers: Arc::clone(&calls.turn),
+                histories: calls.live.histories.clone(),
+                stem: opens.stem.clone(),
+            });
+        }
         let running = if chain.is_some() {
             Some(calls.track(&model_config))
         } else {
@@ -5780,13 +5797,7 @@ async fn session_turn(
                 },
                 opening: opening.clone(),
             }),
-        opens: slack_history::opening_post(route, message, participant.as_ref()).map(
-            |(message, text)| running::Opens {
-                stem: room_key.journal_stem(),
-                message,
-                text,
-            },
-        ),
+        opens,
     });
     let may_follow = runner
         .gate

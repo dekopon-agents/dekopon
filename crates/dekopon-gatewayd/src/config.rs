@@ -669,7 +669,7 @@ impl TransportConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(serde::Serialize, Clone, Debug, Deserialize, PartialEq)]
 #[serde(
     tag = "kind",
     deny_unknown_fields,
@@ -752,7 +752,7 @@ pub enum ModelConfig {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[derive(serde::Serialize, Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct OpenAiCompatibleGeneration {
     max_output_tokens: Option<NonZeroU32>,
@@ -771,14 +771,14 @@ const fn default_model_stream() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(serde::Serialize, Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum Modality {
     Image,
     Audio(Vec<dekopon_model::model::AudioFormat>),
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(serde::Serialize, Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum ImageModality {
     Image,

@@ -502,7 +502,7 @@ impl ReplayStream {
 }
 
 pub(crate) trait ReplayModel {
-    fn resolved_key(&self) -> crate::model::ModelKey;
+    fn resolved_key(&self, options: &CompletionOptions) -> crate::model::ModelKey;
     fn exchange<'a>(
         &'a self,
         request: GenerateRequest<'a>,
@@ -520,7 +520,7 @@ pub(crate) async fn retry_opaque(
     control: &TurnControl,
     progress: &mut crate::http::Progress,
 ) -> Result<AssistantTurn, InferenceError> {
-    let identity = model.resolved_key();
+    let identity = model.resolved_key(request.options);
     let admitted = request
         .messages
         .iter()

@@ -732,7 +732,9 @@ async fn the_summary_limits_names_but_counts_every_answer_job_and_subagent() {
         turns.push(turn);
     }
     let job = held_job(&runner);
-    let turn = turns[0].cancellation().helper_turn("test");
+    let turn = turns[0]
+        .cancellation()
+        .helper_turn("test", Default::default());
     let children: Vec<_> = (1..=5)
         .map(|id| named_child(&runner.jobs, &turn, Caller::Turn, HelperId(id), "check"))
         .collect();
@@ -892,7 +894,7 @@ async fn a_main_box_stop_counts_every_job_in_one_restart_report_and_replies_once
     let runner = Arc::new(runner);
     let reports = runner
         .jobs
-        .recover(Arc::clone(&routes), BTreeMap::new())
+        .recover(Default::default(), Arc::clone(&routes), BTreeMap::new())
         .await;
     assert_eq!(reports.len(), 1);
     let mut desk = Desk::new(&runner, &routes);

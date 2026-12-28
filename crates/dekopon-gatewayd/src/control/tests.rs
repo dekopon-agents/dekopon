@@ -834,7 +834,7 @@ async fn mounted_broker(
     .unwrap()
 }
 
-struct Subagents {
+pub(crate) struct Subagents {
     router: Router,
     client: reqwest::Client,
     origin: String,
@@ -850,7 +850,7 @@ impl Drop for Subagents {
 }
 
 impl Subagents {
-    async fn serve(fixture: &crate::children::tests::Fixture) -> Self {
+    pub(crate) async fn serve(fixture: &crate::children::tests::Fixture) -> Self {
         let directory = crate::tests::temporary();
         let tls = rcgen::generate_simple_self_signed(vec!["control.test".to_owned()]).unwrap();
         let certificate = tls.cert.pem();
@@ -952,7 +952,12 @@ impl Subagents {
         (response.status().as_u16(), response.text().await.unwrap())
     }
 
-    async fn message(&self, scope: &Scope, job: &str, body: serde_json::Value) -> (u16, String) {
+    pub(crate) async fn message(
+        &self,
+        scope: &Scope,
+        job: &str,
+        body: serde_json::Value,
+    ) -> (u16, String) {
         let bytes = serde_json::to_vec(&body).unwrap();
         let response = self
             .client
@@ -2540,6 +2545,7 @@ async fn pickup_after_a_token_refusal_keeps_stdin_and_every_direction() {
         .await;
     assert_eq!(status, 502);
     let id = helper_failure(&line).0;
+    fixture.drain().await;
     let held = fixture
         .metering()
         .admit_past_limit(
@@ -2582,6 +2588,7 @@ async fn pickup_after_a_token_refusal_keeps_stdin_and_every_direction() {
         "{refusal}"
     );
     assert_eq!(fixture.script.calls(), 1);
+    fixture.drain().await;
     held.settle(Outcome::NotSent);
     assert_eq!(
         listener
@@ -2590,6 +2597,7 @@ async fn pickup_after_a_token_refusal_keeps_stdin_and_every_direction() {
             .0,
         502
     );
+    fixture.drain().await;
     provider.force_flush().unwrap();
     let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));
     let sends = messages.sends();

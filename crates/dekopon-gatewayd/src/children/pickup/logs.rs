@@ -16,7 +16,8 @@ pub(crate) enum LogError {
     Lost(String),
 }
 
-pub(in crate::children) enum Ending {
+#[derive(Serialize, Deserialize)]
+pub(super) enum Ending {
     Completed,
     Stopped,
     TimedOut,
@@ -25,10 +26,7 @@ pub(in crate::children) enum Ending {
 }
 
 impl Ending {
-    pub(in crate::children) fn of(
-        outcome: &Result<PromptOutcome, PromptError>,
-        child: &Subagent,
-    ) -> Self {
+    pub(super) fn of(outcome: &Result<PromptOutcome, PromptError>, child: &Subagent) -> Self {
         match outcome {
             Ok(answer) => match &answer.limit {
                 None => Self::Completed,
@@ -201,7 +199,7 @@ fn page(
 impl Histories {
     pub(crate) fn list(&self, parent: &ParentCall, leg: &BrokerLeg) -> String {
         let required = required_grant(leg);
-        let now = Instant::now();
+        let now = SystemTime::now();
         let records = self.records.lock();
         let mut visible: Vec<_> = records
             .values()
@@ -209,20 +207,23 @@ impl Histories {
                 record.fresh(now) && record.owned(parent) && record.continuous(required.as_ref())
             })
             .collect();
-        visible.sort_unstable_by_key(|record| std::cmp::Reverse(record.started));
+        visible.sort_unstable_by_key(|record| std::cmp::Reverse(record.identity.started));
         let mut listing = String::new();
         for record in visible {
             let (state, end) = match &record.phase {
                 Phase::Live { .. } => ("running", now),
-                Phase::Ended(saved) => (saved.ending.name(), saved.ended),
+                Phase::Ended(saved) => (record.identity.state.ending().name(), saved.ended),
                 Phase::Lost { ended, .. } => ("unavailable", *ended),
             };
-            let spawn = &record.spawn;
-            let seconds = end.saturating_duration_since(record.started).as_secs();
+            let spawn = &record.identity.spawn;
+            let seconds = end
+                .duration_since(record.identity.started)
+                .unwrap_or_default()
+                .as_secs();
             let row = format!(
                 "{}  {state:<10} {seconds} s   {}  {}\n",
                 spawn.id,
-                spawn.model.name(),
+                spawn.model,
                 spawn.task.replace(crate::config::LINE_BREAKS, " ")
             );
             const MORE: &str = "older subagents not shown\n";
@@ -247,14 +248,14 @@ impl Histories {
         before: Option<NonZeroU64>,
     ) -> Result<String, LogError> {
         let required = required_grant(leg);
-        let now = Instant::now();
+        let now = SystemTime::now();
         let records = self.records.lock();
         let record = records
             .get(&id)
             .filter(|r| r.fresh(now) && r.owned(parent) && r.continuous(required.as_ref()))
             .ok_or(LogError::Missing(id))?;
-        let started = record.started;
-        let seconds = |end: Instant| end.saturating_duration_since(started).as_secs();
+        let started = record.identity.started;
+        let seconds = |end: SystemTime| end.duration_since(started).unwrap_or_default().as_secs();
         match &record.phase {
             Phase::Live { child, .. } => {
                 let child = child.upgrade().ok_or(LogError::Missing(id))?;
@@ -271,11 +272,11 @@ impl Histories {
                 ))
             }
             Phase::Ended(saved) => {
-                let mut footer =
-                    format!("{} after {} s", saved.ending.name(), seconds(saved.ended));
-                if !saved.ending.detail().is_empty() {
+                let ending = record.identity.state.ending();
+                let mut footer = format!("{} after {} s", ending.name(), seconds(saved.ended));
+                if !ending.detail().is_empty() {
                     footer.push_str(": ");
-                    footer.push_str(saved.ending.detail());
+                    footer.push_str(ending.detail());
                 }
                 let lines: Vec<_> = steps(saved.request.messages(), 0)
                     .chain(

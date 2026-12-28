@@ -47,6 +47,7 @@ pub(crate) enum Refused {
 pub(crate) struct Subagent {
     pub(crate) id: HelperId,
     pub(crate) task: Arc<str>,
+    pub(super) durable: Option<super::Histories>,
     pub(super) log: Mutex<super::pickup::LiveLog>,
     pub(crate) note: Arc<Mutex<SubagentSummary>>,
     cutoff: Instant,
@@ -74,7 +75,7 @@ impl Drop for Running {
 impl Subagent {
     #[cfg(test)]
     pub(super) fn start(model: &str, cutoff: Instant, budget: Duration) -> Running {
-        Self::launch(HelperId(7), model, "check", cutoff, budget)
+        Self::launch(HelperId(7), model, "check", cutoff, budget, None)
     }
 
     pub(super) fn launch(
@@ -83,6 +84,7 @@ impl Subagent {
         task: &str,
         cutoff: Instant,
         budget: Duration,
+        durable: Option<super::Histories>,
     ) -> Running {
         let (stop, signal) = CancelSignal::pair();
         let (end, ended) = CancelSignal::pair();
@@ -90,6 +92,7 @@ impl Subagent {
             child: Arc::new(Self {
                 id,
                 task: crate::gateway::stop::task_head(task),
+                durable,
                 log: Mutex::new("subagent.log", Default::default()),
                 note: Arc::new(Mutex::new(
                     "subagent.result",
@@ -168,6 +171,29 @@ impl Subagent {
         text: &Shown,
         sent: Option<&Sent>,
     ) -> Result<(), Refused> {
+        let accept = || self.enqueue(lands, text, sent);
+        match &self.durable {
+            Some(histories) => histories.receive(self, text, accept),
+            None => accept(),
+        }
+    }
+
+    pub(super) fn checkpoint(&self, step: dekopon_agent::prompt::HelperStep<'_>) {
+        if let Some(histories) = &self.durable {
+            histories.checkpoint(self, step);
+        }
+    }
+
+    pub(super) fn waiting(&self) -> Vec<Shown> {
+        match &*self.state.lock() {
+            State::Open { waiting, .. } | State::Sealed(waiting) | State::Stopped(waiting, _) => {
+                waiting.clone()
+            }
+            State::LastCall => Vec::new(),
+        }
+    }
+
+    fn enqueue(&self, lands: &Lands, text: &Shown, sent: Option<&Sent>) -> Result<(), Refused> {
         let mut state = self.state.lock();
         let (waiting, interrupts) = match &mut *state {
             State::Open {
