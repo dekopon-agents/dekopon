@@ -2232,7 +2232,7 @@ async fn a_check_cannot_see_wait_for_or_kill_the_persons_job() {
         std::iter::repeat_with(probe_listing).take(4).collect(),
     )
     .await;
-    let check = "jobs -p; kill 1; wait 1; jobs --result 1; exit 1";
+    let check = "jobs -p; kill 1; wait 1; jobs --result 1; kill s7; exit 1";
     let models = ModelScript::new([
         script_call(&format!(
             "sleep 3 && echo mine & wake when '{check}' --every 1m --for 1h 'tell them'"
@@ -2247,9 +2247,14 @@ async fn a_check_cannot_see_wait_for_or_kill_the_persons_job() {
     let route = routes.route(&inbound).cloned().expect("routed");
     let refused = ["no job 1 of yours in this chat. `jobs` lists them."; 3].join("\n");
     let receipt = tool_output_of(&runner, &models, route, inbound).await;
+    let id = runner.jobs.list(&owner)[0].id;
+    let (_, _subagent) =
+        crate::children::tests::attached(&runner.jobs, crate::calls::Caller::Job(id));
+    let refused = format!("{refused}\nno subagent s7 of yours in this chat. `jobs` lists them.");
     assert!(receipt.contains(&refused), "{receipt}");
     tick_once(&runner, &routes, &store).await;
     assert_eq!(last_check(&store), refused);
+    assert!(runner.jobs.list(&owner)[0].subagents[0].remaining.is_some());
     assert!(running(&runner.jobs.list(&owner)));
     let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
         .await
@@ -2432,13 +2437,25 @@ async fn another_persons_jobs_kill_and_wait_refuse_with_the_same_message() {
     let models = ModelScript::new([
         script_call("sleep 30 &"),
         answer("a"),
-        script_call("jobs; echo listed; kill %1; echo kill=$?; wait %1; echo wait=$?"),
+        script_call("jobs; echo listed; kill %1; echo kill=$?; wait %1; echo wait=$?; kill s7"),
         answer("b"),
     ]);
     let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
     let turn = || job_route(Duration::from_secs(10), Duration::from_secs(60));
     tool_output_of(&runner, &models, turn(), from("a", "start")).await;
+    let id = runner.jobs.list(&owned_by("a"))[0].id;
+    let (_, _subagent) =
+        crate::children::tests::attached(&runner.jobs, crate::calls::Caller::Job(id));
     let output = tool_output_of(&runner, &models, turn(), from("b", "meddle")).await;
+    assert!(
+        output.contains("no subagent s7 of yours in this chat. `jobs` lists them."),
+        "{output}"
+    );
+    assert!(
+        runner.jobs.list(&owned_by("a"))[0].subagents[0]
+            .remaining
+            .is_some()
+    );
     assert!(
         output.contains("capability calls left.\nlisted\n"),
         "{output}"

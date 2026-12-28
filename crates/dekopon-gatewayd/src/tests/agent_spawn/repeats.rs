@@ -162,7 +162,7 @@ async fn only_the_openers_request_read_in_the_question_turn_allows_requested_rep
                 started(2);
                 script_call("wake every 1d child --asked")
             })
-            .then(|_| script_call("dekopon agent message 0 'which release?'"))
+            .then(|_| script_call("dekopon agent message parent 'which release?'"))
             .then(move |_| {
                 finished(7);
                 answer("Notes.")
@@ -172,7 +172,7 @@ async fn only_the_openers_request_read_in_the_question_turn_allows_requested_rep
         room.serving
             .finish(&[
                 ("POST", "/v1/subagents/local-qwen"),
-                ("POST", "/v1/arrivals/message/0"),
+                ("POST", "/v1/arrivals/message/parent"),
             ])
             .await;
         assert!(reviewer.last(1).contains(REFUSAL), "{}", reviewer.last(1));
