@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 
-use dekopon_broker::LoginFailure;
 use dekopon_concurrency::offload;
 use tokio::{task::JoinSet, time::MissedTickBehavior};
 use tracing::instrument::WithSubscriber as _;
@@ -141,7 +140,7 @@ where
                                 error: &error,
                                 credential = %drn
                             );
-                            let next = if check_seed && error.failure() == LoginFailure::Unanswered {
+                            let next = if check_seed && error.retry_seed() {
                                 Retry::Seed
                             } else {
                                 Retry::WhenDue

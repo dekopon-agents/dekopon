@@ -3615,6 +3615,8 @@ pub enum SourceError {
     Transport,
     #[error("source rejected the request")]
     Rejected,
+    #[error("source temporarily rejected the request")]
+    TemporarilyRejected,
     #[error("source requires reauthorization")]
     ReauthorizationRequired,
     #[error("source value is missing")]
@@ -3724,10 +3726,10 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
 }
 
 impl SourceError {
-    pub(crate) const fn failure(&self) -> LoginFailure {
+    const fn failure(&self) -> LoginFailure {
         match self {
             Self::Timeout | Self::Transport => LoginFailure::Unanswered,
-            Self::Rejected => LoginFailure::Refused,
+            Self::Rejected | Self::TemporarilyRejected => LoginFailure::Refused,
             Self::Config
             | Self::Insecure
             | Self::File(_)
@@ -3744,6 +3746,26 @@ impl SourceError {
         }
     }
 
+    pub(crate) const fn retry_seed(&self) -> bool {
+        match self {
+            Self::Timeout | Self::Transport | Self::TemporarilyRejected => true,
+            Self::Config
+            | Self::Insecure
+            | Self::File(_)
+            | Self::Io
+            | Self::Rejected
+            | Self::ReauthorizationRequired
+            | Self::Missing
+            | Self::Integrity
+            | Self::BootstrapReflected
+            | Self::Empty
+            | Self::Expired
+            | Self::Malformed
+            | Self::TooLarge
+            | Self::Internal => false,
+        }
+    }
+
     pub(crate) fn category(&self) -> &'static str {
         match self {
             Self::Config => "configuration",
@@ -3752,7 +3774,7 @@ impl SourceError {
             Self::Io => "io",
             Self::Timeout => "timeout",
             Self::Transport => "transport",
-            Self::Rejected => "rejected",
+            Self::Rejected | Self::TemporarilyRejected => "rejected",
             Self::ReauthorizationRequired => "reauthorization-required",
             Self::Missing => "missing",
             Self::Integrity => "integrity",

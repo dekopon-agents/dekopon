@@ -455,6 +455,51 @@ async fn scheduled_seed_retries_without_traffic_then_waits_until_due() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn scheduled_seed_retries_only_temporary_refusals() {
+    for (status, code, expected) in [
+        ("429 Too Many Requests", None, 2),
+        ("408 Request Timeout", None, 2),
+        ("400 Bad Request", Some("temporarily_unavailable"), 2),
+        ("400 Bad Request", Some("server_error"), 2),
+        ("400 Bad Request", Some("rate_limited"), 2),
+        ("400 Bad Request", Some("rate_limit_exceeded"), 2),
+        ("400 Bad Request", Some("too_many_requests"), 2),
+        ("401 Unauthorized", Some("invalid_client"), 1),
+        ("400 Bad Request", Some("unknown_error"), 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.json");
+        let seed = dir.path().join("seed");
+        write_seed(&seed, "seed-one");
+        let api = TokenApi::serving(move |count| match count {
+            1 => (
+                status,
+                code.map_or_else(String::new, |code| json!({"error":code}).to_string()),
+            ),
+            _ => success(),
+        });
+        let catalog = scheduled_seed(&path, &seed, &api);
+        run_ticks(
+            &api,
+            &[
+                (100, &catalog, 1),
+                (399, &catalog, 1),
+                (400, &catalog, expected),
+                (700, &catalog, expected),
+            ],
+            &["rejected"],
+        )
+        .await;
+        if expected == 2 {
+            let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(record["lastRefresh"], 400);
+        } else {
+            assert!(!path.try_exists().unwrap());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn scheduled_seed_stays_sealed_until_a_changed_seed_retries_successfully() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record.json");
