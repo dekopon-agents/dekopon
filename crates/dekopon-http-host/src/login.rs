@@ -134,6 +134,27 @@ impl AskedScope {
     }
 }
 
+pub(super) fn select<'a, T>(
+    logins: &'a [T],
+    hosts: impl Fn(&T) -> &[String],
+    host: &str,
+    port: u16,
+    scheme: &str,
+) -> Option<&'a T> {
+    let mut fallback = None;
+    for login in logins {
+        for allowed in hosts(login) {
+            if authority_matches(allowed, host, port, scheme) {
+                if !allowed.starts_with("*.") {
+                    return Some(login);
+                }
+                fallback.get_or_insert(login);
+            }
+        }
+    }
+    fallback
+}
+
 pub struct LoginRequest {
     destination: Destination,
     reply: oneshot::Sender<Result<HostLogin, LoginRefusal>>,
@@ -141,8 +162,9 @@ pub struct LoginRequest {
 
 impl LoginRequest {
     #[must_use]
-    pub fn reaches(&self, allowed: &str) -> bool {
-        self.destination.reaches(allowed)
+    pub fn select<'a, T>(&self, logins: &'a [T], hosts: impl Fn(&T) -> &[String]) -> Option<&'a T> {
+        let Destination { host, port, scheme } = &self.destination;
+        select(logins, hosts, host, *port, scheme)
     }
 
     #[must_use]
@@ -424,11 +446,10 @@ mod tests {
     }
 
     async fn answer_each_host(mut asked: Receiver<LoginRequest>, grants: &[SecretUseGrant]) {
+        let pairs = grants.iter().zip(KEYS).collect::<Vec<_>>();
         while let Some(request) = asked.recv().await {
-            let (grant, key) = grants
-                .iter()
-                .zip(KEYS)
-                .find(|(grant, _)| request.reaches(&grant.allowed_hosts[0]))
+            let (grant, key) = request
+                .select(&pairs, |(grant, _)| &grant.allowed_hosts)
                 .expect("a login for this host");
             let key = SecretBytes::new(key.as_bytes().to_vec());
             let credential = match grant.header {
@@ -592,7 +613,7 @@ mod tests {
 
         let (sent, ()) = tokio::join!(client.send(request(&server)), async {
             let asked = requests.recv().await.expect("a login request");
-            assert!(asked.reaches(server.authority()));
+            assert!(asked.destination.reaches(server.authority()));
             let host = asked.host();
             asked.answer(Err(LoginRefusal::Unbound { host }));
         });

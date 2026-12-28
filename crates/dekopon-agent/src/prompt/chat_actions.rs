@@ -56,7 +56,11 @@ impl CapabilityInvoker for Chat {
 }
 
 impl WakeRegistrar for Chat {
-    fn subscribe(&self, _: crate::wake::SubscriptionRequest) -> Result<Subscribed, WakeRefusal> {
+    fn subscribe(
+        &self,
+        _: crate::wake::SubscriptionRequest,
+        _: &TreeContext,
+    ) -> Result<Subscribed, WakeRefusal> {
         panic!("only a one-shot wake should reach the registrar")
     }
 
@@ -296,6 +300,20 @@ fn invalid_watches_explain_the_supported_forms_without_invoking_or_asking() {
         );
         assert_eq!(result.exit_code, dekopon_process::ExitCode::SYNTAX);
         assert!(result.output.contains(hint), "{result:?}");
+    }
+    for links in [
+        format!("{repo}/issues/42"),
+        format!("{repo}/actions/runs/981"),
+        format!("{repo}/issues/42 {repo}/actions/runs/981"),
+    ] {
+        let result = runtime.run_script(&format!("wake on {links} --script 'exit 1' check"), None);
+        assert_eq!(result.exit_code, dekopon_process::ExitCode::SYNTAX);
+        assert!(
+            result.output.contains(
+                "--script needs a pull request, workflow or branch. Leave it off or add a /pull/42 link."
+            ),
+            "{result:?}"
+        );
     }
     for (old, flag) in [
         ("Owner/Repo#42", " --asked"),

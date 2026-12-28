@@ -563,12 +563,11 @@ jobs:
             -f event_type=core-release -f "client_payload[tag]=$TAG"
           echo "Dispatched the website re-pin to \`$TAG\`." >> "$GITHUB_STEP_SUMMARY"
 
-  # An authorized release tag is the publication gate. Routine tag pushes publish every configured
-  # artifact, including crates.io packages; workflow_dispatch remains idempotent recovery for an
-  # existing tag because the loop skips versions crates.io already holds.
+  # Publishing to crates.io is paused: a release tag publishes everything else. workflow_dispatch
+  # with publish_to_crates publishes an existing tag and skips versions crates.io already holds.
   verify-crates:
     name: verify crates.io packages
-    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_to_crates) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_to_crates }}
     needs: validate
     runs-on: ubuntu-24.04
     outputs:

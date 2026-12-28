@@ -456,6 +456,10 @@ impl RouterRequest<'_> {
         if let Some(value) = self.session_id {
             body.raw(b",\"session_id\":");
             body.value(value)?;
+            if self.model.starts_with("mistralai/") {
+                body.raw(b",\"prompt_cache_key\":");
+                body.value(value)?;
+            }
         }
         body.raw(b"}");
         Ok(body.finish())

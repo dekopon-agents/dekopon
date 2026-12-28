@@ -364,6 +364,136 @@ fn refused(message: &str) -> (InvocationOutcome, Option<String>) {
     (Denied, Some(message.to_owned()))
 }
 
+fn download_component() -> Vec<u8> {
+    let manifest = json!({
+        "apiVersion":"dekopon.dev/provider/v1alpha1", "id":"http-probe",
+        "description":"Download fixture", "commandWords":["httpprobe"],
+        "capabilities":[{"id":FETCH,"description":"Create and download a file",
+            "effect":"external-write","risk":"High","inputSchema":{"type":"object"}}]
+    })
+    .to_string();
+    let post = "https://api.example.com/items";
+    let get = "https://a.b.example.com/items";
+    wat::parse_str(format!(r#"(component
+        (import "dekopon:http/client@1.1.0" (instance $http
+            (type $h (record (field "name" string) (field "value" (list u8))))
+            (export "header" (type $header (eq $h)))
+            (type $req (record (field "method" string) (field "uri" string) (field "headers" (list $header)) (field "body" (list u8))))
+            (export "request" (type $request (eq $req)))
+            (type $res (record (field "status" u16) (field "headers" (list $header)) (field "body" (list u8))))
+            (export "response" (type $response (eq $res)))
+            (type $codes (enum "invalid-method" "invalid-uri" "invalid-header" "request-too-large" "denied" "host-call-limit" "dns" "connect" "tls" "timeout" "protocol" "response-too-large" "internal"))
+            (export "error-code" (type $code (eq $codes)))
+            (type $err (record (field "code" $code) (field "message" string)))
+            (export "http-error" (type $error (eq $err)))
+            (export "send" (func (param "request" $request) (result (result $response (error $error)))))
+        ))
+        (core module $mem (memory (export "memory") 2)
+            (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 65536))
+        (core instance $mem (instantiate $mem))
+        (alias core export $mem "memory" (core memory $memory))
+        (alias core export $mem "realloc" (core func $realloc))
+        (core func $send (canon lower (func $http "send") (memory $memory) (realloc $realloc)))
+        (core module $reader
+            (import "mem" "memory" (memory 2))
+            (import "host" "send" (func $send (param i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+            (data (i32.const 128) "POSTGET")
+            (data (i32.const 256) "{post}")
+            (data (i32.const 512) "{get}")
+            (data (i32.const 1024) "{manifest}")
+            (func (export "describe") (result i32)
+                i32.const 0 i32.const 1024 i32.store
+                i32.const 4 i32.const {manifest_len} i32.store i32.const 0)
+            (func (export "run-command") (param i32 i32 i32) (result i32) unreachable)
+            (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+                i32.const 128 i32.const 4 i32.const 256 i32.const {post_len}
+                i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 32 call $send
+                i32.const 32 i32.load8_u if unreachable end
+                i32.const 132 i32.const 3 i32.const 512 i32.const {get_len}
+                i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 32 call $send
+                i32.const 32 i32.load8_u if unreachable end
+                i32.const 16))
+        (core instance $reader (instantiate $reader (with "mem" (instance $mem))
+            (with "host" (instance (export "send" (func $send))))))
+        (func (export "describe") (result string) (canon lift (core func $reader "describe") (memory $memory)))
+        (func (export "run-command") (param "argv" (list string)) (param "stdin-piped" bool) (result string)
+            (canon lift (core func $reader "run-command") (memory $memory) (realloc $realloc)))
+        (func (export "invoke") (param "capability" string) (param "input-json" string) (result (result (error u8)))
+            (canon lift (core func $reader "invoke") (memory $memory) (realloc $realloc)))
+    )"#,
+        manifest_len = manifest.len(), manifest = manifest.replace('"', "\\\""),
+        post_len = post.len(), get_len = get.len(),
+    )).expect("two-request component")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_invocation_posts_with_the_exact_login_then_downloads_without_it() {
+    let names = vec!["api.example.com".to_owned(), "a.b.example.com".to_owned()];
+    let tls = TestTls::for_names(names.clone());
+    let service = Service::ok(&tls, 2);
+    let mut pin = dekopon_http_host::LoopbackHttpsPin::new(
+        &service.authority,
+        service
+            .api
+            .endpoint
+            .trim_start_matches("https://")
+            .parse()
+            .unwrap(),
+        tls.ca_pem.clone().into_bytes(),
+    )
+    .unwrap();
+    pin.dns_names = names;
+    let mut deployment = Deployment::new(&tls, &["*.example.com", "api.example.com"]);
+    write_owner_only(
+        &deployment.root.path().join("http-probe.wasm"),
+        &download_component(),
+    );
+    deployment.document["http"]["nonPublicHttps"] =
+        json!(["api.example.com:443", "a.b.example.com:443"]);
+    let probe = &mut deployment.document["capabilities"]["http-probe"];
+    probe["capabilities"] = json!({FETCH: {}});
+    probe["constraints"]["http"]["maxRequests"] = json!(2);
+    probe["constraints"]["http"]["allowedMethods"] = json!(["POST", "GET"]);
+    deployment.policies = POLICIES.replace(r#", Dekopon::Action::"http-probe.purge""#, "");
+    deployment.login(LOGIN_A, "service-a", &[FETCH], "api.example.com");
+    deployment.secrets[0]["bindings"][0]["allowedMethods"] = json!(["POST"]);
+    deployment.list("http-probe", json!({"default":[LOGIN_A]}));
+    let checked = deployment.checked().await;
+    assert_eq!(checked.problems, []);
+    assert_eq!(
+        checked.refused,
+        [CredentialWarning::Refused {
+            agent: "reader".parse().unwrap(),
+            provider: "http-probe".parse().unwrap(),
+            capabilities: vec![FETCH.parse().unwrap()],
+            gap: LoginGap::Hosts(vec!["*.example.com".into()]),
+        }]
+    );
+
+    deployment.needs_none(&[FETCH], &["*.example.com"]);
+    deployment.secrets[1]["bindings"][0]["allowedMethods"] = json!(["GET"]);
+    deployment.list("http-probe", json!({"default":[NO_LOGIN, LOGIN_A]}));
+    assert_eq!(deployment.checked().await, Checked::default());
+
+    let broker = crate::CONTROL_RELOAD_HTTPS_PIN
+        .scope(pin, deployment.serving())
+        .await;
+    let (result, _) = run(&broker.active(), FETCH, json!({}), None).await;
+    assert_eq!(result.result.outcome, Succeeded, "{result:?}");
+    let mut heard = service.api.requests.try_iter();
+    for (method, host, login) in [
+        ("POST", "api.example.com", bearer(TOKEN_A)),
+        ("GET", "a.b.example.com", None),
+    ] {
+        let request = heard.next().expect("one request per host");
+        let text = std::str::from_utf8(&request).unwrap();
+        assert!(text.starts_with(&format!("{method} /items HTTP/1.1\r\n")));
+        assert!(text.contains(&format!("\r\nhost: {host}\r\n")));
+        assert_eq!(Heard::new(request).authorization, login);
+    }
+    assert!(heard.next().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signed_login_follows_the_binding_for_named_and_host_selected_requests() {
     use crate::secrets::signed_jwt_tests::{KEY, published};

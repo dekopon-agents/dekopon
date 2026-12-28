@@ -23,6 +23,7 @@ const WEBP: &str = "image/webp";
 const PDF: &str = "application/pdf";
 const HEIC: &str = "image/heic";
 const HEIF: &str = "image/heif";
+const OGG: &str = "audio/ogg";
 const DOWNLOAD_HOST: &str = "lookaside.fbsbx.com";
 const DOWNLOAD_PATH: &str = "/whatsapp_business/attachments/";
 
@@ -78,7 +79,7 @@ pub(super) fn declared_mime(media: &Value) -> &'static str {
         Some(WEBP) => WEBP,
         Some(HEIC) => HEIC,
         Some(HEIF) => HEIF,
-        Some("audio/ogg") => "audio/ogg",
+        Some(OGG) => OGG,
         Some("audio/mpeg") => "audio/mpeg",
         Some("audio/mp4") => "audio/mp4",
         Some("audio/aac") => "audio/aac",
@@ -431,6 +432,29 @@ async fn json_response(response: reqwest::Response) -> Result<Value, TransportEr
     })
 }
 
+fn is_mono_ogg_opus(bytes: &[u8]) -> bool {
+    let Some((header, rest)) = bytes.split_first_chunk::<27>() else {
+        return false;
+    };
+    if !header.starts_with(b"OggS\0\x02") {
+        return false;
+    }
+    let Some((segments, data)) = rest.split_at_checked(usize::from(header[26])) else {
+        return false;
+    };
+    let Some((&last, full)) = segments.split_last() else {
+        return false;
+    };
+    // RFC 7845 §3 requires the identification packet to finish alone on the first page.
+    let len = full.len() * 255 + usize::from(last);
+    full.iter().all(|&size| size == 255)
+        && last < 255
+        && len >= 19
+        && data.len() >= len
+        && data.starts_with(b"OpusHead")
+        && data.get(9) == Some(&1)
+}
+
 #[derive(Clone, Copy)]
 enum UploadKind {
     Image,
@@ -442,7 +466,7 @@ impl UploadKind {
     const TYPES: [(&'static str, Self); 8] = [
         (PNG, Self::Image),
         (JPEG, Self::Image),
-        ("audio/ogg", Self::Audio),
+        (OGG, Self::Audio),
         ("audio/mpeg", Self::Audio),
         ("audio/mp4", Self::Audio),
         ("audio/aac", Self::Audio),
@@ -575,6 +599,12 @@ impl WhatsappDriver {
     ) -> Result<(), TransportError> {
         let bytes = image.bytes.len();
         let kind = upload_plan.kind.field();
+        let voice = image.media_type == OGG && is_mono_ogg_opus(&image.bytes);
+        let mime = if voice {
+            "audio/ogg; codecs=opus"
+        } else {
+            &image.media_type
+        };
         let upload = tracing::info_span!(
             "whatsapp.image_upload",
             media = kind,
@@ -593,7 +623,7 @@ impl WhatsappDriver {
                         bytes.len() as u64,
                     )
                     .file_name(image.filename.clone())
-                    .mime_str(&image.media_type)?;
+                    .mime_str(mime)?;
                     let form = reqwest::multipart::Form::new()
                         .text("messaging_product", "whatsapp")
                         .part("file", part);
@@ -632,6 +662,9 @@ impl WhatsappDriver {
                 "type": kind,
             });
             payload[kind] = json!({"id": id});
+            if voice {
+                payload[kind]["voice"] = json!(true);
+            }
             if let Some(caption) = caption {
                 payload[kind]["caption"] = json!(caption);
             }

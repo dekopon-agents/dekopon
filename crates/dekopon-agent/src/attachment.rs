@@ -68,6 +68,8 @@ impl GeneratedImage {
             "audio/mp4" => "m4a",
             "audio/aac" => "aac",
             "audio/amr" => "amr",
+            "audio/wav" | "audio/x-wav" => "wav",
+            "audio/flac" => "flac",
             "text/plain" => "txt",
             "application/pdf" => "pdf",
             "text/markdown" => "md",
@@ -1408,6 +1410,9 @@ mod tests {
     #[test]
     fn outbound_names_follow_the_content_type() {
         for (content_type, extension) in [
+            ("audio/wav", "wav"),
+            ("audio/x-wav", "wav"),
+            ("audio/flac", "flac"),
             ("text/markdown", "md"),
             ("text/x-unknown", "txt"),
             ("application/octet-stream", "bin"),

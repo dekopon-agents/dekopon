@@ -161,14 +161,9 @@ impl HttpConstraints {
                 maximum: MAX_HTTP_SCOPE_ENTRIES,
             });
         }
-        if let Some(value) = self
-            .allowed_hosts
-            .iter()
-            .find(|value| !is_authority_scope(value))
-        {
-            return Err(HttpConstraintsError::InvalidHost {
-                value: value.clone(),
-            });
+        let hosts = HostScope::WithSubdomains.invalid_hosts(&self.allowed_hosts);
+        if !hosts.is_empty() {
+            return Err(HttpConstraintsError::InvalidHosts { hosts });
         }
         if let Some(value) = self
             .allowed_methods
@@ -251,9 +246,58 @@ impl HttpConstraints {
     }
 }
 
-fn is_authority_scope(value: &str) -> bool {
+#[derive(Clone, Copy)]
+pub enum HostScope {
+    Exact,
+    WithSubdomains,
+}
+
+impl HostScope {
+    pub fn invalid_destinations(self, entries: &[String]) -> impl Iterator<Item = &String> {
+        self.invalid(entries, is_destination_scope)
+    }
+
+    fn invalid_hosts(self, hosts: &[String]) -> Vec<String> {
+        self.invalid(hosts, |host| {
+            host.len() <= MAX_HTTP_HOST_BYTES && is_destination_scope(host)
+        })
+        .cloned()
+        .collect()
+    }
+
+    fn invalid(self, entries: &[String], exact: fn(&str) -> bool) -> impl Iterator<Item = &String> {
+        let mut seen = BTreeSet::new();
+        entries
+            .iter()
+            .filter(move |entry| match (self, entry.strip_prefix("*.")) {
+                (Self::WithSubdomains, Some(suffix)) => {
+                    !is_dns_hostname(suffix) || !seen.insert(suffix.to_ascii_lowercase())
+                }
+                (Self::Exact, _) | (Self::WithSubdomains, None) => !exact(entry),
+            })
+    }
+}
+
+#[must_use]
+pub fn is_dns_hostname(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && host
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[must_use]
+pub fn is_destination_scope(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= MAX_HTTP_HOST_BYTES
         && value.trim() == value
         && !value
             .bytes()
@@ -293,8 +337,10 @@ pub enum HttpConstraintsError {
     NoMethods,
     #[error("HTTP authorization allows at most {maximum} host or method entries")]
     TooManyEntries { maximum: usize },
-    #[error("HTTP allowed host {value:?} is not an exact authority")]
-    InvalidHost { value: String },
+    #[error(
+        "invalid allowedHosts entries {hosts:?}: use a host, host:port or a single entry per *.example.com pattern"
+    )]
+    InvalidHosts { hosts: Vec<String> },
     #[error("HTTP allowed method {value:?} is not an exact HTTP method token")]
     InvalidMethod { value: String },
     #[error("HTTP authorization limits must be greater than zero")]
@@ -425,15 +471,20 @@ impl SecretUseGrant {
             || self.allowed_methods.len() > MAX_HTTP_SCOPE_ENTRIES
             || self.allowed_paths.len() > MAX_HTTP_SCOPE_ENTRIES
             || self
-                .allowed_hosts
-                .iter()
-                .any(|value| !is_authority_scope(value))
-            || self
                 .allowed_methods
                 .iter()
                 .any(|value| value.len() > MAX_HTTP_METHOD_BYTES || !is_http_token(value))
         {
             return Err(SecretUseGrantError::InvalidScope);
+        }
+        let scope = if self.sink == SecretSinkKind::Nothing {
+            HostScope::WithSubdomains
+        } else {
+            HostScope::Exact
+        };
+        let hosts = scope.invalid_hosts(&self.allowed_hosts);
+        if !hosts.is_empty() {
+            return Err(SecretUseGrantError::InvalidHosts { hosts });
         }
         for path in &self.allowed_paths {
             path.validate()?;
@@ -502,6 +553,10 @@ pub enum SecretUseGrantError {
     EmptyScope,
     #[error("secret use scopes are oversized or structurally invalid")]
     InvalidScope,
+    #[error(
+        "invalid allowedHosts entries {hosts:?}: use exact authorities or, only for sink: none, a single entry per *.example.com pattern"
+    )]
+    InvalidHosts { hosts: Vec<String> },
     #[error("secret path {path:?} is not canonical")]
     InvalidPath { path: String },
     #[error(
@@ -1063,38 +1118,22 @@ mod tests {
             ),
             (
                 HttpConstraints {
-                    allowed_hosts: vec![" api.github.com".to_owned()],
+                    allowed_hosts: [
+                        " api.example.com",
+                        "*",
+                        "a/b",
+                        "",
+                        "*.example.com",
+                        "*.EXAMPLE.com",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
                     ..valid.clone()
                 },
-                HttpConstraintsError::InvalidHost {
-                    value: " api.github.com".to_owned(),
-                },
-            ),
-            (
-                HttpConstraints {
-                    allowed_hosts: vec!["*".to_owned()],
-                    ..valid.clone()
-                },
-                HttpConstraintsError::InvalidHost {
-                    value: "*".to_owned(),
-                },
-            ),
-            (
-                HttpConstraints {
-                    allowed_hosts: vec!["a/b".to_owned()],
-                    ..valid.clone()
-                },
-                HttpConstraintsError::InvalidHost {
-                    value: "a/b".to_owned(),
-                },
-            ),
-            (
-                HttpConstraints {
-                    allowed_hosts: vec![String::new()],
-                    ..valid.clone()
-                },
-                HttpConstraintsError::InvalidHost {
-                    value: String::new(),
+                HttpConstraintsError::InvalidHosts {
+                    hosts: [" api.example.com", "*", "a/b", "", "*.EXAMPLE.com"]
+                        .map(String::from)
+                        .to_vec(),
                 },
             ),
             (

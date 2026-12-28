@@ -131,12 +131,7 @@ impl LoginDesk<'_> {
         picked: &mut BTreeMap<String, HostLogin>,
     ) -> Result<HostLogin, LoginRefusal> {
         let host = request.host();
-        let Some(binding) = self.defaults.iter().find(|binding| {
-            binding
-                .allowed_hosts
-                .iter()
-                .any(|allowed| request.reaches(allowed))
-        }) else {
+        let Some(binding) = request.select(self.defaults, |binding| &binding.allowed_hosts) else {
             self.broker.record_unbound_host(
                 &self.login_use(nth),
                 self.listed.iter().cloned().collect(),

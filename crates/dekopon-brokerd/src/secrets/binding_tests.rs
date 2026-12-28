@@ -333,6 +333,63 @@ async fn an_entry_that_sends_nothing_takes_no_source_and_every_other_entry_needs
 }
 
 #[tokio::test]
+async fn check_and_boot_name_invalid_destinations_and_starred_bearer_bindings() {
+    let directory = tempfile::tempdir().unwrap();
+    let map = directory.path().join("map.yaml");
+    let document = br#"apiVersion: dekopon.dev/secret-map/v1alpha1
+mapRevision: test
+secrets:
+  - drn: drn:secret:example/key
+    source: {kind: secureFile, path: /run/key}
+    destinations: ["*.example.com"]
+    bindings:
+      - id: login
+        capabilities: [http-probe.fetch]
+        sink: httpBearer
+        allowedHosts: ["*.example.com"]
+        allowedMethods: [GET]
+        allowedPaths: [{match: exact, path: /}]
+  - drn: drn:secret:example/files
+    destinations: ["*", "a.*.com", "*example.com", "*.example.com:8443", "*.example.com"]
+    bindings:
+      - id: files
+        capabilities: [http-probe.fetch]
+        sink: none
+        allowedHosts: ["a.example.com", "*.example.com:8443"]
+        allowedMethods: [GET]
+        allowedPaths: [{match: exact, path: /}]
+"#;
+    write(&map, document).await;
+    for loaded in [
+        super::load_shapes(&map, uid(), None, &mut Vec::new())
+            .await
+            .map(drop),
+        super::load_with_bytes(&map, uid()).await.map(drop),
+    ] {
+        let Err(SecretMapError::Validation { problems }) = loaded else {
+            panic!("expected invalid host scopes: {loaded:?}");
+        };
+        let expected = [
+            ("key invalid destination", "*.example.com"),
+            ("key binding #1 is invalid", "*.example.com"),
+            ("files invalid destination", "*"),
+            ("files invalid destination", "a.*.com"),
+            ("files invalid destination", "*example.com"),
+            ("files invalid destination", "*.example.com:8443"),
+            ("files binding #1 allows host", "a.example.com"),
+            ("files binding #1 is invalid", "*.example.com:8443"),
+        ];
+        assert_eq!(problems.len(), expected.len(), "{problems:?}");
+        for (problem, (cause, host)) in problems.iter().zip(expected) {
+            assert!(
+                problem.contains(cause) && problem.contains(&format!("{host:?}")),
+                "{problem}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_entry_needs_destinations_that_cover_every_binding_host() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let map = directory.path().join("map.yaml");

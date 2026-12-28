@@ -598,8 +598,12 @@ impl Probe {
 
     #[cfg(test)]
     pub(crate) fn scripted_for_test(script: &str) -> Self {
+        Self::for_events(script.to_owned())
+    }
+
+    fn for_events(script: String) -> Self {
         Self {
-            script: script.to_owned(),
+            script,
             prev: CheckOutput::Waiting(String::new()),
             purpose: WatchPurpose::Ordinary,
             post: false,
@@ -1013,7 +1017,8 @@ impl SessionWakes {
 impl WakeRegistrar for SessionWakes {
     fn subscribe(
         &self,
-        request: dekopon_agent::wake::SubscriptionRequest,
+        mut request: dekopon_agent::wake::SubscriptionRequest,
+        tree: &TreeContext,
     ) -> Result<Subscribed, WakeRefusal> {
         use dekopon_agent::wake::WatchConsent;
         let asked = match request.consent {
@@ -1044,10 +1049,17 @@ impl WakeRegistrar for SessionWakes {
                     &request.links,
                     &request.conclusions,
                     &request.branches,
+                    &request.script,
                     &request.note,
                 )
             },
         )?;
+        if let Some(script) = request.script.take() {
+            request.script = Some(
+                self.baseline(&self.anchor, script, Baseline::Watch, tree)?
+                    .script,
+            );
+        }
         self.store.subscribe(
             anchor,
             request,
@@ -1268,7 +1280,7 @@ pub(crate) fn skipped_tick(store: &WakeStore, wake: WakeId, again: SystemTime) -
 }
 
 pub(crate) fn run_tick(
-    tick: Tick,
+    mut tick: Tick,
     store: &WakeStore,
     broker: &ResolvedBroker,
     runtime: &tokio::runtime::Handle,
@@ -1280,30 +1292,44 @@ pub(crate) fn run_tick(
         exit: ExitCode::DENIED,
         output: output.to_owned(),
     };
-    let unauthorized = "[gateway: this watch is no longer authorized]";
-    let verdict = match shell {
-        None => Ok(refused(
-            "[gateway: no route answers this chat as its scheduled agent]",
-        )),
-        Some(shell) => match tick.anchor().probe_leg(broker, runtime, store.stopping()) {
-            Ok(mut leg) => {
-                if let Some(jobs) = job_control {
-                    leg = leg.with_job_control(Arc::new(jobs));
+    let timer = tick.batch.is_none();
+    let unauthorized = || timer.then(|| refused("[gateway: this watch is no longer authorized]"));
+    let verdict =
+        match shell {
+            None => Ok(timer
+                .then(|| refused("[gateway: no route answers this chat as its scheduled agent]"))),
+            Some(shell) => match tick.anchor().probe_leg(broker, runtime, store.stopping()) {
+                Ok(mut leg) => {
+                    if let Some(jobs) = job_control {
+                        leg = leg.with_job_control(Arc::new(jobs));
+                    }
+                    let authorization = "gateway-actions.check-watch";
+                    let mut answer =
+                        shell.authorize_host_action(&leg, authorization, serde_json::json!({}));
+                    if let HostActionAnswer::Allowed = answer
+                        && let Some(batch) = &mut tick.batch
+                    {
+                        answer = batch.authorize(|link| {
+                            shell.authorize_host_action(
+                                &leg,
+                                DELIVER_WAKE_CAPABILITY,
+                                serde_json::json!(link.event()),
+                            )
+                        });
+                    }
+                    match answer {
+                        HostActionAnswer::Allowed => Ok(Some(tick.run(&leg, &shell))),
+                        HostActionAnswer::Denied => Ok(unauthorized()),
+                        HostActionAnswer::Unanswered { cause } => Err(("unanswered", cause)),
+                    }
                 }
-                let authorization = "gateway-actions.check-watch";
-                match shell.authorize_host_action(&leg, authorization, serde_json::json!({})) {
-                    HostActionAnswer::Allowed => Ok(tick.run(&leg, &shell)),
-                    HostActionAnswer::Denied => Ok(refused(unauthorized)),
-                    HostActionAnswer::Unanswered { cause } => Err(("unanswered", cause)),
-                }
-            }
-            Err(ProbeLegError::Refused) => Ok(refused(unauthorized)),
-            Err(ProbeLegError::Unavailable) => Err((
-                "broker-unavailable",
-                "the broker could not be reached".to_owned(),
-            )),
-        },
-    };
+                Err(ProbeLegError::Refused) => Ok(unauthorized()),
+                Err(ProbeLegError::Unavailable) => Err((
+                    "broker-unavailable",
+                    "the broker could not be reached".to_owned(),
+                )),
+            },
+        };
     // A cut script can still exit 0 or 1, so no verdict is trusted once the gateway is stopping.
     if store.stopping().is_cancelled() {
         record_skipped_tick(wake, "stopping", "the gateway is stopping");
@@ -1317,10 +1343,14 @@ pub(crate) fn run_tick(
         }
     };
     let failed = match verdict {
-        Verdict::Failed { .. } => true,
-        Verdict::Fire { .. } | Verdict::Wait { .. } => false,
+        Some(Verdict::Failed { .. }) => true,
+        Some(Verdict::Fire { .. } | Verdict::Wait { .. }) | None => false,
     };
-    let result = match tick.resolve(store, verdict, SystemTime::now()) {
+    let resolved = match verdict {
+        Some(verdict) => tick.resolve(store, verdict, SystemTime::now()),
+        None => tick.resolve_check(store, None, SystemTime::now()),
+    };
+    let result = match resolved {
         Ok(Resolved::Rearmed) => TickResult::Rearmed,
         Ok(Resolved::Gone) | Err(crate::store::StoreFailed) => TickResult::Gone,
         Ok(Resolved::Fired(delivery)) => {
