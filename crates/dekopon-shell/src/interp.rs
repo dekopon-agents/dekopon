@@ -2175,7 +2175,7 @@ impl<'a> Evaluator<'a> {
                         status
                     && stage.budget.gateway().is_some()
                 {
-                    writer.fail(limit);
+                    writer.fail_if_empty(limit);
                 }
                 let enclosing = if inherited { stage.stdin.pop() } else { None };
                 let diagnostics = stage

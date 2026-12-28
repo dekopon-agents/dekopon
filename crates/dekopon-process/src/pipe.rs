@@ -34,14 +34,15 @@ pub enum WriteOutcome {
 #[derive(Debug)]
 pub struct PipeWriter<C = ()> {
     sender: SyncSender<Result<Vec<u8>, LimitExceeded>>,
+    sent_bytes: bool,
     context: C,
     observe: fn(usize, bool, &C),
 }
 
 impl<C> PipeWriter<C> {
-    // Queue the failure after any finished jobs so a reader can drain them without seeing clean EOF.
-    pub fn fail(self, limit: LimitExceeded) {
-        if self.sender.send(Err(limit)).is_err() {
+    // Filters need EOF to flush completed output, but EOF on a refused empty pipe would let wc report zero.
+    pub fn fail_if_empty(self, limit: LimitExceeded) {
+        if !self.sent_bytes && self.sender.send(Err(limit)).is_err() {
             (self.observe)(0, false, &self.context);
         }
     }
@@ -52,6 +53,7 @@ impl<C> PipeWriter<C> {
                 (self.observe)(0, false, &self.context);
                 return WriteOutcome::ReaderGone;
             }
+            self.sent_bytes = true;
             (self.observe)(chunk.len(), true, &self.context);
         }
         WriteOutcome::Accepted
@@ -252,6 +254,7 @@ pub fn pipe<R, W>(
     (
         PipeWriter {
             sender,
+            sent_bytes: false,
             context: writer_context,
             observe: write,
         },

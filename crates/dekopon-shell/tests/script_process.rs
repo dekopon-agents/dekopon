@@ -625,23 +625,56 @@ fn a_command_the_gateway_cannot_start_stops_the_check_before_a_later_stage_answe
 }
 
 #[test]
+fn a_later_call_refusal_preserves_filtered_answers() {
+    let limits = Limits::default();
+    let shell = interpreter(limits);
+    let lines = "for i in 3 1 2; do upper $i; echo; done";
+    let partial = "for i in 3 1 2; do upper $i; done";
+    for (producer, filter, expected) in [
+        (lines, "sort", "1\n3\n"),
+        (lines, "tail -n 20", "3\n1\n"),
+        (lines, "jq -s -c .", "[3,1]\n"),
+        (partial, "sed 's/^/got:/'", "got:31"),
+        (partial, "{ read -r line; echo got:$line; }", "got:31\n"),
+    ] {
+        let script = format!("{producer} | {filter}");
+        let provider = Provider::default();
+        let tree = TreeContext::new(limits, CallBudget::new(2), shell_threads());
+        let outcome = shell.run_with_tree(&script, &provider, &tree);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
+        assert_eq!(provider.sizes.lock().len(), 2, "{script}");
+        assert_eq!(tree.calls().used(), 2, "{script}");
+        assert_eq!(
+            outcome.output,
+            format!("{expected}dekopon-shell: the turn's capability-call budget of 2 is spent"),
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn a_refused_file_read_preserves_finished_job_output_through_the_pipeline() {
     let limits = Limits {
         max_capability_calls: 1,
         ..Limits::default()
     };
-    let provider = Provider::default();
-    let outcome = check_with(
-        "upper first > out; { echo done & cat notes.md; } | cat | sed 's/^/got:/'",
-        limits,
-        &provider,
-    );
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-    assert_eq!(
-        outcome.output,
-        "got:done\nno background slots here, so this job runs in the foreground\n[1]\ndekopon-shell: the turn's capability-call budget of 1 is spent"
-    );
-    assert_eq!(provider.sizes.lock().len(), 1);
+    for (producer, expected) in [
+        ("upper first > out; { echo done & cat notes.md; }", "done\n"),
+        ("{ upper first & cat notes.md; }", "FIRST"),
+    ] {
+        let provider = Provider::default();
+        let script = format!("{producer} | cat | sed 's/^/got:/'");
+        let outcome = check_with(&script, limits, &provider);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
+        assert_eq!(
+            outcome.output,
+            format!(
+                "got:{expected}no background slots here, so this job runs in the foreground\n[1]\ndekopon-shell: the turn's capability-call budget of 1 is spent"
+            ),
+            "{script}"
+        );
+        assert_eq!(provider.sizes.lock().len(), 1, "{script}");
+    }
 }
 
 #[test]
