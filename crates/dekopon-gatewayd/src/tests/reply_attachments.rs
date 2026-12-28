@@ -2404,7 +2404,8 @@ async fn only_the_uploads_own_share_can_be_changed_when_the_file_is_shared_elsew
                     .expect("the answer is shared");
             } else {
                 let replier = driver.slack().expect("a Slack driver");
-                let mut sent = crate::transport::slack::Sent::default();
+                let mut receipt = crate::transport::receipt::Receipt::default();
+                let mut sent = crate::transport::slack::Sent::new(&mut receipt);
                 replier
                     .post_now(&inbound.reply, reply, &CancelSignal::never(), &mut sent)
                     .await
@@ -2640,11 +2641,34 @@ enum Lost {
     Share,
     ShareRefused,
     ShareWithTheWords,
+    MixedShare,
+    MixedPost,
     ShareAfterLongText,
     AnswerEdit,
     PostShare,
     PostTextAfterRefusedShare,
     DiscordFile,
+}
+
+impl Lost {
+    fn mixed(self) -> bool {
+        matches!(self, Self::MixedShare | Self::MixedPost)
+    }
+
+    fn create(self) -> &'static str {
+        if self.mixed() {
+            "probe upper --text create; probe upper --text another"
+        } else {
+            "probe upper --text create"
+        }
+    }
+
+    fn posts(self) -> bool {
+        matches!(
+            self,
+            Self::MixedPost | Self::PostShare | Self::PostTextAfterRefusedShare
+        )
+    }
 }
 
 fn chat_losing(lost: Lost, sends: Arc<AtomicUsize>) -> String {
@@ -2655,9 +2679,12 @@ fn chat_losing(lost: Lost, sends: Arc<AtomicUsize>) -> String {
             sends.fetch_add(1, Ordering::SeqCst);
         }
         let no_answer = match lost {
-            Lost::Share | Lost::ShareWithTheWords | Lost::ShareAfterLongText | Lost::PostShare => {
-                path == "/api/files.completeUploadExternal"
-            }
+            Lost::Share
+            | Lost::MixedShare
+            | Lost::MixedPost
+            | Lost::ShareWithTheWords
+            | Lost::ShareAfterLongText
+            | Lost::PostShare => path == "/api/files.completeUploadExternal",
             Lost::AnswerEdit => path == "/api/chat.update",
             Lost::PostTextAfterRefusedShare => {
                 path == "/api/chat.postMessage" && body.contains("unsure")
@@ -2669,6 +2696,9 @@ fn chat_losing(lost: Lost, sends: Arc<AtomicUsize>) -> String {
             return Vec::new();
         }
         let body = match path {
+            "/api/files.getUploadURLExternal" if lost.mixed() && body.contains("asset-1.pdf") => {
+                json!({"ok":false, "error":"access_denied"})
+            }
             "/api/files.getUploadURLExternal" => json!({
                 "ok": true, "file_id": "f-0", "upload_url": format!("{}/upload", own.lock()),
             }),
@@ -2689,6 +2719,30 @@ fn chat_losing(lost: Lost, sends: Arc<AtomicUsize>) -> String {
 const DID_NOT: &str = "[gateway: a previous asset send did not complete: asset-1.pdf (chat-asset:1). Sent flags remain set; no automatic retry was made.]";
 const MAY: &str = "[gateway: a previous asset send may not have arrived: asset-1.pdf (chat-asset:1). The person may already have it; ask before making or sending it again.]";
 const WORDS: &str = "[gateway: Your previous answer may not have been delivered (request). The person may have seen it.]";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_share_reply_leaves_only_the_uploaded_file_uncertain() {
+    let second = MAY.replace("asset-1.pdf (chat-asset:1)", "asset-2.pdf (chat-asset:2)");
+    for (lost, between, expected) in [
+        (
+            Lost::MixedShare,
+            Between::Nothing,
+            &[DID_NOT, second.as_str(), WORDS][..],
+        ),
+        (
+            Lost::MixedPost,
+            Between::Nothing,
+            &[DID_NOT, second.as_str()],
+        ),
+        (
+            Lost::MixedPost,
+            Between::Restart,
+            &[DID_NOT, second.as_str()],
+        ),
+    ] {
+        check_delivery_notices(lost, between, expected).await;
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_restart() {
@@ -2770,15 +2824,22 @@ fn budget_refusal() -> dekopon_model_token_governor::Refusal {
 async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str]) {
     let directory = temporary();
     let journal = temporary();
-    let posts = matches!(lost, Lost::PostShare | Lost::PostTextAfterRefusedShare);
     let mut replies = vec![
         plain_response(post_listing()),
         plain_response(upper_proposal("create")),
         asset_response(b"%PDF-1.7", "application/pdf"),
-        plain_response(upper_proposal("send")),
-        queued_response(1),
     ];
-    if posts {
+    if lost.mixed() {
+        replies.push(plain_response(upper_proposal("another")));
+        replies.push(asset_response(b"%PDF-1.6", "application/pdf"));
+    }
+    replies.push(plain_response(upper_proposal("send")));
+    replies.push(queued_response_of(if lost.mixed() {
+        vec![1, 2]
+    } else {
+        vec![1]
+    }));
+    if lost.posts() {
         replies.push(plain_response(post_proposal("unsure")));
         replies.push(queued_response_of(vec![]));
     }
@@ -2791,8 +2852,8 @@ async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str])
     let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
     let over_budget = budget_refusal();
     let mut turns = vec![
-        Ok(script_call("probe upper --text create")),
-        Ok(script_call(if posts {
+        Ok(script_call(lost.create())),
+        Ok(script_call(if lost.posts() {
             "probe upper --text send; chat slack message post unsure"
         } else {
             "probe upper --text send"
@@ -2801,6 +2862,8 @@ async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str])
             Lost::ShareAfterLongText => answer(&"word ".repeat(2_600)),
             Lost::Share
             | Lost::ShareRefused
+            | Lost::MixedShare
+            | Lost::MixedPost
             | Lost::ShareWithTheWords
             | Lost::AnswerEdit
             | Lost::PostShare
@@ -2831,6 +2894,8 @@ async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str])
         }
         Lost::Share
         | Lost::ShareRefused
+        | Lost::MixedShare
+        | Lost::MixedPost
         | Lost::ShareWithTheWords
         | Lost::ShareAfterLongText
         | Lost::AnswerEdit

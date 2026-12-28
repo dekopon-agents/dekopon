@@ -78,78 +78,67 @@ impl Receipt {
             || self.files.iter().any(|file| file.attempt.may_have_landed())
     }
 
-    pub(crate) fn files_line(&mut self) -> Option<String> {
+    pub(crate) fn take_files_line(&mut self) -> Option<String> {
         if self.rest != Attempt::Confirmed {
             return None;
         }
-        let mut missing = Vec::new();
-        let mut unclear = Vec::new();
-        for file in &mut self.files {
-            let group = match file.attempt {
-                Attempt::Held | Attempt::Refused => &mut missing,
-                Attempt::Unconfirmed => &mut unclear,
-                Attempt::Confirmed => continue,
-            };
-            if let Some(name) = file.untold.take() {
-                group.push(name);
-            }
-        }
-        let mut lines = Vec::new();
-        if !missing.is_empty() {
-            lines.push(not_attached("", &missing.join(", ")));
-        }
-        if !unclear.is_empty() {
-            lines.push(may_not_have_attached(&unclear.join(", ")));
-        }
-        (!lines.is_empty()).then(|| lines.join("\n"))
+        let line = self.files_line(Notice::Remaining);
+        self.dismiss_files_line();
+        line
     }
 
-    fn legacy(&mut self, error: &TransportError) {
-        if let TransportError::Undelivered {
-            confirmed,
-            fate,
-            files,
-            ..
-        } = error
-        {
-            self.confirmed = self.confirmed.max(*confirmed);
-            for file in &mut self.files {
-                file.attempt = (*files).into();
-            }
-            if self.rest != Attempt::Confirmed {
-                self.rest = (*fate).into();
-            } else if *files == PostFate::Unconfirmed {
-                return;
-            }
-        } else if let TransportError::AnswerStopped { confirmed } = error {
-            self.confirmed = self.confirmed.max(*confirmed);
-        } else if let TransportError::AttachmentsMissing { failed } = error {
-            self.sending(Part::Batch(self.length))
-                .mark(Attempt::Confirmed);
-            for (i, file) in self.files.iter_mut().enumerate() {
-                if failed.contains(&i) {
-                    file.attempt = Attempt::Refused;
-                }
-            }
-        } else if let TransportError::AttachmentsUnconfirmed = error {
-            self.sending(Part::Words(self.length))
-                .mark(Attempt::Confirmed);
-        } else if self.rest != Attempt::Confirmed {
-            return;
-        }
+    pub(super) fn dismiss_files_line(&mut self) {
         for file in &mut self.files {
             file.untold = None;
         }
     }
+
+    pub(super) fn append_refused_files(&self, text: &mut String) {
+        if let Some(line) = self.files_line(Notice::Uploads) {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&line);
+        }
+    }
+
+    pub(crate) fn refusals_reported(&mut self) {
+        for file in &mut self.files {
+            if file.attempt == Attempt::Refused {
+                file.untold = None;
+            }
+        }
+    }
+
+    fn files_line(&self, notice: Notice) -> Option<String> {
+        let mut missing = Vec::new();
+        let mut unclear = Vec::new();
+        for file in &self.files {
+            let Some(name) = file.untold.as_deref() else {
+                continue;
+            };
+            match (notice, file.attempt) {
+                (_, Attempt::Refused) | (Notice::Remaining, Attempt::Held) => missing.push(name),
+                (Notice::Remaining, Attempt::Unconfirmed) => unclear.push(name),
+                (_, Attempt::Confirmed)
+                | (Notice::Uploads, Attempt::Held | Attempt::Unconfirmed) => {}
+            }
+        }
+        let mut lines = Vec::new();
+        if !missing.is_empty() {
+            lines.push(format!("Not attached: {}", missing.join(", ")));
+        }
+        if !unclear.is_empty() {
+            lines.push(format!("I may not have attached: {}.", unclear.join(", ")));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
 }
 
-pub(super) fn not_attached(text: &str, names: &str) -> String {
-    let gap = if text.is_empty() { "" } else { "\n\n" };
-    format!("{text}{gap}Not attached: {names}")
-}
-
-pub(super) fn may_not_have_attached(names: &str) -> String {
-    format!("I may not have attached: {names}.")
+#[derive(Clone, Copy)]
+enum Notice {
+    Uploads,
+    Remaining,
 }
 
 pub(crate) struct Sending<'a> {
@@ -255,9 +244,6 @@ impl Sending<'_> {
             Ok(()) => Attempt::Confirmed,
             Err(error) => error.fate().into(),
         });
-        if let (Part::Batch(_), Err(error)) = (self.part, &result) {
-            self.receipt.legacy(error);
-        }
         result
     }
 }

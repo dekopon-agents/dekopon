@@ -424,7 +424,9 @@ impl SlackReplier {
             .insert(key.clone(), State::Posting { task, stop });
         // A stop ends only the waits between tries: a try already on its way may reach Slack with
         // live buttons, so it is followed to its end and the closed entry has it edited.
-        let posted = self.post_message(channel_id, &body, &stopped, None).await;
+        let posted = self
+            .post_message(channel_id, &body, &stopped, None, None)
+            .await;
         let cancelled = {
             let mut questions = self.questions.lock();
             let state = questions.take(&key);
@@ -445,7 +447,7 @@ impl SlackReplier {
                         };
                         questions.insert(key, kept);
                     }
-                    return Err(failure.after(0));
+                    return Err(failure.into_error());
                 }
             };
             match state {

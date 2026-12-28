@@ -52,15 +52,15 @@ impl Delivery {
         let confirmed = receipt.confirmed();
         let words = match result {
             Ok(()) => Words::Arrived,
-            Err(TransportError::AnswerStopped { .. }) => Words::Stopped { confirmed },
+            Err(TransportError::AnswerStopped) => Words::Stopped { confirmed },
             Err(error) => {
-                let source = report(&error, receipt.has_confirmed());
+                report(&error, receipt.has_confirmed());
                 match receipt.rest() {
                     Attempt::Confirmed => Words::Arrived,
                     rest @ (Attempt::Held | Attempt::Refused | Attempt::Unconfirmed) => {
                         Words::Lost {
                             confirmed,
-                            cause: source.category(),
+                            cause: error.category(),
                             answer: UndeliveredAnswer {
                                 fate: if rest == Attempt::Unconfirmed {
                                     PostFate::Unconfirmed
@@ -68,7 +68,7 @@ impl Delivery {
                                     PostFate::Refused
                                 },
                                 rest: confirmed > 0,
-                                said: UndeliveredAnswer::said(source, service),
+                                said: UndeliveredAnswer::said(&error, service),
                             },
                         }
                     }
@@ -76,7 +76,7 @@ impl Delivery {
             }
         };
         let owed = if words == Words::Arrived {
-            receipt.files_line()
+            receipt.take_files_line()
         } else {
             None
         };
@@ -131,22 +131,13 @@ impl Delivery {
     }
 }
 
-fn report(error: &TransportError, partial: bool) -> &TransportError {
+fn report(error: &TransportError, partial: bool) {
     let mut category = error.category();
     let mut causes = dekopon_core::cause_chain(error);
     let mut cause = None;
     let mut service_code = None;
     let mut status = None;
-    let mut source = error;
-    if let TransportError::Undelivered { source: inner, .. } = error {
-        source = inner;
-        cause = Some(source.category());
-    } else if partial
-        && !matches!(
-            error,
-            TransportError::AttachmentsMissing { .. } | TransportError::AttachmentsUnconfirmed
-        )
-    {
+    if partial {
         category = "partial-delivery";
         cause = Some(error.category());
         causes.insert_str(0, "chat service accepted only part of the reply: ");
@@ -167,5 +158,4 @@ fn report(error: &TransportError, partial: bool) -> &TransportError {
         http.response.status_code = status,
         error = causes
     );
-    source
 }

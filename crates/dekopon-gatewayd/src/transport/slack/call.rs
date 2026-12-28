@@ -10,7 +10,11 @@ use super::{
     CONNECT_RETRY_DELAYS, DEFAULT_PROGRESS_COOLDOWN, LIVENESS_REQUEST_TIMEOUT,
     MAX_PROGRESS_COOLDOWN, request, slack_error,
 };
-use crate::transport::{PostFate, TransportError, request_failed};
+use crate::transport::{
+    PostFate, TransportError,
+    receipt::{Attempt, Sending},
+    request_failed,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum Manner<'a> {
@@ -31,17 +35,17 @@ pub(super) enum Retry {
     ThrottledOrUnclear,
 }
 
-pub(super) struct Call<'a> {
+pub(super) struct Call<'a, 'r> {
     pub(super) method: &'a str,
     pub(super) limit: Duration,
     pub(super) manner: Manner<'a>,
     pub(super) max_bytes: usize,
     pub(super) rate_limit_wait: Option<&'a mut Duration>,
     // Kept current at every await, for a caller whose deadline may drop the call.
-    pub(super) fate: Option<&'a mut PostFate>,
+    pub(super) sending: Option<&'a mut Sending<'r>>,
 }
 
-impl<'a> Call<'a> {
+impl<'a> Call<'a, '_> {
     pub(super) fn now(method: &'a str) -> Self {
         Self {
             method,
@@ -49,7 +53,7 @@ impl<'a> Call<'a> {
             manner: Manner::Now,
             max_bytes: usize::MAX,
             rate_limit_wait: None,
-            fate: None,
+            sending: None,
         }
     }
 
@@ -78,10 +82,7 @@ impl Failed {
             Self::Refused { error, .. } => (PostFate::Refused, error),
             Self::Unclear(error) => (PostFate::Unconfirmed, error),
             Self::Paused => (PostFate::Refused, TransportError::ProgressCooldown),
-            Self::Stopped => (
-                PostFate::Refused,
-                TransportError::AnswerStopped { confirmed: 0 },
-            ),
+            Self::Stopped => (PostFate::Refused, TransportError::AnswerStopped),
         }
     }
 }
@@ -104,10 +105,10 @@ enum Tried {
 }
 
 impl Tried {
-    const fn fate(&self) -> PostFate {
+    const fn attempt(&self) -> Attempt {
         match self {
-            Self::Done(_) | Self::Unclear(_) => PostFate::Unconfirmed,
-            Self::Throttled(_) | Self::Unconnected(_) | Self::Refused { .. } => PostFate::Refused,
+            Self::Done(_) | Self::Unclear(_) => Attempt::Unconfirmed,
+            Self::Throttled(_) | Self::Unconnected(_) | Self::Refused { .. } => Attempt::Held,
         }
     }
 }
@@ -153,7 +154,7 @@ impl Pauses {
     // `request` is asked before each try, after any wait; `None` means it is no longer wanted.
     pub(super) async fn send(
         &self,
-        call: Call<'_>,
+        call: Call<'_, '_>,
         request: impl Fn() -> Option<RequestBuilder>,
     ) -> Result<Value, Failed> {
         let Call {
@@ -162,10 +163,8 @@ impl Pauses {
             manner,
             max_bytes,
             mut rate_limit_wait,
-            fate,
+            mut sending,
         } = call;
-        let mut unread = PostFate::Refused;
-        let fate = fate.unwrap_or(&mut unread);
         let mut connect_delays = CONNECT_RETRY_DELAYS.iter().enumerate();
         let (mut throttled, mut unclear) = (false, false);
         loop {
@@ -190,10 +189,12 @@ impl Pauses {
             let Some(builder) = request() else {
                 return Err(Failed::Stopped);
             };
-            *fate = PostFate::Unconfirmed;
+            if let Some(sending) = &mut sending {
+                sending.mark(Attempt::Unconfirmed);
+            }
             let tried = self.attempt(method, limit, max_bytes, builder).await;
-            if !unclear {
-                *fate = tried.fate();
+            if !unclear && let Some(sending) = &mut sending {
+                sending.mark(tried.attempt());
             }
             let (error, needed_scope) = match (tried, manner) {
                 (Tried::Done(body), _) => return Ok(body),

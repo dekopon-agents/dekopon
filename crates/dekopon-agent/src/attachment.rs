@@ -384,10 +384,7 @@ pub enum PostError {
     #[error("Slack refused the post ({code})")]
     Refused { code: String },
     #[error("Slack delivery unclear ({cause}). Do not retry this post.")]
-    Unclear {
-        cause: &'static str,
-        files: PostFate,
-    },
+    Unclear { cause: &'static str },
     #[error(
         "Slack confirmed the post except for file indices {failed:?} (zero-based). Do not repeat the post."
     )]
