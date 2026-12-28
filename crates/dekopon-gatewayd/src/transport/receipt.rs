@@ -102,8 +102,12 @@ impl Receipt {
         }
     }
 
+    pub(super) fn refused_files_line(&self) -> Option<String> {
+        self.files_line(Notice::Uploads)
+    }
+
     pub(super) fn append_refused_files(&self, text: &mut String) {
-        if let Some(line) = self.files_line(Notice::Uploads) {
+        if let Some(line) = self.refused_files_line() {
             if !text.is_empty() {
                 text.push_str("\n\n");
             }

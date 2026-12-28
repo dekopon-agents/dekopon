@@ -758,6 +758,8 @@ impl ProgressPolicy {
                     }),
                 }
             });
+            // A command deadline can drop the post while its upload notice is in flight.
+            sent.receipt.refusals_reported();
             let files = coordination.record_post(text, &files, sent.receipt);
             let rate_limit_wait = sent.rate_limit_wait;
             // The post has landed by now, so running out of time here only leaves it unnamed.

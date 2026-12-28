@@ -1533,6 +1533,12 @@ impl TextPosts<'_> {
                 }
             };
             if let Err(failure) = posted {
+                match &failure {
+                    PostFailure::Lost(PostFate::Refused, _) => {}
+                    PostFailure::Lost(PostFate::Unconfirmed, _) | PostFailure::Stopped => {
+                        sent.receipt.refusals_reported();
+                    }
+                }
                 let error = failure.into_error();
                 sent.receipt
                     .sending(receipt::Part::Words(part.source.end))
@@ -1540,6 +1546,7 @@ impl TextPosts<'_> {
                 return Err(error);
             }
         }
+        sent.receipt.refusals_reported();
         Ok(())
     }
 
@@ -2825,7 +2832,6 @@ impl SlackReplier {
                 }
             }
         }
-        sent.receipt.refusals_reported();
         if !reply.text.trim().is_empty() {
             TextPosts {
                 driver: self,
@@ -2859,7 +2865,11 @@ impl SlackReplier {
             sent.receipt
                 .sending(receipt::Part::Batch(0))
                 .mark(fate.into());
-            if let Some(line) = sent.receipt.take_files_line()
+            let notice = match fate {
+                PostFate::Refused => sent.receipt.refused_files_line(),
+                PostFate::Unconfirmed => sent.receipt.take_files_line(),
+            };
+            if let Some(line) = notice
                 && let Err(error) = (TextPosts {
                     driver: self,
                     reply: &OutboundReply::text(line),
@@ -5826,6 +5836,101 @@ mod driver_tests {
     }
 
     #[tokio::test]
+    async fn only_a_refused_separate_file_notice_is_owed_after_the_answer_arrives() {
+        const LINE: &str = "Not attached: asset-1.png";
+        let answer = "a".repeat(super::MARKDOWN_MAX_CHARS - 2);
+        for (response, fate, owed) in [
+            (None, None, None),
+            (
+                Some((0, Value::Null)),
+                Some(super::PostFate::Unconfirmed),
+                None,
+            ),
+            (
+                Some((200, json!({"ok": false, "error": "access_denied"}))),
+                Some(super::PostFate::Refused),
+                Some(LINE),
+            ),
+        ] {
+            let mock = spawn_files_mock(move |path, body| match path {
+                "/upload" => Some((403, Value::Null)),
+                "/api/chat.postMessage" if body["text"] == LINE => response.clone(),
+                _ => None,
+            });
+            let reply = OutboundReply::with_images(&answer, vec![png()]);
+            let mut receipt = Receipt::of(&reply);
+            let target = answer_target();
+            let result = replier(&mock.base, SlackExperience::Classic)
+                .send(&target, reply, &mut receipt)
+                .await;
+            assert_eq!(
+                posted_texts(&mock),
+                [format!("{answer}\n\n"), LINE.to_owned()]
+            );
+            assert_eq!(
+                mock.calls()
+                    .iter()
+                    .filter(|(path, _)| path == "/upload")
+                    .count(),
+                1
+            );
+            assert_eq!(shares(&mock), 0);
+            assert_eq!(result.as_ref().err().map(TransportError::fate), fate);
+            assert_eq!(receipt.confirmed(), answer.len());
+            let delivery = Delivery::of(result, receipt, target.service());
+            assert!(delivery.accepted(), "{delivery:?}");
+            assert_eq!(delivery.files, [Attempt::Refused]);
+            assert_eq!(delivery.owed.as_deref(), owed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_or_stopped_answer_owes_no_file_notice() {
+        use crate::progress::Words;
+        let first = "a".repeat(super::MARKDOWN_MAX_CHARS);
+        for stopped in [false, true] {
+            let cancellation = crate::session::SessionCancellation::new();
+            let stop = cancellation.clone();
+            let mock = spawn_files_mock(move |path, body| match path {
+                "/upload" => Some((403, Value::Null)),
+                "/api/chat.postMessage" if stopped => {
+                    assert!(stop.cancel(dekopon_agent::CancelSource::Operator));
+                    None
+                }
+                "/api/chat.postMessage" if body["text"] == "end\n\nNot attached: asset-1.png" => {
+                    Some((200, json!({"ok": false, "error": "access_denied"})))
+                }
+                _ => None,
+            });
+            let end = if stopped { "" } else { "end" };
+            let reply = OutboundReply::with_images(format!("{first}{end}"), vec![png()]);
+            let mut receipt = Receipt::of(&reply);
+            let target = answer_target();
+            let result = replier(&mock.base, SlackExperience::Classic)
+                .answer(&target, reply, &cancellation, &mut Sent::new(&mut receipt))
+                .await;
+            let delivery = Delivery::of(result, receipt, target.service());
+            assert_eq!(delivery.owed, None);
+            assert_eq!(delivery.files, [Attempt::Refused]);
+            match delivery.words {
+                Words::Stopped { confirmed } => {
+                    assert!(stopped);
+                    assert_eq!(confirmed, first.len());
+                }
+                Words::Lost {
+                    confirmed, answer, ..
+                } => {
+                    assert!(!stopped);
+                    assert_eq!(confirmed, first.len());
+                    assert_eq!(answer.fate, super::PostFate::Refused);
+                }
+                Words::Unsaid | Words::Arrived => panic!("{delivery:?}"),
+            }
+            assert_eq!(answer_posts(&mock).len(), if stopped { 1 } else { 2 });
+        }
+    }
+
+    #[tokio::test]
     async fn files_slack_throttles_are_shared_once_after_the_pause_another_share_started() {
         for (throttled, tries) in [("/api/files.getUploadURLExternal", 2), (SHARE, 3)] {
             let refused = AtomicBool::new(false);
@@ -6060,6 +6165,33 @@ mod driver_tests {
                     "{case}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_file_notice_under_a_finalized_answer_is_handed_off_once() {
+        const LINE: &str = "Not attached: asset-1.png, asset-2.png";
+        for refused in ["/upload", SHARE] {
+            let shared = AtomicBool::new(false);
+            let mock = spawn_files_mock(move |path, body| {
+                if path == SHARE && !shared.swap(true, Ordering::SeqCst) {
+                    return Some((200, json!({"ok": false, "error": "invalid_blocks"})));
+                }
+                (path == refused || (path == "/api/chat.postMessage" && body["text"] == LINE))
+                    .then(|| (403, json!({"ok": false, "error": "access_denied"})))
+            });
+            let delivery = finish_after_progress(
+                &mock,
+                crate::session::SessionCancellation::new(),
+                crate::progress::Terminal::Answered(two_kittens()),
+            )
+            .await;
+            assert!(delivery.accepted(), "{delivery:?}");
+            assert_eq!(delivery.owed, None);
+            assert_eq!(delivery.files, [Attempt::Refused; 2]);
+            assert_eq!(mock.body("/api/chat.update")["text"], "Two kittens.");
+            assert_eq!(&posted_texts(&mock)[1..], [LINE, LINE], "{refused}");
+            assert_eq!(shares(&mock), if refused == SHARE { 2 } else { 0 });
         }
     }
 
