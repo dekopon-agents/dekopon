@@ -44,6 +44,7 @@ pub(crate) struct Spawn {
     pub(crate) body: Arc<str>,
     pub(crate) id: HelperId,
     task: Arc<str>,
+    run: u64,
     pub(super) effort: Option<Effort>,
     pub(super) cache_key: String,
 }
@@ -205,6 +206,16 @@ impl Assignment {
 }
 
 impl Histories {
+    #[cfg(test)]
+    pub(crate) fn only_live_child(&self) -> Arc<Subagent> {
+        let records = self.records.lock();
+        assert_eq!(records.len(), 1);
+        match &records.values().next().unwrap().phase {
+            Phase::Live { child, .. } => child.upgrade().unwrap(),
+            Phase::Ended(_) => panic!("expected a running subagent"),
+        }
+    }
+
     pub(crate) fn forget(&self, memory: &str) {
         self.records
             .lock()
@@ -269,7 +280,7 @@ impl Histories {
         parent: &ParentCall,
         leg: &BrokerLeg,
         child: &Arc<Subagent>,
-        attach: impl FnOnce() -> AnswerBy,
+        attach: impl FnOnce(&Spawn) -> AnswerBy,
     ) -> Result<Attempt, ChildRefusal> {
         let id = child.id;
         let claim = parent.claim.as_ref().ok_or(ChildRefusal::Unavailable)?;
@@ -286,7 +297,7 @@ impl Histories {
                 if records.contains_key(&id) {
                     return Err(ChildRefusal::Unavailable);
                 }
-                let note = child.note.lock();
+                let note = &child.note.lock().details;
                 let spawn = Arc::new(Spawn {
                     model: parent
                         .origin
@@ -297,6 +308,7 @@ impl Histories {
                         .ok_or(ChildRefusal::UnknownModel)?,
                     id,
                     task: Arc::from(note.task.as_str()),
+                    run: 0,
                     body: body.into(),
                     effort: task.effort,
                     cache_key: crate::cache_key::for_subagent().map_err(failed)?,
@@ -337,7 +349,10 @@ impl Histories {
                     receipt.accept();
                 }
                 (
-                    Arc::new((*spawn).clone()),
+                    Arc::new(Spawn {
+                        run: spawn.run + 1,
+                        ..(*spawn).clone()
+                    }),
                     record.charge,
                     Opening::Resume {
                         direction,
@@ -347,7 +362,8 @@ impl Histories {
                 )
             }
         };
-        let answers = attach();
+        child.note.lock().run = spawn.run;
+        let answers = attach(&spawn);
         records.insert(
             id,
             Record {
@@ -375,7 +391,9 @@ impl Histories {
             .lock()
             .runs
             .record(Arc::clone(&child.note));
-        if let Some(job) = &parent.tree.job_artifacts {
+        if parent.origin.parent.is_none()
+            && let Some(job) = &parent.tree.job_artifacts
+        {
             job.record_subagent(Arc::clone(&child.note));
         }
         Ok(match opening {
@@ -427,6 +445,14 @@ impl Attempt {
 
 impl Histories {
     pub(super) fn publish(&self, pending: Pending) -> Result<HelperId, Unavailable> {
+        let note = Arc::clone(&pending.child.note);
+        self.save(pending).inspect_err(|error| {
+            note.lock().details.unavailable = Some(error.to_string());
+            dekopon_core::warn_event!(event: "helper_history_unavailable", class: "history", error: error);
+        })
+    }
+
+    fn save(&self, pending: Pending) -> Result<HelperId, Unavailable> {
         let Pending { id, child, saved } = pending;
         let mut records = self.records.lock();
         match &records.get(&id).ok_or(Unavailable::Incomplete)?.phase {
@@ -434,18 +460,12 @@ impl Histories {
             Phase::Live { .. } | Phase::Ended(_) => return Err(Unavailable::Incomplete),
         };
         let mut record = records.remove(&id).ok_or(Unavailable::Incomplete)?;
-        let (saved, charge) = saved
-            .and_then(|(saved, bytes)| {
-                let bytes = bytes
-                    + record.owner.bytes()
-                    + record.agent.as_str().len()
-                    + record.memory.len();
-                drop(record.charge);
-                Ok((saved, reserve(&mut records, &self.retained, bytes)?))
-            })
-            .inspect_err(|error| {
-                child.note.lock().unavailable = Some(error.to_string());
-            })?;
+        let (saved, charge) = saved.and_then(|(saved, bytes)| {
+            let bytes =
+                bytes + record.owner.bytes() + record.agent.as_str().len() + record.memory.len();
+            drop(record.charge);
+            Ok((saved, reserve(&mut records, &self.retained, bytes)?))
+        })?;
         record.charge = charge;
         record.phase = Phase::Ended(saved);
         records.insert(id, record);
@@ -575,8 +595,8 @@ mod tests {
         }
         let histories = &fixture.live.histories;
         let runs = parent.origin.notes.lock().runs.snapshot();
-        let first = HelperId(runs[0].id[1..].parse().unwrap());
-        let last = HelperId(runs[1].id[1..].parse().unwrap());
+        let first = HelperId(runs[0].details.id[1..].parse().unwrap());
+        let last = HelperId(runs[1].details.id[1..].parse().unwrap());
         assert!(histories.lookup(first, &parent).is_some());
         assert!(Histories::default().lookup(first, &parent).is_none());
         {

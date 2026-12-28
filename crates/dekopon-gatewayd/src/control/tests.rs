@@ -1068,6 +1068,10 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
         response("task too long"),
     ]);
     let fixture = crate::children::tests::Fixture::with_vendor(&vendor.url()).await;
+    fixture
+        .broker
+        .messaging
+        .store(true, std::sync::atomic::Ordering::Release);
     let capture = CaptureLayer::new();
     let _subscriber = tracing_subscriber::registry()
         .with(capture.clone())
@@ -1106,6 +1110,22 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
         helper_failure(&line).1,
         "model request failed: HTTP 400: task too long"
     );
+    let runs = fixture.call(&parent).origin.notes.lock().runs.snapshot();
+    let line = runs[1].to_string();
+    let id = &runs[1].details.id;
+    assert_eq!(line.lines().count(), 1);
+    assert!(
+        line.starts_with(&format!("[{id} failed: unsupported level €")),
+        "{line}"
+    );
+    assert!(line.contains("… · local-qwen max · "), "{line}");
+    assert!(
+        line.ends_with(&format!(
+            r#"tokens unknown · dekopon agent message {id} "..." goes on from here]"#
+        )),
+        "{line}"
+    );
+    assert!(runs[2].to_string().contains(" · local-qwen medium · "));
     let expected = ["none", "max", "medium"];
     for level in expected {
         let request = vendor.request_text();
@@ -2764,12 +2784,12 @@ async fn stop_cancels_a_pickup_but_a_later_turn_continues_it() {
     drop(parent);
     fixture.drain().await;
     let runs = notes.lock().runs.snapshot();
-    assert_eq!(runs.len(), 2);
+    assert_eq!(runs.len(), 3);
     let stopped = runs
         .iter()
-        .find(|run| run.id == helper_failure(&first).0)
+        .rfind(|run| run.details.id == helper_failure(&first).0)
         .unwrap();
-    assert_eq!(stopped.unread, 1);
+    assert_eq!(stopped.details.unread, 1);
     assert!(stopped.to_string().contains("1 message unread"));
     let tree = fixture.tree(Duration::from_secs(60));
     let later = fixture.register(&local_claim("writer"), &tree);

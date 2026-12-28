@@ -107,7 +107,7 @@ fn spawn_help_explains_the_effort_tradeoff_and_lists_the_accepted_levels() {
         "Higher effort can cost more",
         "Not every model accepts every level",
         "none, minimal, low, medium, high, xhigh, max",
-        "A subagent that runs out of time answers with what it has",
+        "[s7 completed · reviewer high · 190 s · 41k tokens]",
         "dekopon agent spawn --model reviewer --effort high",
     ] {
         assert!(help.contains(phrase), "{help}");

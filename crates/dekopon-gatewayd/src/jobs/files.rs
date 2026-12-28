@@ -308,7 +308,10 @@ impl Recovered {
             };
             match line {
                 Line::FailurePosted => failure_posted = true,
-                Line::End { after, result } => {
+                Line::End { after, mut result } => {
+                    for run in &mut Arc::make_mut(&mut result).subagents {
+                        run.details.unavailable = Some("the gateway restarted".to_owned());
+                    }
                     due.at_ms = millis(
                         record
                             .began
@@ -648,6 +651,20 @@ mod tests {
             )
             .unwrap();
         let done = Ended {
+            subagents: vec![dekopon_process::SubagentSummary {
+                details: dekopon_process::SubagentDetails {
+                    id: "s7".into(),
+                    model: "reviewer".into(),
+                    task: "check".into(),
+                    remaining: None,
+                    unread: 0,
+                    unavailable: None,
+                },
+                run: 2,
+                report: Some(dekopon_process::SubagentReport::Interrupted(
+                    "out of steps · reviewer high · 20 s · 10 tokens".into(),
+                )),
+            }],
             exit: ExitCode::SUCCESS,
             ending: Ending::Ran { expired: false },
             ..Ended::abandoned("done")
@@ -660,6 +677,10 @@ mod tests {
         let job = Recovered::read(file.path.clone(), JobId::new(1), SystemTime::now())
             .unwrap()
             .unwrap();
+        assert_eq!(
+            job.result.subagents[0].to_string(),
+            "[s7 out of steps · reviewer high · 20 s · 10 tokens · cannot continue: the gateway restarted]"
+        );
         assert_eq!(job.result.outcome, JobOutcome::Succeeded);
         assert_eq!(job.result.output.fit(|_| true).unwrap().0, "done");
     }

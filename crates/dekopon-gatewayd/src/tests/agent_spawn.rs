@@ -379,9 +379,15 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     );
     let captured = tool_message(&writer, 2);
     let id = run_id(&captured);
-    assert_eq!(
-        captured,
-        format!("<No issues found.>\n[exit code: 0]\n[{id} local-qwen \"review this\"]")
+    assert!(
+        captured.starts_with(&format!(
+            "<No issues found.>\n[exit code: 0]\n[{id} completed · local-qwen high · "
+        )),
+        "{captured}"
+    );
+    assert!(
+        captured.ends_with(" s · 1258 tokens · cannot continue: agent message isn't granted]"),
+        "{captured}"
     );
     assert_eq!(
         tool_message(&writer, 3),
@@ -1164,7 +1170,37 @@ impl AskingRoom {
             writer: Arc::new(Arc::clone(writer)),
             reviewer: Arc::new(Arc::clone(reviewer)),
         });
-        let runner = journaled_runner(broker.clone(), models, &root.join("journal"));
+        let runner = journaled_runner(broker, models, &root.join("journal"));
+        Self::serve(mounted, runner, routes, inbound)
+    }
+
+    async fn metered(
+        root: &Path,
+        writer: &Arc<Steps>,
+        reviewer: Arc<dyn ModelFactory>,
+        timeout: Option<Duration>,
+    ) -> Self {
+        let mounted = Mounted::with_policy(root, &asking_policy()).await;
+        let models = Arc::new(Models {
+            writer: Arc::new(Arc::clone(writer)),
+            reviewer,
+        });
+        let mut runner = metered_runner(mounted.broker.clone(), models, "writer", 1_000_000);
+        if let Some(timeout) = timeout {
+            Arc::get_mut(&mut runner).unwrap().broker.frame.io_timeout = timeout;
+        }
+        let mut inbound = message_from(SUBJECT, "Review");
+        inbound.conversation = direct("second");
+        Self::serve(mounted, runner, routes().await, inbound)
+    }
+
+    fn serve(
+        mounted: Mounted,
+        runner: Arc<SessionRunner>,
+        routes: Arc<RoutingTable>,
+        inbound: InboundMessage,
+    ) -> Self {
+        let broker = mounted.broker.clone();
         let calls = Arc::new(LiveCalls::default());
         let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
         let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
@@ -2269,7 +2305,6 @@ fn failed_helper(failure: &str) -> &str {
 #[tokio::test(flavor = "multi_thread")]
 async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
     let directory = temporary();
-    let mounted = Mounted::with_policy(directory.path(), &asking_policy()).await;
     let writer = Arc::new(Steps::default());
     writer
         .then(|_| {
@@ -2283,53 +2318,59 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
                 "{failure}"
             );
             assert!(!failure.contains("hidden-result"));
-            script_call(&format!("dekopon agent message {helper} 'Finish.' | cat"))
+            script_call(&format!("dekopon agent message {helper} 'Finish.' | cat; dekopon agent message {helper} 'Again.' | cat"))
         })
         .then(|_| answer("Done."));
     let reviewer = ModelScript::results([
         Ok(charged(script_call("echo hidden-result"), 100, 25)),
         Err(InferenceError::DeadlineExceeded),
         Ok(charged(answer("all done"), 200, 30)),
+        Ok(charged(answer("checked"), 40, 4)),
     ]);
-    let models = Arc::new(Models {
-        writer: Arc::new(Arc::clone(&writer)),
-        reviewer: Arc::new(Arc::clone(&reviewer)),
-    });
-    let runner = metered_runner(mounted.broker.clone(), models, "writer", 1_000_000);
-    let calls = Arc::new(LiveCalls::default());
-    let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
-    let routes = routes().await;
-    let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
-    let serving = mounted.serve(&generation, &calls, children);
-    let mut inbound = message_from(SUBJECT, "Review");
-    inbound.conversation = direct("second");
-    let mut bound = route(&routes, "writer");
-    bound.limits.max_steps = 8;
-    bound.limits.max_capability_calls = 2;
-    run_session_serving(
-        Arc::clone(&runner),
-        bound,
-        (inbound, Default::default()),
-        Arc::new(RecordingDriver::default()),
-        generation.load().serving(Some(&calls)),
-        |_, _| None,
+    let room = AskingRoom::metered(
+        directory.path(),
+        &writer,
+        Arc::new(Arc::clone(&reviewer)),
+        None,
     )
     .await;
-    runner.thread_owner.drain().await;
+    let mut bound = route(&room.routes, "writer");
+    bound.limits.max_steps = 8;
+    bound.limits.max_capability_calls = 3;
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.thread_owner.drain().await;
 
     let failure = writer.last(1);
     let id = failed_helper(&failure);
-    assert_eq!(
-        writer.last(2),
-        format!("all done\n[exit code: 0]\n[{id} local-qwen \"read this\"]")
+    assert!(
+        failure.contains(&format!("[{id} failed: model turn deadline exceeded")),
+        "{failure}"
     );
-    serving
+    assert!(failure.contains("tokens unknown"), "{failure}");
+    let resumed = writer.last(2);
+    assert!(
+        resumed.starts_with(&format!(
+            "all done\nchecked\n[exit code: 0]\n[{id} completed · local-qwen default · "
+        )),
+        "{resumed}"
+    );
+    assert_eq!(resumed.matches(&format!("[{id} completed · ")).count(), 2);
+    assert!(
+        resumed.contains(&format!(" s · 230 tokens]\n[{id} completed · ")),
+        "{resumed}"
+    );
+    assert!(
+        resumed.ends_with(" s · 44 tokens · cannot continue: your capability calls ran out]"),
+        "{resumed}"
+    );
+    room.serving
         .finish(&[
             ("POST", "/v1/subagents/local-qwen"),
             ("POST", &format!("{MESSAGE_PATH}/{id}")),
+            ("POST", &format!("{MESSAGE_PATH}/{id}")),
         ])
         .await;
-    assert_eq!(reviewer.requests(), 3);
+    assert_eq!(reviewer.requests(), 4);
     assert_eq!(reviewer.cache_key(1), reviewer.cache_key(2));
     assert_eq!(
         reviewer.prompt(2).last().unwrap().1,
@@ -2341,14 +2382,14 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
     let tools = reviewer.tools.lock();
     assert_eq!(tools[1], tools[2]);
     assert!(
-        runner
+        room.runner
             .metering
             .statuses(&"writer".parse().unwrap())
             .unwrap()[0]
             .1
             .used
             .0
-            >= 355
+            >= 399
     );
 }
 
@@ -2437,6 +2478,295 @@ async fn forgetting_a_record_drops_pickup_before_the_parent_turn_ends() {
     assert_eq!(reviewer.requests(), 1);
 }
 
+fn priced_call(turn: AssistantTurn, input: u64, output: u64) -> AssistantTurn {
+    let mut turn = charged(turn, input, output);
+    turn.usage.as_mut().unwrap().cost = Cost::from_dollars(0.25);
+    turn
+}
+
+fn subagent_field(capture: &CaptureLayer, field: &str) -> String {
+    let records = capture.records();
+    let mut values = records.iter().filter_map(|record| match record {
+        dekopon_test_support::Record::Span {
+            name: "gateway.subagent",
+            ..
+        } => record.field(field),
+        dekopon_test_support::Record::Event { .. } | dekopon_test_support::Record::Span { .. } => {
+            None
+        }
+    });
+    let value = values.next().unwrap_or_else(|| panic!("missing {field}"));
+    assert_eq!(values.next(), None, "{field}");
+    value.to_owned()
+}
+
+#[tokio::test]
+async fn each_ending_is_under_the_answer_once_in_the_foreground_and_after_wait() {
+    for ending in [
+        "completed",
+        "timed out",
+        "out of tokens",
+        "out of steps",
+        "failed",
+        "stopped",
+    ] {
+        for background in [false, true] {
+            let capture = CaptureLayer::new();
+            let _subscriber = tracing_subscriber::registry()
+                .with(capture.clone())
+                .set_default();
+            let directory = temporary();
+            let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+            let timeout = (ending == "timed out").then_some(Duration::from_secs(6));
+            let room = AskingRoom::metered(
+                directory.path(),
+                &writer,
+                Arc::new(Arc::clone(&reviewer)),
+                timeout,
+            )
+            .await;
+            let script = if background {
+                format!("{SPAWN} & wait 1 1")
+            } else {
+                format!(r#"x=$({SPAWN}); printf '<%s>' "$x""#)
+            };
+            writer
+                .then(move |_| charged(script_call(&script), 8, 2))
+                .then(|_| answer("Done."));
+            let input = if ending == "out of tokens" {
+                999_990
+            } else {
+                23
+            };
+            reviewer.then(move |_| priced_call(script_call("true"), input, 7));
+            let parent = Arc::clone(&writer);
+            let live = Arc::clone(&room.calls);
+            reviewer.then(move |_| {
+                match ending {
+                    "timed out" => wait_for("the parent sees the timeout", || parent.asked() > 1),
+                    "stopped" => live.histories.only_live_child().stop(),
+                    _ => {}
+                }
+                priced_call(answer(if ending == "failed" { "" } else { "Found." }), 9, 2)
+            });
+            let mut bound = route(&room.routes, "writer");
+            bound.limits.max_steps = if ending == "out of steps" { 1 } else { 8 };
+            bound.limits.max_capability_calls = 8;
+            room.turn(&bound, room.inbound.clone()).await;
+            room.runner.thread_owner.drain().await;
+            room.serving
+                .finish(&[("POST", "/v1/subagents/local-qwen")])
+                .await;
+            let result = writer
+                .prompt(1)
+                .into_iter()
+                .find(|(role, _)| role == "tool")
+                .unwrap()
+                .1;
+            let id = run_id(&result);
+            let (output, line) = result.rsplit_once('\n').unwrap();
+            assert!(line.starts_with(&format!("[{id} {ending}")), "{result}");
+            assert!(
+                output.lines().last().unwrap().starts_with("[exit code: "),
+                "{result}"
+            );
+            assert!(!output.contains(&format!("[{id} ")), "{result}");
+            assert_eq!(subagent_field(&capture, "subagent.id"), id);
+            assert_eq!(subagent_field(&capture, "subagent.outcome"), ending);
+            assert_eq!(subagent_field(&capture, "subagent.model"), "local-qwen");
+            let effort = subagent_field(&capture, "subagent.effort");
+            let seconds = subagent_field(&capture, "subagent.elapsed_ms")
+                .parse::<u64>()
+                .unwrap()
+                / 1000;
+            assert!(
+                line.contains(&format!(" · local-qwen {effort} · ")),
+                "{line}"
+            );
+            assert!(line.contains(&format!("{seconds} s")), "{line}");
+            assert_eq!(subagent_field(&capture, "usage.cost"), "0.5");
+            assert!(!line.contains('$'));
+            let total = input + 7 + 11;
+            assert_eq!(
+                subagent_field(&capture, "usage.total_tokens"),
+                total.to_string()
+            );
+            if ending == "timed out" {
+                assert!(line.contains("30 tokens so far"), "{line}");
+            } else {
+                assert!(line.contains(&format!("{total} tokens")), "{line}");
+            }
+            if matches!(ending, "completed" | "out of tokens" | "out of steps") {
+                assert!(
+                    output.starts_with(if background {
+                        "[1]\nFound.\n"
+                    } else {
+                        "<Found.>\n"
+                    }),
+                    "{result}"
+                );
+                assert_eq!(
+                    line.contains(", findings above"),
+                    ending != "completed",
+                    "{line}"
+                );
+            }
+            match ending {
+                "completed" => assert!(line.ends_with(" tokens]"), "{line}"),
+                "out of tokens" => assert!(
+                    line.ends_with("cannot continue: your token budget ran out]"),
+                    "{line}"
+                ),
+                _ => assert!(
+                    line.ends_with(&format!(
+                        r#"dekopon agent message {id} "..." goes on from here]"#
+                    )),
+                    "{line}"
+                ),
+            }
+            assert!(room.driver.replies()[0].starts_with("Done."));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_crashed_worker_cannot_offer_to_continue_from_incomplete_history() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    writer
+        .then(|_| script_call(SPAWN))
+        .then(|_| answer("Done."));
+    reviewer.then(|_| panic!("worker interrupted"));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review.").await;
+    let mut bound = route(&room.routes, "writer");
+    bound.limits.max_capability_calls = 8;
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen")])
+        .await;
+    let result = writer.last(1);
+    let line = result.lines().last().unwrap();
+    assert!(
+        line.starts_with(&format!("[{} failed: task panicked · ", run_id(line))),
+        "{result}"
+    );
+    assert!(
+        line.ends_with(" · tokens unknown · cannot continue: the helper's history is incomplete]"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn retries_and_cancelled_requests_count_once_and_nested_work_stays_with_its_parent() {
+    use dekopon_model::inference::{AttemptOutcome, AttemptTiming, CallBudget, GenerateRequest};
+
+    struct Attempts(Arc<Steps>);
+    impl ModelFactory for Attempts {
+        fn build_bound(
+            &self,
+            _: &Arc<ModelConfig>,
+            _: tokio::runtime::Handle,
+            _: tokio::sync::watch::Receiver<bool>,
+        ) -> Result<SharedModel, SessionError> {
+            Ok(Arc::new(Self(Arc::clone(&self.0))))
+        }
+    }
+
+    impl ChatModel for Attempts {
+        fn complete_metered(
+            &self,
+            request: GenerateRequest<'_>,
+            on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+            budget: CallBudget<'_>,
+        ) -> Result<AssistantTurn, InferenceError> {
+            let timing = AttemptTiming {
+                request_started: None,
+                first_content: None,
+                duration: Duration::ZERO,
+            };
+            let partial = |total| {
+                Some(ModelUsage {
+                    total_tokens: Some(total),
+                    ..Default::default()
+                })
+            };
+            match self.0.asked() {
+                0 => {
+                    (budget.admitted)()?;
+                    (budget.report)(
+                        AttemptOutcome::Failed(partial(7)),
+                        timing,
+                        Some(Duration::ZERO),
+                    );
+                }
+                2 => {
+                    (budget.admitted)()?;
+                    (budget.report)(AttemptOutcome::Cancelled(partial(13)), timing, None);
+                    self.0.prompts.lock().push(
+                        request
+                            .messages
+                            .iter()
+                            .map(task_time::payload_message)
+                            .collect(),
+                    );
+                    return Err(InferenceError::Cancelled);
+                }
+                _ => {}
+            }
+            Stepped(Arc::clone(&self.0)).complete_metered(request, on_event, budget)
+        }
+
+        fn complete(
+            &self,
+            _: &[ModelMessage],
+            _: &[ModelTool],
+            _: &CompletionOptions,
+            _: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        ) -> Result<AssistantTurn, InferenceError> {
+            panic!("expected a metered request")
+        }
+    }
+
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    writer
+        .then(|_| script_call(&format!("{SPAWN} & wait 1 1")))
+        .then(|_| answer("Done."));
+    reviewer
+        .then(|_| charged(script_call(SPAWN), 30, 2))
+        .then(|_| charged(answer("Nested."), 4_000, 1_000))
+        .then(|_| charged(answer("Continued."), 6, 2));
+    let room = AskingRoom::metered(
+        directory.path(),
+        &writer,
+        Arc::new(Attempts(Arc::clone(&reviewer))),
+        None,
+    )
+    .await;
+    let mut bound = route(&room.routes, "writer");
+    bound.limits.max_steps = 8;
+    bound.limits.max_capability_calls = 8;
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen"); 2])
+        .await;
+
+    let nested = reviewer.last(2);
+    assert!(
+        nested.starts_with("Nested.\n[exit code: 0]\n[s") && nested.ends_with(" · 5k tokens]"),
+        "{nested}"
+    );
+    let result = writer.last(1);
+    assert!(!result.contains(run_id(&nested)), "{result}");
+    assert!(
+        result.contains(&format!("[{} completed · ", run_id(&result)))
+            && result.ends_with(" · 60 tokens]"),
+        "{result}"
+    );
+}
+
 fn run_id(text: &str) -> &str {
     text.split('[')
         .filter_map(|line| line.split_once(' '))
@@ -2476,11 +2806,12 @@ async fn a_parent_without_a_journal_remembers_the_id_without_replaying_script_ou
             .iter()
             .all(|(_, text)| !text.contains("private-output"))
     );
-    let line = format!(r#"[{id} local-qwen "review"]"#);
+    let line = first.lines().last().unwrap();
+    assert!(line.starts_with(&format!("[{id} completed · ")));
     assert_eq!(
         history
             .iter()
-            .filter(|(_, text)| text.contains(&line))
+            .filter(|(_, text)| text.contains(line))
             .count(),
         1
     );
@@ -2511,10 +2842,8 @@ async fn a_foreground_fallback_files_only_its_own_subagent_with_the_job() {
         .await;
     let start = writer.last(1);
     assert!(start.contains("all 2 background slots are busy"), "{start}");
-    let line = start
-        .lines()
-        .find(|line| line.ends_with(r#" "review"]"#))
-        .unwrap();
+    assert_eq!(start.matches(" completed · ").count(), 2, "{start}");
+    let line = start.lines().last().unwrap();
     let id = run_id(line);
     for output in [writer.last(2), writer.last(3), writer.last(4)] {
         assert_eq!(output.matches(id).count(), 1, "{output}");
@@ -2669,12 +2998,19 @@ async fn a_job_delivers_the_answer_and_other_output_when_the_history_is_too_larg
             writer.last(1)
         };
         let id = run_id(&delivery).to_owned();
+        assert_eq!(
+            delivery.matches(&format!("[{id} completed · ")).count(),
+            1,
+            "{delivery}"
+        );
+        assert!(
+            delivery.find("Checked.").unwrap() < delivery.find(&format!("[{id} ")).unwrap(),
+            "{delivery}"
+        );
+        assert!(delivery.contains("cannot continue: the helper's history exceeds 4 MiB"));
         for output in [delivery, writer.last(if via_notice { 3 } else { 2 })] {
             assert!(
-                output.contains(&id)
-                    && output.contains("review")
-                    && output.contains("before")
-                    && output.contains("Checked."),
+                output.contains(&id) && output.contains("before") && output.contains("Checked."),
                 "{output}"
             );
             assert!(output.contains("history exceeds 4 MiB"), "{output}");
@@ -2783,10 +3119,14 @@ async fn tagged_and_followed_turns_share_the_job_and_resume_its_subagent_by_id()
                 && result.contains("Checked."),
             "{result}"
         );
-        assert_eq!(
-            writer.last(5),
-            format!("green\n[exit code: 0]\n[{id} local-qwen \"Read the fixture.\"]")
+        let resumed = writer.last(5);
+        assert!(
+            resumed.starts_with(&format!(
+                "green\n[exit code: 0]\n[{id} completed · local-qwen default · "
+            )),
+            "{resumed}"
         );
+        assert!(resumed.ends_with(" s · tokens unknown]"), "{resumed}");
         assert!(
             writer
                 .prompt(6)

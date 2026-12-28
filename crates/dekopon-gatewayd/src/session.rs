@@ -4961,7 +4961,7 @@ async fn session_turn(
     let mut text = participants::with_handle(text, asker_handle);
     // The file list and speaker can cut more of the output than the notice did; a room replays that cut.
     let shown_notice = job.map(|job| {
-        let metadata = crate::jobs::fit_notice(&mut text, &job.result.output);
+        let metadata = crate::jobs::fit_notice(&mut text, &job.result);
         let mut shown = inbound.to_owned();
         let limit = crate::transport::MAX_INBOUND_TEXT_BYTES
             - attribution_header(participant.as_ref()).len();

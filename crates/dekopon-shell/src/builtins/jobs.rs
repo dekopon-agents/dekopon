@@ -95,7 +95,8 @@ pub(crate) fn jobs(
                     .map_or_else(Vec::new, |row| row.subagents),
             };
             if !subagents.is_empty() {
-                value["subagents"] = serde_json::json!(subagents);
+                value["subagents"] =
+                    serde_json::json!(subagents.iter().map(|run| &run.details).collect::<Vec<_>>());
             }
             if let JobRead::Recovered { script, .. } = &result {
                 value["script"] = serde_json::json!(script);
@@ -141,7 +142,7 @@ pub(crate) fn jobs(
                 ),
             };
             for child in row.subagents {
-                line.push_str(&format!(" {child}"));
+                line.push_str(&format!(" {}", child.details));
             }
             format!("{line} {text}")
         })

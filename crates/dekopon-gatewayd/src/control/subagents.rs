@@ -727,6 +727,11 @@ async fn run_child(
         subagent.model = %model,
         subagent.parent_invocation = %scope.invocation,
         subagent.outcome = tracing::field::Empty,
+        subagent.id = tracing::field::Empty,
+        subagent.effort = tracing::field::Empty,
+        subagent.elapsed_ms = tracing::field::Empty,
+        usage.total_tokens = tracing::field::Empty,
+        usage.cost = tracing::field::Empty,
     );
     join_trace(&span, trace_parent);
     let continuing = match &task {
@@ -738,7 +743,6 @@ async fn run_child(
         .run(Arc::clone(&parent), model, task)
         .instrument(span.clone())
         .await;
-    span.record("subagent.outcome", outcome_name(&outcome));
     let choices = |reason| {
         with_choices(
             reason,
@@ -800,6 +804,10 @@ async fn run_child(
             (StatusCode::BAD_GATEWAY, line)
         }
         Err(ChildRefusal::Failed(reason)) => (StatusCode::BAD_GATEWAY, reason),
+        Err(ChildRefusal::Steps(maximum)) => (
+            StatusCode::BAD_GATEWAY,
+            dekopon_agent::prompt::PromptError::MaxSteps { maximum }.to_string(),
+        ),
         Err(ChildRefusal::Cancelled) => (StatusCode::BAD_GATEWAY, "cancelled".to_owned()),
         Err(ChildRefusal::Deadline(after)) => (
             StatusCode::GATEWAY_TIMEOUT,
@@ -846,22 +854,6 @@ fn refusal_line(mut line: String) -> String {
         line.push('…');
     }
     line.replace(crate::config::LINE_BREAKS, " ")
-}
-
-const fn outcome_name(outcome: &Result<String, ChildRefusal>) -> &'static str {
-    match outcome {
-        Ok(_) => "answer",
-        Err(ChildRefusal::Unavailable) => "unavailable",
-        Err(ChildRefusal::Finishing) => "finishing",
-        Err(ChildRefusal::AccessChanged) => "access-changed",
-        Err(ChildRefusal::UnknownModel) => "unknown-model",
-        Err(ChildRefusal::UnbudgetedModel) => "unbudgeted-model",
-        Err(ChildRefusal::Busy) => "busy",
-        Err(ChildRefusal::OverBudget(..)) => "over-budget",
-        Err(ChildRefusal::Deadline(_)) => "deadline",
-        Err(ChildRefusal::Cancelled) => "cancelled",
-        Err(ChildRefusal::Model { .. } | ChildRefusal::Failed(_)) => "failed",
-    }
 }
 
 pub(super) fn usage(reason: &'static str) -> Response {

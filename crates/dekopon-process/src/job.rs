@@ -96,6 +96,56 @@ pub enum JobState {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SubagentSummary {
+    #[serde(flatten)]
+    pub details: SubagentDetails,
+    #[serde(default)]
+    pub run: u64,
+    pub report: Option<SubagentReport>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum SubagentReport {
+    Completed(String),
+    Interrupted(String),
+    Unavailable { text: String, reason: String },
+}
+
+impl SubagentSummary {
+    fn key(&self) -> (String, u64) {
+        (self.details.id.clone(), self.run)
+    }
+}
+
+impl fmt::Display for SubagentSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(report) = &self.report else {
+            return self.details.fmt(f);
+        };
+        let text = match report {
+            SubagentReport::Completed(text)
+            | SubagentReport::Interrupted(text)
+            | SubagentReport::Unavailable { text, .. } => text,
+        };
+        let id = &self.details.id;
+        write!(f, "[{id} {text}")?;
+        self.details.write_unread(f)?;
+        match (report, &self.details.unavailable) {
+            (SubagentReport::Unavailable { reason, .. }, _)
+            | (SubagentReport::Completed(_) | SubagentReport::Interrupted(_), Some(reason)) => {
+                write!(f, " · cannot continue: {reason}")?;
+            }
+            (SubagentReport::Interrupted(_), None) => write!(
+                f,
+                r#" · dekopon agent message {id} "..." goes on from here"#
+            )?,
+            (SubagentReport::Completed(_), None) => {}
+        }
+        f.write_str("]")
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SubagentDetails {
     pub id: String,
     pub model: String,
     pub task: String,
@@ -113,20 +163,20 @@ enum Note {
 #[derive(Debug, Default)]
 pub struct SubagentNotes {
     entries: Vec<Note>,
-    positions: std::collections::BTreeMap<String, usize>,
+    positions: std::collections::BTreeMap<(String, u64), usize>,
 }
 
 impl SubagentNotes {
     pub fn record(&mut self, note: Arc<dekopon_concurrency::Mutex<SubagentSummary>>) {
-        let id = note.lock().id.clone();
+        let id = note.lock().key();
         self.put(id, Note::Live(note));
     }
 
     pub fn update(&mut self, summary: SubagentSummary) {
-        self.put(summary.id.clone(), Note::Finished(summary));
+        self.put(summary.key(), Note::Finished(summary));
     }
 
-    fn put(&mut self, id: String, note: Note) {
+    fn put(&mut self, id: (String, u64), note: Note) {
         let position = *self.positions.entry(id).or_insert(self.entries.len());
         if position == self.entries.len() {
             self.entries.push(note);
@@ -137,7 +187,7 @@ impl SubagentNotes {
 
     pub fn collect(&mut self, summaries: &[SubagentSummary]) {
         for summary in summaries {
-            if !self.positions.contains_key(&summary.id) {
+            if !self.positions.contains_key(&summary.key()) {
                 self.update(summary.clone());
             }
         }
@@ -154,13 +204,8 @@ impl SubagentNotes {
     }
 }
 
-impl fmt::Display for SubagentSummary {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[{} {}", self.id, self.model)?;
-        if let Some(time) = self.remaining {
-            write!(f, " {}s left", time.as_secs())?;
-        }
-        write!(f, " {:?}", self.task)?;
+impl SubagentDetails {
+    fn write_unread(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.unread > 0 {
             let noun = if self.unread == 1 {
                 "message"
@@ -169,6 +214,18 @@ impl fmt::Display for SubagentSummary {
             };
             write!(f, " · {} {noun} unread", self.unread)?;
         }
+        Ok(())
+    }
+}
+
+impl fmt::Display for SubagentDetails {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{} {}", self.id, self.model)?;
+        if let Some(time) = self.remaining {
+            write!(f, " {}s left", time.as_secs())?;
+        }
+        write!(f, " {:?}", self.task)?;
+        self.write_unread(f)?;
         if let Some(reason) = &self.unavailable {
             write!(
                 f,

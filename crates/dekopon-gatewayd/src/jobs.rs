@@ -371,9 +371,9 @@ impl Row {
         match &self.state {
             RowState::Running { subagents, .. } => {
                 let mut notes = dekopon_process::SubagentNotes::default();
-                for entry in subagents {
+                for entry in subagents.iter().filter(|entry| entry.id.is_some()) {
                     let mut summary = entry.note.lock().clone();
-                    summary.remaining =
+                    summary.details.remaining =
                         entry.child.upgrade().and_then(|child| child.remaining(now));
                     notes.update(summary);
                 }
@@ -783,16 +783,11 @@ impl Jobs {
             };
             let now = Instant::now();
             let (scope, assets) = ended.assets.unzip();
-            let mut subagents = row.subagents(now);
-            let attached: BTreeSet<_> = subagents.iter().map(|entry| entry.id.clone()).collect();
-            subagents.extend(
-                ended
-                    .subagents
-                    .into_iter()
-                    .filter(|entry| !attached.contains(&entry.id)),
-            );
+            let mut subagents = dekopon_process::SubagentNotes::default();
+            subagents.collect(&row.subagents(now));
+            subagents.collect(&ended.subagents);
             let result = Arc::new(JobResult {
-                subagents,
+                subagents: subagents.snapshot(),
                 outcome,
                 exit: ended.exit,
                 output: ended.output,
@@ -1741,7 +1736,7 @@ impl FinishedJob {
             if let Some(notice) = &mut notice {
                 body.truncate(notice.metadata);
                 body.insert_str(0, late);
-                notice.metadata = fit_notice(&mut body, &notice.result.output);
+                notice.metadata = fit_notice(&mut body, &notice.result);
             } else {
                 body.insert_str(0, late);
             }
@@ -1775,17 +1770,26 @@ pub(crate) fn notice_text_room() -> usize {
 }
 
 fn notice_body(mut body: String, source: &str, result: &JobResult) -> (String, usize) {
-    for subagent in &result.subagents {
-        body.push_str(&format!("{subagent}\n"));
-    }
     body.push_str(&source[..floor_boundary(source, MAX_INBOUND_TEXT_BYTES)]);
     body.push('\n');
-    let metadata = fit_notice(&mut body, &result.output);
+    let metadata = fit_notice(&mut body, result);
     (body, metadata)
 }
 
-pub(crate) fn fit_notice(body: &mut String, output: &JobOutput) -> usize {
-    let window = match output.fit(|text| body.len() + text.len() <= MAX_INBOUND_TEXT_BYTES) {
+pub(crate) fn fit_notice(body: &mut String, result: &JobResult) -> usize {
+    let mut reports = String::new();
+    for run in &result.subagents {
+        let line = run.to_string();
+        if reports.len() + line.len() + 1 >= MAX_INBOUND_TEXT_BYTES {
+            break;
+        }
+        reports.push('\n');
+        reports.push_str(&line);
+    }
+    let mut window = match result
+        .output
+        .fit(|text| body.len() + text.len() + reports.len() <= MAX_INBOUND_TEXT_BYTES)
+    {
         Ok((text, _)) => text,
         Err(error) if error.minimum.len() < MAX_INBOUND_TEXT_BYTES => error.minimum,
         Err(error) => {
@@ -1794,6 +1798,9 @@ pub(crate) fn fit_notice(body: &mut String, output: &JobOutput) -> usize {
                 .to_owned()
         }
     };
+    if window.len() + reports.len() < MAX_INBOUND_TEXT_BYTES {
+        window.push_str(&reports);
+    }
     push_window(body, &window, MAX_INBOUND_TEXT_BYTES)
 }
 
@@ -2508,10 +2515,18 @@ pub(crate) mod tests {
             );
             let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
             body.push_str(&"🌱".repeat(5000));
-            let metadata = fit_notice(&mut body, &output);
+            let result = JobResult {
+                subagents: Vec::new(),
+                output,
+                outcome: JobOutcome::Succeeded,
+                exit: ExitCode::SUCCESS,
+                assets: Vec::new(),
+                asset_errors: Vec::new(),
+            };
+            let metadata = fit_notice(&mut body, &result);
             assert!(body.starts_with("[gateway: job 1 finished, exit 0, after 1s]\n"));
             assert!(body.len() <= MAX_INBOUND_TEXT_BYTES);
-            let receipt = output.receipt.to_string();
+            let receipt = result.output.receipt.to_string();
             if receipt.len() < MAX_INBOUND_TEXT_BYTES {
                 assert!(body[metadata..].ends_with(&receipt));
                 assert!(body[metadata..].starts_with("Warning: truncated output"));

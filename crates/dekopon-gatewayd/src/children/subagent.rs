@@ -12,7 +12,7 @@ use dekopon_agent::{
     receipt::{ReadReceipt, Sent},
 };
 use dekopon_concurrency::Mutex;
-use dekopon_process::{CancelHandle, CancelSignal, SubagentSummary};
+use dekopon_process::{CancelHandle, CancelSignal, SubagentDetails, SubagentSummary};
 use tokio::sync::watch;
 
 use super::{HelperId, LAST_CALL};
@@ -41,6 +41,7 @@ pub(crate) enum Refused {
 
 pub(crate) struct Subagent {
     pub(super) id: HelperId,
+    pub(super) started: std::sync::OnceLock<super::report::Started>,
     pub(crate) note: Arc<Mutex<SubagentSummary>>,
     cutoff: Instant,
     budget: Duration,
@@ -82,15 +83,20 @@ impl Subagent {
         Running {
             child: Arc::new(Self {
                 id,
+                started: Default::default(),
                 note: Arc::new(Mutex::new(
                     "subagent.result",
                     SubagentSummary {
-                        id: id.to_string(),
-                        model: model.to_owned(),
-                        task: task.chars().take(40).collect(),
-                        remaining: None,
-                        unread: 0,
-                        unavailable: None,
+                        run: 0,
+                        report: None,
+                        details: SubagentDetails {
+                            id: id.to_string(),
+                            model: model.to_owned(),
+                            task: task.chars().take(40).collect(),
+                            remaining: None,
+                            unread: 0,
+                            unavailable: None,
+                        },
                     },
                 )),
                 cutoff,
@@ -164,7 +170,7 @@ impl Subagent {
         }
         let receipt = sent.map(|sent| ReadReceipt::accepted(sent.clone(), self.span.clone()));
         waiting.push(text.clone().with_receipt(receipt));
-        self.note.lock().unread = waiting.len();
+        self.note.lock().details.unread = waiting.len();
         if matches!(lands, Lands::Interrupt(_)) && *interrupts < MAX_INTERRUPTS {
             *interrupts += 1;
             self.interrupt.send_replace(true);
@@ -194,7 +200,7 @@ impl Subagent {
 
     fn drain(&self, waiting: &mut Vec<Shown>) -> Vec<Shown> {
         self.interrupt.send_replace(false);
-        self.note.lock().unread = 0;
+        self.note.lock().details.unread = 0;
         std::mem::take(waiting)
     }
 
@@ -467,7 +473,7 @@ mod tests {
         assert_eq!(content, "a\n[exit code: 0]");
         assert_eq!(tool_call_id.as_str(), "second");
         assert_eq!(skipped, "[gateway: not dispatched before Stop]");
-        assert_eq!(scene.child.note.lock().unread, 1);
+        assert_eq!(scene.child.note.lock().details.unread, 1);
         let mail = scene.child.unread();
         assert_eq!(mail, [Shown::new("read b.txt instead".into())]);
         saved.append_unread(mail.into_iter().next().unwrap());
@@ -641,10 +647,7 @@ mod tests {
             .with_steering(running.child.as_ref())
             .with_cancellation(running.child.as_ref());
         let outcome = run_prompt_session(&model, &model.scene, inputs, &[]).0;
-        assert_eq!(
-            super::super::reported(outcome.unwrap()),
-            "a.txt is fine\n\nb.txt is not"
-        );
+        assert_eq!(outcome.unwrap().answer, "a.txt is fine\n\nb.txt is not");
     }
 
     fn sent(to: &str) -> Sent {
