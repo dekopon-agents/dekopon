@@ -134,7 +134,7 @@ impl Evaluator<'_> {
             stdout: OwnedFd::from(provider_stdout),
         };
         let invoker = self.invoker;
-        let tree = self.budget.tree().clone();
+        let call_budget = self.budget.fork();
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
         #[expect(
             clippy::disallowed_methods,
@@ -143,7 +143,7 @@ impl Evaluator<'_> {
         let outcome = thread::scope(|scope| {
             let call = match permit.spawn(scope, CALL_THREAD, || {
                 tracing::dispatcher::with_default(&dispatcher, || {
-                    span.in_scope(|| invoker.run(call, streams, &tree))
+                    span.in_scope(|| call_budget.run(invoker, call, streams))
                 })
             }) {
                 Ok(call) => call,
@@ -158,6 +158,7 @@ impl Evaluator<'_> {
                 call.join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             });
+            let read = || result.as_ref().map_err(|&limit| limit);
             let mut budget = self.budget.fork();
             let (_, mut target) = WriteTarget::split(self);
             let outcome = operation.run(
@@ -167,24 +168,31 @@ impl Evaluator<'_> {
                     // Output computed at the end of input, such as a count, is wrong if the read failed.
                     if ended.load(atomic::Ordering::Relaxed)
                         && let Some(failure) =
-                            read_failure(command, (path, pointer), &result, &ended)
+                            read_failure(command, (path, pointer), read()?, &ended)
                     {
                         return Err(failure);
                     }
                     output.write(&mut target, bytes)
                 },
             );
+            let result = read().inspect_err(|&limit| {
+                let fatal = FatalError::Limit(limit);
+                let status = telemetry::fatal_exit_code(&fatal);
+                self.counters.record_status(status);
+                span.record("shell.command.exit_code", status.get());
+                span.record("outcome", telemetry::fatal_outcome(&fatal));
+            })?;
             let outcome = outcome.and_then(|status| {
-                match read_failure(command, (path, pointer), &result, &ended) {
+                match read_failure(command, (path, pointer), result, &ended) {
                     Some(failure) => Err(failure),
                     None => Ok(status),
                 }
             });
 
-            let (_, returned) = called(&result);
+            let (_, returned) = called(result);
             let status = ExitCode::from(returned);
             span.record("shell.command.exit_code", status.get());
-            let stopped = match &*result {
+            let stopped = match result {
                 crate::RunResult::Uncertain(_) => self.budget.check_deadline().err(),
                 crate::RunResult::Invoked { .. }
                 | crate::RunResult::Returned(_)
@@ -201,7 +209,7 @@ impl Evaluator<'_> {
                     self.write_line(line);
                 }
             }
-            match &*result {
+            match result {
                 crate::RunResult::Returned(_) | crate::RunResult::NotRun(_) => {
                     self.budget.refund_capability_call();
                 }
@@ -209,7 +217,7 @@ impl Evaluator<'_> {
             }
             match outcome {
                 Ok(status) => Ok(FileRead::Read(status)),
-                Err(failure @ CommandFailure::Status { .. }) if no_file(&result) => {
+                Err(failure @ CommandFailure::Status { .. }) if no_file(result) => {
                     Ok(FileRead::Absent(failure))
                 }
                 Err(failure) => Err(failure),

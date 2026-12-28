@@ -2170,7 +2170,13 @@ impl<'a> Evaluator<'a> {
                             .is_some_and(JobDestinations::writes_pipe)
                     }));
                 }
-                stage.stdout = None;
+                if let Some(writer) = stage.stdout.take()
+                    && let Err(FatalError::Limit(limit @ LimitExceeded::CapabilityCalls { .. })) =
+                        status
+                    && stage.budget.gateway().is_some()
+                {
+                    writer.fail_if_empty(limit);
+                }
                 let enclosing = if inherited { stage.stdin.pop() } else { None };
                 let diagnostics = stage
                     .stderr_capture
@@ -3475,8 +3481,7 @@ impl<'a> Evaluator<'a> {
         let feed = feed.zip(feeder_permit.map(|((), permit)| permit));
         self.budget.charge_capability_call()?;
         let invoker = self.invoker;
-        let tree = self.budget.tree().clone();
-        let feeder_budget = self.budget.fork();
+        let budget = self.budget.fork();
         let span = tracing::Span::current();
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
         let finished = AtomicBool::new(false);
@@ -3487,11 +3492,11 @@ impl<'a> Evaluator<'a> {
         let joined = thread::scope(|scope| {
             let call = call_permit.spawn(scope, CALL_THREAD, || {
                 tracing::dispatcher::with_default(&dispatcher, || {
-                    span.in_scope(|| invoker.run(call, streams, &tree))
+                    span.in_scope(|| budget.run(invoker, call, streams))
                 })
             })?;
             let feeder = feed.map(|((mut reader, socket, inherited), permit)| {
-                let (feeder_budget, finished) = (&feeder_budget, &finished);
+                let (feeder_budget, finished) = (&budget, &finished);
                 permit.spawn(scope, FEED_THREAD, move || {
                     pump_stdin(&mut reader, socket, feeder_budget, finished);
                     inherited.then_some(reader)
@@ -3511,7 +3516,11 @@ impl<'a> Evaluator<'a> {
             Ok::<_, std::io::Error>((result, copied, fed))
         });
         let (result, copied, fed) = match joined {
-            Ok(joined) => joined,
+            Ok((Ok(result), copied, fed)) => (result, copied, fed),
+            Ok((Err(limit), _, fed)) => {
+                fed.abandon();
+                return Err(limit.into());
+            }
             Err(error) => {
                 self.budget.refund_capability_call();
                 return Err(CommandFailure::failed(format!(

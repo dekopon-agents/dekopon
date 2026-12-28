@@ -202,6 +202,23 @@ impl Control {
         message: &Message,
         sending: &[BorrowedFd<'_>],
     ) -> std::io::Result<Result<(T, Vec<OwnedFd>), TooLarge>> {
+        Ok(self
+            .exchange(message, sending)
+            .await?
+            .map(|(reply, files)| {
+                let Reply { stop, value } = reply;
+                if let Some(limit) = stop {
+                    self.stop.give(limit);
+                }
+                (value, files)
+            }))
+    }
+
+    async fn exchange<T: DeserializeOwned>(
+        &self,
+        message: &Message,
+        sending: &[BorrowedFd<'_>],
+    ) -> std::io::Result<Result<(Reply<T>, Vec<OwnedFd>), TooLarge>> {
         let (ours, theirs) = Streams::socket_pair()?;
         let mut descriptors = vec![theirs.as_fd()];
         descriptors.extend(sending);
@@ -214,12 +231,7 @@ impl Control {
             .read_frame_when_ready::<Reply<T>>(FrameLimits::default())
             .await
         {
-            Ok((Reply { stop, value }, received)) => {
-                if let Some(limit) = stop {
-                    self.stop.give(limit);
-                }
-                Ok(Ok((value, received)))
-            }
+            Ok(reply) => Ok(Ok(reply)),
             Err(error) => gateway_gone(&error),
         }
     }
@@ -312,11 +324,26 @@ impl CapabilityInvoker for Gateway {
         });
     }
 
-    fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
+    fn job_control(&self) -> Option<&dyn JobControl> {
+        Some(&self.jobs)
+    }
+
+    // Only `wake` and `ask` invoke directly, and the gateway runs those whole.
+    fn invoke(&self, _: CommandProposal, _: Streams, _: &TreeContext) -> CapabilityCallResult {
+        CapabilityCallResult::NotFound
+    }
+}
+
+impl Control {
+    pub(crate) fn run(
+        &self,
+        call: RunCall,
+        streams: Streams,
+        tree: &TreeContext,
+    ) -> Result<RunResult, LimitExceeded> {
         let word = call.word.clone();
         // A script that this command's provider starts draws on the same turn.
-        self.control
-            .tell(&Message::ReturnSteps(tree.take_unused_steps()));
+        self.tell(&Message::ReturnSteps(tree.take_unused_steps()));
         let message = Message::Run {
             span: current_span(),
             in_job: tree.job_artifacts.is_some(),
@@ -324,16 +351,22 @@ impl CapabilityInvoker for Gateway {
         };
         let mut sending = vec![streams.stdout.as_fd()];
         sending.extend(streams.stdin.as_ref().map(|stdin| stdin.as_fd()));
-        match self.control.ask::<Answer>(&message, &sending) {
-            Ok(Ok((
-                Answer {
+        let answer = self
+            .runtime
+            .block_on(self.exchange::<Answer>(&message, &sending));
+        Ok(match answer {
+            Ok(Ok((Reply { stop, value }, _))) => {
+                match stop {
+                    Some(limit @ LimitExceeded::CapabilityCalls { .. }) => return Err(limit),
+                    Some(limit) => self.stop.give(limit),
+                    None => {}
+                }
+                let Answer {
                     subagents,
                     ran,
                     result,
                     assets,
-                },
-                _,
-            ))) => {
+                } = value;
                 if let Some(job) = &tree.job_artifacts {
                     job.apply(assets, subagents);
                 }
@@ -362,16 +395,7 @@ impl CapabilityInvoker for Gateway {
                     reason: "its answer stream could not be opened".to_owned(),
                 })
             }
-        }
-    }
-
-    fn job_control(&self) -> Option<&dyn JobControl> {
-        Some(&self.jobs)
-    }
-
-    // Only `wake` and `ask` invoke directly, and the gateway runs those whole.
-    fn invoke(&self, _: CommandProposal, _: Streams, _: &TreeContext) -> CapabilityCallResult {
-        CapabilityCallResult::NotFound
+        })
     }
 }
 

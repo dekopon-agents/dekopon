@@ -39,6 +39,7 @@ struct Provider {
     sizes: Mutex<Vec<usize>>,
     dropped: Mutex<Vec<u64>>,
     waiting: Option<WaitingJob>,
+    start_during_call: Option<&'static str>,
     endless: Option<EndlessJob>,
 }
 
@@ -141,7 +142,14 @@ impl CapabilityInvoker for Provider {
             .lock()
             .push(call.argv.iter().map(|arg| arg.to_string().len()).sum());
         let _effect = tracing::info_span!("provider.effect", word = call.word).entered();
+        if let Some(script) = self.start_during_call {
+            assert_eq!(tree.calls().used(), 1);
+            let started =
+                interpreter(*tree.limits()).run_with_tree(&format!("{script} &"), self, tree);
+            assert_eq!(started.output, "[1]");
+        }
         let result = match call.word.as_str() {
+            "usage" => return dekopon_shell::render_command(streams, "", "usage error".into(), 2),
             "upper" => {
                 let mut text = call
                     .argv
@@ -617,6 +625,59 @@ fn a_command_the_gateway_cannot_start_stops_the_check_before_a_later_stage_answe
 }
 
 #[test]
+fn a_later_call_refusal_preserves_filtered_answers() {
+    let limits = Limits::default();
+    let shell = interpreter(limits);
+    let lines = "for i in 3 1 2; do upper $i; echo; done";
+    let partial = "for i in 3 1 2; do upper $i; done";
+    for (producer, filter, expected) in [
+        (lines, "sort", "1\n3\n"),
+        (lines, "tail -n 20", "3\n1\n"),
+        (lines, "jq -s -c .", "[3,1]\n"),
+        (partial, "sed 's/^/got:/'", "got:31"),
+        (partial, "{ read -r line; echo got:$line; }", "got:31\n"),
+    ] {
+        let script = format!("{producer} | {filter}");
+        let provider = Provider::default();
+        let tree = TreeContext::new(limits, CallBudget::new(2), shell_threads());
+        let outcome = shell.run_with_tree(&script, &provider, &tree);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
+        assert_eq!(provider.sizes.lock().len(), 2, "{script}");
+        assert_eq!(tree.calls().used(), 2, "{script}");
+        assert_eq!(
+            outcome.output,
+            format!("{expected}dekopon-shell: the turn's capability-call budget of 2 is spent"),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_file_read_preserves_finished_job_output_through_the_pipeline() {
+    let limits = Limits {
+        max_capability_calls: 1,
+        ..Limits::default()
+    };
+    for (producer, expected) in [
+        ("upper first > out; { echo done & cat notes.md; }", "done\n"),
+        ("{ upper first & cat notes.md; }", "FIRST"),
+    ] {
+        let provider = Provider::default();
+        let script = format!("{producer} | cat | sed 's/^/got:/'");
+        let outcome = check_with(&script, limits, &provider);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
+        assert_eq!(
+            outcome.output,
+            format!(
+                "got:{expected}no background slots here, so this job runs in the foreground\n[1]\ndekopon-shell: the turn's capability-call budget of 1 is spent"
+            ),
+            "{script}"
+        );
+        assert_eq!(provider.sizes.lock().len(), 1, "{script}");
+    }
+}
+
+#[test]
 fn a_check_shares_its_turns_steps_with_everything_else_in_the_turn() {
     let limits = Limits {
         max_steps: 5_000,
@@ -875,6 +936,54 @@ fn job_of(script: &str) -> (Provider, StartedSeed, TreeContext) {
     let waiting = provider.waiting.as_ref().unwrap();
     let job = waiting.0.lock().take().unwrap();
     (provider, job, tree)
+}
+
+fn check_last_call(script: &'static str, expected: &str) {
+    for (first, exit, used) in [
+        ("upper first", ExitCode::SUCCESS, 1),
+        ("cat lost.md", ExitCode::DENIED, 1),
+        ("usage", ExitCode::SYNTAX, 0),
+        ("cat busy.md", ExitCode::FAILURE, 0),
+    ] {
+        let limits = Limits::default();
+        let tree = TreeContext::new(limits, CallBudget::new(1), shell_threads());
+        let holder = Provider {
+            waiting: Some(WaitingJob::default()),
+            start_during_call: Some(script),
+            ..Provider::default()
+        };
+        let outcome = interpreter(limits).run_with_tree(first, &holder, &tree);
+        assert_eq!(outcome.exit_code, exit, "{first}: {outcome:?}");
+        assert_eq!(tree.calls().used(), used, "{first}");
+
+        let job = holder.waiting.unwrap().0.into_inner().unwrap();
+        let provider = Provider::default();
+        let outcome = job.run(&provider, &tree);
+        let output = outcome.output.render();
+        if used == 0 {
+            assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{first}: {output}");
+            assert_eq!(output, expected);
+            assert_eq!(provider.sizes.lock().len(), 1);
+        } else {
+            assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{first}: {output}");
+            assert_eq!(
+                output,
+                "dekopon-shell: the turn's capability-call budget of 1 is spent"
+            );
+            assert!(provider.sizes.lock().is_empty());
+        }
+        assert_eq!(tree.calls().used(), 1, "{first}");
+    }
+}
+
+#[test]
+fn a_jobs_command_can_use_the_last_call_returned_after_it_started() {
+    check_last_call("upper second", "SECOND");
+}
+
+#[test]
+fn a_jobs_file_operand_can_use_the_last_call_returned_after_it_started() {
+    check_last_call("cat notes.md", "old");
 }
 
 #[test]
