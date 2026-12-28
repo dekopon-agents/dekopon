@@ -31,8 +31,8 @@ must match at least one and resolve all matches to one principal.
 Pin the gateway (`context.via`) and agent (`context.agent`) so a second gateway or agent inherits
 nothing. Every action requires both. A direct peer lacks `via` and fails Cedar's schema check.
 
-A channel subject may map to a principal of kind `space`. Then each decision in that channel must
-allow both the person and the space, and a wake created in the space runs as the space alone.
+In channels mapped to a `space` principal, Cedar must allow both person and space.
+Wakes created there run as the space alone.
 
 ## Tool lists
 
@@ -52,10 +52,8 @@ rooms:
 
 ## Conversation attributes
 
-Policy sees where a message arrived as `context.conversation`
-([schema](../crates/dekopon-policy/src/lib.rs)): `kind`, `container`, `id` and `thread`. `container`
-and `thread` are optional, so a policy that reads either guards with `has` or fails to load. Each
-transport fills them:
+Guard optional [conversation attributes](../crates/dekopon-policy/src/lib.rs) with `has`
+or Cedar rejects the policy.
 
 | Transport | `container` | `id` | `thread` |
 |---|---|---|---|
@@ -66,7 +64,7 @@ transport fills them:
 | [GitHub](../crates/dekopon-gatewayd/src/transport/github.rs) | owner | `owner.repo` | issue, pull request or discussion number, else [`repository`](../crates/dekopon-core/src/github.rs) |
 | [Fauxlack](../crates/dekopon-gatewayd/src/transport/fauxlack.rs) | server | channel | thread |
 
-This `forbid` limits pull-request comments to one Slack thread:
+Limit pull-request comments to one Slack thread.
 
 ```cedar
 @id("comments-stay-in-one-thread")
@@ -79,8 +77,23 @@ unless { context has transportKind && context.transportKind == "slack"
       && context.conversation.thread == "1761900000.000100" };
 ```
 
-A timestamp is unique only within a channel, so the fence pins the channel too. It
-fences that capability only, not the agent's Slack replies.
+Timestamps are unique only within a channel. This rule leaves Slack replies unrestricted.
+
+## Limit pull request watches
+
+For `wake pr`, Cedar sees lowercase owner and repository names. Permitting an owner alone
+includes private repositories. Reminders and script watches have no event.
+
+```cedar
+@id("watch-two-repositories")
+forbid(principal,
+       action in [Dekopon::Action::"gateway-actions.subscribe",
+                  Dekopon::Action::"gateway-actions.deliver-wake"],
+       resource)
+when { context has event
+    && !(context.event.source == "github" && context.event.owner == "acme"
+      && ["widget", "tools"].contains(context.event.repo)) };
+```
 
 ## Limit reads to the current thread
 

@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use dekopon_core::github::{PullRequestRef, PullRequestRefError};
+use dekopon_core::github::{PullRequestRef, PullRequestRefError, SUBSCRIBE_CAPABILITY};
 use dekopon_process::{ExitCode, LimitExceeded, TreeContext};
 use serde_json::Value;
 use std::{
@@ -51,7 +51,7 @@ WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:0
 
 The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm. A repeat keeps its time in UTC, so it moves an hour when the person's clocks change. Times missed while the gateway was down come once, late, and then it's back on time.
 
-For a pull request's checks:
+For a pull request's checks, use its GitHub link or the short form:
 
     wake pr owner/repo#42 'Say how the checks went, and fix what failed.'
 
@@ -77,7 +77,6 @@ const REPEAT_CAPABILITY: &str = "gateway-actions.repeat";
 const DIGEST_CAPABILITY: &str = "gateway-actions.schedule-digest";
 const LIST_CAPABILITY: &str = "gateway-actions.list-wakes";
 const CANCEL_CAPABILITY: &str = "gateway-actions.cancel-wake";
-const SUBSCRIBE_CAPABILITY: &str = "gateway-actions.subscribe";
 const LIST_SUBSCRIPTIONS_CAPABILITY: &str = "gateway-actions.list-subscriptions";
 const CANCEL_SUBSCRIPTION_CAPABILITY: &str = "gateway-actions.cancel-subscription";
 pub(crate) const CAPABILITIES: &[&str] = &[
@@ -594,7 +593,14 @@ pub(crate) fn wake(
             ),
         })
     })?;
-    context.authorize(capability).inspect_err(|failure| {
+    let input = match &action {
+        WakeCall::PullRequest(request) => serde_json::json!(request.pull_request),
+        WakeCall::Schedule(_)
+        | WakeCall::List
+        | WakeCall::Cancel { .. }
+        | WakeCall::Subscriptions { .. } => serde_json::json!({}),
+    };
+    context.authorize(capability, input).inspect_err(|failure| {
         let reason = match failure {
             CommandFailure::Fatal(error) => crate::interp::telemetry::fatal_outcome(error),
             CommandFailure::Status { status: ExitCode::DENIED, .. } => "not-authorized",

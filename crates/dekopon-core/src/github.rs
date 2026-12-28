@@ -225,7 +225,11 @@ string_fact!(GithubWord, |v: &str| !v.is_empty()
     && v.bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)));
 
+pub const SUBSCRIBE_CAPABILITY: &str = "gateway-actions.subscribe";
+pub const DELIVER_WAKE_CAPABILITY: &str = "gateway-actions.deliver-wake";
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PullRequestRef {
     pub repository: RepoFullName,
     pub number: GithubNumber,
@@ -244,7 +248,11 @@ impl fmt::Display for PullRequestRef {
 impl FromStr for PullRequestRef {
     type Err = PullRequestRefError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let (repository, number) = value.split_once('#').ok_or(PullRequestRefError)?;
+        let (repository, number) = match value.strip_prefix("https://github.com/") {
+            Some(path) => path.trim_end_matches('/').rsplit_once("/pull/"),
+            None => value.split_once('#'),
+        }
+        .ok_or(PullRequestRefError)?;
         let number = number
             .parse::<u64>()
             .map_err(|_invalid_decimal| PullRequestRefError)?;
@@ -898,7 +906,12 @@ mod tests {
     fn a_typed_pull_request_is_lowercased_and_anything_else_is_refused() {
         let named: PullRequestRef = "Acme/Widget#42".parse().unwrap();
         assert_eq!(named.to_string(), "acme/widget#42");
+        assert_eq!("https://github.com/ACME/Widget/pull/42".parse(), Ok(named));
         for refused in [
+            "https://example.com/acme/widget/pull/42",
+            "https://github.com/acme/widget/issues/42",
+            "https://github.com/acme/widget/pull/0",
+            "https://github.com/acme/widget/pull/42/files",
             "42",
             "acme/widget",
             "widget#42",

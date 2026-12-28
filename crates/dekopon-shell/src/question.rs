@@ -61,7 +61,7 @@ pub(crate) fn ask(
                 "ask: this turn cannot show buttons. Ask in the text of your reply instead.",
             )
         })?;
-    context.authorize(CAPABILITY)?;
+    context.authorize(CAPABILITY, serde_json::json!({}))?;
     questions.offer(input, context.invoker.participant_handle())
 }
 

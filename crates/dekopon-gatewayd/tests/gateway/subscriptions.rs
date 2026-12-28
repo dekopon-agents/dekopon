@@ -19,6 +19,9 @@ const MERGED: &str = include_str!(
 pub(super) struct Settings {
     address: SocketAddr,
     rows: Option<Vec<Value>>,
+    pub(super) subscribe: &'static str,
+    pub(super) deliver: &'static str,
+    pub(super) policy: &'static str,
 }
 
 impl Settings {
@@ -34,10 +37,14 @@ impl Settings {
         Self {
             address: listener.local_addr().unwrap(),
             rows: None,
+            subscribe: "true",
+            deliver: "true",
+            policy: "",
         }
     }
 
     pub(super) fn configure_gateway(&self, directory: &Path, config: &mut Value) {
+        config["broker"]["connectWindowMs"] = json!(250);
         match &self.rows {
             Some(rows) => configure_wakes(directory, rows, config),
             None => configure_store(directory, config),
@@ -45,7 +52,7 @@ impl Settings {
         config["transports"].as_array_mut().unwrap().push(
             json!({"name":"github","kind":"githubWebhook","bind":self.address,"secretEnv":"PATH"}),
         );
-        config["routes"].as_array_mut().unwrap().push(json!({"transport":"github","agent":"triage","githubEvents":["workflow_run"],"conversation":{"kind":["channel"],"container":"dekopon-agents","ids":["dekopon-agents.dekopon","dekopon-agents.other"]},"memory":{"mode":"oneShot"}}));
+        config["routes"].as_array_mut().unwrap().push(json!({"transport":"github","agent":"triage","githubEvents":["workflow_run"],"conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget","acme.other"]},"memory":{"mode":"oneShot"}}));
     }
 }
 
@@ -63,7 +70,7 @@ fn millis_from_now(ahead: Duration) -> u64 {
 
 fn subscription(root: &str, number: u64) -> Value {
     let expires = millis_from_now(Duration::from_secs(14 * 24 * 60 * 60));
-    json!({"id":1,"anchor":{"transport":"acme-chat","kind":"fauxlack","subject":"drn:fauxlack:channel:acme:cteam","conversation":{"kind":"thread","container":"acme","id":"cteam","thread":root},"reply":{"kind":"fauxlack","server":"acme","container":"cteam","thread":root,"asked":root},"agent":AGENT},"note":"say how it went","nextAtMs":expires,"kind":{"type":"subscription","target":{"repository":"dekopon-agents/dekopon","number":number}}})
+    json!({"id":1,"anchor":{"transport":"acme-chat","kind":"fauxlack","subject":"drn:fauxlack:channel:acme:cteam","conversation":{"kind":"thread","container":"acme","id":"cteam","thread":root},"reply":{"kind":"fauxlack","server":"acme","container":"cteam","thread":root,"asked":root},"agent":AGENT},"note":"say how it went","nextAtMs":expires,"kind":{"type":"subscription","target":{"repository":"acme/widget","number":number}}})
 }
 
 async fn boot_subscriptions(
@@ -125,6 +132,7 @@ pub(super) fn meta(id: &str, name: &str, arguments: Value) -> Value {
 fn finished(run: u64, number: u64, conclusion: &str) -> Value {
     let mut delivery: Value = serde_json::from_str(UNFINISHED_RUN).unwrap();
     let mut body = delivery["body"].take();
+    set_repository(&mut body, "widget");
     body["action"] = json!("completed");
     let recorded = &mut body["workflow_run"];
     recorded["status"] = json!("completed");
@@ -137,7 +145,15 @@ fn finished(run: u64, number: u64, conclusion: &str) -> Value {
 
 fn merged() -> Value {
     let mut delivery: Value = serde_json::from_str(MERGED).unwrap();
-    delivery["body"].take()
+    let mut body = delivery["body"].take();
+    set_repository(&mut body, "widget");
+    body
+}
+
+fn set_repository(body: &mut Value, repo: &str) {
+    body["repository"]["owner"]["login"] = json!("acme");
+    body["repository"]["name"] = json!(repo);
+    body["repository"]["full_name"] = json!(format!("acme/{repo}"));
 }
 
 async fn deliver(address: SocketAddr, event: &str, body: Value, delivery: &str) {
@@ -196,7 +212,7 @@ async fn a_finished_run_wakes(conclusion: &str, channel: &str, restarted: bool) 
     let setting_up = vec![
         bash_tool_call(
             "follow",
-            "wake pr Dekopon-Agents/dekopon#780 'Say how the checks went.' --asked",
+            "wake pr Acme/widget#780 'Say how the checks went.' --asked",
         ),
         final_answer("I will tell you."),
     ];
@@ -205,6 +221,10 @@ async fn a_finished_run_wakes(conclusion: &str, channel: &str, restarted: bool) 
         final_answer("The checks are done."),
     ];
     let mut settings = Settings::new(Vec::new());
+    if channel == "dalice" {
+        settings.subscribe = WIDGET;
+        settings.deliver = WIDGET;
+    }
     let mut address = settings.address;
     let mut fixture = boot_subscriptions(
         &chat,
@@ -238,8 +258,8 @@ async fn a_finished_run_wakes(conclusion: &str, channel: &str, restarted: bool) 
     );
     assert_eq!(
         fixture.tool_result("follow"),
-        "Following dekopon-agents/dekopon#780 for 14days, or until it closes. `wake subscriptions cancel 1` stops it.\n\
-         You'll wake here when GitHub reports a finished run on its current commit. A run that had already finished doesn't wake you, so look once now: gh pr checks 780 -R dekopon-agents/dekopon\n\
+        "Following acme/widget#780 for 14days, or until it closes. `wake subscriptions cancel 1` stops it.\n\
+         You'll wake here when GitHub reports a finished run on its current commit. A run that had already finished doesn't wake you, so look once now: gh pr checks 780 -R acme/widget\n\
          [exit code: 0]"
     );
     let mut woken = 2;
@@ -334,8 +354,7 @@ async fn only_a_new_run_on_the_followed_pull_requests_current_commit_wakes() {
         "First."
     );
     let mut elsewhere = finished(2, 780, "failure");
-    elsewhere["repository"]["name"] = json!("other");
-    elsewhere["repository"]["full_name"] = json!("dekopon-agents/other");
+    set_repository(&mut elsewhere, "other");
     let mut superseded = finished(3, 780, "failure");
     superseded["workflow_run"]["pull_requests"][0]["head"]["sha"] = json!("a".repeat(40));
     for (delivery, body) in [
@@ -408,7 +427,8 @@ async fn a_route_that_lists_only_workflow_runs_still_ends_the_follow_when_the_pu
     let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let root = anchored(&chat).await;
-    let settings = Settings::new(vec![subscription(root.id(), 781)]);
+    let mut settings = Settings::new(vec![subscription(root.id(), 781)]);
+    settings.subscribe = r#"context has trigger && context.trigger == "message""#;
     let address = settings.address;
     let fixture = boot_subscriptions(
         &chat,
@@ -503,7 +523,7 @@ async fn a_channels_follow_is_listed_and_cancelled_by_anyone_there_and_not_from_
     }
     let listed = fixture.tool_result("list");
     assert!(
-        listed.starts_with("subscription 1: dekopon-agents/dekopon#780, expires in ")
+        listed.starts_with("subscription 1: acme/widget#780, expires in ")
             && listed.contains("\nnote: say how it went"),
         "{listed}"
     );
@@ -546,10 +566,7 @@ async fn a_turn_a_channels_follow_started_lists_and_cancels_only_that_channels_f
             bash_tool_call("list", "wake subscriptions"),
             bash_tool_call("cancel-elsewhere", "wake subscriptions cancel 2"),
             bash_tool_call("cancel-persons", "wake subscriptions cancel 3"),
-            bash_tool_call(
-                "follow",
-                "wake pr dekopon-agents/dekopon#783 'And this one.'",
-            ),
+            bash_tool_call("follow", "wake pr acme/widget#783 'And this one.'"),
             bash_tool_call("cancel", "wake subscriptions cancel 1"),
             bash_tool_call("list-after", "wake subscriptions"),
             final_answer("Stopped following it."),
@@ -566,7 +583,7 @@ async fn a_turn_a_channels_follow_started_lists_and_cancels_only_that_channels_f
     );
     let listed = fixture.tool_result("list");
     assert!(
-        listed.starts_with("subscription 1: dekopon-agents/dekopon#780, expires in "),
+        listed.starts_with("subscription 1: acme/widget#780, expires in "),
         "{listed}"
     );
     assert_eq!(listed.matches("subscription ").count(), 1, "{listed}");
@@ -610,4 +627,306 @@ async fn a_turn_a_channels_follow_started_lists_and_cancels_only_that_channels_f
         .collect::<Vec<_>>();
     left.sort_unstable();
     assert_eq!(left, [2, 3]);
+}
+
+async fn wait_for_denial(audit: &Audit) {
+    tokio::time::timeout(WAIT, async {
+        while audit
+            .capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[
+                    ("event", "gateway_session_rejected"),
+                    ("reason", "wake-delivery-not-authorized"),
+                ],
+            )
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the broker refused delivery");
+}
+
+const WIDGET: &str = r#"context has event && context.event.source == "github"
+    && context.event.owner == "acme" && context.event.repo == "widget"
+    && context.event has number && context.event.number == 780"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_permit_offers_wake_and_checks_the_parsed_target_before_consent() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.subscribe = WIDGET;
+    settings.policy = r#"@id("only-subscribe")
+forbid(principal, action, resource == Dekopon::Provider::"gateway-actions")
+unless { action == Dekopon::Action::"gateway-actions.subscribe" };"#;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call("other", "wake pr acme/other#780 'acme/widget#780'"),
+            bash_tool_call(
+                "other-link",
+                "wake pr https://github.com/Acme/OTHER/pull/780 review --asked",
+            ),
+            bash_tool_call("short", "wake pr acme/widget#780 check --asked"),
+            bash_tool_call(
+                "link",
+                "wake pr https://github.com/Acme/WIDGET/pull/780 review --asked",
+            ),
+            final_answer("Following one."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let root = chat
+        .server("acme")
+        .user("ualice")
+        .post("cteam", "<@udekopon> follow the checks")
+        .await
+        .unwrap();
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Following one."
+    );
+    assert!(
+        fixture.model_prompts.lock()[0]["tools"]
+            .to_string()
+            .contains("wake pr owner/repo#42")
+    );
+    for id in ["other", "other-link"] {
+        assert_eq!(
+            fixture.tool_result(id),
+            "Not authorized: gateway-actions.subscribe. policy-denied Report this in your reply.\n[exit code: 126]"
+        );
+    }
+    for id in ["short", "link"] {
+        let accepted = fixture.tool_result(id);
+        assert!(
+            accepted.contains("acme/widget#780") && accepted.ends_with("[exit code: 0]"),
+            "{accepted}"
+        );
+    }
+    let decisions = audit.capture.events_where(
+        "dekopon_broker",
+        &[
+            ("audit.event", "broker.decision"),
+            ("capability.id", "gateway-actions.subscribe"),
+            ("decision.point", "invocation"),
+        ],
+    );
+    assert_eq!(decisions.len(), 4);
+    let directory = fixture.shutdown().await;
+    let rows = stored(directory.path());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]["kind"]["target"],
+        json!({"repository":"acme/widget","number":780})
+    );
+    assert_eq!(rows[0]["note"], "review");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refusing_news_keeps_the_watch_and_allows_reminders_and_scripts_until_access_returns() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let root = anchored(&chat).await;
+    let mut reminder = subscription(root.id(), 780);
+    reminder["id"] = json!(2);
+    reminder["kind"] = json!({"type":"once"});
+    reminder["note"] = json!("water the plants");
+    reminder["nextAtMs"] = json!(millis_from_now(Duration::ZERO));
+    let mut script = reminder.clone();
+    script["id"] = json!(3);
+    script["kind"] = json!({"type":"watch","script":"echo ready","prev":"waiting","everyMs":60000,"untilMs":millis_from_now(Duration::from_secs(3600))});
+    script["note"] = json!("check the build");
+    let mut settings = Settings::new(vec![subscription(root.id(), 780), reminder, script]);
+    settings.deliver = "!(context has event)";
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            final_answer("First."),
+            final_answer("Second."),
+            final_answer("Unexpected news."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    for reply in ["First.", "Second."] {
+        assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, reply);
+    }
+    let inputs = [
+        fixture.prompt(0).pop().unwrap().1,
+        fixture.prompt(1).pop().unwrap().1,
+    ];
+    for note in ["water the plants", "check the build"] {
+        assert!(inputs.iter().any(|text| text.contains(note)), "{inputs:?}");
+    }
+    deliver(
+        address,
+        "workflow_run",
+        finished(101, 780, "failure"),
+        "blocked",
+    )
+    .await;
+    wait_for_denial(&audit).await;
+    let requests = Arc::clone(&fixture.model_requests);
+    let directory = fixture.shutdown().await;
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        root.thread().transcript().authors(),
+        ["ualice", "udekopon", "udekopon"]
+    );
+    let rows = stored(directory.path());
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get("pending").is_none());
+    assert!(rows[0]["kind"].get("news").is_none());
+    let mut settings = Settings::resumed();
+    settings.deliver = WIDGET;
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        directory,
+        vec![final_answer("Passed.")],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    deliver(
+        address,
+        "workflow_run",
+        finished(102, 780, "success"),
+        "allowed",
+    )
+    .await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Passed."
+    );
+    let prompt = text_of(&fixture, 0);
+    assert!(
+        prompt.contains("#102 finished: success") && !prompt.contains("#101 finished"),
+        "{prompt}"
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_broker_outage_each_queued_pull_request_gets_its_own_decision() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let root = anchored(&chat).await;
+    let mut other = subscription(root.id(), 781);
+    other["id"] = json!(2);
+    other["kind"]["target"]["repository"] = json!("acme/other");
+    other["note"] = json!("private watch");
+    let settings = Settings::new(vec![subscription(root.id(), 780), other]);
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![final_answer("Unexpected news.")],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    fixture.stop_broker.send(()).unwrap();
+    fixture.broker.await.unwrap().unwrap();
+    let mut private = finished(201, 781, "failure");
+    set_repository(&mut private, "other");
+    deliver(address, "workflow_run", private, "private").await;
+    deliver(
+        address,
+        "workflow_run",
+        finished(202, 780, "success"),
+        "public",
+    )
+    .await;
+    assert!(audit.wait_for_gateway_event("gateway_session_failed").await);
+    fixture.stop_gateway.send(()).unwrap();
+    fixture.gateway.await.unwrap().unwrap();
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(root.thread().transcript().authors(), ["ualice"]);
+    let rows = stored(fixture.directory.path());
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["pending"].is_object()));
+    let mut settings = Settings::resumed();
+    settings.policy = r#"@id("watch-two-repositories")
+forbid(principal,
+       action in [Dekopon::Action::"gateway-actions.subscribe",
+                  Dekopon::Action::"gateway-actions.deliver-wake"],
+       resource)
+when { context has event
+    && !(context.event.source == "github" && context.event.owner == "acme"
+      && ["widget", "tools"].contains(context.event.repo)) };"#;
+    let fixture = boot_subscriptions(
+        &chat,
+        fixture.directory,
+        vec![final_answer("Passed."), final_answer("Unexpected news.")],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Passed."
+    );
+    wait_for_denial(&audit).await;
+    let prompt = text_of(&fixture, 0);
+    assert!(prompt.contains("#202 finished: success"), "{prompt}");
+    for withheld in ["acme/other", "private watch", "#201 finished"] {
+        assert!(!prompt.contains(withheld), "{prompt}");
+    }
+    let requests = Arc::clone(&fixture.model_requests);
+    let directory = fixture.shutdown().await;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let rows = stored(directory.path());
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.get("pending").is_none()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_denied_closing_ends_silently_even_when_restored_under_another_agent() {
+    let withhold_closure = r#"@id("withhold-closure")
+forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", resource)
+when { context has event && context.event.repo == "widget"
+    && context.event has number && context.event.number == 781 };"#;
+    let withhold_all = r#"@id("withhold-all")
+forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", resource);"#;
+    for (agent, policy) in [
+        (AGENT, withhold_all),
+        (AGENT, withhold_closure),
+        ("previous-agent", withhold_closure),
+    ] {
+        let audit = Audit::exclusive().await;
+        let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+        let root = anchored(&chat).await;
+        let mut row = subscription(root.id(), 781);
+        row["anchor"]["agent"] = json!(agent);
+        row["kind"]["news"] = json!([{"type":"closed","merged":true}]);
+        row["kind"]["told"] = json!(1);
+        row["pending"] = json!({"text":"merged","notice":"acme/widget#781 merged"});
+        let mut settings = Settings::new(vec![row]);
+        settings.policy = policy;
+        let fixture = boot_subscriptions(
+            &chat,
+            temporary(),
+            vec![final_answer("Unexpected closing.")],
+            settings,
+            Timing::default(),
+        )
+        .await;
+        wait_for_denial(&audit).await;
+        let requests = Arc::clone(&fixture.model_requests);
+        let directory = fixture.shutdown().await;
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert_eq!(root.thread().transcript().authors(), ["ualice"]);
+        assert!(stored(directory.path()).is_empty());
+    }
 }

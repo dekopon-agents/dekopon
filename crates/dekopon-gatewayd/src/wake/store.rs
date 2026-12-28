@@ -100,6 +100,7 @@ impl Pending {
     fn new(due: SystemTime, id: WakeId, note: &str, reason: &str, output: Option<&str>) -> Self {
         Self {
             delivery: PendingDelivery {
+                ended_subscription: None,
                 cut: None,
                 text: fired_text(id, note, reason, output),
                 notice: match output {
@@ -232,6 +233,7 @@ impl Wake {
             None => {
                 self.pending = Some(Pending {
                     delivery: PendingDelivery {
+                        ended_subscription: None,
                         cut: None,
                         text: words.text,
                         notice: words.notice,
@@ -407,14 +409,21 @@ impl Wake {
 
     fn origin(&self, pending: &Pending) -> WakeOrigin {
         match &self.kind {
-            WakeKind::Subscription(_) => WakeOrigin::Subscription,
+            WakeKind::Subscription(subscription) => {
+                WakeOrigin::Subscription(subscription.target.clone())
+            }
             WakeKind::Repeat(repeat) => {
                 WakeOrigin::Repeat(repeat.check.as_ref().map(|check| check.state))
             }
             WakeKind::Watch { .. } if self.is_digest() => {
                 WakeOrigin::Digest(pending.delivery.digest_check)
             }
-            WakeKind::Once | WakeKind::Watch { .. } => WakeOrigin::Scheduled,
+            WakeKind::Once => pending
+                .delivery
+                .ended_subscription
+                .clone()
+                .map_or(WakeOrigin::Scheduled, WakeOrigin::Subscription),
+            WakeKind::Watch { .. } => WakeOrigin::Scheduled,
         }
     }
 
@@ -577,7 +586,8 @@ impl Wake {
 impl WakeRow {
     // The ending is never saved, so a chat given back to its agent before the post lands keeps its watch.
     pub(crate) fn under_another_agent(mut self) -> Option<Self> {
-        let ended = match &self.kind {
+        let mut ended_subscription = None;
+        let ended = match self.kind {
             WakeRowKind::Once => return Some(self),
             WakeRowKind::Watch(_) if self.pending.is_some() => return Some(self),
             WakeRowKind::Watch(_) => "This watch has ended because this chat got another agent",
@@ -587,7 +597,8 @@ impl WakeRow {
             WakeRowKind::Digest(_) => {
                 "This daily digest has ended because this chat got another agent"
             }
-            WakeRowKind::Subscription(_) => {
+            WakeRowKind::Subscription(subscription) => {
+                ended_subscription = Some(subscription.target);
                 "This pull request is no longer followed because this chat got another agent"
             }
         };
@@ -601,6 +612,7 @@ impl WakeRow {
         };
         self.kind = WakeRowKind::Once;
         self.pending = Some(PendingDelivery {
+            ended_subscription,
             cut: None,
             text: post.clone(),
             notice,
@@ -745,7 +757,9 @@ impl Fired {
                 "[gateway: daily space digest] Verify the waiting items through granted reads. Post one concise threaded digest of stale PRs, unanswered review requests and unassigned issues only if nonempty and changed. Write GitHub logins as plain text so nobody gets pinged. Otherwise call decline_chat_reply, including after read work. This turn runs as the space alone.\n{}",
                 self.text
             ),
-            WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription => self.text,
+            WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription(_) => {
+                self.text
+            }
         };
         let now = SystemTime::now();
         self.anchor.inbound(
@@ -921,7 +935,7 @@ impl Tick {
                     WakeOrigin::Digest(CheckState::Ready)
                     | WakeOrigin::Scheduled
                     | WakeOrigin::Repeat(_)
-                    | WakeOrigin::Subscription => {
+                    | WakeOrigin::Subscription(_) => {
                         record_digest(self.id, WakeOperation::Fired, None);
                     }
                 },

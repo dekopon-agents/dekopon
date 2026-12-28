@@ -92,6 +92,7 @@ use dekopon_capability::{
     StorageInterface, StorageIsolation, StorageRetention, StorageScope, broker::AuthorizationGate,
 };
 use dekopon_concurrency::{Mutex, offload};
+use dekopon_core::github::{DELIVER_WAKE_CAPABILITY, PullRequestRef, SUBSCRIBE_CAPABILITY};
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, MemoryName, PrincipalId,
     PrincipalKind, ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn,
@@ -1104,6 +1105,30 @@ fn policy_contexts(
     Ok(contexts)
 }
 
+fn take_wake_event(
+    capability: &CapabilityId,
+    input: &mut serde_json::Value,
+) -> Result<Option<PullRequestRef>, Refusal> {
+    if !matches!(
+        capability.as_str(),
+        SUBSCRIBE_CAPABILITY | DELIVER_WAKE_CAPABILITY
+    ) {
+        return Ok(None);
+    }
+    let Some(fields) = input.as_object() else {
+        return Err(unevaluated_refusal("invalid-wake-target"));
+    };
+    if fields.is_empty() {
+        return Ok(None);
+    }
+    // The target belongs to the broker's decision. The gateway-actions component takes no input.
+    let target = std::mem::replace(input, serde_json::json!({}));
+    serde_json::from_value(target).map(Some).map_err(|error| {
+        dekopon_core::warn_event!(event: "broker_policy_context_failed", class: "wake-target", error: &error);
+        unevaluated_refusal("invalid-wake-target")
+    })
+}
+
 fn policy_context(context: &AuthenticatedContext) -> PolicyContext {
     PolicyContext {
         via: context.via().map(|via| via.as_str().to_owned()),
@@ -1121,6 +1146,7 @@ fn policy_context(context: &AuthenticatedContext) -> PolicyContext {
             .chat_scope()
             .map(|scope| scope.trigger.as_str().to_owned()),
         github: None,
+        event: None,
         conversation: context.chat_scope().map(|scope| PolicyConversation {
             kind: scope.conversation.kind.as_str().to_owned(),
             container: scope.conversation.container.clone(),
@@ -1626,6 +1652,25 @@ impl Broker {
         capability: &CapabilityId,
         memory: Option<&MemoryName>,
     ) -> Result<CapabilityDecision, Refusal> {
+        self.authorize_with_event(context, capability, memory, None)
+    }
+
+    fn authorize_request(
+        &self,
+        context: &AuthenticatedContext,
+        request: &mut InvocationRequest,
+    ) -> Result<CapabilityDecision, Refusal> {
+        let event = take_wake_event(&request.capability, &mut request.input)?;
+        self.authorize_with_event(context, &request.capability, request.memory.as_ref(), event)
+    }
+
+    fn authorize_with_event(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        memory: Option<&MemoryName>,
+        event: Option<PullRequestRef>,
+    ) -> Result<CapabilityDecision, Refusal> {
         // This check is the actual enforcement under Leniency::Tolerant, not just defense in
         // depth; never weaken it into an assertion or fold it into the policy decision, or an
         // unrouted but policy-anticipated capability would stop being denied.
@@ -1644,7 +1689,8 @@ impl Broker {
         let slots = render_chat_slots(set.constraints.http.as_ref(), context.chat_scope())
             .map_err(unevaluated_refusal)?;
         let opened = self.named_memory(context, capability, &set, memory)?;
-        let decision = self.authorize_capability(context, set.policy_target(capability, memory));
+        let decision =
+            self.authorize_capability(context, set.policy_target(capability, memory), event);
         if !decision.allowed {
             let refusal = decided_refusal(decision, "policy-denied");
             return Err(match opened {
@@ -1779,13 +1825,17 @@ impl Broker {
         &self,
         context: &AuthenticatedContext,
         target: PolicyTarget,
+        event: Option<PullRequestRef>,
     ) -> EvaluatedDecision {
         #[cfg(test)]
         tests::CAPABILITY_CHECKS.with(|checks| checks.set(checks.get() + 1));
         let request = PolicyRequest {
             principal: context.principal().clone(),
             target,
-            context: policy_context(context),
+            context: PolicyContext {
+                event,
+                ..policy_context(context)
+            },
         };
         Self::evaluate(
             &self.policy,
@@ -1953,7 +2003,37 @@ impl Broker {
             && self
                 .targets(context, capability, set)
                 .into_iter()
-                .any(|target| self.authorize_capability(context, target).allowed)
+                .any(|target| match capability.as_str() {
+                    SUBSCRIBE_CAPABILITY => self.could_follow(context, &target),
+                    DELIVER_WAKE_CAPABILITY if self.could_follow(context, &target) => true,
+                    _ => self.authorize_capability(context, target, None).allowed,
+                })
+    }
+
+    fn could_follow(&self, context: &AuthenticatedContext, target: &PolicyTarget) -> bool {
+        let facts = policy_context(context);
+        if facts.via.is_none() || facts.agent.is_none() {
+            return false;
+        }
+        let github = context.chat_scope().and_then(|scope| scope.github.as_ref());
+        let Ok(contexts) = policy_contexts(&facts, github) else {
+            return false;
+        };
+        contexts.into_iter().all(|(facts, _)| {
+            std::iter::once(context.principal()).chain(context.space.as_ref()).all(|principal| {
+                match self.policy.could_follow(PolicyRequest {
+                    principal: principal.clone(),
+                    target: target.clone(),
+                    context: facts.clone(),
+                }) {
+                    Ok(possible) => possible,
+                    Err(error) => {
+                        dekopon_core::warn_event!(event: "broker_policy_context_failed", class: "event-preview", error: &error);
+                        false
+                    }
+                }
+            })
+        })
     }
 
     fn authorized_sets(
@@ -2966,7 +3046,7 @@ impl Broker {
             }
             // Before the decision: a denial still records the defaulted secret it refused.
             let (login, secret_use) = self.command_login(context, &request.capability, proposal);
-            let mut decision = match self.authorize_invocation(context, &request.capability, name) {
+            let mut decision = match self.authorize_request(context, &mut request) {
                 Ok(authorized) => authorized,
                 Err(refusal) => {
                     // A policy error denies exactly like a non-match; this is recorded as a flag

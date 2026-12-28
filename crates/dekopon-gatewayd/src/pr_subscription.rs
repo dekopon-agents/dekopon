@@ -80,9 +80,18 @@ pub(crate) struct Words {
     pub(crate) notice: String,
 }
 
+// Saved targets may contain fields from a newer release that the broker must reject on input.
+#[derive(Deserialize)]
+#[serde(remote = "PullRequestRef")]
+struct StoredPullRequest {
+    repository: RepoFullName,
+    number: GithubNumber,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Subscription {
+    #[serde(deserialize_with = "StoredPullRequest::deserialize")]
     pub(crate) target: PullRequestRef,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     heard: Vec<RunAttempt>,

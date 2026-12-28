@@ -15,6 +15,7 @@ use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, ClientError, Conversation,
     ERROR_UNAUTHENTICATED, TraceParent, Trigger,
 };
+pub(crate) use dekopon_core::github::DELIVER_WAKE_CAPABILITY;
 use dekopon_core::{AgentId, AttestedSubject, PrincipalId, Subject, SubjectKind, TransportId};
 use dekopon_process::Limits as ShellLimits;
 use dekopon_process::{CancelSignal, ExitCode, TreeContext};
@@ -41,8 +42,6 @@ pub(crate) use delivery::{
 };
 pub(crate) use store::{Fired, Resolved, Tick, WakeStore};
 
-pub(crate) const DELIVER_WAKE_CAPABILITY: &str = "gateway-actions.deliver-wake";
-
 pub(crate) const DIGEST_HEADER: &str = "# dekopon: daily-digest\n";
 const MAX_NOTE_BYTES: usize = 2 * 1024;
 const MAX_PROBE_OUTPUT_BYTES: usize = 8 * 1024;
@@ -67,21 +66,28 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
 pub(crate) enum WakeOrigin {
     Scheduled,
     Repeat(Option<CheckState>),
-    Subscription,
+    Subscription(dekopon_core::github::PullRequestRef),
     Digest(CheckState),
 }
 
 impl WakeOrigin {
+    pub(crate) const fn pull_request(&self) -> Option<&dekopon_core::github::PullRequestRef> {
+        match self {
+            Self::Subscription(target) => Some(target),
+            Self::Scheduled | Self::Repeat(_) | Self::Digest(_) => None,
+        }
+    }
+
     pub(crate) const fn is_digest(&self) -> bool {
         match self {
             Self::Digest(_) => true,
-            Self::Scheduled | Self::Repeat(_) | Self::Subscription => false,
+            Self::Scheduled | Self::Repeat(_) | Self::Subscription(_) => false,
         }
     }
 
     pub(crate) const fn repeats(&self) -> bool {
         match self {
-            Self::Repeat(_) | Self::Subscription => true,
+            Self::Repeat(_) | Self::Subscription(_) => true,
             Self::Scheduled | Self::Digest(_) => false,
         }
     }
@@ -90,7 +96,7 @@ impl WakeOrigin {
         match self {
             Self::Scheduled | Self::Repeat(None | Some(CheckState::Failed)) => None,
             Self::Repeat(Some(CheckState::Ready)) => Some("repeat"),
-            Self::Subscription => Some("pr-subscription"),
+            Self::Subscription(_) => Some("pr-subscription"),
             Self::Digest(_) => Some("digest"),
         }
     }

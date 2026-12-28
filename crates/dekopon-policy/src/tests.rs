@@ -1266,6 +1266,18 @@ fn a_retired_or_unguarded_context_attribute_fails_validation() {
             "agent.prompt carries no effect attribute",
         ),
         (
+            r#"@id("guards-event")
+               permit(principal, action == Dekopon::Action::"cli-probe.upper", resource)
+               when { context.event.repo == "widget" };"#,
+            "event needs a has guard",
+        ),
+        (
+            r#"@id("guards-number")
+               permit(principal, action == Dekopon::Action::"cli-probe.upper", resource)
+               when { context has event && context.event.number == 42 };"#,
+            "event number needs its own has guard",
+        ),
+        (
             r#"@id("guards-container")
                permit(principal, action == Dekopon::Action::"cli-probe.upper", resource) when {
                  context has conversation
@@ -1362,6 +1374,15 @@ fn every_action_declares_exactly_these_context_attributes() {
     for name in ["effect", "risk"] {
         capability_context["attributes"][name] = json!({ "type": "String" });
     }
+    capability_context["attributes"]["event"] = json!({
+        "type": "Record", "required": false,
+        "attributes": {
+            "source": { "type": "String" },
+            "owner": { "type": "String" },
+            "repo": { "type": "String" },
+            "number": { "type": "Long", "required": false },
+        }
+    });
     let mut secret_context = prompt_context.clone();
     for name in ["capability", "provider", "sink", "selection"] {
         secret_context["attributes"][name] = json!({ "type": "String" });

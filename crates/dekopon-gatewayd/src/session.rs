@@ -4086,7 +4086,7 @@ async fn session(
     }
     if let MessageId::Wake {
         notice,
-        origin: crate::wake::WakeOrigin::Subscription,
+        origin: crate::wake::WakeOrigin::Subscription(_),
         turn,
         ..
     } = &mut message.message_id
@@ -4205,7 +4205,7 @@ async fn session_turn(
         Some(
             crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed))
-            | crate::wake::WakeOrigin::Subscription
+            | crate::wake::WakeOrigin::Subscription(_)
             | crate::wake::WakeOrigin::Digest(_),
         )
         | None => false,
@@ -4220,7 +4220,7 @@ async fn session_turn(
             crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready)
             | crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat(_)
-            | crate::wake::WakeOrigin::Subscription,
+            | crate::wake::WakeOrigin::Subscription(_),
         )
         | None => false,
     };
@@ -4426,9 +4426,11 @@ async fn session_turn(
     };
     let identifiers = IdSequence::for_session();
     let leg = leg.with_identifiers(identifiers.clone());
-    let leg = if matches!(message.message_id, MessageId::Wake { .. }) {
+    let leg = if let Some(origin) = message.message_id.wake_origin() {
         let threads = runner.shell_threads.clone();
-        let delivery = if leg.granted().is_empty() {
+        let target = origin.pull_request();
+        let input = target.map_or_else(|| serde_json::json!({}), |pr| serde_json::json!(pr));
+        let delivery = if leg.granted().is_empty() && target.is_none() {
             DeliveryDisposition::Refused
         } else if reporting_jobs {
             DeliveryDisposition::Unread
@@ -4446,7 +4448,7 @@ async fn session_turn(
             let answer = dekopon_shell::authorize_host_action(
                 &leg,
                 crate::wake::DELIVER_WAKE_CAPABILITY,
-                serde_json::json!({}),
+                input,
                 &tree,
             );
             (answer, leg)
@@ -5383,16 +5385,11 @@ async fn session_turn(
         ));
     }
     let space_access = leg.space_grants().is_some() && !is_space_wake;
-    let follows_pull_request =
-        message
-            .message_id
-            .wake_origin()
-            .is_some_and(|origin| match origin {
-                crate::wake::WakeOrigin::Subscription => true,
-                crate::wake::WakeOrigin::Scheduled
-                | crate::wake::WakeOrigin::Repeat(_)
-                | crate::wake::WakeOrigin::Digest(_) => false,
-            });
+    let follows_pull_request = message
+        .message_id
+        .wake_origin()
+        .and_then(crate::wake::WakeOrigin::pull_request)
+        .is_some();
     let wakes = runner
         .wakes
         .as_ref()
