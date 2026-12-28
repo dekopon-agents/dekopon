@@ -1409,6 +1409,13 @@ fn renewal_replaces_or_removes_the_script_and_cancel_discards_a_running_result()
     let Resolved::Fired(delivery) = run_check(one_check(&store, later), &store, later) else {
         panic!("error turn")
     };
+    let anchor = subscription_anchor();
+    let listed = store.list_subscriptions(&anchor, Some(&anchor), later);
+    let status = listed[0].to_string();
+    assert!(
+        status.contains("Script for matching runs: enabled.") && !status.contains("offline"),
+        "{status}"
+    );
     let (text, ticket) = begun(&store, *delivery);
     assert!(
         text.contains("exited 7")
@@ -1427,7 +1434,6 @@ fn renewal_replaces_or_removes_the_script_and_cancel_discards_a_running_result()
     script_watch(&store, later, Some("echo gone"));
     store.hear(&finished(4, 1), later).unwrap();
     let cancelled = one_check(&store, later);
-    let anchor = subscription_anchor();
     store
         .cancel_subscription(&anchor, Some(&anchor), id, None)
         .unwrap();
