@@ -14,7 +14,7 @@ use axum::{
     response::{Html, IntoResponse as _, Response},
     routing::get,
 };
-use dekopon_brokerd::{HARD_MAX_SOURCE_RESPONSE_BYTES, SecretSlot, SecretSlotError};
+use dekopon_brokerd::{HARD_MAX_SOURCE_RESPONSE_BYTES, LoginNotice, SecretSlot, SecretSlotError};
 use dekopon_concurrency::{Mutex, OffloadError, offload};
 use dekopon_core::{SecretBytes, error_chain};
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -80,7 +80,7 @@ fn public_base(text: &str) -> Result<Url, SecretPageError> {
 #[derive(Clone, Copy)]
 enum Link {
     Open,
-    Used,
+    Used(LoginNotice),
     Expired,
 }
 
@@ -98,24 +98,25 @@ struct Page {
 }
 
 impl Page {
-    fn save(&self, key: &SecretBytes) -> Result<(), Refusal> {
+    fn save(&self, key: &SecretBytes) -> Result<LoginNotice, Refusal> {
         // Held while the file is written, so one key wins and the time limit can't pass in between.
         let mut link = self.link.lock();
-        match *link {
-            Link::Open => crate::warn_unless_synced(&self.slot.store(key).map_err(Refusal::Slot)?),
-            Link::Used => return Err(Refusal::Used),
+        let (placed, notice) = match *link {
+            Link::Open => self.slot.store(key).map_err(Refusal::Slot)?,
+            Link::Used(_) => return Err(Refusal::Used),
             Link::Expired => return Err(Refusal::Expired),
-        }
-        *link = Link::Used;
+        };
+        *link = Link::Used(notice);
+        crate::warn_unless_synced(&placed);
         self.saved.notify_one();
-        Ok(())
+        Ok(notice)
     }
 
     fn end(&self) -> Link {
         let mut link = self.link.lock();
         match *link {
             Link::Open => *link = Link::Expired,
-            Link::Used | Link::Expired => {}
+            Link::Used(_) | Link::Expired => {}
         }
         *link
     }
@@ -126,7 +127,7 @@ pub(crate) async fn serve(
     listen: SocketAddr,
     url: Option<&str>,
     expires: humantime::Duration,
-) -> Result<(), SecretPageError> {
+) -> Result<LoginNotice, SecretPageError> {
     let url = url.map(public_base).transpose()?;
     let path = random_path()?;
     let refused = |source: io::Error| {
@@ -172,7 +173,7 @@ pub(crate) async fn serve(
     // The server waits for every open connection, and a silent one would hold it forever.
     let _done_or_held = timeout(LAST_ANSWERS, server.join_next()).await;
     match link {
-        Link::Used => Ok(()),
+        Link::Used(notice) => Ok(notice),
         Link::Open | Link::Expired => Err(SecretPageError::Unused { expires }),
     }
 }
@@ -209,10 +210,13 @@ async fn paste(State(page): State<Arc<Page>>, body: Result<Bytes, BytesRejection
     let key = SecretBytes::new(key.into_bytes());
     let saving = Arc::clone(&page);
     let cause = match offload(move || saving.save(&key)).await {
-        Ok(Ok(())) => {
+        Ok(Ok(notice)) => {
             return reply(
                 StatusCode::OK,
-                "<p>Saved. Nobody can read the key back here, and this link no longer works.</p>",
+                &format!(
+                    "<p>Saved{}. Nobody can read the key back here, and this link no longer works.</p>",
+                    escape(&notice.to_string())
+                ),
             );
         }
         Ok(Err(Refusal::Used)) => {
