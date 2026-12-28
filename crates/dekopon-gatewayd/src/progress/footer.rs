@@ -34,6 +34,17 @@ impl Footer {
         max: usize,
         unit: TextUnit,
     ) -> Vec<Chunk> {
+        let (mut chunks, standalone) = Self::parts(text, suffix, max, unit);
+        chunks.extend(standalone);
+        chunks
+    }
+
+    pub(crate) fn parts(
+        text: &str,
+        suffix: Option<&str>,
+        max: usize,
+        unit: TextUnit,
+    ) -> (Vec<Chunk>, Option<Chunk>) {
         let mut chunks = if text.trim().is_empty() && suffix.is_some() {
             Vec::new()
         } else {
@@ -45,13 +56,16 @@ impl Footer {
             {
                 last.text = caption;
             } else {
-                chunks.push(Chunk {
-                    text: suffix.to_owned(),
-                    confirms: text.len(),
-                });
+                return (
+                    chunks,
+                    Some(Chunk {
+                        text: suffix.to_owned(),
+                        confirms: text.len(),
+                    }),
+                );
             }
         }
-        chunks
+        (chunks, None)
     }
 
     pub(crate) fn caption(text: &str, suffix: &str, max: usize, unit: TextUnit) -> Option<String> {
