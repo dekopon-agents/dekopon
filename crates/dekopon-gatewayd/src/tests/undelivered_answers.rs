@@ -595,3 +595,96 @@ async fn a_timeout_sends_only_words_that_were_outside_the_upload() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_stop_while_the_service_has_the_words_keeps_delivery_uncertain() {
+    use crate::progress::Words;
+    use dekopon_agent::attachment::{Attempt, PostFate};
+
+    for service in SERVICES {
+        for first in [Reply::Takes, Reply::Refuses] {
+            let cancellation = crate::session::SessionCancellation::new();
+            let stop = cancellation.clone();
+            let posts = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&posts);
+            let endpoint = serve_http(move |path, _, body| {
+                if !path.ends_with("/media") {
+                    let mut posts = recorded.lock();
+                    if posts.is_empty() && matches!(first, Reply::Refuses) {
+                        posts.push(body.to_owned());
+                        return first.bytes(service, path);
+                    }
+                    if body.contains("Here it is.") {
+                        assert!(stop.cancel_for_owner(CancelVia::StopReply));
+                    }
+                    posts.push(body.to_owned());
+                }
+                Reply::Takes.bytes(service, path)
+            });
+            let reply = OutboundReply::with_images("Here it is.", generated_images(1));
+            let delivery = final_answer(service, &endpoint, reply, cancellation).await;
+            let Words::Lost {
+                confirmed, answer, ..
+            } = delivery.words
+            else {
+                panic!("{service:?} {first:?}: {delivery:?}");
+            };
+            assert_eq!(confirmed, 0);
+            assert_eq!(answer.fate, PostFate::Unconfirmed);
+            let posts = posts.lock();
+            let fallback = matches!(first, Reply::Refuses);
+            assert_eq!(
+                delivery.files,
+                [if fallback {
+                    Attempt::Refused
+                } else {
+                    Attempt::Unconfirmed
+                }]
+            );
+            assert_eq!(posts.len(), 2 + usize::from(fallback));
+            assert!(posts[usize::from(fallback)].contains("Here it is."));
+            assert_eq!(
+                service.posted("", posts.last().unwrap()),
+                "I may not have delivered my answer."
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_a_definitely_refused_notice_is_still_owed_after_a_caption() {
+    for service in SERVICES {
+        for (notice, expected) in [(Reply::Refuses, 2), (Reply::Silence, 1), (Reply::Takes, 1)] {
+            let posts = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&posts);
+            let endpoint = serve_http(move |path, _, body| {
+                if path.ends_with("/media") {
+                    return Reply::Takes.bytes(service, path);
+                }
+                let mut posts = recorded.lock();
+                posts.push(body.to_owned());
+                match posts.len() {
+                    2 => Reply::Refuses,
+                    3 => notice,
+                    _ => Reply::Takes,
+                }
+                .bytes(service, path)
+            });
+            let reply = OutboundReply::with_images("Here it is.", generated_images(2));
+            let delivery = final_answer(
+                service,
+                &endpoint,
+                reply,
+                crate::session::SessionCancellation::new(),
+            )
+            .await;
+            assert!(delivery.accepted());
+            let posts = posts.lock();
+            assert_eq!(posts.len(), 2 + expected, "{service:?} {notice:?}");
+            assert!(posts[0].contains("Here it is."));
+            for body in &posts[2..] {
+                assert_eq!(service.posted("", body), "Not attached: asset-2.png");
+            }
+        }
+    }
+}

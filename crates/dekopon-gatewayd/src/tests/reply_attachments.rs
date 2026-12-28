@@ -831,8 +831,7 @@ enum FailedPart {
     FirstPhoto,
     BeforeLongText,
     PhotoUnconfirmed,
-    PhotoRefused,
-    PhotoRefusedAtRestart,
+    PhotoRefused(Option<usize>),
     TextUnconfirmed,
 }
 
@@ -840,7 +839,7 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
     let (attempt, response) = match failure {
         FailedPart::FirstPhoto | FailedPart::BeforeLongText => (1, Reply::Silence),
         FailedPart::PhotoUnconfirmed => (2, Reply::Silence),
-        FailedPart::PhotoRefused | FailedPart::PhotoRefusedAtRestart => (2, Reply::Refuses),
+        FailedPart::PhotoRefused(_) => (2, Reply::Refuses),
         FailedPart::TextUnconfirmed => (4, Reply::Silence),
     };
     let (capture, _guard) = capture_spans();
@@ -850,10 +849,9 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
     let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
     let text = match failure {
         FailedPart::BeforeLongText | FailedPart::TextUnconfirmed => "Three kittens. ".repeat(80),
-        FailedPart::FirstPhoto
-        | FailedPart::PhotoUnconfirmed
-        | FailedPart::PhotoRefused
-        | FailedPart::PhotoRefusedAtRestart => "Three kittens.".to_owned(),
+        FailedPart::FirstPhoto | FailedPart::PhotoUnconfirmed | FailedPart::PhotoRefused(_) => {
+            "Three kittens.".to_owned()
+        }
     };
     let models = three_image_models(&text);
     let journal = temporary();
@@ -874,13 +872,16 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
         let method = path.rsplit('/').next().unwrap();
         calls.push((method.to_owned(), body.to_owned()));
         let sent = calls.iter().filter(|(method, _)| method != "media").count();
+        if let FailedPart::PhotoRefused(Some(at)) = failure
+            && method != "media"
+            && sent == at
+        {
+            let folder = running.directory().unwrap();
+            assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+            running.leave_files();
+            assert!(gate.stop_for_shutdown().is_empty());
+        }
         let reply = if method != "media" && sent == attempt {
-            if matches!(failure, FailedPart::PhotoRefusedAtRestart) {
-                let folder = running.directory().unwrap();
-                assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
-                running.leave_files();
-                assert!(gate.stop_for_shutdown().is_empty());
-            }
             response
         } else {
             Reply::Takes
@@ -898,17 +899,14 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
         Arc::clone(&driver),
     )
     .await;
-    if matches!(
-        failure,
-        FailedPart::PhotoRefused | FailedPart::PhotoRefusedAtRestart
-    ) {
+    if matches!(failure, FailedPart::PhotoRefused(_)) {
         let delivered = capture.events_where(
             "dekopon_gatewayd::audit",
             &[("audit.event", "reply.delivered"), ("outcome", "answered")],
         );
         assert_eq!(delivered.len(), 1);
     }
-    let runner = if matches!(failure, FailedPart::PhotoRefusedAtRestart) {
+    let runner = if matches!(failure, FailedPart::PhotoRefused(Some(_))) {
         drop(runner);
         assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
         start(broker)
@@ -922,7 +920,7 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
     let calls = calls.lock();
     check_photo_requests(
         &calls,
-        if matches!(failure, FailedPart::PhotoRefused) {
+        if matches!(failure, FailedPart::PhotoRefused(_)) {
             3
         } else {
             attempt
@@ -949,14 +947,14 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
                 "may not have arrived: asset-1.png (chat-asset:1)",
             ],
         ),
-        FailedPart::PhotoUnconfirmed | FailedPart::PhotoRefusedAtRestart => (
+        FailedPart::PhotoUnconfirmed => (
             [None, Some("delivery unconfirmed"), Some("upload failed")],
             &[
                 "did not complete: asset-3.png (chat-asset:3)",
                 "may not have arrived: asset-2.png (chat-asset:2)",
             ],
         ),
-        FailedPart::PhotoRefused => (
+        FailedPart::PhotoRefused(_) => (
             [None, Some("upload failed"), None],
             &["did not complete: asset-2.png (chat-asset:2)"],
         ),
@@ -990,15 +988,15 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
 fn check_photo_requests(calls: &[(String, String)], attempt: usize, case: &str) {
     let files: Vec<_> = calls
         .iter()
-        .filter(|(method, _)| matches!(method.as_str(), "sendPhoto" | "media"))
+        .filter(|(_, body)| body.contains("filename="))
         .collect();
     assert_eq!(files.len(), attempt.min(3), "{case}");
     for (index, (_, body)) in files.iter().enumerate() {
         assert!(body.contains(&format!("image {}", index + 1)), "{case}");
     }
-    let sends = calls.iter().filter(|(method, body)| {
-        method == "sendPhoto" || (method == "messages" && answer_text(body).is_none())
-    });
+    let sends = calls
+        .iter()
+        .filter(|(method, body)| method != "media" && answer_text(body).is_none());
     assert_eq!(sends.count(), files.len(), "{case}");
 }
 
@@ -1018,6 +1016,13 @@ fn check_photo_answer(
         ),
         "{case}"
     );
+    if matches!(failure, FailedPart::PhotoRefused(_)) {
+        assert_eq!(
+            calls.iter().filter(|(_, body)| body.contains(text)).count(),
+            1,
+            "{case}"
+        );
+    }
     let mut lines: Vec<_> = calls
         .iter()
         .filter_map(|(_, body)| answer_text(body))
@@ -1025,13 +1030,9 @@ fn check_photo_answer(
     assert!(lines.pop().unwrap().starts_with("next"));
     let opening = &prompt.last().unwrap().1;
     match failure {
-        FailedPart::PhotoRefused
-        | FailedPart::PhotoRefusedAtRestart
-        | FailedPart::PhotoUnconfirmed => {
-            let expected: &[&str] = if matches!(failure, FailedPart::PhotoRefused) {
+        FailedPart::PhotoRefused(_) | FailedPart::PhotoUnconfirmed => {
+            let expected: &[&str] = if matches!(failure, FailedPart::PhotoRefused(_)) {
                 &["Not attached: asset-2.png"]
-            } else if matches!(failure, FailedPart::PhotoRefusedAtRestart) {
-                &[]
             } else {
                 &["Not attached: asset-3.png\nI may not have attached: asset-2.png."]
             };
@@ -1102,13 +1103,15 @@ async fn a_text_failure_after_every_photo_still_records_each_photo_dispatched() 
 }
 
 fn answer_text(request: &str) -> Option<String> {
-    let start = request.find('{')?;
-    let mut json = serde_json::Deserializer::from_str(&request[start..]).into_iter::<Value>();
-    let body = json.next()?.ok()?;
+    if request.starts_with("--") {
+        return None;
+    }
+    let body = serde_json::from_str::<Value>(request).expect("a JSON message or multipart upload");
     [
         &body["text"],
         &body["text"]["body"],
         &body["embeds"][0]["description"],
+        &body["content"],
     ]
     .into_iter()
     .find_map(|text| text.as_str().map(str::to_owned))
@@ -1250,14 +1253,16 @@ async fn kept_answer_with_a_file(reply: ReplyTarget, driver: Arc<dyn ChatDriver>
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refusal_after_a_caption_sends_only_the_notice_and_the_next_photo() {
     for service in [Service::Telegram, Service::WhatsApp] {
-        partial_final_reply(service, FailedPart::PhotoRefused).await;
+        partial_final_reply(service, FailedPart::PhotoRefused(None)).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restart_during_the_second_photo_does_not_resume_a_delivered_caption() {
-    for service in [Service::Telegram, Service::WhatsApp] {
-        partial_final_reply(service, FailedPart::PhotoRefusedAtRestart).await;
+async fn a_restart_during_a_photo_finishes_the_caption_remaining_files_and_notice() {
+    for service in [Service::Telegram, Service::WhatsApp, Service::Discord] {
+        for at in [1, 2] {
+            partial_final_reply(service, FailedPart::PhotoRefused(Some(at))).await;
+        }
     }
 }
 

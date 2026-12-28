@@ -98,7 +98,6 @@ impl Receipt {
             text.clear();
         }
         self.append_refused_files(text);
-        self.refusals_reported();
         Ok(())
     }
 
