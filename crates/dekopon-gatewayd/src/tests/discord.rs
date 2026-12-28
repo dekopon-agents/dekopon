@@ -223,21 +223,29 @@ async fn discord_posts_every_attachment_on_the_first_bounded_multipart_message()
     });
     let transport = discord(&http.base);
 
+    let reply = OutboundReply::with_images(
+        "x".repeat(5_000),
+        vec![generated_image(), generated_video()],
+    );
+    let mut receipt = crate::transport::receipt::Receipt::of(&reply);
     let error = transport
         .driver()
-        .reply(
+        .send(
             &ReplyTarget::Discord {
                 channel_id: DISCORD_CHANNEL.to_owned(),
                 reply_to: Some(DISCORD_MESSAGE.to_owned()),
             },
-            OutboundReply::with_images(
-                "x".repeat(5_000),
-                vec![generated_image(), generated_video()],
-            ),
+            reply,
+            &mut receipt,
         )
         .await
         .expect_err("the second chunk fails after the attachments were accepted");
-    assert!(matches!(error, TransportError::PartialDelivery { .. }));
+    assert!(matches!(error, TransportError::Response));
+    assert!(receipt.confirmed() > 0);
+    assert_eq!(
+        receipt.files(),
+        [dekopon_agent::attachment::Attempt::Confirmed; 2]
+    );
 
     let calls = http.calls();
     assert_eq!(calls.len(), 2);

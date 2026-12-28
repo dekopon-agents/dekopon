@@ -10,7 +10,10 @@ mod removal;
 mod request;
 mod stream;
 
-use super::{catchup, marks};
+use super::{
+    catchup, marks,
+    receipt::{self, may_not_have_attached, not_attached},
+};
 
 use call::{Call, Failed, Pauses, Retry};
 pub(crate) use message::Sent;
@@ -2637,7 +2640,12 @@ impl SlackReplier {
             signal: stop,
             session: None,
         };
+        sent.receipt = receipt::Receipt::of(&reply);
         let result = self.send_reply(target, reply, stop, sent).await;
+        let result = sent
+            .receipt
+            .sending(receipt::Part::Batch(text))
+            .finish(result);
         result.map_err(|error| {
             let cause = if let TransportError::Undelivered {
                 confirmed: 0,
@@ -2998,15 +3006,6 @@ impl SlackReplier {
         }
         Ok(())
     }
-}
-
-fn not_attached(text: &str, names: &str) -> String {
-    let gap = if text.is_empty() { "" } else { "\n\n" };
-    format!("{text}{gap}Not attached: {names}")
-}
-
-pub(crate) fn may_not_have_attached(names: &str) -> String {
-    format!("I may not have attached: {names}.")
 }
 
 struct UploadedFile {
@@ -3892,7 +3891,6 @@ impl PermanentReactionError {
             | TransportError::RestCooldown
             | TransportError::ProgressCooldown
             | TransportError::MediaUpload(_)
-            | TransportError::PartialDelivery { .. }
             | TransportError::AttachmentsMissing { .. }
             | TransportError::AttachmentsUnconfirmed
             | TransportError::ConnectTimeout
@@ -6005,7 +6003,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn a_share_that_may_have_landed_posts_nothing_again_and_the_person_is_told() {
-        use crate::progress::{Delivery, ProgressPolicy, Terminal};
+        use crate::progress::{ProgressPolicy, Terminal, Words};
         for (status, response, said) in [
             (1, Value::Null, "request"),
             (0, Value::Null, "request"),
@@ -6042,11 +6040,11 @@ mod driver_tests {
                         crate::tests::step_clock(SLACK_REQUEST_TIMEOUT).await;
                     }
                 });
-            let Delivery::Undelivered {
+            let Words::Lost {
                 confirmed: 0,
                 answer,
                 ..
-            } = &delivery
+            } = &delivery.words
             else {
                 panic!("{status} {said}: {delivery:?}");
             };
@@ -6065,34 +6063,28 @@ mod driver_tests {
     async fn files_under_a_finalized_answer_get_one_line_when_they_do_not_arrive() {
         const SHARE: &str = "/api/files.completeUploadExternal";
         const DESCRIBE: &str = "/api/files.getUploadURLExternal";
-        use crate::progress::Delivery;
+        use dekopon_agent::attachment::Attempt::{Confirmed, Refused, Unconfirmed};
         for (failing, times, error, expected, line) in [
-            (
-                DESCRIBE,
-                1,
-                "access_denied",
-                Delivery::MissingAttachments(vec![0]),
-                None,
-            ),
+            (DESCRIBE, 1, "access_denied", [Refused, Confirmed], None),
             (
                 DESCRIBE,
                 2,
                 "access_denied",
-                Delivery::MissingAttachments(vec![0, 1]),
+                [Refused, Refused],
                 Some("Not attached: asset-1.png, asset-2.png"),
             ),
             (
                 SHARE,
                 1,
                 "access_denied",
-                Delivery::MissingAttachments(vec![0, 1]),
+                [Refused, Refused],
                 Some("Not attached: asset-1.png, asset-2.png"),
             ),
             (
                 SHARE,
                 1,
                 "internal_error",
-                Delivery::UnconfirmedAttachments,
+                [Unconfirmed, Unconfirmed],
                 Some("I may not have attached: asset-1.png, asset-2.png."),
             ),
         ] {
@@ -6108,7 +6100,8 @@ mod driver_tests {
                 crate::progress::Terminal::Answered(two_kittens()),
             )
             .await;
-            assert_eq!(delivery, expected, "{case}");
+            assert!(delivery.accepted(), "{case}");
+            assert_eq!(delivery.files, expected, "{case}");
             assert_eq!(mock.body("/api/chat.update")["text"], "Two kittens.");
             let posts = answer_posts(&mock);
             assert_eq!(
@@ -6668,8 +6661,8 @@ mod driver_tests {
         assert_eq!(questions, 1, "only the try Slack refused: {posts:?}");
         assert!(
             matches!(
-                delivery,
-                crate::progress::Delivery::Stopped { confirmed: 0 }
+                delivery.words,
+                crate::progress::Words::Stopped { confirmed: 0 }
             ),
             "{delivery:?}"
         );
@@ -7578,10 +7571,7 @@ mod driver_tests {
             crate::progress::Terminal::Answered(OutboundReply::text(&text)),
         )
         .await;
-        assert!(
-            matches!(delivery, crate::progress::Delivery::Delivered),
-            "{delivery:?}"
-        );
+        assert!(delivery.accepted(), "{delivery:?}");
         assert!(edits(&mock).iter().any(holds_table_block));
         let landed: Vec<_> = answer_posts(&mock)
             .into_iter()
@@ -8470,11 +8460,11 @@ mod driver_tests {
                 crate::session::SessionCancellation::new(),
             )
             .await;
-            let crate::progress::Delivery::Undelivered {
+            let crate::progress::Words::Lost {
                 confirmed: 0,
                 answer,
                 ..
-            } = &delivery
+            } = &delivery.words
             else {
                 panic!("{said}: {delivery:?}");
             };
@@ -8535,8 +8525,8 @@ mod driver_tests {
         .await;
         assert!(
             matches!(
-                delivery,
-                crate::progress::Delivery::Stopped { confirmed: 0 }
+                delivery.words,
+                crate::progress::Words::Stopped { confirmed: 0 }
             ),
             "{delivery:?}"
         );

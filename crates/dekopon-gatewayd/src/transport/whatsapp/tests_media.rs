@@ -638,18 +638,24 @@ async fn upload_success_is_not_delivery_and_later_failures_are_partial() {
             }
         })
         .await;
-        let text = "x".repeat(1025);
+        let reply = OutboundReply::with_images("x".repeat(1025), vec![png(), png()]);
+        let mut receipt = Receipt::of(&reply);
         let error = driver(&peer.origin)
-            .reply(
-                &target(),
-                OutboundReply::with_images(text, vec![png(), png()]),
-            )
+            .send(&target(), reply, &mut receipt)
             .await
             .expect_err("failure");
         assert_eq!(
-            matches!(error, TransportError::PartialDelivery { .. }),
+            receipt.has_confirmed(),
             fail_at >= 2,
             "failure at {fail_at}: {error}"
+        );
+        assert_eq!(
+            receipt
+                .files()
+                .iter()
+                .filter(|file| **file == Attempt::Confirmed)
+                .count(),
+            fail_at / 2
         );
         assert_eq!(peer.requests.lock().len(), fail_at + 1, "no retry");
         peer.finish().await;
@@ -1014,12 +1020,19 @@ async fn malformed_upload_or_message_success_is_not_delivery() {
             _ => panic!("must not retry malformed acceptance"),
         })
         .await;
+        let reply = OutboundReply::with_images("", vec![png()]);
+        let mut receipt = Receipt::of(&reply);
         let error = driver(&peer.origin)
-            .reply(&target(), OutboundReply::with_images("", vec![png()]))
+            .send(&target(), reply, &mut receipt)
             .await
             .expect_err("not delivery");
         assert_eq!(error.fate(), fate, "{case}: {error}");
-        assert!(!matches!(error, TransportError::PartialDelivery { .. }));
+        let expected = if case.starts_with("upload") {
+            Attempt::Held
+        } else {
+            Attempt::Unconfirmed
+        };
+        assert_eq!(receipt.files(), [expected]);
         peer.finish().await;
     }
 }

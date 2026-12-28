@@ -584,11 +584,20 @@ impl ChatDriver for PartialDeliveryDriver {
         _target: &ReplyTarget,
         _reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        Err(TransportError::PartialDelivery {
-            confirmed: 0,
-            failed_attachments: Vec::new(),
-            source: Box::new(TransportError::Response),
-        })
+        Err(TransportError::Response)
+    }
+
+    async fn send(
+        &self,
+        _target: &ReplyTarget,
+        _reply: OutboundReply,
+        receipt: &mut crate::transport::receipt::Receipt,
+    ) -> Result<(), TransportError> {
+        use crate::transport::receipt::{Attempt, Part};
+        receipt.sending(Part::Words(1)).mark(Attempt::Confirmed);
+        receipt
+            .sending(Part::Words(2))
+            .finish(Err(TransportError::Response))
     }
 }
 

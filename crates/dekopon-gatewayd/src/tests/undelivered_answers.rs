@@ -294,3 +294,32 @@ async fn an_answer_whose_line_fails_too_is_still_told_to_the_next_turn() {
         assert!(kept.is_empty(), "{service:?}");
     }
 }
+
+#[tokio::test]
+async fn discord_applies_one_response_to_every_file_in_the_message() {
+    use dekopon_agent::attachment::Attempt;
+    let service = Service::Discord;
+    for (reply, expected) in [
+        (Reply::Silence, Attempt::Unconfirmed),
+        (Reply::Refuses, Attempt::Refused),
+    ] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let endpoint = serve_http(move |path, _, body| {
+            recorded.lock().push(body.to_owned());
+            reply.bytes(service, path)
+        });
+        let delivery = crate::progress::Delivery::send(
+            &*service.driver(&endpoint),
+            &service.target(),
+            OutboundReply::with_images("photos", generated_images(3)),
+        )
+        .await;
+        let calls = calls.lock();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].matches("name=\"files[").count(), 3);
+        assert_eq!(delivery.files, [expected; 3]);
+        assert!(!delivery.accepted());
+        assert_eq!(delivery.owed, None);
+    }
+}

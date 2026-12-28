@@ -4,9 +4,7 @@ async fn partial_reply_event(
     driver: Arc<dyn ChatDriver>,
     reply: ReplyTarget,
 ) -> dekopon_test_support::Record {
-    use crate::progress::{
-        Delivery, ProgressInputs, ProgressPolicy, Terminal, UnsentFiles, Visibility,
-    };
+    use crate::progress::{ProgressInputs, ProgressPolicy, Terminal, Visibility, Words};
 
     let (capture, _guard) = capture_spans();
     let (mut policy, _sink) = ProgressPolicy::start(ProgressInputs {
@@ -28,7 +26,7 @@ async fn partial_reply_event(
     let answer = OutboundReply::text("private-answer".repeat(300));
     let delivery = policy.terminal(Terminal::Answered(answer)).await;
     assert!(
-        matches!(&delivery, Delivery::Undelivered { confirmed: 1.., files: UnsentFiles::Only(failed), .. } if failed.is_empty()),
+        matches!(&delivery.words, Words::Lost { confirmed: 1.., .. }) && delivery.files.is_empty(),
         "{delivery:?}"
     );
     let mut failures = capture.events_where(

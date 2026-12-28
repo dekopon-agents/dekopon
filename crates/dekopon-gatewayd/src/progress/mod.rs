@@ -16,6 +16,7 @@ use crate::session::{
 mod adapter;
 mod card;
 mod cost;
+mod delivery;
 mod footer;
 mod line;
 mod live_answer;
@@ -31,12 +32,13 @@ pub(crate) use tests::{note_event, producer_events};
 
 pub(crate) use adapter::ProgressAdapter;
 pub(crate) use cost::Tally;
+pub(crate) use delivery::{Delivery, Words};
 pub(crate) use footer::Footer;
 pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
 pub(crate) use policy::{
-    AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ProgressShown,
-    Shown as ShownSign, SignInputs, Terminal, UnsentFiles, Visibility, WaitingSign, bounded,
-    live_text, session_status_renewal, shows_card,
+    AnswerPlace, CallFailure, ProgressInputs, ProgressPolicy, ProgressShown, Shown as ShownSign,
+    SignInputs, Terminal, Visibility, WaitingSign, bounded, live_text, session_status_renewal,
+    shows_card,
 };
 pub(crate) use template::{
     FooterTemplate, FooterTemplates, TemplateSlot, TemplateView, takes_template,

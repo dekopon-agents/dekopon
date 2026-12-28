@@ -2715,6 +2715,7 @@ mod tests {
                     permalink: None,
                 }],
                 rate_limit_wait: Duration::from_millis(200),
+                files: Vec::new(),
                 outcome: Ok(()),
             };
             let result = BrokerLeg::post_receipt(report, open);

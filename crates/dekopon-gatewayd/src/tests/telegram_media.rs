@@ -265,31 +265,34 @@ async fn telegram_reports_partial_delivery_when_long_image_text_fails_after_the_
     });
     let transport = telegram(&http.base);
 
+    let reply = OutboundReply::with_images("x".repeat(1_025), generated_images(1));
+    let mut receipt = crate::transport::receipt::Receipt::of(&reply);
     let error = transport
         .driver()
-        .reply(
+        .send(
             &ReplyTarget::Telegram {
                 chat_id: 42,
                 reply_to: None,
                 message_thread_id: None,
             },
-            OutboundReply::with_images("x".repeat(1_025), generated_images(1)),
+            reply,
+            &mut receipt,
         )
         .await
         .expect_err("the photo succeeded before the text failed");
-    assert!(
-        matches!(&error, TransportError::PartialDelivery { failed_attachments, .. } if failed_attachments.is_empty()),
-        "the photo was delivered: {error:?}"
+    assert!(matches!(error, TransportError::ReplyRefused { .. }));
+    assert_eq!(
+        receipt.files(),
+        [dekopon_agent::attachment::Attempt::Confirmed]
     );
+    assert_eq!(receipt.confirmed(), 0);
     assert_eq!(http.calls().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo() {
-    use crate::{
-        progress::{Delivery, UndeliveredAnswer, UnsentFiles},
-        transport::PostFate,
-    };
+    use crate::progress::Delivery;
+    use dekopon_agent::attachment::Attempt::{Confirmed, Held, Refused};
 
     let photos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let http = spawn_http_mock(move |path, _body| {
@@ -307,29 +310,21 @@ async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo(
         }
     });
     let (capture, _guard) = capture_spans();
-    let result = telegram(&http.base)
-        .driver()
-        .reply(
-            &ReplyTarget::Telegram {
-                chat_id: 42,
-                reply_to: None,
-                message_thread_id: None,
-            },
-            OutboundReply::with_images("three kittens", generated_images(3)),
-        )
-        .await;
+    let delivery = Delivery::send(
+        &*telegram(&http.base).driver(),
+        &ReplyTarget::Telegram {
+            chat_id: 42,
+            reply_to: None,
+            message_thread_id: None,
+        },
+        OutboundReply::with_images("three kittens", generated_images(3)),
+    )
+    .await;
+    assert!(delivery.accepted());
+    assert_eq!(delivery.files, [Confirmed, Refused, Held]);
     assert_eq!(
-        Delivery::of(result, "Telegram"),
-        Delivery::Undelivered {
-            confirmed: "three kittens".len(),
-            cause: "service",
-            answer: UndeliveredAnswer {
-                fate: PostFate::Refused,
-                rest: true,
-                said: "Telegram said 400".to_owned(),
-            },
-            files: UnsentFiles::Only(vec![1, 2]),
-        }
+        delivery.owed.as_deref(),
+        Some("Not attached: asset-2.png, asset-3.png")
     );
     let events = capture.events_where("dekopon_gatewayd", &[("error.type", "partial-delivery")]);
     assert_eq!(events.len(), 1);

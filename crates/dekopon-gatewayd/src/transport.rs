@@ -34,6 +34,7 @@ pub(crate) mod github;
 mod hydration;
 pub(crate) mod limits;
 pub(crate) mod marks;
+pub(crate) mod receipt;
 pub(crate) mod recovery;
 pub(crate) mod slack;
 pub(crate) mod telegram;
@@ -1317,40 +1318,20 @@ impl<'a> CallLine<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum MessageDispatch {
-    Preparing,
-    Started,
-}
-
-impl MessageDispatch {
-    async fn send(
-        &mut self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, reqwest::Error> {
-        let previous = std::mem::replace(self, Self::Started);
-        let response = request.send().await?;
-        let status = response.status();
-        if !status.is_success() && refusal_fate(status.as_u16()) == PostFate::Refused {
-            *self = previous;
-        }
-        Ok(response)
-    }
-}
-
 #[async_trait]
 pub(crate) trait ChatDriver: Send + Sync {
     async fn reply(&self, target: &ReplyTarget, reply: OutboundReply)
     -> Result<(), TransportError>;
 
-    async fn reply_with_dispatch(
+    async fn send(
         &self,
         target: &ReplyTarget,
         reply: OutboundReply,
-        dispatch: &mut MessageDispatch,
+        receipt: &mut receipt::Receipt,
     ) -> Result<(), TransportError> {
-        *dispatch = MessageDispatch::Started;
-        self.reply(target, reply).await
+        let mut sending = receipt.sending(receipt::Part::Batch(reply.text.len()));
+        sending.mark(receipt::Attempt::Unconfirmed);
+        sending.finish(self.reply(target, reply).await)
     }
 
     fn catchup_marks(&self) -> Option<&Arc<marks::Marks>> {
@@ -1569,13 +1550,6 @@ pub enum TransportError {
     },
     #[error("chat service did not take the media, so its message was not sent")]
     MediaUpload(#[source] Box<TransportError>),
-    #[error("chat service accepted only part of the reply")]
-    PartialDelivery {
-        confirmed: usize,
-        failed_attachments: Vec<usize>,
-        #[source]
-        source: Box<TransportError>,
-    },
     #[error("chat service posted the reply without {} of its attachments", failed.len())]
     AttachmentsMissing { failed: Vec<usize> },
     #[error("chat service posted the reply but gave no clear answer about its attachments")]
@@ -1620,7 +1594,6 @@ impl TransportError {
     pub(crate) fn fate(&self) -> PostFate {
         match self {
             Self::Undelivered { fate, .. } => *fate,
-            Self::PartialDelivery { source, .. } => source.fate(),
             Self::ReplyRefused { status, .. } => refusal_fate(*status),
             // Only a connection that never opened proves the service never saw the request.
             Self::Request(source) => {
@@ -1687,7 +1660,6 @@ impl TransportError {
             Self::MalformedResponse(_) => "malformed-response",
             Self::AnswerStopped { .. } => "answer-stopped",
             Self::Undelivered { .. } => "undelivered",
-            Self::PartialDelivery { .. } => "partial-delivery",
             Self::AttachmentsMissing { .. } => "attachments-missing",
             Self::AttachmentsUnconfirmed => "attachments-unconfirmed",
             Self::Closed => "closed",
@@ -2078,68 +2050,6 @@ pub(crate) fn retry_after_from_body(body: &Value, max: Duration) -> Option<Retry
         wait: Duration::from_secs_f64(seconds.min(ceiling)),
         capped: seconds > ceiling,
     })
-}
-
-#[derive(Clone, Copy)]
-enum MessagePurpose {
-    Reply,
-    Reaction,
-    Footer,
-}
-
-impl MessagePurpose {
-    fn reply_parts(
-        text: &str,
-        suffix: Option<&str>,
-        max: usize,
-        unit: TextUnit,
-        confirmed: Option<usize>,
-    ) -> impl Iterator<Item = (Self, Chunk)> + use<> {
-        let (chunks, standalone) = crate::progress::Footer::parts(text, suffix, max, unit);
-        let last = if confirmed.is_some() || !chunks.is_empty() {
-            Self::Footer
-        } else {
-            Self::Reply
-        };
-        chunks
-            .into_iter()
-            .map(|chunk| (Self::Reply, chunk))
-            .chain(standalone.map(|chunk| (last, chunk)))
-    }
-
-    fn retry(self) -> RateLimitRetry {
-        match self {
-            Self::Reply => RateLimitRetry::Once,
-            Self::Reaction | Self::Footer => RateLimitRetry::Never,
-        }
-    }
-
-    fn finish(self, result: Result<(), TransportError>) -> Result<(), TransportError> {
-        match self {
-            Self::Reply | Self::Reaction => result,
-            Self::Footer => {
-                let Err(error) = result else { return Ok(()) };
-                let mut status = None;
-                let mut service_code = None;
-                if let TransportError::ReplyRefused {
-                    status: http,
-                    service_code: code,
-                } = &error
-                {
-                    status = Some(*http);
-                    service_code = *code;
-                }
-                tracing::info!(
-                    event = "gateway_footer_failed",
-                    error.type = error.category(),
-                    http.response.status_code = status,
-                    service_code,
-                    "gateway.footer.failed"
-                );
-                Ok(())
-            }
-        }
-    }
 }
 
 enum RateLimitRetry {

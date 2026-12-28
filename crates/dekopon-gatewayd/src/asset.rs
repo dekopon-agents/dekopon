@@ -6901,7 +6901,9 @@ pub(crate) mod retention_tests {
         }
         assert_eq!(slot.remaining(), 0);
         assert_eq!(slot.take().len(), 10);
-        slot.finish(dekopon_agent::attachment::AssetDeliveryDisposition::Delivered);
+        slot.finish(dekopon_agent::attachment::FilesOutcome::Tried(
+            vec![dekopon_agent::attachment::Attempt::Confirmed; 10],
+        ));
         let next = ReplyAttachments::new(limit, session, "slack".to_owned());
         assert_eq!(next.remaining(), 10);
         next.receive(
@@ -6917,13 +6919,34 @@ pub(crate) mod retention_tests {
 
     #[tokio::test]
     async fn each_terminal_disposition_logs_once_and_only_failed_sends_leave_a_notice() {
-        use dekopon_agent::attachment::AssetDeliveryDisposition;
+        use dekopon_agent::attachment::{Attempt, FilesOutcome};
         use tracing_subscriber::prelude::*;
-        for disposition in [
-            AssetDeliveryDisposition::Abandoned,
-            AssetDeliveryDisposition::Failed,
-            AssetDeliveryDisposition::Unconfirmed,
-            AssetDeliveryDisposition::Delivered,
+        for (disposition, error, attempt) in [
+            (
+                FilesOutcome::Abandoned,
+                Some("turn ended before reply"),
+                Attempt::Held,
+            ),
+            (
+                FilesOutcome::Tried(Vec::new()),
+                Some("delivery failed"),
+                Attempt::Held,
+            ),
+            (
+                FilesOutcome::Tried(vec![Attempt::Refused]),
+                Some("delivery failed"),
+                Attempt::Refused,
+            ),
+            (
+                FilesOutcome::Tried(vec![Attempt::Unconfirmed]),
+                Some("delivery unconfirmed"),
+                Attempt::Unconfirmed,
+            ),
+            (
+                FilesOutcome::Tried(vec![Attempt::Confirmed]),
+                None,
+                Attempt::Confirmed,
+            ),
         ] {
             let capture = dekopon_test_support::CaptureLayer::workspace();
             let _guard = tracing_subscriber::registry()
@@ -6950,7 +6973,7 @@ pub(crate) mod retention_tests {
                 ("asset.send", "send"),
                 None,
             );
-            if disposition != AssetDeliveryDisposition::Abandoned {
+            if disposition != FilesOutcome::Abandoned {
                 drop(slot.take());
             }
             slot.finish(disposition.clone());
@@ -6963,35 +6986,23 @@ pub(crate) mod retention_tests {
                     .count(),
                 1
             );
-            let dispatched = disposition == AssetDeliveryDisposition::Delivered;
+            let dispatched = error.is_none();
             assert!(capture.text().contains(&format!("dispatched={dispatched}")));
-            match disposition {
-                AssetDeliveryDisposition::Abandoned => {
-                    assert!(capture.text().contains("turn ended before reply"))
-                }
-                AssetDeliveryDisposition::Failed => {
-                    assert!(capture.text().contains("delivery failed"))
-                }
-                AssetDeliveryDisposition::Unconfirmed => {
-                    assert!(capture.text().contains("delivery unconfirmed"))
-                }
-                AssetDeliveryDisposition::Delivered => assert!(!capture.text().contains("error=")),
-                AssetDeliveryDisposition::Partial { .. } => unreachable!(),
+            match error {
+                Some(error) => assert!(capture.text().contains(error)),
+                None => assert!(!capture.text().contains("error=")),
             }
             let file = vec![format!("asset-{id}.txt (chat-asset:{id})")];
-            let expected = match disposition {
-                AssetDeliveryDisposition::Abandoned | AssetDeliveryDisposition::Failed => {
-                    Some(UndeliveredFiles {
-                        failed: file,
-                        unconfirmed: Vec::new(),
-                    })
-                }
-                AssetDeliveryDisposition::Unconfirmed => Some(UndeliveredFiles {
+            let expected = match attempt {
+                Attempt::Held | Attempt::Refused => Some(UndeliveredFiles {
+                    failed: file,
+                    unconfirmed: Vec::new(),
+                }),
+                Attempt::Unconfirmed => Some(UndeliveredFiles {
                     failed: Vec::new(),
                     unconfirmed: file,
                 }),
-                AssetDeliveryDisposition::Delivered => None,
-                AssetDeliveryDisposition::Partial { .. } => unreachable!(),
+                Attempt::Confirmed => None,
             };
             assert_eq!(store.undelivered_files(&access), expected);
             assert_eq!(store.take_undelivered_files(&access), expected);

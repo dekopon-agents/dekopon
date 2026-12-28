@@ -216,18 +216,6 @@ pub trait GeneratedAssetStore: Send + Sync {
     fn delivery_failed(&self, files: UndeliveredFiles);
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AssetDeliveryDisposition {
-    Abandoned,
-    Failed,
-    Unconfirmed,
-    Delivered,
-    Partial {
-        failed: Vec<usize>,
-        unconfirmed: Option<usize>,
-    },
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Holding {
     OneAtATime,
@@ -319,6 +307,39 @@ pub enum PostFate {
     Unconfirmed,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Attempt {
+    #[default]
+    Held,
+    Refused,
+    Unconfirmed,
+    Confirmed,
+}
+
+impl From<PostFate> for Attempt {
+    fn from(fate: PostFate) -> Self {
+        match fate {
+            PostFate::Refused => Self::Refused,
+            PostFate::Unconfirmed => Self::Unconfirmed,
+        }
+    }
+}
+
+impl Attempt {
+    pub fn may_have_landed(self) -> bool {
+        match self {
+            Self::Confirmed | Self::Unconfirmed => true,
+            Self::Held | Self::Refused => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FilesOutcome {
+    Abandoned,
+    Tried(Vec<Attempt>),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PostService {
     Slack,
@@ -359,12 +380,7 @@ pub enum PostError {
     #[error("Stopped while sending. Delivery unclear. Do not retry.")]
     Interrupted,
     #[error("WhatsApp accepted part of the post ({cause}). Do not repeat the post or its files.")]
-    PartlyAccepted {
-        confirmed: usize,
-        failed: Vec<usize>,
-        unconfirmed: Option<usize>,
-        cause: String,
-    },
+    PartlyAccepted { cause: String },
     #[error("Slack refused the post ({code})")]
     Refused { code: String },
     #[error("Slack delivery unclear ({cause}). Do not retry this post.")]
@@ -391,6 +407,7 @@ pub struct PostedMessage {
 pub struct PostReport {
     pub messages: Vec<PostedMessage>,
     pub rate_limit_wait: std::time::Duration,
+    pub files: Vec<Attempt>,
     pub outcome: Result<(), PostError>,
 }
 impl From<PostError> for PostReport {
@@ -398,6 +415,7 @@ impl From<PostError> for PostReport {
         Self {
             messages: Vec::new(),
             rate_limit_wait: std::time::Duration::ZERO,
+            files: Vec::new(),
             outcome: Err(error),
         }
     }
@@ -549,47 +567,11 @@ impl ReplyAttachments {
             return PostError::Empty.into();
         }
         if let Err(error) = self.prepare_upload(&batch.images) {
-            self.record(&batch.files, AssetDeliveryDisposition::Failed);
+            self.record(&batch.files, Some(&[]));
             return error.into();
         }
         let report = (post.send)(text, batch.images, tree);
-        let disposition = match &report.outcome {
-            Ok(()) => AssetDeliveryDisposition::Delivered,
-            Err(PostError::Partial { failed }) => AssetDeliveryDisposition::Partial {
-                failed: failed.clone(),
-                unconfirmed: None,
-            },
-            Err(PostError::PartlyAccepted {
-                failed,
-                unconfirmed,
-                ..
-            }) => AssetDeliveryDisposition::Partial {
-                failed: failed.clone(),
-                unconfirmed: *unconfirmed,
-            },
-            Err(
-                PostError::Unclear {
-                    files: PostFate::Unconfirmed,
-                    ..
-                }
-                | PostError::Unconfirmed { .. }
-                | PostError::Interrupted
-                | PostError::FilesUnclear,
-            ) => AssetDeliveryDisposition::Unconfirmed,
-            Err(
-                PostError::Unclear {
-                    files: PostFate::Refused,
-                    ..
-                }
-                | PostError::Rejected { .. }
-                | PostError::Refused { .. }
-                | PostError::Stopped
-                | PostError::TooLong
-                | PostError::Empty
-                | PostError::Unavailable,
-            ) => AssetDeliveryDisposition::Failed,
-        };
-        self.record(&batch.files, disposition);
+        self.record(&batch.files, Some(&report.files));
         report
     }
     pub fn with_preflight(mut self, preflight: Option<AttachmentPreflight>) -> Self {
@@ -605,7 +587,7 @@ impl ReplyAttachments {
     pub fn take(&self) -> Vec<GeneratedImage> {
         let images = std::mem::take(&mut self.queued.lock().images);
         if self.prepare_upload(&images).is_err() {
-            self.finish(AssetDeliveryDisposition::Failed);
+            self.finish(FilesOutcome::Tried(Vec::new()));
             return Vec::new();
         }
         images
@@ -729,37 +711,39 @@ impl ReplyAttachments {
         }
         note
     }
-    pub fn finish(&self, disposition: AssetDeliveryDisposition) {
+    pub fn finish(&self, disposition: FilesOutcome) {
         let mut queued = self.queued.lock();
         if queued.finished {
             return;
         }
         queued.finished = true;
-        self.record(&queued.files, disposition);
+        self.record(
+            &queued.files,
+            match &disposition {
+                FilesOutcome::Abandoned => None,
+                FilesOutcome::Tried(attempts) => Some(attempts),
+            },
+        );
     }
-    fn record(&self, files: &[QueuedFile], disposition: AssetDeliveryDisposition) {
+    fn record(&self, files: &[QueuedFile], attempts: Option<&[Attempt]>) {
         let mut undelivered = UndeliveredFiles::default();
+        let failure = match attempts {
+            Some(parts) if parts.iter().copied().any(Attempt::may_have_landed) => "upload failed",
+            Some(_) => "delivery failed",
+            None => "turn ended before reply",
+        };
         for (index, QueuedFile { id, name }) in files.iter().enumerate() {
-            let error = match &disposition {
-                AssetDeliveryDisposition::Abandoned => {
-                    Some((&mut undelivered.failed, "turn ended before reply"))
-                }
-                AssetDeliveryDisposition::Failed => {
-                    Some((&mut undelivered.failed, "delivery failed"))
-                }
-                AssetDeliveryDisposition::Unconfirmed => {
+            let attempt = attempts
+                .unwrap_or_default()
+                .get(index)
+                .copied()
+                .unwrap_or(Attempt::Held);
+            let error = match attempt {
+                Attempt::Held | Attempt::Refused => Some((&mut undelivered.failed, failure)),
+                Attempt::Unconfirmed => {
                     Some((&mut undelivered.unconfirmed, "delivery unconfirmed"))
                 }
-                AssetDeliveryDisposition::Delivered => None,
-                AssetDeliveryDisposition::Partial {
-                    unconfirmed: Some(unclear),
-                    ..
-                } if index == *unclear => {
-                    Some((&mut undelivered.unconfirmed, "delivery unconfirmed"))
-                }
-                AssetDeliveryDisposition::Partial { failed, .. } => failed
-                    .contains(&index)
-                    .then_some((&mut undelivered.failed, "upload failed")),
+                Attempt::Confirmed => None,
             }
             .map(|(files, error)| {
                 files.push(format!("{name} (chat-asset:{id})"));
@@ -774,7 +758,7 @@ impl ReplyAttachments {
 }
 impl Drop for ReplyAttachments {
     fn drop(&mut self) {
-        self.finish(AssetDeliveryDisposition::Abandoned);
+        self.finish(FilesOutcome::Abandoned);
     }
 }
 
@@ -1327,14 +1311,14 @@ mod tests {
             assert_eq!(images[0].filename(0), "asset-7.mp4");
             assert_eq!(images[0].media_type(), "video/mp4");
             assert_eq!(images[0].bytes().unwrap(), b"mp4\0frames");
-            queue.finish(AssetDeliveryDisposition::Delivered);
+            queue.finish(FilesOutcome::Tried(vec![Attempt::Confirmed]));
             let cancelled = ReplyAttachments::new(
                 AttachmentLimit::new(1, Holding::OneAtATime),
                 store,
                 "local".into(),
             );
             cancelled.receive([], vec![], vec![AssetSend::Unnamed(7)], ("", ""), None);
-            cancelled.finish(AssetDeliveryDisposition::Abandoned);
+            cancelled.finish(FilesOutcome::Abandoned);
         }
         assert_eq!(
             capture
@@ -1381,7 +1365,7 @@ mod tests {
                 |_| true,
                 |_, _, _| panic!("the turn ended"),
             );
-        queue.finish(AssetDeliveryDisposition::Abandoned);
+        queue.finish(FilesOutcome::Abandoned);
         let tree = dekopon_process::TreeContext::new(
             dekopon_process::Limits::default(),
             dekopon_process::CallBudget::new(1),

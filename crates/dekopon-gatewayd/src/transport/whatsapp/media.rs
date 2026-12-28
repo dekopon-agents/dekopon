@@ -552,28 +552,17 @@ impl WhatsappDriver {
         Ok(url)
     }
 
-    pub(super) fn reply_failure(
-        &self,
-        error: TransportError,
-        accepted: usize,
-        confirmed: usize,
-        unsent: std::ops::Range<usize>,
-    ) -> TransportError {
+    pub(super) fn reply_failure(&self, error: &TransportError, accepted: usize) {
         if accepted == 0 {
-            return error;
+            return;
         }
         dekopon_core::warn_event!(
             event: "gateway_whatsapp_reply_partial",
             class: error.category(),
-            error: &error,
+            error: error,
             transport = %self.transport,
             delivered = accepted
         );
-        TransportError::PartialDelivery {
-            confirmed,
-            failed_attachments: unsent.collect(),
-            source: Box::new(error),
-        }
     }
 
     pub(super) async fn send_media(
@@ -582,7 +571,7 @@ impl WhatsappDriver {
         caption: Option<&str>,
         image: HydratedImage,
         upload_plan: Upload,
-        dispatch: &mut MessageDispatch,
+        mut sending: Sending<'_>,
     ) -> Result<(), TransportError> {
         let bytes = image.bytes.len();
         let kind = upload_plan.kind.field();
@@ -598,28 +587,24 @@ impl WhatsappDriver {
         let result = async {
             let bytes = axum::body::Bytes::from(image.bytes);
             let uploaded = self
-                .post(
-                    MessagePurpose::Reply,
-                    &mut MessageDispatch::Preparing,
-                    || {
-                        let part = reqwest::multipart::Part::stream_with_length(
-                            bytes.clone(),
-                            bytes.len() as u64,
-                        )
-                        .file_name(image.filename.clone())
-                        .mime_str(&image.media_type)?;
-                        let form = reqwest::multipart::Form::new()
-                            .text("messaging_product", "whatsapp")
-                            .part("file", part);
-                        Ok(self
-                            .http
-                            .post(format!(
-                                "{}/{}/{}/media",
-                                self.endpoint, self.version, self.phone_number_id
-                            ))
-                            .multipart(form))
-                    },
-                )
+                .post(RateLimitRetry::Once, None, || {
+                    let part = reqwest::multipart::Part::stream_with_length(
+                        bytes.clone(),
+                        bytes.len() as u64,
+                    )
+                    .file_name(image.filename.clone())
+                    .mime_str(&image.media_type)?;
+                    let form = reqwest::multipart::Form::new()
+                        .text("messaging_product", "whatsapp")
+                        .part("file", part);
+                    Ok(self
+                        .http
+                        .post(format!(
+                            "{}/{}/{}/media",
+                            self.endpoint, self.version, self.phone_number_id
+                        ))
+                        .multipart(form))
+                })
                 .await?;
             uploaded
                 .get("id")
@@ -650,13 +635,12 @@ impl WhatsappDriver {
             if let Some(caption) = caption {
                 payload[kind]["caption"] = json!(caption);
             }
-            self.send_message(&payload, MessagePurpose::Reply, dispatch)
-                .await
+            self.send_message(&payload, Some(&mut sending)).await
         }
         .instrument(send.clone())
         .await;
         record_media_result(&send, started, &result);
-        result
+        sending.finish(result)
     }
 }
 
