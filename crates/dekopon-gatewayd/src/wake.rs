@@ -457,6 +457,7 @@ impl Anchor {
         }
         InboundMessage {
             control_text: None,
+            request_name: None,
             slack_private_follow: false,
             slack_room_text: None,
             trigger_instructions: None,

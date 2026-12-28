@@ -55,6 +55,7 @@ pub(crate) struct InboundMessage {
     pub message_id: MessageId,
     pub text: String,
     pub control_text: Option<String>,
+    pub request_name: Option<String>,
     pub slack_private_follow: bool,
     pub slack_room_text: Option<SlackRoomText>,
     pub trigger_instructions: Option<slack::SlackTrigger>,

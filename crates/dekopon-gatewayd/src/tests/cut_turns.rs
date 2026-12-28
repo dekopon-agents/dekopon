@@ -779,28 +779,57 @@ async fn a_stored_file_is_read_with_a_field_and_a_line_that_this_release_does_no
 
 #[tokio::test]
 async fn a_persons_stop_ends_the_turn_that_went_on_for_good() {
-    let world = World::new().await;
-    let request = said(DIRECT, None, ASKER, "file the release notes");
-    world.cut_in(End::Kill, &request).await;
-    world.see(|chats| chats.scripted.push_back(script_call("sleep 50")));
-    let second = world.start().await;
-    world
-        .until("the turn that goes on is at work", |world| {
-            world.asked().len() == 3 && world.written().contains("sleep 50")
-        })
-        .await;
-    world.settled().await;
-    world.say(&said(DIRECT, Some(ts(&request)), ASKER, "stop"));
-    world.turn_closed().await;
-    second.stop().await;
-    let third = world.start().await;
-    world.settled().await;
-    let posted = world.posted();
-    assert_eq!(posted.len(), 2, "{posted:?}");
-    assert_eq!(posted[0], GOES_ON);
-    assert!(posted[1].starts_with("Stopped."), "{posted:?}");
-    assert_eq!(world.asked().len(), 3);
-    third.stop().await;
+    for (main_box, stored) in [(false, false), (true, false), (true, true)] {
+        let world = World::new().await;
+        let request = said(DIRECT, None, ASKER, "file the release notes");
+        if stored {
+            dekopon_test_support::supply_worker();
+            world.start().await.stop().await;
+            fs::write(
+                world
+                    .directory
+                    .path()
+                    .join("state/running/turn-stored.jsonl"),
+                STORED,
+            )
+            .unwrap();
+        } else {
+            world.cut_in(End::Kill, &request).await;
+        }
+        let asked = world.asked().len() + 1;
+        world.see(|chats| chats.scripted.push_back(script_call("sleep 50")));
+        let second = world.start().await;
+        world
+            .until("the turn that goes on is at work", |world| {
+                world.asked().len() == asked && world.written().contains("sleep 50")
+            })
+            .await;
+        world.settled().await;
+        world.say(&said(
+            DIRECT,
+            (!main_box).then(|| ts(&request)),
+            ASKER,
+            "stop",
+        ));
+        world.answers(if main_box { 3 } else { 2 }).await;
+        world.turn_closed().await;
+        second.stop().await;
+        let third = world.start().await;
+        world.settled().await;
+        let posted = world.posted();
+        assert_eq!(posted.len(), if main_box { 3 } else { 2 }, "{posted:?}");
+        assert_eq!(posted[0], GOES_ON);
+        assert!(
+            posted.iter().any(|text| text.starts_with("Stopped.")),
+            "{posted:?}"
+        );
+        if main_box {
+            let summary = "Stopped 1 answer:\n• \"file the release notes\"\nAnything I already did was not undone.";
+            assert!(posted.iter().any(|text| text == summary), "{posted:?}");
+        }
+        assert_eq!(world.asked().len(), asked);
+        third.stop().await;
+    }
 }
 
 const QUEUE_NOTE: &str = "The previous reply's attachment queue is empty after restart. Queue a retained, unsent file again if still needed. An earlier upload may have succeeded.]";
@@ -1570,4 +1599,48 @@ async fn a_repeat_choice_survives_a_full_queue_and_a_killed_gateway() {
             .contains("Selected: Never")
     })));
     world.check_never();
+}
+
+#[tokio::test]
+async fn a_main_box_stop_after_a_choice_names_the_original_request() {
+    for waiting in [false, true] {
+        let world = World::with_repeats().await;
+        let gateway = world.offer_repeat().await;
+        world.see(|chats| chats.parked.insert(("model", "")));
+        if waiting {
+            world.say(&said(CHANNEL, None, ASKER, "<@U0BOTBOT> working"));
+            world
+                .until("the only slot is busy", |w| w.asked().len() == 2)
+                .await;
+        }
+        world.press_never();
+        if waiting {
+            world
+                .until("the choice is recorded", |w| {
+                    w.see(|chats| {
+                        chats.messages.iter().any(|message| {
+                            message["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("Selected: Never"))
+                        })
+                    })
+                })
+                .await;
+            world.settled().await;
+        } else {
+            world
+                .until("the choice is running", |w| w.asked().len() == 2)
+                .await;
+        }
+        world.say(&said(DIRECT, None, ASKER, "stop"));
+        world.answers(3).await;
+        gateway.terminate().unwrap();
+        assert_eq!(world.asked().len(), 2);
+        let posted = world.posted();
+        assert!(
+            posted.iter().any(|text| text
+                == "Stopped 1 answer:\n• \"Review the work\"\nAnything I already did was not undone."),
+            "{posted:?}"
+        );
+    }
 }

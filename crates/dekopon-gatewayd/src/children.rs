@@ -1159,9 +1159,15 @@ pub(crate) mod tests {
 
         fn subagent_with_id(&self, parent: &Scope, id: HelperId) -> Parent {
             let call = self.live.parent(parent).unwrap();
-            let (caller, running) = attached_with_id(&self.children.jobs, call.origin.caller, id);
+            let child = named_child(
+                &self.children.jobs,
+                &call.origin.turn,
+                call.origin.caller,
+                id,
+                "check",
+            );
             let origin = Origin {
-                caller,
+                caller: child.caller,
                 parent: Some(id),
                 notes: Arc::new(dekopon_concurrency::Mutex::new(
                     "test.notes",
@@ -1189,7 +1195,7 @@ pub(crate) mod tests {
                 },
                 invocation,
                 identifiers,
-                _registered: Box::new((registered, running)),
+                _registered: Box::new((registered, child)),
             }
         }
 
@@ -1209,29 +1215,43 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn attached(
-        jobs: &crate::jobs::Jobs,
-        parent: Caller,
-    ) -> (Caller, impl Send + use<>) {
-        attached_with_id(jobs, parent, HelperId(7))
+    pub(crate) struct HeldChild {
+        pub(crate) caller: Caller,
+        running: subagent::Running,
     }
 
-    fn attached_with_id(
+    impl HeldChild {
+        pub(crate) fn child(&self) -> &Subagent {
+            &self.running.child
+        }
+    }
+
+    pub(crate) fn named_child(
         jobs: &crate::jobs::Jobs,
+        turn: &HelperTurn,
         parent: Caller,
         id: HelperId,
-    ) -> (Caller, impl Send + use<>) {
+        task: &str,
+    ) -> HeldChild {
+        let caller = parent.child(id);
         let running = Subagent::launch(
             id,
             "local-qwen",
-            "check",
+            task,
             std::time::Instant::now() + WAIT,
             WAIT,
             None,
         );
-        let caller = parent.child(running.child.id);
-        jobs.attach(caller, &running.child, &MayAsk::Ungranted);
-        (caller, running)
+        jobs.attach(caller, turn, &running.child, &MayAsk::Ungranted);
+        HeldChild { caller, running }
+    }
+
+    pub(crate) fn attached(
+        jobs: &crate::jobs::Jobs,
+        parent: Caller,
+    ) -> (Caller, impl Send + use<>) {
+        let child = named_child(jobs, &HelperTurn::default(), parent, HelperId(7), "check");
+        (child.caller, child)
     }
 
     pub(crate) fn idle() -> (Arc<LiveCalls>, Arc<Children>) {

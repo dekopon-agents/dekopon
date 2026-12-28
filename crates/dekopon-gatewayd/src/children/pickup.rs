@@ -218,6 +218,7 @@ type Records = HashMap<HelperId, Record>;
 
 #[derive(Default)]
 pub(crate) struct HelperTurn {
+    pub(crate) foreground: crate::session::Foreground,
     pub(crate) memory: Arc<str>,
     room: OnceLock<Arc<str>>,
     records: OnceLock<Arc<Mutex<Records>>>,
@@ -225,12 +226,17 @@ pub(crate) struct HelperTurn {
 }
 
 impl HelperTurn {
-    pub(crate) fn new(memory: &str, file: &Arc<crate::session::TurnFile>) -> Self {
+    pub(crate) fn new(
+        memory: &str,
+        foreground: crate::session::Foreground,
+        file: Weak<crate::session::TurnFile>,
+    ) -> Self {
         Self {
+            foreground,
             memory: Arc::from(memory),
             room: OnceLock::new(),
             records: OnceLock::new(),
-            file: Arc::downgrade(file),
+            file,
         }
     }
 
@@ -688,7 +694,7 @@ impl Histories {
                     )
                     .map_err(failed)?,
                     id,
-                    task: Arc::from(note.task.as_str()),
+                    task: Arc::clone(&child.task),
                     body: body.into(),
                     effort: task.effort,
                     cache_key: crate::cache_key::for_subagent().map_err(failed)?,
@@ -747,7 +753,10 @@ impl Histories {
                 )
             }
         };
-        let answers = launch.jobs.attach(launch.caller, child, &launch.may_ask);
+        let answers =
+            launch
+                .jobs
+                .attach(launch.caller, &parent.origin.turn, child, &launch.may_ask);
         records.insert(
             id,
             Record {

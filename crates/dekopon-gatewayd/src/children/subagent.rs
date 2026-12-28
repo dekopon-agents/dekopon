@@ -48,6 +48,7 @@ pub(crate) enum Refused {
 
 pub(crate) struct Subagent {
     pub(crate) id: HelperId,
+    pub(crate) task: Arc<str>,
     pub(super) durable: Option<super::Histories>,
     pub(super) log: Mutex<super::pickup::LiveLog>,
     pub(crate) note: Arc<Mutex<SubagentSummary>>,
@@ -92,6 +93,7 @@ impl Subagent {
         Running {
             child: Arc::new(Self {
                 id,
+                task: crate::gateway::stop::task_head(task),
                 durable,
                 log: Mutex::new("subagent.log", Default::default()),
                 note: Arc::new(Mutex::new(
