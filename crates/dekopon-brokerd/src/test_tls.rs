@@ -60,6 +60,7 @@ impl TestTls {
 pub(crate) struct TokenApi {
     pub(crate) endpoint: String,
     pub(crate) requests: mpsc::Receiver<Vec<u8>>,
+    listener: Arc<TcpListener>,
     task: Option<thread::JoinHandle<()>>,
 }
 
@@ -79,12 +80,13 @@ impl TokenApi {
         responses: Vec<impl FnOnce() -> Vec<u8> + Send + 'static>,
     ) -> Self {
         let config = Arc::clone(&tls.config);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("API listener");
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").expect("API listener"));
+        let worker = Arc::clone(&listener);
         let endpoint = format!("https://{}", listener.local_addr().expect("address"));
         let (sender, requests) = mpsc::channel();
         let task = thread::spawn(move || {
             for response in responses {
-                let (stream, _) = listener.accept().expect("accept");
+                let (stream, _) = worker.accept().expect("accept");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .expect("read timeout");
@@ -118,6 +120,7 @@ impl TokenApi {
         Self {
             endpoint,
             requests,
+            listener,
             task: Some(task),
         }
     }
@@ -125,14 +128,12 @@ impl TokenApi {
 
 impl Drop for TokenApi {
     fn drop(&mut self) {
-        drop(TcpStream::connect(
-            self.endpoint.trim_start_matches("https://"),
-        ));
-        self.task
-            .take()
-            .expect("test task")
-            .join()
-            .expect("API task");
+        let task = self.task.take().expect("test task");
+        if !task.is_finished() {
+            let address = self.listener.local_addr().expect("API address");
+            drop(TcpStream::connect(address).expect("wake API listener"));
+        }
+        task.join().expect("API task");
     }
 }
 
