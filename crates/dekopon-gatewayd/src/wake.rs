@@ -814,8 +814,8 @@ impl SessionWakes {
             (RepeatPolicy::Ask, false) => QuestionKind::RepeatingWakes,
             (RepeatPolicy::Never, false) => return Err(WakeRefusal::Never),
             (RepeatPolicy::NotUntil(date), false) => return Err(WakeRefusal::Paused(date)),
-            (policy @ (RepeatPolicy::Never | RepeatPolicy::NotUntil(_)), true) => {
-                let key = serde_json::json!([self.principal, policy, parameters()]);
+            (RepeatPolicy::Never | RepeatPolicy::NotUntil(_), true) => {
+                let key = serde_json::json!([self.principal, parameters()]);
                 let id = Sha256::digest(key.to_string()).into();
                 if let Audience::ApprovedOnce { proposal, used } = &self.audience
                     && *proposal == id
