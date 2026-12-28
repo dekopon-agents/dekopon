@@ -533,6 +533,8 @@ fn footer_failure_event(
     )));
     let log = capture.events_text();
     assert!(!log.contains(TELEGRAM_BOT_TOKEN));
+    let (_, telegram_suffix) = TELEGRAM_BOT_TOKEN.split_once(':').unwrap();
+    assert!(!log.contains(telegram_suffix));
     assert!(!log.contains(WHATSAPP_ACCESS_TOKEN));
     for forbidden in [
         "private-answer",
