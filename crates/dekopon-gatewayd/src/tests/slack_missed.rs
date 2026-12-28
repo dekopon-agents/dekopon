@@ -97,6 +97,7 @@ struct Chats {
     private_became_public: bool,
     asked: Vec<Vec<Value>>,
     scripted: VecDeque<AssistantTurn>,
+    build_stdout: Option<std::os::fd::OwnedFd>,
 }
 
 impl Chats {
@@ -399,10 +400,10 @@ enum Grant {
     PicturesOnly,
 }
 
-fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
+fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixture {
     let mut run = VecDeque::new();
     let pictures = grant == Grant::PicturesWithPost || grant == Grant::PicturesOnly;
-    BrokerFixture::scripted(directory, move |request, _| {
+    BrokerFixture::scripted(directory, move |request, mut descriptors| {
         let response = match &request.request {
             BrokerRequest::ObserveGeneration => ResponseEnvelope {
                 api_version: ProtocolVersion::V1Alpha2,
@@ -461,6 +462,13 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
                     && invocation.capability.as_str() == "gateway-actions.repeat" =>
             {
                 ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new())
+            }
+            BrokerRequest::Run { word, streams, .. } if word == "build" => {
+                let streams =
+                    dekopon_broker_protocol::Streams::split_from(&mut descriptors, *streams)
+                        .unwrap();
+                slack.chats.lock().build_stdout = Some(streams.stdout);
+                rendered("", "", 0)
             }
             BrokerRequest::Run { word, .. }
                 if grant == Grant::PicturesWithPost && word == "chat" =>
@@ -585,7 +593,7 @@ impl World {
             .fallback(fake_http)
             .with_state(Arc::clone(&slack));
         tokio::spawn(async move { axum::serve(http, service).await.unwrap() });
-        let broker = brokered(directory.path(), grant);
+        let broker = brokered(directory.path(), grant, Arc::clone(&slack));
         let mut config = document(directory.path());
         config["broker"]["serverUid"] = json!(crate::current_uid());
         // Cargo sets both variables, so they stand in for tokens.
