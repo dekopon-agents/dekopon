@@ -64,9 +64,9 @@ Pull requests follow the current commit and end on closing. Pull requests, workf
 
 With --script, each matching run (including passes unless --where conclusion narrows it) triggers a read-only check without a model. $PREV is empty. Exit 1 gets one more look a minute later, then the batch is forgotten. Runs arriving meanwhile share the next check. Each exit 0 costs a turn with the events and output, even for identical results from separate late runs. Closing and expiry wake you directly.
 
-To hear when all checks finish, wait for pending checks even if one has failed:
+Start watching as soon as the pull request opens. This waits for the first check and for all pending checks to finish, even if one has failed:
 
-    ", r#"wake on https://github.com/owner/repo/pull/42 --script 'checks=$(gh pr checks 42 -R owner/repo --json name,bucket); s=$?; case $s in 0|1|8) ;; *) exit $s;; esac; result=$(printf "%s\n" "$checks" | jq -r "if length == 0 or any(.[]; .bucket == \"pending\") then \"pending\" else map(select(.bucket == \"fail\" or .bucket == \"cancel\") | .name) | if length == 0 then \"all passed\" else \"failed: \" + join(\", \") end end") || exit 2; [ -n "$result" ] || exit 2; [ "$result" = pending ] && exit 1; echo "$result"' 'Report the final checks.'"#, "
+    ", r#"wake on https://github.com/owner/repo/pull/42 --script 'gh pr checks 42 -R owner/repo --json name,bucket >checks 2>err; s=$?; if [ "$s" = 1 ] && [ -z "$(cat checks)" ] && grep -qE "^no checks reported on the \x27.+\x27 branch$" err; then exit 1; fi; case "$s:$(cat err)" in 0:|1:|8:) ;; *) cat err >&2; exit 2;; esac; result=$(jq -sr "if length != 1 or (.[0]|type) != \"array\" or any(.[0][]; (.name|type) != \"string\" or (.bucket|test(\"^(pass|fail|cancel|skipping|pending)$\")|not)) then error(\"invalid checks\") else .[0] end | if length == 0 or any(.[]; .bucket == \"pending\") then \"pending\" else map(select(.bucket == \"fail\" or .bucket == \"cancel\") | .name) | if length == 0 then \"all passed\" else \"failed: \" + join(\", \") end end" checks) || exit 2; [ "$result" = pending ] && exit 1; echo "$result"' 'Report the final checks.'"#, "
 
 For forks and merge queues use a timer. This one reports the first failure:
 

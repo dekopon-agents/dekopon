@@ -3054,62 +3054,157 @@ async fn a_scheduled_turn_cannot_start_another_repeat_or_follow() {
     assert!(stored_wakes(&store).is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_event_recipe_waits_for_pending_checks_before_naming_failures() {
-    let directory = temporary();
-    let store = wake_store(directory.path());
+fn event_recipe() -> AssistantTurn {
     let shell = dekopon_shell::Interpreter::new(
         dekopon_process::Limits::default(),
         dekopon_test_support::shell_threads(),
     );
     let help = tokio::task::block_in_place(|| shell.run("wake --help", &NoProviders));
-    let script = help
+    assert_eq!(help.exit_code, ExitCode::SUCCESS);
+    let command = help
         .output
         .lines()
-        .find(|line| line.starts_with("    wake on ") && line.contains("--script '"))
+        .find(|line| {
+            line.starts_with("    wake on https://github.com/owner/repo/pull/42 --script ")
+        })
+        .unwrap();
+    script_call(command.trim())
+}
+
+async fn register_event_recipe(directory: &Path, runner: &Arc<SessionRunner>) {
+    use super::slack_question_restart::{Chat, inbound};
+    use crate::settings::{Patch, RepeatChoice};
+
+    let mut message = inbound(Chat::Direct, "Watch the checks.");
+    message.addressed = Some(true);
+    let mut doc = document(directory);
+    doc["transports"] = json!([
+        {"name":message.transport,"kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"},
+        {"name":"github","kind":"githubWebhook","bind":"127.0.0.1:9080","secretEnv":"PATH"}
+    ]);
+    doc["routes"] = json!([
+        {"agent":"reviewer","transport":message.transport,"conversation":{"kind":"any"},"memory":{"mode":"persistent"}},
+        {"agent":"reviewer","transport":"github","conversation":{"kind":["channel"],"container":"owner","ids":["owner.repo"]},"githubEvents":["workflow_run"],"memory":{"mode":"oneShot"}}
+    ]);
+    doc["sessions"] = json!({"memory":{"path":directory.join("journal")},"assets":{"path":directory.join("assets")}});
+    let config = resolved(directory, &doc).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    runner
+        .wakes
+        .as_ref()
         .unwrap()
-        .split_once("--script '")
+        .durable_for_test()
         .unwrap()
-        .1
-        .split_once('\'')
-        .unwrap()
-        .0;
-    let pending = r#"[{"name":"lint","bucket":"fail"},{"name":"tests","bucket":"pending"},{"name":"build","bucket":"pending"}]"#;
-    let done = r#"[{"name":"lint","bucket":"fail"},{"name":"tests","bucket":"pass"},{"name":"build","bucket":"pass"}]"#;
-    let listing = || ResponseEnvelope::capabilities(vec![], vec!["gh".to_owned()], BTreeMap::new());
-    let mut replies = Vec::new();
-    for checks in [
-        pending,
-        pending,
-        pending,
-        pending,
-        done,
-        done,
-        done,
-        r#"[{"name":"lint","bucket":"pass"}]"#,
+        .patch_settings(
+            &"alice".parse().unwrap(),
+            &routes.route(&message).unwrap().agent,
+            Patch::repeating_wakes(RepeatChoice::Yes),
+        )
+        .unwrap();
+    let http = spawn_http_mock(slack_handler(Vec::new()));
+    let mut dispatcher = Dispatcher::new(runner, &routes).with_drivers(BTreeMap::from([(
+        message.transport.clone(),
+        slack(&http.base).driver(),
+    )]));
+    dispatcher.dispatch(NO_STOP_WORDS, message);
+    dispatcher.finish_sessions().await;
+}
+
+const NO_CHECKS: &str = "no checks reported on the 'flag' branch\n";
+
+fn checks_listing() -> ResponseEnvelope {
+    ResponseEnvelope::capabilities(vec![], vec!["gh".to_owned()], BTreeMap::new())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_event_recipe_distinguishes_empty_checks_from_lookup_and_format_errors() {
+    for (response, cause) in [
+        (rendered("[]", "", 0), None),
+        (
+            rendered("", "permission denied", 1),
+            Some("permission denied"),
+        ),
+        (rendered("", NO_CHECKS, 2), Some(NO_CHECKS.trim())),
+        (rendered("not JSON", "", 0), Some("jq: invalid JSON input")),
+        (rendered("[{}]", "", 0), Some("invalid checks")),
     ] {
-        replies.extend([
-            listing(),
-            rendered(checks, "", u8::from(checks.contains("fail"))),
-        ]);
-        if checks != pending {
-            replies.push(listing());
+        let directory = temporary();
+        let store = wake_store(directory.path());
+        let replies = vec![
+            slack_room_journal::mapped("alice", "cli-probe.upper"),
+            checks_listing(),
+            response,
+        ];
+        let (broker, mut observed) = host_stub_broker(directory.path(), replies).await;
+        let models = ModelScript::new([event_recipe(), answer("Done.")]);
+        let runner = runner_with_wakes(broker, Arc::clone(&models), &store);
+        register_event_recipe(directory.path(), &runner).await;
+        let result = tool_message(&models, 1);
+        assert_eq!(triggers(&mut observed), [Trigger::Message, Trigger::Probe]);
+        if let Some(cause) = cause {
+            assert!(
+                result.contains("exited 2 on its first run") && result.contains(cause),
+                "{result}"
+            );
+            assert!(stored_wakes(&store).is_empty());
+        } else {
+            assert!(
+                result.contains("Following https://github.com/owner/repo/pull/42"),
+                "{result}"
+            );
+            assert_eq!(stored_wakes(&store).len(), 1);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_event_recipe_waits_for_pending_checks_before_naming_failures() {
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let pending = r#"[{"name":"lint","bucket":"fail"},{"name":"tests","bucket":"pending"},{"name":"build","bucket":"pending"}]"#;
+    let done = r#"[{"name":"lint","bucket":"fail"},{"name":"tests","bucket":"pass"},{"name":"build","bucket":"fail"}]"#;
+    let mut replies = vec![
+        slack_room_journal::mapped("alice", "cli-probe.upper"),
+        checks_listing(),
+        rendered("", NO_CHECKS, 1),
+    ];
+    for status in [0, 0, 1, 8] {
+        replies.extend([checks_listing(), rendered(pending, "", status)]);
+    }
+    for (checks, status) in [
+        (done, 0),
+        (done, 1),
+        (done, 0),
+        (r#"[{"name":"lint","bucket":"pass"}]"#, 0),
+    ] {
+        replies.extend([
+            checks_listing(),
+            rendered(checks, "", status),
+            checks_listing(),
+        ]);
+    }
     let (broker, mut observed) = host_stub_broker(directory.path(), replies).await;
-    let models = ModelScript::new((0..4).map(|_| answer("Checked.")));
-    let runner = runner_with_wakes(broker, Arc::clone(&models), &store);
-    let mut watch = subscriptions::request(
-        subscriptions::subscription_target("acme/widget", 17),
-        "report".into(),
+    let models = ModelScript::new(
+        [event_recipe(), answer("Watching.")]
+            .into_iter()
+            .chain((0..4).map(|_| answer("Checked."))),
     );
-    watch.script = Some(script.into());
+    let runner = runner_with_wakes(broker, Arc::clone(&models), &store);
+    register_event_recipe(directory.path(), &runner).await;
+    let result = tool_message(&models, 1);
+    assert!(
+        result.contains("Following https://github.com/owner/repo/pull/42"),
+        "{result}"
+    );
+    assert_eq!(stored_wakes(&store).len(), 1);
+    assert_eq!(triggers(&mut observed), [Trigger::Message, Trigger::Probe]);
+    assert_eq!(models.requests(), 2);
     let now = SystemTime::now();
-    store
-        .subscribe(anchor(), watch, now, subscriptions::FOLLOWED)
-        .unwrap();
     for id in 1..=6 {
         let mut event = subscriptions::finished(id, 1);
+        let target = subscriptions::subscription_target("owner/repo", 42);
+        event.repository = target.repository;
+        event.numbers = vec![target.number];
         let crate::pr_subscription::News::RunFinished(run) = &mut event.news else {
             panic!("a run")
         };
@@ -3119,7 +3214,7 @@ async fn the_event_recipe_waits_for_pending_checks_before_naming_failures() {
             for _ in 0..2 {
                 assert!(run_next_tick(&runner).await.is_none());
             }
-            assert_eq!(models.requests(), 0);
+            assert_eq!(models.requests(), 2);
             let row = &stored_wakes(&store)[0]["kind"];
             assert_eq!(
                 row["heard"][usize::try_from(id - 1).unwrap()],
@@ -3134,7 +3229,7 @@ async fn the_event_recipe_waits_for_pending_checks_before_naming_failures() {
         let reply = if id == 6 {
             "all passed"
         } else {
-            "failed: lint"
+            "failed: lint, build"
         };
         assert!(inbound.text.contains(reply), "{}", inbound.text);
         assert!(inbound.text.contains(&format!("#{id} finished: success")));
@@ -3148,7 +3243,7 @@ async fn the_event_recipe_waits_for_pending_checks_before_naming_failures() {
             |_, queued| Some((queued.clone(), String::new())),
         )
         .await;
-        assert_eq!(models.requests(), usize::try_from(id - 2).unwrap());
+        assert_eq!(models.requests(), usize::try_from(id).unwrap());
         assert!(
             models
                 .prompt(models.requests() - 1)
