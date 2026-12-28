@@ -368,7 +368,10 @@ impl ModelConfig {
 }
 
 pub(crate) enum Reports {
-    Answering(Arc<crate::progress::ProgressAdapter>),
+    Answering {
+        progress: Arc<crate::progress::ProgressAdapter>,
+        news: Option<Arc<crate::wake::store::NewsAdmission>>,
+    },
     Listening(Arc<crate::progress::ProgressAdapter>),
     Helping {
         progress: Option<Arc<dyn dekopon_agent::ProgressSink>>,
@@ -458,8 +461,18 @@ impl ChatModel for ChatProviderGovernor {
                 metering: &self.metering,
                 call: &self.call,
                 estimate,
+                admitted: &|| {
+                    if let Some(Reports::Answering {
+                        news: Some(news), ..
+                    }) = &self.reports
+                    {
+                        news.admit()
+                            .map_err(|StoreFailed| InferenceError::Unsaved(Unsaved))?;
+                    }
+                    Ok(())
+                },
                 report: &|outcome, timing, wait| match &self.reports {
-                    Some(Reports::Answering(progress)) => {
+                    Some(Reports::Answering { progress, .. }) => {
                         progress.attempt(outcome, timing, wait, options.effort);
                     }
                     Some(Reports::Listening(progress)) => progress.listened(outcome, timing),

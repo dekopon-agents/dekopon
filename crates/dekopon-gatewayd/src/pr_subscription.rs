@@ -3,7 +3,7 @@ use dekopon_core::github::{GithubId, GithubNumber, GithubWord, PullRequestRef, R
 use serde::{Deserialize, Serialize};
 
 const REMEMBERED_RUNS: usize = 256;
-const LISTED_NEWS: usize = 32;
+const WAITING_NEWS: usize = 32;
 pub(crate) const NEWS: &str = "[gateway: there is news of ";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -31,10 +31,11 @@ pub(crate) enum News {
 }
 
 impl News {
-    const fn ends(&self) -> bool {
+    const fn ending(&self) -> Option<Ending> {
         match self {
-            Self::RunFinished(_) => false,
-            Self::Closed { .. } | Self::Expired => true,
+            Self::RunFinished(_) => None,
+            Self::Closed { .. } => Some(Ending::Closed),
+            Self::Expired => Some(Ending::Expired),
         }
     }
 
@@ -88,6 +89,13 @@ struct StoredPullRequest {
     number: GithubNumber,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Ending {
+    Closed,
+    Expired,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Subscription {
@@ -97,12 +105,16 @@ pub(crate) struct Subscription {
     heard: Vec<RunAttempt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     news: Vec<News>,
-    #[serde(default, skip_serializing_if = "none_told")]
+    #[serde(default, skip_serializing_if = "zero")]
+    omitted: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<Ending>,
+    #[serde(default, skip_serializing_if = "zero")]
     told: usize,
 }
 
-const fn none_told(told: &usize) -> bool {
-    *told == 0
+const fn zero(count: &usize) -> bool {
+    *count == 0
 }
 
 impl Subscription {
@@ -111,12 +123,14 @@ impl Subscription {
             target,
             heard: Vec::new(),
             news: Vec::new(),
+            omitted: 0,
+            ended: None,
             told: 0,
         }
     }
 
-    pub(crate) fn end(&self) -> Option<&News> {
-        self.news.last().filter(|news| news.ends())
+    pub(crate) fn end(&self) -> Option<Ending> {
+        self.ended.or_else(|| self.news.last()?.ending())
     }
 
     pub(crate) fn hears(&self, report: &PullRequestReport) -> bool {
@@ -136,6 +150,14 @@ impl Subscription {
             self.heard.drain(..forgotten);
         }
         self.news.push(news);
+        self.bound();
+    }
+
+    pub(crate) fn bound(&mut self) -> bool {
+        let dropped = self.news.len().saturating_sub(WAITING_NEWS);
+        self.news.drain(..dropped);
+        self.omitted = self.omitted.saturating_add(dropped);
+        dropped > 0
     }
 
     pub(crate) fn has_news(&self) -> bool {
@@ -143,26 +165,59 @@ impl Subscription {
     }
 
     pub(crate) fn told_all(&mut self) {
-        self.told = self.news.len();
+        self.told = self.omitted.saturating_add(self.news.len());
+    }
+
+    fn retained_told(&self) -> usize {
+        self.told.saturating_sub(self.omitted).min(self.news.len())
     }
 
     pub(crate) fn settle_told(&mut self) {
-        let told = std::mem::take(&mut self.told).min(self.news.len());
-        self.news.drain(..told);
+        let retained = self.retained_told();
+        let told = std::mem::take(&mut self.told);
+        self.omitted = self.omitted.saturating_sub(told);
+        if let Some(last) = self.news.drain(..retained).next_back() {
+            self.ended = last.ending();
+        }
     }
 
-    pub(crate) fn words(&self, id: WakeId, note: &str) -> Words {
-        let PullRequestRef { repository, number } = &self.target;
-        let earlier = self.news.len().saturating_sub(LISTED_NEWS);
+    fn lines(news: &[News], earlier: usize) -> String {
         let mut lines = String::new();
         if earlier > 0 {
             lines.push_str(&format!("\n- {earlier} earlier runs also finished"));
         }
-        for news in &self.news[earlier..] {
+        for event in news {
             lines.push_str("\n- ");
-            lines.push_str(&news.line());
+            lines.push_str(&event.line());
         }
-        let after = match self.end() {
+        lines
+    }
+
+    pub(crate) fn notice(&self, note: &str) -> String {
+        format!(
+            "{note}\n\n{}:{}",
+            self.target,
+            Self::lines(&self.news, self.omitted)
+        )
+    }
+
+    pub(crate) fn told_words(&self, id: WakeId, note: &str) -> Words {
+        self.describe(
+            id,
+            note,
+            &self.news[..self.retained_told()],
+            self.omitted.min(self.told),
+        )
+    }
+
+    pub(crate) fn words(&self, id: WakeId, note: &str) -> Words {
+        self.describe(id, note, &self.news, self.omitted)
+    }
+
+    fn describe(&self, id: WakeId, note: &str, news: &[News], earlier: usize) -> Words {
+        let PullRequestRef { repository, number } = &self.target;
+        let lines = Self::lines(news, earlier);
+        let after = match news.last().and_then(News::ending) {
             Some(_) => "Nothing more about it will wake you here.".to_owned(),
             None => format!(
                 "Other runs on this commit may still be going: `gh pr checks {number} -R {repository}` shows them all. You still follow it as subscription {id} and will wake for the next one, so if the note needs them all, call decline_chat_reply until the last."
@@ -173,7 +228,7 @@ impl Subscription {
                 "{NEWS}{}, which you follow. Your note from then:]\n{note}\n[gateway: what GitHub reported:]{lines}\n[gateway: {after}]",
                 self.target
             ),
-            notice: format!("{note}\n\n{}:{lines}", self.target),
+            notice: note.to_owned(),
         }
     }
 }

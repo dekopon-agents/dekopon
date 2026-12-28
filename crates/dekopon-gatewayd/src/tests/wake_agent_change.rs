@@ -60,6 +60,60 @@ fn denied() -> ResponseEnvelope {
     )
 }
 
+#[tokio::test]
+async fn a_watch_without_history_remembers_runs_and_owes_only_the_failed_post_across_restarts() {
+    let directory = temporary();
+    save(directory.path(), |store| {
+        let anchor =
+            Anchor::from_inbound(&wakes::slack_message("follow"), &route(model_config())).unwrap();
+        let now = SystemTime::now();
+        subscriptions::follow(store, anchor, now);
+        store.hear(&subscriptions::finished(1, 1), now).unwrap();
+    });
+    let broker = broker_back(directory.path(), Vec::new());
+    let mut document = room_document(directory.path());
+    document["routes"][0]["memory"] = json!({"mode":"oneShot"});
+    let models = ModelScript::new([answer("checked"), answer("closed")]);
+    let mut room = restart(directory, document.clone(), broker, &models).await;
+    let serving = room.serve().await;
+    room.posted_once_and_settled(&["checked"]).await;
+    serving.stop().await;
+    let row = &wakes::stored_wakes(&room.store)[0];
+    assert!(row.get("pending").is_none());
+    assert_eq!(row["kind"]["heard"], json!([{"id":1,"attempt":1}]));
+    assert!(!row.to_string().contains("ci.yml"));
+
+    let directory = room.into_directory();
+    let broker = socket(directory.path());
+    let mut room = restart(directory, document.clone(), broker, &models).await;
+    let now = SystemTime::now();
+    assert!(room.store.follows(&subscriptions::finished(2, 1), now));
+    room.store
+        .hear(&subscriptions::finished(1, 1), now)
+        .unwrap();
+    assert!(room.store.take_due(now).unwrap().fired.is_empty());
+    let closing = subscriptions::report(crate::pr_subscription::News::Closed { merged: true });
+    room.store.hear(&closing, now).unwrap();
+    room.chat.refusals.store(usize::MAX, Ordering::SeqCst);
+    let serving = room.serve().await;
+    room.offered(4).await;
+    serving.stop().await;
+    assert_eq!(models.requests(), 2);
+    let prompt = models.prompt(1);
+    assert!(prompt.iter().all(|(_, line)| !line.contains("ci.yml")));
+    assert!(prompt.last().unwrap().1.contains("It was merged"));
+
+    let directory = room.into_directory();
+    let broker = socket(directory.path());
+    let mut room = restart(directory, document, broker, &models).await;
+    let serving = room.serve().await;
+    room.posted_once_and_settled(&["Reminder: say how it went\n\nI couldn't deliver my answer."])
+        .await;
+    serving.stop().await;
+    assert_eq!(models.requests(), 2);
+    assert!(wakes::stored_wakes(&room.store).is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_whose_chat_got_another_agent_posts_its_note_when_due_and_starts_no_turn() {
     for anchor in [
@@ -180,7 +234,17 @@ async fn a_wake_that_cannot_go_on_under_another_agent_posts_once_at_the_start() 
         repeat(store);
         owe(store);
     };
-    let cases: [(Saved, &str); 7] = [
+    let waiting_news = |store: &WakeStore| {
+        let now = SystemTime::now();
+        subscriptions::follow(store, anchor(), now);
+        store.hear(&subscriptions::finished(1, 1), now).unwrap();
+    };
+    let news = format!(
+        "This pull request is no longer followed because this chat got another agent: say how it went\n\nacme/widget#17:\n- ci.yml #1 finished: failure on commit {} (run id 1)",
+        "a".repeat(40)
+    );
+    let cases: [(Saved, &str); 8] = [
+        (&waiting_news, &news),
         (
             &watched,
             "This watch has ended because this chat got another agent: tell me",

@@ -24,6 +24,7 @@ pub struct CallBudget<'a> {
     pub metering: &'a Arc<Metering>,
     pub call: &'a Call,
     pub estimate: Estimate,
+    pub admitted: &'a (dyn Fn() -> Result<(), InferenceError> + Sync),
     pub report: &'a (dyn Fn(AttemptOutcome, AttemptTiming, Option<Duration>) + Sync),
 }
 
@@ -47,11 +48,16 @@ impl CallBudget<'_> {
             effort: options.effort,
             ..self.call.clone()
         };
-        match options.spending {
+        let admission = match options.spending {
             Spending::WithinBudget => self.metering.admit(call, self.estimate),
             Spending::PastLimit => self.metering.admit_past_limit(call, self.estimate),
         }
-        .map_err(InferenceError::from)
+        .map_err(InferenceError::from)?;
+        if let Err(error) = (self.admitted)() {
+            admission.settle_with_kind(Outcome::NotSent, error.kind().as_str());
+            return Err(error);
+        }
+        Ok(admission)
     }
 }
 

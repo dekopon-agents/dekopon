@@ -207,7 +207,7 @@ pub(crate) enum WakeRowKind {
     Watch(WatchRow),
     Repeat(RepeatRow),
     Digest(WatchRow),
-    Subscription(Subscription),
+    Subscription(Box<Subscription>),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

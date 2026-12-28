@@ -67,6 +67,10 @@ pub(crate) enum Origin {
         invitation: u64,
     },
     Event(Box<GithubBatch>),
+    Subscription {
+        #[serde(with = "crate::store::wake_id")]
+        id: WakeId,
+    },
     Wake {
         #[serde(with = "crate::store::wake_id")]
         id: WakeId,
@@ -88,6 +92,9 @@ impl Origin {
                 invitation: *invitation,
             },
             MessageId::Github(batch) => Self::Event(batch.clone()),
+            MessageId::Wake { id, .. } if message.message_id.subscription_turn().is_some() => {
+                Self::Subscription { id: *id }
+            }
             MessageId::Wake { id, .. } => Self::Wake { id: *id },
             MessageId::Job { id, .. } => Self::Job { id: *id },
             MessageId::Subagent { .. } => Self::Subagent,
@@ -99,7 +106,9 @@ impl Origin {
         match self {
             Self::Message { id } | Self::Press { id } | Self::Followed { id, .. } => Some(id),
             Self::Event(batch) => Some(batch.lead().delivery.as_str()),
-            Self::Wake { .. } | Self::Job { .. } | Self::Subagent => None,
+            Self::Subscription { .. } | Self::Wake { .. } | Self::Job { .. } | Self::Subagent => {
+                None
+            }
         }
     }
 
@@ -109,6 +118,7 @@ impl Origin {
             Self::Message { .. }
             | Self::Press { .. }
             | Self::Followed { .. }
+            | Self::Subscription { .. }
             | Self::Wake { .. }
             | Self::Job { .. }
             | Self::Subagent => None,
@@ -123,6 +133,7 @@ impl Origin {
             Self::Message { .. }
             | Self::Press { .. }
             | Self::Event(_)
+            | Self::Subscription { .. }
             | Self::Wake { .. }
             | Self::Job { .. }
             | Self::Subagent => None,
@@ -506,6 +517,7 @@ impl Resumed {
             Origin::Message { .. }
             | Origin::Press { .. }
             | Origin::Event(_)
+            | Origin::Subscription { .. }
             | Origin::Wake { .. }
             | Origin::Job { .. }
             | Origin::Subagent => false,
@@ -515,7 +527,11 @@ impl Resumed {
     pub(crate) const fn may_ask_to_follow(&self) -> bool {
         match &self.origin {
             Origin::Message { .. } | Origin::Press { .. } | Origin::Followed { .. } => true,
-            Origin::Event(_) | Origin::Wake { .. } | Origin::Job { .. } | Origin::Subagent => false,
+            Origin::Event(_)
+            | Origin::Subscription { .. }
+            | Origin::Wake { .. }
+            | Origin::Job { .. }
+            | Origin::Subagent => false,
         }
     }
 
@@ -962,7 +978,7 @@ impl Opening {
             | Origin::Event(_)
             | Origin::Wake { .. }
             | Origin::Job { .. } => PickUp::ByItself,
-            Origin::Subagent => PickUp::WhenTold,
+            Origin::Subscription { .. } | Origin::Subagent => PickUp::WhenTold,
         }
     }
 }

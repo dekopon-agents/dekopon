@@ -158,42 +158,397 @@ async fn a_cut_reminder_starts_again_by_its_own_row_and_finds_its_first_run() {
     }
 }
 
+fn watching(room: &Room) {
+    let now = SystemTime::now();
+    subscriptions::follow(&room.store, anchor(), now);
+    room.store
+        .hear(&subscriptions::finished(1, 1), now)
+        .unwrap();
+}
+
+fn close_watch(room: &Room) {
+    let closing = subscriptions::report(crate::pr_subscription::News::Closed { merged: true });
+    room.store.hear(&closing, SystemTime::now()).unwrap();
+}
+
 #[tokio::test]
-async fn a_cut_turn_of_a_pull_requests_news_starts_again_by_its_own_row() {
+async fn a_cut_watch_turn_stays_only_in_history_and_a_remembered_run_wakes_nobody() {
     for how in [End::Kill, End::Stop] {
-        let working = Working::on(
-            |room| {
-                let now = SystemTime::now();
-                let anchor = channel_anchor();
-                subscriptions::follow(&room.store, anchor, now);
-                room.store
-                    .hear(&subscriptions::finished(1, 1), now)
-                    .unwrap();
-            },
-            Vec::new(),
-        )
-        .await;
-        let (directory, posted) = working.end(how).await;
-        assert!(posted.is_empty(), "{posted:?}");
-        let models = ModelScript::new([answer("it failed on lint")]);
+        for closed in [false, true] {
+            let working = Working::on(
+                |room| {
+                    watching(room);
+                    if closed {
+                        close_watch(room);
+                    }
+                },
+                Vec::new(),
+            )
+            .await;
+            let rows = wakes::stored_wakes(&working.room.store);
+            if closed {
+                assert!(rows.is_empty());
+            } else {
+                assert!(rows[0].get("pending").is_none());
+                assert_eq!(
+                    rows[0]["kind"],
+                    json!({
+                        "type":"subscription", "target":{"repository":"acme/widget","number":17},
+                        "heard":[{"id":1, "attempt":1}]
+                    })
+                );
+            }
+            let (directory, posted) = working.end(how).await;
+            assert!(posted.is_empty(), "{posted:?}");
+            let models = ModelScript::new([answer("already filed")]);
+            let mut room = open(directory, Arc::new(Arc::clone(&models)));
+            room.store
+                .hear(&subscriptions::finished(1, 1), SystemTime::now())
+                .unwrap();
+            let serving = room.serve().await;
+            room.posted_once_and_settled(&[]).await;
+            assert_eq!(models.requests(), 0);
+            assert_eq!(wakes::stored_wakes(&room.store).is_empty(), closed);
+            serving.send(wakes::slack_message("go on")).await;
+            room.posted_once_and_settled(&["already filed"]).await;
+            assert_eq!(models.requests(), 1);
+            let prompt = text(&models.prompt(0));
+            in_order(&prompt, &["#1 finished", "filed-ticket-12", NOTE, "go on"]);
+            assert_eq!(prompt.contains("It was merged"), closed);
+            serving.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_the_first_admission_consumes_the_frozen_news_and_only_a_cut_before_it_warns() {
+    use dekopon_model_token_governor::{
+        Budget, Ledger, MeterSpec, Metering, RowId, Tokens, UnixMillis,
+    };
+    let before = temporary();
+    let working = Working::on(
+        |room| {
+            watching(room);
+            let budget = Budget::new(
+                "reviewer".parse().unwrap(),
+                None,
+                &[MeterSpec::Rolling {
+                    limit: Tokens(200_000_000),
+                    period: DAY,
+                }],
+                UnixMillis::now(),
+            );
+            let source = room.directory.path().to_owned();
+            let killed = before.path().to_owned();
+            let store = Arc::clone(&room.store);
+            let calls = AtomicUsize::new(0);
+            let metering =
+                Metering::new(vec![budget], Metering::system_clock()).with_ledger(Ledger {
+                    admitted: Box::new(move |_| {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            copy(&source, &killed);
+                            store
+                                .hear(&subscriptions::finished(2, 1), SystemTime::now())
+                                .unwrap();
+                        }
+                        Ok(RowId(1))
+                    }),
+                    settled: Box::new(|_, _, _| {}),
+                });
+            Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
+        },
+        Vec::new(),
+    )
+    .await;
+    assert!(!text(&working.model.prompt(0)).contains("#2 finished"));
+    let now = SystemTime::now();
+    working
+        .room
+        .store
+        .hear(&subscriptions::finished(3, 1), now)
+        .unwrap();
+    assert!(working.room.store.take_due(now).unwrap().fired.is_empty());
+    let (after, _) = working.end(End::Kill).await;
+    for (directory, saved) in [(before, false), (after, true)] {
+        let models = ModelScript::new([answer("checked")]);
         let mut room = open(directory, Arc::new(Arc::clone(&models)));
         let serving = room.serve().await;
-        room.until(|| !room.chat.posted().is_empty()).await;
-        tokio::time::sleep(SOON * 3).await;
-        assert_eq!(room.chat.posted(), ["it failed on lint"]);
+        room.posted_once_and_settled(&["checked"]).await;
         assert_eq!(models.requests(), 1);
-        in_order(
-            &text(&models.prompt(0)),
-            &[
-                "filed-ticket-12",
-                NOTE,
-                "[gateway: there is news of acme/widget#17, which you follow. A restart cut the run above that this news had started. Check what that did before you repeat any of it. Your note from then:]",
-                "say how it went",
-                "#1 finished",
-            ],
+        let prompt = models.prompt(0);
+        let offered = &prompt.last().unwrap().1;
+        assert_eq!(
+            offered.contains("Check what that did before you repeat any of it."),
+            !saved,
+            "{offered}"
+        );
+        assert_eq!(offered.contains("#1 finished"), !saved);
+        for run in ["#2 finished", "#3 finished"] {
+            assert_eq!(
+                offered.matches(run).count(),
+                usize::from(saved),
+                "{offered}"
+            );
+        }
+        assert!(
+            wakes::stored_wakes(&room.store)[0]["kind"]
+                .get("news")
+                .is_none()
         );
         serving.stop().await;
     }
+}
+
+#[tokio::test]
+async fn a_person_who_wrote_into_a_cut_watch_turn_can_continue_only_with_history() {
+    for how in [End::Kill, End::Stop] {
+        for history in [true, false] {
+            let model =
+                InterruptibleModel::at_request([script_call(FILED), script_call("sleep 60")], 2);
+            let mut room = open(temporary(), Arc::new(Arc::clone(&model)));
+            room.document["routes"][0]["steering"] = json!("abort");
+            if history {
+                watching(&room);
+            } else {
+                room.document["routes"][0]["memory"] = json!({"mode":"oneShot"});
+                let target =
+                    Anchor::from_inbound(&wakes::slack_message("follow"), &route(model_config()))
+                        .unwrap();
+                let now = SystemTime::now();
+                subscriptions::follow(&room.store, target, now);
+                room.store
+                    .hear(&subscriptions::finished(1, 1), now)
+                    .unwrap();
+            }
+            let serving = room.serve().await;
+            model.wait_until_entered().await;
+            let row = &wakes::stored_wakes(&room.store)[0];
+            assert!(row.get("pending").is_none());
+            assert!(row["kind"].get("news").is_none());
+            assert_eq!(row["kind"]["heard"], json!([{"id":1,"attempt":1}]));
+            let mut line = wakes::slack_message("check lint too");
+            line.message_id = MessageId::Native("a-line".into());
+            serving.send(line).await;
+            room.until(|| {
+                running(room.directory.path()).iter().any(|file| {
+                    if history {
+                        file.contains("check lint too")
+                    } else {
+                        file.lines().any(|line| line == "\"asked\"")
+                    }
+                })
+            })
+            .await;
+            let (directory, mut posted) = Working {
+                room,
+                serving,
+                model,
+            }
+            .end(how)
+            .await;
+            let models = ModelScript::new([answer("checked")]);
+            let mut next = open(directory, Arc::new(Arc::clone(&models)));
+            if !history {
+                next.document["routes"][0]["memory"] = json!({"mode":"oneShot"});
+            }
+            let serving = next.serve().await;
+            let line = if history {
+                PickUp::WhenTold
+            } else {
+                PickUp::NothingKept
+            }
+            .line();
+            if let End::Kill = how {
+                next.until(|| !next.chat.posted().is_empty()).await;
+            }
+            posted.extend(next.chat.posted());
+            assert_eq!(posted, [line]);
+            assert_eq!(models.requests(), 0);
+            if history {
+                serving.send(wakes::slack_message("go on")).await;
+                next.until(|| {
+                    next.chat
+                        .posted()
+                        .last()
+                        .is_some_and(|text| text == "checked")
+                })
+                .await;
+                in_order(
+                    &text(&models.prompt(0)),
+                    &[
+                        "#1 finished",
+                        "filed-ticket-12",
+                        "check lint too",
+                        NOTE,
+                        "go on",
+                    ],
+                );
+            }
+            serving.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closing_owes_only_the_note_and_failure_after_a_refused_answer_or_progress_post() {
+    use dekopon_model::error::{InferenceError, ProviderFailure};
+    for failed in [false, true] {
+        let result = if failed {
+            Err(InferenceError::Provider(ProviderFailure::new(503, "down")))
+        } else {
+            Ok(answer("unique closing answer"))
+        };
+        let models = ModelScript::results([result]);
+        let mut room = open(temporary(), Arc::new(Arc::clone(&models)));
+        watching(&room);
+        close_watch(&room);
+        room.chat.refusals.store(usize::MAX, Ordering::SeqCst);
+        let serving = room.serve().await;
+        room.offered(5).await;
+        assert_eq!(models.requests(), 1);
+        let row = &wakes::stored_wakes(&room.store)[0];
+        let pending = &row["pending"];
+        assert_eq!(pending["text"], "");
+        assert_eq!(pending["notice"], "say how it went");
+        let post = pending["owed"]["post"].as_str().unwrap();
+        if failed {
+            assert!(
+                post.starts_with("Reminder: say how it went\n\nStopped:"),
+                "{post}"
+            );
+        } else {
+            assert_eq!(
+                post,
+                "Reminder: say how it went\n\nI couldn't deliver my answer."
+            );
+        }
+        for forgotten in ["ci.yml", "It was merged", "unique closing answer"] {
+            assert!(!row.to_string().contains(forgotten));
+        }
+        assert!(row["kind"].get("news").is_none());
+        serving.stop().await;
+        let models = ModelScript::new([answer("unexpected")]);
+        let mut room = open(room.into_directory(), Arc::new(Arc::clone(&models)));
+        room.chat.refusals.store(usize::MAX, Ordering::SeqCst);
+        let serving = room.serve().await;
+        room.until(|| room.chat.refusals.load(Ordering::SeqCst) < usize::MAX - 2)
+            .await;
+        room.chat.refusals.store(0, Ordering::SeqCst);
+        room.posted_once_and_settled(&[post]).await;
+        assert_eq!(models.requests(), 0);
+        assert!(wakes::stored_wakes(&room.store).is_empty());
+        serving.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn an_old_partly_told_batch_replays_its_offer_or_post_before_the_next_run() {
+    for (owed, told) in [(false, 1), (true, 1), (false, 32)] {
+        let models = ModelScript::new([answer("first"), answer("next")]);
+        let room = open(temporary(), Arc::new(Arc::clone(&models)));
+        watching(&room);
+        let mut row = wakes::stored_wakes(&room.store).remove(0);
+        let commit = "a".repeat(40);
+        let run = |id| format!("ci.yml #{id} finished: failure on commit {commit} (run id {id})");
+        let line = (1..=told).map(run).collect::<Vec<_>>().join("\n- ");
+        let notice = format!("say how it went\n\nacme/widget#17:\n- {line}");
+        let next = told + 1;
+        row["kind"] = json!({
+            "type":"subscription", "target":{"repository":"acme/widget","number":17},
+            "heard":(1..=next).map(|id| json!({"id":id,"attempt":1})).collect::<Vec<_>>(),
+            "news":(1..=next).map(|id| subscriptions::finished(id,1).news).collect::<Vec<_>>(),
+            "told":told
+        });
+        row["pending"]["text"] = json!(format!(
+            "[gateway: there is news of acme/widget#17, which you follow. Your note from then:]\nsay how it went\n[gateway: what GitHub reported:]\n- {line}\n[gateway: Other runs on this commit may still be going: `gh pr checks 17 -R acme/widget` shows them all. You still follow it as subscription 1 and will wake for the next one, so if the note needs them all, call decline_chat_reply until the last.]"
+        ));
+        row["pending"]["notice"] = json!(notice);
+        if owed {
+            row["pending"]["owed"] =
+                json!({"post":format!("Reminder: {notice}\n\nI couldn't deliver my answer.")});
+        }
+        room.durable
+            .commit(vec![(
+                anchor().key(),
+                Change::PutWake(serde_json::from_value(row).unwrap()),
+            )])
+            .unwrap();
+        let mut room = open(room.into_directory(), Arc::new(Arc::clone(&models)));
+        let serving = room.serve().await;
+        if owed {
+            room.posted_once_and_settled(&[
+                "Reminder: say how it went\n\nI couldn't deliver my answer.",
+                "first",
+            ])
+            .await;
+        } else {
+            room.posted_once_and_settled(&["first", "next"]).await;
+            let prompt = models.prompt(0);
+            let first = &prompt.last().unwrap().1;
+            assert!(first.contains(&run(told)));
+            assert!(!first.contains(&run(next)));
+            if told == 32 {
+                assert!(first.contains("1 earlier runs also finished"));
+                assert!(!first.contains(&run(1)));
+                assert_eq!(first.matches(" finished:").count(), 31);
+            }
+        }
+        let last = usize::from(!owed);
+        assert_eq!(models.requests(), last + 1);
+        let prompt = models.prompt(last);
+        let second = &prompt.last().unwrap().1;
+        assert!(second.contains(&run(next)));
+        assert_eq!(second.matches(" finished:").count(), 1);
+        assert!(
+            wakes::stored_wakes(&room.store)[0]["kind"]
+                .get("news")
+                .is_none()
+        );
+        serving.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_keeps_news_while_the_broker_is_down_and_discards_denied_news() {
+    let directory = temporary();
+    let broker = socket(directory.path());
+    let models = ModelScript::new([answer("checked")]);
+    let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+    watching(&room);
+    let serving = room.serve().await;
+    room.offered(3).await;
+    assert!(room.chat.posted().is_empty());
+    assert_eq!(
+        wakes::stored_wakes(&room.store)[0]["kind"]["news"][0]["run"]["id"],
+        1
+    );
+    let denied = ResponseEnvelope::invocation(
+        record_result(InvocationOutcome::Denied, Some("not granted")),
+        vec![],
+        vec![],
+        vec![],
+    );
+    broker_back(
+        room.directory.path(),
+        vec![("gateway-actions.deliver-wake", denied)],
+    );
+    room.until(|| {
+        wakes::stored_wakes(&room.store)[0]["kind"]
+            .get("news")
+            .is_none()
+    })
+    .await;
+    assert_eq!(models.requests(), 0);
+    room.store
+        .hear(&subscriptions::finished(2, 1), SystemTime::now())
+        .unwrap();
+    serving.notice_new_wakes().await;
+    room.posted_once_and_settled(&["checked"]).await;
+    assert_eq!(models.requests(), 1);
+    let prompt = text(&models.prompt(0));
+    assert!(prompt.contains("#2 finished"));
+    assert!(!prompt.contains("#1 finished"));
+    serving.stop().await;
 }
 
 #[tokio::test]

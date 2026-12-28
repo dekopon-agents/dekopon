@@ -33,17 +33,25 @@ struct Place {
 }
 
 #[derive(Clone)]
-pub(crate) struct WakeTurn(Arc<Mutex<Place>>);
+pub(crate) struct WakeTurn(Arc<Turn>);
+
+struct Turn {
+    place: Mutex<Place>,
+    admission: std::sync::OnceLock<Result<(), StoreFailed>>,
+}
 
 impl Default for WakeTurn {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(
-            "wake.turn",
-            Place {
-                state: TurnState::Waiting,
-                retold: None,
-            },
-        )))
+        Self(Arc::new(Turn {
+            place: Mutex::new(
+                "wake.turn",
+                Place {
+                    state: TurnState::Waiting,
+                    retold: None,
+                },
+            ),
+            admission: Default::default(),
+        }))
     }
 }
 
@@ -65,13 +73,24 @@ impl PartialEq for WakeTurn {
 impl Eq for WakeTurn {}
 
 impl WakeTurn {
+    pub(super) fn admit(
+        &self,
+        save: impl FnOnce() -> Result<(), StoreFailed>,
+    ) -> Result<(), StoreFailed> {
+        *self.0.admission.get_or_init(save)
+    }
+
+    pub(crate) fn admitted(&self) -> bool {
+        self.0.admission.get() == Some(&Ok(()))
+    }
+
     pub(super) fn state(&self) -> TurnState {
-        self.0.lock().state
+        self.0.place.lock().state
     }
 
     // A start and a cancel can race; the first one stands and the other reads it.
     fn leave_the_line(&self, by: TurnState) -> TurnState {
-        let mut place = self.0.lock();
+        let mut place = self.0.place.lock();
         match place.state {
             TurnState::Waiting => place.state = by,
             TurnState::Started | TurnState::Cancelled => {}
@@ -80,7 +99,7 @@ impl WakeTurn {
     }
 
     pub(super) fn retell(&self, words: &Words) -> bool {
-        let mut place = self.0.lock();
+        let mut place = self.0.place.lock();
         match place.state {
             TurnState::Waiting => {
                 place.retold = Some(words.clone());
@@ -92,7 +111,9 @@ impl WakeTurn {
 
     // Taken with the start, so news either reaches this turn's text or stays for the next one.
     pub(crate) fn start_retold(&self) -> Option<Words> {
-        self.starts().then(|| self.0.lock().retold.take()).flatten()
+        self.starts()
+            .then(|| self.0.place.lock().retold.take())
+            .flatten()
     }
 
     pub(super) fn cancel(&self) -> TurnState {

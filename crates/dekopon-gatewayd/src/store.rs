@@ -337,7 +337,11 @@ impl DurableStore {
             let mut snapshot = stored.map_err(|()| StoreError::Corrupt {
                 conversation: key.clone(),
             })?;
-            if snapshot.expire(now_ms, retention_ms) {
+            let mut changed = snapshot.expire(now_ms, retention_ms);
+            for wake in &mut snapshot.wakes {
+                changed |= wake.bound_news();
+            }
+            if changed {
                 write_record(&transaction, &key, &snapshot, now_ms)?;
             }
             for wake in snapshot.wakes {

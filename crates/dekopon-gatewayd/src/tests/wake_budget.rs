@@ -104,11 +104,10 @@ async fn what_comes_due_over_budget_says_so_once_and_runs_late_once_the_budget_h
     let one_time: Schedules = |store, anchor| {
         once(store, anchor, "call mom", Room::past());
     };
-    let cases: [(Schedules, usize, &str); 4] = [
+    let cases: [(Schedules, usize, &str); 3] = [
         (one_time, 0, "wake 1 fired"),
         (watched, 0, "wake 1 fired"),
         (checked_daily, 1, "wake 1 fired"),
-        (followed, 1, "there is news of"),
     ];
     for (schedule, kept, opening) in cases {
         for anchor in [anchor(), channel_anchor()] {
@@ -416,9 +415,11 @@ async fn a_remembered_chat_holds_the_reminder_once_when_its_late_turn_runs() {
     serving.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reminder_waits_out_a_real_budget_that_refills() {
-    let (mut room, models) = room_with([Ok(answer("done"))]);
+fn empty_budget(room: &mut Room) -> impl FnOnce() + use<> {
+    use std::sync::atomic::AtomicI64;
+    let start = UnixMillis::now();
+    let now = Arc::new(AtomicI64::new(start.0));
+    let clock = Arc::clone(&now);
     let refill = 200_000_000;
     let budget = Budget::new(
         "reviewer".parse().unwrap(),
@@ -429,19 +430,226 @@ async fn a_reminder_waits_out_a_real_budget_that_refills() {
             per: Duration::from_secs(3_600),
             initial: Tokens(0),
         }],
+        start,
+    );
+    Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(Metering::new(
+        vec![budget],
+        Arc::new(move || UnixMillis(clock.load(Ordering::Relaxed))),
+    ));
+    move || now.store(start.0 + 3_600_000, Ordering::Relaxed)
+}
+
+fn due_watch(room: &Room) -> Offered {
+    let mut due = room.store.take_due(SystemTime::now() + DAY / 2).unwrap();
+    assert_eq!(due.fired.len(), 1);
+    let watch = due.fired.remove(0);
+    (watch.fired.into_inbound(), Some(watch.ticket))
+}
+
+#[tokio::test]
+async fn a_post_queued_before_watch_budget_refusal_gets_its_own_turn_even_after_the_wait_line() {
+    for waited in [false, true] {
+        let (mut room, models) = room_with([Ok(answer("checked"))]);
+        let refill = empty_budget(&mut room);
+        followed(&room.store, anchor());
+        let mut route = journal_route();
+        route.steering = crate::config::Steering::Boundary;
+        if waited {
+            run_on(&room, vec![due_watch(&room)], route.clone()).await;
+            assert_eq!(room.chat.posted().len(), 1);
+        }
+        let post = "check lint too";
+        run_on(
+            &room,
+            vec![due_watch(&room), (wakes::slack_message(post), None)],
+            route.clone(),
+        )
+        .await;
+        assert_eq!(models.requests(), 0);
+        let said = room.chat.posted();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].starts_with("Reminder: call mom"), "{said:?}");
+        assert!(said[1].contains("Try again in"), "{said:?}");
+        refill();
+        run_on(&room, vec![due_watch(&room)], route).await;
+        assert_eq!(models.requests(), 1);
+        let prompt = models.prompt(0);
+        assert!(prompt.last().unwrap().1.contains("#1 finished"));
+        assert_eq!(
+            prompt
+                .iter()
+                .map(|(_, line)| line.matches(post).count())
+                .sum::<usize>(),
+            1,
+            "{prompt:?}"
+        );
+    }
+}
+
+enum OpeningFailure {
+    Timeout,
+    Task,
+}
+
+impl ModelFactory for OpeningFailure {
+    fn build_bound(
+        &self,
+        _: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SharedModel, SessionError> {
+        match self {
+            Self::Timeout => {
+                drop(
+                    runtime
+                        .block_on(cancel.wait_for(|stopped| *stopped))
+                        .unwrap(),
+                );
+                Err(SessionError::Model(InferenceError::Cancelled))
+            }
+            Self::Task => panic!("opening task failed"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_watch_survives_an_opening_timeout_or_task_failure_even_if_the_chat_refuses_the_notice() {
+    for (failure, refuse) in [
+        (OpeningFailure::Timeout, false),
+        (OpeningFailure::Timeout, true),
+        (OpeningFailure::Task, false),
+    ] {
+        let directory = temporary();
+        let broker = broker_back(directory.path(), Vec::new());
+        let timeout = matches!(failure, OpeningFailure::Timeout);
+        let room = Room::new(directory, broker, Arc::new(failure), (4, 16));
+        followed(&room.store, anchor());
+        room.chat
+            .refusals
+            .store(usize::from(refuse), Ordering::SeqCst);
+        let mut route = journal_route();
+        route.max_duration = Some(Duration::from_millis(100));
+        run_on(&room, vec![due_watch(&room)], route).await;
+        assert_eq!(room.chat.refusals.load(Ordering::SeqCst), 0);
+        if timeout && !refuse {
+            assert_eq!(
+                room.chat.posted(),
+                [crate::wake::reminder_text(
+                    "call mom",
+                    crate::session::WALL_CLOCK_REPLY
+                )]
+            );
+        }
+        let row = &wakes::stored_wakes(&room.store)[0];
+        assert_eq!(row["kind"]["news"][0]["run"]["id"], 1, "{row}");
+        let (retry, ticket) = due_watch(&room);
+        assert!(retry.message_id.subscription_turn().is_some(), "{row}");
+        assert!(retry.text.contains("#1 finished"));
+        drop(ticket);
+    }
+}
+
+#[tokio::test]
+async fn an_unsaved_watch_admission_never_sends_or_charges_the_request() {
+    use dekopon_model_token_governor::{Ledger, RowId};
+    let (mut room, models) = room_with([]);
+    followed(&room.store, anchor());
+    let watch = due_watch(&room);
+    let budget = Budget::new(
+        "reviewer".parse().unwrap(),
+        None,
+        &[MeterSpec::Rolling {
+            limit: Tokens(200_000_000),
+            period: DAY,
+        }],
         UnixMillis::now(),
     );
-    Arc::get_mut(&mut room.runner).unwrap().metering =
+    let charges = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&charges);
+    let durable = Arc::clone(&room.durable);
+    let metering = Metering::new(vec![budget], Metering::system_clock()).with_ledger(Ledger {
+        admitted: Box::new(move |_| {
+            durable.deny_writes_for_test(true);
+            Ok(RowId(1))
+        }),
+        settled: Box::new(move |_, _, tokens| recorded.lock().push(tokens)),
+    });
+    Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
+    run_together(&room, vec![watch]).await;
+    assert_eq!(models.requests(), 0);
+    assert_eq!(*charges.lock(), [Tokens(0)]);
+    let row = &wakes::stored_wakes(&room.store)[0];
+    assert_eq!(row["kind"]["news"][0]["run"]["id"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reminders_and_watch_news_wait_out_a_real_budget_that_refills() {
+    for (watch, target) in [
+        (false, anchor()),
+        (true, anchor()),
+        (true, channel_anchor()),
+    ] {
+        let (mut room, models) = room_with([Ok(answer("done"))]);
+        let refill = empty_budget(&mut room);
+        if watch {
+            followed(&room.store, target);
+        } else {
+            once(&room.store, target, "call mom", Room::past());
+        }
+        let serving = room.serve().await;
+        room.until(|| !room.chat.posted().is_empty()).await;
+        if watch {
+            assert_eq!(models.requests(), 0);
+            assert_eq!(
+                wakes::stored_wakes(&room.store)[0]["kind"]["news"][0]["run"]["id"],
+                1
+            );
+        }
+        refill();
+        room.until(|| models.requests() == 1).await;
+        room.posted_once_and_settled(&[&room.chat.posted()[0], "done"])
+            .await;
+        let line = room.chat.posted().remove(0);
+        assert!(line.starts_with("Reminder: call mom\n\nI'm at "), "{line}");
+        assert!(line.contains("It has room again in "), "{line}");
+        assert!(request(&models, 0).contains(LATE));
+        if watch {
+            assert!(request(&models, 0).contains("#1 finished"));
+            let row = &wakes::stored_wakes(&room.store)[0];
+            assert!(row.get("pending").is_none());
+            assert!(row["kind"].get("news").is_none());
+        }
+        serving.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn news_too_large_for_the_whole_budget_waits_with_one_notice() {
+    let (mut limited, models) = room_with([Ok(answer("done"))]);
+    let budget = Budget::new(
+        "reviewer".parse().unwrap(),
+        None,
+        &[MeterSpec::Rolling {
+            limit: Tokens(1),
+            period: DAY,
+        }],
+        UnixMillis::now(),
+    );
+    Arc::get_mut(&mut limited.runner).unwrap().metering =
         Arc::new(Metering::new(vec![budget], Metering::system_clock()));
-    once(&room.store, anchor(), "call mom", Room::past());
-    let serving = room.serve().await;
-    room.until(|| models.requests() == 1).await;
-    room.posted_once_and_settled(&[&room.chat.posted()[0], "done"])
-        .await;
-    let line = room.chat.posted().remove(0);
-    assert!(line.starts_with("Reminder: call mom\n\nI'm at "), "{line}");
-    assert!(line.contains("It has room again in "), "{line}");
-    assert!(request(&models, 0).contains(LATE));
+    followed(&limited.store, anchor());
+    let serving = limited.serve().await;
+    limited.offered(4).await;
+    assert_eq!(models.requests(), 0);
+    assert_eq!(limited.chat.posted().len(), 1);
+    serving.stop().await;
+
+    let directory = limited.into_directory();
+    let mut next = room(socket(directory.path()), directory, &models);
+    let serving = next.serve().await;
+    next.posted_once_and_settled(&["done"]).await;
+    assert_eq!(models.requests(), 1);
+    assert!(request(&models, 0).contains("#1 finished"));
     serving.stop().await;
 }
 
@@ -657,33 +865,52 @@ async fn a_wait_shorter_than_the_delay_after_a_failed_offer_ends_when_the_budget
 
 #[tokio::test]
 async fn a_route_timeout_covers_the_job_that_joined_the_request() {
-    let (mut room, models) =
-        room_with([Err(InferenceError::DeadlineExceeded), Ok(answer("checked"))]);
-    let model = InterruptibleModel::new([]);
-    let previous = std::mem::replace(
-        &mut Arc::get_mut(&mut room.runner).unwrap().models,
-        Arc::new(ModelCache::new(Arc::new(Arc::clone(&model)))),
-    );
-    let mut offered = end_jobs(&room, &["make build"]).await;
-    offered.insert(0, (wakes::slack_message("hello"), None));
-    let mut route = journal_route();
-    route.max_duration = Some(Duration::from_secs(2));
-    tokio::join!(run_on(&room, offered, route), async {
-        model.wait_until_entered().await;
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(3)).await;
-        tokio::time::resume();
-    });
-    assert!(model.prompt(0).last().unwrap().1.contains("make build"));
-    assert_eq!(room.chat.posted(), [crate::session::WALL_CLOCK_REPLY]);
-    Arc::get_mut(&mut room.runner).unwrap().models = previous;
-    for _ in 0..2 {
-        tokio::time::sleep(SOON * 2).await;
-        run_together(&room, due_jobs(&room.store)).await;
+    for watch in [false, true] {
+        let (mut room, models) =
+            room_with([Err(InferenceError::DeadlineExceeded), Ok(answer("checked"))]);
+        let model = InterruptibleModel::new([]);
+        let previous = std::mem::replace(
+            &mut Arc::get_mut(&mut room.runner).unwrap().models,
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&model)))),
+        );
+        let mut offered = end_jobs(&room, &["make build"]).await;
+        if watch {
+            followed(&room.store, anchor());
+            let (_, ticket) = offered.remove(0);
+            room.store.pair_cut_wake(WakeId(1), ticket).unwrap();
+            offered.push(due_watch(&room));
+        } else {
+            offered.insert(0, (wakes::slack_message("hello"), None));
+        }
+        let mut route = journal_route();
+        route.max_duration = Some(Duration::from_secs(2));
+        tokio::join!(run_on(&room, offered, route), async {
+            model.wait_until_entered().await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(3)).await;
+            tokio::time::resume();
+        });
+        if watch {
+            assert!(model.prompt(0).last().unwrap().1.contains("#1 finished"));
+            assert!(
+                wakes::stored_wakes(&room.store)[0]["kind"]
+                    .get("news")
+                    .is_none()
+            );
+        }
+        assert!(model.prompt(0).last().unwrap().1.contains("make build"));
+        let timeout = if watch {
+            crate::wake::reminder_text("call mom", crate::session::WALL_CLOCK_REPLY)
+        } else {
+            crate::session::WALL_CLOCK_REPLY.to_owned()
+        };
+        assert_eq!(room.chat.posted(), [timeout.as_str()]);
+        Arc::get_mut(&mut room.runner).unwrap().models = previous;
+        for _ in 0..2 {
+            tokio::time::sleep(SOON * 2).await;
+            run_together(&room, due_jobs(&room.store)).await;
+        }
+        assert_eq!(models.requests(), 2);
+        assert_eq!(room.chat.posted(), [timeout.as_str(), "checked"]);
     }
-    assert_eq!(models.requests(), 2);
-    assert_eq!(
-        room.chat.posted(),
-        [crate::session::WALL_CLOCK_REPLY, "checked"]
-    );
 }
