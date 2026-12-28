@@ -1722,9 +1722,6 @@ impl ChatDriver for DiscordDriver {
         reply: OutboundReply,
         receipt: &mut Receipt,
     ) -> Result<(), TransportError> {
-        super::hydration::validate_file_types(&reply.images)?;
-        let posts = answer_posts(&reply);
-        let mut images = super::hydration::ImageQueue::new(reply.images);
         let ReplyTarget::Discord {
             channel_id,
             reply_to,
@@ -1735,14 +1732,56 @@ impl ChatDriver for DiscordDriver {
         if !is_snowflake(channel_id) || reply_to.as_deref().is_some_and(|id| !is_snowflake(id)) {
             return Err(TransportError::Misaddressed);
         }
-        for (index, Post { mut body, confirms }) in posts.into_iter().enumerate() {
-            if index == 0
-                && let Some(message_id) = reply_to
-            {
+        let mut reply = reply;
+        let reference = |body: &mut Value| {
+            if let Some(message_id) = reply_to {
                 body["message_reference"] = json!({
                     "message_id": message_id,
                     "fail_if_not_exists": false,
                 });
+            }
+        };
+        if receipt.is_answer() && !reply.images.is_empty() {
+            let mut posts = answer_posts(&reply);
+            for (index, image) in std::mem::take(&mut reply.images).into_iter().enumerate() {
+                receipt.check_stop()?;
+                if let Err(error) = super::hydration::validate_file_type(image.media_type()) {
+                    receipt.refused(index, error)?;
+                    continue;
+                }
+                let images = super::hydration::ImageQueue::single(index, image);
+                let (mut body, caption) = match posts.as_mut_slice() {
+                    [post] if index == 0 => (std::mem::take(&mut post.body), Some(post.confirms)),
+                    _ => (text_body(""), None),
+                };
+                if !receipt.has_confirmed() {
+                    reference(&mut body);
+                }
+                let mut sending = receipt.sending(Part::File { index, caption });
+                let result = self
+                    .create_message_with_images(channel_id, &body, images, &mut sending)
+                    .await;
+                if let Err(error) = sending.finish(result)
+                    && receipt.file_failed(index, error)?.is_break()
+                {
+                    break;
+                }
+            }
+            if receipt.rest() == super::receipt::Attempt::Confirmed {
+                reply.footer = None;
+                reply.steps = None;
+            }
+            receipt.remaining_text(&mut reply.text)?;
+            if reply.text.is_empty() {
+                return Ok(());
+            }
+        }
+        super::hydration::validate_file_types(&reply.images)?;
+        let posts = answer_posts(&reply);
+        let mut images = super::hydration::ImageQueue::new(reply.images);
+        for (index, Post { mut body, confirms }) in posts.into_iter().enumerate() {
+            if index == 0 && !receipt.has_confirmed() {
+                reference(&mut body);
             }
             let mut sending = receipt.sending(if images.is_empty() {
                 Part::Words(confirms)
