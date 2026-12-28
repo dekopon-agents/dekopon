@@ -42,6 +42,7 @@ impl<'a> Ending<'a> {
             }),
             Err(ChildRefusal::Failed(reason)) => Self::Failed(reason),
             Err(ChildRefusal::Unavailable) => Self::Refused("unavailable"),
+            Err(ChildRefusal::RunningForOther(_)) => Self::Refused("running-for-other"),
             Err(ChildRefusal::Finishing) => Self::Refused("finishing"),
             Err(ChildRefusal::AccessChanged) => Self::Refused("access-changed"),
             Err(ChildRefusal::UnknownModel) => Self::Refused("unknown-model"),

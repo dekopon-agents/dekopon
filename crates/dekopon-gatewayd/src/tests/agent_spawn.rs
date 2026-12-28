@@ -4045,7 +4045,7 @@ async fn forgetting_across_pooled_threads_drops_a_thread_owned_subagent() {
         .then(|_| answer("Checked."));
     reviewer
         .then(|_| answer("Draft checked."))
-        .then(|_| answer("unexpected"));
+        .then(|_| answer("Continued."));
     let post = |id, root, text| {
         let mut msg = super::slack_room_journal::room_message("u9xyz", id, root, text);
         msg.transport.clone_from(&bound.transport);
@@ -4097,14 +4097,18 @@ async fn forgetting_across_pooled_threads_drops_a_thread_owned_subagent() {
         "{}",
         writer.last(5)
     );
-    for index in [3, 7, 8] {
-        assert!(
-            writer.last(index).contains("of yours in this chat"),
-            "{}",
-            writer.last(index)
-        );
-    }
-    assert_eq!(reviewer.asked(), 1);
+    assert!(writer.last(3).starts_with("Continued."));
+    assert!(
+        writer
+            .last(7)
+            .starts_with(&format!("no subagent {id} of yours in this chat"))
+    );
+    assert!(
+        writer
+            .last(8)
+            .starts_with(&format!("no log for {id} under your current access"))
+    );
+    assert_eq!(reviewer.asked(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

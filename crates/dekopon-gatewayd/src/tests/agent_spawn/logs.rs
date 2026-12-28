@@ -176,48 +176,77 @@ async fn logs_have_their_own_grant_and_a_full_page_reaches_the_pipe() {
     }
 }
 
+fn both_speakers() -> String {
+    asking_policy().replace(r#"principal == Dekopon::Principal::"alice""#, "principal")
+}
+
+fn post(bound: &crate::routes::BoundRoute, user: &str, number: usize) -> InboundMessage {
+    let mut inbound = super::super::slack_room_journal::room_message(
+        user,
+        &format!("1700000000.{number:06}"),
+        "1700000000.000001",
+        "Review",
+    );
+    inbound.assets.clear();
+    inbound.transport.clone_from(&bound.transport);
+    inbound
+}
+
+async fn shared_room(
+    root: &Path,
+    writer: &Arc<Steps>,
+    reviewer: &Arc<Steps>,
+    policy: &str,
+    continuity: &str,
+) -> (AskingRoom, crate::routes::BoundRoute) {
+    let mounted = Mounted::configured(root, policy, |config| {
+        config["chatMemory"] = json!({"continuityPolicy": continuity});
+        config["principals"]["carol"] = json!({"subjects": ["drn:slack:user:t0123abc:u7xyz"]});
+    })
+    .await;
+    let models = Arc::new(Models {
+        writer: Arc::new(Arc::clone(writer)),
+        reviewer: Arc::new(Arc::clone(reviewer)),
+    });
+    let runner = journaled_runner(mounted.broker.clone(), models, &root.join("journal"));
+    let calls = Arc::new(LiveCalls::new(
+        crate::children::Histories::restore(durable_store(root), SystemTime::now()).unwrap(),
+    ));
+    let routes = routes().await;
+    let mut bound = route(&routes, "writer");
+    bound.memory = MemoryPolicy::Persistent(window());
+    bound.memory_knobs = Some(knobs(window()));
+    bound.limits.max_steps = 16;
+    bound.limits.max_capability_calls = 16;
+    (
+        AskingRoom::serve(mounted, runner, routes, calls, post(&bound, "u9xyz", 1)),
+        bound,
+    )
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn another_speaker_in_the_same_thread_cannot_list_or_read_my_subagent() {
+async fn another_speaker_in_the_same_thread_can_list_but_cannot_read_my_subagent() {
     let directory = temporary();
     let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
-    let policy =
-        asking_policy().replace(r#"principal == Dekopon::Principal::"alice""#, "principal");
-    let root = "1700000000.000001";
-    let post = |user, id| {
-        let mut inbound = super::super::slack_room_journal::room_message(user, id, root, "Review");
-        inbound.assets.clear();
-        inbound
-    };
-    let room = AskingRoom::open_on(
+    let (room, bound) = shared_room(
         directory.path(),
         &writer,
         &reviewer,
-        post("u9xyz", root),
-        routes().await,
-        &policy,
+        &both_speakers(),
+        "paranoid",
     )
     .await;
-    let mut bound = route(&room.routes, "writer");
-    bound.memory = MemoryPolicy::Persistent(window());
-    bound.memory_knobs = Some(knobs(window()));
-    bound.limits.max_steps = 8;
-    bound.limits.max_capability_calls = 8;
     reviewer
         .then(|_| script_call("echo detail"))
         .then(|_| answer("Reviewed."));
     writer
         .then(|_| script_call("dekopon agent spawn --model local-qwen review"))
         .then(|_| answer("Done."));
-    let mut first = room.inbound.clone();
-    first.transport = bound.transport.to_string();
-    room.turn(&bound, first).await;
+    room.turn(&bound, room.inbound.clone()).await;
     let run = writer.last(1);
     let id = run_id(&run);
     let command = format!("dekopon agent logs {id}");
-    for (who, number) in [
-        ("u8xyz", "1700000000.000002"),
-        ("u9xyz", "1700000000.000003"),
-    ] {
+    for (who, number) in [("u8xyz", 2), ("u9xyz", 3)] {
         writer
             .then(|_| script_call("dekopon agent list"))
             .then({
@@ -225,18 +254,18 @@ async fn another_speaker_in_the_same_thread_cannot_list_or_read_my_subagent() {
                 move |_| script_call(&command)
             })
             .then(|_| answer("Done."));
-        let mut inbound = post(who, number);
-        inbound.transport = bound.transport.to_string();
-        room.turn(&bound, inbound).await;
+        room.turn(&bound, post(&bound, who, number)).await;
     }
     room.runner.thread_owner.drain().await;
-    assert_eq!(
-        writer.last(3),
-        "No subagents of yours in this chat.\n[exit code: 0]"
+    let listing = writer.last(3);
+    assert!(
+        listing.starts_with(&format!("{id}  completed"))
+            && listing.contains("local-qwen  review  (started by somebody else)"),
+        "{listing}"
     );
     let refusal = writer.last(4);
     assert!(
-        refusal.contains(&format!("no subagent {id} of yours in this chat"))
+        refusal.contains(&format!("no log for {id} under your current access"))
             && !refusal.contains("detail"),
         "{refusal}"
     );
@@ -253,6 +282,366 @@ async fn another_speaker_in_the_same_thread_cannot_list_or_read_my_subagent() {
             ("POST", LOGS_PATH),
             ("POST", LOGS_PATH),
             ("POST", LOGS_PATH),
+        ])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_lists_expose_a_running_helper_but_only_its_owner_can_direct_it() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let (room, bound) = shared_room(
+        directory.path(),
+        &writer,
+        &reviewer,
+        &both_speakers(),
+        "relaxed",
+    )
+    .await;
+    writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen review"))
+        .then(|_| answer("Done."));
+    reviewer
+        .then(|_| answer("First report."))
+        .then(|_| script_call("echo second-detail"))
+        .then({
+            let writer = Arc::clone(&writer);
+            move |_| {
+                wait_for("the owner's message", || writer.asked() >= 10);
+                script_call("echo working")
+            }
+        })
+        .then(|_| answer("Checked."));
+    room.turn(&bound, room.inbound.clone()).await;
+    let run = writer.last(1);
+    let id = run_id(&run);
+    writer
+        .then({
+            let command = format!("{{ echo private-script; dekopon agent message {id} continue; }} &");
+            move |_| script_call(&command)
+        })
+        .then(|_| answer("Started."))
+        .then(|_| script_call("jobs; dekopon agent list"))
+        .then({
+            let command = format!("dekopon agent message {id} rejected; dekopon agent message {id} rejected --steer; kill {id}");
+            move |_| script_call(&command)
+        })
+        .then({
+            let command = format!("jobs --result 1; wait 1; dekopon agent logs {id}");
+            move |_| script_call(&command)
+        })
+        .then(|_| answer("Waiting."))
+        .then({
+            let command = format!("dekopon agent logs {id}; dekopon agent message {id} accepted");
+            move |_| script_call(&command)
+        })
+        .then(|_| answer("Sent."));
+    room.turn(&bound, post(&bound, "u8xyz", 2)).await;
+    wait_for("the running helper's second step", || reviewer.asked() == 3);
+    room.turn(&bound, post(&bound, "u9xyz", 3)).await;
+    room.turn(&bound, post(&bound, "u8xyz", 4)).await;
+    room.runner.thread_owner.drain().await;
+    let listing = writer.last(5);
+    assert_eq!(
+        listing.matches(&format!("{id}  running")).count(),
+        2,
+        "{listing}"
+    );
+    assert_eq!(
+        listing
+            .matches("local-qwen  review  (started by somebody else)")
+            .count(),
+        2
+    );
+    assert!(!listing.contains("private-script"));
+    let replies = writer.last(6);
+    let refusal = format!(
+        "{id} is running for somebody else in this chat. You can go on with it when it ends"
+    );
+    assert_eq!(replies.matches(&refusal).count(), 3, "{replies}");
+    let first = writer.last(7);
+    assert_eq!(first.matches("no job 1 of yours").count(), 2, "{first}");
+    assert!(
+        first.contains("First report.") && !first.contains("second-detail"),
+        "{first}"
+    );
+    let second = writer.last(9);
+    assert!(
+        second.contains("accepted the message")
+            && second.contains("second-detail")
+            && !second.contains("First report."),
+        "{second}"
+    );
+    let prompt = reviewer.prompt(3);
+    assert!(
+        prompt.iter().any(|(_, text)| text.ends_with("accepted")),
+        "{prompt:?}"
+    );
+    assert!(!prompt.iter().any(|(_, text)| text.contains("rejected")));
+    let send = format!("{MESSAGE_PATH}/{id}");
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", &send),
+            ("POST", LOGS_PATH),
+            ("POST", &send),
+            ("POST", &send),
+            ("POST", LOGS_PATH),
+            ("POST", LOGS_PATH),
+            ("POST", &send),
+        ])
+        .await;
+}
+
+async fn check_mixed_grants_after_restart(
+    root: &Path,
+    reviewer: &Arc<Steps>,
+    policy: &str,
+    id: &str,
+) {
+    let check = Arc::new(Steps::default());
+    let (room, bound) = shared_room(root, &check, reviewer, policy, "paranoid").await;
+    let path = format!("{MESSAGE_PATH}/{id}");
+    let resume = format!("dekopon agent message {id} blocked");
+    let logs = format!("dekopon agent logs {id}");
+    check
+        .then(|_| script_call("jobs; dekopon agent list"))
+        .then(move |_| script_call(&resume))
+        .then(|_| answer("Done."))
+        .then({
+            let logs = logs.clone();
+            move |_| script_call(&logs)
+        })
+        .then(|_| answer("Done."))
+        .then(move |_| script_call(&logs))
+        .then(|_| answer("Done."));
+    for (user, number) in [("u7xyz", 4), ("u9xyz", 5), ("u8xyz", 6)] {
+        room.turn(&bound, post(&bound, user, number)).await;
+    }
+    room.runner.thread_owner.drain().await;
+    let listing = check.last(1);
+    assert!(!listing.contains(id), "{listing}");
+    let result = check.last(2);
+    assert!(result.contains("access changed"), "{result}");
+    assert_eq!(reviewer.asked(), 4);
+    let first = check.last(4);
+    assert!(
+        first.contains("first-detail")
+            && first.contains("end of your runs")
+            && !first.contains("second-task")
+            && !first.contains("completed after"),
+        "{first}"
+    );
+    let second = check.last(6);
+    assert!(
+        second.contains("Second report.\ncompleted after") && !second.contains("first-detail"),
+        "{second}"
+    );
+    room.serving
+        .finish(&[
+            ("POST", LOGS_PATH),
+            ("POST", &path),
+            ("POST", LOGS_PATH),
+            ("POST", LOGS_PATH),
+        ])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restored_helpers_keep_exchanges_and_switch_grants_and_log_ownership() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let policy = format!(
+        r#"{}
+        @id("only-first") forbid(principal, action == Dekopon::Action::"{INSPECT}", resource)
+            unless {{ principal == Dekopon::Principal::"alice" }};
+        @id("only-second") forbid(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"{MODELS}", resource);"#,
+        both_speakers()
+    );
+    let open = |continuity| shared_room(directory.path(), &writer, &reviewer, &policy, continuity);
+    reviewer
+        .then(|_| script_call("echo first-detail"))
+        .then(|_| answer("First report."))
+        .then(|_| script_call("dekopon agent inspect; dekopon agent models"))
+        .then(|_| answer("Second report."))
+        .then(|_| answer("Third report."));
+    writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen review"))
+        .then(|_| answer("Started."));
+    {
+        let (room, bound) = open("relaxed").await;
+        room.turn(&bound, room.inbound.clone()).await;
+        room.runner.thread_owner.drain().await;
+        room.serving
+            .finish(&[("POST", "/v1/subagents/local-qwen")])
+            .await;
+    }
+    let run = writer.last(1);
+    let id = run_id(&run);
+    let path = format!("{MESSAGE_PATH}/{id}");
+    let resume = |text| {
+        let command = format!("dekopon agent message {id} {text}");
+        move |_: &[(String, String)]| script_call(&command)
+    };
+    let logs = |suffix| {
+        let command = format!("dekopon agent logs {id}{suffix}");
+        move |_: &[(String, String)]| script_call(&command)
+    };
+    for continuity in ["paranoid", "relaxed"] {
+        let (room, bound) = open(continuity).await;
+        writer
+            .then(|_| script_call("jobs; dekopon agent list"))
+            .then(resume("second-task"))
+            .then(|_| answer("Done."));
+        room.turn(
+            &bound,
+            post(&bound, "u8xyz", 2 + usize::from(continuity == "relaxed")),
+        )
+        .await;
+        room.runner.thread_owner.drain().await;
+        let listing = writer.last(writer.asked() - 2);
+        let result = writer.last(writer.asked() - 1);
+        let mut expected = vec![("POST", LOGS_PATH), ("POST", path.as_str())];
+        if continuity == "paranoid" {
+            assert!(!listing.contains(id), "{listing}");
+            assert!(result.contains("access changed"), "{result}");
+            assert_eq!(reviewer.asked(), 2);
+        } else {
+            assert_eq!(
+                listing.matches(&format!("{id}  completed")).count(),
+                2,
+                "{listing}"
+            );
+            assert_eq!(listing.matches("started by somebody else").count(), 2);
+            assert!(result.starts_with("Second report."), "{result}");
+            let prompt = reviewer.prompt(2);
+            assert_eq!(
+                prompt
+                    .iter()
+                    .filter(|(role, text)| role == "tool" && text.contains("first-detail"))
+                    .count(),
+                1,
+                "{prompt:?}"
+            );
+            assert_eq!(
+                prompt
+                    .iter()
+                    .filter(|(_, text)| text == "First report.")
+                    .count(),
+                1
+            );
+            assert!(reviewer.last(2).ends_with("second-task"));
+            let access = reviewer.last(3);
+            assert!(
+                access.contains(&format!("{INSPECT} isn't granted"))
+                    && access.contains("local-qwen  qwen3 [you]"),
+                "{access}"
+            );
+            expected.push(("GET", SUBAGENTS_PATH));
+        }
+        room.serving.finish(&expected).await;
+    }
+    check_mixed_grants_after_restart(directory.path(), &reviewer, &policy, id).await;
+    let (room, bound) = open("relaxed").await;
+    writer
+        .then(logs(""))
+        .then(resume("third-task"))
+        .then(logs(" --before 5"))
+        .then(|_| answer("Done."))
+        .then(logs(""))
+        .then(|_| answer("Done."));
+    room.turn(&bound, post(&bound, "u9xyz", 7)).await;
+    room.turn(&bound, post(&bound, "u8xyz", 8)).await;
+    room.runner.thread_owner.drain().await;
+    for index in [9, 11] {
+        let log = writer.last(index);
+        assert!(
+            log.contains("first-detail")
+                && !log.contains("second-task")
+                && !log.contains("Second report."),
+            "{log}"
+        );
+    }
+    let page = writer.last(11);
+    assert!(
+        page.contains("4  message: ")
+            && page.contains("third-task")
+            && !page.contains("Third report."),
+        "{page}"
+    );
+    let log = writer.last(13);
+    assert!(
+        log.starts_with("1  message: ")
+            && log.contains("Second report.")
+            && !log.contains("first-detail")
+            && !log.contains("third-task"),
+        "{log}"
+    );
+    room.serving
+        .finish(&[
+            ("POST", LOGS_PATH),
+            ("POST", &path),
+            ("POST", LOGS_PATH),
+            ("POST", LOGS_PATH),
+        ])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_different_thread_cannot_find_the_helper_and_its_own_thread_still_checks_the_model() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let policy = format!(
+        r#"{} @id("deny-model") forbid(principal == Dekopon::Principal::"bob",
+            action == Dekopon::Action::"{ACTION}", resource) when {{ context has request }};"#,
+        both_speakers()
+    );
+    let (room, bound) = shared_room(directory.path(), &writer, &reviewer, &policy, "relaxed").await;
+    reviewer.then(|_| answer("First report."));
+    writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen review"))
+        .then(|_| answer("Done."));
+    room.turn(&bound, room.inbound.clone()).await;
+    let run = writer.last(1);
+    let id = run_id(&run);
+    let mut other = post(&bound, "u8xyz", 2);
+    other.conversation.thread = Some("1700000000.000002".into());
+    other.reply = ReplyTarget::Slack {
+        channel: "GROOM".into(),
+        thread_ts: other.conversation.thread.clone(),
+    };
+    for inbound in [other, post(&bound, "u8xyz", 3)] {
+        let command = format!("dekopon agent message {id} continue");
+        writer
+            .then(|_| script_call("jobs; dekopon agent list"))
+            .then(move |_| script_call(&command))
+            .then(|_| answer("Done."));
+        room.turn(&bound, inbound).await;
+    }
+    room.runner.thread_owner.drain().await;
+    assert!(!writer.last(3).contains(id));
+    assert!(
+        writer
+            .last(4)
+            .contains(&format!("no subagent {id} of yours"))
+    );
+    assert!(writer.last(6).contains(id));
+    assert!(
+        writer
+            .last(7)
+            .contains("you can't start this subagent's model"),
+        "{}",
+        writer.last(7)
+    );
+    assert_eq!(reviewer.asked(), 1);
+    let path = format!("{MESSAGE_PATH}/{id}");
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", LOGS_PATH),
+            ("POST", &path),
+            ("POST", LOGS_PATH),
+            ("POST", &path),
         ])
         .await;
 }

@@ -235,11 +235,12 @@ Constrain each capability, bind it to the control signing key
 [mail](../examples/providers/gateway-control/mail-bindings.yaml)) and adapt the permits
 ([message](../examples/providers/gateway-control/message.cedar),
 [mail](../examples/providers/gateway-control/mail.cedar)).
-Injected text can redirect every running subagent of that person's job in this conversation, start
-a turn there as that person from a background job's subagent, and redirect any agent reading mail,
-within existing grants. Without the example `forbid`, senders list and reach every mailbox.
-A shared chat keeps what an agent reads there, mail included, for the next person's turn, so grant
-`mail.read` in direct messages only.
+Injected text can steer the sender's running subagents, start turns as that sender from background
+jobs and redirect mail readers. Without the example `forbid`, senders list and reach every mailbox.
+
+Anyone sharing history can resume a finished subagent under their own grants. It retains what it
+read for earlier speakers, including mail. Grant `mail.read` only in direct messages.
+Only each run's owner can direct it, stop it or read its log.
 
 ## Give one agent's VMs a login
 
