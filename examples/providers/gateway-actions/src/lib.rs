@@ -12,7 +12,7 @@ struct GatewayActions;
 #[command(
     name = "chat-progress",
     about = "Send a short note to the current chat",
-    after_help = "Checklist: a note that starts with plan: shows a checklist, so people watching a long task see where it is. A short task doesn't need one.\n  chat-progress 'plan: Read | Compare | Write'  # start the first item, with your own titles\n  chat-progress 'plan: 2'  # the first is finished, start the second\n  chat-progress 'plan: 3'\n  chat-progress 'plan: done'  # only after finishing the last item\nUse a few items, not one per command, and go in order, one number at a time.\nKeep the whole note under 100 characters. A longer one is cut, and its last items are lost.\nGive the full answer separately, never as an item.\nWhere a live card lists your bash calls, they go under the item you are on.\nWhere the chat has no checklist, the plan shows as a plain note."
+    after_help = "Checklist: a note that starts with plan: shows a checklist, so people watching a long task see where it is. A short task doesn't need one.\n  chat-progress 'plan: Read | Compare | Write'  # start the first item, with your own titles\n  chat-progress 'plan: 2'  # the first is finished, start the second\n  chat-progress 'plan: 3'\n  chat-progress 'plan: done'  # only after finishing the last item\nUse a few items, not one per command, and go in order, one number at a time.\nKeep the whole note under 100 characters. A longer one is cut, and its last items are lost.\nGive the full answer separately, never as an item.\nWhere a live card lists your bash calls, they go under the item you are on.\nWhere notes can show but checklists cannot, a plan appears as a plain note. If this turn shows no progress, chat-progress says so on stderr and exits 0."
 )]
 struct ProgressArgs {
     /// What you are doing now, in a few words. People in the chat see it while you work.
@@ -253,7 +253,7 @@ mod tests {
             "chat-progress 'plan: 2'",
             "chat-progress 'plan: done'",
             "under 100 characters",
-            "Where the chat has no checklist, the plan shows as a plain note.",
+            "Where notes can show but checklists cannot, a plan appears as a plain note. If this turn shows no progress, chat-progress says so on stderr and exits 0.",
         ] {
             assert_eq!(stdout.matches(said).count(), 1, "{said}:\n{stdout}");
         }

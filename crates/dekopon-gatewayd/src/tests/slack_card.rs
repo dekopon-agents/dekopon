@@ -1,4 +1,5 @@
 use super::{
+    slack_plan::{NOT_SHOWN, progress_responses},
     slack_removals::{PAUSE, Reply, ScriptedSlack, pass, settle, target},
     *,
 };
@@ -1190,6 +1191,22 @@ async fn a_message_that_only_matched_a_trigger_gets_no_card_and_is_asked_for_no_
     assert_eq!(posts[0]["text"], ANSWER);
 }
 
+fn follow_line(
+    runner: &mut Arc<SessionRunner>,
+    route: &mut crate::routes::BoundRoute,
+    inbound: &mut InboundMessage,
+) {
+    inbound.message_id = MessageId::Follow("1700000000.000002".to_owned(), 0);
+    route.follow = true;
+    let now = SystemTime::now();
+    let table = Arc::new(crate::follow::FollowTable::restored(None, Vec::new(), now));
+    let key = route.follow_key(&inbound.conversation);
+    table
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, now)
+        .unwrap();
+    Arc::get_mut(runner).unwrap().follow = Some(table);
+}
+
 // Runs a reply in a thread its sender already has with the agent, on an app that shows the
 // agent's own status or on a classic one.
 async fn untagged_reply(
@@ -1198,8 +1215,7 @@ async fn untagged_reply(
     turns: impl IntoIterator<Item = AssistantTurn>,
 ) -> ScriptedSlack {
     let directory = temporary();
-    let (broker, _requests) =
-        stub_broker(directory.path(), listings(1, &["gateway-actions.progress"])).await;
+    let (broker, _requests) = stub_broker(directory.path(), progress_responses(&[])).await;
     let slack = taken();
     let mut route = route(model_config());
     for liveness in route.indicators.values_mut() {
@@ -1208,15 +1224,7 @@ async fn untagged_reply(
     let mut inbound = owned_slack_message("And the tax?", true);
     let mut runner = runner(broker, ModelScript::new(turns), 4);
     if follow {
-        inbound.message_id = MessageId::Follow("1700000000.000002".to_owned(), 0);
-        route.follow = true;
-        let now = SystemTime::now();
-        let table = Arc::new(crate::follow::FollowTable::restored(None, Vec::new(), now));
-        let key = route.follow_key(&inbound.conversation);
-        table
-            .stay_and_write(&key, crate::follow::FollowHome::Memory, now)
-            .unwrap();
-        Arc::get_mut(&mut runner).unwrap().follow = Some(table);
+        follow_line(&mut runner, &mut route, &mut inbound);
     }
     inbound.liveness = Some(target(&inbound.conversation.id));
     run_session(
@@ -1260,6 +1268,148 @@ async fn a_reply_that_declines_to_answer_leaves_nothing_in_the_thread() {
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0]["ts"], "1700000000.000100");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followed_decline_before_a_note_leaves_no_card() {
+    let turns = [script_call("printf found"), decline_reply()];
+    let slack = untagged_reply(SlackExperience::Agent, true, turns).await;
+    assert!(slack.of("chat.postMessage").is_empty());
+    assert!(slack.of("chat.delete").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_followed_note_opens_one_card_with_prior_steps_and_requires_an_answer() {
+    for (kind, experience, detail, notes) in [
+        (
+            ConversationKind::Thread,
+            SlackExperience::Classic,
+            ProgressDetail::Plain,
+            &["plan: A | B", "plan: 2"][..],
+        ),
+        (
+            ConversationKind::GroupDirectMessage,
+            SlackExperience::Agent,
+            ProgressDetail::Plain,
+            &["Comparing"][..],
+        ),
+        (
+            ConversationKind::GroupDirectMessage,
+            SlackExperience::Agent,
+            ProgressDetail::Off,
+            &["plan: A | B"][..],
+        ),
+    ] {
+        let directory = temporary();
+        let (broker, _requests) = stub_broker(directory.path(), progress_responses(notes)).await;
+        let first = tool_call(
+            "read",
+            "bash",
+            json!({"doing":"Reading", "command":"printf found"}),
+        );
+        let turns = [first]
+            .into_iter()
+            .chain(
+                notes
+                    .iter()
+                    .map(|note| script_call(&format!("chat-progress '{note}'"))),
+            )
+            .chain([decline_reply(), answer(ANSWER)]);
+        let model = InterruptibleModel::at_request(turns, 3);
+        let mut runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
+        let mut route = route(model_config());
+        route.limits.max_steps = 6;
+        route.progress_detail = detail;
+        route
+            .indicators
+            .insert(kind, liveness_with(ProgressSurface::Card));
+        let mut inbound = owned_slack_message("Compare them", true);
+        inbound.conversation.kind = kind;
+        inbound.liveness = Some(target(&inbound.conversation.id));
+        follow_line(&mut runner, &mut route, &mut inbound);
+        let slack = taken();
+        let session = tokio::spawn(run_session(
+            runner,
+            route,
+            inbound,
+            slack_with(&slack.base, experience, LivenessConfig::default()).driver(),
+        ));
+        model.wait_until_entered().await;
+        let prompt = model.prompt(2);
+        let result = &prompt.last().unwrap().1;
+        assert!(result.contains("[exit code: 0]"), "{prompt:?}");
+        if detail == ProgressDetail::Off {
+            assert!(result.contains(NOT_SHOWN), "{prompt:?}");
+            model.release();
+            session.await.unwrap();
+            let posts = slack.of("chat.postMessage");
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0]["text"], ANSWER);
+            continue;
+        }
+        assert!(!result.contains(NOT_SHOWN), "{prompt:?}");
+        slack.reached("chat.postMessage", 1).await;
+        let live = last(&slack, "chat.postMessage");
+        model.release();
+        session.await.unwrap();
+        assert_eq!(slack.of("chat.postMessage").len(), 2);
+        assert!(!slack.of("chat.update").is_empty());
+        let shown = slack.thread();
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[1]["text"], ANSWER);
+        if notes.len() == 2 {
+            assert_eq!(rows(&live), [row("A", "in_progress"), row("B", "pending")]);
+            assert!(listed(&live, 0).contains("✓ Reading"));
+            assert_eq!(rows(&shown[0])[0].1, "complete");
+            assert!(listed(&shown[0], 1).contains("chat-progress"));
+        } else {
+            assert_eq!(rows(&live)[0], row("Reading", "complete"));
+            assert_eq!(rows(&live)[1].0, "Comparing");
+            assert_eq!(rows(&shown[0])[1], row("Comparing", "complete"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_child_script_gets_hidden_note_feedback_on_stdout_even_in_a_pipeline() {
+    let slack = taken();
+    let job = Job::with(
+        &driver(&slack.base),
+        CHANNEL,
+        ProgressSurface::Card,
+        Visibility::Quiet,
+        ProgressDetail::Plain,
+    );
+    let directory = temporary();
+    let (broker, _requests) = stub_broker(
+        directory.path(),
+        progress_responses(&["Reading", "plan: A | B"]),
+    )
+    .await;
+    let calls = dekopon_process::CallBudget::new(4);
+    let leg = dekopon_agent::BrokerLeg::connect(broker.leg_client().unwrap(), None)
+        .await
+        .unwrap()
+        .with_progress(Arc::<ProgressAdapter>::clone(&job.sink), calls.clone());
+    let threads = serving_threads();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let tree = dekopon_process::TreeContext::new(Default::default(), calls, threads.clone());
+        dekopon_shell::Interpreter::new(*tree.limits(), threads).run_child(
+            "set -eo pipefail; chat-progress Reading; chat-progress 'plan: A | B' | cat >/dev/null",
+            None,
+            &leg,
+            &tree,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.exit_code, dekopon_process::ExitCode::SUCCESS);
+    assert_eq!(
+        outcome.output,
+        format!("{NOT_SHOWN}\n{NOT_SHOWN}\n").as_bytes()
+    );
+    job.answer().await;
+    assert_eq!(slack.thread().len(), 1);
 }
 
 #[tokio::test]

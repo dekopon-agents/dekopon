@@ -489,7 +489,7 @@ async fn the_checklist_is_explained_once_on_its_commands_own_page() {
     for said in [
         "chat-progress 'plan: Read | Compare | Write'",
         "chat-progress 'plan: done'",
-        "Where the chat has no checklist, the plan shows as a plain note.",
+        "Where notes can show but checklists cannot, a plan appears as a plain note. If this turn shows no progress, chat-progress says so on stderr and exits 0.",
     ] {
         assert_eq!(shell.description.matches(said).count(), 1, "{said}");
         let prompt = model.prompt(0);
@@ -497,14 +497,12 @@ async fn the_checklist_is_explained_once_on_its_commands_own_page() {
     }
 }
 
-async fn told_after_each_note(
-    settings: LivenessSettings,
-    detail: ProgressDetail,
-    notes: &[&str],
-) -> (String, Vec<(String, Value)>) {
-    let directory = temporary();
+pub(super) fn progress_responses(notes: &[&str]) -> Vec<ResponseEnvelope> {
     let mut responses = vec![ResponseEnvelope::capabilities(
-        vec![capability("gateway-actions.progress")],
+        vec![capability_with(
+            "gateway-actions.progress",
+            dekopon_broker_protocol::EffectKind::LocalWrite,
+        )],
         vec!["chat-progress".into()],
         BTreeMap::new(),
     )];
@@ -513,7 +511,22 @@ async fn told_after_each_note(
             .iter()
             .map(|note| invoked("gateway-actions.progress", json!({"text": note}))),
     );
-    let (broker, _requests) = stub_broker(directory.path(), responses).await;
+    responses
+}
+
+async fn told_after_each_note(
+    message: InboundMessage,
+    settings: LivenessSettings,
+    detail: ProgressDetail,
+    notes: &[&str],
+) -> (String, Vec<(String, Value)>) {
+    let directory = temporary();
+    let (broker, _requests) = host_action_responses(
+        directory.path(),
+        progress_responses(notes),
+        &[crate::wake::DELIVER_WAKE_CAPABILITY],
+    )
+    .await;
     let script: String = notes
         .iter()
         .map(|note| format!("chat-progress '{note}' >/dev/null; echo \"= $?\"\n"))
@@ -537,7 +550,7 @@ async fn told_after_each_note(
     run_session(
         runner(broker, Arc::clone(&model), 4),
         route,
-        inbound(),
+        message,
         transport.driver(),
     )
     .await;
@@ -598,7 +611,8 @@ async fn a_checklist_note_that_moves_nothing_says_what_shows_and_what_moves_it()
             progress,
             ..Default::default()
         };
-        let (printed, calls) = told_after_each_note(settings, ProgressDetail::Plain, &notes).await;
+        let (printed, calls) =
+            told_after_each_note(inbound(), settings, ProgressDetail::Plain, &notes).await;
         assert_eq!(
             printed.lines().collect::<Vec<_>>(),
             expected,
@@ -615,26 +629,49 @@ async fn a_checklist_note_that_moves_nothing_says_what_shows_and_what_moves_it()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_chat_that_shows_no_checklist_answers_a_checklist_note_with_nothing() {
-    for (mode, progress, detail) in [
-        (
-            LivenessMode::Off,
-            ProgressSurface::Auto,
-            ProgressDetail::Plain,
-        ),
-        (
-            LivenessMode::Native,
-            ProgressSurface::Card,
-            ProgressDetail::Off,
-        ),
+async fn hidden_notes_explain_why_nothing_shows_and_still_exit_zero() {
+    use crate::{config::LivenessMode::Native, store::CheckState, wake::WakeOrigin};
+    use ProgressDetail::{Off, Plain};
+    use ProgressSurface::{Auto, Card, Message};
+
+    let wake = |origin| InboundMessage {
+        liveness: None,
+        thread_continuation: None,
+        message_id: MessageId::Wake {
+            due: SystemTime::now(),
+            id: dekopon_agent::wake::WakeId(1),
+            notice: "scheduled".into(),
+            origin,
+            owed: crate::wake::Owed::Turn,
+            turn: crate::wake::WakeTurn::default(),
+        },
+        ..inbound()
+    };
+    let watch = WakeOrigin::Repeat(Some(CheckState::Ready));
+    for (message, mode, progress, detail) in [
+        (wake(WakeOrigin::Scheduled), Native, Message, Plain),
+        (wake(watch), Native, Card, Plain),
+        (inbound(), LivenessMode::Off, Auto, Plain),
+        (inbound(), Native, Card, Off),
+        (inbound(), Native, Message, Off),
+        (inbound(), Native, Auto, Off),
+        (inbound(), Native, ProgressSurface::Off, Off),
     ] {
         let settings = LivenessSettings {
             mode,
             progress,
             ..Default::default()
         };
-        let (printed, _) =
-            told_after_each_note(settings, detail, &["plan: 2", START, "plan: 3"]).await;
-        assert_eq!(printed, "= 0\n= 0\n= 0", "{mode:?} {progress:?}");
+        let (printed, calls) =
+            told_after_each_note(message, settings, detail, &["Looking", START, "plan: 2"]).await;
+        assert_eq!(
+            printed,
+            [NOT_SHOWN, "= 0"].repeat(3).join("\n"),
+            "{mode:?} {progress:?}"
+        );
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].1["text"], ANSWER);
     }
 }
+
+pub(super) const NOT_SHOWN: &str = "not shown: this turn shows no progress in the chat";

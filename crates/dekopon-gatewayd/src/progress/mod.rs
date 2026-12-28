@@ -38,7 +38,6 @@ pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
 pub(crate) use policy::{
     AnswerPlace, CallFailure, ProgressInputs, ProgressPolicy, ProgressShown, Shown as ShownSign,
     SignInputs, Terminal, Visibility, WaitingSign, bounded, live_text, session_status_renewal,
-    shows_card,
 };
 pub(crate) use template::{
     FooterTemplate, FooterTemplates, TemplateSlot, TemplateView, takes_template,
