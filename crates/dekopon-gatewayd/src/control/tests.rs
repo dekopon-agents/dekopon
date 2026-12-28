@@ -3026,6 +3026,7 @@ async fn a_signed_pickup_with_spawn_access_still_needs_the_message_grant() {
     let (_, failure) = listener
         .spawn(parent.scope.clone(), "local-qwen", "[fail]")
         .await;
+    fixture.drain().await;
     let id = helper_failure(&failure).0;
     let refused = listener
         .message(&parent.scope, id, json!({"text":"Finish."}))
