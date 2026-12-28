@@ -162,6 +162,32 @@ impl Mounted {
         Self::configured(root, policy, |_| {}).await
     }
 
+    async fn with_workspace(root: &Path, storage: &Path) -> Self {
+        let policy = format!(
+            r#"{} @id("workspace") permit(principal, action == Dekopon::Action::"fs.read", resource);"#,
+            control_policy()
+        );
+        Mounted::configured(root, &policy, |config| {
+            let component = root.join("fs.wasm");
+            write_source(&component, super::help::fs_component());
+            config["providers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(component));
+            config["storage"] = json!(dekopon_storage_host::StorageLimits::default());
+            config["storage"]["rootPath"] = json!(storage);
+            let read = json!({"constraints":{"storage":{
+                "interface":"workspace", "access":"read-only",
+                "scope":"shared-conversation", "isolation":"shared"
+            }}});
+            config["capabilities"]["fs"] = json!({
+                "constraints":{"timeoutMs":30000},
+                "capabilities":{"fs.read":read, "fs.write":{}}
+            });
+        })
+        .await
+    }
+
     async fn configured(root: &Path, policy: &str, configure: impl FnOnce(&mut Value)) -> Self {
         let root = root.canonicalize().unwrap();
         let tls = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
@@ -2345,6 +2371,113 @@ fn failed_helper(failure: &str) -> &str {
             id.strip_prefix('s')?.parse::<u64>().ok().map(|_| id)
         })
         .unwrap_or_else(|| panic!("no helper ID in {failure}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_captured_helper_replays_once_and_preserves_later_reasoning() {
+    use super::memory::{
+        Router, reasoning_details, router_answer, router_call, router_sse, vendor,
+    };
+    use super::spooled_output::BIG;
+    use dekopon_core::spool::{CopyStatus, Receipt};
+
+    for (output, spool) in [(BIG, true), (BIG, false), ("printf small", true)] {
+        let directory = temporary();
+        let root = directory.path().canonicalize().unwrap();
+        let storage = root.join("storage");
+        let mounted = Mounted::with_workspace(&root, &storage).await;
+        let script = format!(r#"reply=$({SPAWN} | cat); printf '<%s>\n' "$reply"; {output}"#);
+        let details = json!([{"index":0,"type":"reasoning.encrypted","data":"after-result"}]);
+        let writer = vendor(vec![
+            router_call("call-1", &script),
+            router_sse(json!({"model":"vendor/model","choices":[{"delta":{
+                "reasoning_details":details,"content":"Checked."
+            },"finish_reason":"stop"}]})),
+            router_answer("Done."),
+        ])
+        .await;
+        let reviewer = ModelScript::new([answer("checked")]);
+        let models = Arc::new(Models {
+            writer: Arc::new(Router::new(&writer)),
+            reviewer: Arc::new(Arc::clone(&reviewer)),
+        });
+        let runner = journaled_runner(mounted.broker.clone(), models, &root.join("journal"));
+        let mut inbound = message_from(SUBJECT, "Review");
+        inbound.conversation = direct("second");
+        let room = AskingRoom::serve(mounted, runner, routes().await, Arc::default(), inbound);
+        let mut bound = route(&room.routes, "writer");
+        bound.memory = MemoryPolicy::Persistent(window());
+        bound.memory_knobs = Some(knobs(window()));
+        Arc::make_mut(&mut bound.tool_output).spool = spool;
+        room.turn(&bound, room.inbound.clone()).await;
+        let mut later = room.inbound.clone();
+        later.text = "Who checked?".into();
+        later.message_id = MessageId::Native("follow-up".into());
+        room.turn(&bound, later).await;
+        room.runner.thread_owner.drain().await;
+        room.serving
+            .finish(&[("POST", "/v1/subagents/local-qwen")])
+            .await;
+        assert_eq!(reviewer.requests(), 1);
+        let bodies = writer.bodies.lock();
+        assert_eq!(bodies.len(), 3);
+        let tools = |i: usize| {
+            bodies[i]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .collect::<Vec<_>>()
+        };
+        let [tool] = tools(1)[..] else {
+            panic!("one live result")
+        };
+        assert_eq!(reasoning_details(&bodies[2]), [details]);
+        assert!(tools(2) == [tool], "native replay changed the tool message");
+        let live = tool["content"].as_str().unwrap();
+        let id = run_id(live);
+        let start = format!("[{id} ");
+        let line = live.lines().find(|line| line.starts_with(&start)).unwrap();
+        assert!(line.contains("local-qwen") && line.contains("\"review\""));
+        assert_eq!(live.matches(id).count(), 1);
+        let host = dekopon_storage_host::StorageHost::open(storage, Default::default()).unwrap();
+        let files = host
+            .list_spools(SystemTime::now() + Duration::from_secs(1), None)
+            .unwrap();
+        let markers = room
+            .runner
+            .journal
+            .as_ref()
+            .unwrap()
+            .marked_spools()
+            .unwrap();
+        assert_eq!(files.len(), usize::from(output == BIG && spool));
+        assert_eq!(markers.len(), files.len());
+        if output != BIG {
+            assert_eq!(live, format!("<checked>\nsmall\n[exit code: 0]\n{line}"));
+            continue;
+        }
+        let copy = if let [file] = files.as_slice() {
+            assert!(markers.contains(&file.id));
+            assert_eq!(file.bytes, 102_002);
+            CopyStatus::Whole {
+                id: file.id.clone(),
+            }
+        } else {
+            CopyStatus::NotKept {
+                reason: "this route's strategy keeps no copy".into(),
+            }
+        };
+        let receipt = Receipt {
+            bytes: 102_002,
+            lines: 3001,
+            copy,
+        };
+        assert!(live.contains("\n<checked>\n"));
+        assert_eq!(live.matches("[incomplete:").count(), 1);
+        assert_eq!(live.matches("[exit code:").count(), 1);
+        assert!(live.ends_with(&format!("\n{line}\n{receipt}\n[exit code: 0]")));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
