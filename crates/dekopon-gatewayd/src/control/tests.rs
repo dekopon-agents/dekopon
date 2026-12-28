@@ -2510,19 +2510,29 @@ async fn pickup_after_settled_calls<const N: usize>(failures: [Vec<u8>; N]) -> S
     reason.to_owned()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn pickup_after_a_token_refusal_keeps_stdin_and_every_direction() {
+#[test]
+fn pickup_after_a_token_refusal_keeps_stdin_and_every_direction() {
+    use crate::tests::{Messages, attribute, traced};
+
+    let messages = Messages::of(traced(assert_pickup_after_token_refusal()));
+    let sends = messages.sends();
+    assert_eq!(sends.len(), 4);
+    for (send, count) in sends.into_iter().zip([0, 0, 1, 1]) {
+        assert_eq!(
+            attribute(send, "agent.message.receivers").unwrap(),
+            count.to_string()
+        );
+        let reads = messages.reads(send);
+        assert_eq!(reads.len(), count);
+        assert!(reads.iter().all(|(outcome, _)| outcome == "read"));
+    }
+}
+
+async fn assert_pickup_after_token_refusal() {
     use dekopon_model_token_governor::{
         Budget, Call, Estimate, MeterSpec, Metering, Outcome, Tokens, Via,
     };
 
-    use crate::tests::{Messages, attribute, exporting_provider};
-    use opentelemetry::trace::TracerProvider as _;
-    use tracing_subscriber::prelude::*;
-    let (provider, exported) = exporting_provider();
-    let _subscriber = tracing_subscriber::registry()
-        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-test")))
-        .set_default();
     let limit = Tokens(1_000_000);
     let budget = Budget::new(
         "writer".parse().unwrap(),
@@ -2598,19 +2608,6 @@ async fn pickup_after_a_token_refusal_keeps_stdin_and_every_direction() {
         502
     );
     fixture.drain().await;
-    provider.force_flush().unwrap();
-    let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));
-    let sends = messages.sends();
-    assert_eq!(sends.len(), 4);
-    for (send, count) in sends.into_iter().zip([0, 0, 1, 1]) {
-        assert_eq!(
-            attribute(send, "agent.message.receivers").unwrap(),
-            count.to_string()
-        );
-        let reads = messages.reads(send);
-        assert_eq!(reads.len(), count);
-        assert!(reads.iter().all(|(outcome, _)| outcome == "read"));
-    }
     let prompts = fixture.script.prompts.lock();
     assert_eq!(prompts.len(), 2);
     assert!(prompts[0].contains("only copy of the input"));
