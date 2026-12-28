@@ -1933,6 +1933,64 @@ async fn a_stop_between_an_answers_text_and_its_files_keeps_the_text_and_shares_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_refused_file_only_post_leaves_no_empty_assistant_message() {
+    for service in [
+        SlackStandIn::start(Some(0)),
+        SlackStandIn::with_completion(None, |_| json!({"ok":false, "error":"access_denied"})),
+    ] {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker_assets(
+            directory.path(),
+            vec![
+                plain_response(post_listing()),
+                plain_response(upper_proposal("create")),
+                asset_response(b"%PDF-1.7", "application/pdf"),
+                plain_response(upper_proposal("send")),
+                queued_response(1),
+                plain_response(post_proposal("")),
+                queued_response_of(vec![]),
+                plain_response(post_listing()),
+            ],
+        )
+        .await;
+        let model = ModelScript::new([
+            script_call("probe upper --text create"),
+            script_call("probe upper --text send; chat slack message post"),
+            answer("done"),
+            answer("next"),
+        ]);
+        let journal = temporary();
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
+        let route = persistent_route(model_config(), window());
+        let driver = slack(&service.mock.base).driver();
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            slack_inbound(),
+            Arc::clone(&driver),
+        )
+        .await;
+        assert_eq!(
+            posted_texts(&service),
+            ["Not attached: asset-1.pdf", "done"]
+        );
+        assert!(tool_message(&model, 2).contains("except for file indices [0]"));
+
+        let mut next = slack_inbound();
+        next.message_id = MessageId::Native("next".into());
+        run_session(runner, route, next, driver).await;
+        let prompt = model.prompt(3);
+        assert_eq!(prompt_notices(&prompt), [DID_NOT]);
+        let last_tool = prompt.iter().rposition(|(role, _)| role == "tool").unwrap();
+        let replies: Vec<_> = prompt[last_tool + 1..]
+            .iter()
+            .filter_map(|(role, text)| (role == "assistant").then_some(text.as_str()))
+            .collect();
+        assert_eq!(replies, ["done"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn partial_and_unconfirmed_slack_shares_never_resend_files_with_the_answer() {
     for (service, notice, sent, missing) in [
         (

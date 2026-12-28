@@ -2677,6 +2677,13 @@ impl SlackReplier {
             session: None,
         };
         let result = self.send_reply(target, reply, stop, sent).await;
+        if let Err(error) = &result {
+            dekopon_core::warn_event!(
+                event: "gateway_slack_post_failed",
+                class: error.category(),
+                error: error
+            );
+        }
         if sent.receipt.rest() == Attempt::Confirmed {
             let files = sent.receipt.files();
             if files.contains(&Attempt::Unconfirmed) {
@@ -2692,11 +2699,6 @@ impl SlackReplier {
             }
         }
         result.map_err(|error| {
-            dekopon_core::warn_event!(
-                event: "gateway_slack_post_failed",
-                class: error.category(),
-                error: &error
-            );
             if let TransportError::AnswerStopped = error {
                 if sent.receipt.confirmed() == 0 {
                     PostError::Stopped
@@ -7773,6 +7775,7 @@ mod driver_tests {
     async fn a_stop_after_slack_refuses_the_shared_text_sends_nothing_more() {
         use dekopon_agent::attachment::PostError;
         for (stopped_at, posts) in [(SHARE, 0), ("/api/chat.postMessage", 1)] {
+            let (capture, _guard) = crate::tests::capture_spans();
             let (handle, stop) = CancelSignal::pair();
             let mock = spawn_files_mock(move |path, _| {
                 if path == stopped_at {
@@ -7792,6 +7795,14 @@ mod driver_tests {
                 _ => matches!(&stopped, PostError::Partial { failed } if *failed == [0, 1]),
             };
             assert!(expected, "{stopped_at}: {stopped:?}");
+            let failures = capture.events_where(
+                "dekopon_gatewayd::transport::slack",
+                &[
+                    ("event", "gateway_slack_post_failed"),
+                    ("error.type", "answer-stopped"),
+                ],
+            );
+            assert_eq!(failures.len(), 1, "{stopped_at}");
             assert_eq!(sent.receipt.files(), [Attempt::Held; 2]);
             assert_eq!(sent.receipt.take_files_line(), None);
             assert_eq!(posted_texts(&mock).len(), posts, "{stopped_at}");

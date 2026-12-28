@@ -44,6 +44,15 @@ impl Receipt {
         }
     }
 
+    pub(crate) fn after_edit(reply: &OutboundReply, confirmed: usize) -> Self {
+        Self {
+            length: confirmed,
+            confirmed,
+            rest: Attempt::Confirmed,
+            ..Self::of(reply)
+        }
+    }
+
     pub(crate) fn sending(&mut self, part: Part) -> Sending<'_> {
         Sending {
             receipt: self,
@@ -175,7 +184,7 @@ impl Sending<'_> {
         {
             receipt.rest = match attempt {
                 Attempt::Confirmed => {
-                    receipt.confirmed = receipt.confirmed.max(end);
+                    receipt.confirmed = receipt.confirmed.max(end.min(receipt.length));
                     if end >= receipt.length {
                         Attempt::Confirmed
                     } else {

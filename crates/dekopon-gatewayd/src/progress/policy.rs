@@ -38,7 +38,7 @@ use crate::{
         ChatDriver, LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageRef, NativeStatus,
         OutboundReply, PostFate, ReplyTarget, Status, StreamedText, TextStream, TransportError,
         deadline::within,
-        receipt::{Attempt, Part, Receipt},
+        receipt::{Attempt, Receipt},
         slack::{
             Sent, SlackReplier, StreamFailure,
             card::{Phase, Steps},
@@ -2655,10 +2655,7 @@ impl Live {
     ) -> Delivery {
         self.reply = thread.clone();
         let reply = OutboundReply::with_images(String::new(), images);
-        let mut receipt = Receipt::of(&reply);
-        receipt
-            .sending(Part::Words(self.sent.as_ref().map_or(0, String::len)))
-            .mark(Attempt::Confirmed);
+        let receipt = Receipt::after_edit(&reply, self.sent.as_ref().map_or(0, String::len));
         send_answer(&*self.driver, &self.cancellation, thread, reply, receipt).await
     }
 
