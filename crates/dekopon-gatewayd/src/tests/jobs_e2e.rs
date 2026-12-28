@@ -2254,13 +2254,20 @@ async fn a_check_cannot_see_wait_for_or_kill_the_persons_job() {
     assert!(receipt.contains(&refused), "{receipt}");
     tick_once(&runner, &routes, &store).await;
     assert_eq!(last_check(&store), refused);
-    assert!(runner.jobs.list(&owner)[0].subagents[0].remaining.is_some());
+    assert!(
+        runner.jobs.list(&owner)[0].subagents[0]
+            .details
+            .remaining
+            .is_some()
+    );
     assert!(running(&runner.jobs.list(&owner)));
     let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
         .await
         .unwrap()
         .unwrap();
-    assert!(notice.text.ends_with("mine"), "{}", notice.text);
+    let (output, subagent) = notice.text.rsplit_once('\n').unwrap();
+    assert!(output.ends_with("\nmine"), "{}", notice.text);
+    assert!(subagent.starts_with("[s7 local-qwen "), "{subagent}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2453,6 +2460,7 @@ async fn another_persons_jobs_kill_and_wait_refuse_with_the_same_message() {
     );
     assert!(
         runner.jobs.list(&owned_by("a"))[0].subagents[0]
+            .details
             .remaining
             .is_some()
     );

@@ -1,12 +1,5 @@
 use crate::tests::*;
 
-pub(crate) fn liveness_settings(mode: LivenessMode) -> LivenessSettings {
-    LivenessSettings {
-        mode,
-        ..LivenessSettings::default()
-    }
-}
-
 pub(crate) fn fixture_liveness() -> BTreeMap<ConversationKind, Arc<ResolvedLiveness>> {
     let liveness = Arc::new(ResolvedLiveness {
         settings: LivenessSettings {

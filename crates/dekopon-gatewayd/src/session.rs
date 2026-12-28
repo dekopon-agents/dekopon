@@ -3742,6 +3742,8 @@ impl Endings {
 }
 
 struct SessionSteers {
+    calls: CallBudget,
+    helper_turn: Option<dekopon_process::SubagentTurn>,
     spools: Arc<crate::spools::Live>,
     tracking: Tracking,
     opening: Option<String>,
@@ -3925,7 +3927,7 @@ impl SessionSteers {
                     let receipt = message.message_id.receipt();
                     shown.push(Shown::new(message.text).with_receipt(receipt));
                 }
-                participants::Authorized::Notice(notice, deliveries) => {
+                participants::Authorized::Notice(mut notice, deliveries) => {
                     if let MessageId::Job { id, .. } = &notice.message_id {
                         self.jobs.report_taken(*id);
                         let ended = deliveries.into_iter().map(|ticket| JoinedEnding {
@@ -3940,6 +3942,19 @@ impl SessionSteers {
                     shown.push(if let MessageId::Job { receipt, .. } = &notice.message_id {
                         if let Some(receipt) = receipt {
                             self.spools.notice(&receipt.result.output.receipt);
+                            if !receipt.result.subagents.is_empty() {
+                                notice
+                                    .text
+                                    .truncate(notice.text.floor_char_boundary(receipt.metadata));
+                                crate::jobs::fit_notice_for(
+                                    &mut notice.text,
+                                    &receipt.result,
+                                    self.helper_turn,
+                                    self.calls
+                                        .is_spent()
+                                        .then_some(dekopon_process::SubagentLimit::Calls),
+                                );
+                            }
                         }
                         Shown::expecting_reply(notice.text)
                     } else {
@@ -5057,7 +5072,7 @@ async fn session_turn(
     let mut text = participants::with_handle(text, asker_handle);
     // The file list and speaker can cut more of the output than the notice did; a room replays that cut.
     let shown_notice = job.map(|job| {
-        let metadata = crate::jobs::fit_notice(&mut text, &job.result.output);
+        let metadata = crate::jobs::fit_notice(&mut text, &job.result);
         let mut shown = inbound.to_owned();
         let limit = crate::transport::MAX_INBOUND_TEXT_BYTES
             - attribution_header(participant.as_ref()).len();
@@ -5526,6 +5541,8 @@ async fn session_turn(
         })
         .map(Arc::new);
     let steers = Arc::new(SessionSteers {
+        calls: calls.clone(),
+        helper_turn: turn_calls.as_ref().map(|calls| calls.notes.lock().turn),
         listening,
         turn: Arc::clone(&turn),
         runtime: tokio::runtime::Handle::current(),
@@ -7024,16 +7041,20 @@ async fn session_turn(
     // The turn's record saves the files this leaves undelivered.
     attachments.finish(match (&outcome, delivery) {
         (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
-        (Ok(_), Delivery::MissingAttachments(failed))
-        | (
+        (Ok(_), Delivery::MissingAttachments(failed)) => AssetDeliveryDisposition::Partial {
+            failed,
+            unconfirmed: None,
+        },
+        (
             Ok(_),
             Delivery::Undelivered {
+                answer,
                 files: UnsentFiles::Only(failed),
                 ..
             },
         ) => AssetDeliveryDisposition::Partial {
+            unconfirmed: UnsentFiles::unconfirmed_index(answer.fate, &failed),
             failed,
-            unconfirmed: None,
         },
         (
             Ok(_),

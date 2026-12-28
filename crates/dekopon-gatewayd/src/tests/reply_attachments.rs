@@ -1,3 +1,4 @@
+use super::undelivered_answers::{Reply, Service};
 use super::*;
 use dekopon_broker_protocol::AssetSend;
 use dekopon_process::CancelSignal;
@@ -803,16 +804,6 @@ async fn a_send_the_broker_denies_is_never_queued() {
     assert!(dispatched(&capture, "true").is_empty());
 }
 
-fn telegram_inbound() -> InboundMessage {
-    let mut inbound = message("draw three kittens");
-    inbound.reply = ReplyTarget::Telegram {
-        chat_id: 42,
-        reply_to: None,
-        message_thread_id: None,
-    };
-    inbound
-}
-
 fn three_image_broker_replies() -> Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)> {
     let mut replies = five_image_broker_replies();
     replies.truncate(1 + 2 * 3);
@@ -830,49 +821,137 @@ fn three_image_models(answer_text: &str) -> Arc<ModelScript> {
         script_call(&create),
         script_call("probe upper --text send"),
         answer(answer_text),
+        answer("next"),
     ])
 }
 
-async fn run_three_images_on_telegram(
-    accepted_photos: usize,
-    answer_text: &str,
-) -> (CaptureLayer, HttpMock) {
+#[derive(Clone, Copy, Debug)]
+enum FailedPart {
+    PhotoUnconfirmed,
+    PhotoRefused,
+    TextUnconfirmed,
+}
+
+async fn partial_final_reply(service: Service, failure: FailedPart) {
+    let (attempt, response) = match failure {
+        FailedPart::PhotoUnconfirmed => (2, Reply::Silence),
+        FailedPart::PhotoRefused => (2, Reply::Refuses),
+        FailedPart::TextUnconfirmed => (4, Reply::Silence),
+    };
     let (capture, _guard) = capture_spans();
-    let photos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let http = spawn_http_mock(move |path, _body| {
-        let photo = path.contains("sendPhoto");
-        let index = photos.fetch_add(usize::from(photo), std::sync::atomic::Ordering::SeqCst);
-        if photo && index < accepted_photos {
-            json!({
-                "ok": true,
-                "result": {"message_id": 12, "chat": {"id": 42}, "photo": [{"file_id": "photo"}]}
-            })
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let endpoint = serve_http(move |path, _, body| {
+        let mut calls = recorded.lock();
+        let method = path.rsplit('/').next().unwrap();
+        calls.push((method.to_owned(), body.to_owned()));
+        let sent = calls.iter().filter(|(method, _)| method != "media").count();
+        let reply = if method != "media" && sent == attempt {
+            response
         } else {
-            json!({"ok": false, "description": "rejected"})
-        }
+            Reply::Takes
+        };
+        reply.bytes(service, path)
     });
     let directory = temporary();
-    let (broker, _observed) =
-        stub_broker_assets(directory.path(), three_image_broker_replies()).await;
-    tokio::time::timeout(
-        Duration::from_secs(20),
-        run_session(
-            runner(broker, three_image_models(answer_text), 4),
-            route(model_config()),
-            telegram_inbound(),
-            crate::tests::telegram(&http.base).driver(),
-        ),
+    let mut replies = three_image_broker_replies();
+    replies.push(plain_response(probe_listing()));
+    let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
+    let text = match failure {
+        FailedPart::TextUnconfirmed => "Three kittens. ".repeat(80),
+        FailedPart::PhotoUnconfirmed | FailedPart::PhotoRefused => "Three kittens.".to_owned(),
+    };
+    let models = three_image_models(&text);
+    let runner = runner(broker, Arc::clone(&models), 4);
+    let route = persistent_route(model_config(), window());
+    let mut inbound = message("draw three kittens");
+    inbound.reply = service.target();
+    let driver = service.driver(&endpoint);
+    run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        inbound.clone(),
+        Arc::clone(&driver),
     )
-    .await
-    .expect("session finishes");
-    (capture, http)
+    .await;
+    inbound.message_id = MessageId::Native("next".into());
+    run_session(runner, route, inbound, driver).await;
+
+    let case = format!("{service:?} {failure:?}");
+    let calls = calls.lock();
+    let files: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| matches!(method.as_str(), "sendPhoto" | "media"))
+        .collect();
+    assert_eq!(files.len(), attempt.min(3), "{case}");
+    for (index, (_, body)) in files.iter().enumerate() {
+        assert!(body.contains(&format!("image {}", index + 1)), "{case}");
+    }
+    let sends = calls.iter().filter(|(method, body)| {
+        method == "sendPhoto" || (method == "messages" && answer_text(body).is_none())
+    });
+    assert_eq!(sends.count(), files.len(), "{case}");
+    let (errors, notices): ([_; 3], &[_]) = match failure {
+        FailedPart::TextUnconfirmed => {
+            let first_text = calls
+                .iter()
+                .find_map(|(_, body)| answer_text(body))
+                .unwrap();
+            assert!(first_text.starts_with(text.trim_end()), "{case}");
+            ([None; 3], &[])
+        }
+        FailedPart::PhotoUnconfirmed => (
+            [None, Some("delivery unconfirmed"), Some("upload failed")],
+            &[
+                "did not complete: asset-3.png (chat-asset:3)",
+                "may not have arrived: asset-2.png (chat-asset:2)",
+            ],
+        ),
+        FailedPart::PhotoRefused => (
+            [None, Some("upload failed"), Some("upload failed")],
+            &["did not complete: asset-2.png (chat-asset:2), asset-3.png (chat-asset:3)"],
+        ),
+    };
+    assert_eq!(models.requests(), 4, "{case}");
+    let prompt = models.prompt(3);
+    let warnings: Vec<_> = prompt
+        .iter()
+        .flat_map(|(_, text)| text.lines())
+        .filter_map(|line| line.split_once("a previous asset send "))
+        .map(|(_, warning)| warning.split_once(". ").unwrap().0)
+        .collect();
+    assert_eq!(warnings, notices, "{case}");
+    let audit = capture.events_where(
+        "dekopon_agent::audit",
+        &[("audit.event", "agent.asset.send")],
+    );
+    assert_eq!(audit.len(), 3, "{case}");
+    for ((file, error), id) in audit.iter().zip(errors).zip(["1", "2", "3"]) {
+        assert_eq!(file.field("asset.id"), Some(id), "{case}");
+        assert_eq!(
+            file.field("dispatched"),
+            Some(if error.is_none() { "true" } else { "false" }),
+            "{case}"
+        );
+        assert_eq!(file.field("error"), error, "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_telegram_photo_without_an_acknowledgement_may_have_arrived() {
+    partial_final_reply(Service::Telegram, FailedPart::PhotoUnconfirmed).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_whatsapp_photo_without_an_acknowledgement_may_have_arrived() {
+    partial_final_reply(Service::WhatsApp, FailedPart::PhotoUnconfirmed).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_text_failure_after_every_photo_still_records_each_photo_dispatched() {
-    let (capture, _) = run_three_images_on_telegram(3, &"x".repeat(1_100)).await;
-    assert_eq!(dispatched(&capture, "true"), ids(1..=3));
-    assert!(dispatched(&capture, "false").is_empty());
+    for service in [Service::Telegram, Service::WhatsApp] {
+        partial_final_reply(service, FailedPart::TextUnconfirmed).await;
+    }
 }
 
 fn answer_text(request: &str) -> Option<String> {
@@ -921,7 +1000,7 @@ async fn a_kept_answer_and_the_next_one_arrive_whole_beside_one_file_on_every_ot
         (
             &telegram_http,
             "sendPhoto",
-            telegram_inbound().reply,
+            Service::Telegram.target(),
             telegram(&telegram_http.base).driver(),
         ),
         (
@@ -944,7 +1023,6 @@ async fn a_kept_answer_and_the_next_one_arrive_whole_beside_one_file_on_every_ot
                 "127.0.0.1:0".parse().unwrap(),
                 &whatsapp_http.base,
                 "secret",
-                LivenessSettings::default(),
             )
             .driver(),
         ),
@@ -1024,9 +1102,9 @@ async fn kept_answer_with_a_file(reply: ReplyTarget, driver: Arc<dyn ChatDriver>
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_photo_failure_after_an_earlier_photo_records_only_the_delivered_one() {
-    let (capture, _) = run_three_images_on_telegram(1, "Three kittens.").await;
-    assert_eq!(dispatched(&capture, "true"), ids([1]));
-    assert_eq!(dispatched(&capture, "false"), ids([2, 3]));
+    for service in [Service::Telegram, Service::WhatsApp] {
+        partial_final_reply(service, FailedPart::PhotoRefused).await;
+    }
 }
 
 pub(super) fn post_listing() -> ResponseEnvelope {
@@ -1815,14 +1893,7 @@ async fn each_chat_driver_declares_its_attachments_per_reply() {
         ("telegram", telegram(endpoint).driver(), one_at_a_time(4)),
         (
             "whatsapp",
-            whatsapp_transport(
-                "wa",
-                "127.0.0.1:0".parse().unwrap(),
-                endpoint,
-                "secret",
-                LivenessSettings::default(),
-            )
-            .driver(),
+            whatsapp_transport("wa", "127.0.0.1:0".parse().unwrap(), endpoint, "secret").driver(),
             one_at_a_time(4),
         ),
     ];

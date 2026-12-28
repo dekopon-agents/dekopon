@@ -394,12 +394,7 @@ async fn a_jobs_turn_asks_with_buttons_and_a_press_answers_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jobs_turn_shows_typing_in_discord() {
     let http = spawn_http_mock(discord_handler(String::new()));
-    let driver = discord_with(
-        &http.base,
-        MessageContent::Withheld,
-        liveness_settings(LivenessMode::Native),
-    )
-    .driver();
+    let driver = discord(&http.base).driver();
     let config = json!({"name": "dev", "kind": "discordGateway", "botTokenEnv": "BOT",
         "indicators": {"mode": "native"}});
     let mut served = Served::new(config, Starter::JobEnd, answer("Done counting."), driver).await;

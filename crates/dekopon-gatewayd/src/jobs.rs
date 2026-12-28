@@ -376,13 +376,17 @@ impl Row {
         }
     }
 
-    fn subagents(&self, now: Instant) -> Vec<dekopon_process::SubagentSummary> {
+    fn subagents(
+        &self,
+        now: Instant,
+        include: impl Fn(&Attached) -> bool,
+    ) -> Vec<dekopon_process::SubagentSummary> {
         match &self.state {
             RowState::Running { subagents, .. } => {
                 let mut notes = dekopon_process::SubagentNotes::default();
-                for entry in subagents {
+                for entry in subagents.iter().filter(|entry| include(entry)) {
                     let mut summary = entry.note.lock().clone();
-                    summary.remaining =
+                    summary.details.remaining =
                         entry.child.upgrade().and_then(|child| child.remaining(now));
                     notes.update(summary);
                 }
@@ -395,7 +399,7 @@ impl Row {
     fn summary(&self, now: Instant) -> JobSummary {
         JobSummary {
             id: self.id,
-            subagents: self.subagents(now),
+            subagents: self.subagents(now, |_| true),
             state: match &self.state {
                 RowState::Running { .. } => JobState::Running {
                     elapsed: now.saturating_duration_since(self.started),
@@ -788,16 +792,11 @@ impl Jobs {
             };
             let now = Instant::now();
             let (scope, assets) = ended.assets.unzip();
-            let mut subagents = row.subagents(now);
-            let attached: BTreeSet<_> = subagents.iter().map(|entry| entry.id.clone()).collect();
-            subagents.extend(
-                ended
-                    .subagents
-                    .into_iter()
-                    .filter(|entry| !attached.contains(&entry.id)),
-            );
+            let mut subagents = dekopon_process::SubagentNotes::default();
+            subagents.collect(&row.subagents(now, |entry| entry.id.is_some()));
+            subagents.collect(&ended.subagents);
             let result = Arc::new(JobResult {
-                subagents,
+                subagents: subagents.snapshot(),
                 outcome,
                 exit: ended.exit,
                 output: ended.output,
@@ -1281,7 +1280,7 @@ impl Jobs {
             match &row.state {
                 RowState::Running { subagents, .. } => {
                     for entry in subagents.iter().rev() {
-                        if entry.note.lock().id != address {
+                        if entry.note.lock().details.id != address {
                             continue;
                         }
                         if entry.child.upgrade().is_some_and(|child| child.stop()) {
@@ -1291,7 +1290,11 @@ impl Jobs {
                     }
                 }
                 RowState::Finished { result, .. } => {
-                    if result.subagents.iter().any(|child| child.id == address) {
+                    if result
+                        .subagents
+                        .iter()
+                        .any(|child| child.details.id == address)
+                    {
                         refusal = JobRefusal::SubagentEnded(id);
                     }
                 }
@@ -1406,9 +1409,10 @@ impl Jobs {
             .rows
             .iter()
             .find(|row| row.id == id && row.owner == *owner)
-            .map(|row| row.subagents(Instant::now()));
-        let describe =
-            |child: &dekopon_process::SubagentSummary| format!("{} {:?}", child.id, child.task);
+            .map(|row| row.subagents(Instant::now(), |entry| entry.id.is_some()));
+        let describe = |child: &dekopon_process::SubagentSummary| {
+            format!("{} {:?}", child.details.id, child.details.task)
+        };
         let choices = match children.as_deref() {
             Some([one]) => describe(one),
             Some([one, two]) => format!("{} and {}", describe(one), describe(two)),
@@ -1702,7 +1706,7 @@ impl FinishedJob {
             if let Some(notice) = &mut notice {
                 body.truncate(notice.metadata);
                 body.insert_str(0, late);
-                notice.metadata = fit_notice(&mut body, &notice.result.output);
+                notice.metadata = fit_notice(&mut body, &notice.result);
             } else {
                 body.insert_str(0, late);
             }
@@ -1740,17 +1744,37 @@ pub(crate) fn notice_text_room() -> usize {
 }
 
 fn notice_body(mut body: String, source: &str, result: &JobResult) -> (String, usize) {
-    for subagent in &result.subagents {
-        body.push_str(&format!("{subagent}\n"));
-    }
     body.push_str(&source[..floor_boundary(source, MAX_INBOUND_TEXT_BYTES)]);
     body.push('\n');
-    let metadata = fit_notice(&mut body, &result.output);
+    let metadata = fit_notice(&mut body, result);
     (body, metadata)
 }
 
-pub(crate) fn fit_notice(body: &mut String, output: &JobOutput) -> usize {
-    let window = match output.fit(|text| body.len() + text.len() <= MAX_INBOUND_TEXT_BYTES) {
+pub(crate) fn fit_notice(body: &mut String, result: &JobResult) -> usize {
+    fit_notice_for(body, result, None, None)
+}
+
+pub(crate) fn fit_notice_for(
+    body: &mut String,
+    result: &JobResult,
+    turn: Option<dekopon_process::SubagentTurn>,
+    limit: Option<dekopon_process::SubagentLimit>,
+) -> usize {
+    let mut reports = String::new();
+    let mut omitted = false;
+    for run in &result.subagents {
+        let line = run.for_parent(turn, limit).to_string();
+        if reports.len() + line.len() + 1 >= MAX_INBOUND_TEXT_BYTES {
+            omitted = true;
+            break;
+        }
+        reports.push('\n');
+        reports.push_str(&line);
+    }
+    let mut window = match result
+        .output
+        .fit(|text| body.len() + text.len() + reports.len() <= MAX_INBOUND_TEXT_BYTES)
+    {
         Ok((text, _)) => text,
         Err(error) if error.minimum.len() < MAX_INBOUND_TEXT_BYTES => error.minimum,
         Err(error) => {
@@ -1759,6 +1783,18 @@ pub(crate) fn fit_notice(body: &mut String, output: &JobOutput) -> usize {
                 .to_owned()
         }
     };
+    let header = body.lines().next().map_or(0, str::len);
+    let room = MAX_INBOUND_TEXT_BYTES.saturating_sub(header + 1 + window.len());
+    if omitted || reports.len() > room {
+        const HINT: &str =
+            "\n[gateway: more subagent results omitted. Use wait with this job ID to read them.]";
+        let end = reports.floor_char_boundary(room.saturating_sub(HINT.len()));
+        reports.truncate(reports[..end].rfind('\n').unwrap_or(0));
+        if HINT.len() <= room {
+            reports.push_str(HINT);
+        }
+    }
+    window.push_str(&reports);
     push_window(body, &window, MAX_INBOUND_TEXT_BYTES)
 }
 
@@ -2470,6 +2506,57 @@ pub(crate) mod tests {
     const WAIT: Duration = Duration::from_secs(10);
 
     #[test]
+    fn a_crowded_notice_keeps_whole_reports_and_points_to_wait_for_the_rest() {
+        let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
+        let result = JobResult {
+            output: JobOutput::inline(
+                "result".repeat(4000),
+                Receipt {
+                    bytes: 24000,
+                    lines: 1,
+                    copy: CopyStatus::NotKept {
+                        reason: "no workspace".into(),
+                    },
+                },
+                Some(Arc::default()),
+            ),
+            outcome: JobOutcome::Succeeded,
+            exit: ExitCode::SUCCESS,
+            assets: Vec::new(),
+            asset_errors: Vec::new(),
+            subagents: (1..=500)
+                .map(|id| dekopon_process::SubagentSummary {
+                    details: dekopon_process::SubagentDetails {
+                        id: format!("s{id}"),
+                        model: "reviewer".into(),
+                        task: "review".into(),
+                        remaining: None,
+                        unread: 0,
+                        unavailable: None,
+                    },
+                    run: 1,
+                    one_shot: None,
+                    report: Some(dekopon_process::SubagentReport::Completed(
+                        "completed · reviewer high · 20 s · 10 tokens".into(),
+                    )),
+                })
+                .collect(),
+        };
+        fit_notice(&mut body, &result);
+        assert!(body.len() <= MAX_INBOUND_TEXT_BYTES);
+        assert!(body.starts_with("[gateway: job 1 finished, exit 0, after 1s]\n"));
+        assert!(body.contains(&result.output.receipt.to_string()));
+        assert!(body.contains("[s1 completed"));
+        assert!(!body.contains("[s500 completed"));
+        assert!(
+            body.lines()
+                .filter(|line| line.starts_with("[s"))
+                .all(|line| line.ends_with("10 tokens]"))
+        );
+        assert!(body.ends_with("Use wait with this job ID to read them.]"));
+    }
+
+    #[test]
     fn a_notice_preserves_the_receipt_or_reports_an_impossible_fit() {
         for reason in [
             "no workspace".to_owned(),
@@ -2486,10 +2573,18 @@ pub(crate) mod tests {
             );
             let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
             body.push_str(&"🌱".repeat(5000));
-            let metadata = fit_notice(&mut body, &output);
+            let result = JobResult {
+                subagents: Vec::new(),
+                output,
+                outcome: JobOutcome::Succeeded,
+                exit: ExitCode::SUCCESS,
+                assets: Vec::new(),
+                asset_errors: Vec::new(),
+            };
+            let metadata = fit_notice(&mut body, &result);
             assert!(body.starts_with("[gateway: job 1 finished, exit 0, after 1s]\n"));
             assert!(body.len() <= MAX_INBOUND_TEXT_BYTES);
-            let receipt = output.receipt.to_string();
+            let receipt = result.output.receipt.to_string();
             if receipt.len() < MAX_INBOUND_TEXT_BYTES {
                 assert!(body[metadata..].ends_with(&receipt));
                 assert!(body[metadata..].starts_with("Warning: truncated output"));

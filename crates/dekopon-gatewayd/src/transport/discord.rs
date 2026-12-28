@@ -20,7 +20,7 @@ use super::{PostFate, SeenIds, catchup, marks};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
-    config::{DISCORD_ENDPOINT, LivenessMode, LivenessSettings},
+    config::DISCORD_ENDPOINT,
     progress::{ProgressDetail, ProgressText},
     transport::{
         AckToken, Arrival, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
@@ -96,7 +96,6 @@ pub(crate) struct DiscordTransport {
     seen: SeenIds,
     look: Option<catchup::Look<missed::Chat>>,
     mark_flush: Option<BoxFuture<'static, ()>>,
-    native: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -358,7 +357,6 @@ impl DiscordTransport {
         endpoint: String,
         token: String,
         message_content: MessageContent,
-        liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
         let http = client()?;
         let production = endpoint == DISCORD_ENDPOINT;
@@ -398,7 +396,6 @@ impl DiscordTransport {
             seen: SeenIds::new(DEDUP_CAPACITY),
             look: None,
             mark_flush: None,
-            native: liveness.mode == LivenessMode::Native,
         })
     }
 
@@ -1295,7 +1292,7 @@ impl DiscordTransport {
                 channel_id: channel_id.clone(),
                 reply_to: (!direct).then(|| message_id.clone()),
             },
-            liveness: self.native.then_some(LivenessTarget::Discord {
+            liveness: Some(LivenessTarget::Discord {
                 channel_id,
                 message_id,
                 conversation_id,
@@ -3124,10 +3121,6 @@ mod unit_tests {
             UNREACHABLE.to_owned(),
             "test-token".to_owned(),
             MessageContent::Withheld,
-            LivenessSettings {
-                mode: LivenessMode::Native,
-                ..LivenessSettings::default()
-            },
         )
         .expect("transport builds")
     }
@@ -4574,7 +4567,6 @@ mod unit_tests {
             endpoint,
             "test-token".to_owned(),
             MessageContent::Withheld,
-            LivenessSettings::default(),
         )
         .unwrap();
         transport.identity = TransportIdentity {
@@ -4844,21 +4836,8 @@ mod unit_tests {
 
     #[tokio::test]
     async fn a_routed_message_carries_its_liveness_coordinates() {
-        let identity = TransportIdentity {
-            user_id: Some("999".to_owned()),
-            handle: None,
-        };
         let mut publishing = transport("elote");
-        publishing.identity = identity.clone();
-        let mut quiet = DiscordTransport::new(
-            "elote".to_owned(),
-            UNREACHABLE.to_owned(),
-            "test-token".to_owned(),
-            MessageContent::Withheld,
-            LivenessSettings::default(),
-        )
-        .expect("transport builds");
-        quiet.identity = identity;
+        publishing.identity.user_id = Some("999".to_owned());
 
         let span = receive_span(ChatTransportKind::Discord);
         let routed = publishing
@@ -4874,18 +4853,6 @@ mod unit_tests {
                 message_id: "200".to_owned(),
                 conversation_id: "100".to_owned(),
             })
-        );
-
-        let span = receive_span(ChatTransportKind::Discord);
-        let routed = quiet
-            .routable(&message(json!({})), &span)
-            .instrument(span.clone())
-            .await
-            .expect("a routable message")
-            .expect("the message still routes");
-        assert!(
-            routed.liveness.is_none(),
-            "liveness off leaves nothing for the policy to render on"
         );
     }
 

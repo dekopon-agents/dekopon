@@ -3,9 +3,7 @@ use std::{sync::Arc, time::Duration};
 use dekopon_agent::{
     BrokerLeg, ShellRuntime,
     arrival::AnswerBy,
-    prompt::{
-        PromptError, PromptLimits, PromptOutcome, SessionInputs, line_under, run_prompt_session,
-    },
+    prompt::{PromptError, PromptLimits, PromptOutcome, SessionInputs, run_prompt_session},
 };
 use dekopon_broker_protocol::{BrokerClient, ClientError, gateway_control::MESSAGE_CAPABILITY};
 use dekopon_core::{Effort, RemoteText};
@@ -80,6 +78,7 @@ pub(crate) enum ChildRefusal {
     Busy,
     OverBudget(Refusal, Result<HelperId, Unavailable>),
     Deadline(Duration),
+    Steps(u32),
     Cancelled,
     Stopped(Result<HelperId, Unavailable>),
     Model {
@@ -100,6 +99,7 @@ pub(crate) use pickup::{
     Assignment, Destination, HelperId, HelperTurn, Histories, LogError, Unavailable, Undelivered,
 };
 
+mod report;
 mod subagent;
 pub(crate) use subagent::{Refused, Subagent};
 
@@ -150,6 +150,18 @@ impl Children {
         model: &str,
         task: Assignment,
     ) -> Result<String, ChildRefusal> {
+        let outcome = self.execute(parent, model, task).await;
+        let ending = report::Ending::of(&outcome);
+        tracing::Span::current().record("subagent.outcome", ending.label());
+        outcome.map(|result| bounded(result.answer, ANSWER_LIMIT))
+    }
+
+    async fn execute(
+        &self,
+        parent: Arc<ParentCall>,
+        model: &str,
+        task: Assignment,
+    ) -> Result<PromptOutcome, ChildRefusal> {
         let config = parent
             .origin
             .routes
@@ -163,15 +175,13 @@ impl Children {
         {
             return Err(ChildRefusal::UnbudgetedModel);
         }
-        let budget = parent
-            .tree
-            .remaining()
-            .min(self.broker.frame.io_timeout)
-            .saturating_sub(CUTOFF_MARGIN);
+        let window = parent.tree.remaining().min(self.broker.frame.io_timeout);
+        let budget = window.saturating_sub(CUTOFF_MARGIN);
         if budget.is_zero() {
             return Err(ChildRefusal::Deadline(budget));
         }
-        let cutoff = tokio::time::Instant::now() + budget;
+        let start = tokio::time::Instant::now();
+        let cutoff = start + budget;
         let ticket = self
             .owner
             .reserve(&self.threads)
@@ -179,7 +189,7 @@ impl Children {
         let (id, preview) = task.identity()?;
         let durable = self.calls.histories.for_turn(parent.origin.route.memory);
         let running = Subagent::launch(id, model, preview, cutoff.into_std(), budget, durable);
-        tokio::select! {
+        let outcome = tokio::select! {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
             () = tokio::time::sleep_until(cutoff) => {
@@ -187,7 +197,11 @@ impl Children {
                 Err(ChildRefusal::Deadline(budget))
             },
             answer = self.child(&parent, config, task, ticket, &running) => answer,
+        };
+        if let Some(run) = running.child.started.get() {
+            run.report(&running.child, &outcome, start.elapsed());
         }
+        outcome
     }
 
     pub(crate) fn client(&self) -> Result<BrokerClient, ClientError> {
@@ -198,6 +212,37 @@ impl Children {
         )
     }
 
+    async fn runtime(
+        &self,
+        parent: &ParentCall,
+        origin: Origin,
+        config: Arc<ModelConfig>,
+        running: &subagent::Running,
+    ) -> Result<ShellRuntime<BrokerLeg>, ChildRefusal> {
+        let client = self.client().map_err(failed)?;
+        let invoker = BrokerLeg::connect(client, parent.claim.clone())
+            .await
+            .map_err(failed)?
+            .with_identifiers(origin.identifiers.clone())
+            .with_cancel_signal(running.signal.clone())
+            .with_call_watch(Watch::child(
+                Arc::clone(&self.calls),
+                Arc::new(origin),
+                config,
+            ));
+        let calls = parent.tree.calls().clone();
+        Ok(ShellRuntime {
+            invoker,
+            limits: ShellLimits {
+                max_capability_calls: calls.maximum(),
+                timeout: parent.origin.route.script_timeout,
+                ..ShellLimits::default()
+            },
+            calls,
+            threads: self.threads.clone(),
+        })
+    }
+
     async fn child(
         &self,
         parent: &Arc<ParentCall>,
@@ -205,51 +250,33 @@ impl Children {
         task: Assignment,
         ticket: Ticket,
         running: &subagent::Running,
-    ) -> Result<String, ChildRefusal> {
+    ) -> Result<PromptOutcome, ChildRefusal> {
         let helper = parent.origin.tally.helper();
-        let client = self.client().map_err(failed)?;
-        let calls = parent.tree.calls().clone();
         let caller = parent.origin.caller.child(running.child.id);
         let notes = Arc::new(dekopon_concurrency::Mutex::new(
             "child.notes",
             Default::default(),
         ));
-        let leg = BrokerLeg::connect(client, parent.claim.clone())
-            .await
-            .map_err(failed)?
-            .with_identifiers(parent.origin.identifiers.clone())
-            .with_cancel_signal(running.signal.clone())
-            .with_call_watch(Watch::child(
-                Arc::clone(&self.calls),
-                Arc::new(Origin {
-                    caller,
-                    parent: Some(running.child.id),
-                    notes: Arc::clone(&notes),
-                    tally: Arc::clone(&helper.tally),
-                    ..(*parent.origin).clone()
-                }),
-                Arc::clone(&config),
-            ));
+        let origin = Origin {
+            caller,
+            parent: Some(running.child.id),
+            notes: Arc::clone(&notes),
+            tally: Arc::clone(&helper.tally),
+            ..(*parent.origin).clone()
+        };
+        let runtime = self
+            .runtime(parent, origin, Arc::clone(&config), running)
+            .await?;
         let may_ask = match caller {
-            Caller::Subagent(Parent::Free(_)) if leg.is_granted(MESSAGE_CAPABILITY) => {
-                MayAsk::Granted(calls.clone())
+            Caller::Subagent(Parent::Free(_)) if runtime.invoker.is_granted(MESSAGE_CAPABILITY) => {
+                MayAsk::Granted(runtime.calls.clone())
             }
             Caller::Turn | Caller::Job(_) | Caller::Subagent(_) => MayAsk::Ungranted,
         };
         let route = &parent.origin.route;
         let limits = PromptLimits {
             max_steps: route.limits.max_steps,
-            max_capability_calls: calls.maximum(),
-        };
-        let runtime = ShellRuntime {
-            invoker: leg,
-            limits: ShellLimits {
-                max_capability_calls: calls.maximum(),
-                timeout: route.script_timeout,
-                ..ShellLimits::default()
-            },
-            calls,
-            threads: self.threads.clone(),
+            max_capability_calls: runtime.calls.maximum(),
         };
         let instructions = runtime
             .invoker
@@ -281,7 +308,7 @@ impl Children {
                 Work::Turn,
                 move || {
                     // A stopped helper's last call reports after its caller has given up, so its thread holds this.
-                    let _helper = helper;
+                    let active = helper;
                     span.in_scope(|| {
                         let model = models
                             .client_bound(&config, model_runtime, child.model_watch())
@@ -299,12 +326,20 @@ impl Children {
                             &owner,
                             &runtime.invoker,
                             &child,
-                            pickup::Launch { jobs: &jobs, caller, may_ask, model: model.model_key() },
+                            pickup::Launch {
+                                jobs: &jobs,
+                                caller,
+                                may_ask,
+                                model: model.model_key(),
+                                tally: &active.tally,
+                                default_effort: config.effort(),
+                            },
                         )?;
                         let options = options
                             .with_effort(attempt.spawn.effort)
                             .with_prompt_cache_key(&attempt.spawn.cache_key);
-                        let save = |step: dekopon_agent::prompt::HelperStep<'_>| child.checkpoint(step);
+                        let save =
+                            |step: dekopon_agent::prompt::HelperStep<'_>| child.checkpoint(step);
                         let observe = |messages: &[_]| child.log.lock().update(messages);
                         let inputs = SessionInputs::new(&attempt.prompt, limits)
                             .observing_checkpoint(&observe)
@@ -319,12 +354,12 @@ impl Children {
                             .with_step_writer(&save)
                             .with_receipt(attempt.receipt.take());
                         let outcome = run_prompt_session(model.as_ref(), &runtime, inputs, &[]).0;
+                        let usage = active.tally.usage();
+                        span.record("usage.total_tokens", usage.tokens);
+                        span.record("usage.cost", usage.dollars);
                         let pending = live.histories.finish(attempt, child, &outcome);
                         Ok::<_, ChildRefusal>(move || {
                             let history = live.histories.publish(pending);
-                            if let Err(error) = &history {
-                                dekopon_core::warn_event!(event: "helper_history_unavailable", class: "history", error: error);
-                            }
                             Finished {
                                 outcome,
                                 upstream,
@@ -343,8 +378,12 @@ impl Children {
                 ))
             })?
             .await
-            .map_err(|_closed| ChildRefusal::Failed("the child's thread ended".to_owned()))?
-            .map_err(failed)??;
+            .map_err(|error| ChildRefusal::Failed(format!("the child's thread ended: {error}")))
+            .and_then(|joined| joined.map_err(failed))
+            .inspect_err(|_| {
+                running.child.note.lock().details.unavailable =
+                    Some(Unavailable::Incomplete.to_string());
+            })??;
         if running.child.cancelled_by(subagent::CancelledBy::Stop) && !parent.tree.is_cancelled() {
             return Err(ChildRefusal::Stopped(result.history));
         }
@@ -354,7 +393,7 @@ impl Children {
         if let Some(progress) = &parent.origin.progress {
             progress.child_answered(&result.upstream);
         }
-        Ok(reported(outcome))
+        Ok(outcome)
     }
 }
 
@@ -378,6 +417,8 @@ fn refusal(
     | PromptError::OutOfTokens(refusal) = error
     {
         ChildRefusal::OverBudget(refusal, pickup)
+    } else if let PromptError::MaxSteps { maximum } = error {
+        ChildRefusal::Steps(maximum)
     } else if let PromptError::OutOfTime { allowed } = error {
         ChildRefusal::Deadline(allowed)
     } else if matches!(
@@ -427,17 +468,6 @@ fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
          picture or file a command makes for the chat is lost, so leave those to the agent that \
          started you{asking}]"
     )
-}
-
-fn reported(outcome: PromptOutcome) -> String {
-    match outcome.limit {
-        Some(limit) => {
-            let line = limit.to_string();
-            let room = ANSWER_LIMIT.saturating_sub(line.len() + "\n\n".len());
-            line_under(&bounded(outcome.answer, room), &line)
-        }
-        None => bounded(outcome.answer, ANSWER_LIMIT),
-    }
 }
 
 fn bounded(mut answer: String, limit: usize) -> String {
@@ -1149,6 +1179,7 @@ pub(crate) mod tests {
                 .snapshot()
                 .last()
                 .unwrap()
+                .details
                 .id
                 .clone()
         }
@@ -1285,7 +1316,7 @@ pub(crate) mod tests {
 
     fn first_id(parent: &ParentCall) -> HelperId {
         HelperId(
-            parent.origin.notes.lock().runs.snapshot()[0].id[1..]
+            parent.origin.notes.lock().runs.snapshot()[0].details.id[1..]
                 .parse()
                 .unwrap(),
         )
@@ -1338,6 +1369,12 @@ pub(crate) mod tests {
                 (Stop::ParentCancel, Err(ChildRefusal::Cancelled))
                     | (Stop::Cutoff, Err(ChildRefusal::Deadline(_)))
             ));
+            if let Stop::Cutoff = stop {
+                let runs = parent.origin.notes.lock().runs.snapshot();
+                assert!(runs[0].to_string().ends_with(&format!(
+                    r#"dekopon agent message {id} "..." goes on from here]"#
+                )));
+            }
             drop((parent, turn));
             fixture.drain().await;
             let turn = fixture.register(&claim, &fixture.tree(Duration::from_secs(60)));
@@ -1640,21 +1677,43 @@ pub(crate) mod tests {
         Arc::get_mut(&mut fixture.children).unwrap().models =
             Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
 
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
         let answer = fixture
-            .writer(Duration::from_secs(60), task("count the files"))
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("count the files"))
             .await
             .unwrap();
-
+        assert_eq!(answer, "two files read");
+        fixture.drain().await;
+        let refused = fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("check again"))
+            .await;
         assert!(
-            answer.starts_with("two files read\n\nI'm at 99% of my token budget"),
-            "{answer}"
+            matches!(refused, Err(ChildRefusal::OverBudget(..))),
+            "{refused:?}"
         );
+        let runs = parent.origin.notes.lock().runs.snapshot();
+        assert_eq!(runs.len(), 2);
+        for run in runs {
+            let line = run.to_string();
+            assert!(
+                line.ends_with("cannot continue: your token budget ran out]"),
+                "{line}"
+            );
+        }
         assert_eq!(model.requests(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_with_little_time_left_hands_its_parent_the_findings() {
         let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        fixture.broker.messaging.store(true, Ordering::Release);
         let model = crate::tests::ModelScript::new([
             crate::tests::script_call("echo the first file"),
             crate::tests::answer("one file read"),
@@ -1675,15 +1734,29 @@ pub(crate) mod tests {
             Duration::from_secs(265),
         );
 
-        let answer = fixture
+        let outcome = fixture
             .children
             .child(&parent, config, task("read the files"), ticket, &running)
-            .await
-            .unwrap();
-
+            .await;
+        running.child.started.get().unwrap().report(
+            &running.child,
+            &outcome,
+            Duration::from_secs(240),
+        );
         assert_eq!(
-            answer,
-            "one file read\n\nStopped at its limit of 265 seconds before finishing."
+            running.child.note.lock().to_string(),
+            format!(
+                r#"[{id} timed out after 240 s, findings above · local-qwen default · tokens unknown · dekopon agent message {id} "..." goes on from here]"#,
+                id = running.child.id
+            ),
+        );
+        let answer = outcome.unwrap();
+        assert_eq!(answer.answer, "one file read");
+        assert_eq!(
+            answer.limit,
+            Some(Limit::Time {
+                allowed: Duration::from_secs(265)
+            })
         );
         assert_eq!(model.requests(), 2);
         let prompts = model.prompts.lock();
@@ -1735,9 +1808,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
+        assert_eq!(answer.answer, "one file read");
         assert_eq!(
-            answer,
-            "one file read\n\nStopped at its limit of 265 seconds before finishing."
+            answer.limit,
+            Some(Limit::Time {
+                allowed: Duration::from_secs(265)
+            })
         );
         let asked: Vec<_> = (0..4)
             .map(|_| {
@@ -1811,23 +1887,6 @@ pub(crate) mod tests {
         assert!(keys.iter().all(|key| key.starts_with("gatewayd-subagent-")));
         let prompts = fixture.script.prompts.lock();
         assert!(prompts.iter().all(|prompt| !prompt.contains("last reply")));
-    }
-
-    #[test]
-    fn an_oversized_answer_is_cut_above_its_limit_line() {
-        let answer = reported(PromptOutcome {
-            answer: "€".repeat(30_000),
-            limit: Some(Limit::Steps { maximum: 8 }),
-            disposition: dekopon_agent::prompt::ReplyDisposition::Send,
-            model_turns: 9,
-            script_calls: 8,
-            capability_invocations: 8,
-            suggestions: Vec::new(),
-        });
-        assert!(answer.len() <= ANSWER_LIMIT);
-        assert!(answer.ends_with(&format!(
-            "{ANSWER_CUT}\n\nStopped at the limit of 8 steps before finishing."
-        )));
     }
 
     #[tokio::test(flavor = "multi_thread")]

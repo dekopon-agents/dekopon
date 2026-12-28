@@ -1083,7 +1083,7 @@ async fn cut_job_report(channel: &str, how: End) -> World {
     let root = world.followed(channel).await;
     world.see(|chats| {
         chats.scripted.extend([
-            script_call("sleep 1 && echo built-$((20 + 3)) &"),
+            script_call("build && echo built-$((20 + 3)) &"),
             answer("started"),
         ])
     });
@@ -1094,6 +1094,19 @@ async fn cut_job_report(channel: &str, how: End) -> World {
         ASKER,
         "<@U0BOTBOT> build the release",
     ));
+    world
+        .until(
+            "the starting turn closed with the build still running",
+            |world| {
+                world.see(|chats| chats.build_stdout.is_some() && chats.posts.len() == 2)
+                    && matches!(&world.running()[..], [job] if job.ends_with("job-1.jsonl"))
+            },
+        )
+        .await;
+    assert_eq!(world.posted()[1], "started");
+    assert_eq!(world.asked().len(), 3);
+    // The shell waits for EOF on the broker's stdout before it runs echo.
+    drop(world.see(|chats| chats.build_stdout.take().unwrap()));
     world.asleep(5).await;
     assert!(world.shown().contains("built-23"), "{}", world.shown());
     first.end().await;

@@ -929,7 +929,6 @@ pub(crate) async fn admitted(origin: &str, webhook: &Value) -> (WhatsappTranspor
         "secret".to_owned(),
         "verify".to_owned(),
         "TOKEN_SENTINEL".to_owned(),
-        LivenessSettings::default(),
     )
     .expect("transport");
     webhook::serve(
