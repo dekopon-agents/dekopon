@@ -63,11 +63,17 @@ fn check_list<T: Ord + ToString>(path: &str, values: &[T], problems: &mut Vec<To
     }
 }
 
-pub(crate) fn permits(
+pub(crate) enum Check {
+    Local,
+    GeneratePermits,
+}
+
+pub(crate) fn check(
     principals: &BTreeMap<PrincipalId, PrincipalConfig>,
     sets: &BTreeMap<ToolSetName, ToolSet>,
     rooms: &BTreeMap<RoomName, Room>,
     world: &PolicyWorld,
+    check: Check,
 ) -> Result<String, ConfigError> {
     if sets.is_empty()
         && rooms.is_empty()
@@ -121,11 +127,17 @@ pub(crate) fn permits(
             }
         }
     }
-    let groups = world.action_groups();
-    check_sets(sets, world, &groups, &mut problems);
+    let groups = match check {
+        Check::Local => None,
+        Check::GeneratePermits => Some(world.action_groups()),
+    };
+    check_sets(sets, world, groups.as_ref(), &mut problems);
     if !problems.is_empty() {
         return Err(ConfigError::Tools { problems });
     }
+    let Some(groups) = groups else {
+        return Ok(String::new());
+    };
     let mut text = String::new();
     for (person, place, name, set) in grants {
         let (scope, condition) = match place {
@@ -192,7 +204,7 @@ impl Room {
 fn check_sets(
     sets: &BTreeMap<ToolSetName, ToolSet>,
     world: &PolicyWorld,
-    groups: &BTreeMap<String, BTreeSet<&dekopon_core::CapabilityId>>,
+    groups: Option<&BTreeMap<String, BTreeSet<&dekopon_core::CapabilityId>>>,
     problems: &mut Vec<ToolProblem>,
 ) {
     let capabilities = world
@@ -212,12 +224,14 @@ fn check_sets(
         }
         check_list(&format!("toolSets.{name}.agents"), &set.agents, problems);
         check_list(&format!("toolSets.{name}.actions"), &set.actions, problems);
-        for action in &set.actions {
-            if !groups.contains_key(action) && !capabilities.contains(action.as_str()) {
-                problems.push(ToolProblem::UnknownAction {
-                    set: name.clone(),
-                    action: action.clone(),
-                });
+        if let Some(groups) = groups {
+            for action in &set.actions {
+                if !groups.contains_key(action) && !capabilities.contains(action.as_str()) {
+                    problems.push(ToolProblem::UnknownAction {
+                        set: name.clone(),
+                        action: action.clone(),
+                    });
+                }
             }
         }
         if let Some(login) = &set.login
