@@ -642,8 +642,20 @@ pub(crate) fn record_conversation(span: &tracing::Span, conversation: &Conversat
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingDelivery {
+    pub(crate) chats: usize,
+    pub(crate) sessions: usize,
+    pub(crate) controls: usize,
+    pub(crate) choices: usize,
+    pub(crate) untagged: bool,
+}
+
 #[derive(Debug)]
 pub(crate) enum TransportEvent {
+    #[cfg(test)]
+    Probe(tokio::sync::oneshot::Sender<PendingDelivery>),
     Connected {
         name: String,
         identity: TransportIdentity,
@@ -672,6 +684,8 @@ pub(crate) enum TransportEvent {
 impl TransportEvent {
     pub(crate) fn message_span(&self) -> tracing::Span {
         match self {
+            #[cfg(test)]
+            Self::Probe(_) => tracing::Span::none(),
             Self::Message(message) | Self::LateForward(message) | Self::Delivery(message, _) => {
                 message.receive_span.clone()
             }
