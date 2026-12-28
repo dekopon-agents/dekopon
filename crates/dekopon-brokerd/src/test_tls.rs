@@ -19,6 +19,10 @@ pub(crate) struct TestTls {
 
 impl TestTls {
     pub(crate) fn new() -> Self {
+        Self::for_names(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+    }
+
+    pub(crate) fn for_names(names: Vec<String>) -> Self {
         let now = time::OffsetDateTime::now_utc();
         let mut ca_params = CertificateParams::new(Vec::new()).expect("CA parameters");
         ca_params.not_before = now - time::Duration::days(1);
@@ -28,9 +32,7 @@ impl TestTls {
         let ca_key = KeyPair::generate().expect("generate CA key");
         let ca = ca_params.self_signed(&ca_key).expect("CA certificate");
 
-        let mut server_params =
-            CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-                .expect("server names");
+        let mut server_params = CertificateParams::new(names).expect("server names");
         server_params.not_before = ca_params.not_before;
         server_params.not_after = ca_params.not_after;
         server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];

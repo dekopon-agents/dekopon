@@ -40,18 +40,38 @@ fn rejects_zero_or_overbroad_configuration() {
 
 #[test]
 fn rejects_grant_entries_no_authority_can_match() {
-    for host in [" api.example.test", "*", "a/b", ""] {
+    for host in [
+        " api.example.test",
+        "a/b",
+        "",
+        "*",
+        "a.*.com",
+        "*example.com",
+        "*.example.com:8443",
+        "*.example.com:443",
+        "*.",
+        "*..example.com",
+        "*.example..com",
+        "*.-example.com",
+        "*.example.com.",
+        "*.example.com/path",
+        "*.*.example.com",
+        "*.127.0.0.1",
+        "*.example%2ecom",
+        "*.user@example.com",
+        "*.example.com#fragment",
+    ] {
         let error = BufferedHttpClient::authorized(
             grant(host.to_owned(), "GET"),
             HttpHostCeilings::default(),
             Duration::from_secs(1),
         )
-        .expect_err("an inexact host must not configure a client");
+        .expect_err("an invalid host must not configure a client");
         assert_eq!(
             error,
             ConfigurationError::InvalidGrant {
-                source: HttpConstraintsError::InvalidHost {
-                    value: host.to_owned()
+                source: HttpConstraintsError::InvalidHosts {
+                    hosts: vec![host.to_owned()]
                 }
             }
         );

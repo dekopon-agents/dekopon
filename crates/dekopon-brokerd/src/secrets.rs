@@ -16,7 +16,7 @@ use dekopon_broker::{
     BrokerBuildError, LoginFailure, MAX_SECRET_BINDINGS, SecretCatalog, SecretMaterial,
     SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
 };
-use dekopon_capability::{HttpPathRule, SecretUseGrantError};
+use dekopon_capability::{HostScope, HttpPathRule, SecretUseGrantError};
 use dekopon_concurrency::{OffloadTrace, offload};
 use dekopon_core::{
     CapabilityId, FileHygieneError, FileTier, Redacted, SecretDrn, SecretSinkKind,
@@ -2396,13 +2396,22 @@ fn entry_bindings(
     source: BoundSource<'_>,
     problems: &mut Vec<String>,
 ) -> Vec<SecretUseBinding> {
-    if destinations.is_empty()
-        || destinations
-            .iter()
-            .any(|destination| !valid_destination(destination))
-    {
+    if destinations.is_empty() {
         problems.push(format!(
             "{drn} destinations must be a nonempty list of host or host:port authorities"
+        ));
+    }
+    let scope = if entry
+        .iter()
+        .all(|binding| binding.sink == SecretSinkKind::Nothing)
+    {
+        HostScope::WithSubdomains
+    } else {
+        HostScope::Exact
+    };
+    for destination in scope.invalid_destinations(destinations) {
+        problems.push(format!(
+            "{drn} invalid destination {destination:?}: use an exact authority or, only for sink: none, a single entry per *.example.com pattern"
         ));
     }
     let (checks_operation, source) = match source {
@@ -2478,10 +2487,10 @@ fn entry_bindings(
             ));
         }
 
-        if let Some(host) = resolved
+        for host in resolved
             .allowed_hosts
             .iter()
-            .find(|host| !dekopon_http_host::destinations_cover(destinations, host.as_str()))
+            .filter(|host| !dekopon_http_host::destinations_cover(destinations, host.as_str()))
         {
             problems.push(format!(
                 "{} binding #{} allows host {host:?} outside the entry's destinations",
@@ -2516,15 +2525,6 @@ fn entry_bindings(
         bindings.push(resolved);
     }
     bindings
-}
-
-fn valid_destination(value: &str) -> bool {
-    !value.is_empty()
-        && value.trim() == value
-        && !value
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-        && !value.contains(['/', '?', '#', '@', '*'])
 }
 
 async fn read_map_bytes(
