@@ -39,7 +39,6 @@ impl Service {
                 "127.0.0.1:0".parse().unwrap(),
                 endpoint,
                 "app-fixture",
-                LivenessSettings::default(),
             )
             .driver(),
         }

@@ -353,7 +353,6 @@ async fn photo_burst_native_slack_and_discord_arrays_are_atomic_or_wholly_refuse
             http.base.clone(),
             "test-token".into(),
             MessageContent::Withheld,
-            liveness_settings(LivenessMode::Off),
         )
         .unwrap();
         discord.connect().await.unwrap();
