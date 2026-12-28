@@ -7,6 +7,10 @@ import unittest
 
 
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows/release.yml"
+PLAN = [
+    line for line in (WORKFLOW.parents[1] / "release-crates.txt").read_text().splitlines()
+    if line and not line.startswith("#")
+]
 DAILY = "You have published too many versions of this crate in the last 24 hours"
 PUBLISH_CORE = "cargo publish --locked --no-verify -p dekopon-core"
 PUBLISH_DEPENDENT = "cargo publish --locked --no-verify -p dekopon-concurrency"
@@ -31,7 +35,7 @@ curl() {
 }
 cargo() {
   echo "cargo $*" >> calls
-  if [[ -f refusal ]]; then
+  if [[ -f refusal && ${!#} == "$REFUSE_CRATE" ]]; then
     cat refusal >&2
     rm refusal
     return 101
@@ -42,12 +46,12 @@ sleep() { echo "sleep $*" >> calls; }
 
 
 class PublishCratesTests(unittest.TestCase):
-    def publish(self, refusal="", *, core_status=404, lag=False):
+    def publish(self, refusal="", *, refuse_crate="dekopon-core", core_status=404, lag=False, crates=PLAN[:2]):
         step = WORKFLOW.read_text().split("      - name: Publish in dependency order\n")[1]
         body = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n      - ", 1)[0])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "crates").write_text("dekopon-core\ndekopon-concurrency\n")
+            (root / "crates").write_text("\n".join(crates) + "\n")
             if refusal:
                 (root / "refusal").write_text(refusal + "\n")
             if lag:
@@ -61,6 +65,7 @@ class PublishCratesTests(unittest.TestCase):
                     "TMPDIR": directory,
                     "RELEASE_TAG": "v1.2.3",
                     "CORE_STATUS": str(core_status),
+                    "REFUSE_CRATE": refuse_crate,
                 },
                 text=True,
                 capture_output=True,
@@ -68,12 +73,38 @@ class PublishCratesTests(unittest.TestCase):
             )
             return result, (root / "calls").read_text().splitlines()
 
-    def test_daily_limit_stops_before_retry_or_dependent(self):
+    def test_publishes_the_whole_plan_in_order(self):
+        result, calls = self.publish(crates=PLAN)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(PLAN), 14)
+        self.assertEqual(calls, [
+            call for crate in PLAN
+            for call in (f"check {crate}", f"cargo publish --locked --no-verify -p {crate}", f"index {crate}")
+        ])
+
+    def test_daily_limit_skips_an_unpublished_version(self):
         result, calls = self.publish(f"got 429 Too Many Requests\n  {DAILY}")
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, ["check dekopon-core", PUBLISH_CORE])
+        self.assertRegex(result.stdout, r"::warning::.*1\.2\.3")
+        self.assertNotIn("::error::", result.stderr)
+
+    def test_daily_limit_fails_after_five_uploads(self):
+        result, calls = self.publish(f"429 Too Many Requests\n{DAILY}", refuse_crate=PLAN[5], crates=PLAN)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([call for call in calls if call.startswith("index ")],
+                         [f"index {crate}" for crate in PLAN[:5]])
+        self.assertEqual(calls[-1], f"cargo publish --locked --no-verify -p {PLAN[5]}")
+        self.assertIn(f"::error::crates.io refused {PLAN[5]} 1.2.3", result.stderr)
+
+    def test_daily_limit_fails_when_recovering_a_partial_version(self):
+        result, calls = self.publish(
+            f"429 Too Many Requests\n{DAILY}", core_status=200, refuse_crate="dekopon-concurrency",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, ["check dekopon-core", "check dekopon-concurrency", PUBLISH_DEPENDENT])
         for detail in (
-            "dekopon-core 1.2.3", "Too many versions", "last 24 hours",
+            "dekopon-concurrency 1.2.3", "Too many versions", "last 24 hours",
             "When the limit clears", "dispatch Release from main", "tag=v1.2.3", "publish_to_crates=true",
         ):
             self.assertIn(detail, result.stderr)
