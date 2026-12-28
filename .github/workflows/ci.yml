@@ -20,8 +20,12 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
 
+# Pushes share seven slots across runs, including the three shard indices, so pending jobs must queue.
 jobs:
   changes:
+    concurrency: &policy-slot
+      group: ci-${{ github.event_name == 'push' && 'main-shard-0' || format('{0}-policy', github.run_id) }}
+      queue: max
     name: classify CI changes
     runs-on: ubuntu-24.04
     outputs:
@@ -47,7 +51,10 @@ jobs:
           python3 .github/scripts/classify_ci_changes.py <"$RUNNER_TEMP/changed-paths" | tee -a "$GITHUB_OUTPUT"
 
   lint:
-    name: lint and check release CLIs
+    concurrency:
+      group: ci-${{ github.event_name == 'push' && 'main' || github.run_id }}-lint
+      queue: max
+    name: format and lint
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     env: &quality-env
@@ -83,16 +90,66 @@ jobs:
         run: cargo fmt --all --check
       - name: Lint all targets
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  release_check:
+    concurrency: &release-slot
+      group: ci-${{ github.event_name == 'push' && 'main' || github.run_id }}-release
+      queue: max
+    name: check release CLIs
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    env: *quality-env
+    steps:
+      - *checkout
+      - *install-rust
+      - *configure-sccache
+      - *restore-registry
       # Release-profile compile gate; tag workflows still perform the final linked builds.
       - name: Check release CLIs
         run: cargo check --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console
 
   # Missing classifier output is not false, so classification failures fall back to full CI.
+  examples:
+    concurrency: *release-slot
+    name: provider examples
+    timeout-minutes: 15
+    needs: changes
+    if: &rust-check ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_rust != 'false' }}
+    runs-on: ubuntu-24.04
+    env: *quality-env
+    steps:
+      - *checkout
+      - *install-rust
+      - *configure-sccache
+      - *restore-registry
+      - name: Format, lint, and test Rust provider examples
+        env:
+          CARGO_TARGET_DIR: target/provider-example-native
+        run: |
+          manifest=examples/providers/Cargo.toml
+          cargo fmt --all --manifest-path "$manifest" -- --check
+          cargo clippy --locked --workspace --manifest-path "$manifest" --all-targets -- -D warnings
+          cargo test --locked --workspace --manifest-path "$manifest"
+      - name: Install Rust provider target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Check Rust provider examples
+        env:
+          CARGO_TARGET_DIR: target/provider-example
+        run: |
+          cargo check --locked --workspace --manifest-path examples/providers/Cargo.toml \
+            --target wasm32-unknown-unknown
+      - name: Check guest host-interface bindings for Wasm
+        run: |
+          cargo check --locked -p dekopon-provider-sdk --target wasm32-unknown-unknown
+
   quality_checks:
+    concurrency: &checks-slot
+      group: ci-${{ github.event_name == 'push' && 'main-lint' || format('{0}-checks', github.run_id) }}
+      queue: max
     name: quality checks (stable)
     timeout-minutes: 15
     needs: changes
-    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_rust != 'false' }}
+    if: *rust-check
     runs-on: ubuntu-24.04
     env: *quality-env
     steps:
@@ -131,25 +188,6 @@ jobs:
           fi
       - name: Test daemon dependency boundary gates
         run: python3 .github/scripts/test_daemon_dependency_gates.py
-      - name: Format, lint, and test Rust provider examples
-        env:
-          CARGO_TARGET_DIR: target/provider-example-native
-        run: |
-          manifest=examples/providers/Cargo.toml
-          cargo fmt --all --manifest-path "$manifest" -- --check
-          cargo clippy --locked --workspace --manifest-path "$manifest" --all-targets -- -D warnings
-          cargo test --locked --workspace --manifest-path "$manifest"
-      - name: Install Rust provider target
-        run: rustup target add wasm32-unknown-unknown
-      - name: Check Rust provider examples
-        env:
-          CARGO_TARGET_DIR: target/provider-example
-        run: |
-          cargo check --locked --workspace --manifest-path examples/providers/Cargo.toml \
-            --target wasm32-unknown-unknown
-      - name: Check guest host-interface bindings for Wasm
-        run: |
-          cargo check --locked -p dekopon-provider-sdk --target wasm32-unknown-unknown
       - name: Check dekopon-telemetry without the exporter feature
         run: |
           cargo clippy --locked -p dekopon-telemetry --all-targets -- -D warnings
@@ -169,6 +207,9 @@ jobs:
   # rust-toolchain.toml pins the MSRV, so this one suite is both the test and the MSRV check.
   # One runner compiles it, three run its whole test programs, and `test (Rust)` reconciles them.
   test_build:
+    concurrency: &builder-slot
+      group: ci-${{ github.event_name == 'push' && 'main' || github.run_id }}-builder
+      queue: max
     name: Rust test builder
     outputs:
       attempt: ${{ steps.attempt.outputs.attempt }}
@@ -259,6 +300,9 @@ jobs:
 
   # A re-run of failed jobs keeps the builder's attempt, so artifacts carry the builder's attempt.
   test_shard:
+    concurrency:
+      group: ci-${{ github.event_name == 'push' && 'main' || github.run_id }}-shard-${{ matrix.index }}
+      queue: max
     name: Rust test shard (${{ matrix.index }})
     needs: test_build
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.test_build.result == 'success' }}
@@ -311,6 +355,7 @@ jobs:
           retention-days: 1
 
   test:
+    concurrency: *builder-slot
     name: test (Rust)
     needs: [changes, test_build, test_shard]
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_rust != 'false' }}
@@ -350,6 +395,9 @@ jobs:
   # Releases ship aarch64-unknown-linux-gnu, where Wasmtime generates different machine code: run the
   # component host's own tests natively there rather than a second copy of the workspace suite.
   arm64_components:
+    concurrency:
+      group: ci-${{ github.event_name == 'push' && 'main-shard-1' || format('{0}-arm', github.run_id) }}
+      queue: max
     name: broker-host components (Linux ARM64)
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_rust != 'false' }}
@@ -378,6 +426,7 @@ jobs:
       runners: '["ubuntu-24.04-arm"]'
 
   docs:
+    concurrency: *checks-slot
     name: documentation checks
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_docs != 'false' }}
@@ -405,14 +454,17 @@ jobs:
           fi
 
   quality:
+    concurrency: *checks-slot
     name: quality (stable)
-    needs: [changes, lint, quality_checks, test, arm64_components, docs]
+    needs: [changes, lint, release_check, examples, quality_checks, test, arm64_components, docs]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - name: Require stable quality lanes
         shell: bash
         env:
+          RELEASE_RESULT: ${{ needs.release_check.result }}
+          EXAMPLES_RESULT: ${{ needs.examples.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           RUN_RUST: ${{ needs.changes.outputs.run_rust }}
           RUN_DOCS: ${{ needs.changes.outputs.run_docs }}
@@ -423,10 +475,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$LINT_RESULT" = success
+          test "$RELEASE_RESULT" = success
           if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             exit 0
           fi
           if [ "$RUN_RUST" != false ]; then
+            test "$EXAMPLES_RESULT" = success
             test "$CHECKS_RESULT" = success
             test "$TESTS_RESULT" = success
             test "$ARM64_RESULT" = success
@@ -436,6 +490,9 @@ jobs:
           fi
 
   otel-e2e:
+    concurrency:
+      group: ci-${{ github.event_name == 'push' && 'main-shard-2' || format('{0}-policy', github.run_id) }}
+      queue: max
     name: OTLP OpenObserve smoke test
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_otel != 'false' }}
@@ -487,6 +544,7 @@ jobs:
         run: examples/otel-traces/smoke-test.sh
 
   package:
+    concurrency: *policy-slot
     name: package crates
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'merge_group' && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_build != 'false' || needs.changes.outputs.run_chart != 'false') }}
@@ -561,6 +619,9 @@ jobs:
         run: .github/scripts/prepare-package-cache.sh
 
   cli-smoke:
+    concurrency: &cli-slot
+      group: ci-${{ github.event_name == 'push' && 'main' || github.run_id }}-cli
+      queue: max
     name: CLI smoke tests
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'merge_group' && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_chart != 'false') }}
@@ -647,6 +708,7 @@ jobs:
           "$python" -B ci/test_slack_questions.py
 
   deny:
+    concurrency: *policy-slot
     name: dependency policy
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_build != 'false' }}
@@ -675,6 +737,7 @@ jobs:
           fi
 
   chart:
+    concurrency: *cli-slot
     name: helm chart
     needs: [changes, cli-smoke]
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_chart != 'false' }}
