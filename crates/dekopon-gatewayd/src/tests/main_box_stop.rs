@@ -180,7 +180,11 @@ async fn a_stop_in_the_main_box_ends_every_thread_of_its_person_and_counts_them(
         let first = child(
             Caller::Turn,
             7,
-            &format!("read the old exporter\n{}", "界".repeat(80)),
+            &format!(
+                "{}read the old exporter\n{}",
+                " ".repeat(80),
+                "界".repeat(80)
+            ),
         );
         let nested = child(first.caller, 8, "read the new exporter");
         let job = Caller::Job(runner.jobs.list(&owner)[0].id);
@@ -778,10 +782,100 @@ async fn slack_receives_one_short_literal_line_for_an_untrusted_request() {
     ) else {
         panic!("a free slot");
     };
+    let tail = "界".repeat(60 - start.len() - 1);
+    assert_slack_summary(
+        &runner,
+        &routes,
+        &format!("Stopped 1 answer:\n• \"&lt;!channel&gt; *read* &amp; https://example.invalid/ {tail}…\"\nAnything I already did was not undone."),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_main_box_stop_names_a_delayed_reminder_and_a_fired_probe_by_their_notes() {
+    use crate::wake::{
+        Anchor, DeliveryDisposition, Probe, Resolved, Verdict, WaitLine, store::Schedule,
+    };
+
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+    let runner = runner(broker, ModelScript::forbidden(), 2);
+    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let store = wakes::wake_store(directory.path());
+    let route = journal_route();
+    let anchor = |ts| Anchor::from_inbound(&direct(ALICE, ts, ts, "schedule"), &route).unwrap();
+    let now = SystemTime::now();
+    let minute = Duration::from_secs(60);
+    let start = "<!channel> *read* & file";
+    store
+        .register(
+            anchor(FIRST),
+            format!("{start}\n{}", "界".repeat(100)),
+            now - minute * 2,
+            Schedule::Once { after: minute },
+        )
+        .unwrap();
+    store
+        .take_due(now - minute)
+        .unwrap()
+        .fired
+        .remove(0)
+        .ticket
+        .settle(DeliveryDisposition::OverBudget {
+            until: now,
+            line: WaitLine::Said,
+        })
+        .unwrap();
+    store
+        .register(
+            anchor(SECOND),
+            "check the build".into(),
+            now - minute,
+            Schedule::Repeat {
+                probe: Some(Probe::scripted_for_test("echo ready")),
+                every_seconds: 60.try_into().unwrap(),
+                first: None,
+            },
+        )
+        .unwrap();
+    let mut due = store.take_due(now).unwrap();
+    let late = due.fired.remove(0);
+    let verdict = Verdict::Fire {
+        output: "probe output".into(),
+    };
+    let Resolved::Fired(probe) = due.ticks.remove(0).resolve(&store, verdict, now).unwrap() else {
+        panic!("the probe fires");
+    };
+    let delayed = late.fired.into_inbound();
+    let checked = probe.fired.into_inbound();
+    assert!(delayed.text.starts_with("[gateway: this was due at "));
+    assert!(checked.text.ends_with("probe output"));
+    let turns = [(delayed, late.ticket), (checked, probe.ticket)].map(|(message, ticket)| {
+        let receipts = crate::collection::Dispositions::new(Vec::new()).with_delivery(Some(ticket));
+        let Admit::Admitted(turn, ..) = runner.gate.admit(&route, message, receipts) else {
+            panic!("each reminder starts an answer");
+        };
+        turn
+    });
+    let tail = "界".repeat(60 - start.len() - 1);
+    assert_slack_summary(
+        &runner,
+        &routes,
+        &format!("Stopped 2 answers:\n• \"&lt;!channel&gt; *read* &amp; file {tail}…\"\n• \"check the build\"\nAnything I already did was not undone."),
+    )
+    .await;
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn.cancellation().signal().is_cancelled())
+    );
+}
+
+async fn assert_slack_summary(runner: &Arc<SessionRunner>, routes: &Arc<RoutingTable>, text: &str) {
     let http =
         spawn_http_mock(|_, _| json!({"ok": true, "channel": ALICE.1, "ts": "1700000000.000100"}));
     let drivers = BTreeMap::from([(TRANSPORT.to_owned(), slack(&http.base).driver())]);
-    let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(drivers);
+    let mut dispatcher = Dispatcher::new(runner, routes).with_drivers(drivers);
     dispatcher.dispatch(&stop_words(), direct(ALICE, STOP, STOP, "stop"));
     dispatcher.finish_sessions().await;
     let calls = http.calls();
@@ -789,12 +883,11 @@ async fn slack_receives_one_short_literal_line_for_an_untrusted_request() {
         panic!("{calls:?}")
     };
     assert_eq!(path, "/api/chat.postMessage");
-    let tail = "界".repeat(60 - start.len() - 1);
     assert_eq!(
         serde_json::from_str::<Value>(body).unwrap(),
         json!({
             "channel": ALICE.1, "thread_ts": STOP,
-            "text": format!("Stopped 1 answer:\n• \"&lt;!channel&gt; *read* &amp; https://example.invalid/ {tail}…\"\nAnything I already did was not undone."),
+            "text": text,
             "mrkdwn": false, "parse": "none", "unfurl_links": false, "unfurl_media": false
         })
     );

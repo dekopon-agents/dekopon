@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use dekopon_broker_protocol::{ChatTransportKind, ConversationKind};
+
 use crate::{
     children::Subagent,
     routes::RoutingTable,
@@ -13,6 +15,10 @@ pub(super) fn line(
 ) -> (InboundMessage, OutsideReply) {
     let reply = session::stopped_reply(routes.route(&message), &message);
     (message, OutsideReply::text(reply))
+}
+
+pub(crate) fn names_requests(transport: ChatTransportKind, kind: ConversationKind) -> bool {
+    transport == ChatTransportKind::Slack && kind == ConversationKind::DirectMessage
 }
 
 pub(crate) fn request_name(message: &InboundMessage) -> String {
@@ -34,6 +40,7 @@ pub(crate) fn job_name(id: dekopon_process::JobId, script: &str) -> String {
 const NAME_CHARS: usize = 60;
 
 pub(crate) fn task_head(task: &str) -> Arc<str> {
+    let task = task.trim_start();
     let end = task
         .char_indices()
         .nth(NAME_CHARS + 1)

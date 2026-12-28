@@ -16,7 +16,9 @@ use dekopon_broker_protocol::{
     ERROR_UNAUTHENTICATED, TraceParent, Trigger,
 };
 pub(crate) use dekopon_core::github::DELIVER_WAKE_CAPABILITY;
-use dekopon_core::{AgentId, AttestedSubject, PrincipalId, Subject, SubjectKind, TransportId};
+use dekopon_core::{
+    AgentId, AttestedSubject, PrincipalId, PrincipalKind, Subject, SubjectKind, TransportId,
+};
 use dekopon_process::Limits as ShellLimits;
 use dekopon_process::{CancelSignal, ExitCode, TreeContext};
 use dekopon_shell::{CapabilityInvoker, HostActionAnswer, Interpreter, ProbeRun, ScriptOutcome};
@@ -50,7 +52,7 @@ const WHATSAPP_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 const LAST_TURN: Duration = Duration::from_secs(60 * 60);
 
 pub(crate) fn space_wake(message: &InboundMessage) -> bool {
-    message.subject.name().principal_kind() == dekopon_core::PrincipalKind::Space
+    message.subject.name().principal_kind() == PrincipalKind::Space
         && match message.message_id {
             MessageId::Wake { .. } | MessageId::Subagent { .. } | MessageId::Job { .. } => true,
             MessageId::Native(_)
@@ -674,7 +676,7 @@ impl From<ScriptOutcome> for Verdict {
 #[derive(Clone)]
 enum Audience {
     Unattended,
-    SubagentQuestion { opener_wrote: OnceLock<()> },
+    OwnerMayJoin(OnceLock<()>),
     Chat(Option<PrincipalId>),
 }
 
@@ -746,9 +748,13 @@ impl SessionWakes {
             MessageId::Resumed(resumed) if resumed.may_ask_to_follow() => {
                 Audience::Chat(principal.cloned())
             }
-            MessageId::Subagent { .. } => Audience::SubagentQuestion {
-                opener_wrote: OnceLock::new(),
-            },
+            MessageId::Subagent { .. } => Audience::OwnerMayJoin(OnceLock::new()),
+            MessageId::Wake { .. }
+                if message.message_id.subscription_turn().is_some()
+                    && self.anchor.subject().principal_kind() == PrincipalKind::Person =>
+            {
+                Audience::OwnerMayJoin(OnceLock::new())
+            }
             MessageId::Resumed(_) | MessageId::Wake { .. } | MessageId::Github(_) => {
                 Audience::Unattended
             }
@@ -757,29 +763,25 @@ impl SessionWakes {
     }
 
     pub(crate) fn person_wrote(&self, subject: &Subject) {
-        if let Audience::SubagentQuestion { opener_wrote } = &self.audience
+        if let Audience::OwnerMayJoin(owner_wrote) = &self.audience
             && subject == self.anchor.subject()
         {
-            opener_wrote.get_or_init(|| ());
+            owner_wrote.get_or_init(|| ());
         }
     }
 
     fn check_attendance(&self, asked: bool) -> Result<(), WakeRefusal> {
         match &self.audience {
             Audience::Chat(_) => Ok(()),
-            Audience::SubagentQuestion { opener_wrote }
-                if asked && opener_wrote.get().is_some() =>
-            {
-                Ok(())
-            }
-            Audience::Unattended | Audience::SubagentQuestion { .. } => Err(WakeRefusal::NoButtons),
+            Audience::OwnerMayJoin(owner_wrote) if asked && owner_wrote.get().is_some() => Ok(()),
+            Audience::Unattended | Audience::OwnerMayJoin(_) => Err(WakeRefusal::NoButtons),
         }
     }
 
     fn consent(&self, proposal: impl FnOnce() -> String) -> Result<(), WakeRefusal> {
         let principal = match &self.audience {
             Audience::Chat(Some(principal)) => principal,
-            Audience::Unattended | Audience::SubagentQuestion { .. } | Audience::Chat(None) => {
+            Audience::Unattended | Audience::OwnerMayJoin(_) | Audience::Chat(None) => {
                 return Err(WakeRefusal::NoButtons);
             }
         };
@@ -842,7 +844,7 @@ impl SessionWakes {
     }
 
     fn runs_as_space(&self) -> bool {
-        self.anchor.subject().principal_kind() == dekopon_core::PrincipalKind::Space
+        self.anchor.subject().principal_kind() == PrincipalKind::Space
     }
 
     fn followed_space(&self) -> Option<Anchor> {

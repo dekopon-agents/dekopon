@@ -1029,6 +1029,148 @@ async fn access_requires_the_managed_lock_and_store() {
 }
 
 #[test]
+fn broker_diff_compares_generated_permits_only_when_both_sets_resolve() {
+    use serde_json::{Value, json};
+
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let first = temporary.path().join("first");
+    let second = temporary.path().join("second");
+    let previous = managed_broker_diff_config(&first, false);
+    let proposed = managed_broker_diff_config(&second, false);
+    let mut document: Value = serde_json::from_str(&read_file(&previous)).unwrap();
+    document["toolSets"] = json!({"read": {"agents": [AGENT], "actions": ["http-probe.fetch"]}});
+    document["principals"][PRINCIPAL]["use"] = json!(["read"]);
+    for path in [&previous, &proposed] {
+        write_broker_fixture(path, &document.to_string());
+    }
+
+    let compare =
+        |new: &std::path::Path, old: &std::path::Path, swap: &[&str], skipped: &[&str]| {
+            let output = broker_diff(new, old, &["--output", "json"]);
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let mut expected = json!({"restart_required": [], "swap": swap});
+            if !skipped.is_empty() {
+                expected["managed_set_validation_skipped"] = json!(skipped);
+            }
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                expected
+            );
+        };
+    compare(&proposed, &previous, &[], &["previous", "proposed"]);
+    write_managed_diff_lock(&first, &["http-probe"]);
+    compare(&proposed, &previous, &[], &["proposed"]);
+    compare(&previous, &proposed, &[], &["previous"]);
+    let text = broker_diff(&previous, &proposed, &[]);
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    assert_eq!(
+        text.stdout,
+        b"ok\nmanaged_set_validation_skipped\tprevious (local lock and store absent)\n"
+    );
+
+    let policy = proposed.with_file_name("policies.cedar");
+    write_broker_fixture(
+        &policy,
+        r#"@id("deny") forbid(principal, action, resource);"#,
+    );
+    compare(&proposed, &previous, &["policies"], &["proposed"]);
+    write_broker_fixture(&policy, &read("policies.cedar"));
+
+    document["principals"][PRINCIPAL]["use"] = json!([]);
+    document["toolSets"]["read"]["actions"] = json!(["http-probe.conditional-write"]);
+    document["rooms"] =
+        json!({"team": {"transport": "work", "id": "cteam", "use": {"alice": ["read"]}}});
+    write_broker_fixture(&proposed, &document.to_string());
+    compare(
+        &proposed,
+        &previous,
+        &["principals", "rooms", "toolSets"],
+        &["proposed"],
+    );
+    write_managed_diff_lock(&second, &["http-probe"]);
+    compare(
+        &proposed,
+        &previous,
+        &["policies", "principals", "rooms", "toolSets"],
+        &[],
+    );
+}
+
+#[test]
+fn broker_diff_reports_local_tool_references_together_without_managed_artifacts() {
+    use serde_json::{Value, json};
+
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let previous = managed_broker_diff_config(&temporary.path().join("previous"), true);
+    let proposed = managed_broker_diff_config(&temporary.path().join("proposed"), true);
+    let mut document: Value = serde_json::from_str(&read_file(&proposed)).unwrap();
+    document["principals"][PRINCIPAL]["use"] = json!(["missing"]);
+    document["toolSets"] = json!({
+        "read": {"agents": [], "actions": ["http-probe.fetch"], "login": "drn:secret:example/missing"}
+    });
+    document["rooms"] =
+        json!({"team": {"transport": "work", "id": "cteam", "use": {"bob": ["absent"]}}});
+    write_broker_fixture(&proposed, &document.to_string());
+    let output = broker_diff(
+        proposed.parent().unwrap(),
+        previous.parent().unwrap(),
+        &["--output", "json"],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    for problem in [
+        "rooms.team.use names unknown principal bob",
+        "rooms.team.use.bob names unknown tool set absent",
+        "principals.alice.use names unknown tool set missing",
+        "toolSets.read.agents must be a nonempty list",
+        "toolSets.read.login names unknown secret drn:secret:example/missing",
+    ] {
+        assert!(diagnostic.contains(problem), "{diagnostic}");
+    }
+}
+
+#[test]
+fn broker_diff_checks_action_names_offline_and_defers_provider_membership() {
+    use serde_json::{Value, json};
+
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let previous = managed_broker_diff_config(&temporary.path().join("previous"), false);
+    let proposed = managed_broker_diff_config(&temporary.path().join("proposed"), false);
+    let mut document: Value = serde_json::from_str(&read_file(&proposed)).unwrap();
+    document["toolSets"] = json!({
+        "read": {"agents": [AGENT], "actions": ["other.fetch", "other:*", "other:read-only"]}
+    });
+    write_broker_fixture(&proposed, &document.to_string());
+    let valid = broker_diff(&proposed, &previous, &["--output", "json"]);
+    assert_eq!(valid.status.code(), Some(0), "{valid:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&valid.stdout).unwrap(),
+        json!({
+            "restart_required": [],
+            "swap": ["toolSets"],
+            "managed_set_validation_skipped": ["previous", "proposed"]
+        })
+    );
+
+    let invalid = ["http-probe:read", "bad..id:*", "agent.prompt", "secret.use"];
+    document["toolSets"]["read"]["actions"] = json!(invalid);
+    write_broker_fixture(&proposed, &document.to_string());
+    let output = broker_diff(&proposed, &previous, &["--output", "json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    for action in invalid {
+        assert!(
+            diagnostic.contains(&format!(
+                "toolSets.read.actions names unknown provider action {action:?}"
+            )),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
 fn broker_diff_reports_skipped_validation_for_absent_managed_artifacts() {
     use serde_json::{Value, json};
 
