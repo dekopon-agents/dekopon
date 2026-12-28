@@ -474,6 +474,12 @@ struct Queued {
     bytes: usize,
     finished: bool,
 }
+
+pub enum AssetHint<'a> {
+    JobResult(&'a dekopon_process::JobArtifacts),
+    Send,
+}
+
 pub struct ReplyAttachments {
     limit: AttachmentLimit,
     queued: Mutex<Queued>,
@@ -650,13 +656,13 @@ impl ReplyAttachments {
         removed: Vec<u64>,
         sent: Vec<AssetSend>,
         (capability, invocation): (&str, &str),
-        job_artifacts: Option<&dekopon_process::JobArtifacts>,
+        hint: Option<AssetHint<'_>>,
     ) -> String {
         let mut note = String::new();
         for id in removed {
             match self.registrar.remove(id) {
                 Ok(()) => {
-                    if let Some(ids) = job_artifacts {
+                    if let Some(AssetHint::JobResult(ids)) = hint {
                         ids.remove(id);
                     }
                 }
@@ -669,11 +675,11 @@ impl ReplyAttachments {
             let id = send.id();
             match self.admit(send) {
                 Ok(SendOutcome::Queued(position)) if let Some(post) = &self.post => note.push_str(&format!(
-                    "[gateway: chat-asset:{id} queued ({position} of {}), pending the next `{}` or final answer]\n",
-                    self.limit.count, post.service.capability().replace('.', " ")
+                    "[gateway: chat-asset:{id} will be attached to your next `{}` or final answer ({position} of {}); not sent yet]\n",
+                    post.service.capability().replace('.', " "), self.limit.count
                 )),
                 Ok(SendOutcome::Queued(position)) => note.push_str(&format!(
-                    "[gateway: chat-asset:{id} queued ({position} of {} for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n",
+                    "[gateway: chat-asset:{id} will be attached to your final answer ({position} of {}); not sent yet]\n",
                     self.limit.count
                 )),
                 Ok(SendOutcome::AlreadyQueued) => {}
@@ -683,7 +689,7 @@ impl ReplyAttachments {
                 Err(refusal) => {
                     dekopon_core::warn_event!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = false, error = %refusal }, "agent.asset.send");
                     note.push_str(&format!(
-                        "[gateway: chat-asset:{id} was not queued: {refusal}]\n"
+                        "[gateway: chat-asset:{id} was not added to the reply: {refusal}]\n"
                     ));
                     self.registrar.delivery_failed(UndeliveredFiles {
                         failed: vec![format!("chat-asset:{id}")],
@@ -696,12 +702,16 @@ impl ReplyAttachments {
             match self.registrar.register(descriptor, &metadata, capability, invocation) {
                 Ok(id) => {
                     let label: String = metadata.content_type.chars().filter(|c| !c.is_control()).take(128).collect();
-                    if let Some(ids) = job_artifacts {
-                        ids.record(id);
-                        note.push_str(&format!("[gateway: job asset {id} ({label}, {} bytes) produced. Use jobs --result for available references.]\n", metadata.bytes));
-                    } else {
-                        note.push_str(&format!("[gateway: chat-asset:{id} ({label}, {} stored bytes) attached, not sent]\n", metadata.bytes));
-                    }
+                    let add = match hint {
+                        Some(AssetHint::JobResult(ids)) => {
+                            ids.record(id);
+                            note.push_str(&format!("[gateway: job asset {id} ({label}, {} bytes) produced. Use jobs --result for available references.]\n", metadata.bytes));
+                            continue;
+                        }
+                        Some(AssetHint::Send) if self.remaining() > 0 => format!("; `asset send chat-asset:{id}` adds it"),
+                        Some(AssetHint::Send) | None => String::new(),
+                    };
+                    note.push_str(&format!("[gateway: chat-asset:{id} ({label}, {} stored bytes) is ready, not in your reply yet{add}]\n", metadata.bytes));
                 }
                 Err(error) => note.push_str(&format!("[gateway: capability executed but its asset was not retained: {error}; do not repeat the paid call]\n")),
             }
@@ -1297,9 +1307,11 @@ mod tests {
                         vec![],
                         vec![],
                         ("", ""),
-                        None
+                        Some(AssetHint::Send)
                     )
-                    .contains("attached, not sent")
+                    .contains(
+                        "is ready, not in your reply yet; `asset send chat-asset:7` adds it]"
+                    )
             );
             assert!(queue.take().is_empty(), "attachment alone is not a send");
             assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 0);
