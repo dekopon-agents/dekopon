@@ -45,9 +45,36 @@ async fn turn(
     directory: &Path,
     routes: &Arc<RoutingTable>,
     person: &str,
-    mut message: InboundMessage,
+    message: InboundMessage,
     command: &str,
 ) -> Turn {
+    let http = spawn_http_mock(slack_handler(Vec::new()));
+    let driver = slack(&http.base).driver();
+    let model = run_with_driver(
+        directory,
+        routes,
+        person,
+        message,
+        command,
+        Arc::clone(&driver),
+    )
+    .await;
+    Turn {
+        posts: question_posts(&http),
+        driver,
+        http,
+        model,
+    }
+}
+
+async fn run_with_driver(
+    directory: &Path,
+    routes: &Arc<RoutingTable>,
+    person: &str,
+    mut message: InboundMessage,
+    command: &str,
+    driver: Arc<dyn ChatDriver>,
+) -> Arc<ModelScript> {
     let socket = temporary();
     let (broker, _) = host_action_responses(
         socket.path(),
@@ -67,21 +94,12 @@ async fn turn(
     runner.durable = store.durable_for_test().cloned();
     runner.wakes = Some(store);
     let runner = Arc::new(runner);
-    let http = spawn_http_mock(slack_handler(Vec::new()));
-    let driver = slack(&http.base).driver();
-    let mut dispatcher = Dispatcher::new(&runner, routes).with_drivers(BTreeMap::from([(
-        message.transport.clone(),
-        Arc::clone(&driver),
-    )]));
+    let mut dispatcher = Dispatcher::new(&runner, routes)
+        .with_drivers(BTreeMap::from([(message.transport.clone(), driver)]));
     message.addressed = Some(true);
     dispatcher.dispatch(NO_STOP_WORDS, message);
     dispatcher.finish_sessions().await;
-    Turn {
-        posts: question_posts(&http),
-        driver,
-        http,
-        model,
-    }
+    model
 }
 
 async fn settle(
@@ -419,6 +437,49 @@ async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_c
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn buttonless_chats_explain_why_requested_reminders_and_watches_need_confirmation() {
+    let routes = routes().await;
+    for choice in [
+        None,
+        Some(RepeatChoice::Never),
+        Some(RepeatChoice::NotFor30Days),
+    ] {
+        let directory = temporary();
+        let path = directory.path();
+        if let Some(choice) = choice {
+            save_choice(path, &routes, choice);
+        }
+        let model = run_with_driver(
+            path,
+            &routes,
+            "alice",
+            inbound(Chat::Direct, "Set both"),
+            &format!("{REPEAT} --asked; {FOLLOW} --asked"),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        let result = tool_message(&model, 1);
+        let stored = stored_wakes(&wake_store(path));
+        if choice.is_some() {
+            let refusal = "wake: This person's saved choice requires a button press to confirm this request. This chat has no buttons. Continue without setting it.";
+            assert_eq!(
+                result,
+                format!("{refusal}\n{refusal}\n[exit code: 2]"),
+                "{choice:?}"
+            );
+            assert!(stored.is_empty(), "{stored:?}");
+        } else {
+            assert!(result.contains("Repeating until cancelled."), "{result}");
+            assert!(
+                result.contains("Following https://github.com/acme/widget/pull/42"),
+                "{result}"
+            );
+            assert_eq!(stored.len(), 2);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn requested_reminders_need_a_fresh_answer_after_a_no() {
     requested_after_no(Chat::Direct, "wake every 1d review").await;
 }
@@ -449,27 +510,6 @@ fn save_choice(path: &Path, routes: &RoutingTable, choice: RepeatChoice) {
         .unwrap();
 }
 
-async fn offer(
-    path: &Path,
-    routes: &Arc<RoutingTable>,
-    message: InboundMessage,
-    requested: &str,
-) -> Value {
-    let offer = turn(path, routes, "alice", message, requested).await;
-    let [post] = offer.posts.as_slice() else {
-        panic!("expected one offer: {:?}", offer.posts);
-    };
-    let buttons = post["blocks"][1]["elements"].as_array().unwrap();
-    assert_eq!(
-        buttons
-            .iter()
-            .map(|b| b["text"]["text"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        REPEAT_LABELS
-    );
-    as_slack_returns(post.clone())
-}
-
 async fn confirm_after_no(
     path: &Path,
     routes: &Arc<RoutingTable>,
@@ -498,6 +538,27 @@ async fn confirm_after_no(
         _ => assert_eq!(saved, RepeatPolicy::Never),
     }
     message
+}
+
+async fn offer(
+    path: &Path,
+    routes: &Arc<RoutingTable>,
+    message: InboundMessage,
+    requested: &str,
+) -> Value {
+    let offer = turn(path, routes, "alice", message, requested).await;
+    let [post] = offer.posts.as_slice() else {
+        panic!("expected one offer: {:?}", offer.posts);
+    };
+    let buttons = post["blocks"][1]["elements"].as_array().unwrap();
+    assert_eq!(
+        buttons
+            .iter()
+            .map(|b| b["text"]["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        REPEAT_LABELS
+    );
+    as_slack_returns(post.clone())
 }
 
 #[tokio::test(flavor = "multi_thread")]
