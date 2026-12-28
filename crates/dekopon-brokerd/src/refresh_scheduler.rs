@@ -64,6 +64,7 @@ pub(crate) async fn serve_with_ticks(
     let mut retry = BTreeMap::<PathBuf, (u64, Retry)>::new();
     let mut unreadable = BTreeSet::<PathBuf>::new();
     let mut attempts = JoinSet::<Result<(), SourceError>>::new();
+    let mut expiries = secrets::LoginExpiries::default();
     let mut generation: Option<secrets::ScheduledCatalog> = None;
     loop {
         tokio::select! {
@@ -78,7 +79,11 @@ pub(crate) async fn serve_with_ticks(
         if new_generation {
             retry.clear();
             unreadable.clear();
+            expiries.reload();
         }
+        expiries
+            .check(&current, &catalog, now_seconds.as_ref())
+            .await;
         generation = Some(current.clone());
         let entries = current.entries();
         retry.retain(|record, _| entries.iter().any(|(_, path, _)| path == record));

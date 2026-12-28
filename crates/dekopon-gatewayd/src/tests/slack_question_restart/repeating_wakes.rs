@@ -10,7 +10,7 @@ use crate::{
 use std::time::SystemTime;
 
 const REPEAT: &str = "wake every 1d 'Look at the open pull requests.'";
-const FOLLOW: &str = "wake pr acme/widget#42 'Report the checks.'";
+const FOLLOW: &str = "wake on https://github.com/acme/widget/pull/42 'Report the checks.'";
 
 async fn routes() -> Arc<RoutingTable> {
     let directory = temporary();
@@ -262,34 +262,24 @@ async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_c
         if index == 1 {
             let question = another.posts[0]["text"].as_str().unwrap();
             assert!(
-                question.contains("acme/widget#42")
-                    && question.contains("each time a workflow run finishes")
+                question.contains("https://github.com/acme/widget/pull/42")
+                    && question.contains("failure, timed_out, startup_failure")
                     && question.contains("Report the checks."),
                 "{question}"
             );
         } else {
             let result = tool_message(&another.model, 1);
             if index == 0 {
-                assert!(result.contains("Following acme/widget#42"), "{result}");
+                assert!(
+                    result.contains("Following https://github.com/acme/widget/pull/42"),
+                    "{result}"
+                );
             } else {
                 assert!(
                     result.contains(label) && result.contains("Go on without it"),
                     "{result}"
                 );
             }
-        }
-        if index >= 2 {
-            let requested = turn(
-                path,
-                &routes,
-                "alice",
-                inbound(Chat::Direct, "Follow it"),
-                &format!("{FOLLOW} --asked"),
-            )
-            .await;
-            assert_eq!(requested.posts.len(), 1);
-            assert!(stored_wakes(&wake_store(path)).is_empty());
-            continue;
         }
         let explicit = turn(
             path,
@@ -299,11 +289,16 @@ async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_c
             &format!("{REPEAT} --asked; {FOLLOW} --asked"),
         )
         .await;
+        if index >= 2 {
+            assert_eq!(explicit.posts.len(), 1);
+            assert!(stored_wakes(&wake_store(path)).is_empty());
+            continue;
+        }
         assert!(explicit.posts.is_empty());
         let result = tool_message(&explicit.model, 1);
         assert!(
             result.contains("Repeating until cancelled.")
-                && result.contains("Following acme/widget#42"),
+                && result.contains("Following https://github.com/acme/widget/pull/42"),
             "{result}"
         );
         assert_eq!(stored_wakes(&wake_store(path)).len(), 3);
@@ -417,7 +412,13 @@ async fn just_this_once_covers_only_one_matching_command_in_the_answer_turn() {
         (repeat, repeat.replace("1d", "1h"), 0),
         (repeat, repeat.replace("review", "stretch"), 0),
         (repeat, format!("{repeat} --from 5m"), 0),
-        (&follow, follow.replace("#42", "#43"), 0),
+        (&follow, follow.replace("/42", "/43"), 0),
+        (&follow, format!("{follow} --where conclusion=success"), 0),
+        (
+            &follow,
+            format!("{follow} https://github.com/acme/widget/pull/43"),
+            0,
+        ),
         (check, format!("{check} --post"), 0),
         (check, check.replace("ready", "changed"), 0),
     ] {

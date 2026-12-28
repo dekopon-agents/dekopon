@@ -79,15 +79,16 @@ unless { context has transportKind && context.transportKind == "slack"
 
 Timestamps are unique only within a channel. This rule leaves Slack replies unrestricted.
 
-## Limit pull request watches
+## Limit GitHub watches
 
-For `wake pr`, Cedar sees lowercase owner and repository names. Permitting an owner alone
-includes private repositories. Reminders and script watches have no event.
+Use lowercase names. Allowing an owner includes private repositories. Run links omit `number`.
+Reminders and script watches have no event.
 
 ```cedar
 @id("watch-two-repositories")
 forbid(principal,
        action in [Dekopon::Action::"gateway-actions.subscribe",
+                  Dekopon::Action::"gateway-actions.follow",
                   Dekopon::Action::"gateway-actions.deliver-wake"],
        resource)
 when { context has event

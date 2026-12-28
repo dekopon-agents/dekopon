@@ -1,5 +1,7 @@
 use clap::{Parser, Subcommand};
-use dekopon_core::github::{PullRequestRef, PullRequestRefError, SUBSCRIBE_CAPABILITY};
+use dekopon_core::github::{
+    FOLLOW_CAPABILITY, GithubLink, GithubWord, PullRequestRef, SUBSCRIBE_CAPABILITY,
+};
 use dekopon_process::{ExitCode, LimitExceeded, TreeContext};
 use serde_json::Value;
 use std::{
@@ -35,28 +37,26 @@ fn checks_watch_for(pull_request: &PullRequestRef) -> String {
 
 pub(crate) const HELP: &str = concat!("wake COMMAND
   at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
-  pr OWNER/REPO#42 NOTE               Wake when a workflow run on that pull request finishes, until it closes.
+  on URL... [--where conclusion=VALUE[,VALUE]] NOTE [--asked]  Watch 1 to 16 GitHub links together.
   when SCRIPT --every T --for T [--post] NOTE  Watch until ready or time runs out.
   list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
   cancel ID                           Cancel a pending wake. A turn that has already started goes on.
   every T NOTE [--from WHEN] [--script SCRIPT [--post]]  Repeat until cancelled, first at WHEN if given. A check wakes on a new nonblank finding after its baseline. Leave clocks and ages out of what the script prints.
   digest SCRIPT --every T --for T NOTE  Post changed, nonempty snapshots in a mapped channel at most daily.
-  subscriptions                       Show the pull requests followed here and their IDs. A direct message shows all of the person's.
-  subscriptions cancel ID             Stop following one.
+  subscriptions                       Show the GitHub watches here and their IDs. A direct message shows all of the person's.
+  subscriptions cancel ID [URL]       Stop a watch or remove one link.
 
-Use --asked on every or pr only when this person asked for it in this conversation, e.g. wake every 1d 'Review open pull requests.' --asked
+Use --asked with wake every or wake on only when this person asked for it in this conversation, e.g. wake every 1d 'Review open pull requests.' --asked
 \"I keep forgetting to stretch\" is a hint. Leave --asked off so the gateway uses their choice or asks with buttons, ending this turn.
-After Never or Not for 30 days, even --asked needs a button press. Each reminder or finished run can cost a turn.
+After Never or Not for 30 days, even --asked needs a button press. Each reminder or batch of GitHub events can cost one turn.
 
 WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:00-05:00. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts are read-only. $PREV holds the previous output.
 
 The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm. A repeat keeps its time in UTC, so it moves an hour when the person's clocks change. Times missed while the gateway was down come once, late, and then it's back on time.
 
-For a pull request's checks, use its GitHub link or the short form:
+    wake on https://github.com/owner/repo/pull/42 'Fix what failed.'
 
-    wake pr owner/repo#42 'Say how the checks went, and fix what failed.'
-
-You wake each time a run on its current commit finishes, passed or not, and once more when it closes or time runs out. Pushing a fix keeps the follow. For a pull request from a fork, or a repository that sends this gateway no events, use a script:
+Pull requests wake on failure, timed_out or startup_failure on the current commit and end on closing. Use --where conclusion=success,failure to replace that set. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Comments stay quiet. Give the same links to renew with a new note and filter. For forks and merge queues use a script:
 
     ", checks_watch!(), "
 
@@ -88,6 +88,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     LIST_CAPABILITY,
     CANCEL_CAPABILITY,
     SUBSCRIBE_CAPABILITY,
+    FOLLOW_CAPABILITY,
     LIST_SUBSCRIPTIONS_CAPABILITY,
     CANCEL_SUBSCRIPTION_CAPABILITY,
 ];
@@ -173,9 +174,43 @@ pub struct WakeSummary {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscriptionSummary {
     pub id: WakeId,
-    pub pull_request: PullRequestRef,
+    pub queued: Vec<GithubLink>,
+    pub links: Vec<GithubLink>,
+    pub last_heard: Option<SystemTime>,
     pub note: String,
     pub expires_in: Duration,
+}
+
+impl fmt::Display for SubscriptionSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let urls = |links: &[GithubLink]| {
+            links
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        write!(f, "subscription {}: ", self.id)?;
+        if self.links.is_empty() {
+            f.write_str("ended")?;
+        } else {
+            write!(
+                f,
+                "{}, expires in {}",
+                urls(&self.links),
+                length(self.expires_in)
+            )?;
+        }
+        if !self.queued.is_empty() {
+            write!(f, "\nqueued for ended links: {}", urls(&self.queued))?;
+        }
+        write!(
+            f,
+            "\nlast heard: {}\nnote: {}",
+            self.last_heard.map_or_else(|| "never".to_owned(), utc),
+            self.note
+        )
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -223,6 +258,7 @@ pub enum CancelledWake {
     BeforeItsTurn,
     DuringAPersonsTurn,
     DuringAChannelsTurn,
+    LinkRemoved,
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -232,7 +268,7 @@ pub enum WakeRefusal {
     #[error("no buttons here. Ask in your reply and use --asked in the chat when they agree.")]
     NoButtons,
     #[error(
-        "this person chose Never for suggested reminders and pull request watches. Go on without it."
+        "this person chose Never for suggested reminders and GitHub watches. Go on without it."
     )]
     Never,
     #[error("this person chose Not for 30 days, until {0}. Go on without it.")]
@@ -251,13 +287,27 @@ pub enum WakeRefusal {
     WhatsAppWindow,
     #[error("this space already has a daily digest; cancel it first")]
     DigestExists,
-    #[error("this agent already follows {maximum} pull requests; cancel one first")]
+    #[error("this agent already follows {maximum} GitHub watches; cancel one first")]
     SubscriptionsFull { maximum: usize },
     #[error(
-        "no GitHub route here lists `workflow_run` for {}, so its finished runs can't wake you. Check on a timer instead:\n\n    {}\n",
-        .0.repository, checks_watch_for(.0)
+        "https://github.com/{}/pull/{}: GitHub doesn't send workflow runs for {} here. Check on a timer instead:\n\n    {}\n",
+        .0.repository, .0.number, .0.repository, checks_watch_for(.0)
     )]
     RunsNotRouted(PullRequestRef),
+    #[error(
+        "{link}: GitHub doesn't send {kind} for {owner} here. Remove that link or use wake when."
+    )]
+    NotSent {
+        link: GithubLink,
+        kind: &'static str,
+        owner: String,
+    },
+    #[error("{0}: discussions can't be followed yet. Use wake when.")]
+    Discussion(GithubLink),
+    #[error(
+        "{link} already belongs to subscription {id}. Use wake subscriptions to see its links and renew them together."
+    )]
+    Overlap { link: GithubLink, id: WakeId },
     #[error("space wakes require an authorized participant in a mapped channel")]
     MappedChannelRequired,
     #[error("the note is longer than {maximum} bytes")]
@@ -302,6 +352,9 @@ impl WakeRefusal {
             Self::WhatsAppWindow => "whatsapp-window",
             Self::DigestExists => "digest-exists",
             Self::SubscriptionsFull { .. } => "subscriptions-full",
+            Self::NotSent { .. } => "not-sent",
+            Self::Overlap { .. } => "overlap",
+            Self::Discussion(_) => "discussion",
             Self::RunsNotRouted(_) => "runs-not-routed",
             Self::MappedChannelRequired => "mapped-channel-required",
             Self::NoteTooLong { .. } => "note-too-long",
@@ -323,7 +376,11 @@ pub trait WakeRegistrar: Send + Sync {
 
     fn list_subscriptions(&self) -> Result<Vec<SubscriptionSummary>, WakeRefusal>;
 
-    fn cancel_subscription(&self, id: WakeId) -> Result<CancelledWake, WakeRefusal>;
+    fn cancel_subscription(
+        &self,
+        id: WakeId,
+        link: Option<&GithubLink>,
+    ) -> Result<CancelledWake, WakeRefusal>;
     fn schedule(
         &self,
         request: WakeRequest,
@@ -403,9 +460,7 @@ fn repeat_interval(value: &str) -> Result<NonZeroU32, InvalidWhen> {
     NonZeroU32::new(seconds).ok_or(InvalidWhen::Duration)
 }
 
-fn pull_request(value: &str) -> Result<PullRequestRef, PullRequestRefError> {
-    value.parse()
-}
+const FORMS: &str = "Use 1 to 16 links like https://github.com/owner/repo/pull/42, /issues/42 or /actions/runs/981[/attempts/2] and one quoted note. Leave off queries.";
 
 #[derive(Parser)]
 #[command(
@@ -416,9 +471,20 @@ fn pull_request(value: &str) -> Result<PullRequestRef, PullRequestRefError> {
 )]
 enum WakeCall {
     #[command(flatten)]
+    Other(BasicCall),
+    On {
+        values: Vec<String>,
+        #[arg(long = "where")]
+        filter: Option<String>,
+        #[arg(long)]
+        asked: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BasicCall {
+    #[command(flatten)]
     Schedule(WakeRequest),
-    #[command(name = "pr")]
-    PullRequest(SubscriptionRequest),
     List,
     Cancel {
         id: u32,
@@ -429,18 +495,153 @@ enum WakeCall {
     },
 }
 
-#[derive(clap::Args)]
 pub struct SubscriptionRequest {
-    #[arg(value_name = "OWNER/REPO#42", value_parser = pull_request)]
-    pub pull_request: PullRequestRef,
+    pub links: Vec<GithubLink>,
+    pub conclusions: Vec<GithubWord>,
     pub note: String,
-    #[arg(long)]
-    pub asked: bool,
+    pub consent: WatchConsent,
+}
+
+#[derive(Clone, Copy)]
+pub enum WatchConsent {
+    Requested,
+    Suggested,
+    NoButtons,
+}
+
+impl SubscriptionRequest {
+    fn read(
+        values: Vec<String>,
+        filter: Option<&str>,
+        asked: bool,
+    ) -> Result<Self, CommandFailure> {
+        let (urls, notes): (Vec<_>, Vec<_>) =
+            values.into_iter().partition(|s| s.starts_with("https://"));
+        if urls.is_empty() {
+            return Err(CommandFailure::usage(format!(
+                "No GitHub link in {notes:?}. {FORMS}"
+            )));
+        }
+        if urls.len() > 16 {
+            return Err(CommandFailure::usage(format!(
+                "Got {} links. {FORMS}",
+                urls.len()
+            )));
+        }
+        let mut links = Vec::new();
+        for url in urls {
+            let link = url
+                .parse()
+                .map_err(|error| CommandFailure::usage(format!("{url}: {error}. {FORMS}")))?;
+            if !links.contains(&link) {
+                links.push(link);
+            }
+        }
+        let [note] = notes.try_into().map_err(|notes: Vec<String>| {
+            CommandFailure::usage(format!("Got these notes: {notes:?}. {FORMS}"))
+        })?;
+        if filter.is_some() && !links.iter().any(|link| matches!(link, GithubLink::Pull(_))) {
+            return Err(CommandFailure::usage(
+                "--where conclusion needs a pull request. Leave off --where or add a /pull/42 link.",
+            ));
+        }
+        let choices = filter.unwrap_or("conclusion=failure,timed_out,startup_failure");
+        let Some(values) = choices.strip_prefix("conclusion=") else {
+            return Err(CommandFailure::usage(
+                "Use --where conclusion=success,failure.",
+            ));
+        };
+        let mut conclusions = Vec::new();
+        for value in values.split(',') {
+            let word = GithubWord::new(value).map_err(|error| {
+                CommandFailure::usage(format!(
+                    "{value:?}: {error}. Use --where conclusion=success,failure."
+                ))
+            })?;
+            conclusions.push(word);
+        }
+        Ok(Self {
+            links,
+            conclusions,
+            note,
+            consent: if asked {
+                WatchConsent::Requested
+            } else {
+                WatchConsent::Suggested
+            },
+        })
+    }
+
+    pub fn description(&self) -> String {
+        let mut lines = Vec::new();
+        for link in &self.links {
+            let detail = match link {
+                GithubLink::Pull(pr) => {
+                    let conclusions = self
+                        .conclusions
+                        .iter()
+                        .map(GithubWord::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let quiet = if self.conclusions.iter().any(|c| c.as_str() == "success") {
+                        ""
+                    } else {
+                        " Passing runs stay quiet."
+                    };
+                    format!(
+                        "runs on the current commit ending in {conclusions}, and closing, which ends this link.{quiet} Check now: gh pr checks {} -R {}",
+                        pr.number, pr.repository
+                    )
+                }
+                GithubLink::Issue(issue) => format!(
+                    "closing wakes and ends this link. Check now: gh issue view {} -R {}",
+                    issue.number, issue.repository
+                ),
+                GithubLink::Run {
+                    repository,
+                    id,
+                    attempt,
+                } => {
+                    let flag = attempt.map_or_else(String::new, |n| format!(" --attempt {n}"));
+                    format!(
+                        "completion, even on success, wakes and ends this link. Check now: gh run view {id}{flag} -R {repository}"
+                    )
+                }
+                GithubLink::Discussion(_) => continue,
+            };
+            lines.push(format!("{link}: {detail}"));
+        }
+        lines.join("\n")
+    }
+}
+
+fn following(
+    registrar: &dyn WakeRegistrar,
+    request: SubscriptionRequest,
+) -> Result<String, WakeRefusal> {
+    let description = request.description();
+    let fallback = request.links.iter().find_map(|link| match link {
+        GithubLink::Pull(pr) => Some(format!("\nRuns from forks and merge queues name no pull request and aren't heard by its link. Use: {}", checks_watch_for(pr))),
+        GithubLink::Issue(_) | GithubLink::Run { .. } | GithubLink::Discussion(_) => None,
+    }).unwrap_or_default();
+    let (summary, before) = match registrar.subscribe(request)? {
+        Subscribed::New(summary) => (summary, String::new()),
+        Subscribed::Again { now, previous_note } => (
+            now,
+            format!("\nRenewed with the new filter and note. Previous note: {previous_note}"),
+        ),
+    };
+    Ok(format!(
+        "Following {description}\nSubscription {} ends in {} or with the last link. Comments stay quiet. Already finished events won't wake you. Use wake subscriptions to list or wake subscriptions cancel {} to stop.{before}{fallback}",
+        summary.id,
+        length(summary.expires_in),
+        summary.id
+    ))
 }
 
 #[derive(Subcommand)]
 enum Subscription {
-    Cancel { id: u32 },
+    Cancel { id: u32, link: Option<GithubLink> },
 }
 
 #[derive(Clone, Copy)]
@@ -460,7 +661,7 @@ impl From<bool> for Recurrence {
     }
 }
 
-impl WakeCall {
+impl BasicCall {
     fn requirements(&self) -> (&'static str, Recurrence) {
         match self {
             Self::Schedule(request) => match request {
@@ -469,7 +670,6 @@ impl WakeCall {
                 WakeRequest::Repeat { asked, .. } => (REPEAT_CAPABILITY, (*asked).into()),
                 WakeRequest::Digest { .. } => (DIGEST_CAPABILITY, Recurrence::Other),
             },
-            Self::PullRequest(request) => (SUBSCRIBE_CAPABILITY, request.asked.into()),
             Self::List => (LIST_CAPABILITY, Recurrence::Other),
             Self::Cancel { .. } => (CANCEL_CAPABILITY, Recurrence::Other),
             Self::Subscriptions { action: None } => {
@@ -495,62 +695,34 @@ impl WakeCall {
                 let summary = registrar.schedule(request, tree)?;
                 Ok(format!("{status}\n{}", render(&summary)))
             }
-            Self::PullRequest(request) => {
-                let (summary, before) = match registrar.subscribe(request)? {
-                    Subscribed::New(summary) => (summary, String::new()),
-                    Subscribed::Again { now, previous_note } => (
-                        now,
-                        format!(
-                            "\nIt was already followed here. The note it replaced: {previous_note}"
-                        ),
-                    ),
-                };
-                let SubscriptionSummary {
-                    id,
-                    pull_request,
-                    note: _,
-                    expires_in,
-                } = summary;
-                let PullRequestRef { repository, number } = &pull_request;
-                Ok(format!(
-                    "Following {pull_request} for {}, or until it closes. `wake subscriptions cancel {id}` stops it.{before}\n\
-                     You'll wake here when GitHub reports a finished run on its current commit. A run that had already finished doesn't wake you, so look once now: gh pr checks {number} -R {repository}",
-                    length(expires_in)
-                ))
-            }
             Self::Subscriptions { action: None } => {
                 registrar.list_subscriptions().map(|summaries| {
                     if summaries.is_empty() {
-                        "No pull requests followed.".to_owned()
+                        "No GitHub watches.".to_owned()
                     } else {
                         summaries
                             .iter()
-                            .map(|summary| {
-                                format!(
-                                    "subscription {}: {}, expires in {}\nnote: {}",
-                                    summary.id,
-                                    summary.pull_request,
-                                    length(summary.expires_in),
-                                    summary.note
-                                )
-                            })
+                            .map(ToString::to_string)
                             .collect::<Vec<_>>()
                             .join("\n\n")
                     }
                 })
             }
             Self::Subscriptions {
-                action: Some(Subscription::Cancel { id }),
+                action: Some(Subscription::Cancel { id, link }),
             } => registrar
-                .cancel_subscription(WakeId(id))
+                .cancel_subscription(WakeId(id), link.as_ref())
                 .map(|cancelled| cancelled.report("Subscription", id)),
-            Self::List => Ok(match registrar.list() {
-                WakeList::AllChats(wakes) => render_all(&wakes),
-                WakeList::ThisChat(wakes) => format!(
-                    "{}\n\nReminders set in other chats aren't listed here.",
-                    render_all(&wakes)
-                ),
-            }),
+            Self::List => Ok(format!(
+                "{}\nUse wake subscriptions to see GitHub watches.",
+                match registrar.list() {
+                    WakeList::AllChats(wakes) => render_all(&wakes),
+                    WakeList::ThisChat(wakes) => format!(
+                        "{}\n\nReminders set in other chats aren't listed here.",
+                        render_all(&wakes)
+                    ),
+                }
+            )),
             Self::Cancel { id } => registrar
                 .cancel(WakeId(id))
                 .map(|cancelled| cancelled.report("Wake", id)),
@@ -564,6 +736,9 @@ impl CancelledWake {
             "{what} {id} won't come again, but its turn has already started and this doesn't stop it."
         );
         match self {
+            Self::LinkRemoved => format!(
+                "Removed the link from subscription {id}. Use wake subscriptions to see what remains."
+            ),
             Self::BeforeItsTurn => format!("Cancelled {} {id}.", what.to_ascii_lowercase()),
             Self::DuringAPersonsTurn => {
                 format!("{started} They can stop it by saying stop in the chat it runs in.")
@@ -571,6 +746,50 @@ impl CancelledWake {
             Self::DuringAChannelsTurn => started,
         }
     }
+}
+
+enum Action {
+    Basic(BasicCall),
+    Follow(SubscriptionRequest),
+}
+
+fn removed_pr(arguments: &[String]) -> CommandFailure {
+    let mut words = arguments.iter().filter(|word| *word != "--asked");
+    let (Some(target), Some(note), None) = (words.next(), words.next(), words.next()) else {
+        return CommandFailure::usage(format!("wake pr was removed. {FORMS}"));
+    };
+    let target = match target.parse::<PullRequestRef>() {
+        Ok(target) => GithubLink::Pull(target),
+        Err(error) => {
+            return CommandFailure::usage(format!(
+                "wake pr was removed. {target}: {error}. {FORMS}"
+            ));
+        }
+    };
+    let asked = if arguments.iter().any(|word| word == "--asked") {
+        " --asked"
+    } else {
+        ""
+    };
+    let note = note.replace('\'', "'\\''");
+    CommandFailure::usage(format!(
+        "wake pr was removed. Use wake on {target} '{note}'{asked}"
+    ))
+}
+
+fn authorize(
+    context: &BuiltinContext<'_>,
+    capability: &str,
+    input: Value,
+) -> Result<(), CommandFailure> {
+    context.authorize(capability, input).inspect_err(|failure| {
+        let reason = match failure {
+            CommandFailure::Fatal(error) => crate::interp::telemetry::fatal_outcome(error),
+            CommandFailure::Status { status: ExitCode::DENIED, .. } => "not-authorized",
+            CommandFailure::Status { .. } => "authorization-failed",
+        };
+        tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.wake.refused", reason, capability }, "agent.wake.refused");
+    })
 }
 
 pub(crate) fn wake(
@@ -581,9 +800,34 @@ pub(crate) fn wake(
     if let Some(gateway) = context.budget.gateway() {
         return gateway.act(HostWord::Wake, arguments, context.budget.tree());
     }
+    if let [word, rest @ ..] = arguments
+        && word == "pr"
+    {
+        return Err(removed_pr(rest));
+    }
     let action = WakeCall::try_parse_from(arguments)
         .map_err(|error| CommandFailure::usage(format!("wake: {error}See wake --help.")))?;
-    let (capability, recurrence) = action.requirements();
+    let (action, capability, recurrence) = match action {
+        WakeCall::Other(call) => {
+            let (capability, recurrence) = call.requirements();
+            (Action::Basic(call), capability, recurrence)
+        }
+        WakeCall::On {
+            values,
+            filter,
+            asked,
+        } => {
+            let mut request = SubscriptionRequest::read(values, filter.as_deref(), asked)?;
+            if !asked && context.invoker.questions().is_none() {
+                request.consent = WatchConsent::NoButtons;
+            }
+            let capability = request
+                .links
+                .first()
+                .map_or(SUBSCRIBE_CAPABILITY, GithubLink::capability);
+            (Action::Follow(request), capability, asked.into())
+        }
+    };
     let registrar = context.invoker.wakes().ok_or_else(|| {
         CommandFailure::usage(match recurrence {
             Recurrence::Suggested | Recurrence::Requested => {
@@ -594,32 +838,38 @@ pub(crate) fn wake(
             ),
         })
     })?;
-    let input = match &action {
-        WakeCall::PullRequest(request) => serde_json::json!(request.pull_request),
-        WakeCall::Schedule(_)
-        | WakeCall::List
-        | WakeCall::Cancel { .. }
-        | WakeCall::Subscriptions { .. } => serde_json::json!({}),
-    };
-    context.authorize(capability, input).inspect_err(|failure| {
-        let reason = match failure {
-            CommandFailure::Fatal(error) => crate::interp::telemetry::fatal_outcome(error),
-            CommandFailure::Status { status: ExitCode::DENIED, .. } => "not-authorized",
-            CommandFailure::Status { .. } => "authorization-failed",
-        };
-        tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.wake.refused", reason, capability }, "agent.wake.refused");
-    })?;
+    match &action {
+        Action::Follow(request) => {
+            for link in &request.links {
+                if matches!(link, GithubLink::Discussion(_)) {
+                    continue;
+                }
+                let input = serde_json::json!(link.event());
+                authorize(context, link.capability(), input).map_err(|mut failure| {
+                    if let CommandFailure::Status { message, .. } = &mut failure {
+                        let hint = "In a mapped channel both you and the channel need permission.";
+                        *message = format!("{link}: {message} {hint}");
+                    }
+                    failure
+                })?;
+            }
+        }
+        Action::Basic(_) => authorize(context, capability, serde_json::json!({}))?,
+    }
     let tree = context.budget.tree();
     let result = match recurrence {
-        Recurrence::Suggested if context.invoker.questions().is_none() => {
+        Recurrence::Suggested
+            if matches!(action, Action::Basic(_)) && context.invoker.questions().is_none() =>
+        {
             Err(WakeRefusal::NoButtons)
         }
         Recurrence::Requested | Recurrence::Suggested if tree.job_artifacts.is_some() => {
             Err(WakeRefusal::NoButtons)
         }
-        Recurrence::Other | Recurrence::Requested | Recurrence::Suggested => {
-            action.run(registrar, tree)
-        }
+        Recurrence::Other | Recurrence::Requested | Recurrence::Suggested => match action {
+            Action::Basic(call) => call.run(registrar, tree),
+            Action::Follow(request) => following(registrar, request),
+        },
     };
     let text = match result {
         Err(WakeRefusal::Offer(question)) => {
@@ -713,6 +963,42 @@ mod tests {
     use super::{CAPABILITIES, ListedWake, WakeCall, WakeId, render_all};
 
     #[test]
+    fn github_links_follow_the_resource_inside_the_url() {
+        for (page, resource) in [
+            ("pull/42/files", "pull/42"),
+            ("pull/42/changes", "pull/42"),
+            ("pull/42/commits", "pull/42"),
+            ("pull/42/checks", "pull/42"),
+            ("pull/42#discussion", "pull/42"),
+            ("issues/42#comment", "issues/42"),
+            ("actions/runs/981/job/7", "actions/runs/981"),
+        ] {
+            let link: super::GithubLink = format!("https://github.com/Owner/Repo/{page}")
+                .parse()
+                .unwrap();
+            assert_eq!(
+                link.to_string(),
+                format!("https://github.com/owner/repo/{resource}")
+            );
+        }
+        let mut urls: Vec<_> = (1..=16)
+            .map(|id| format!("https://github.com/owner/repo/pull/{id}"))
+            .collect();
+        urls.insert(7, "check".to_owned());
+        let request = super::SubscriptionRequest::read(urls, None, false).unwrap();
+        assert_eq!(request.links.len(), 16);
+        assert_eq!(request.note, "check");
+        assert_eq!(
+            request
+                .conclusions
+                .iter()
+                .map(super::GithubWord::as_str)
+                .collect::<Vec<_>>(),
+            ["failure", "timed_out", "startup_failure"]
+        );
+    }
+
+    #[test]
     fn a_wake_waiting_its_turn_says_whether_it_posts_by_itself() {
         let id = WakeId(7);
         for (post, told) in [
@@ -730,9 +1016,10 @@ mod tests {
 
     #[test]
     fn every_wake_command_acts_under_a_capability_that_offers_the_page() {
-        let forms: [&[&str]; 9] = [
+        let forms: [&[&str]; 10] = [
             &["at", "1h", "note"],
-            &["pr", "owner/repo#42", "note"],
+            &["on", "https://github.com/owner/repo/pull/42", "note"],
+            &["on", "https://github.com/owner/repo/issues/42", "note"],
             &["when", "true", "--every", "5m", "--for", "1h", "note"],
             &["every", "1h", "note"],
             &["digest", "true", "--every", "1d", "--for", "7d", "note"],
@@ -752,7 +1039,17 @@ mod tests {
         assert_eq!(
             forms
                 .iter()
-                .map(|form| WakeCall::try_parse_from(*form).unwrap().requirements().0)
+                .map(|form| match WakeCall::try_parse_from(*form).unwrap() {
+                    WakeCall::Other(call) => call.requirements().0,
+                    WakeCall::On {
+                        values,
+                        filter,
+                        asked,
+                    } => super::SubscriptionRequest::read(values, filter.as_deref(), asked)
+                        .unwrap()
+                        .links[0]
+                        .capability(),
+                })
                 .collect::<BTreeSet<_>>(),
             CAPABILITIES.iter().copied().collect::<BTreeSet<_>>()
         );

@@ -178,6 +178,7 @@ impl BoundRoute {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RoutingTable {
+    receives: BTreeMap<String, BTreeMap<String, Vec<GithubEvent>>>,
     routes: Vec<BoundRoute>,
     pub(crate) models: BTreeMap<String, Arc<ModelConfig>>,
     guests: crate::proxy::Grants,
@@ -215,6 +216,27 @@ impl RoutingTable {
         self.routes
             .iter()
             .any(|route| route.memory.window().is_some())
+    }
+
+    fn github_receipts(
+        config: &ResolvedConfig,
+    ) -> BTreeMap<String, BTreeMap<String, Vec<GithubEvent>>> {
+        config
+            .transports
+            .iter()
+            .filter_map(|transport| {
+                if let crate::config::TransportConfig::GithubWebhook {
+                    name,
+                    receives: Some(owners),
+                    ..
+                } = transport
+                {
+                    Some((name.clone(), owners.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     pub fn bind(config: &ResolvedConfig, catalog: &LocalCatalog) -> Result<Self, RouteError> {
@@ -350,6 +372,7 @@ impl RoutingTable {
             });
         }
         let mut table = Self {
+            receives: Self::github_receipts(config),
             routes,
             models: by_name,
             guests: crate::proxy::Grants::new(),
@@ -415,7 +438,20 @@ impl RoutingTable {
     }
 
     // A person can't name the repository's numeric id, so a route pinned to a subject still counts.
-    pub(crate) fn hears_runs(&self, repository: &RepoFullName) -> bool {
+    pub(crate) fn hears(&self, repository: &RepoFullName, event: GithubEvent) -> bool {
+        let Some((owner, _)) = repository.as_str().split_once('/') else {
+            return false;
+        };
+        if self.receives.values().any(|owners| {
+            owners
+                .get(owner)
+                .is_some_and(|events| events.contains(&event))
+        }) {
+            return true;
+        }
+        if !matches!(event, GithubEvent::WorkflowRun | GithubEvent::PullRequest) {
+            return false;
+        }
         let Some(conversation) = repository_conversation(repository, GithubThread::Repository)
         else {
             return false;
@@ -424,7 +460,9 @@ impl RoutingTable {
         self.routes
             .iter()
             .filter(|route| {
-                route.github_events.is_some() && route.conversation.matches(&conversation)
+                !self.receives.contains_key(&route.transport)
+                    && route.github_events.is_some()
+                    && route.conversation.matches(&conversation)
             })
             .any(|route| {
                 let shadowed = answered.contains(route.transport.as_str());

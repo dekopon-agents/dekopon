@@ -971,7 +971,7 @@ fn follow(fixture: &Fixture) -> Arc<crate::wake::WakeStore> {
     store
         .subscribe(
             subscriptions::subscription_anchor(),
-            (
+            subscriptions::request(
                 subscriptions::subscription_target("owner/repo", 7),
                 "note".into(),
             ),
@@ -1141,11 +1141,7 @@ async fn only_a_passing_run_outside_a_pull_request_is_dropped_when_a_route_wants
             "workflow_run"
         };
         let before = models.requests();
-        assert_eq!(
-            is_delivered(&mut fixture, id, event, body).await,
-            *wakes,
-            "{id}"
-        );
+        assert!(is_delivered(&mut fixture, id, event, body).await, "{id}");
         assert_eq!(models.requests() - before, usize::from(*wakes), "{id}");
     }
     let records = admissions.0.lock();
@@ -1162,6 +1158,40 @@ async fn only_a_passing_run_outside_a_pull_request_is_dropped_when_a_route_wants
             (&json!("no-list-passed"), &reason)
         ]
     );
+}
+
+#[tokio::test]
+async fn a_passing_run_without_a_pull_request_wakes_only_its_watch() {
+    let mut fixture = fixture_with_runs(Arc::new(ModelScript::forbidden()), "failed").await;
+    let store = fixture.gateway.runner_for_test().wakes.clone().unwrap();
+    let mut watch = subscriptions::request(
+        subscriptions::subscription_target("owner/repo", 7),
+        "check".into(),
+    );
+    watch.links = vec![
+        "https://github.com/owner/repo/actions/runs/3"
+            .parse()
+            .unwrap(),
+    ];
+    store
+        .subscribe(
+            subscriptions::subscription_anchor(),
+            watch,
+            SystemTime::now(),
+            subscriptions::FOLLOWED,
+        )
+        .unwrap();
+    assert!(
+        is_delivered(
+            &mut fixture,
+            "passing",
+            "workflow_run",
+            &run(&[], "push", "success")
+        )
+        .await
+    );
+    assert!(fixture.broker.recorded().is_empty());
+    assert_eq!(store.take_due(SystemTime::now()).unwrap().fired.len(), 1);
 }
 
 #[tokio::test]
@@ -1182,7 +1212,7 @@ async fn a_reload_that_wants_only_failed_runs_applies_to_the_next_delivery() {
     fixture.doc["routes"][0]["githubRunsWithoutPullRequest"] = json!("failed");
     write_config(fixture._directory.path(), &fixture.doc);
     reconcile_to_observe(&mut fixture.gateway, &mut fixture.broker).await;
-    assert!(!is_delivered(&mut fixture, "after", "workflow_run", &passed).await);
+    assert!(is_delivered(&mut fixture, "after", "workflow_run", &passed).await);
     assert_eq!(models.requests(), 1);
 }
 

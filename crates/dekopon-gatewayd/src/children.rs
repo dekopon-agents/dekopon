@@ -656,7 +656,7 @@ pub(crate) mod tests {
                 && output.is_none()
             {
                 let command = if prompt.contains("[repeat]") {
-                    "wake every 1d review; wake pr acme/widget#42 check"
+                    "wake every 1d review; wake on https://github.com/acme/widget/pull/42 check"
                 } else if prompt.contains("[jobs]") {
                     "echo first & echo second & wait"
                 } else {

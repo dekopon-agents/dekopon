@@ -161,7 +161,7 @@ async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_gran
     for advice in [
         "The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm.",
         "Leave clocks and ages out of what the script prints.",
-        "Use --asked on every or pr only when this person asked for it in this conversation",
+        "Use --asked with wake every or wake on only when this person asked for it in this conversation",
         r#""I keep forgetting to stretch" is a hint. Leave --asked off so the gateway uses their choice or asks with buttons, ending this turn."#,
         "After Never or Not for 30 days, even --asked needs a button press.",
     ] {
@@ -1407,7 +1407,7 @@ async fn a_reminder_cancelled_while_its_turn_waits_never_starts() {
             Schedule::Once {
                 after: Duration::from_secs(1),
             },
-            "wake 1: due now, waiting its turn\nnote: call the bank\nCancelled wake 1.",
+            "wake 1: due now, waiting its turn\nnote: call the bank\nUse wake subscriptions to see GitHub watches.\nCancelled wake 1.",
         ),
         (
             Schedule::Watch {
@@ -1415,7 +1415,7 @@ async fn a_reminder_cancelled_while_its_turn_waits_never_starts() {
                 every: Duration::from_secs(1),
                 until: Duration::from_secs(60),
             },
-            "wake 1: due now, waiting its turn\nnote: call the bank\nCancelled wake 1.",
+            "wake 1: due now, waiting its turn\nnote: call the bank\nUse wake subscriptions to see GitHub watches.\nCancelled wake 1.",
         ),
         (
             Schedule::Repeat {
@@ -1423,7 +1423,7 @@ async fn a_reminder_cancelled_while_its_turn_waits_never_starts() {
                 first: None,
                 probe: None,
             },
-            "repeats every 60 seconds until cancelled\nCancelled wake 1.",
+            "repeats every 60 seconds until cancelled\nUse wake subscriptions to see GitHub watches.\nCancelled wake 1.",
         ),
     ] {
         let directory = temporary();
@@ -2635,7 +2635,7 @@ async fn only_a_direct_message_lists_the_reminders_set_in_other_chats() {
         assert!(set.contains("Scheduled."), "{set}");
     }
 
-    let elsewhere = "\n\nReminders set in other chats aren't listed here.\n[exit code: 0]";
+    let elsewhere = "\n\nReminders set in other chats aren't listed here.\nUse wake subscriptions to see GitHub watches.\n[exit code: 0]";
     for (message, note) in [
         (first(), "note-first"),
         (thread(), "note-first"),
@@ -2684,7 +2684,8 @@ async fn each_ungranted_wake_names_its_own_capability() {
         ("digest true --every 1d --for 2d report", "schedule-digest"),
         ("list", "list-wakes"),
         ("cancel 1", "cancel-wake"),
-        ("pr acme/widget#1 note", "subscribe"),
+        ("on https://github.com/acme/widget/pull/1 note", "subscribe"),
+        ("on https://github.com/acme/widget/issues/1 note", "follow"),
         ("subscriptions", "list-subscriptions"),
         ("subscriptions cancel 1", "cancel-subscription"),
     ];
@@ -2989,7 +2990,7 @@ async fn buttonless_chats_and_background_jobs_cannot_start_unsolicited_repeats()
         )
         .unwrap();
     let models = ModelScript::new([
-        script_call("wake every 1d review; wake pr acme/widget#42 check"),
+        script_call("wake every 1d review; wake on https://github.com/acme/widget/pull/42 check"),
         script_call("wake every 1d review --asked"),
         script_call("wake every 1d review & wait"),
         answer("Done."),
@@ -3001,14 +3002,14 @@ async fn buttonless_chats_and_background_jobs_cannot_start_unsolicited_repeats()
         Arc::new(RecordingDriver::default()),
     )
     .await;
-    for (index, count) in [(1, 2), (2, 1), (3, 1)] {
+    for index in [1, 2, 3] {
         let result = tool_message(&models, index);
-        assert_eq!(
-            result.matches("Ask in your reply and use --asked").count(),
-            count,
+        assert!(
+            result.contains("Ask in your reply and use --asked"),
             "{result}"
         );
     }
+    assert!(tool_message(&models, 1).contains("wake when 'gh pr checks 42"));
     assert!(stored_wakes(&store).is_empty());
 }
 
@@ -3030,7 +3031,9 @@ async fn a_scheduled_turn_cannot_start_another_repeat_or_follow() {
         .unwrap();
     let delivery = store.take_due(now).unwrap().fired.pop().unwrap();
     let models = ModelScript::new([
-        script_call("wake every 1d review; wake pr acme/widget#42 check --asked"),
+        script_call(
+            "wake every 1d review; wake on https://github.com/acme/widget/pull/42 check --asked",
+        ),
         answer("Done."),
     ]);
     crate::session::run_session_resolving(
