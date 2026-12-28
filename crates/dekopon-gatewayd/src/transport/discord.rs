@@ -16,7 +16,7 @@ use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tracing::{Instrument as _, Span};
 
-use super::{PostFate, SeenIds, catchup, marks};
+use super::{SeenIds, catchup, marks};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
@@ -1718,10 +1718,10 @@ impl ChatDriver for DiscordDriver {
             reply_to,
         } = target
         else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
         if !is_snowflake(channel_id) || reply_to.as_deref().is_some_and(|id| !is_snowflake(id)) {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         }
         let mut arrived = None;
         for (index, Post { mut body, confirms }) in posts.into_iter().enumerate() {
@@ -1869,7 +1869,7 @@ impl ProgressMessage for DiscordDriver {
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
         let (channel_id, _, _) = discord_coordinates(&message.target)?;
         if !is_snowflake(&message.id) {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         }
         self.liveness_empty(
             &Route::new(Call::Delete, channel_id),
@@ -2204,7 +2204,7 @@ impl DiscordDriver {
     ) -> Result<(), TransportError> {
         let (channel_id, _, conversation_id) = discord_coordinates(&message.target)?;
         if !is_snowflake(&message.id) {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         }
         body["components"] = cancel_components(cancel, conversation_id);
         match previews {
@@ -2248,20 +2248,6 @@ impl DiscordDriver {
         }
         self.edit_liveness_message(message, body, false, previews)
             .await
-            .map_err(|source| {
-                if let TransportError::Request(_) | TransportError::ReplyRefused { .. } = &source
-                    && source.fate() == PostFate::Unconfirmed
-                {
-                    TransportError::Undelivered {
-                        confirmed: 0,
-                        fate: PostFate::Unconfirmed,
-                        files: PostFate::Refused,
-                        source: Box::new(source),
-                    }
-                } else {
-                    source
-                }
-            })
     }
 
     async fn create_message(
@@ -2643,13 +2629,13 @@ fn discord_coordinates(target: &LivenessTarget) -> Result<(&str, &str, &str), Tr
         conversation_id,
     } = target
     else {
-        return Err(TransportError::Response);
+        return Err(TransportError::Misaddressed);
     };
     if !is_snowflake(channel_id)
         || !is_snowflake(message_id)
         || !is_conversation_key(conversation_id)
     {
-        return Err(TransportError::Response);
+        return Err(TransportError::Misaddressed);
     }
     Ok((channel_id, message_id, conversation_id))
 }

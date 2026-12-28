@@ -226,7 +226,7 @@ fn failed(error: TransportError) -> MessageError {
         MessageError::Refused {
             code: "ratelimited".to_owned(),
         }
-    } else if let TransportError::Undelivered { source, .. } = &error {
+    } else if let TransportError::Unclear(source) = &error {
         MessageError::Unclear {
             cause: source.category(),
         }

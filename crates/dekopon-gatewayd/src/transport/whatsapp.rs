@@ -663,10 +663,7 @@ fn parse_delivery(
                     continue;
                 }
                 if !canonical_whatsapp_message_id(id)
-                    || sender.is_empty()
-                    || sender.len() > 64
-                    || sender.starts_with('0')
-                    || !sender.bytes().all(|byte| byte.is_ascii_digit())
+                    || !valid_recipient(sender)
                     || own_number.as_deref() == Some(sender)
                 {
                     continue;
@@ -740,6 +737,13 @@ fn digits_only(value: &str) -> String {
         .filter(u8::is_ascii_digit)
         .map(char::from)
         .collect()
+}
+
+fn valid_recipient(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && !value.starts_with('0')
+        && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn canonical_whatsapp_message_id(value: &str) -> bool {
@@ -1028,8 +1032,11 @@ impl ChatDriver for WhatsappDriver {
         let media = super::hydration::classify_media(&images, media::Upload::classify)?;
         let mut images = super::hydration::ImageQueue::new(images);
         let ReplyTarget::WhatsApp { recipient } = target else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
+        if !valid_recipient(recipient) {
+            return Err(TransportError::Misaddressed);
+        }
         for (upload, length) in media.iter().zip(images.decoded_lengths().await?) {
             upload.check_size(length)?;
         }

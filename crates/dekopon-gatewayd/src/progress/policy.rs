@@ -65,10 +65,13 @@ pub(super) enum Finalizing {
 }
 
 enum EditFailure {
-    Late,
-    Skipped,
-    Refused(&'static str),
-    MayHaveLanded(TransportError),
+    Refused(TransportError),
+    Unconfirmed(EditCause),
+}
+
+enum EditCause {
+    Deadline,
+    Reply(TransportError),
 }
 
 impl EditFailure {
@@ -77,23 +80,18 @@ impl EditFailure {
     ) -> Result<(), Self> {
         match edited {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(TransportError::Undelivered {
-                fate: PostFate::Unconfirmed,
-                source,
-                ..
-            })) => Err(Self::MayHaveLanded(*source)),
-            Ok(Err(TransportError::ProgressCooldown)) => Err(Self::Skipped),
-            Ok(Err(error)) => Err(Self::Refused(error.category())),
-            Err(_elapsed) => Err(Self::Late),
+            Ok(Err(error)) => Err(match error.fate() {
+                PostFate::Refused => Self::Refused(error),
+                PostFate::Unconfirmed => Self::Unconfirmed(EditCause::Reply(error)),
+            }),
+            Err(_elapsed) => Err(Self::Unconfirmed(EditCause::Deadline)),
         }
     }
 
     fn category(&self) -> &'static str {
         match self {
-            Self::Late => DEADLINE_MISSED,
-            Self::Skipped => TransportError::ProgressCooldown.category(),
-            Self::Refused(category) => category,
-            Self::MayHaveLanded(source) => source.category(),
+            Self::Unconfirmed(EditCause::Deadline) => DEADLINE_MISSED,
+            Self::Refused(error) | Self::Unconfirmed(EditCause::Reply(error)) => error.category(),
         }
     }
 }
@@ -1150,6 +1148,8 @@ impl Delivery {
                     | TransportError::NonUtf8Credential { .. }
                     | TransportError::Request(_)
                     | TransportError::MediaUpload(_)
+                    | TransportError::Unclear(_)
+                    | TransportError::Misaddressed
                     | TransportError::Service { .. }
                     | TransportError::ReplyRefused { .. }
                     | TransportError::SessionStartLimit { .. }
@@ -2697,10 +2697,10 @@ impl Live {
                 }
                 Some(Err(failure)) => {
                     match &failure {
-                        EditFailure::Skipped => self.counters.skipped(),
-                        EditFailure::Late
-                        | EditFailure::Refused(_)
-                        | EditFailure::MayHaveLanded(_) => tracing::debug!(
+                        EditFailure::Refused(TransportError::ProgressCooldown) => {
+                            self.counters.skipped()
+                        }
+                        EditFailure::Refused(_) | EditFailure::Unconfirmed(_) => tracing::debug!(
                             event = "gateway_progress_rendered",
                             transport = %self.transport,
                             primitive = "finalize",
@@ -2709,39 +2709,22 @@ impl Live {
                             "gateway.progress.rendered"
                         ),
                     }
-                    let may_have_landed = match message.target {
-                        LivenessTarget::Slack { .. }
-                        | LivenessTarget::Discord { .. }
-                        | LivenessTarget::Telegram { .. } => true,
-                        LivenessTarget::Fauxlack { .. } | LivenessTarget::WhatsApp { .. } => false,
-                    };
-                    match (failure, finalizing) {
-                        // The edit may still land, so the progress message is left as it is and the
-                        // answer is not posted again.
-                        (EditFailure::MayHaveLanded(source), Finalizing::Answer) => {
+                    match (&failure, finalizing) {
+                        (EditFailure::Unconfirmed(cause), Finalizing::Answer) => {
                             self.message = None;
-                            return Delivery::unconfirmed(
-                                source.category(),
-                                UndeliveredAnswer::said(&source, self.reply.service()),
-                            );
+                            let said = match cause {
+                                EditCause::Deadline => DEADLINE_MISSED.to_owned(),
+                                EditCause::Reply(source) => {
+                                    UndeliveredAnswer::said(source, self.reply.service())
+                                }
+                            };
+                            return Delivery::unconfirmed(failure.category(), said);
                         }
-                        (EditFailure::Late, Finalizing::Answer) if may_have_landed => {
+                        (EditFailure::Unconfirmed(EditCause::Deadline), Finalizing::Line) => {
                             self.message = None;
-                            return Delivery::unconfirmed(
-                                DEADLINE_MISSED,
-                                DEADLINE_MISSED.to_owned(),
-                            );
                         }
-                        (EditFailure::Late, _) => {
-                            self.message = None;
-                            return self.deliver_as(reply, finalizing).await;
-                        }
-                        (
-                            EditFailure::Skipped
-                            | EditFailure::Refused(_)
-                            | EditFailure::MayHaveLanded(_),
-                            _,
-                        ) => {}
+                        (EditFailure::Unconfirmed(EditCause::Reply(_)), Finalizing::Line)
+                        | (EditFailure::Refused(_), _) => {}
                     }
                 }
                 None => {}
