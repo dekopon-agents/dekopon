@@ -1187,6 +1187,15 @@ fn a_huge_pattern_or_position_list_is_refused_with_the_limit() {
 }
 
 #[test]
+fn sort_help_shows_where_the_numeric_key_stops() {
+    let example = r"printf '1e3\n5\n' | sort -rn";
+    let help = output("sort --help");
+    assert!(help.contains(example));
+    assert!(help.contains("leading decimal"));
+    assert_eq!(output(example), "5\n1e3");
+}
+
+#[test]
 fn cut_uniq_wc_and_sort_preserve_fragmented_and_unterminated_lines() {
     assert_eq!(
         output("printf 'a:2\\na:2\\nb:3' | cut -d : -f 2 | uniq -c"),
@@ -2753,6 +2762,19 @@ fn bash_help_shows_how_to_quote_patterns_and_trim_an_extension() {
         .next()
         .unwrap();
     assert_eq!(output(example), "a.tar");
+}
+
+#[test]
+fn shell_help_compares_saved_output_with_a_backslash_literally() {
+    let comparison = r#"[[ $actual == "$saved" ]]"#;
+    for command in ["bash --help", "sh --help"] {
+        let help = output(command);
+        assert!(help.contains(comparison), "{command}");
+        assert!(help.contains("backslash"), "{command}");
+    }
+    let setup = r#"actual='{"text":"a\"b"}'; saved=$actual"#;
+    assert_eq!(code(&format!("{setup}; {comparison}")), 0);
+    assert_eq!(code(&format!("{setup}; [[ $actual == $saved ]]")), 1);
 }
 
 #[test]

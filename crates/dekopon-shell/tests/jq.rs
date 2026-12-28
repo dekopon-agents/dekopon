@@ -773,7 +773,10 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
     let help = run("jq --help");
     assert_eq!(help.exit_code.get(), 0, "{help:?}");
     let help = help.output;
+    let largest = r#"echo '[{"value":1e3},{"value":5}]' | jq 'max_by(.value)'"#;
+    let negate = "jq -n '100000000000000000001 | -.'";
     let cases = [
+        (largest, largest, 0, Exactly(r#"{"value":1e3}"#)),
         (
             "each JSON result prints on one line, with or without -c",
             "echo '{\"a\": [1, 2]}' | jq .",
@@ -792,6 +795,7 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
             0,
             Exactly("1e+20"),
         ),
+        ("negation can round large IDs", negate, 0, Exactly("-1e+20")),
         (
             "regex classes and case-insensitive matching are ASCII-only",
             r#"jq -nc '"É" | [test("[[:alpha:]]"), test("\\w"), test("é";"i")]'"#,
