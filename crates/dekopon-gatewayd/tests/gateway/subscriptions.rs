@@ -1440,13 +1440,9 @@ async fn delivery_rechecks_every_match_in_a_saved_batch() {
     assert!(audit.wait_for_gateway_event("gateway_session_failed").await);
     fixture.stop_gateway.send(()).unwrap();
     fixture.gateway.await.unwrap().unwrap();
-    assert_eq!(
-        stored(fixture.directory.path())[0]["kind"]["news"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    let rows = stored(fixture.directory.path());
+    assert_eq!(rows[0]["kind"]["news"].as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["kind"]["target"], json!([PR]));
     let mut settings = Settings::resumed();
     settings.deliver =
         r#"context has event && context.event.repo == "widget" && !(context.event has number)"#;

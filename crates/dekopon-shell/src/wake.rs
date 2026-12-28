@@ -173,10 +173,43 @@ pub struct WakeSummary {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscriptionSummary {
     pub id: WakeId,
+    pub queued: Vec<GithubLink>,
     pub links: Vec<GithubLink>,
     pub last_heard: Option<SystemTime>,
     pub note: String,
     pub expires_in: Duration,
+}
+
+impl fmt::Display for SubscriptionSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let urls = |links: &[GithubLink]| {
+            links
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        write!(f, "subscription {}: ", self.id)?;
+        if self.links.is_empty() {
+            f.write_str("ended")?;
+        } else {
+            write!(
+                f,
+                "{}, expires in {}",
+                urls(&self.links),
+                length(self.expires_in)
+            )?;
+        }
+        if !self.queued.is_empty() {
+            write!(f, "\nqueued for ended links: {}", urls(&self.queued))?;
+        }
+        write!(
+            f,
+            "\nlast heard: {}\nnote: {}",
+            self.last_heard.map_or_else(|| "never".to_owned(), utc),
+            self.note
+        )
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -668,21 +701,7 @@ impl BasicCall {
                     } else {
                         summaries
                             .iter()
-                            .map(|summary| {
-                                format!(
-                                    "subscription {}: {}, expires in {}\nlast heard: {}\nnote: {}",
-                                    summary.id,
-                                    summary
-                                        .links
-                                        .iter()
-                                        .map(ToString::to_string)
-                                        .collect::<Vec<_>>()
-                                        .join(", "),
-                                    length(summary.expires_in),
-                                    summary.last_heard.map_or_else(|| "never".to_owned(), utc),
-                                    summary.note
-                                )
-                            })
+                            .map(ToString::to_string)
                             .collect::<Vec<_>>()
                             .join("\n\n")
                     }

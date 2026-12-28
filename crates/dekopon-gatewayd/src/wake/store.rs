@@ -471,7 +471,7 @@ impl Wake {
 
     fn record_lifecycle(&self, operation: WakeOperation) {
         if let Some(subscription) = self.subscription() {
-            for link in &subscription.links {
+            for link in subscription.links() {
                 record_subscription(self.id, &self.anchor, link, operation);
             }
         }
@@ -1378,10 +1378,12 @@ impl WakeStore {
                 following += 1;
             }
             if wake.anchor.same_thread(anchor)
-                && let Some(link) = links.iter().find(|link| subscription.links.contains(link))
+                && let Some(link) = links
+                    .iter()
+                    .find(|link| subscription.links().contains(link))
             {
-                if links.len() == subscription.links.len()
-                    && links.iter().all(|l| subscription.links.contains(l))
+                if links.len() == subscription.links().len()
+                    && links.iter().all(|l| subscription.links().contains(l))
                 {
                     return Ok(Some(wake.id));
                 }
@@ -1479,8 +1481,9 @@ impl WakeStore {
             .iter()
             .filter(|wake| wake.shown_to(person, space))
             .filter_map(|wake| {
-                let subscription = wake.follows_on(now)?;
-                Some(subscription_summary(wake, subscription, now))
+                let subscription = wake.subscription()?;
+                (wake.follows_on(now).is_some() || subscription.has_news())
+                    .then(|| subscription_summary(wake, subscription, now))
             })
             .collect()
     }
@@ -1753,9 +1756,7 @@ impl WakeStore {
                     return Err(WakeRefusal::NotFound);
                 }
                 subscription.remove(link);
-                if subscription.links.is_empty()
-                    || (subscription.end().is_some() && !subscription.has_news())
-                {
+                if subscription.end().is_some() && !subscription.has_news() {
                     return Ok(Some(wakes.remove(index)));
                 }
                 if subscription.has_news() {
@@ -2267,9 +2268,21 @@ fn subscription_summary(
     subscription: &Subscription,
     now: SystemTime,
 ) -> SubscriptionSummary {
+    let links = if wake.follows_on(now).is_some() {
+        subscription.links().to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut queued = Vec::new();
+    for link in subscription.queued_links() {
+        if !links.contains(link) && !queued.contains(link) {
+            queued.push(link.clone());
+        }
+    }
     SubscriptionSummary {
         id: wake.id,
-        links: subscription.links.clone(),
+        links,
+        queued,
         last_heard: subscription.last_heard_ms.map(at),
         note: wake.note.clone(),
         expires_in: wake.next_at.duration_since(now).unwrap_or_default(),

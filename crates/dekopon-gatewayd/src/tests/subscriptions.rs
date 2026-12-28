@@ -441,6 +441,155 @@ fn a_direct_messages_follow_is_the_persons_to_list_and_cancel() {
     assert!(wakes::stored_wakes(&store).is_empty());
 }
 
+fn two_pulls(store: &WakeStore, now: SystemTime) -> SubscriptionSummary {
+    let mut watch = request(subscription_target("acme/widget", 17), "note".into());
+    watch
+        .links
+        .push("https://github.com/acme/other/pull/17".parse().unwrap());
+    let Subscribed::New(summary) = store
+        .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+        .unwrap()
+    else {
+        panic!("new watch")
+    };
+    summary
+}
+
+#[test]
+fn queued_news_from_another_pull_prevents_a_single_target_rollback() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let summary = two_pulls(&store, now);
+    store.hear(&finished(1, 1), now).unwrap();
+    store
+        .hear(&report(News::Closed { merged: true }), now)
+        .unwrap();
+    let target = &wakes::stored_wakes(&store)[0]["kind"]["target"];
+    assert_eq!(target, &json!([summary.links[1]]));
+    assert!(serde_json::from_value::<PullRequestRef>(target.clone()).is_err());
+
+    let bounds = store.bounds();
+    drop(store);
+    let restored = wakes::restored_wakes(directory.path(), bounds);
+    let anchor = subscription_anchor();
+    let listed = restored.list_subscriptions(&anchor, Some(&anchor), now);
+    assert_eq!(listed[0].links, summary.links[1..]);
+    assert_eq!(listed[0].queued, summary.links[..1]);
+    assert!(
+        listed[0]
+            .to_string()
+            .contains("\nqueued for ended links: https://github.com/acme/widget/pull/17\n")
+    );
+    let (text, ticket) = begun(
+        &restored,
+        only(restored.take_due(restored.next_at().unwrap()).unwrap()),
+    );
+    assert!(
+        text.contains("#1 finished") && text.contains("It was merged"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+    assert_eq!(
+        wakes::stored_wakes(&restored)[0]["kind"]["target"],
+        json!({"repository":"acme/other","number":17})
+    );
+}
+
+#[test]
+fn cancelling_either_closed_pull_keeps_the_other_closing_across_restart() {
+    for removed in [1, 0] {
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        let anchor = subscription_anchor();
+        let now = SystemTime::now();
+        let summary = two_pulls(&store, now);
+        let mut closing = report(News::Closed { merged: true });
+        store.hear(&closing, now).unwrap();
+        let waiting = only(store.take_due(now).unwrap());
+        closing.repository = subscription_target("acme/other", 17).repository;
+        store.hear(&closing, now).unwrap();
+        assert_eq!(
+            store.cancel_subscription(
+                &anchor,
+                Some(&anchor),
+                summary.id,
+                Some(&summary.links[removed])
+            ),
+            Ok(CancelledWake::LinkRemoved)
+        );
+        let killed = temporary();
+        copy_wakes(directory.path(), killed.path());
+        let restored = wakes::restored_wakes(killed.path(), store.bounds());
+        let replay = only(restored.take_due(restored.next_at().unwrap()).unwrap());
+        for (active, turn) in [(&store, waiting), (&restored, replay)] {
+            let listed = active.list_subscriptions(&anchor, Some(&anchor), now);
+            assert!(listed[0].links.is_empty());
+            assert_eq!(listed[0].queued, [summary.links[1 - removed].clone()]);
+            let (text, ticket) = begun(active, turn);
+            assert!(
+                text.contains(&summary.links[1 - removed].to_string()),
+                "{text}"
+            );
+            assert!(
+                !text.contains(&summary.links[removed].to_string()),
+                "{text}"
+            );
+            assert_eq!(text.matches("It was merged").count(), 1);
+            assert!(text.contains("This watch has ended"), "{text}");
+            ticket.settle(HANDLED).unwrap();
+            assert!(wakes::stored_wakes(active).is_empty());
+            assert!(active.next_at().is_none());
+        }
+    }
+}
+
+#[test]
+fn only_cancelling_the_whole_watch_discards_a_closed_issues_news() {
+    for whole in [false, true] {
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        let anchor = subscription_anchor();
+        let now = SystemTime::now();
+        let mut watch = request(subscription_target("acme/other", 17), "note".into());
+        watch
+            .links
+            .push("https://github.com/acme/widget/issues/17".parse().unwrap());
+        let Subscribed::New(summary) = store
+            .subscribe(anchor.clone(), watch, now, FOLLOWED)
+            .unwrap()
+        else {
+            panic!("new watch")
+        };
+        store.hear(&report(News::IssueClosed), now).unwrap();
+        assert_eq!(
+            wakes::stored_wakes(&store)[0]["kind"]["target"],
+            json!([summary.links[0]])
+        );
+        let link = (!whole).then_some(&summary.links[0]);
+        store
+            .cancel_subscription(&anchor, Some(&anchor), summary.id, link)
+            .unwrap();
+        let bounds = store.bounds();
+        drop(store);
+        let restored = wakes::restored_wakes(directory.path(), bounds);
+        if whole {
+            assert!(restored.next_at().is_none());
+        } else {
+            let (text, ticket) = begun(
+                &restored,
+                only(restored.take_due(restored.next_at().unwrap()).unwrap()),
+            );
+            assert!(
+                text.contains("/issues/17: It was closed") && text.contains("This watch has ended"),
+                "{text}"
+            );
+            ticket.settle(HANDLED).unwrap();
+        }
+        assert!(wakes::stored_wakes(&restored).is_empty());
+    }
+}
+
 #[test]
 fn removing_a_link_drops_only_its_waiting_events_even_after_restart() {
     for shared in [false, true] {
