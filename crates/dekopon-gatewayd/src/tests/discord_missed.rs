@@ -1442,6 +1442,45 @@ async fn recover_waiters(answered: Option<&str>) {
 }
 
 #[tokio::test]
+async fn discord_skips_an_answered_request_when_the_next_turn_is_interrupted() {
+    dekopon_test_support::supply_worker();
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    world.config["routes"][0]["steering"] = json!("boundary");
+    let first = world.start().await;
+    let older = world.post(TAGGED, "list the ingredients", true);
+    let answered = world.post(TAGGED, "how many servings", true);
+    world.deliver(&answered);
+    world.answers(1).await;
+
+    world
+        .discord
+        .chats
+        .lock()
+        .scripted
+        .push_back(script_call("sleep 60"));
+    let running = world.post(TAGGED, "estimate the cost", true);
+    world.deliver(&running);
+    world.blocked_script().await;
+    world.deliver(&older);
+    world.admitted("steered", 1).await;
+    first.stop().await;
+    assert_eq!(world.prompts().len(), 2);
+
+    let second = world.start().await;
+    world.answers(2).await;
+    second.stop().await;
+    let resumed = world.prompts()[2..].join("\n");
+    assert!(world.shown(2).contains("estimate the cost"));
+    assert!(!resumed.contains("estimate the cost"), "{resumed}");
+    assert_eq!(
+        resumed.matches("list the ingredients").count(),
+        1,
+        "{resumed}"
+    );
+    assert!(!resumed.contains("how many servings"), "{resumed}");
+}
+
+#[tokio::test]
 async fn discord_keeps_a_fresh_waiter_when_the_previous_mark_expires() {
     let mut world = World::new(vec![vec![], vec![]]).await;
     world.config["sessions"]["maxConcurrent"] = json!(1);

@@ -41,6 +41,7 @@ const API_VERSION: u8 = 10;
 const INTENTS: u64 = (1 << 9) | (1 << 12);
 const MESSAGE_CONTENT_INTENT: u64 = 1 << 15;
 const DEDUP_CAPACITY: usize = 4096;
+pub(super) const READBACK_ROWS: usize = catchup::PAGES * missed::PAGE_SIZE;
 const CHANNEL_SHAPE_CAPACITY: usize = 512;
 const GUILD_ROLE_CAPACITY: usize = 128;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
