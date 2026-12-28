@@ -700,11 +700,15 @@ impl World {
             .len()
     }
 
-    async fn caught_up(&self, times: usize) {
+    async fn wait_for_catchup_reports(&self, times: usize) {
         self.until("the read is over", |world| {
             world.events("gateway_slack_catchup") >= times
         })
         .await;
+    }
+
+    async fn caught_up(&self, times: usize) {
+        self.wait_for_catchup_reports(times).await;
         self.settled().await;
     }
 
@@ -928,7 +932,7 @@ async fn a_message_missed_while_the_connection_was_lost_is_answered_without_a_re
             let before = world.asked().len();
             let missed = said(channel, Some(&root), ASKER, "please redo it in blue");
             world.lose_connection(loss, &[missed]).await;
-            world.caught_up(2).await;
+            world.wait_for_catchup_reports(2).await;
             world.answers(posts + 1).await;
             let turns = world.turns_since(before);
             assert_eq!(turns.len(), 1, "{channel}: {turns:#?}");
