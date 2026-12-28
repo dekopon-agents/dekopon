@@ -779,7 +779,7 @@ impl TelegramDriver {
             ..
         } = target
         else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
         let mut body = json!({
             "chat_id": chat_id,
@@ -826,7 +826,7 @@ impl TelegramDriver {
             Edit::Final(footer) => {
                 add_footer_entity(&mut body, footer);
                 let request = self.liveness_request("editMessageText", &body)?;
-                self.final_edit(request).await.map_err(final_edit_failure)
+                self.final_edit(request).await
             }
         };
         match result {
@@ -889,18 +889,6 @@ impl TelegramDriver {
     }
 }
 
-fn final_edit_failure(source: TransportError) -> TransportError {
-    match source.fate() {
-        PostFate::Refused => source,
-        PostFate::Unconfirmed => TransportError::Undelivered {
-            confirmed: 0,
-            fate: PostFate::Unconfirmed,
-            files: PostFate::Refused,
-            source: Box::new(source),
-        },
-    }
-}
-
 fn add_footer_entity(body: &mut Value, footer: Option<&crate::progress::Footer>) {
     if let Some(entities) = body["text"]
         .as_str()
@@ -918,6 +906,17 @@ fn footer_entities(text: &str, footer: Option<&crate::progress::Footer>) -> Opti
     )
 }
 
+fn check_address(
+    chat_id: i64,
+    thread_id: Option<i64>,
+    message_id: Option<i64>,
+) -> Result<(), TransportError> {
+    if chat_id == 0 || thread_id.is_some_and(|id| id <= 0) || message_id.is_some_and(|id| id <= 0) {
+        return Err(TransportError::Misaddressed);
+    }
+    Ok(())
+}
+
 fn addressed(message: &MessageRef) -> Result<(i64, Option<i64>, i64), TransportError> {
     let LivenessTarget::Telegram {
         chat_id,
@@ -925,14 +924,12 @@ fn addressed(message: &MessageRef) -> Result<(i64, Option<i64>, i64), TransportE
         ..
     } = &message.target
     else {
-        return Err(TransportError::Response);
+        return Err(TransportError::Misaddressed);
     };
-    let id = message
-        .id
-        .parse::<i64>()
-        .ok()
-        .filter(|id| *id > 0)
-        .ok_or(TransportError::Response)?;
+    let Ok(id) = message.id.parse::<i64>() else {
+        return Err(TransportError::Misaddressed);
+    };
+    check_address(*chat_id, *message_thread_id, Some(id))?;
     Ok((*chat_id, *message_thread_id, id))
 }
 
@@ -1059,9 +1056,10 @@ impl ChatDriver for TelegramDriver {
             message_thread_id,
         } = target
         else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
         let (chat_id, reply_to, message_thread_id) = (*chat_id, *reply_to, *message_thread_id);
+        check_address(chat_id, message_thread_id, reply_to)?;
         if !images.is_empty() {
             let total = images.len();
             let caption_fits = text.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS;
@@ -2434,11 +2432,11 @@ mod tests {
             .delete(&foreign)
             .await
             .expect_err("a Discord surface is not a Telegram one");
-        assert!(matches!(&error, TransportError::Response), "{error:?}");
+        assert!(matches!(&error, TransportError::Misaddressed), "{error:?}");
         let error = ProgressMessage::finalize(&driver, &foreign, &OutboundReply::text("done"))
             .await
             .expect_err("a local address failure still allows a separate reply");
-        assert!(matches!(error, TransportError::Response));
+        assert!(matches!(error, TransportError::Misaddressed));
         assert!(api.methods().is_empty());
     }
 
