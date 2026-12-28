@@ -2422,6 +2422,7 @@ enum Between {
     Nothing,
     Restart,
     RefusedTurn,
+    RefusedTwice,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2436,10 +2437,13 @@ enum Lost {
     DiscordFile,
 }
 
-fn chat_losing(lost: Lost) -> String {
+fn chat_losing(lost: Lost, sends: Arc<AtomicUsize>) -> String {
     let base = Arc::new(Mutex::new(String::new()));
     let own = Arc::clone(&base);
     let endpoint = serve_http(move |path, _, body| {
+        if path == "/api/files.completeUploadExternal" || body.contains("name=\"files[0]\"") {
+            sends.fetch_add(1, Ordering::SeqCst);
+        }
         let no_answer = match lost {
             Lost::Share | Lost::ShareWithTheWords | Lost::ShareAfterLongText | Lost::PostShare => {
                 path == "/api/files.completeUploadExternal"
@@ -2476,7 +2480,7 @@ fn chat_losing(lost: Lost) -> String {
 async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_restart() {
     const MAY: &str = "[gateway: a previous asset send may not have arrived: asset-1.pdf (chat-asset:1). The person may already have it; ask before making or sending it again.]";
     const DID_NOT: &str = "[gateway: a previous asset send did not complete: asset-1.pdf (chat-asset:1). Sent flags remain set; no automatic retry was made.]";
-    const WORDS: &str = "[gateway: Your previous answer may not have been delivered";
+    const WORDS: &str = "[gateway: Your previous answer may not have been delivered (request). The person may have seen it.]";
     for (lost, between, expected) in [
         (Lost::Share, Between::Nothing, &[MAY][..]),
         (Lost::Share, Between::Restart, &[MAY]),
@@ -2484,10 +2488,18 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
         (Lost::ShareRefused, Between::Nothing, &[DID_NOT]),
         (Lost::ShareRefused, Between::Restart, &[DID_NOT]),
         (Lost::ShareWithTheWords, Between::Nothing, &[MAY, WORDS]),
+        (Lost::ShareWithTheWords, Between::RefusedTurn, &[MAY, WORDS]),
+        (
+            Lost::ShareWithTheWords,
+            Between::RefusedTwice,
+            &[MAY, WORDS],
+        ),
         (Lost::ShareWithTheWords, Between::Restart, &[WORDS]),
         (Lost::ShareAfterLongText, Between::Nothing, &[MAY]),
         (Lost::ShareAfterLongText, Between::Restart, &[MAY]),
         (Lost::AnswerEdit, Between::Nothing, &[DID_NOT, WORDS]),
+        (Lost::AnswerEdit, Between::RefusedTurn, &[DID_NOT, WORDS]),
+        (Lost::AnswerEdit, Between::RefusedTwice, &[DID_NOT, WORDS]),
         (Lost::AnswerEdit, Between::Restart, &[WORDS]),
         (Lost::PostShare, Between::Nothing, &[MAY]),
         (Lost::PostShare, Between::Restart, &[MAY]),
@@ -2502,120 +2514,167 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
             &[DID_NOT],
         ),
         (Lost::DiscordFile, Between::Nothing, &[MAY, WORDS]),
+        (Lost::DiscordFile, Between::RefusedTurn, &[MAY, WORDS]),
+        (Lost::DiscordFile, Between::RefusedTwice, &[MAY, WORDS]),
         (Lost::DiscordFile, Between::Restart, &[WORDS]),
     ] {
-        let directory = temporary();
-        let journal = temporary();
-        let posts = matches!(lost, Lost::PostShare | Lost::PostTextAfterRefusedShare);
-        let mut replies = vec![
-            plain_response(post_listing()),
-            plain_response(upper_proposal("create")),
-            asset_response(b"%PDF-1.7", "application/pdf"),
-            plain_response(upper_proposal("send")),
-            queued_response(1),
-        ];
-        if posts {
-            replies.push(plain_response(post_proposal("unsure")));
-            replies.push(queued_response_of(vec![]));
-        }
-        replies.extend([post_listing(), post_listing()].map(plain_response));
-        let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
-        let over_budget = InferenceError::OverBudget(dekopon_model_token_governor::Refusal {
-            agent: "reviewer".parse().unwrap(),
-            meter: dekopon_model_token_governor::MeterKind::Credit,
-            limit: dekopon_model_token_governor::Tokens(10),
-            remaining: 0,
-            requested: dekopon_model_token_governor::Tokens(11),
-            retry: dekopon_model_token_governor::Retry::Never,
-        });
-        let models = ModelScript::results([
-            Ok(script_call("probe upper --text create")),
-            Ok(script_call(if posts {
-                "probe upper --text send; chat slack message post unsure"
-            } else {
-                "probe upper --text send"
-            })),
-            Ok(match lost {
-                Lost::ShareAfterLongText => answer(&"word ".repeat(2_600)),
-                Lost::Share
-                | Lost::ShareRefused
-                | Lost::ShareWithTheWords
-                | Lost::AnswerEdit
-                | Lost::PostShare
-                | Lost::PostTextAfterRefusedShare
-                | Lost::DiscordFile => answer("Here is the report."),
-            }),
-            match between {
-                Between::RefusedTurn => Err(over_budget),
-                Between::Nothing | Between::Restart => Ok(answer("next")),
-            },
-            Ok(answer("next")),
-        ]);
-        let start =
-            |broker| journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-        let first = start(broker.clone());
-        let route = persistent_route(model_config(), window());
-        let endpoint = chat_losing(lost);
-        let (mut inbound, driver) = match lost {
-            Lost::DiscordFile => {
-                let mut inbound = message("draw a report");
-                inbound.reply = ReplyTarget::Discord {
-                    channel_id: "c0123abc".into(),
-                    reply_to: None,
-                };
-                (inbound, discord(&endpoint).driver())
-            }
+        check_delivery_notices(lost, between, expected).await;
+    }
+}
+
+fn delivery_notices(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| {
+            line.starts_with("[gateway: a previous asset send")
+                || line.starts_with("[gateway: Your previous answer")
+        })
+        .collect()
+}
+
+async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str]) {
+    let directory = temporary();
+    let journal = temporary();
+    let posts = matches!(lost, Lost::PostShare | Lost::PostTextAfterRefusedShare);
+    let mut replies = vec![
+        plain_response(post_listing()),
+        plain_response(upper_proposal("create")),
+        asset_response(b"%PDF-1.7", "application/pdf"),
+        plain_response(upper_proposal("send")),
+        queued_response(1),
+    ];
+    if posts {
+        replies.push(plain_response(post_proposal("unsure")));
+        replies.push(queued_response_of(vec![]));
+    }
+    let refusals = match between {
+        Between::Nothing | Between::Restart => &[][..],
+        Between::RefusedTurn => &["refused"],
+        Between::RefusedTwice => &["refused", "refused again"],
+    };
+    replies.extend((0..refusals.len() + 2).map(|_| plain_response(post_listing())));
+    let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
+    let over_budget = dekopon_model_token_governor::Refusal {
+        agent: "reviewer".parse().unwrap(),
+        meter: dekopon_model_token_governor::MeterKind::Credit,
+        limit: dekopon_model_token_governor::Tokens(10),
+        remaining: 0,
+        requested: dekopon_model_token_governor::Tokens(11),
+        retry: dekopon_model_token_governor::Retry::Never,
+    };
+    let mut turns = vec![
+        Ok(script_call("probe upper --text create")),
+        Ok(script_call(if posts {
+            "probe upper --text send; chat slack message post unsure"
+        } else {
+            "probe upper --text send"
+        })),
+        Ok(match lost {
+            Lost::ShareAfterLongText => answer(&"word ".repeat(2_600)),
             Lost::Share
             | Lost::ShareRefused
             | Lost::ShareWithTheWords
-            | Lost::ShareAfterLongText
             | Lost::AnswerEdit
             | Lost::PostShare
-            | Lost::PostTextAfterRefusedShare => (slack_inbound(), slack(&endpoint).driver()),
-        };
-        if matches!(lost, Lost::Share | Lost::ShareRefused | Lost::AnswerEdit) {
-            inbound.liveness = Some(LivenessTarget::Slack {
-                channel_id: "d0123abc".into(),
-                thread_ts: "1712345678.000100".into(),
-                message_ts: "1712345678.000100".into(),
-                initiator_user_id: "u9xyz".into(),
-                initiator_team_id: "T0123ABC".to_owned(),
-                conversation_id: inbound.conversation.key(),
-            });
+            | Lost::PostTextAfterRefusedShare
+            | Lost::DiscordFile => answer("Here is the report."),
+        }),
+    ];
+    turns.extend(
+        refusals
+            .iter()
+            .map(|_| Err(InferenceError::OverBudget(over_budget.clone()))),
+    );
+    turns.extend([Ok(answer("next")), Ok(answer("following"))]);
+    let models = ModelScript::results(turns);
+    let start = |broker| journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let first = start(broker.clone());
+    let route = persistent_route(model_config(), window());
+    let sends = Arc::new(AtomicUsize::new(0));
+    let endpoint = chat_losing(lost, Arc::clone(&sends));
+    let (mut inbound, driver) = match lost {
+        Lost::DiscordFile => {
+            let mut inbound = message("draw a report");
+            inbound.reply = ReplyTarget::Discord {
+                channel_id: DISCORD_CHANNEL.to_owned(),
+                reply_to: None,
+            };
+            (inbound, discord(&endpoint).driver())
         }
-        run_session(Arc::clone(&first), route.clone(), inbound, driver).await;
-        let quiet = || Arc::new(RecordingDriver::default());
-        let turn = |id: &str| {
-            let mut inbound = slack_inbound();
-            inbound.message_id = MessageId::Native(id.into());
-            inbound
-        };
-        let runner = match between {
-            Between::Nothing => first,
-            Between::Restart => {
-                drop(first);
-                start(broker)
-            }
-            Between::RefusedTurn => {
-                run_session(Arc::clone(&first), route.clone(), turn("refused"), quiet()).await;
-                first
-            }
-        };
-        let before = models.requests();
-        run_session(runner, route, turn("next"), quiet()).await;
-
-        assert_eq!(models.requests(), before + 1, "{lost:?}, {between:?}");
-        let prompt = models.prompt(models.requests() - 1);
-        for notice in [MAY, DID_NOT, WORDS] {
-            let told: usize = prompt
-                .iter()
-                .map(|(_, text)| text.matches(notice).count())
-                .sum();
-            assert_eq!(
-                told,
-                usize::from(expected.contains(&notice)),
-                "{lost:?}, {between:?}, {notice}: {prompt:?}"
-            );
-        }
+        Lost::Share
+        | Lost::ShareRefused
+        | Lost::ShareWithTheWords
+        | Lost::ShareAfterLongText
+        | Lost::AnswerEdit
+        | Lost::PostShare
+        | Lost::PostTextAfterRefusedShare => (slack_inbound(), slack(&endpoint).driver()),
+    };
+    if matches!(lost, Lost::Share | Lost::ShareRefused | Lost::AnswerEdit) {
+        inbound.liveness = Some(LivenessTarget::Slack {
+            channel_id: "d0123abc".into(),
+            thread_ts: "1712345678.000100".into(),
+            message_ts: "1712345678.000100".into(),
+            initiator_user_id: "u9xyz".into(),
+            initiator_team_id: "T0123ABC".to_owned(),
+            conversation_id: inbound.conversation.key(),
+        });
     }
+    run_session(Arc::clone(&first), route.clone(), inbound, driver).await;
+    let driver = Arc::new(RecordingDriver::default());
+    let turn = |id: &str| {
+        let mut inbound = slack_inbound();
+        inbound.message_id = MessageId::Native(id.into());
+        inbound.text = format!("question {id}");
+        inbound
+    };
+    let runner = match between {
+        Between::Nothing | Between::RefusedTurn | Between::RefusedTwice => first,
+        Between::Restart => {
+            drop(first);
+            start(broker)
+        }
+    };
+    let next = models.requests() + refusals.len();
+    for id in refusals.iter().copied().chain(["next", "following"]) {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            turn(id),
+            Arc::<RecordingDriver>::clone(&driver),
+        )
+        .await;
+    }
+    let expected_replies: Vec<_> = std::iter::repeat_n(over_budget.to_string(), refusals.len())
+        .chain(["next".to_owned(), "following".to_owned()])
+        .collect();
+    assert_eq!(driver.replies(), expected_replies, "{lost:?}, {between:?}");
+    assert!(driver.image_bytes().iter().all(Vec::is_empty));
+    assert_eq!(
+        sends.load(Ordering::SeqCst),
+        usize::from(lost != Lost::AnswerEdit),
+        "{lost:?}, {between:?}"
+    );
+    assert_eq!(models.requests(), next + 2, "{lost:?}, {between:?}");
+    let prompt = models.prompt(next);
+    let following = models.prompt(next + 1);
+    for id in refusals {
+        assert!(
+            prompt
+                .iter()
+                .any(|(_, text)| text.ends_with(&format!("question {id}")))
+        );
+    }
+    assert_eq!(
+        delivery_notices(&prompt.last().unwrap().1),
+        expected,
+        "{lost:?}, {between:?}"
+    );
+    let told: Vec<_> = prompt
+        .iter()
+        .flat_map(|(_, text)| delivery_notices(text))
+        .collect();
+    assert_eq!(told, expected, "{lost:?}, {between:?}");
+    assert!(
+        delivery_notices(&following.last().unwrap().1).is_empty(),
+        "{lost:?}, {between:?}"
+    );
 }

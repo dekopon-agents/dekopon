@@ -2972,14 +2972,18 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
         self.store.retention.lock().persist_sent(&files)
     }
     fn delivery_failed(&self, files: UndeliveredFiles) {
-        self.access.with_active(|key| {
-            if let Some(entry) = self.store.entries.lock().get_mut(key) {
+        self.store.keep_undelivered_files(&self.access, files);
+    }
+}
+impl AssetStore {
+    pub(crate) fn keep_undelivered_files(&self, access: &AssetAccess, files: UndeliveredFiles) {
+        access.with_active(|key| {
+            if let Some(entry) = self.entries.lock().get_mut(key) {
                 entry.undelivered.merge(files);
             }
         });
     }
-}
-impl AssetStore {
+
     pub(crate) fn undelivered_files(&self, access: &AssetAccess) -> Option<UndeliveredFiles> {
         access
             .with_active(|key| Some(self.entries.lock().get(key)?.undelivered.clone()))
@@ -6991,6 +6995,37 @@ pub(crate) mod retention_tests {
             assert_eq!(store.take_undelivered_files(&access), expected);
             assert!(store.take_undelivered_files(&access).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn returning_untold_files_merges_new_failures_only_while_access_is_live() {
+        let store = store(1024);
+        let (alice, bob) = room_participants("files");
+        let sender = session(Arc::clone(&store), alice.clone());
+        let (fd, metadata) = received(b"abc", "text/plain", AssetEncoding::Identity);
+        let id = sender
+            .register(fd, &metadata, "asset.attach", "invocation")
+            .unwrap();
+        assert!(sender.send(id).unwrap().is_some());
+        sender.delivery_failed(UndeliveredFiles {
+            failed: vec![],
+            unconfirmed: vec!["report.txt".into()],
+        });
+        let taken = store.take_undelivered_files(&alice).unwrap();
+        let newer = UndeliveredFiles {
+            failed: vec!["notes.txt".into()],
+            unconfirmed: vec![],
+        };
+        store.keep_undelivered_files(&bob, newer.clone());
+        store.keep_undelivered_files(&alice, taken);
+        let both = store.take_undelivered_files(&alice).unwrap();
+        assert_eq!(both.failed, newer.failed);
+        assert_eq!(both.unconfirmed, ["report.txt"]);
+        assert!(sender.send(id).unwrap().is_none());
+
+        alice.participant.as_ref().unwrap().deactivate();
+        store.keep_undelivered_files(&alice, both);
+        assert!(store.undelivered_files(&bob).is_none());
     }
 
     fn room_participants(name: &str) -> (AssetAccess, AssetAccess) {
