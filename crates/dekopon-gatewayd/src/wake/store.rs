@@ -331,6 +331,15 @@ impl Wake {
                 || self.anchor.same_chat(person))
     }
 
+    fn cancelled_during_turn(&self) -> CancelledWake {
+        match self.anchor.subject().principal_kind() {
+            PrincipalKind::Person => CancelledWake::DuringAPersonsTurn,
+            PrincipalKind::Space | PrincipalKind::Repository | PrincipalKind::Service => {
+                CancelledWake::DuringAChannelsTurn
+            }
+        }
+    }
+
     fn durable(&self) -> bool {
         match self.subscription() {
             Some(subscription) => {
@@ -499,7 +508,11 @@ impl Wake {
                 WakeKind::Once => WakeRowKind::Once,
                 WakeKind::Repeat(repeat) => WakeRowKind::Repeat(repeat.clone()),
                 WakeKind::Subscription(subscription) => {
-                    WakeRowKind::Subscription(Box::new(subscription.clone()))
+                    let mut saved = Box::new(subscription.clone());
+                    if self.pending.as_ref().is_some_and(Pending::consumed) {
+                        saved.clear_admitted();
+                    }
+                    WakeRowKind::Subscription(saved)
                 }
                 WakeKind::Watch {
                     probe,
@@ -645,10 +658,15 @@ impl WakeRow {
                 "This daily digest has ended because this chat got another agent"
             }
             WakeRowKind::Subscription(subscription) => {
-                if subscription.has_news() {
-                    news = Some(subscription.all().notice(&self.note));
-                }
-                ended_subscription = Some(subscription.all());
+                ended_subscription = Some(if subscription.has_admitted_links() {
+                    subscription.batch_for_turn()
+                } else {
+                    let batch = subscription.all();
+                    if subscription.has_news() {
+                        news = Some(batch.notice(&self.note));
+                    }
+                    batch
+                });
                 "This GitHub watch has ended because this chat got another agent"
             }
         };
@@ -1051,6 +1069,7 @@ pub(crate) struct NewsAdmission {
     store: Arc<WakeStore>,
     id: WakeId,
     turn: WakeTurn,
+    links: Vec<GithubLink>,
 }
 
 impl NewsAdmission {
@@ -1063,12 +1082,13 @@ impl NewsAdmission {
             store: Arc::clone(store),
             id,
             turn: turn.clone(),
+            links: message.message_id.wake_origin()?.batch()?.admitted_links(),
         }))
     }
 
     pub(crate) fn admit(&self) -> Result<(), StoreFailed> {
         self.turn
-            .admit(|| self.store.admit_news(self.id, &self.turn))
+            .admit(|| self.store.admit_news(self.id, &self.turn, &self.links))
     }
 }
 
@@ -1555,7 +1575,12 @@ impl WakeStore {
         })
     }
 
-    fn admit_news(&self, id: WakeId, turn: &WakeTurn) -> Result<(), StoreFailed> {
+    fn admit_news(
+        &self,
+        id: WakeId,
+        turn: &WakeTurn,
+        links: &[GithubLink],
+    ) -> Result<(), StoreFailed> {
         self.mutate(Wake::settled_as, |wakes| {
             let Some(wake) = wakes.iter_mut().find(|wake| wake.id == id) else {
                 return;
@@ -1564,7 +1589,7 @@ impl WakeStore {
                 && let Some(pending) = &mut wake.pending
                 && pending.turn == *turn
             {
-                subscription.settle_told();
+                subscription.admit(links);
                 pending.delivery.text.clear();
                 pending.delivery.cut = None;
                 pending.offer = Offer::Consumed;
@@ -1757,6 +1782,7 @@ impl WakeStore {
         let Some(link) = link else {
             return self.cancel_where(owned);
         };
+        let mut outcome = CancelledWake::LinkRemoved;
         let removed = self.mutate(
             |_| WakeOperation::Cancelled,
             |wakes| {
@@ -1768,26 +1794,39 @@ impl WakeStore {
                 if !subscription.includes(link) {
                     return Err(WakeRefusal::NotFound);
                 }
+                let admitted = subscription.has_admitted_links();
                 subscription.remove(link);
                 if subscription.links().is_empty() {
                     return Ok(Some(wakes.remove(index)));
                 }
-                if subscription.has_news() {
-                    wake.tell_news(SystemTime::now());
-                } else if let Some(pending) = &mut wake.pending
-                    && !pending.consumed()
-                    && matches!(pending.delivery.owed, Owed::Turn)
+                if subscription.end().is_some()
+                    && !subscription.has_news()
+                    && wake.pending.as_ref().is_some_and(Pending::consumed)
                 {
+                    outcome = wake.cancelled_during_turn();
+                    return Ok(None);
+                }
+                let withdraw = if admitted {
+                    !subscription.has_admitted_links()
+                } else {
+                    !subscription.has_news()
+                        && wake.pending.as_ref().is_some_and(|pending| {
+                            !pending.consumed() && matches!(pending.delivery.owed, Owed::Turn)
+                        })
+                };
+                if withdraw && let Some(pending) = &mut wake.pending {
                     if pending.offer.at().is_some() {
                         wake.pending = None;
                     } else {
+                        pending.delivery.owed = Owed::Turn;
                         pending.offer = Offer::Consumed;
                     }
                 }
+                wake.tell_news(SystemTime::now());
                 Ok(None)
             },
         )??;
-        Ok(removed.map_or(CancelledWake::LinkRemoved, |wake| self.cancelled(&wake)))
+        Ok(removed.map_or(outcome, |wake| self.cancelled(&wake)))
     }
 
     fn cancel_where(
@@ -1819,12 +1858,7 @@ impl WakeStore {
                 }
                 CancelledWake::BeforeItsTurn
             }
-            Some(TurnState::Started) => match wake.anchor.subject().principal_kind() {
-                PrincipalKind::Person => CancelledWake::DuringAPersonsTurn,
-                PrincipalKind::Space | PrincipalKind::Repository | PrincipalKind::Service => {
-                    CancelledWake::DuringAChannelsTurn
-                }
-            },
+            Some(TurnState::Started) => wake.cancelled_during_turn(),
         }
     }
 
@@ -2104,6 +2138,11 @@ impl WakeStore {
                 let Some(wake) = state.wakes.iter_mut().find(|wake| wake.id == id) else {
                     return Ok(());
                 };
+                if wake.pending.as_ref().is_some_and(Pending::consumed)
+                    && wake.subscription().is_some_and(|s| !s.has_admitted_links())
+                {
+                    return Ok(());
+                }
                 let before = wake.clone();
                 if let Some(held) = &mut wake.pending {
                     pending(&mut held.delivery);
@@ -2281,7 +2320,11 @@ fn subscription_summary(
     subscription: &Subscription,
     now: SystemTime,
 ) -> SubscriptionSummary {
-    let mut queued = subscription.queued_links();
+    let mut queued = if wake.pending.as_ref().is_some_and(Pending::consumed) {
+        subscription.news_links()
+    } else {
+        subscription.queued_links()
+    };
     let links = if wake.follows_on(now).is_some() {
         queued.retain(|link| !subscription.links().contains(link));
         subscription.links().to_vec()

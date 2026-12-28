@@ -95,6 +95,10 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    pub(crate) fn admitted_links(&self) -> Vec<GithubLink> {
+        distinct(self.events.iter().flat_map(|event| &event.links))
+    }
+
     pub(crate) fn calls(&self) -> u32 {
         u32::try_from(
             self.events
@@ -207,10 +211,22 @@ struct Targets {
     links: Vec<GithubLink>,
     #[serde(default)]
     news: Vec<Waiting>,
+    #[serde(default)]
+    admitted: Vec<GithubLink>,
+}
+
+fn distinct<'a>(links: impl Iterator<Item = &'a GithubLink>) -> Vec<GithubLink> {
+    let mut unique = Vec::new();
+    for link in links {
+        if !unique.contains(link) {
+            unique.push(link.clone());
+        }
+    }
+    unique
 }
 
 impl Targets {
-    fn queued_links(&self) -> impl Iterator<Item = &GithubLink> {
+    fn news_links(&self) -> impl Iterator<Item = &GithubLink> {
         self.news.iter().flat_map(|event| {
             if event.links.is_empty() {
                 &self.links
@@ -218,6 +234,10 @@ impl Targets {
                 &event.links
             }
         })
+    }
+
+    fn queued_links(&self) -> impl Iterator<Item = &GithubLink> {
+        self.news_links().chain(&self.admitted)
     }
 }
 
@@ -233,6 +253,9 @@ impl Serialize for Targets {
         }
         if !self.news.is_empty() {
             row.serialize_entry("news", &self.news)?;
+        }
+        if !self.admitted.is_empty() {
+            row.serialize_entry("admitted", &self.admitted)?;
         }
         row.end()
     }
@@ -267,6 +290,7 @@ impl Subscription {
             targets: Targets {
                 links,
                 news: Vec::new(),
+                admitted: Vec::new(),
             },
             conclusions,
             last_heard_ms: None,
@@ -384,14 +408,12 @@ impl Subscription {
         self.bound();
     }
 
+    pub(crate) fn news_links(&self) -> Vec<GithubLink> {
+        distinct(self.targets.news_links())
+    }
+
     pub(crate) fn queued_links(&self) -> Vec<GithubLink> {
-        let mut queued = Vec::new();
-        for link in self.targets.queued_links() {
-            if !queued.contains(link) {
-                queued.push(link.clone());
-            }
-        }
-        queued
+        distinct(self.targets.queued_links())
     }
 
     pub(crate) fn includes(&self, link: &GithubLink) -> bool {
@@ -400,6 +422,7 @@ impl Subscription {
 
     pub(crate) fn remove(&mut self, link: &GithubLink) {
         self.targets.links.retain(|other| other != link);
+        self.targets.admitted.retain(|other| other != link);
         let mut told = self.retained_told();
         self.targets.news.retain_mut(|event| {
             let was_told = told > 0;
@@ -416,7 +439,6 @@ impl Subscription {
         }
         if self.targets.links.is_empty() {
             self.ended.get_or_insert(Ending::Closed);
-            // A refused post still needs authorization after admission consumes the news.
             self.targets.links = self.queued_links();
         }
     }
@@ -442,7 +464,26 @@ impl Subscription {
             .min(self.targets.news.len())
     }
 
+    pub(crate) fn has_admitted_links(&self) -> bool {
+        !self.targets.admitted.is_empty()
+    }
+
+    pub(crate) fn admit(&mut self, links: &[GithubLink]) {
+        let admitted = links
+            .iter()
+            .filter(|link| self.includes(link))
+            .cloned()
+            .collect();
+        self.settle_told();
+        self.targets.admitted = admitted;
+    }
+
+    pub(crate) fn clear_admitted(&mut self) {
+        self.targets.admitted.clear();
+    }
+
     pub(crate) fn settle_told(&mut self) {
+        self.clear_admitted();
         let retained = self.retained_told();
         let told = std::mem::take(&mut self.told);
         self.omitted = self.omitted.saturating_sub(told);
@@ -458,7 +499,11 @@ impl Subscription {
             }
         }
         let fallback = if events.is_empty() {
-            self.targets.links.clone()
+            if self.has_admitted_links() {
+                self.targets.admitted.clone()
+            } else {
+                self.targets.links.clone()
+            }
         } else {
             Vec::new()
         };

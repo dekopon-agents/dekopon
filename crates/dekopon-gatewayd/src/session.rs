@@ -4181,7 +4181,6 @@ async fn session(
         notice,
         origin: crate::wake::WakeOrigin::Subscription(batch),
         turn,
-        owed: Owed::Turn,
         ..
     } = &mut message.message_id
         && let Some(words) = runner

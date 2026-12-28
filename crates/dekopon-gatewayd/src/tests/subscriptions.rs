@@ -518,6 +518,99 @@ fn an_expired_watch_with_a_pending_post_can_be_found_and_cancelled_after_restart
 }
 
 #[test]
+fn a_refused_post_rechecks_only_admitted_links_that_survived_cancellation() {
+    use dekopon_shell::HostActionAnswer;
+    for (removed, decision) in [
+        (Some(1), HostActionAnswer::Allowed),
+        (Some(0), HostActionAnswer::Denied),
+        (None, HostActionAnswer::Allowed),
+    ] {
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        let now = SystemTime::now();
+        let anchor = subscription_anchor();
+        let summary = two_pulls(&store, anchor.clone(), now);
+        let mut other = finished(1, 1);
+        other.repository = subscription_target("acme/other", 17).repository;
+        store.hear(&other, now).unwrap();
+        store
+            .hear(&report(News::Closed { merged: true }), now)
+            .unwrap();
+        let delivery = only(store.take_due(now).unwrap());
+        let mut message = delivery.fired.into_inbound();
+        assert!(message.message_id.starts_its_turn());
+        let MessageId::Wake {
+            origin: crate::wake::WakeOrigin::Subscription(batch),
+            ..
+        } = &mut message.message_id
+        else {
+            panic!("expected a watch")
+        };
+        assert_eq!(
+            batch.authorize(|link| {
+                if link == &summary.links[1] {
+                    decision.clone()
+                } else {
+                    HostActionAnswer::Allowed
+                }
+            }),
+            HostActionAnswer::Allowed
+        );
+        crate::wake::store::NewsAdmission::for_message(&store, &message)
+            .unwrap()
+            .admit()
+            .unwrap();
+        store
+            .cancel_subscription(
+                &anchor,
+                Some(&anchor),
+                summary.id,
+                removed.map(|i| &summary.links[i]),
+            )
+            .unwrap();
+        delivery
+            .ticket
+            .settle(crate::wake::DeliveryDisposition::Unposted(
+                "undelivered".into(),
+            ))
+            .unwrap();
+        let bounds = store.bounds();
+        drop(store);
+        let restored = wakes::restored_wakes(directory.path(), bounds);
+        match removed {
+            Some(1) => {
+                let retry = only(restored.take_due(restored.next_at().unwrap()).unwrap());
+                let mut message = retry.fired.into_inbound();
+                let MessageId::Wake {
+                    origin: crate::wake::WakeOrigin::Subscription(batch),
+                    owed: crate::store::Owed::Post(_),
+                    ..
+                } = &mut message.message_id
+                else {
+                    panic!("expected the refused post")
+                };
+                let mut checked = Vec::new();
+                let answer = batch.authorize(|link| {
+                    checked.push(link.clone());
+                    HostActionAnswer::Denied
+                });
+                assert_eq!(checked, summary.links[..1]);
+                assert_eq!(answer, HostActionAnswer::Denied);
+                retry.ticket.settle(HANDLED).unwrap();
+                assert!(wakes::stored_wakes(&restored).is_empty());
+            }
+            Some(_) => {
+                let listed = restored.list_subscriptions(&anchor, Some(&anchor), now);
+                assert_eq!(listed[0].links, summary.links[1..]);
+                assert!(listed[0].queued.is_empty());
+                assert!(wakes::stored_wakes(&restored)[0].get("pending").is_none());
+            }
+            None => assert!(wakes::stored_wakes(&restored).is_empty()),
+        }
+    }
+}
+
+#[test]
 fn queued_news_from_another_pull_prevents_a_single_target_rollback() {
     let directory = temporary();
     let store = wakes::wake_store(directory.path());

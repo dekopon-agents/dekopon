@@ -411,6 +411,44 @@ async fn a_closing_still_owes_its_failure_notice_after_the_last_live_url_is_remo
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_the_last_live_url_after_refusal_keeps_the_other_pulls_notice() {
+    let models = ModelScript::new([answer("unique closing answer")]);
+    let mut room = open(temporary(), Arc::new(Arc::clone(&models)));
+    let summary = subscriptions::two_pulls(&room.store, anchor(), SystemTime::now());
+    close_watch(&room);
+    room.chat.refusals.store(usize::MAX, Ordering::SeqCst);
+    let serving = room.serve().await;
+    room.offered(5).await;
+    serving.stop().await;
+    assert_eq!(models.requests(), 1);
+    let saved = &wakes::stored_wakes(&room.store)[0];
+    let post = "Reminder: say how it went\n\nI couldn't deliver my answer.";
+    assert_eq!(saved["kind"]["target"], json!([summary.links[1]]));
+    assert_eq!(saved["kind"]["admitted"], json!([summary.links[0]]));
+    assert_eq!(saved["pending"]["owed"]["post"], post);
+    assert!(saved["kind"].get("news").is_none());
+    assert!(!saved.to_string().contains("It was merged"));
+    assert!(!saved.to_string().contains("unique closing answer"));
+    let models = ModelScript::new([answer("unexpected")]);
+    let room = open(room.into_directory(), Arc::new(Arc::clone(&models)));
+    room.store
+        .cancel_subscription(&anchor(), None, summary.id, Some(&summary.links[1]))
+        .unwrap();
+    let mut room = open(room.into_directory(), Arc::new(Arc::clone(&models)));
+    let listed = room
+        .store
+        .list_subscriptions(&anchor(), None, SystemTime::now());
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].links.is_empty());
+    assert_eq!(listed[0].queued, summary.links[..1]);
+    let serving = room.serve().await;
+    room.posted_once_and_settled(&[post]).await;
+    assert_eq!(models.requests(), 0);
+    assert!(wakes::stored_wakes(&room.store).is_empty());
+    serving.stop().await;
+}
+
 async fn refused_watch_posts(prepare: impl Fn(&Room)) {
     use dekopon_model::error::{InferenceError, ProviderFailure};
     for failed in [false, true] {
