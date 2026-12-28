@@ -20,6 +20,7 @@ pub(super) struct Settings {
     address: SocketAddr,
     rows: Option<Vec<Value>>,
     receives: Option<Value>,
+    pub(super) github_api: Option<String>,
     pub(super) follow: &'static str,
     pub(super) subscribe: &'static str,
     pub(super) deliver: &'static str,
@@ -40,6 +41,7 @@ impl Settings {
             address: listener.local_addr().unwrap(),
             rows: None,
             receives: None,
+            github_api: None,
             follow: "true",
             subscribe: "true",
             deliver: "true",
@@ -1031,6 +1033,93 @@ fn push(id: u64, branch: &str, conclusion: &str) -> Value {
     body["workflow_run"]["head_branch"] = json!(branch);
     body["workflow_run"]["conclusion"] = json!(conclusion);
     body
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_checks_reach_the_watched_branch_through_the_released_gh() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "default",
+                &format!("wake on {WORKFLOW} {RELEASE} check --asked"),
+            ),
+            bash_tool_call(
+                "override",
+                "wake on https://github.com/acme/widget/actions/workflows/build.yml check --where 'branch=feature/#23,release/1.2' --asked",
+            ),
+            final_answer("Watching."),
+        ],
+        Settings::new(vec![]),
+        Timing::default(),
+    )
+    .await;
+    ask_watch(&chat, "Watching.").await;
+    let initial = fixture.tool_result("default");
+    let overrides = fixture.tool_result("override");
+    fixture.shutdown().await;
+    assert!(
+        overrides.contains("Inspect https://github.com/acme/widget/tree/feature/%2323"),
+        "{overrides}"
+    );
+    let checks = initial
+        .lines()
+        .chain(overrides.lines())
+        .filter_map(|line| {
+            line.split_once(": gh ")
+                .map(|(_, args)| format!("gh {args}"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(checks.len(), 3, "{checks:?}");
+
+    let file = |name: &str| {
+        response(json!({
+            "name": name, "path": format!(".github/workflows/{name}"), "sha": COMMIT,
+            "type":"file", "encoding":"base64", "content":"aGk=", "size":2,
+        }))
+    };
+    let api = dekopon_test_support::LoopbackServer::sequence([
+        file("ci.yml"),
+        response(json!({"name":"release/1.2","commit":{"sha":COMMIT},"protected":false})),
+        file("build.yml"),
+    ]);
+    let mut settings = Settings::new(vec![]);
+    settings.github_api = Some(api.url());
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call("checks", &checks.join(" && ")),
+            final_answer("Checked."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    ask_watch(&chat, "Checked.").await;
+    let result = fixture.tool_result("checks");
+    fixture.shutdown().await;
+    let calls = api.recorded();
+    assert_eq!(calls.len(), checks.len(), "{checks:?}: {result}");
+    api.join();
+    assert!(result.ends_with("[exit code: 0]"), "{result}");
+    for (call, target) in calls.iter().zip([
+        "contents/.github/workflows/ci.yml",
+        "branches/release/1.2",
+        "contents/.github/workflows/build.yml?ref=release%2F1.2",
+    ]) {
+        let wire = std::str::from_utf8(call).unwrap();
+        assert!(
+            wire.starts_with(&format!(
+                "GET /api/v3/repos/acme/widget/{target} HTTP/1.1\r\n"
+            )),
+            "{wire}: {result}"
+        );
+        assert!(!wire.to_ascii_lowercase().contains("authorization:"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

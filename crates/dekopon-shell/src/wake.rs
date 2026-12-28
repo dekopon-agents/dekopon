@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use dekopon_core::github::{
-    FOLLOW_CAPABILITY, GitRefName, GithubLink, GithubWord, PullRequestRef, SUBSCRIBE_CAPABILITY,
+    FOLLOW_CAPABILITY, GitRefName, GithubLink, GithubWord, PullRequestRef, RepoFullName,
+    SUBSCRIBE_CAPABILITY,
 };
 use dekopon_process::{ExitCode, LimitExceeded, TreeContext};
 use serde_json::Value;
@@ -513,6 +514,46 @@ pub enum WatchConsent {
     NoButtons,
 }
 
+fn branch_check(
+    repository: &RepoFullName,
+    branch: &GitRefName,
+    file_check: Option<&str>,
+) -> String {
+    let name = branch.as_str();
+    if name.starts_with('-')
+        || name.split('/').any(|part| part.is_empty() || part == ".")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b))
+    {
+        let link = GithubLink::Branch {
+            repository: repository.clone(),
+            branch: branch.clone(),
+        };
+        return format!("The bundled gh cannot check {name}. Inspect {link}");
+    }
+    match file_check {
+        Some(check) => format!("{check} --ref '{name}'"),
+        None => format!("Check the branch: gh api 'repos/{repository}/branches/{name}'"),
+    }
+}
+
+fn workflow_checks(repository: &RepoFullName, branches: &[GitRefName], file_check: &str) -> String {
+    let mut checks = String::new();
+    for branch in branches {
+        if !checks.is_empty() {
+            checks.push('\n');
+        }
+        if checks.len() >= dekopon_process::DEFAULT_MAX_OUTPUT_BYTES {
+            checks
+                .push_str("Further checks omitted. The filter includes every branch listed above.");
+            break;
+        }
+        checks.push_str(&branch_check(repository, branch, Some(file_check)));
+    }
+    checks
+}
+
 impl SubscriptionRequest {
     fn read(values: Vec<String>, filters: &[String], asked: bool) -> Result<Self, CommandFailure> {
         let (urls, notes): (Vec<_>, Vec<_>) =
@@ -616,32 +657,34 @@ impl SubscriptionRequest {
         } else {
             " Passing runs stay quiet. To hear passes too, add success to --where conclusion."
         };
-        let quoted = |word: &str| word.replace('\'', "'\\''");
         let mut lines = Vec::new();
         for link in &self.links {
             let detail = match link {
                 GithubLink::Workflow { repository, file } => {
-                    let branches = if self.branches.is_empty() {
-                        "the default branch".to_owned()
+                    let file_check = format!(
+                        "Check the file: gh repo read-file '.github/workflows/{}' -R {repository}",
+                        file.as_str().replace('\'', "'\\''")
+                    );
+                    let (branches, checks) = if self.branches.is_empty() {
+                        ("the default branch".to_owned(), file_check)
                     } else {
-                        self.branches
+                        let branches = self
+                            .branches
                             .iter()
                             .map(GitRefName::as_str)
                             .collect::<Vec<_>>()
-                            .join(", ")
+                            .join(", ");
+                        let checks = workflow_checks(repository, &self.branches, &file_check);
+                        (branches, checks)
                     };
-                    let reference = self.branches.first().map_or_else(String::new, |branch| {
-                        format!(" --ref '{}'", quoted(branch.as_str()))
-                    });
                     format!(
-                        "runs of this workflow on {branches} in {repository} ending in {conclusions}. Forks stay quiet.{quiet} Check the file: gh repo read-file '.github/workflows/{}' -R {repository}{reference}",
-                        quoted(file.as_str())
+                        "runs of this workflow on {branches} in {repository} ending in {conclusions}. Forks stay quiet.{quiet} {checks}"
                     )
                 }
                 GithubLink::Branch { repository, branch } => format!(
-                    "only branch {} in {repository} counts. Any workflow ending in {conclusions} wakes you. Forks stay quiet.{quiet} Check the branch: gh api 'repos/{repository}/branches/{}'",
+                    "only branch {} in {repository} counts. Any workflow ending in {conclusions} wakes you. Forks stay quiet.{quiet} {}",
                     branch.as_str(),
-                    quoted(branch.as_str())
+                    branch_check(repository, branch, None)
                 ),
                 GithubLink::Pull(pr) => {
                     format!(
@@ -1058,6 +1101,72 @@ mod tests {
                 .map(super::GithubWord::as_str)
                 .collect::<Vec<_>>(),
             ["failure", "timed_out", "startup_failure"]
+        );
+    }
+
+    #[test]
+    fn unsupported_gh_refs_link_to_the_exact_branch_for_both_watch_kinds() {
+        let workflow = "https://github.com/owner/repo/actions/workflows/ci.yml";
+        for (name, path) in [
+            ("feature/#23", "feature/%2323"),
+            ("feature/%2F", "feature/%252F"),
+            ("trunk#1", "trunk%231"),
+            ("fix+docs", "fix%2Bdocs"),
+            ("café", "caf%C3%A9"),
+            ("-h", "-h"),
+        ] {
+            let url = format!("https://github.com/owner/repo/tree/{path}");
+            for (link, filters) in [
+                (url.as_str(), vec![]),
+                (workflow, vec![format!("branch={name}")]),
+            ] {
+                let request = super::SubscriptionRequest::read(
+                    vec![link.to_owned(), "check".to_owned()],
+                    &filters,
+                    false,
+                )
+                .unwrap();
+                let advice = request.description();
+                let (watch, inspect) = advice
+                    .split_once(&format!("The bundled gh cannot check {name}. Inspect "))
+                    .unwrap_or_else(|| panic!("{advice}"));
+                assert!(watch.contains(name), "{advice}");
+                assert!(
+                    !advice.contains("gh api") && !advice.contains("gh repo"),
+                    "{advice}"
+                );
+                assert_eq!(inspect, url);
+                let super::GithubLink::Branch { repository, branch } = inspect.parse().unwrap()
+                else {
+                    panic!("{inspect}");
+                };
+                assert_eq!(repository.as_str(), "owner/repo");
+                assert_eq!(branch.as_str(), name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_workflow_filter_keeps_every_name_when_check_examples_fill_the_output() {
+        let workflow = format!(
+            "https://github.com/owner/repo/actions/workflows/{}.yml",
+            "a".repeat(240)
+        );
+        let names = (0..1000).map(|i| format!("v{i}")).collect::<Vec<_>>();
+        let request = super::SubscriptionRequest::read(
+            vec![workflow, "check".to_owned()],
+            &[format!("branch={}", names.join(","))],
+            false,
+        )
+        .unwrap();
+        let advice = request.description();
+        assert!(advice.contains(&names.join(", ")));
+        assert!(advice.contains("--ref 'v0'"));
+        assert!(!advice.contains("--ref 'v999'"));
+        assert!(
+            advice.ends_with(
+                "Further checks omitted. The filter includes every branch listed above."
+            )
         );
     }
 
