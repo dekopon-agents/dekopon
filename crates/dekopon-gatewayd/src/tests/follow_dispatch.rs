@@ -480,7 +480,7 @@ fn asked_for(
         .collect()
 }
 
-fn watched(
+pub(super) fn watched(
     mut post: InboundMessage,
 ) -> (
     InboundMessage,

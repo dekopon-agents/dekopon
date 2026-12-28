@@ -2881,9 +2881,28 @@ async fn a_refused_delayed_request_replays_with_the_same_time_sender_and_files()
     assert_eq!(replays[0], replays[1]);
 }
 
+fn room_request(user: &str, i: usize, text: &str) -> InboundMessage {
+    super::slack_room_journal::said(
+        user,
+        &format!("170000000{i}.000001"),
+        "1700000000.000001",
+        text,
+    )
+}
+
+fn refusing_draft() -> HttpMock {
+    spawn_http_mock(|_, body| {
+        if body.contains("undelivered draft") {
+            json!({"ok":false,"error":"msg_too_long"})
+        } else {
+            json!({"ok":true,"channel":"GROOM","ts":"1700000000.000100"})
+        }
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_room_request_keeps_its_speaker_and_defers_the_answer_warning_once() {
-    use super::slack_room_journal::{room_message, room_route};
+    use super::slack_room_journal::room_route;
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(
@@ -2899,13 +2918,7 @@ async fn a_refused_room_request_keeps_its_speaker_and_defers_the_answer_warning_
         Ok(answer("following")),
     ]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-    let api = spawn_http_mock(|_, body| {
-        if body.contains("undelivered draft") {
-            json!({"ok":false,"error":"msg_too_long"})
-        } else {
-            json!({"ok":true,"channel":"GROOM","ts":"1700000000.000100"})
-        }
-    });
+    let api = refusing_draft();
     let driver = Arc::new(RecordingDriver::default());
     for (i, (user, text)) in [
         ("u2", "send"),
@@ -2917,13 +2930,7 @@ async fn a_refused_room_request_keeps_its_speaker_and_defers_the_answer_warning_
     .into_iter()
     .enumerate()
     {
-        let mut inbound = room_message(
-            user,
-            &format!("170000000{i}.000001"),
-            "1700000000.000001",
-            text,
-        );
-        inbound.assets.clear();
+        let inbound = room_request(user, i, text);
         let reply: Arc<dyn ChatDriver> = if i == 0 {
             slack(&api.base).driver()
         } else {
@@ -2949,4 +2956,194 @@ async fn a_refused_room_request_keeps_its_speaker_and_defers_the_answer_warning_
             "following".into()
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovered_room_request_keeps_only_delivery_notices_the_model_saw() {
+    for room in super::slack_room_journal::SHARED_ROOMS {
+        for case in [
+            RoomTurn::Refused,
+            RoomTurn::RefusedWithFile,
+            RoomTurn::Answered,
+        ] {
+            recover_room_turn(room, case).await;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomTurn {
+    Refused,
+    RefusedWithFile,
+    Answered,
+}
+
+async fn recover_room_turn(room: (ConversationKind, crate::config::MemoryLevel), case: RoomTurn) {
+    let directory = temporary();
+    let journal = temporary();
+    let running = temporary();
+    let (route, [send, question, other]) = super::slack_room_journal::shared_room(
+        room,
+        [
+            room_request("u2", 0, "send"),
+            room_request("u2", 1, "second question"),
+            room_request("u1", 2, "other"),
+        ],
+    );
+    let mut replies = vec![plain_response(principal_listing("bob"))];
+    let mut turns = Vec::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let endpoint = if case == RoomTurn::RefusedWithFile {
+        replies.extend([
+            plain_response(upper_proposal("create")),
+            asset_response(b"%PDF-1.7", "application/pdf"),
+            plain_response(upper_proposal("send")),
+            queued_response(asset::FIRST_ROOM_ASSET_ID),
+        ]);
+        turns.extend([
+            Ok(script_call("probe upper --text create")),
+            Ok(script_call("probe upper --text send")),
+        ]);
+        chat_losing(Lost::ShareWithTheWords, Arc::clone(&sends))
+    } else {
+        refusing_draft().base
+    };
+    replies.extend(
+        principal_listings(&["bob", "alice"])
+            .into_iter()
+            .map(plain_response),
+    );
+    let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+    turns.push(Ok(answer("undelivered draft")));
+    let asked = turns.len();
+    let (result, reply) = match case {
+        RoomTurn::Refused | RoomTurn::RefusedWithFile => (
+            Err(InferenceError::OverBudget(budget_refusal())),
+            budget_refusal().to_string(),
+        ),
+        RoomTurn::Answered => (Ok(answer("delivered answer")), "delivered answer".into()),
+    };
+    turns.extend([result, Ok(answer("other"))]);
+    let models = ModelScript::results(turns);
+    let start = || {
+        let mut runner = journaled_runner(
+            broker.clone(),
+            Arc::new(Arc::clone(&models)),
+            journal.path(),
+        );
+        Arc::get_mut(&mut runner).unwrap().running =
+            crate::session::Folder::new(Some(running.path().to_owned()));
+        runner
+    };
+    let runner = start();
+    run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        send,
+        slack(&endpoint).driver(),
+    )
+    .await;
+
+    let driver = Arc::new(RecordingDriver::default());
+    let (path, file) = before_room_append(
+        runner,
+        &route,
+        question,
+        Arc::<RecordingDriver>::clone(&driver),
+    )
+    .await;
+    let opening = models.prompt(asked);
+    let notices = prompt_notices(&opening);
+    let with_file = case == RoomTurn::RefusedWithFile;
+    assert_eq!(notices.len(), 1 + usize::from(with_file), "{notices:?}");
+    assert!(
+        notices
+            .last()
+            .unwrap()
+            .starts_with("[gateway: Your previous answer")
+    );
+    if with_file {
+        assert!(notices[0].starts_with("[gateway: a previous asset send"));
+    }
+    assert!(!only_saved_turn(journal.path(), &route).contains("second question"));
+
+    let runner = start();
+    for _ in 0..2 {
+        fs::write(&path, &file).unwrap();
+        let recovered = crate::session::Start {
+            histories: &crate::children::Histories::default(),
+            folder: &runner.running,
+            journal: runner.journal.as_deref(),
+            follow: runner.follow.as_ref(),
+            routes: &RoutingTable::default(),
+            now: SystemTime::now(),
+        }
+        .recover(&BTreeMap::new())
+        .unwrap();
+        assert!(recovered.going_on.is_empty());
+        assert!(recovered.told.is_empty());
+        assert!(!path.exists());
+    }
+    run_session(runner, route, other, Arc::<RecordingDriver>::clone(&driver)).await;
+    assert_eq!(driver.replies(), [reply, "other".into()]);
+    assert_eq!(sends.load(Ordering::SeqCst), usize::from(with_file));
+    assert_eq!(models.requests(), asked + 2);
+    let other = models.prompt(asked + 1);
+    let expected = match case {
+        RoomTurn::Refused | RoomTurn::RefusedWithFile => {
+            let seen = prompt_notices(&other);
+            assert!(seen.is_empty(), "{seen:?}");
+            "[gateway: authenticated participant: bob]\nsecond question"
+        }
+        RoomTurn::Answered => {
+            assert_eq!(prompt_notices(&other), notices);
+            assert_eq!(
+                other
+                    .iter()
+                    .filter(|(role, text)| role == "assistant" && text == "delivered answer")
+                    .count(),
+                1
+            );
+            &opening.last().unwrap().1
+        }
+    };
+    let questions: Vec<_> = other
+        .iter()
+        .filter(|(_, text)| text.contains("second question"))
+        .map(|(role, text)| (role.as_str(), text.as_str()))
+        .collect();
+    assert_eq!(questions, [("user", expected)]);
+}
+
+async fn before_room_append(
+    runner: Arc<SessionRunner>,
+    route: &crate::routes::BoundRoute,
+    message: InboundMessage,
+    driver: Arc<dyn ChatDriver>,
+) -> (PathBuf, Vec<u8>) {
+    let store = runner.journal.as_ref().unwrap();
+    let held = super::memory::hold_journal(store);
+    store.fail_next_append();
+    let (question, ended) = super::follow_dispatch::watched(message);
+    let task = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        question,
+        driver,
+    ));
+    tokio::time::timeout(Duration::from_secs(10), ended)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut files = fs::read_dir(runner.running.directory().unwrap()).unwrap();
+    let path = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    let file = fs::read(&path).unwrap();
+    assert_eq!(
+        journal_lines(&path).last().unwrap()["over"]["delivered"],
+        true
+    );
+    held.release();
+    task.await.unwrap();
+    (path, file)
 }

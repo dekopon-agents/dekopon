@@ -6481,6 +6481,8 @@ async fn session_turn(
     };
 
     let finished = !cancelled && outcome.is_ok();
+    let untold = without_delivery.filter(|_| refused.is_some());
+    let refused_room_request = untold.as_ref().filter(|_| shared_room).cloned();
     let commit_turn = |deferred: &mut Deferred,
                        captured: Option<dekopon_agent::prompt::CapturedTurn>,
                        answer: Option<&str>| {
@@ -6489,7 +6491,6 @@ async fn session_turn(
             && let Some(mut captured) = captured
             && let Some(lease) = conversation_lease
         {
-            let untold = without_delivery.filter(|_| refused.is_some());
             if !shared_room && let Some(clean) = &untold {
                 use dekopon_agent::memory::{Item, Kept};
                 if let Some(Item::User(request) | Item::Steer(request)) = captured
@@ -6663,7 +6664,7 @@ async fn session_turn(
         )
         .await;
         let file = Arc::clone(&turn);
-        running::in_file(move || file.over(true, None)).await;
+        running::in_file(move || file.over(true, None, None)).await;
         commit_turn(&mut deferred, captured, None);
         return Ended {
             deferred,
@@ -7005,7 +7006,7 @@ async fn session_turn(
             for job in missed {
                 job.mark_failure_posted();
             }
-            file.over(delivered, said);
+            file.over(delivered, said, refused_room_request);
         })
         .await;
     }
