@@ -15,9 +15,9 @@ use crate::{
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
-        MessagePurpose, MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry,
-        ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit,
-        TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
+        MessagePurpose, MessageRef, OutboundReply, PostFate, ProgressLimits, ProgressMessage,
+        RateLimitRetry, ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream,
+        TextUnit, TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
         bound_inbound, credential_client, floor_boundary,
         limits::telegram::{
             ATTACHMENTS_PER_REPLY, MAX_MEDIA_CAPTION_CHARS, MAX_MESSAGE_CHARS, MAX_STREAM_CHARS,
@@ -512,6 +512,11 @@ pub(crate) struct TelegramDriver {
     liveness_cooldown_until: dekopon_concurrency::Mutex<Option<tokio::time::Instant>>,
 }
 
+enum Edit<'a> {
+    Update,
+    Final(Option<&'a crate::progress::Footer>),
+}
+
 #[async_trait]
 impl TypingLease for TelegramDriver {
     fn renew_every(&self) -> Duration {
@@ -606,7 +611,7 @@ impl ProgressMessage for TelegramDriver {
             bounded(text.as_str()),
             cancel,
             LinkPreviews::Disabled,
-            None,
+            Edit::Update,
         )
         .await
     }
@@ -659,8 +664,14 @@ impl TextStream for TelegramDriver {
                 .post_text(target, rendered, cancel, LinkPreviews::Default)
                 .await;
         };
-        self.edit_text(message, rendered, cancel, LinkPreviews::Default, None)
-            .await?;
+        self.edit_text(
+            message,
+            rendered,
+            cancel,
+            LinkPreviews::Default,
+            Edit::Update,
+        )
+        .await?;
         Ok(message.clone())
     }
 
@@ -698,7 +709,11 @@ impl TelegramDriver {
         format!("{}/bot{}/{method}", self.endpoint, self.token.expose())
     }
 
-    async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
+    fn liveness_request(
+        &self,
+        method: &str,
+        body: &Value,
+    ) -> Result<reqwest::RequestBuilder, TransportError> {
         if self
             .liveness_cooldown_until
             .lock()
@@ -713,18 +728,28 @@ impl TelegramDriver {
             reason = "serializing a serde_json::Value cannot fail: it holds no non-string map \
                       keys and serde_json::Number rejects non-finite floats"
         )]
-        let response = self
+        let request = self
             .http
             .post(self.url(method))
             .header("content-type", "application/json")
             .body(serde_json::to_vec(body).map_err(|_| TransportError::Response)?)
-            .timeout(LIVENESS_REQUEST_TIMEOUT)
+            .timeout(LIVENESS_REQUEST_TIMEOUT);
+        Ok(request)
+    }
+
+    async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
+        let response = self
+            .liveness_request(method, body)?
             .send()
             .await
             .map_err(super::request_failed)?;
         let bytes = response.bytes().await.map_err(super::request_failed)?;
         let body =
             serde_json::from_slice::<Value>(&bytes).map_err(TransportError::MalformedResponse)?;
+        self.liveness_result(body)
+    }
+
+    fn liveness_result(&self, body: Value) -> Result<Value, TransportError> {
         if body["ok"] == Value::Bool(true) {
             *self.liveness_cooldown_until.lock() = None;
             return Ok(body);
@@ -783,7 +808,7 @@ impl TelegramDriver {
         text: String,
         cancel: bool,
         previews: LinkPreviews,
-        footer: Option<&crate::progress::Footer>,
+        edit: Edit<'_>,
     ) -> Result<(), TransportError> {
         let (chat_id, message_thread_id, message_id) = addressed(message)?;
         let mut body = json!({
@@ -795,12 +820,41 @@ impl TelegramDriver {
         if let LinkPreviews::Disabled = previews {
             body["link_preview_options"] = json!({"is_disabled": true});
         }
-        add_footer_entity(&mut body, footer);
-        match self.liveness_call("editMessageText", &body).await {
+        let result = match edit {
+            Edit::Update => self.liveness_call("editMessageText", &body).await,
+            Edit::Final(footer) => {
+                add_footer_entity(&mut body, footer);
+                let request = self.liveness_request("editMessageText", &body)?;
+                self.final_edit(request).await.map_err(final_edit_failure)
+            }
+        };
+        match result {
             Ok(_) => Ok(()),
             Err(TransportError::Service { ref code }) if code.contains(NOT_MODIFIED) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    async fn final_edit(&self, request: reqwest::RequestBuilder) -> Result<Value, TransportError> {
+        let response = request.send().await.map_err(super::request_failed)?;
+        let status = response.status();
+        let body = super::reply_body(
+            status,
+            response.bytes().await.map_err(super::request_failed),
+        )?;
+        if !status.is_success() {
+            let refusal = TransportError::ReplyRefused {
+                status: status.as_u16(),
+                service_code: body["error_code"].as_i64(),
+            };
+            if refusal.fate() == PostFate::Unconfirmed || body["ok"] != false {
+                return Err(refusal);
+            }
+        }
+        if !body["ok"].is_boolean() {
+            return Err(TransportError::Response);
+        }
+        self.liveness_result(body)
     }
 
     async fn finalize_in_place(
@@ -824,9 +878,21 @@ impl TelegramDriver {
             chunks[0].text.clone(),
             false,
             LinkPreviews::Default,
-            reply.footer.as_ref(),
+            Edit::Final(reply.footer.as_ref()),
         )
         .await
+    }
+}
+
+fn final_edit_failure(source: TransportError) -> TransportError {
+    match source.fate() {
+        PostFate::Refused => source,
+        PostFate::Unconfirmed => TransportError::Undelivered {
+            confirmed: 0,
+            fate: PostFate::Unconfirmed,
+            files: PostFate::Refused,
+            source: Box::new(source),
+        },
     }
 }
 
@@ -1704,11 +1770,11 @@ mod tests {
             matches!(&second, TransportError::Service { code } if code == "cooldown"),
             "{second:?}"
         );
-        assert_eq!(
-            api.methods(),
-            ["sendChatAction"],
-            "the second call is refused inside the transport, not by Telegram again"
-        );
+        let edit = ProgressMessage::finalize(&driver, &surface(), &OutboundReply::text("done"))
+            .await
+            .expect_err("the cooldown prevents dispatch");
+        assert_eq!(edit.fate(), PostFate::Refused);
+        assert_eq!(api.methods(), ["sendChatAction"]);
     }
 
     #[tokio::test]
@@ -2182,6 +2248,10 @@ mod tests {
             .await
             .expect_err("a Discord surface is not a Telegram one");
         assert!(matches!(&error, TransportError::Response), "{error:?}");
+        let error = ProgressMessage::finalize(&driver, &foreign, &OutboundReply::text("done"))
+            .await
+            .expect_err("a local address failure still allows a separate reply");
+        assert!(matches!(error, TransportError::Response));
         assert!(api.methods().is_empty());
     }
 

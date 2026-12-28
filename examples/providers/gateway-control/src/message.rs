@@ -11,15 +11,15 @@ use super::*;
 #[serde(try_from = "String", into = "String")]
 enum Address {
     Parent,
-    Helper(NonZeroU64),
-    Job(NonZeroU64),
-    Subagent(NonZeroU64, NonZeroU64),
+    Subagent(NonZeroU64),
+    ObsoleteJob(NonZeroU64),
 }
 
 #[derive(Debug)]
 enum AddressError {
     Number(ParseIntError),
     Respelled,
+    Zero,
 }
 
 impl std::error::Error for AddressError {}
@@ -28,9 +28,14 @@ impl fmt::Display for AddressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Number(error) => write!(f, "{error}; ")?,
+            Self::Zero => {
+                return f.write_str(
+                    "to ask the agent that started you, use `dekopon agent message parent \"...\"`",
+                );
+            }
             Self::Respelled => {}
         }
-        f.write_str("copy the target as shown, such as s7, 3, 3.482913 or 0")
+        f.write_str("use `dekopon agent message s7 \"...\"` with the ID from `jobs` or the question, or use `parent`")
     }
 }
 
@@ -65,10 +70,8 @@ impl TryFrom<String> for Helper {
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
         match text.parse().map_err(HelperError)? {
-            Address::Helper(_) => Ok(Self(text)),
-            Address::Parent | Address::Job(_) | Address::Subagent(..) => {
-                Err(HelperError(AddressError::Respelled))
-            }
+            Address::Subagent(_) => Ok(Self(text)),
+            Address::Parent | Address::ObsoleteJob(_) => Err(HelperError(AddressError::Respelled)),
         }
     }
 }
@@ -78,11 +81,13 @@ impl FromStr for Address {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let number = |text: &str| text.parse().map_err(AddressError::Number);
-        let address = match text.split_once('.') {
-            None if text == "0" => Self::Parent,
-            None if text.starts_with('s') => Self::Helper(number(&text[1..])?),
-            None => Self::Job(number(text)?),
-            Some((job, subagent)) => Self::Subagent(number(job)?, number(subagent)?),
+        let address = match text {
+            "parent" => Self::Parent,
+            "0" => return Err(AddressError::Zero),
+            _ => match text.strip_prefix('s') {
+                Some(id) => Self::Subagent(number(id)?),
+                None => Self::ObsoleteJob(number(text)?),
+            },
         };
         if address.to_string() == text {
             Ok(address)
@@ -109,10 +114,9 @@ impl From<Address> for String {
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Parent => f.write_str("0"),
-            Self::Helper(id) => write!(f, "s{id}"),
-            Self::Job(job) => write!(f, "{job}"),
-            Self::Subagent(job, subagent) => write!(f, "{job}.{subagent}"),
+            Self::Parent => f.write_str("parent"),
+            Self::Subagent(id) => write!(f, "s{id}"),
+            Self::ObsoleteJob(job) => write!(f, "{job}"),
         }
     }
 }
@@ -120,7 +124,7 @@ impl fmt::Display for Address {
 #[derive(Args, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MessageInput {
-    /// s7 reaches a running or ended subagent. 3 is every running subagent in job 3; `jobs` lists the jobs. 3.482913 is only the one whose question shows 3.482913. 0 is the agent that started you
+    /// A subagent ID from `jobs`, its answer or its question, such as s7. Use parent for the agent that started you
     #[schemars(with = "String")]
     #[arg(value_name = "TARGET")]
     job: Address,
@@ -177,9 +181,9 @@ impl Capability for Message {
         let path = format!("/v1/arrivals/message/{job}");
         let request = json_request("POST", &path, settings, Body { text, steer }.encode()?)?;
         let reply = match job {
-            Address::Helper(_) => Reply::Pickup,
+            Address::Subagent(_) => Reply::Pickup,
             Address::Parent => Reply::Question,
-            Address::Job(_) | Address::Subagent(..) => Reply::Message,
+            Address::ObsoleteJob(_) => Reply::JobHint,
         };
         send(&http, request, reply, out)
     }

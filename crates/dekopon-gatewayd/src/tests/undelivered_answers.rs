@@ -3,7 +3,7 @@ use super::*;
 const LONG_LINE: &str = "a line of the long answer\n";
 
 #[derive(Clone, Copy, Debug)]
-enum Service {
+pub(super) enum Service {
     Discord,
     Telegram,
     WhatsApp,
@@ -12,7 +12,7 @@ enum Service {
 const SERVICES: [Service; 3] = [Service::Discord, Service::Telegram, Service::WhatsApp];
 
 #[derive(Clone, Copy, Debug)]
-enum Reply {
+pub(super) enum Reply {
     Takes,
     Refuses,
     RefusesAndHangsUp,
@@ -30,7 +30,7 @@ impl Service {
         }
     }
 
-    fn driver(self, endpoint: &str) -> Arc<dyn ChatDriver> {
+    pub(super) fn driver(self, endpoint: &str) -> Arc<dyn ChatDriver> {
         match self {
             Self::Discord => discord(endpoint).driver(),
             Self::Telegram => telegram(endpoint).driver(),
@@ -45,7 +45,7 @@ impl Service {
         }
     }
 
-    fn target(self) -> ReplyTarget {
+    pub(super) fn target(self) -> ReplyTarget {
         match self {
             Self::Discord => ReplyTarget::Discord {
                 channel_id: DISCORD_CHANNEL.into(),
@@ -94,7 +94,7 @@ impl Service {
 }
 
 impl Reply {
-    fn bytes(self, service: Service, path: &str) -> Vec<u8> {
+    pub(super) fn bytes(self, service: Service, path: &str) -> Vec<u8> {
         let (status, body, missing) = match self {
             Self::Takes => (200, service.body(200, path), 0),
             Self::Refuses => (400, service.body(400, path), 0),

@@ -279,6 +279,7 @@ pub(super) enum Line {
     Interrupted,
     Forgot,
     Took(Vec<Took>),
+    PreviewsSent(Vec<String>),
     Posts(Vec<Post>),
     Asked,
     MayFollow(MayFollow),
@@ -317,6 +318,7 @@ impl Line {
             | Self::Interrupted
             | Self::Forgot
             | Self::Took(_)
+            | Self::PreviewsSent(_)
             | Self::Jobs(_)
             | Self::File(_)
             | Self::Follow(_)

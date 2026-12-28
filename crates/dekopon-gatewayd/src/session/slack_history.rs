@@ -200,8 +200,13 @@ impl Previews {
         self.staged.push(id.to_owned());
     }
 
-    pub(super) fn sent(&mut self) {
-        self.sent.extend(self.staged.drain(..));
+    pub(super) fn sent(&mut self) -> Vec<String> {
+        self.staged.retain(|id| self.sent.insert(id.clone()));
+        std::mem::take(&mut self.staged)
+    }
+
+    pub(super) fn restore_sent(&mut self, ids: Vec<String>) {
+        self.sent.extend(ids);
     }
 
     pub(super) fn any_sent(&self) -> bool {
@@ -846,6 +851,18 @@ fn marker_micros(ts: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_request_reports_only_new_preview_ids() {
+        let mut previews = Previews::default();
+        previews.stage("1");
+        previews.stage("1");
+        assert_eq!(previews.sent(), ["1"]);
+        previews.stage("1");
+        previews.stage("2");
+        assert_eq!(previews.sent(), ["2"]);
+        assert!(previews.sent().is_empty());
+    }
 
     #[test]
     fn every_capture_cut_keeps_a_complete_room_quote_or_no_words() {

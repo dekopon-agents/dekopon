@@ -1866,21 +1866,54 @@ async fn until_downloading(store: &AssetStore, count: usize) {
     }
 }
 
+tokio::task_local! {
+    static DOWNLOAD_POLLS: watch::Sender<Option<(tokio::time::Instant, std::task::Waker)>>;
+}
+
+pub(super) async fn observe_download<F: Future>(download: F) -> F::Output {
+    let Ok(polls) = DOWNLOAD_POLLS.try_with(Clone::clone) else {
+        return download.await;
+    };
+    let mut download = std::pin::pin!(download);
+    std::future::poll_fn(|cx| {
+        let result = download.as_mut().poll(cx);
+        if result.is_pending() {
+            polls.send_replace(Some((tokio::time::Instant::now(), cx.waker().clone())));
+        }
+        result
+    })
+    .await
+}
+
 #[tokio::test(start_paused = true)]
 async fn waiting_for_a_place_does_not_spend_a_history_files_download_time() {
     let store = store(1024);
     let _others = hold_both_places(&store, &Slow::taking(50)).await;
     let access = access("third");
     let id = evicted(&store, &access, b"aaa");
-    let slow = Slow::taking(20);
-    let session = slow_session(&store, &access, &slow);
+    let gate = Gate::stalled(b"aaa");
+    let session = session(&store, &access, &gate);
     let mut messages = history(&session, &[id]);
-    let prepare = tokio::task::spawn_blocking(move || session.prepare_request(&mut messages, 0));
+    let start = tokio::time::Instant::now();
+    let (polls, mut pending) = watch::channel(None);
+    let prepare = tokio::task::spawn_blocking(move || {
+        DOWNLOAD_POLLS.sync_scope(polls, || session.prepare_request(&mut messages, 0))
+    });
     until_downloading(&store, 3).await;
     tokio::time::advance(Duration::from_secs(50)).await;
-    slow.entered.notified().await;
+    pending.changed().await.expect("waiting for download");
+    gate.entered.notified().await;
+    let (started, waiter) = pending.borrow_and_update().clone().unwrap();
+    assert_eq!(started - start, Duration::from_secs(50));
     tokio::time::advance(Duration::from_secs(20)).await;
+    waiter.wake();
+    pending
+        .wait_for(|poll| poll.as_ref().is_some_and(|(at, _)| *at > started))
+        .await
+        .expect("download still has time left");
+    gate.release.add_permits(1);
     assert_eq!(prepare.await.unwrap().pins.len(), 1);
+    assert_eq!(start.elapsed(), Duration::from_secs(70));
 }
 
 #[tokio::test(start_paused = true)]

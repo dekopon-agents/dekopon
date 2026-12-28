@@ -64,14 +64,13 @@ impl Speaker {
     pub fn render(&self, text: &str) -> String {
         match self {
             Self::ParentAgent(AnswerBy::Message) => format!(
-                "[message from your parent agent; answer with `dekopon agent message 0 \"...\"`]\n{text}"
+                "[message from your parent agent; answer with `dekopon agent message parent \"...\"`]\n{text}"
             ),
             Self::ParentAgent(AnswerBy::FinalAnswer) => {
                 format!("[message from your parent agent]\n{text}")
             }
             Self::Subagent(id) => format!(
-                "[message from your subagent in job {}; answer with `dekopon agent message {id} \"...\"`]\n{text}",
-                id.job()
+                "[message from your subagent {id}; answer with `dekopon agent message {id} \"...\"`]\n{text}"
             ),
             Self::Person(by) => format!("[message from {}]\n{text}", by.id()),
             Self::PreviewOf(by) => format!("[preview of a message from {}]\n{text}", by.id()),
