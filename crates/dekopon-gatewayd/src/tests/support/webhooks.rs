@@ -32,7 +32,6 @@ pub(crate) fn whatsapp_transport(
     address: std::net::SocketAddr,
     api_base: &str,
     app_secret: &str,
-    liveness: LivenessSettings,
 ) -> crate::transport::whatsapp::WhatsappTransport {
     crate::transport::whatsapp::WhatsappTransport::new(
         name.into(),
@@ -45,7 +44,6 @@ pub(crate) fn whatsapp_transport(
         app_secret.into(),
         "verify".into(),
         "access".into(),
-        liveness,
     )
     .expect("WhatsApp transport builds")
 }

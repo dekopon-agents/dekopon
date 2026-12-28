@@ -31,7 +31,6 @@ use tracing::{Instrument as _, Span};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
-    config::{LivenessMode, LivenessSettings},
     transport::{
         AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, InputRefusal,
         LivenessTarget, MediaRefusal, MessageDispatch, MessageId, MessagePurpose, OutboundReply,
@@ -76,7 +75,6 @@ struct WebhookState {
     verify_token: Arc<Redacted<String>>,
     waba_id: String,
     phone_number_id: String,
-    native: bool,
     sender: Sender<QueuedDelivery, Refuse>,
     seen: Arc<Mutex<SeenIds>>,
     refusals: Arc<Mutex<RefusalLog>>,
@@ -184,7 +182,6 @@ impl WhatsappTransport {
         app_secret: String,
         verify_token: String,
         access_token: String,
-        liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
         let (sender, receiver) =
             dekopon_concurrency::Queue::refusing("whatsapp.deliveries", WEBHOOK_QUEUE);
@@ -210,7 +207,6 @@ impl WhatsappTransport {
                 verify_token: Arc::new(Redacted::new(verify_token)),
                 waba_id,
                 phone_number_id,
-                native: liveness.mode == LivenessMode::Native,
                 sender,
                 seen: Arc::new(Mutex::new("whatsapp.seen", SeenIds::new(RECENT_MESSAGES))),
                 refusals: Arc::new(Mutex::new("whatsapp.refusals", RefusalLog::new())),
@@ -721,7 +717,7 @@ fn parse_delivery(
                     reply: ReplyTarget::WhatsApp {
                         recipient: sender.to_owned(),
                     },
-                    liveness: state.native.then(|| LivenessTarget::WhatsApp {
+                    liveness: Some(LivenessTarget::WhatsApp {
                         recipient: sender.to_owned(),
                         inbound_message_id: id.to_owned(),
                     }),
@@ -1143,7 +1139,6 @@ mod tests {
                 verify_token: Arc::new(Redacted::new("verify".to_owned())),
                 waba_id: "123".to_owned(),
                 phone_number_id: "456".to_owned(),
-                native: true,
                 sender,
                 seen: Arc::new(dekopon_concurrency::Mutex::new(
                     "whatsapp.seen",
@@ -1414,23 +1409,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn liveness_off_withholds_the_target_rather_than_the_capability() {
-        let mut state = state();
-        state.native = false;
-        let payload = json!({
-            "object": "whatsapp_business_account",
-            "entry": [{"id":"123","changes":[{"field":"messages","value":{
-                "messaging_product":"whatsapp","metadata":{"phone_number_id":"456"},
-                "contacts":[{"wa_id":"1603"}],
-                "messages":[{"id":"one","from":"1603","type":"text","text":{"body":"hello"}}]
-            }}]}]
-        });
-        let messages = parse_delivery(&state, &payload, &received()).expect("delivery");
-        assert_eq!(messages.len(), 1);
-        assert!(messages[0].liveness.is_none());
-    }
-
     #[tokio::test]
     async fn listener_failures_surface_and_reconnect_reuses_the_port() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe bind");
@@ -1446,10 +1424,6 @@ mod tests {
             "secret".to_owned(),
             "verify".to_owned(),
             "access".to_owned(),
-            LivenessSettings {
-                mode: LivenessMode::Native,
-                ..LivenessSettings::default()
-            },
         )
         .expect("transport");
         assert!(blocked.connect().await.is_err());
@@ -1466,10 +1440,6 @@ mod tests {
             "secret".to_owned(),
             "verify".to_owned(),
             "access".to_owned(),
-            LivenessSettings {
-                mode: LivenessMode::Native,
-                ..LivenessSettings::default()
-            },
         )
         .expect("transport");
         running.connect().await.expect("listener starts");

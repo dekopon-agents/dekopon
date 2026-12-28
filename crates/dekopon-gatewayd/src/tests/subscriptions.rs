@@ -443,13 +443,13 @@ fn a_follow_cancelled_while_its_turn_waits_never_starts_it() {
     assert!(!waiting.message_id.starts_its_turn());
 }
 
-async fn asks_to_follow(
+async fn session_wakes(
+    directory: &Path,
     message: &InboundMessage,
     events: Value,
     ids: Value,
-) -> Result<Subscribed, WakeRefusal> {
-    let directory = temporary();
-    let mut document = document(directory.path());
+) -> crate::wake::SessionWakes {
+    let mut document = document(directory);
     document["transports"][0] =
         json!({"kind":"githubWebhook","name":"github","bind":"127.0.0.1:9080","secretEnv":"PATH"});
     document["routes"][0]["transport"] = json!("github");
@@ -457,7 +457,7 @@ async fn asks_to_follow(
     document["routes"][0]["conversation"] =
         json!({"kind":["channel"],"container":"acme","ids":ids});
     document["routes"][0]["githubEvents"] = events;
-    let config = resolved(directory.path(), &document).await;
+    let config = resolved(directory, &document).await;
     let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
     crate::wake::SessionWakes::new(
         (
@@ -465,10 +465,10 @@ async fn asks_to_follow(
             std::time::Instant::now(),
         ),
         dekopon_agent::IdSequence::for_session(),
-        wakes::wake_store(directory.path()),
+        wakes::wake_store(directory),
         (
             ResolvedBroker {
-                socket_path: directory.path().join("absent.sock"),
+                socket_path: directory.join("absent.sock"),
                 server_uid: crate::current_uid(),
                 frame: FrameLimits::default(),
                 connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
@@ -481,12 +481,55 @@ async fn asks_to_follow(
         ),
         None,
     )
-    .with_speaker(message, None)
-    .subscribe(dekopon_agent::wake::SubscriptionRequest {
-        pull_request: subscription_target("acme/widget", 17),
-        note: "note".into(),
-        asked: true,
-    })
+}
+
+async fn asks_to_follow(
+    message: &InboundMessage,
+    events: Value,
+    ids: Value,
+) -> Result<Subscribed, WakeRefusal> {
+    session_wakes(temporary().path(), message, events, ids)
+        .await
+        .with_speaker(message, None)
+        .subscribe(dekopon_agent::wake::SubscriptionRequest {
+            pull_request: subscription_target("acme/widget", 17),
+            note: "note".into(),
+            asked: true,
+        })
+}
+
+#[tokio::test]
+async fn only_a_personal_watch_owner_can_join_and_only_for_an_explicit_request() {
+    let space = subscription_wake();
+    let mut personal = wakes::slack_message("follow");
+    personal.message_id = space.message_id.clone();
+    for message in [&space, &personal] {
+        let directory = temporary();
+        let wakes = session_wakes(
+            directory.path(),
+            message,
+            json!(["workflow_run"]),
+            json!(["acme.widget"]),
+        )
+        .await
+        .with_speaker(message, Some(&"alice".parse().unwrap()));
+        let follow = |asked| {
+            wakes.subscribe(dekopon_agent::wake::SubscriptionRequest {
+                pull_request: subscription_target("acme/widget", 42),
+                note: "review".into(),
+                asked,
+            })
+        };
+        wakes.person_wrote(&Subject::slack_user(TEAM, "U2").unwrap());
+        assert_eq!(follow(true).unwrap_err(), WakeRefusal::NoButtons);
+        wakes.person_wrote(message.subject.name());
+        assert_eq!(follow(false).unwrap_err(), WakeRefusal::NoButtons);
+        if crate::wake::space_wake(message) {
+            assert_eq!(follow(true).unwrap_err(), WakeRefusal::NoButtons);
+        } else {
+            assert!(matches!(follow(true), Ok(Subscribed::New(_))));
+        }
+    }
 }
 
 #[tokio::test]

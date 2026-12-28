@@ -451,13 +451,8 @@ async fn a_whatsapp_delivery_opens_its_trace_around_the_signature_check() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe binds");
     let address = probe.local_addr().expect("probe address");
     drop(probe);
-    let mut transport = whatsapp_transport(
-        "support-whatsapp",
-        address,
-        "http://127.0.0.1:9",
-        "secret",
-        LivenessSettings::default(),
-    );
+    let mut transport =
+        whatsapp_transport("support-whatsapp", address, "http://127.0.0.1:9", "secret");
     transport
         .connect()
         .await
@@ -514,13 +509,7 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = probe.local_addr().unwrap();
     drop(probe);
-    let mut transport = whatsapp_transport(
-        "dev",
-        address,
-        "http://127.0.0.1:9",
-        "secret",
-        liveness_settings(LivenessMode::Off),
-    );
+    let mut transport = whatsapp_transport("dev", address, "http://127.0.0.1:9", "secret");
     transport.connect().await.unwrap();
     let body = serde_json::to_vec(&json!({
         "object": "whatsapp_business_account",

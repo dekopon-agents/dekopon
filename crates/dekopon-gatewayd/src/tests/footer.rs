@@ -140,7 +140,6 @@ async fn whatsapp_posts_the_exact_italic_footer_and_the_next_prompt_has_none() {
         "127.0.0.1:0".parse().unwrap(),
         &http.base,
         "app-fixture",
-        LivenessSettings::default(),
     );
     exchange(
         transport.driver(),
@@ -348,7 +347,6 @@ async fn a_short_whatsapp_image_answer_is_one_captioned_message_ending_with_its_
         "127.0.0.1:0".parse().unwrap(),
         &http.base,
         "app-fixture",
-        LivenessSettings::default(),
     );
     transport
         .driver()
@@ -455,14 +453,7 @@ fn footer_chat(kind: ChatTransportKind, base: &str) -> (Arc<dyn ChatDriver>, Rep
             },
         ),
         ChatTransportKind::Whatsapp => (
-            whatsapp_transport(
-                "wa",
-                "127.0.0.1:0".parse().unwrap(),
-                base,
-                "app-fixture",
-                LivenessSettings::default(),
-            )
-            .driver(),
+            whatsapp_transport("wa", "127.0.0.1:0".parse().unwrap(), base, "app-fixture").driver(),
             ReplyTarget::WhatsApp {
                 recipient: "15555550123".into(),
             },

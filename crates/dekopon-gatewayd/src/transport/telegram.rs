@@ -10,7 +10,6 @@ use tracing::{Instrument as _, Span};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
-    config::{LivenessMode, LivenessSettings},
     progress::ProgressText,
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
@@ -45,7 +44,6 @@ pub(crate) struct TelegramTransport {
     driver: Arc<TelegramDriver>,
     offset: i64,
     pending: VecDeque<TransportEvent>,
-    native: bool,
 }
 
 enum Routed {
@@ -84,7 +82,6 @@ impl TelegramTransport {
         name: String,
         endpoint: String,
         mut token: String,
-        liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
         // The URL parser drops line breaks and tabs; redaction must look for the token as sent.
         token.retain(|c| !c.is_whitespace());
@@ -105,7 +102,6 @@ impl TelegramTransport {
             }),
             offset: 0,
             pending: VecDeque::new(),
-            native: liveness.mode == LivenessMode::Native,
         })
     }
 
@@ -257,7 +253,7 @@ impl TelegramTransport {
                 reply_to,
                 message_thread_id: topic,
             },
-            liveness: self.native.then_some(LivenessTarget::Telegram {
+            liveness: Some(LivenessTarget::Telegram {
                 chat_id,
                 message_thread_id: topic,
                 message_id,
@@ -719,9 +715,7 @@ impl TelegramDriver {
             .lock()
             .is_some_and(|until| until > tokio::time::Instant::now())
         {
-            return Err(TransportError::Service {
-                code: "cooldown".into(),
-            });
+            return Err(TransportError::ProgressCooldown);
         }
         #[allow(
             clippy::map_err_ignore,
@@ -1502,10 +1496,6 @@ mod tests {
             "family".to_owned(),
             base.to_owned(),
             "test-token".to_owned(),
-            LivenessSettings {
-                mode: LivenessMode::Native,
-                ..LivenessSettings::default()
-            },
         )
         .expect("telegram transport builds")
     }
@@ -1750,9 +1740,22 @@ mod tests {
         );
     }
 
+    fn reply_target() -> ReplyTarget {
+        ReplyTarget::Telegram {
+            chat_id: 42,
+            reply_to: None,
+            message_thread_id: None,
+        }
+    }
+
     #[tokio::test]
-    async fn a_flood_limit_refuses_every_later_liveness_call_without_sending_one() {
-        let api = bot_api(|_, _| json!({ "ok": false, "parameters": { "retry_after": 30 } }));
+    async fn a_flood_limit_refuses_one_call_and_skips_calls_during_cooldown() {
+        let api = bot_api(|method, body| {
+            if method == "sendChatAction" {
+                return json!({"ok":false, "parameters":{"retry_after":30}});
+            }
+            posting(method, body)
+        });
         let driver = driver(&api.base);
         let first = driver
             .renew(&target())
@@ -1765,9 +1768,9 @@ mod tests {
         let second = driver
             .renew(&target())
             .await
-            .expect_err("the cooldown keeps failing");
+            .expect_err("the cooldown suppresses the call");
         assert!(
-            matches!(&second, TransportError::Service { code } if code == "cooldown"),
+            matches!(&second, TransportError::ProgressCooldown),
             "{second:?}"
         );
         let edit = ProgressMessage::finalize(&driver, &surface(), &OutboundReply::text("done"))
@@ -1775,6 +1778,117 @@ mod tests {
             .expect_err("the cooldown prevents dispatch");
         assert_eq!(edit.fate(), PostFate::Refused);
         assert_eq!(api.methods(), ["sendChatAction"]);
+        driver
+            .reply(&reply_target(), OutboundReply::text("done"))
+            .await
+            .expect("an ordinary reply can still go out");
+        assert_eq!(api.methods(), ["sendChatAction", "sendMessage"]);
+    }
+
+    #[tokio::test]
+    async fn typing_resumes_after_cooldown_and_only_real_refusals_stop_it() {
+        use crate::{
+            config::{LivenessMode, LivenessSettings, ProgressSurface, ResolvedLiveness},
+            progress::{
+                AnswerPlace, ProgressDetail, ProgressInputs, ProgressPolicy, Terminal, Visibility,
+            },
+            session::SessionCancellation,
+            tests::{capture_spans, wait_for_events},
+        };
+        use dekopon_agent::{ProgressEvent, ProgressSink as _};
+
+        let wait = 3 * TYPING_RENEW_INTERVAL;
+        for refused_again in [false, true] {
+            let first = std::sync::atomic::AtomicBool::new(true);
+            let api = bot_api(move |method, body| {
+                if method == "sendChatAction" {
+                    if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        return json!({"ok":false, "parameters":{"retry_after":wait.as_secs()}});
+                    }
+                    if refused_again {
+                        return json!({"ok":false, "description":"action refused"});
+                    }
+                }
+                posting(method, body)
+            });
+            let settings = LivenessSettings {
+                mode: LivenessMode::Native,
+                progress: ProgressSurface::Off,
+                ..LivenessSettings::default()
+            };
+            let liveness = Arc::new(ResolvedLiveness {
+                settings,
+                ..ResolvedLiveness::default()
+            });
+            let (capture, _guard) = capture_spans();
+            let turn = tracing::info_span!("turn", progress.cooldown_skips = tracing::field::Empty);
+            let (mut policy, sink) = turn.in_scope(|| {
+                ProgressPolicy::start(ProgressInputs {
+                    driver: Arc::new(driver(&api.base)),
+                    target: Some(target()),
+                    reply: reply_target(),
+                    transport: "family".into(),
+                    detail: ProgressDetail::Plain,
+                    settings,
+                    keep_alive: liveness.keep_alive.clone(),
+                    liveness,
+                    cancellation: SessionCancellation::new(),
+                    max_duration: None,
+                    visibility: Visibility::Normal,
+                    answer: AnswerPlace::Progress,
+                    sign: None,
+                    turn: Arc::default(),
+                })
+            });
+            sink.emit(ProgressEvent::Started {
+                agent: "example".into(),
+                max_steps: 8,
+            });
+            let rendered = [
+                ("event", "gateway_progress_rendered"),
+                ("primitive", "typing"),
+            ];
+            wait_for_events(&capture, &rendered, 1).await;
+            tokio::time::pause();
+            tokio::time::sleep(wait - Duration::from_secs(1)).await;
+            assert_eq!(api.methods(), ["sendChatAction"]);
+            assert_eq!(capture.events_where("dekopon_gatewayd", &rendered).len(), 1);
+            tokio::time::advance(TYPING_RENEW_INTERVAL).await;
+            tokio::time::resume();
+            wait_for_events(&capture, &rendered, 2).await;
+            assert_eq!(api.methods(), ["sendChatAction", "sendChatAction"]);
+            let degraded = capture.events_where(
+                "dekopon_gatewayd",
+                &[
+                    ("event", "gateway_progress_degraded"),
+                    ("primitive", "typing"),
+                ],
+            );
+            assert_eq!(degraded.len(), usize::from(refused_again));
+            if refused_again {
+                tokio::time::pause();
+                tokio::time::sleep(TYPING_RENEW_INTERVAL * 2).await;
+                tokio::time::resume();
+            }
+            assert!(
+                policy
+                    .terminal(Terminal::Answered(OutboundReply::text("done")))
+                    .await
+                    .accepted()
+            );
+            drop(turn);
+            assert_eq!(
+                api.methods(),
+                ["sendChatAction", "sendChatAction", "sendMessage"]
+            );
+            assert_eq!(api.body("sendMessage")["text"], "done");
+            assert!(
+                capture
+                    .records()
+                    .iter()
+                    .any(|record| record.field("progress.cooldown_skips") == Some("2"))
+            );
+        }
     }
 
     #[tokio::test]

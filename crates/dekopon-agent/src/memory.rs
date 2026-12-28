@@ -179,6 +179,8 @@ pub enum TurnLine<'a> {
 
 pub type TurnObserver = std::sync::Arc<dyn Fn(TurnLine<'_>) + Send + Sync>;
 
+pub(crate) struct ExchangeIndex(usize);
+
 pub(crate) struct RecordBuilder {
     original: Vec<Item>,
     model: ModelKey,
@@ -322,9 +324,40 @@ impl RecordBuilder {
         text: &str,
         outcome: Outcome,
         receipt: Option<dekopon_core::spool::Receipt>,
-    ) {
+    ) -> ExchangeIndex {
         let tool = Tool::named(&call.function.name, self.cap);
-        let original = tool.kept_result(text);
+        let result = self.capture_result(tool.kept_result(text), outcome, receipt);
+        let index = ExchangeIndex(self.original.len());
+        self.push(Item::Exchange(Exchange {
+            call: Call {
+                id: call.id.clone(),
+                tool,
+                arguments: Kept::new(&call.function.arguments, usize::MAX),
+            },
+            result,
+        }));
+        index
+    }
+
+    pub(crate) fn revise_result(
+        &mut self,
+        index: ExchangeIndex,
+        text: &str,
+        outcome: Outcome,
+        receipt: Option<dekopon_core::spool::Receipt>,
+    ) {
+        let result = self.capture_result(text, outcome, receipt);
+        if let Some(Item::Exchange(exchange)) = self.original.get_mut(index.0) {
+            exchange.result = result;
+        }
+    }
+
+    fn capture_result(
+        &self,
+        original: &str,
+        outcome: Outcome,
+        receipt: Option<dekopon_core::spool::Receipt>,
+    ) -> ToolResult {
         let (text, receipt) = match (receipt, outcome) {
             (Some(receipt), Outcome::Exit(code)) => {
                 let suffix = format!("\n{receipt}\n[exit code: {code}]");
@@ -359,18 +392,11 @@ impl RecordBuilder {
                 receipt,
             ),
         };
-        self.push(Item::Exchange(Exchange {
-            call: Call {
-                id: call.id.clone(),
-                tool,
-                arguments: Kept::new(&call.function.arguments, usize::MAX),
-            },
-            result: ToolResult {
-                outcome,
-                text,
-                receipt,
-            },
-        }));
+        ToolResult {
+            outcome,
+            text,
+            receipt,
+        }
     }
 
     pub(crate) fn result(

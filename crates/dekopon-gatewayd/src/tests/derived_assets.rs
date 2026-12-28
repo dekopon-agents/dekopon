@@ -65,6 +65,9 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
         }
         let mut route = persistent_route(model, window());
         route.transport = "wa".to_owned();
+        route
+            .indicators
+            .insert(inbound.conversation.kind, Arc::default());
         for edit in 0..3 {
             let mut message = inbound.clone();
             if edit > 0 {

@@ -217,7 +217,6 @@ async fn telegram_refusal_logs_omit_the_request_token_for_each_line_ending() {
             "tg".into(),
             http.base.clone(),
             credential_value("BOT", loaded.into()).unwrap(),
-            liveness_settings(LivenessMode::Off),
         )
         .unwrap()
         .driver();

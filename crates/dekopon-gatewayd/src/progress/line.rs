@@ -278,10 +278,7 @@ impl Meter {
             Some(_) => Cache::Hit,
             None => Cache::Unknown,
         };
-        let tokens = usage.and_then(|u| {
-            u.total_tokens
-                .or_else(|| u.input_tokens?.checked_add(u.output_tokens?))
-        });
+        let tokens = usage.and_then(super::cost::tokens);
         stats.effort = effort;
         stats.tokens = if stats.first.is_none() {
             stats.first = Some(cache);

@@ -174,11 +174,7 @@ async fn requested_message_content_identifies_privileged_and_only_the_bots_role_
             channels(path, body)
         }
     });
-    let mut transport = discord_with(
-        &http.base,
-        MessageContent::Requested,
-        LivenessSettings::default(),
-    );
+    let mut transport = discord_with(&http.base, MessageContent::Requested);
     transport.connect().await.expect("Discord connects");
     let identify = tokio::time::timeout(Duration::from_secs(5), socket.sent.recv())
         .await
@@ -656,11 +652,7 @@ async fn discord_turns(events: Vec<Value>) -> (Vec<String>, Vec<String>) {
         .collect();
     let socket = spawn_discord_socket_mock(frames, None);
     let http = spawn_http_mock(discord_handler(socket.url.clone()));
-    let mut transport = discord_with(
-        &http.base,
-        MessageContent::Requested,
-        LivenessSettings::default(),
-    );
+    let mut transport = discord_with(&http.base, MessageContent::Requested);
     let identity = transport.connect().await.expect("Discord connects");
     let driver = Arc::new(RecordingDriver::default());
     let mut dispatcher = Dispatcher::new(&runner, &routes)
