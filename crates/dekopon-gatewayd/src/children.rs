@@ -176,7 +176,8 @@ impl Children {
             .reserve(&self.threads)
             .map_err(|_full| ChildRefusal::Busy)?;
         let (id, preview) = task.identity()?;
-        let running = Subagent::launch(id, model, preview, cutoff.into_std(), budget);
+        let durable = self.calls.histories.for_turn(parent.origin.route.memory);
+        let running = Subagent::launch(id, model, preview, cutoff.into_std(), budget, durable);
         tokio::select! {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
@@ -301,11 +302,12 @@ impl Children {
                             &owner,
                             &runtime.invoker,
                             &child,
-                            || jobs.attach(caller, &child, &may_ask),
+                            pickup::Launch { jobs: &jobs, caller, may_ask, model: model.model_key() },
                         )?;
                         let options = options
                             .with_effort(attempt.spawn.effort)
                             .with_prompt_cache_key(&attempt.spawn.cache_key);
+                        let save = |step: dekopon_agent::prompt::HelperStep<'_>| child.checkpoint(step);
                         let observe = |messages: &[_]| child.log.lock().update(messages);
                         let inputs = SessionInputs::new(&attempt.prompt, limits)
                             .observing_checkpoint(&observe)
@@ -317,11 +319,10 @@ impl Children {
                             .with_options(&options)
                             .with_script_notes(Some(&notes))
                             .with_checkpoint(&mut attempt.checkpoint)
+                            .with_step_writer(&save)
                             .with_receipt(attempt.receipt.take());
-                        let (outcome, _captured) =
-                            run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
-                        let ending = pickup::Ending::of(&outcome, &child);
-                        let pending = attempt.finish(child, ending);
+                        let outcome = run_prompt_session(model.as_ref(), &runtime, inputs, &[]).0;
+                        let pending = live.histories.finish(attempt, child, &outcome);
                         Ok::<_, ChildRefusal>(move || {
                             let history = live.histories.publish(pending);
                             if let Err(error) = &history {
@@ -491,6 +492,8 @@ pub(crate) mod tests {
         routes::{BoundRoute, RoutingTable},
         session::{ModelFactory, SessionCancellation, SessionError, SharedModel},
     };
+
+    mod restart;
 
     pub(crate) const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
     const WAIT: Duration = Duration::from_secs(10);
@@ -796,7 +799,9 @@ pub(crate) mod tests {
                                         dekopon_broker_protocol::ContinuityPolicy::Paranoid
                                     },
                                 )
-                            } else if hold {
+                            } else if hold
+                                || matches!(command.as_deref(), Some([dekopon_broker_protocol::Arg::Text(word)]) if word == "hold")
+                            {
                                 use dekopon_broker_protocol::Arg;
                                 if let Some([Arg::Text(word), Arg::Text(text)]) = command.as_deref()
                                     && word == "create"
@@ -1134,11 +1139,15 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn subagent_of(&self, parent: &Scope) -> Parent {
+            self.subagent_with_id(parent, HelperId(getrandom::u64().unwrap()))
+        }
+
+        fn subagent_with_id(&self, parent: &Scope, id: HelperId) -> Parent {
             let call = self.live.parent(parent).unwrap();
             let (caller, running) = attached(&self.children.jobs, call.origin.caller);
             let origin = Origin {
                 caller,
-                parent: Some(HelperId(getrandom::u64().unwrap())),
+                parent: Some(id),
                 notes: Arc::new(dekopon_concurrency::Mutex::new(
                     "test.notes",
                     Default::default(),
@@ -1463,8 +1472,11 @@ pub(crate) mod tests {
         call.content = Some("x".repeat(4 * 1024 * 1024));
         let model =
             crate::tests::ModelScript::results([Ok(call), Err(InferenceError::DeadlineExceeded)]);
-        Arc::get_mut(&mut fixture.children).unwrap().models =
-            Arc::new(ModelCache::new(Arc::new(model)));
+        let directory = crate::tests::temporary();
+        let store = crate::store::DurableStore::acquire(&restart::settings(directory.path()))
+            .unwrap()
+            .store;
+        fixture.install(Arc::clone(&store), &model);
         let result = fixture
             .writer(Duration::from_secs(60), task("review"))
             .await;
@@ -1478,7 +1490,9 @@ pub(crate) mod tests {
             ),
             "{result:?}"
         );
-        assert_eq!(fixture.live.histories.retained.load(Ordering::Relaxed), 0);
+        fixture.live.histories.assert_only_lost_metadata();
+        let restored = Histories::restore(store, std::time::SystemTime::now()).unwrap();
+        assert_eq!(restored.retained.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

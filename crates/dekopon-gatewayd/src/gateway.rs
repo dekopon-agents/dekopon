@@ -761,7 +761,12 @@ impl Gateway {
             .offers()
             .map_or_else(BTreeMap::new, |store| store.paired_jobs());
         paired.retain(|_, wake| !cut.delivered.contains(wake) && !cut.wakes.contains(wake));
-        let mut reports = self.runner.jobs.recover(routes, paired).await;
+        let histories = self
+            .calls
+            .as_ref()
+            .map(|calls| calls.histories.clone())
+            .unwrap_or_default();
+        let mut reports = self.runner.jobs.recover(histories, routes, paired).await;
         let mut matching = |anchor: &wake::Anchor| {
             let index = reports.iter().position(|notice| {
                 notice.owed == wake::Owed::Turn

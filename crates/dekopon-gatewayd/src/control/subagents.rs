@@ -496,6 +496,15 @@ struct Sending {
 }
 
 impl Sending {
+    fn delivery_failed(error: dekopon_concurrency::OffloadError) -> Unsent {
+        dekopon_core::warn_event!(event: "gateway_helper_delivery_failed", class: "worker", error: &error);
+        Unsent::Child(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "message delivery was interrupted. Check the helper's work before sending again"
+                .to_owned(),
+        )
+    }
+
     fn open(
         state: &Control,
         scope: Scope,
@@ -575,8 +584,13 @@ impl Sending {
             }
             (Target::Subagents(to), Some((Caller::Turn | Caller::Job(_), _)) | None) => to,
         };
-        let Reached { accepted, full } =
-            jobs.message(&self.scope, to, &message.text, message.steer, sent.as_ref())?;
+        let jobs = Arc::clone(jobs);
+        let scope = self.scope.clone();
+        let Reached { accepted, full } = dekopon_concurrency::offload(move || {
+            jobs.message(&scope, to, &message.text, message.steer, sent.as_ref())
+        })
+        .await
+        .map_err(Self::delivery_failed)??;
         let report = match to {
             To::One(id) => format!("subagent {id} accepted the message"),
             To::All(job) if full > 0 => format!(
@@ -627,9 +641,22 @@ impl Sending {
                     when: message.steer,
                     answers: AnswerBy::FinalAnswer,
                 };
-                histories
-                    .deliver(&spawn, &current, arrival, sent.as_ref())
-                    .map_err(Unsent::Undelivered)?;
+                let calls = Arc::clone(&state.calls);
+                let scope = self.scope.clone();
+                dekopon_concurrency::offload(move || {
+                    if !calls
+                        .parent(&scope)
+                        .is_some_and(|call| Arc::ptr_eq(&call, &parent))
+                    {
+                        return Err(Unsent::Unavailable(id));
+                    }
+                    calls
+                        .histories
+                        .deliver(&spawn, &current, arrival, sent.as_ref())
+                        .map_err(Unsent::Undelivered)
+                })
+                .await
+                .map_err(Self::delivery_failed)??;
                 return Ok(Taken {
                     receivers: 1,
                     report: format!("{id} accepted the message for its next step"),
@@ -649,7 +676,7 @@ impl Sending {
                 invocation: self.scope.invocation.clone(),
                 provider: "gateway-control".parse()?,
             };
-            let request = spawn_request(state, spawn.model.name(), spawn.body.to_string());
+            let request = spawn_request(state, &spawn.model, spawn.body.to_string());
             question
                 .passes(&SPAWN_CAPABILITY.parse()?, &[request])
                 .await
@@ -677,7 +704,7 @@ impl Sending {
             state,
             parent,
             &self.scope,
-            spawn.model.name(),
+            &spawn.model,
             task,
             self.asked_in,
         )

@@ -149,6 +149,7 @@ async fn two_turns_merge_native_reasoning_and_replay_the_exact_second_request() 
         MockResponse::sse(TOOL).split(1),
         MockResponse::sse(ANSWER),
     ]);
+    let cold = client(&server, Settings::default());
     let client = client(&server, Settings::default());
     let mut messages = vec![ModelMessage::system("rules"), ModelMessage::user("go")];
     let trace = crate::trace_capture::TraceCapture::default();
@@ -195,6 +196,26 @@ async fn two_turns_merge_native_reasoning_and_replay_the_exact_second_request() 
         );
     }
     messages.push(assistant_message(&turn));
+    let mut restored = crate::model::history::restored(&messages);
+    let mut original = messages.clone();
+    let mut bodies = Vec::new();
+    for (client, history) in [(&client, &mut original), (&cold, &mut restored)] {
+        history.push(ModelMessage::tool("call-1", "cut, may have taken effect"));
+        history.push(ModelMessage::user("check the write"));
+        bodies.push(
+            client
+                .prepare(GenerateRequest {
+                    messages: history,
+                    tools: &[tool()],
+                    options: &CompletionOptions::default().with_helper_history(history),
+                })
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(bodies[0], bodies[1]);
+    let restored_body: Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert!(restored_body["messages"][2]["reasoning_details"].is_array());
     messages.push(ModelMessage::tool("call-1", "ok"));
     let answer = generate(&client, &messages).await.unwrap();
     assert_eq!(answer.content.as_deref(), Some("done"));
@@ -237,7 +258,10 @@ async fn native_reasoning_requires_the_same_tools_and_text_across_content_shapes
     ] {
         let body = client
             .prepare(GenerateRequest {
-                messages: &[ModelMessage::user(text), assistant_message(&first)],
+                messages: &crate::model::history::restored(&[
+                    ModelMessage::user(text),
+                    assistant_message(&first),
+                ]),
                 tools: &[definition],
                 options: &CompletionOptions::default(),
             })

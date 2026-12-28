@@ -20,14 +20,18 @@ pub(crate) struct LiveCalls {
 
 impl Default for LiveCalls {
     fn default() -> Self {
-        Self {
-            histories: Histories::default(),
-            calls: Mutex::new("calls.live", HashMap::new()),
-        }
+        Self::new(Histories::default())
     }
 }
 
 impl LiveCalls {
+    pub(crate) fn new(histories: Histories) -> Self {
+        Self {
+            histories,
+            calls: Mutex::new("calls.live", HashMap::new()),
+        }
+    }
+
     pub(crate) fn parent(&self, scope: &Scope) -> Option<Arc<ParentCall>> {
         self.calls
             .lock()

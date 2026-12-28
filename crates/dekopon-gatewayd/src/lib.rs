@@ -269,22 +269,30 @@ async fn run_with_service(
     };
     // Before a chat is read, so what is read finds the marks past a cut turn's own messages, and
     // before the assets are attached, which deletes every file that no saved turn names.
-    let mut cut = {
+    let (mut cut, histories) = {
         let marks = drivers
             .iter()
             .filter_map(|(name, driver)| Some((name.clone(), Arc::clone(driver.catchup_marks()?))))
             .collect();
+        let store = durable.clone();
         let (running, journal) = (Arc::clone(&running), journal.clone());
         let (follow, serving) = (follow.clone(), generation.load());
         offload(move || {
-            session::Start {
+            let now = SystemTime::now();
+            let histories = match store {
+                Some(store) => children::Histories::restore(store, now)?,
+                None => children::Histories::default(),
+            };
+            let cut = session::Start {
+                histories: &histories,
                 folder: &running,
                 journal: journal.as_deref(),
                 follow: follow.as_ref(),
                 routes: &serving.routes,
-                now: SystemTime::now(),
+                now,
             }
-            .recover(&marks)
+            .recover(&marks)?;
+            Ok::<_, GatewaydError>((cut, histories))
         })
         .await
         .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))??
@@ -447,7 +455,7 @@ async fn run_with_service(
     };
     let mail_room = session::MailRoom::of(&runner);
     let runner_threads = runner.shell_threads.clone();
-    let live_calls = Arc::new(calls::LiveCalls::default());
+    let live_calls = Arc::new(calls::LiveCalls::new(histories));
     let children = Arc::new(children::Children::new(Arc::clone(&live_calls), &runner));
     fauxlack::socket::listen(config, &mut owned_tasks)
         .await

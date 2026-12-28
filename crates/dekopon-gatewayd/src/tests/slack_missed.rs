@@ -1363,11 +1363,11 @@ async fn old_marks_are_removed_without_changing_the_store_schema() {
             path,
             sync: crate::store::SyncMode::Normal,
         },
-        &crate::store::testing::STEPS[..7],
+        crate::store::testing::STEPS,
     )
-    .expect("the previous schema opens the catch-up store");
+    .expect("the same schema opens the catch-up store");
     assert!(prior.report.migration.is_none());
-    assert_eq!(prior.report.schema, crate::store::SchemaVersion::new(7));
+    assert_eq!(prior.report.schema, crate::store::SchemaVersion::CURRENT);
     prior.store.restore(SystemTime::now()).unwrap();
     drop(prior);
     world.post(&said(DIRECT, None, ASKER, "outside any mark"));

@@ -159,6 +159,10 @@ impl Mounted {
     }
 
     async fn with_policy(root: &Path, policy: &str) -> Self {
+        Self::configured(root, policy, |_| {}).await
+    }
+
+    async fn configured(root: &Path, policy: &str, configure: impl FnOnce(&mut Value)) -> Self {
         let root = root.canonicalize().unwrap();
         let tls = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let cert = write(&root, "cert.pem", tls.cert.pem().as_bytes());
@@ -171,7 +175,8 @@ impl Mounted {
         .unwrap();
         let authority = format!("localhost:{}", listener.local_addr().unwrap().port());
         let jwks = key_list(&root);
-        let config = broker_config(&root, &authority, &cert, &jwks);
+        let mut config = broker_config(&root, &authority, &cert, &jwks);
+        configure(&mut config);
         let (stop_broker, stopped) = tokio::sync::oneshot::channel();
         let (broker, broker_task) = start_chat_broker(&root, policy, config, stopped).await;
         Self {
@@ -1179,12 +1184,22 @@ impl AskingRoom {
             writer: Arc::new(Arc::clone(writer)),
             reviewer: Arc::new(Arc::clone(reviewer)),
         });
-        let runner = journaled_runner(broker.clone(), models, &root.join("journal"));
+        let runner = journaled_runner(broker, models, &root.join("journal"));
         let calls = Arc::new(LiveCalls::default());
+        Self::serve(mounted, runner, routes, calls, inbound)
+    }
+
+    fn serve(
+        mounted: Mounted,
+        runner: Arc<SessionRunner>,
+        routes: Arc<RoutingTable>,
+        calls: Arc<LiveCalls>,
+        inbound: InboundMessage,
+    ) -> Self {
         let children = Arc::new(Children::new(Arc::clone(&calls), &runner));
         let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
         Self {
-            broker,
+            broker: mounted.broker.clone(),
             runner,
             routes,
             serving: mounted.serve(&generation, &calls, children),
@@ -2457,6 +2472,160 @@ fn run_id(text: &str) -> &str {
         .filter_map(|line| line.split_once(' '))
         .find_map(|(id, _)| id.strip_prefix('s')?.parse::<u64>().ok().map(|_| id))
         .unwrap_or_else(|| panic!("no subagent ID in {text}"))
+}
+
+async fn private_room(root: &Path, writer: &Arc<Steps>, reviewer: &Arc<Steps>) -> AskingRoom {
+    use crate::follow::{FollowTable, STAY};
+    let policy = format!(
+        r#"{} @id("stay") permit(principal, action == Dekopon::Action::"{STAY}", resource);"#,
+        asking_policy()
+    );
+    let mounted = Mounted::configured(root, &policy, |config| {
+        config["providers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(private_provider(root, "follow-provider.wasm")));
+        config["capabilities"]["dekopon-provider-follow"] = json!({
+            "constraints": {"timeoutMs": 2000}, "capabilities": {(STAY): {}}
+        });
+    })
+    .await;
+    let models = Arc::new(Models {
+        writer: Arc::new(Arc::clone(writer)),
+        reviewer: Arc::new(Arc::clone(reviewer)),
+    });
+    let store = durable_store(root);
+    let mut runner = journaled_runner(mounted.broker.clone(), models, &root.join("journal"));
+    let session = Arc::get_mut(&mut runner).unwrap();
+    session.follow = Some(Arc::new(FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    )));
+    let running = root.join("running");
+    fs::create_dir(&running).unwrap();
+    session.running = crate::session::Folder::new(Some(running));
+    session.durable = Some(Arc::clone(&store));
+    let calls = Arc::new(LiveCalls::new(
+        crate::children::Histories::restore(store, SystemTime::now()).unwrap(),
+    ));
+    let routes = routes().await;
+    let mut inbound = owned_slack_message("Review the draft.", false);
+    inbound.transport = route(&routes, "writer").transport;
+    inbound.thread_continuation = None;
+    inbound.slack_room_text = Some(crate::transport::SlackRoomText::Authored(
+        inbound.text.clone(),
+    ));
+    AskingRoom::serve(mounted, runner, routes, calls, inbound)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forgetting_the_opening_post_in_a_private_room_removes_its_helper_across_restart() {
+    use dekopon_agent::memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME, Forgetting};
+    let directory = temporary();
+    let root = directory.path();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen review"))
+        .then(|_| script_call("follow stay"))
+        .then(|_| script_call("dekopon agent spawn --model local-qwen proofread"))
+        .then(|_| answer("Checked."))
+        .then(|_| tool_call("find", FIND_TOOL_NAME, json!({"terms":["draft"]})))
+        .then(|_| {
+            tool_call(
+                "forget",
+                FORGET_TOOL_NAME,
+                json!({"topic":"draft","recordIds":[1]}),
+            )
+        })
+        .then(|_| answer("Removed."));
+    reviewer
+        .then(|_| answer("Draft checked."))
+        .then(|_| answer("No typos."));
+    let room = private_room(root, &writer, &reviewer).await;
+    let mut bound = route(&room.routes, "writer");
+    bound.follow = true;
+    bound.memory = MemoryPolicy::Persistent(window());
+    bound.memory_knobs = Some(crate::config::MemoryKnobs {
+        forgetting: Forgetting::On,
+        ..knobs(window())
+    });
+    bound.limits.max_steps = 8;
+    bound.limits.max_capability_calls = 8;
+    room.turn(&bound, room.inbound.clone()).await;
+    assert_eq!(journal_files(&root.join("journal"), &bound).len(), 2);
+    assert_eq!(reviewer.asked(), 2);
+    assert!(room.calls.histories.retained.load(Ordering::Relaxed) > 0);
+    let mut forget = room.inbound.clone();
+    forget.message_id = MessageId::Native("1700000000.000003".into());
+    forget.text = "Forget that.".into();
+    forget.slack_room_text = Some(crate::transport::SlackRoomText::Authored(
+        forget.text.clone(),
+    ));
+    room.turn(&bound, forget).await;
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen"); 2])
+        .await;
+    assert!(
+        writer.last(6).contains("Removed 1 records"),
+        "{}",
+        writer.last(6)
+    );
+    let retained = room.calls.histories.retained.load(Ordering::Relaxed);
+    drop((room.runner, room.calls));
+    let restored =
+        crate::children::Histories::restore(durable_store(root), SystemTime::now()).unwrap();
+    assert_eq!(
+        (retained, restored.retained.load(Ordering::Relaxed)),
+        (0, 0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_turn_stopped_for_shutdown_names_the_helper_it_was_waiting_for() {
+    let directory = temporary();
+    let root = directory.path();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    writer.then(|_| script_call("dekopon agent spawn --model local-qwen review"));
+    reviewer.then(|_| script_call("sleep 60"));
+    let room = private_room(root, &writer, &reviewer).await;
+    let mut bound = route(&room.routes, "writer");
+    bound.memory = MemoryPolicy::Persistent(window());
+    bound.memory_knobs = Some(knobs(window()));
+    let mut inbound = room.inbound.clone();
+    inbound.slack_private_follow = true;
+    tokio::join!(room.turn(&bound, inbound), async {
+        yield_until("helper started", || reviewer.asked() == 1).await;
+        room.runner.running.leave_files();
+        assert!(room.runner.gate.stop_for_shutdown().is_empty());
+    });
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen")])
+        .await;
+    let store = room.runner.durable.as_ref().unwrap();
+    let id: String = store
+        .hold_for_test()
+        .query_row("SELECT id FROM helper_histories", [], |row| row.get(0))
+        .unwrap();
+    let now = SystemTime::now();
+    let restored = crate::children::Histories::restore(Arc::clone(store), now).unwrap();
+    crate::session::Start {
+        histories: &restored,
+        folder: &room.runner.running,
+        journal: room.runner.journal.as_deref(),
+        follow: room.runner.follow.as_ref(),
+        routes: &room.routes,
+        now,
+    }
+    .recover(&BTreeMap::new())
+    .unwrap();
+    let saved = only_saved_turn(&root.join("journal"), &bound);
+    let note = format!(
+        r#"{id} stopped when the gateway restarted. Continue with dekopon agent message {id} \"...\"."#
+    );
+    assert_eq!(saved.matches(&note).count(), 1, "{saved}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

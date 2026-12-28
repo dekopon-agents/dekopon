@@ -76,6 +76,7 @@ impl Serving {
         let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
         let gate = runner.gate.clone();
         let cut = crate::session::Start {
+            histories: &crate::children::Histories::default(),
             folder: &runner.running,
             journal: runner.journal.as_deref(),
             follow: runner.follow.as_ref(),
@@ -2202,7 +2203,7 @@ async fn waiting_for_one_recovered_job_withdraws_only_its_part_of_the_report() {
     let reports = room
         .runner
         .jobs
-        .recover(Arc::new(routes), BTreeMap::new())
+        .recover(Default::default(), Arc::new(routes), BTreeMap::new())
         .await;
     assert_eq!(reports.len(), 1);
     drop(reports);
