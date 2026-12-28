@@ -103,23 +103,59 @@ impl ChatMarks {
         }
     }
 
-    fn set_waiting(&mut self, root: &str, waiting: Option<Waiting>) {
+    fn waiting_mut(&mut self, root: &str) -> Option<&mut Waiting> {
         match self.kind {
-            Kind::Discord(_) => self.discord_waiting = waiting,
-            Kind::Slack(_) => match waiting {
-                Some(waiting) => {
-                    if let Some(current) = self.slack_waiting.get_mut(root) {
-                        current.before = waiting.before;
-                        current.newest = waiting.newest;
-                    } else {
-                        self.slack_waiting.insert(root.to_owned(), waiting);
+            Kind::Discord(_) => self.discord_waiting.as_mut(),
+            Kind::Slack(_) => self.slack_waiting.get_mut(root),
+        }
+    }
+
+    fn set_waiting(&mut self, root: &str, waiting: Option<Waiting>) {
+        match (self.waiting_mut(root), waiting) {
+            (Some(current), Some(next)) => {
+                current.before = next.before;
+                current.newest = next.newest;
+            }
+            (None, Some(mut next)) => match self.kind {
+                Kind::Discord(_) => {
+                    if let Some(mark) = self.threads.get(root) {
+                        next.dealt.insert(mark.clone());
                     }
+                    self.discord_waiting = Some(next);
                 }
-                None => {
+                Kind::Slack(_) => {
+                    self.slack_waiting.insert(root.to_owned(), next);
+                }
+            },
+            (_, None) => match self.kind {
+                Kind::Discord(_) => self.discord_waiting = None,
+                Kind::Slack(_) => {
                     self.slack_waiting.remove(root);
                 }
             },
         }
+    }
+
+    fn hold(&mut self, root: &str, ts: &str) {
+        if self.threads.contains_key(root) {
+            return;
+        }
+        let before = self.kind.just_before(ts);
+        let mark = match self.kind {
+            Kind::Discord(_) => {
+                self.discord_waiting = Some(Waiting {
+                    before: before.clone(),
+                    newest: ts.to_owned(),
+                    dealt: BTreeSet::new(),
+                });
+                before
+            }
+            Kind::Slack(_) => match self.for_unmarked_thread() {
+                Some(mark) if mark < before.as_str() => mark.to_owned(),
+                Some(_) | None => before,
+            },
+        };
+        self.threads.insert(root.to_owned(), mark);
     }
 
     pub(in crate::transport) fn newest(&self) -> Option<&str> {
@@ -180,14 +216,7 @@ fn expire(saved: &mut Saved, now: SystemTime) {
     let oldest = now.checked_sub(HORIZON).unwrap_or(SystemTime::UNIX_EPOCH);
     saved.retain(|_, chat| {
         let recent = |ts: &str| chat.kind.sent(ts).is_some_and(|sent| sent >= oldest);
-        if let Some(waiting) = &mut chat.discord_waiting {
-            if !recent(&waiting.newest) {
-                chat.discord_waiting = None;
-            } else if !recent(&waiting.before) {
-                waiting.before = discord_stamp(super::discord::snowflake_before(oldest));
-            }
-        }
-        chat.slack_waiting.retain(|root, waiting| {
+        let mut keep = |root: &str, waiting: &mut Waiting| {
             waiting.dealt.retain(|ts| recent(ts));
             if !recent(&waiting.newest) {
                 if let Some(last) = waiting.dealt.last()
@@ -199,15 +228,25 @@ fn expire(saved: &mut Saved, now: SystemTime) {
                 return false;
             }
             if !recent(&waiting.before) {
-                // Slack excludes the starting timestamp, including when a waiter lies exactly on the cutoff.
-                waiting.before = slack_timestamp(
-                    oldest
-                        .checked_sub(Duration::from_nanos(1))
-                        .unwrap_or(oldest),
-                );
+                waiting.before = match chat.kind {
+                    // Slack excludes the starting timestamp, including when a waiter lies exactly on the cutoff.
+                    Kind::Slack(_) => slack_timestamp(
+                        oldest
+                            .checked_sub(Duration::from_nanos(1))
+                            .unwrap_or(oldest),
+                    ),
+                    Kind::Discord(_) => discord_stamp(super::discord::snowflake_before(oldest)),
+                };
             }
             true
-        });
+        };
+        if let Some(waiting) = &mut chat.discord_waiting
+            && !keep("", waiting)
+        {
+            chat.discord_waiting = None;
+        }
+        chat.slack_waiting
+            .retain(|root, waiting| keep(root, waiting));
         chat.threads.retain(|root, ts| {
             if let Some(waiting) = chat
                 .slack_waiting
@@ -390,9 +429,7 @@ impl Marks {
                 .saved
                 .entry(post.channel.clone())
                 .or_insert_with(|| ChatMarks::new(Kind::Discord(conversation.clone())));
-            chat.threads
-                .entry(post.root.clone())
-                .or_insert_with(|| chat.kind.just_before(&post.ts));
+            chat.hold(&post.root, &post.ts);
             state.dirty = true;
         }
         state.cut.insert(post);
@@ -492,12 +529,18 @@ impl Marks {
 
     pub(super) fn discord_cut(&self, channel: &str, id: u64) -> bool {
         let state = self.state.lock();
-        !state.cut.is_empty()
-            && state.cut.contains(&Post {
-                channel: channel.to_owned(),
-                root: String::new(),
-                ts: discord_stamp(id),
-            })
+        let ts = discord_stamp(id);
+        state
+            .saved
+            .get(channel)
+            .and_then(|chat| chat.discord_waiting.as_ref())
+            .is_some_and(|waiting| waiting.dealt.contains(&ts))
+            || (!state.cut.is_empty()
+                && state.cut.contains(&Post {
+                    channel: channel.to_owned(),
+                    root: String::new(),
+                    ts,
+                }))
     }
 
     pub(crate) fn discord_line(
@@ -618,6 +661,12 @@ impl Line {
         {
             return;
         }
+        let room = state
+            .rooms
+            .entry((self.chat.channel.clone(), self.root.clone()))
+            .or_default();
+        room.pending.insert(self.ts.clone());
+        let waiting = room.waiting(&self.kind);
         let chat = self.saved_chat(&mut state);
         chat.kind = self.kind.clone();
         if self.ts == self.root
@@ -629,16 +678,11 @@ impl Line {
         {
             chat.top = Some(self.ts.clone());
         }
+        // Only a pre-existing settled mark is an exclusion, never the synthetic predecessor.
+        chat.set_waiting(&self.root, waiting);
         chat.threads
             .entry(self.root.clone())
             .or_insert_with(|| self.kind.just_before(&self.ts));
-        let room = state
-            .rooms
-            .entry((self.chat.channel.clone(), self.root.clone()))
-            .or_default();
-        room.pending.insert(self.ts.clone());
-        let waiting = room.waiting(&self.kind);
-        self.saved_chat(&mut state).set_waiting(&self.root, waiting);
         *status = Status::Waiting;
         self.marks.changed(&mut state);
     }
@@ -647,13 +691,7 @@ impl Line {
     pub(in crate::transport) fn held_for_look(&self) {
         let mut state = self.marks.state.lock();
         state.held.insert(self.chat.clone());
-        let before = self.kind.just_before(&self.ts);
-        let chat = self.saved_chat(&mut state);
-        let mark = match chat.for_unmarked_thread() {
-            Some(mark) if mark < before.as_str() => mark.to_owned(),
-            Some(_) | None => before,
-        };
-        chat.threads.entry(self.root.clone()).or_insert(mark);
+        self.saved_chat(&mut state).hold(&self.root, &self.ts);
         self.marks.changed(&mut state);
     }
 
@@ -735,7 +773,7 @@ impl Line {
         room.pending.remove(&self.ts);
         let dealt = saved
             .get_mut(&self.chat.channel)
-            .and_then(|chat| chat.slack_waiting.get_mut(&self.root))
+            .and_then(|chat| chat.waiting_mut(&self.root))
             .map_or(&mut room.dealt, |waiting| &mut waiting.dealt);
         dealt.insert(self.ts.clone());
         let through = match room.pending.first() {
@@ -744,7 +782,10 @@ impl Line {
         }
         .cloned();
         if let Some(through) = &through {
-            dealt.retain(|ts| ts > through);
+            dealt.retain(|ts| match self.kind {
+                Kind::Discord(_) => ts >= through,
+                Kind::Slack(_) => ts > through,
+            });
         }
         let waiting = room.waiting(&self.kind);
         if room.pending.is_empty() {
@@ -932,7 +973,34 @@ mod tests {
             let chat = &snapshot[older.chat()];
             assert!(chat.waiting);
             assert_eq!(chat.marks.newest().unwrap(), discord_stamp(expected));
+            assert!(!marks.discord_cut(&conversation.id, id));
         }
+    }
+
+    #[test]
+    fn discord_reconnect_preserves_a_settled_mark_above_a_late_waiter() {
+        let marks = Arc::new(Marks::new(Service::Discord, "fixture"));
+        let conversation = discord_dm();
+        let answered = marks.discord_line(&conversation, 102);
+        let older = marks.discord_line(&conversation, 101);
+        let opened = (answered.sent().unwrap(), tokio::time::Instant::now());
+        answered.arrive(true);
+        answered.taken();
+        older.arrive(true);
+        let look = || marks.snapshot_for_look("2", opened);
+        for _ in 0..2 {
+            assert_eq!(
+                look()[older.chat()].marks.newest().unwrap(),
+                discord_stamp(100)
+            );
+            assert!(marks.discord_cut(&conversation.id, 102));
+            marks.open_chat(older.chat(), opened.1);
+        }
+        older.taken();
+        assert_eq!(
+            look()[older.chat()].marks.newest(),
+            Some(answered.ts.as_str())
+        );
     }
 
     #[test]
@@ -979,6 +1047,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(through(), 8);
+        assert!(marks.discord_cut(&conversation.id, 10));
         let cut = marks.discord_line(&conversation, 11);
         marks.hold_cut(&conversation, cut.post());
         marks.open_chat(older.chat(), opened.1);
