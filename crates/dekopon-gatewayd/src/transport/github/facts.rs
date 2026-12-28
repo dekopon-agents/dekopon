@@ -68,6 +68,7 @@ fn pull_requests(root: &Value, repository: GithubId) -> Option<BoundedVec<Github
 }
 pub(super) fn report(root: &Value, event: &github::GithubEvent) -> Option<PullRequestReport> {
     let (numbers, news) = match (event.event, event.action.as_ref()?.as_str(), &event.target) {
+        (E::Issues, "closed", Target::Issue { .. }) => (vec![event.number?], News::IssueClosed),
         (E::PullRequest, "closed", Target::PullRequest { pull_request }) => (
             vec![event.number?],
             News::Closed {
@@ -78,9 +79,10 @@ pub(super) fn report(root: &Value, event: &github::GithubEvent) -> Option<PullRe
             let body = root.get("workflow_run")?;
             let commit = event.author_set.head_sha.clone()?;
             let numbers = body
-                .get("pull_requests")?
-                .as_array()?
-                .iter()
+                .get("pull_requests")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
                 .filter(|pr| {
                     id(pr, "/base/repo/id") == Some(event.repository.id)
                         && sha(pr, "/head/sha").as_ref() == Some(&commit)
@@ -106,7 +108,7 @@ pub(super) fn report(root: &Value, event: &github::GithubEvent) -> Option<PullRe
         }
         _ => return None,
     };
-    (!numbers.is_empty()).then(|| PullRequestReport {
+    Some(PullRequestReport {
         repository: event.repository.full_name.clone(),
         numbers,
         news,

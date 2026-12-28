@@ -240,7 +240,7 @@ async fn a_wake_that_cannot_go_on_under_another_agent_posts_once_at_the_start() 
         store.hear(&subscriptions::finished(1, 1), now).unwrap();
     };
     let news = format!(
-        "This pull request is no longer followed because this chat got another agent: say how it went\n\nacme/widget#17:\n- ci.yml #1 finished: failure on commit {} (run id 1)",
+        "This GitHub watch has ended because this chat got another agent: say how it went\n\n- https://github.com/acme/widget/pull/17: ci.yml #1 finished: failure on commit {} (run id 1)",
         "a".repeat(40)
     );
     let cases: [(Saved, &str); 8] = [

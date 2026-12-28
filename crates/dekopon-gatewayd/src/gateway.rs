@@ -1758,10 +1758,7 @@ impl Gateway {
     ) {
         let generation = self.active.load();
         let report = ticket.report.take();
-        let refused = match &message.message_id {
-            MessageId::Github(batch) if !transport::github::starts_a_turn(batch.lead()) => {
-                Some(transport::github::without_a_turn(batch.lead()))
-            }
+        let refused = ticket.refused().or_else(|| match &message.message_id {
             MessageId::Github(batch)
                 if message.addressed != Some(false)
                     && self.drivers.contains_key(&message.transport)
@@ -1786,7 +1783,7 @@ impl Gateway {
             | MessageId::Subagent { .. }
             | MessageId::Job { .. }
             | MessageId::Resumed(_) => Some("not-listed"),
-        };
+        });
         if let (Some(store), Some(report)) = (&self.runner.wakes, report)
             && store.follows(&report, SystemTime::now())
         {

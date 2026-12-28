@@ -194,6 +194,7 @@ async fn a_cut_watch_turn_stays_only_in_history_and_a_remembered_run_wakes_nobod
                     rows[0]["kind"],
                     json!({
                         "type":"subscription", "target":{"repository":"acme/widget","number":17},
+                        "lastHeardMs":rows[0]["kind"]["lastHeardMs"].as_u64().unwrap(),
                         "heard":[{"id":1, "attempt":1}]
                     })
                 );
@@ -304,7 +305,7 @@ async fn a_watch_honors_requested_wakes_only_after_the_model_reads_its_owner() {
     use crate::config::Steering;
 
     const REQUEST: &str = "Follow acme/widget#42 too and remind me daily to review.";
-    const ASKED: &str = "wake pr acme/widget#42 check --asked; wake every 1d review --asked";
+    const ASKED: &str = "wake on https://github.com/acme/widget/pull/42 check --asked; wake every 1d review --asked";
     for (steering, setting) in [
         (Steering::Boundary, "boundary"),
         (Steering::Abort, "abort"),
@@ -316,7 +317,7 @@ async fn a_watch_honors_requested_wakes_only_after_the_model_reads_its_owner() {
             Steering::Queue => vec![script_call(FILED), script_call(ASKED), answer("Checked.")],
         };
         turns.push(script_call(&format!(
-            "wake pr acme/widget#99 denied --asked; {ASKED}"
+            "wake on https://github.com/acme/widget/pull/99 denied --asked; {ASKED}"
         )));
         turns.push(answer("Set."));
         let model = InterruptibleModel::at_request(turns, 2);
@@ -396,7 +397,10 @@ async fn a_watch_honors_requested_wakes_only_after_the_model_reads_its_owner() {
             result.contains("Not authorized: gateway-actions.subscribe. policy-denied"),
             "{result}"
         );
-        assert!(result.contains("Following acme/widget#42"), "{result}");
+        assert!(
+            result.contains("Following https://github.com/acme/widget/pull/42"),
+            "{result}"
+        );
         assert!(result.contains("Repeating until cancelled."), "{result}");
         let mut authorizations = Vec::new();
         while let Ok(request) = observed.try_recv() {
@@ -529,6 +533,64 @@ async fn a_person_who_wrote_into_a_cut_watch_turn_can_continue_only_with_history
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closing_owes_only_the_note_and_failure_after_a_refused_answer_or_progress_post() {
+    refused_watch_posts(|room| {
+        watching(room);
+        close_watch(room);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closing_still_owes_its_failure_notice_after_the_last_live_url_is_removed() {
+    refused_watch_posts(|room| {
+        let summary = subscriptions::two_pulls(&room.store, anchor(), SystemTime::now());
+        close_watch(room);
+        room.store
+            .cancel_subscription(&anchor(), None, summary.id, Some(&summary.links[1]))
+            .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_the_last_live_url_after_refusal_keeps_the_other_pulls_notice() {
+    let models = ModelScript::new([answer("unique closing answer")]);
+    let mut room = open(temporary(), Arc::new(Arc::clone(&models)));
+    let summary = subscriptions::two_pulls(&room.store, anchor(), SystemTime::now());
+    close_watch(&room);
+    room.chat.refusals.store(usize::MAX, Ordering::SeqCst);
+    let serving = room.serve().await;
+    room.offered(5).await;
+    serving.stop().await;
+    assert_eq!(models.requests(), 1);
+    let saved = &wakes::stored_wakes(&room.store)[0];
+    let post = "Reminder: say how it went\n\nI couldn't deliver my answer.";
+    assert_eq!(saved["kind"]["target"], json!([summary.links[1]]));
+    assert_eq!(saved["kind"]["admitted"], json!([summary.links[0]]));
+    assert_eq!(saved["pending"]["owed"]["post"], post);
+    assert!(saved["kind"].get("news").is_none());
+    assert!(!saved.to_string().contains("It was merged"));
+    assert!(!saved.to_string().contains("unique closing answer"));
+    let models = ModelScript::new([answer("unexpected")]);
+    let room = open(room.into_directory(), Arc::new(Arc::clone(&models)));
+    room.store
+        .cancel_subscription(&anchor(), None, summary.id, Some(&summary.links[1]))
+        .unwrap();
+    let mut room = open(room.into_directory(), Arc::new(Arc::clone(&models)));
+    let listed = room
+        .store
+        .list_subscriptions(&anchor(), None, SystemTime::now());
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].links.is_empty());
+    assert_eq!(listed[0].queued, summary.links[..1]);
+    let serving = room.serve().await;
+    room.posted_once_and_settled(&[post]).await;
+    assert_eq!(models.requests(), 0);
+    assert!(wakes::stored_wakes(&room.store).is_empty());
+    serving.stop().await;
+}
+
+async fn refused_watch_posts(prepare: impl Fn(&Room)) {
     use dekopon_model::error::{InferenceError, ProviderFailure};
     for failed in [false, true] {
         let result = if failed {
@@ -538,13 +600,16 @@ async fn a_closing_owes_only_the_note_and_failure_after_a_refused_answer_or_prog
         };
         let models = ModelScript::results([result]);
         let mut room = open(temporary(), Arc::new(Arc::clone(&models)));
-        watching(&room);
-        close_watch(&room);
+        prepare(&room);
         room.chat.refusals.store(usize::MAX, Ordering::SeqCst);
         let serving = room.serve().await;
         room.offered(5).await;
         assert_eq!(models.requests(), 1);
         let row = &wakes::stored_wakes(&room.store)[0];
+        assert_eq!(
+            row["kind"]["target"],
+            json!({"repository":"acme/widget","number":17})
+        );
         let pending = &row["pending"];
         assert_eq!(pending["text"], "");
         assert_eq!(pending["notice"], "say how it went");
@@ -626,7 +691,7 @@ async fn an_old_partly_told_batch_replays_its_offer_or_post_before_the_next_run(
             assert!(first.contains(&run(told)));
             assert!(!first.contains(&run(next)));
             if told == 32 {
-                assert!(first.contains("1 earlier runs also finished"));
+                assert!(first.contains("1 earlier events omitted"));
                 assert!(!first.contains(&run(1)));
                 assert_eq!(first.matches(" finished:").count(), 31);
             }

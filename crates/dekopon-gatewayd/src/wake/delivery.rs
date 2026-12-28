@@ -9,7 +9,6 @@ use super::{Anchor, Fired, WakeStore};
 use crate::{
     collection::Dispositions,
     jobs::{FinishedJob, Withdrawal},
-    pr_subscription::Words,
     store::{CameDue, ConversationKey, JobRow, Owed, StoreFailed, WaitLine},
     transport::CancelRequest,
 };
@@ -27,29 +26,18 @@ pub(super) enum TurnState {
     Cancelled,
 }
 
-struct Place {
-    state: TurnState,
-    retold: Option<Words>,
-}
-
 #[derive(Clone)]
 pub(crate) struct WakeTurn(Arc<Turn>);
 
 struct Turn {
-    place: Mutex<Place>,
+    place: Mutex<TurnState>,
     admission: std::sync::OnceLock<Result<(), StoreFailed>>,
 }
 
 impl Default for WakeTurn {
     fn default() -> Self {
         Self(Arc::new(Turn {
-            place: Mutex::new(
-                "wake.turn",
-                Place {
-                    state: TurnState::Waiting,
-                    retold: None,
-                },
-            ),
+            place: Mutex::new("wake.turn", TurnState::Waiting),
             admission: Default::default(),
         }))
     }
@@ -85,35 +73,17 @@ impl WakeTurn {
     }
 
     pub(super) fn state(&self) -> TurnState {
-        self.0.place.lock().state
+        *self.0.place.lock()
     }
 
     // A start and a cancel can race; the first one stands and the other reads it.
     fn leave_the_line(&self, by: TurnState) -> TurnState {
         let mut place = self.0.place.lock();
-        match place.state {
-            TurnState::Waiting => place.state = by,
+        match *place {
+            TurnState::Waiting => *place = by,
             TurnState::Started | TurnState::Cancelled => {}
         }
-        place.state
-    }
-
-    pub(super) fn retell(&self, words: &Words) -> bool {
-        let mut place = self.0.place.lock();
-        match place.state {
-            TurnState::Waiting => {
-                place.retold = Some(words.clone());
-                true
-            }
-            TurnState::Started | TurnState::Cancelled => false,
-        }
-    }
-
-    // Taken with the start, so news either reaches this turn's text or stays for the next one.
-    pub(crate) fn start_retold(&self) -> Option<Words> {
-        self.starts()
-            .then(|| self.0.place.lock().retold.take())
-            .flatten()
+        *place
     }
 
     pub(super) fn cancel(&self) -> TurnState {

@@ -10,7 +10,7 @@ use crate::{
 use std::time::SystemTime;
 
 const REPEAT: &str = "wake every 1d 'Look at the open pull requests.'";
-const FOLLOW: &str = "wake pr acme/widget#42 'Report the checks.'";
+const FOLLOW: &str = "wake on https://github.com/acme/widget/pull/42 'Report the checks.'";
 
 async fn routes() -> Arc<RoutingTable> {
     let directory = temporary();
@@ -262,15 +262,18 @@ async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_c
         if index == 1 {
             let question = another.posts[0]["text"].as_str().unwrap();
             assert!(
-                question.contains("acme/widget#42")
-                    && question.contains("each time a workflow run finishes")
+                question.contains("https://github.com/acme/widget/pull/42")
+                    && question.contains("failure, timed_out, startup_failure")
                     && question.contains("Report the checks."),
                 "{question}"
             );
         } else {
             let result = tool_message(&another.model, 1);
             if index == 0 {
-                assert!(result.contains("Following acme/widget#42"), "{result}");
+                assert!(
+                    result.contains("Following https://github.com/acme/widget/pull/42"),
+                    "{result}"
+                );
             } else {
                 assert!(
                     result.contains(label) && result.contains("Go on without it"),
@@ -290,7 +293,7 @@ async fn each_repeat_answer_survives_restart_and_applies_to_follows_in_another_c
         let result = tool_message(&explicit.model, 1);
         assert!(
             result.contains("Repeating until cancelled.")
-                && result.contains("Following acme/widget#42"),
+                && result.contains("Following https://github.com/acme/widget/pull/42"),
             "{result}"
         );
         assert_eq!(

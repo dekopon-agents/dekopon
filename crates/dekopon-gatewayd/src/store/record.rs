@@ -266,7 +266,7 @@ pub(crate) struct WatchRow {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PendingDelivery {
     #[serde(skip)]
-    pub(crate) ended_subscription: Option<dekopon_core::github::PullRequestRef>,
+    pub(crate) ended_subscription: Option<Box<crate::pr_subscription::Batch>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cut: Option<Vec<JobId>>,
     pub(crate) text: String,

@@ -355,7 +355,7 @@ fn sixteen_link_watch() -> String {
             "#{id}: compare the logs with build <baseline-{id}>.\n"
         ));
     }
-    watch.push_str("\nYes also lets me set future repeating reminders and pull request watches for you across chats. Just this once allows only this one. The other choices skip this and stop suggestions for 30 days or forever.");
+    watch.push_str("\nYes also lets me set future repeating reminders and GitHub watches for you across chats. Just this once allows only this one. The other choices skip this and stop suggestions for 30 days or forever.");
     assert!(watch.chars().count() > 4_000);
     watch
 }

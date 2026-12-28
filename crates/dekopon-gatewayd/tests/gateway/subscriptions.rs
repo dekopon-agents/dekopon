@@ -19,6 +19,8 @@ const MERGED: &str = include_str!(
 pub(super) struct Settings {
     address: SocketAddr,
     rows: Option<Vec<Value>>,
+    receives: Option<Value>,
+    pub(super) follow: &'static str,
     pub(super) subscribe: &'static str,
     pub(super) deliver: &'static str,
     pub(super) policy: &'static str,
@@ -37,6 +39,8 @@ impl Settings {
         Self {
             address: listener.local_addr().unwrap(),
             rows: None,
+            receives: None,
+            follow: "true",
             subscribe: "true",
             deliver: "true",
             policy: "",
@@ -49,10 +53,13 @@ impl Settings {
             Some(rows) => configure_wakes(directory, rows, config),
             None => configure_store(directory, config),
         }
-        config["transports"].as_array_mut().unwrap().push(
-            json!({"name":"github","kind":"githubWebhook","bind":self.address,"secretEnv":"PATH"}),
-        );
-        config["routes"].as_array_mut().unwrap().push(json!({"transport":"github","agent":"triage","githubEvents":["workflow_run"],"conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget","acme.other"]},"memory":{"mode":"oneShot"}}));
+        let mut transport =
+            json!({"name":"github","kind":"githubWebhook","bind":self.address,"secretEnv":"PATH"});
+        if let Some(receives) = &self.receives {
+            transport["receives"] = receives.clone();
+        }
+        config["transports"].as_array_mut().unwrap().push(transport);
+        config["routes"].as_array_mut().unwrap().push(json!({"transport":"github","agent":"triage","githubEvents":["workflow_run"],"githubRunsWithoutPullRequest":"failed","conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget","acme.other"]},"memory":{"mode":"oneShot"}}));
     }
 }
 
@@ -209,10 +216,17 @@ fn text_of(fixture: &Fixture, request: usize) -> String {
 async fn a_finished_run_wakes(conclusion: &str, channel: &str, restarted: bool) {
     let audit = Audit::exclusive().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let filter = match conclusion {
+        "failure" => "",
+        "success" => "--where conclusion=success,failure",
+        _ => "--where conclusion=cancelled",
+    };
     let setting_up = vec![
         bash_tool_call(
             "follow",
-            "wake pr Acme/widget#780 'Say how the checks went.' --asked",
+            &format!(
+                "wake on https://github.com/Acme/widget/pull/780 {filter} 'Say how the checks went.' --asked"
+            ),
         ),
         final_answer("I will tell you."),
     ];
@@ -256,11 +270,21 @@ async fn a_finished_run_wakes(conclusion: &str, channel: &str, restarted: bool) 
         asked.thread().next_from("udekopon", WAIT).await.text,
         "I will tell you."
     );
+    let reply = fixture.tool_result("follow");
+    for expected in [
+        "Following https://github.com/acme/widget/pull/780",
+        conclusion,
+        "gh pr checks 780 -R acme/widget",
+        "wake when",
+        "Comments stay quiet",
+        "Subscription 1 ends in 14days",
+        "wake subscriptions cancel 1",
+    ] {
+        assert!(reply.contains(expected), "{reply}");
+    }
     assert_eq!(
-        fixture.tool_result("follow"),
-        "Following acme/widget#780 for 14days, or until it closes. `wake subscriptions cancel 1` stops it.\n\
-         You'll wake here when GitHub reports a finished run on its current commit. A run that had already finished doesn't wake you, so look once now: gh pr checks 780 -R acme/widget\n\
-         [exit code: 0]"
+        reply.contains("Passing runs stay quiet"),
+        conclusion != "success"
     );
     let mut woken = 2;
     if restarted {
@@ -526,13 +550,13 @@ async fn a_channels_follow_is_listed_and_cancelled_by_anyone_there_and_not_from_
     }
     let listed = fixture.tool_result("list");
     assert!(
-        listed.starts_with("subscription 1: acme/widget#780, expires in ")
-            && listed.contains("\nnote: say how it went"),
+        listed.starts_with("subscription 1: https://github.com/acme/widget/pull/780, expires in ")
+            && listed.contains("\nlast heard: never\nnote: say how it went"),
         "{listed}"
     );
     assert_eq!(
         fixture.tool_result("dm-list"),
-        "No pull requests followed.\n[exit code: 0]"
+        "No GitHub watches.\n[exit code: 0]"
     );
     assert!(fixture.tool_result("dm-cancel").contains("[exit code: 1]"));
     assert_eq!(
@@ -569,7 +593,10 @@ async fn a_turn_a_channels_follow_started_lists_and_cancels_only_that_channels_f
             bash_tool_call("list", "wake subscriptions"),
             bash_tool_call("cancel-elsewhere", "wake subscriptions cancel 2"),
             bash_tool_call("cancel-persons", "wake subscriptions cancel 3"),
-            bash_tool_call("follow", "wake pr acme/widget#783 'And this one.'"),
+            bash_tool_call(
+                "follow",
+                "wake on https://github.com/acme/widget/pull/783 'And this one.'",
+            ),
             bash_tool_call("cancel", "wake subscriptions cancel 1"),
             bash_tool_call("list-after", "wake subscriptions"),
             final_answer("Stopped following it."),
@@ -590,7 +617,7 @@ async fn a_turn_a_channels_follow_started_lists_and_cancels_only_that_channels_f
     );
     let listed = fixture.tool_result("list");
     assert!(
-        listed.starts_with("subscription 1: acme/widget#780, expires in "),
+        listed.starts_with("subscription 1: https://github.com/acme/widget/pull/780, expires in "),
         "{listed}"
     );
     assert_eq!(listed.matches("subscription ").count(), 1, "{listed}");
@@ -610,7 +637,7 @@ async fn a_turn_a_channels_follow_started_lists_and_cancels_only_that_channels_f
     );
     assert_eq!(
         fixture.tool_result("list-after"),
-        "No pull requests followed.\n[exit code: 0]"
+        "No GitHub watches.\n[exit code: 0]"
     );
     deliver(address, "workflow_run", finished(2, 780, "success"), "two").await;
     deliver(
@@ -678,15 +705,21 @@ unless { action == Dekopon::Action::"gateway-actions.subscribe" };"#;
         &chat,
         temporary(),
         vec![
-            bash_tool_call("other", "wake pr acme/other#780 'acme/widget#780'"),
+            bash_tool_call(
+                "other",
+                "wake on https://github.com/acme/other/pull/780 'acme/widget#780'",
+            ),
             bash_tool_call(
                 "other-link",
-                "wake pr https://github.com/Acme/OTHER/pull/780 review --asked",
+                "wake on https://github.com/Acme/OTHER/pull/780 review --asked",
             ),
-            bash_tool_call("short", "wake pr acme/widget#780 check --asked"),
+            bash_tool_call(
+                "short",
+                "wake on https://github.com/acme/widget/pull/780 check --asked",
+            ),
             bash_tool_call(
                 "link",
-                "wake pr https://github.com/Acme/WIDGET/pull/780 review --asked",
+                "wake on https://github.com/Acme/WIDGET/pull/780 review --asked",
             ),
             final_answer("Following one."),
         ],
@@ -707,18 +740,19 @@ unless { action == Dekopon::Action::"gateway-actions.subscribe" };"#;
     assert!(
         fixture.model_prompts.lock()[0]["tools"]
             .to_string()
-            .contains("wake pr owner/repo#42")
+            .contains("wake on https://github.com/owner/repo/pull/42")
     );
     for id in ["other", "other-link"] {
         assert_eq!(
             fixture.tool_result(id),
-            "Not authorized: gateway-actions.subscribe. policy-denied Report this in your reply.\n[exit code: 126]"
+            "https://github.com/acme/other/pull/780: Not authorized: gateway-actions.subscribe. policy-denied Report this in your reply. In a mapped channel both you and the channel need permission.\n[exit code: 126]"
         );
     }
     for id in ["short", "link"] {
         let accepted = fixture.tool_result(id);
         assert!(
-            accepted.contains("acme/widget#780") && accepted.ends_with("[exit code: 0]"),
+            accepted.contains("https://github.com/acme/widget/pull/780")
+                && accepted.ends_with("[exit code: 0]"),
             "{accepted}"
         );
     }
@@ -941,4 +975,516 @@ forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", res
         assert_eq!(root.thread().transcript().authors(), ["ualice"]);
         assert!(stored(directory.path()).is_empty());
     }
+}
+
+fn sent_events() -> Value {
+    json!({"Acme":["workflow_run","pull_request","issues","discussion"]})
+}
+
+fn closed_issue(repo: &str, number: u64) -> Value {
+    let mut body = merged();
+    let mut issue = body
+        .as_object_mut()
+        .unwrap()
+        .remove("pull_request")
+        .unwrap();
+    issue["number"] = json!(number);
+    issue["assignees"] = json!([]);
+    body["issue"] = issue;
+    body.as_object_mut().unwrap().remove("number");
+    set_repository(&mut body, repo);
+    body
+}
+
+fn passed(run: u64, attempt: u64) -> Value {
+    let mut body = finished(run, 781, "success");
+    body["workflow_run"]["pull_requests"] = json!([]);
+    body["workflow_run"]["event"] = json!("push");
+    body["workflow_run"]["run_attempt"] = json!(attempt);
+    body
+}
+
+async fn ask_watch(chat: &Fauxlack, reply: &str) -> Posted {
+    let root = chat
+        .server("acme")
+        .user("ualice")
+        .post("cteam", "<@udekopon> follow these links")
+        .await
+        .unwrap();
+    assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, reply);
+    root
+}
+
+const PR: &str = "https://github.com/acme/widget/pull/781";
+const ISSUE: &str = "https://github.com/acme/other/issues/42";
+const RUN: &str = "https://github.com/acme/widget/actions/runs/981/attempts/2";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sixteen_links_can_share_one_watch_and_one_delivery() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let settings = Settings::new(vec![]);
+    let address = settings.address;
+    let links: Vec<_> = (1..=16)
+        .map(|id| format!("https://github.com/acme/widget/pull/{id}"))
+        .collect();
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "watch",
+                &format!("wake on {} check --asked", links.join(" ")),
+            ),
+            final_answer("Watching."),
+            final_answer("One run."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let root = ask_watch(&chat, "Watching.").await;
+    let mut body = finished(981, 1, "failure");
+    let run = &mut body["workflow_run"];
+    let pr = run["pull_requests"][0].clone();
+    run["pull_requests"] = Value::Array(
+        (1..=16)
+            .map(|number| {
+                let mut item = pr.clone();
+                item["number"] = json!(number);
+                item
+            })
+            .collect(),
+    );
+    deliver(address, "workflow_run", body, "sixteen").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "One run."
+    );
+    let text = fixture.prompt(2).pop().unwrap().1;
+    assert!(text.contains(&links.join(", ")), "{text}");
+    assert_eq!(text.matches("finished:").count(), 1);
+    assert_eq!(stored(fixture.shutdown().await.path()).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_links_share_one_waiting_turn_and_end_individually() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.receives = Some(sent_events());
+    settings.follow = r#"context has event && (if context.event has number then context.event.number == 42 else context.event.repo == "widget")"#;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "watch",
+                &format!("wake on {PR}/files {ISSUE}#comment {RUN} check --asked"),
+            ),
+            bash_tool_call("overlap", &format!("wake on {PR} check")),
+            bash_tool_call(
+                "renew",
+                &format!("wake on {RUN} 'check again' {PR} {ISSUE} --asked"),
+            ),
+            final_answer("Watching."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let root = ask_watch(&chat, "Watching.").await;
+    let result = fixture.tool_result("watch");
+    for expected in [
+        PR,
+        ISSUE,
+        RUN,
+        "gh issue view 42 -R acme/other",
+        "gh run view 981 --attempt 2 -R acme/widget",
+    ] {
+        assert!(result.contains(expected), "{result}");
+    }
+    assert!(
+        fixture
+            .tool_result("overlap")
+            .contains("already belongs to subscription 1")
+    );
+    assert!(
+        fixture
+            .tool_result("renew")
+            .contains("Renewed with the new filter and note. Previous note: check")
+    );
+    let directory = fixture.shutdown().await;
+    assert_eq!(stored(directory.path()).len(), 1);
+    let mut settings = Settings::resumed();
+    settings.receives = Some(sent_events());
+    settings.deliver = r#"context has event && (if context.event has number then [781,42].contains(context.event.number) else context.event.repo == "widget")"#;
+    let address = settings.address;
+    let hold = ModelHold::new();
+    let fixture = boot_subscriptions(
+        &chat,
+        directory,
+        vec![
+            final_answer("First."),
+            bash_tool_call("remaining", "wake subscriptions"),
+            final_answer("Together."),
+            final_answer("Ended."),
+        ],
+        settings,
+        Timing {
+            model_hold: Some(hold.clone()),
+            ..Timing::default()
+        },
+    )
+    .await;
+    deliver(
+        address,
+        "workflow_run",
+        finished(1, 781, "timed_out"),
+        "first",
+    )
+    .await;
+    hold.wait_until_entered().await;
+    let mut elsewhere = passed(981, 2);
+    set_repository(&mut elsewhere, "other");
+    for (name, body) in [
+        ("passing", finished(2, 781, "success")),
+        ("wrong-pr", finished(3, 782, "failure")),
+        ("wrong-run", passed(982, 2)),
+        ("wrong-attempt", passed(981, 1)),
+        ("wrong-repo", elsewhere),
+    ] {
+        deliver(address, "workflow_run", body, name).await;
+    }
+    deliver(address, "issues", closed_issue("other", 43), "wrong-issue").await;
+    deliver(address, "issues", closed_issue("widget", 42), "wrong-owner").await;
+    deliver(
+        address,
+        "workflow_run",
+        finished(4, 781, "startup_failure"),
+        "failed",
+    )
+    .await;
+    deliver(address, "issues", closed_issue("other", 42), "closed").await;
+    deliver(address, "workflow_run", passed(981, 2), "done").await;
+    hold.release();
+    for reply in ["First.", "Together."] {
+        assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, reply);
+    }
+    let text = fixture.prompt(1).pop().unwrap().1;
+    for expected in [
+        "check again",
+        &format!("{PR}: ci.yml #4 finished: startup_failure"),
+        &format!("{ISSUE}: It was closed"),
+        &format!("{RUN}: ci.yml #981, attempt 2 finished: success"),
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert_eq!(text.matches("finished:").count(), 2, "{text}");
+    assert_eq!(text.matches("It was closed").count(), 1, "{text}");
+    let listing = fixture.tool_result("remaining");
+    assert!(
+        listing.contains(PR)
+            && !listing.contains(ISSUE)
+            && !listing.contains(RUN)
+            && listing.contains("last heard: 20")
+            && listing.contains("note: check again"),
+        "{listing}"
+    );
+    deliver(address, "pull_request", merged(), "end").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Ended."
+    );
+    let text = fixture.prompt(3).pop().unwrap().1;
+    assert!(
+        text.contains("It was merged") && text.contains("This watch has ended"),
+        "{text}"
+    );
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 4);
+    assert!(stored(fixture.shutdown().await.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_named_by_two_links_is_told_once_and_an_issue_alias_ends_on_merge() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.receives = Some(sent_events());
+    let address = settings.address;
+    let run = "https://github.com/acme/widget/actions/runs/981";
+    let alias = "https://github.com/acme/widget/issues/781";
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "watch",
+                &format!("wake on {PR} {run}/job/7 {alias} {ISSUE} check --asked"),
+            ),
+            bash_tool_call("remove", &format!("wake subscriptions cancel 1 {ISSUE}")),
+            final_answer("Watching."),
+            final_answer("Once."),
+            final_answer("Both closed."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let root = ask_watch(&chat, "Watching.").await;
+    assert!(
+        fixture
+            .prompt(2)
+            .pop()
+            .unwrap()
+            .1
+            .contains("Removed the link from subscription 1.")
+    );
+    deliver(address, "issues", closed_issue("other", 42), "removed").await;
+    deliver(
+        address,
+        "workflow_run",
+        finished(981, 781, "failure"),
+        "run",
+    )
+    .await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Once."
+    );
+    let text = fixture.prompt(3).pop().unwrap().1;
+    assert!(
+        text.contains(PR) && text.contains(run) && !text.contains(alias),
+        "{text}"
+    );
+    assert_eq!(text.matches("finished:").count(), 1);
+    deliver(address, "pull_request", merged(), "merge").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Both closed."
+    );
+    let text = fixture.prompt(4).pop().unwrap().1;
+    assert!(
+        text.contains(PR) && text.contains(alias) && !text.contains(run),
+        "{text}"
+    );
+    assert_eq!(text.matches("It was merged").count(), 1);
+    assert!(stored(fixture.shutdown().await.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unavailable_link_refuses_the_whole_watch_before_consent() {
+    let _audit = Audit::unread().await;
+    let discussion = "https://github.com/acme/widget/discussions/5";
+    for configured in [false, true] {
+        let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+        let mut settings = Settings::new(vec![]);
+        if configured {
+            settings.receives = Some(sent_events());
+            settings.follow = r#"context has event && !(context.event has number)"#;
+        }
+        let fixture = boot_subscriptions(
+            &chat,
+            temporary(),
+            vec![
+                bash_tool_call("three", &format!("wake on {PR} {RUN} {ISSUE} note")),
+                bash_tool_call("discussion", &format!("wake on {discussion} note")),
+                final_answer("Refused."),
+            ],
+            settings,
+            Timing::default(),
+        )
+        .await;
+        ask_watch(&chat, "Refused.").await;
+        let result = fixture.tool_result("three");
+        let reason = if configured {
+            "Not authorized: gateway-actions.follow"
+        } else {
+            "GitHub doesn't send issues for acme here"
+        };
+        assert!(
+            result.contains(ISSUE) && result.contains(reason),
+            "{result}"
+        );
+        let result = fixture.tool_result("discussion");
+        let reason = if configured {
+            "discussions can't be followed yet"
+        } else {
+            "GitHub doesn't send discussions for acme here"
+        };
+        assert!(
+            result.contains(discussion) && result.contains(reason),
+            "{result}"
+        );
+        assert!(stored(fixture.shutdown().await.path()).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_speaker_permit_cannot_set_a_watch_as_a_denied_channel() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.subscribe = r#"principal == Dekopon::Principal::"alice""#;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call("channel", &format!("wake on {PR} note --asked")),
+            final_answer("Refused."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    ask_watch(&chat, "Refused.").await;
+    let result = fixture.tool_result("channel");
+    assert!(
+        result.contains(PR)
+            && result.contains("both you and the channel need permission")
+            && result.contains("gateway-actions.subscribe"),
+        "{result}"
+    );
+    assert!(stored(fixture.shutdown().await.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscribe_alone_can_renew_a_legacy_watch_but_cannot_follow_issues_or_runs() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let root = anchored(&chat).await;
+    let mut settings = Settings::new(vec![subscription(root.id(), 781)]);
+    settings.receives = Some(sent_events());
+    settings.follow = "false";
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call("issue", &format!("wake on {ISSUE} check --asked")),
+            bash_tool_call("run", &format!("wake on {RUN} check --asked")),
+            bash_tool_call("renew", &format!("wake on {PR} 'just failures' --asked")),
+            final_answer("Renewed."),
+            final_answer("Failed."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    chat.server("acme")
+        .user("ualice")
+        .reply(&root, "<@udekopon> change the watch")
+        .await
+        .unwrap();
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Renewed."
+    );
+    for id in ["issue", "run"] {
+        let result = fixture.tool_result(id);
+        assert!(
+            result.contains("gateway-actions.follow") && result.contains("[exit code: 126]"),
+            "{result}"
+        );
+    }
+    let renewal = fixture.tool_result("renew");
+    assert!(
+        renewal.contains("Previous note: say how it went")
+            && renewal.contains("Passing runs stay quiet"),
+        "{renewal}"
+    );
+    deliver(
+        address,
+        "workflow_run",
+        finished(90, 781, "success"),
+        "pass",
+    )
+    .await;
+    deliver(
+        address,
+        "workflow_run",
+        finished(91, 781, "failure"),
+        "fail",
+    )
+    .await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Failed."
+    );
+    let text = fixture.prompt(4).pop().unwrap().1;
+    assert!(
+        text.contains("just failures")
+            && text.contains("#91 finished")
+            && !text.contains("#90 finished"),
+        "{text}"
+    );
+    assert_eq!(stored(fixture.shutdown().await.path()).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delivery_rechecks_every_match_in_a_saved_batch() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.receives = Some(sent_events());
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "watch",
+                &format!("wake on {PR} {ISSUE} {RUN} check --asked"),
+            ),
+            final_answer("Watching."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let root = ask_watch(&chat, "Watching.").await;
+    fixture.stop_broker.send(()).unwrap();
+    fixture.broker.await.unwrap().unwrap();
+    deliver(address, "issues", closed_issue("other", 42), "private").await;
+    let mut both = finished(981, 781, "failure");
+    both["workflow_run"]["run_attempt"] = json!(2);
+    deliver(address, "workflow_run", both, "allowed").await;
+    assert!(audit.wait_for_gateway_event("gateway_session_failed").await);
+    fixture.stop_gateway.send(()).unwrap();
+    fixture.gateway.await.unwrap().unwrap();
+    let rows = stored(fixture.directory.path());
+    assert_eq!(rows[0]["kind"]["news"].as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["kind"]["target"], json!([PR]));
+    let mut settings = Settings::resumed();
+    settings.deliver =
+        r#"context has event && context.event.repo == "widget" && !(context.event has number)"#;
+    let fixture = boot_subscriptions(
+        &chat,
+        fixture.directory,
+        vec![
+            bash_tool_call("cancel", &format!("wake subscriptions cancel 1 {PR}")),
+            final_answer("Allowed."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Allowed."
+    );
+    let text = fixture.prompt(0).pop().unwrap().1;
+    assert!(
+        text.contains(RUN)
+            && !text.contains(PR)
+            && !text.contains(ISSUE)
+            && !text.contains("It was closed"),
+        "{text}"
+    );
+    assert!(
+        fixture
+            .tool_result("cancel")
+            .contains("Subscription 1 won't come again, but its turn has already started")
+    );
+    assert!(stored(fixture.shutdown().await.path()).is_empty());
 }
