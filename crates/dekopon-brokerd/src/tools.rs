@@ -224,14 +224,18 @@ fn check_sets(
         }
         check_list(&format!("toolSets.{name}.agents"), &set.agents, problems);
         check_list(&format!("toolSets.{name}.actions"), &set.actions, problems);
-        if let Some(groups) = groups {
-            for action in &set.actions {
-                if !groups.contains_key(action) && !capabilities.contains(action.as_str()) {
-                    problems.push(ToolProblem::UnknownAction {
-                        set: name.clone(),
-                        action: action.clone(),
-                    });
+        for action in &set.actions {
+            let valid = match groups {
+                Some(groups) => {
+                    groups.contains_key(action) || capabilities.contains(action.as_str())
                 }
+                None => PolicyWorld::possible_provider_action(action),
+            };
+            if !valid {
+                problems.push(ToolProblem::UnknownAction {
+                    set: name.clone(),
+                    action: action.clone(),
+                });
             }
         }
         if let Some(login) = &set.login

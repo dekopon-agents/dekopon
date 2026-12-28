@@ -1131,6 +1131,46 @@ fn broker_diff_reports_local_tool_references_together_without_managed_artifacts(
 }
 
 #[test]
+fn broker_diff_checks_action_names_offline_and_defers_provider_membership() {
+    use serde_json::{Value, json};
+
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let previous = managed_broker_diff_config(&temporary.path().join("previous"), false);
+    let proposed = managed_broker_diff_config(&temporary.path().join("proposed"), false);
+    let mut document: Value = serde_json::from_str(&read_file(&proposed)).unwrap();
+    document["toolSets"] = json!({
+        "read": {"agents": [AGENT], "actions": ["other.fetch", "other:*", "other:read-only"]}
+    });
+    write_broker_fixture(&proposed, &document.to_string());
+    let valid = broker_diff(&proposed, &previous, &["--output", "json"]);
+    assert_eq!(valid.status.code(), Some(0), "{valid:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&valid.stdout).unwrap(),
+        json!({
+            "restart_required": [],
+            "swap": ["toolSets"],
+            "managed_set_validation_skipped": ["previous", "proposed"]
+        })
+    );
+
+    let invalid = ["http-probe:read", "bad..id:*", "agent.prompt", "secret.use"];
+    document["toolSets"]["read"]["actions"] = json!(invalid);
+    write_broker_fixture(&proposed, &document.to_string());
+    let output = broker_diff(&proposed, &previous, &["--output", "json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    for action in invalid {
+        assert!(
+            diagnostic.contains(&format!(
+                "toolSets.read.actions names unknown provider action {action:?}"
+            )),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
 fn broker_diff_reports_skipped_validation_for_absent_managed_artifacts() {
     use serde_json::{Value, json};
 
