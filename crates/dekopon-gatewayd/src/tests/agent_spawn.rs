@@ -2772,6 +2772,85 @@ async fn pickup_checks_calls_after_the_whole_script() {
     assert!(!output.contains("goes on from here"), "{output}");
 }
 
+#[tokio::test]
+async fn pickup_checks_calls_after_the_whole_tool_batch_in_results_and_history() {
+    for journal in [true, false] {
+        let directory = temporary();
+        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+        let mut room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+        if !journal {
+            Arc::get_mut(&mut room.runner).unwrap().journal = None;
+        }
+        let mut bound = route(&room.routes, "writer");
+        bound.memory = MemoryPolicy::Persistent(window());
+        bound.memory_knobs = Some(knobs(window()));
+        bound.limits.max_capability_calls = 2;
+        writer
+            .then(move |_| {
+                let mut batch = script_call(&if journal {
+                    format!("{SPAWN} & wait 1")
+                } else {
+                    SPAWN.to_owned()
+                });
+                batch
+                    .tool_calls
+                    .extend(tool_call("second", "bash", json!({"command": SPAWN})).tool_calls);
+                batch
+            })
+            .then(|_| answer("Done."))
+            .then(|_| answer("Both."));
+        reviewer.then(|_| answer("")).then(|_| answer("Checked."));
+        room.turn(&bound, room.inbound.clone()).await;
+        let mut later = room.inbound.clone();
+        later.text = "Who checked?".into();
+        later.message_id = MessageId::Native("follow-up".into());
+        room.turn(&bound, later).await;
+        room.runner.thread_owner.drain().await;
+        room.serving
+            .finish(&[("POST", "/v1/subagents/local-qwen"); 2])
+            .await;
+
+        let prompt = writer.prompt(1);
+        let results: Vec<_> = prompt
+            .iter()
+            .filter(|(role, _)| role == "tool")
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert!(!results[0].contains("Checked."));
+        assert!(results[1].starts_with("Checked.\n[exit code: 0]\n"));
+        let history = writer.prompt(2);
+        let mut lines = Vec::new();
+        for (result, ending) in results.iter().zip(["failed:", "completed"]) {
+            let id = run_id(result);
+            let line = result.lines().last().unwrap();
+            assert!(line.starts_with(&format!("[{id} {ending}")), "{result}");
+            assert!(
+                line.ends_with("cannot continue: your capability calls ran out]"),
+                "{result}"
+            );
+            assert_eq!(result.matches(" · local-qwen ").count(), 1);
+            lines.push(line);
+        }
+        let replayed: Vec<_> = history
+            .iter()
+            .filter(|(role, _)| role == "tool")
+            .map(|(_, text)| text.as_str())
+            .collect();
+        if journal {
+            assert_eq!(replayed, results);
+        } else {
+            assert!(replayed.is_empty());
+            let remembered: Vec<_> = history
+                .iter()
+                .flat_map(|(_, text)| text.lines())
+                .filter(|line| line.contains(" · local-qwen "))
+                .collect();
+            assert_eq!(remembered, lines);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_script_timeout_allows_pickup_in_the_next_script_of_the_same_turn() {
     let directory = temporary();

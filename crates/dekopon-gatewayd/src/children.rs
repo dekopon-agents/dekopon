@@ -1556,6 +1556,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(answer, "two files read");
+        fixture.drain().await;
         let refused = fixture
             .children
             .run(Arc::clone(&parent), "local-qwen", task("check again"))

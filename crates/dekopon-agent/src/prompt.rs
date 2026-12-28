@@ -621,9 +621,13 @@ impl ScriptNotes {
         }
     }
 
-    fn finish_script(&mut self, limit: Option<dekopon_process::SubagentLimit>) -> String {
+    fn finish_script(
+        &mut self,
+        runs: &[dekopon_process::SubagentSummary],
+        limit: Option<dekopon_process::SubagentLimit>,
+    ) -> String {
         let mut suffix = String::new();
-        for run in std::mem::take(&mut self.runs).snapshot() {
+        for run in runs {
             let line = format!("\n{}", run.for_parent(Some(self.turn), limit));
             if self.history.len() + line.len() <= self.history_limit {
                 self.history.push_str(&line);
@@ -631,6 +635,70 @@ impl ScriptNotes {
             suffix.push_str(&line);
         }
         suffix
+    }
+}
+
+impl PromptLimits {
+    fn subagent_limit(
+        self,
+        cancellation: Option<&dyn CancellationProbe>,
+        calls: u32,
+    ) -> Option<dekopon_process::SubagentLimit> {
+        if cancellation.is_some_and(|probe| match probe.cancel_source() {
+            Some(CancelSource::Budget {
+                limit: crate::BudgetLimit::WallClock,
+            }) => true,
+            Some(CancelSource::User { .. } | CancelSource::Operator | CancelSource::Restart)
+            | None => probe.out_of_time().is_some(),
+        }) {
+            Some(dekopon_process::SubagentLimit::Time)
+        } else if calls >= self.max_capability_calls {
+            Some(dekopon_process::SubagentLimit::Calls)
+        } else {
+            None
+        }
+    }
+}
+
+const UNCERTAIN_CALL: &str =
+    "\n[gateway: a command was cut before its result and may have taken effect]";
+
+struct ScriptReport {
+    message: usize,
+    exchange: crate::memory::ExchangeIndex,
+    runs: Vec<dekopon_process::SubagentSummary>,
+    output_bytes: usize,
+    preview: Option<(String, dekopon_core::spool::Receipt)>,
+    exit: RecordedOutcome,
+    uncertain: bool,
+}
+
+impl ScriptReport {
+    fn finish(
+        self,
+        notes: &dekopon_concurrency::Mutex<ScriptNotes>,
+        limit: Option<dekopon_process::SubagentLimit>,
+        messages: &mut [ModelMessage],
+        record: &mut RecordBuilder,
+    ) {
+        if let Some(ModelMessage::ToolResults { content, .. }) = messages.get_mut(self.message) {
+            let mut suffix = notes.lock().finish_script(&self.runs, limit);
+            if self.uncertain {
+                suffix.push_str(UNCERTAIN_CALL);
+            }
+            if content.get(self.output_bytes..) == Some(&suffix) {
+                return;
+            }
+            content.truncate(self.output_bytes);
+            content.push_str(&suffix);
+            match self.preview {
+                Some((mut preview, receipt)) => {
+                    preview.push_str(&suffix);
+                    record.revise_result(self.exchange, &preview, self.exit, Some(receipt));
+                }
+                None => record.revise_result(self.exchange, content, self.exit, None),
+            }
+        }
     }
 }
 
@@ -1791,7 +1859,9 @@ where
                 )
             }));
         };
-        for (position, call) in turn.tool_calls.iter().enumerate() {
+        let mut reports = Vec::new();
+        let mut calls = turn.tool_calls.iter().enumerate();
+        let dispatched: Result<(), PromptError> = calls.try_for_each(|(position, call)| {
             check_cancelled(cancellation).inspect_err(|_| undispatched(messages, position))?;
             let name = call.function.name.as_str();
             let arguments = call.function.arguments.as_str();
@@ -1838,7 +1908,7 @@ where
                         rejections.accept(record);
                         record.exchange(call, &format!("chat-asset:{id} was shown when it was fetched and is not replayed; call fetch_chat_asset to see it again."), RecordedOutcome::Exit(0));
                         media.push(*message);
-                        continue;
+                        return Ok(());
                     }
                     Ok(AssetResult::Text(outcome)) => Ok(outcome),
                     Err(error) => Err(error.into()),
@@ -1856,7 +1926,7 @@ where
                         let rejection =
                             ToolRejection::new(error, BAD_SCRIPT_ARGUMENTS_FEEDBACK.to_owned());
                         rejections.answer(messages, record, &[call], rejection)?;
-                        continue;
+                        return Ok(());
                     }
                 };
                 rejections.accept(record);
@@ -1924,31 +1994,25 @@ where
                 script_calls = script_calls.saturating_add(1);
                 let mut outcome = outcome;
                 let exit = RecordedOutcome::Exit(outcome.exit_code.get());
+                let mut pending = None;
                 let mut suffix = String::new();
                 if let Some(notes) = notes {
-                    let limit = if cancellation.is_some_and(|probe| match probe.cancel_source() {
-                        Some(CancelSource::Budget {
-                            limit: crate::BudgetLimit::WallClock,
-                        }) => true,
-                        Some(
-                            CancelSource::User { .. }
-                            | CancelSource::Operator
-                            | CancelSource::Restart,
-                        )
-                        | None => probe.out_of_time().is_some(),
-                    }) {
-                        Some(dekopon_process::SubagentLimit::Time)
-                    } else if runtime.capability_calls_used() >= limits.max_capability_calls {
-                        Some(dekopon_process::SubagentLimit::Calls)
+                    let limit = limits.subagent_limit(cancellation, runtime.capability_calls_used());
+                    let mut notes = notes.lock();
+                    let runs = std::mem::take(&mut notes.runs).snapshot();
+                    if turn.tool_calls.len() > 1 && !runs.is_empty() {
+                        // The restart log needs this script now, but later tools can spend the last call.
+                        suffix = notes.for_job().finish_script(&runs, limit);
+                        pending = Some(runs);
                     } else {
-                        None
-                    };
-                    suffix = notes.lock().finish_script(limit);
-                    if runtime.take_uncertain_call() {
-                        suffix.push_str("\n[gateway: a command was cut before its result and may have taken effect]");
+                        suffix = notes.finish_script(&runs, limit);
                     }
                 }
-                let text = if let Some(whole) = outcome.whole.take() {
+                let uncertain = notes.is_some() && runtime.take_uncertain_call();
+                if uncertain {
+                    suffix.push_str(UNCERTAIN_CALL);
+                }
+                let preview = if let Some(whole) = outcome.whole.take() {
                     let kept = if whole.copy().is_none() {
                         Kept::Nowhere
                     } else if stopped.is_err() {
@@ -1960,25 +2024,36 @@ where
                     };
                     let (preview, receipt) = whole.settle(kept);
                     outcome.output = format!("{preview}\n{receipt}");
-                    record.exchange_with_receipt(
-                        call,
-                        &format!("{preview}{suffix}"),
-                        exit,
-                        Some(receipt),
-                    );
-                    format!("{}{suffix}", format_script_outcome(&outcome))
+                    Some((preview, receipt))
                 } else {
-                    let mut text = format_script_outcome(&outcome);
-                    text.push_str(&suffix);
-                    record.exchange(call, &text, exit);
-                    text
+                    None
                 };
+                let mut text = format_script_outcome(&outcome);
+                let output_bytes = text.len();
+                text.push_str(&suffix);
+                let exchange = match &preview {
+                    Some((preview, receipt)) => record.exchange_with_receipt(
+                        call, &format!("{preview}{suffix}"), exit, Some(receipt.clone()),
+                    ),
+                    None => record.exchange_with_receipt(call, &text, exit, None),
+                };
+                if let Some(runs) = pending {
+                    reports.push(ScriptReport {
+                        message: messages.len(),
+                        exchange,
+                        runs,
+                        output_bytes,
+                        preview,
+                        exit,
+                        uncertain,
+                    });
+                }
                 if stopped.is_err() {
                     record.script_interrupted();
                 }
                 messages.push(ModelMessage::tool(call.id.clone(), text));
                 stopped.inspect_err(|_| undispatched(messages, position + 1))?;
-                continue;
+                return Ok(());
             } else {
                 use crate::memory_tools::Dispatched;
                 match memory_tools.map_or(Ok(Dispatched::NotMemory), |memory| {
@@ -1993,7 +2068,7 @@ where
                             "[gateway: read the original record for the quoted post]",
                             RecordedOutcome::Exit(0),
                         );
-                        continue;
+                        return Ok(());
                     }
                     Ok(Dispatched::Removed) => {
                         removals = removals.saturating_add(1);
@@ -2015,7 +2090,17 @@ where
                 }
                 Err(rejection) => rejections.answer(messages, record, &[call], rejection)?,
             }
+            Ok(())
+        });
+        if let Some(notes) = notes
+            && !reports.is_empty()
+        {
+            let limit = limits.subagent_limit(cancellation, runtime.capability_calls_used());
+            for report in reports {
+                report.finish(notes, limit, messages, record);
+            }
         }
+        dispatched?;
         messages.extend(media);
         let questions = runtime.questions();
         let asked = questions.and_then(Questions::text);
