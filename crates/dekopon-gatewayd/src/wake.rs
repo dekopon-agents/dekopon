@@ -390,7 +390,7 @@ impl Anchor {
             asked_in,
         );
         if let MessageId::Subagent { receipt, .. } = &mut message.message_id {
-            *receipt = sent.map(|sent| ReadReceipt::offered(sent, message.receive_span.clone()));
+            *receipt = sent.map(|sent| ReadReceipt::offered(sent, &message.receive_span));
         }
         self.in_its_chat(message, shown)
     }

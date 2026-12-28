@@ -698,7 +698,7 @@ impl Sending {
         {
             return Err(Unsent::Unavailable(id));
         }
-        let receipt = sent.map(|sent| ReadReceipt::offered(sent, self.span.clone()));
+        let receipt = sent.map(|sent| ReadReceipt::offered(sent, &self.span));
         let task = Assignment::Continue(Arc::clone(&spawn), message.text, receipt.clone());
         let report = run_child(
             state,

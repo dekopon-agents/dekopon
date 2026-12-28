@@ -205,7 +205,7 @@ impl Subagent {
         if waiting.len() >= MAILBOX_CAPACITY {
             return Err(Refused::Full);
         }
-        let receipt = sent.map(|sent| ReadReceipt::accepted(sent.clone(), self.span.clone()));
+        let receipt = sent.map(|sent| ReadReceipt::accepted(sent.clone(), &self.span));
         waiting.push(text.clone().with_receipt(receipt));
         self.note.lock().unread = waiting.len();
         if matches!(lands, Lands::Interrupt(_)) && *interrupts < MAX_INTERRUPTS {
@@ -727,7 +727,8 @@ mod tests {
         };
         running.child.stop();
         let received = tracing::info_span!("transport.receive");
-        let receipt = ReadReceipt::accepted(scene.sent.clone(), received);
+        let receipt = ReadReceipt::accepted(scene.sent.clone(), &received);
+        drop(received);
         let limits = PromptLimits {
             max_steps: 8,
             max_capability_calls: 8,
@@ -806,8 +807,17 @@ mod tests {
                 .with_cancellation(scene.child.as_ref());
             let outcome = run_prompt_session(&scene, &scene, inputs, &[]).0.unwrap();
             assert_eq!(outcome.answer, "done");
+            let pending = running.child.unread();
+            drop((scene, running));
+            if let Comes::DuringTheLastReply = comes {
+                assert_eq!(pending.len(), 1);
+                provider.force_flush().unwrap();
+                let sealed = Messages::of(exported.0.lock().clone());
+                assert_eq!(sealed.named("gateway.subagent").len(), 1);
+                assert!(sealed.reads(sealed.sends()[0]).is_empty());
+            }
             stopped.child.stop();
-            drop((scene, running, stopped));
+            drop((pending, stopped));
             provider.force_flush().unwrap();
 
             let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));
