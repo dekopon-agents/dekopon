@@ -73,8 +73,8 @@ pub use provider_manager::{
 };
 pub use secrets::{
     HARD_MAX_SECRET_BYTES, HARD_MAX_SECRET_MAP_BYTES, HARD_MAX_SECRETS,
-    HARD_MAX_SOURCE_RESPONSE_BYTES, SECRET_MAP_API_VERSION, SecretMapError, SecretSlot,
-    SecretSlotError, SourceError,
+    HARD_MAX_SOURCE_RESPONSE_BYTES, LoginNotice, SECRET_MAP_API_VERSION, SecretMapError,
+    SecretSlot, SecretSlotError, SourceError,
 };
 pub use server::{BrokerServer, MappedPeer, ServerError, ServerLimits, ShutdownDeadline};
 pub use socket::{SocketError, SocketGuard, current_uid};

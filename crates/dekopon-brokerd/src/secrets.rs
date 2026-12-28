@@ -65,6 +65,7 @@ pub(crate) mod oauth2;
 mod slot;
 
 pub(crate) use login_expiry::LoginExpiries;
+pub use login_expiry::LoginNotice;
 pub use slot::{SecretSlot, SecretSlotError};
 
 pub const SECRET_MAP_API_VERSION: &str = "dekopon.dev/secret-map/v1alpha1";

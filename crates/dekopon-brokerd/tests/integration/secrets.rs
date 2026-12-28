@@ -20,6 +20,7 @@ use dekopon_broker_protocol::{
 };
 use dekopon_capability::{InvocationOutcome, InvocationResult};
 use dekopon_core::{AttestedSubject, SecretUseProposal};
+use dekopon_model_auth::claude::setup_token;
 use dekopon_test_support::{LoopbackServer, provider_fixture};
 use rustix::{
     fs::{Mode, OFlags},
@@ -1502,6 +1503,91 @@ fn encoded(key: &str) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .append_pair("key", key)
         .finish()
+}
+
+#[tokio::test]
+async fn secret_set_and_link_date_pasted_claude_logins_without_echoing_them() {
+    use time::OffsetDateTime;
+
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    let path = fixture.path("typed");
+    let shared = "drn:secret:api/shared";
+    fixture.file(TYPED, host, Some("made-up-fixture-old-key"));
+    fixture.bind(shared, host, json!({"kind": "secureFile", "path": path}));
+    fixture.entries[1]["projection"] = json!({"format": "utf8"});
+    let config = fixture.finish(host);
+    let earliest = OffsetDateTime::now_utc().unix_timestamp();
+    let check = |key: &str, output: &str| {
+        assert!(!output.contains(FIXTURE));
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes, key.as_bytes());
+        let file = fs::File::open(&path).unwrap();
+        let end = setup_token::expires_at(&file, &bytes).unwrap().unwrap();
+        let issued = (end - time::Duration::days(365)).unix_timestamp();
+        assert!((earliest..=OffsetDateTime::now_utc().unix_timestamp()).contains(&issued));
+        assert!(output.contains(&format!(
+            "a Claude login lasts a year, so this one ends about {} if it was made today",
+            end.date()
+        )));
+    };
+    let key = |name| format!("{}{FIXTURE}-{name}", setup_token::TOKEN_PREFIX);
+    let piped = key("pipe");
+    let (saved, text) = set_from_pipe(&config, TYPED, &format!(" {piped}\r\n"));
+    assert!(saved);
+    check(&piped, &text);
+
+    let typed = key("terminal");
+    let mut terminal = Terminal::open();
+    let mut child = terminal.set(&config, shared);
+    terminal.look_until("(hidden): ");
+    terminal.send(format!("{typed}\n").as_bytes());
+    assert!(terminal.look_until_exit(&mut child));
+    check(&typed, &terminal.screen);
+
+    let pasted = key("page");
+    let link = Link::open(&config, shared, &[]);
+    let (status, page) = link.paste(&pasted).await.unwrap();
+    assert_eq!(status, 200);
+    check(&pasted, &page);
+    let (code, printed, _) = link.end().await;
+    assert_eq!(code, Some(0));
+    check(&pasted, &printed);
+
+    let other = "sk-ant-api03-made-up-fixture";
+    let (saved, text) = set_from_pipe(&config, TYPED, other);
+    assert!(saved);
+    assert_eq!(
+        text,
+        format!("saved {TYPED} and {shared}, sent to {host}\n")
+    );
+    assert_eq!(fs::read(path).unwrap(), other.as_bytes());
+}
+
+#[tokio::test]
+async fn a_yaml_login_is_saved_without_promising_a_warning() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.file(TYPED, host, None);
+    fixture.entries[0]["projection"] = json!({"format": "yaml"});
+    let config = fixture.finish(host);
+    let link = Link::open(&config, TYPED, &[]);
+    let key = format!("{}{FIXTURE}", setup_token::TOKEN_PREFIX);
+    let (status, page) = link.paste(&key).await.unwrap();
+    assert_eq!(status, 200);
+    let (code, printed, _) = link.end().await;
+    assert_eq!(code, Some(0));
+    for text in [page, printed] {
+        assert!(text.contains("no expiry warning will come"));
+        assert!(!text.contains(FIXTURE));
+    }
+    let path = fixture.path("typed");
+    assert_eq!(fs::read(&path).unwrap(), key.as_bytes());
+    let file = fs::File::open(path).unwrap();
+    assert!(matches!(
+        setup_token::expires_at(&file, key.as_bytes()),
+        Err(setup_token::ExpiryError::Unavailable(_))
+    ));
 }
 
 #[tokio::test]

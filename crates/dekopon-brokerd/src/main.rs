@@ -606,14 +606,14 @@ async fn set_secret(
     let slot = dekopon_brokerd::SecretSlot::open(config, drn).await?;
     let login = format!("{}, sent to {}", slot.logins(), slot.recipients());
     let prompt = format!("{} for {login} (hidden): ", slot.wanted());
-    dekopon_concurrency::offload(move || {
+    let (placed, notice) = dekopon_concurrency::offload(move || {
         let key = secret_prompt::read_key(&prompt).map_err(AppError::KeyRead)?;
-        warn_unless_synced(&slot.store(&key)?);
-        Ok::<_, AppError>(())
+        slot.store(&key).map_err(AppError::Secret)
     })
     .await
     .map_err(AppError::SecretWorker)??;
-    println!("saved {login}");
+    warn_unless_synced(&placed);
+    println!("saved {login}{notice}");
     Ok(())
 }
 
@@ -639,8 +639,8 @@ async fn link_secret(
 ) -> Result<(), AppError> {
     let slot = dekopon_brokerd::SecretSlot::open(config, drn).await?;
     let login = format!("{}, sent to {}", slot.logins(), slot.recipients());
-    secret_page::serve(slot, listen, url, expires).await?;
-    println!("saved {login}");
+    let notice = secret_page::serve(slot, listen, url, expires).await?;
+    println!("saved {login}{notice}");
     Ok(())
 }
 

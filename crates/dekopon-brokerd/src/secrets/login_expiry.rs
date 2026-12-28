@@ -1,6 +1,9 @@
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, fmt, io::Write as _, path::Path, sync::Arc};
 
 use dekopon_concurrency::offload;
+use dekopon_core::private_file::{
+    Placed, PrivateFileError, place_private_file, place_private_file_with,
+};
 use dekopon_core::{FileHygieneError, FileTier, SecretDrn, read_trusted_file_with_handle};
 use dekopon_model_auth::claude::setup_token;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -42,7 +45,57 @@ enum Unknown {
     Date(#[from] time::error::Format),
 }
 
+#[derive(Clone, Copy)]
+pub enum LoginNotice {
+    None,
+    Estimated(time::Date),
+    Unsupported,
+    Unavailable(rustix::io::Errno),
+}
+
+impl fmt::Display for LoginNotice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => Ok(()),
+            Self::Estimated(date) => write!(
+                f,
+                "; a Claude login lasts a year, so this one ends about {date} if it was made today"
+            ),
+            Self::Unsupported => f.write_str(
+                "; only plain text supports Claude login dates, so no expiry warning will come",
+            ),
+            Self::Unavailable(error) => write!(
+                f,
+                "; could not save the Claude login date ({error}), so no expiry warning will come"
+            ),
+        }
+    }
+}
+
 impl Projection {
+    pub(super) fn save_key(
+        &self,
+        path: &Path,
+        key: &[u8],
+    ) -> Result<(Placed, LoginNotice), PrivateFileError> {
+        if !key.starts_with(setup_token::TOKEN_PREFIX.as_bytes()) {
+            return Ok((place_private_file(path, key)?, LoginNotice::None));
+        }
+        if !self.preserves_login() {
+            return Ok((place_private_file(path, key)?, LoginNotice::Unsupported));
+        }
+        let mut notice = LoginNotice::None;
+        let placed = place_private_file_with(path, |file| {
+            file.write_all(key)?;
+            notice = match setup_token::stamp(file, key, OffsetDateTime::now_utc()) {
+                Ok(date) => LoginNotice::Estimated(date),
+                Err(error) => LoginNotice::Unavailable(error),
+            };
+            Ok(())
+        })?;
+        Ok((placed, notice))
+    }
+
     const fn preserves_login(&self) -> bool {
         match self.format {
             DocumentFormat::Raw | DocumentFormat::Utf8 => {

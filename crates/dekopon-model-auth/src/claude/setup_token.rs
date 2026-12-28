@@ -45,8 +45,7 @@ pub fn store(
     let bytes = token.expose().as_bytes();
     replace_private_file_with(path, |file| {
         file.write_all(bytes)?;
-        let stamp = metadata(issued.unix_timestamp().to_be_bytes(), bytes);
-        if let Err(error) = fsetxattr(file, ATTRIBUTE, &stamp, XattrFlags::empty()) {
+        if let Err(error) = stamp(file, bytes, issued) {
             dekopon_core::warn_event!(
                 event: "claude_login_expiry_unknown",
                 class: "metadata",
@@ -55,6 +54,12 @@ pub fn store(
         }
         Ok(())
     })
+}
+
+pub fn stamp(file: &File, bytes: &[u8], issued: OffsetDateTime) -> rustix::io::Result<time::Date> {
+    let stamp = metadata(issued.unix_timestamp().to_be_bytes(), bytes);
+    fsetxattr(file, ATTRIBUTE, &stamp, XattrFlags::empty())?;
+    Ok(issued.saturating_add(LIFETIME).date())
 }
 
 pub fn expires_at(file: &File, bytes: &[u8]) -> Result<Option<OffsetDateTime>, ExpiryError> {

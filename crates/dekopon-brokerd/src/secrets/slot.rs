@@ -1,11 +1,11 @@
 use dekopon_core::{
     SecretBytes, error_chain,
-    private_file::{Placed, PrivateFileError, place_private_file},
+    private_file::{Placed, PrivateFileError},
 };
 
 use super::{
-    DocumentFormat, Finding, HARD_MAX_SOURCE_RESPONSE_BYTES, MaterialError, Path, PathBuf,
-    SecretDrn, SecretEntry, SecretMapError, SecretMapFile, SecretSinkKind, SecretSource,
+    DocumentFormat, Finding, HARD_MAX_SOURCE_RESPONSE_BYTES, LoginNotice, MaterialError, Path,
+    PathBuf, SecretDrn, SecretEntry, SecretMapError, SecretMapFile, SecretSinkKind, SecretSource,
     SourceError, decode_map, load_references, material_findings, offload, validate_absolute,
 };
 use crate::config::{ConfigError, LoadMode, ResolvedConfig, load_in};
@@ -136,7 +136,7 @@ impl SecretSlot {
         recipients.join(", ")
     }
 
-    pub fn store(&self, key: &SecretBytes) -> Result<Placed, SecretSlotError> {
+    pub fn store(&self, key: &SecretBytes) -> Result<(Placed, LoginNotice), SecretSlotError> {
         let key = key.expose();
         let mut reasons = Vec::new();
         for entry in self.entries() {
@@ -160,7 +160,10 @@ impl SecretSlot {
                 reason: reasons.join("; "),
             });
         }
-        Ok(place_private_file(&self.path, key.trim_ascii())?)
+        self.entry
+            .projection
+            .save_key(&self.path, key.trim_ascii())
+            .map_err(SecretSlotError::Save)
     }
 }
 
