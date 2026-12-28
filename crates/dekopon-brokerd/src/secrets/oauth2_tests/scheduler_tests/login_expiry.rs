@@ -168,6 +168,46 @@ async fn late_start_reports_each_login_and_renewal_gets_a_new_warning() {
 }
 
 #[tokio::test]
+async fn unknown_expiry_reports_each_change_of_cause_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("one");
+    replace_private_file(&path, TOKEN.as_bytes()).unwrap();
+    let catalog = logins(dir.path(), &["one"], &Projection::default());
+    let capture = drive_ticks(
+        (0..7).map(|i| EXPIRY - 6 * HOUR + i * HOUR),
+        |_| catalog.clone(),
+        |i| match i {
+            1 => fs::remove_file(&path).unwrap(),
+            3 => replace_private_file(&path, TOKEN.as_bytes()).unwrap(),
+            4 => mint(&path, "fresh", EXPIRY),
+            _ => {}
+        },
+    )
+    .await;
+    let unknown =
+        capture.events_where("dekopon_brokerd", &[("event", "credential_expiry_unknown")]);
+    assert_eq!(unknown.len(), 3);
+    for event in &unknown {
+        assert_eq!(event.field("credential"), Some(drn("one").as_str()));
+    }
+    let metadata = unknown[0].field("cause").unwrap();
+    assert!(metadata.starts_with("mint metadata unavailable ("));
+    assert_eq!(
+        unknown[1].field("cause"),
+        Some("secureFile unavailable (missing)")
+    );
+    assert_eq!(unknown[2].field("cause"), Some(metadata));
+    let dated = capture.events_where("dekopon_brokerd", &[("event", "credential_expiry")]);
+    for events in [dated, warnings(&capture)] {
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].field("credential"), Some(drn("one").as_str()));
+        assert_eq!(events[0].field("remaining_seconds"), Some("3600"));
+    }
+    assert!(!capture.text().contains("private-login-sentinel"));
+    assert!(!capture.text().contains(dir.path().to_str().unwrap()));
+}
+
+#[tokio::test]
 async fn replacements_and_removal_cannot_inherit_the_previous_deadline() {
     for projection in plain_projections() {
         check_replacements(&projection).await;
