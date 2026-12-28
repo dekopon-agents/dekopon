@@ -11,7 +11,7 @@ use crate::window::{Counts, Window, ceiling};
 use dekopon_concurrency::{Mutex, MutexGuard};
 use dekopon_core::spool::{CopyStatus, Receipt};
 use dekopon_core::tool_output::{Form, Keep, Strategy, Text, Unit};
-use dekopon_process::{JobArtifacts, JobId, LimitExceeded, Limits, TreeContext};
+use dekopon_process::{CallBudget, JobArtifacts, JobId, LimitExceeded, Limits, TreeContext};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -37,7 +37,7 @@ impl Budget {
             limits,
             TreeContext::new(
                 limits,
-                dekopon_process::CallBudget::new(limits.max_capability_calls),
+                CallBudget::new(limits.max_capability_calls),
                 crate::test_threads(),
             ),
         )
@@ -141,12 +141,18 @@ impl Budget {
         self.tree.remaining()
     }
 
+    fn local_calls(&self) -> Option<&CallBudget> {
+        self.gateway.is_none().then_some(self.tree.calls())
+    }
+
     pub fn charge_capability_call(&mut self) -> Result<(), LimitExceeded> {
-        self.tree.calls().charge()
+        self.local_calls().map_or(Ok(()), CallBudget::charge)
     }
 
     pub fn refund_capability_call(&mut self) {
-        self.tree.calls().refund();
+        if let Some(calls) = self.local_calls() {
+            calls.refund();
+        }
     }
 
     #[must_use]
