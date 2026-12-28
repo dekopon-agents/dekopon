@@ -4137,6 +4137,40 @@ mod unit_tests {
     }
 
     #[tokio::test]
+    async fn a_discord_final_edit_is_unconfirmed_only_when_the_429_body_times_out() {
+        use crate::transport::PostFate;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let driver = driver(&format!("http://{}", listener.local_addr().unwrap()));
+        let message = progress_message();
+        let reply = OutboundReply::text("the answer");
+        let edit = async |body: &[u8]| {
+            let finalize = driver.finalize_in_place(&message, &reply, LinkPreviews::Default);
+            tokio::pin!(finalize);
+            let (mut socket, _) = tokio::select! {
+                request = request(&listener, "100/messages/555") => request,
+                result = &mut finalize => panic!("expected an edit request, got {result:?}"),
+            };
+            socket
+                .write_all(b"HTTP/1.1 429 Busy\r\nContent-Length: 1\r\n\r\n")
+                .await
+                .unwrap();
+            socket.write_all(body).await.unwrap();
+            finalize.await.unwrap_err()
+        };
+
+        let stalled = edit(b"").await;
+        assert_eq!(stalled.fate(), PostFate::Unconfirmed, "{stalled:?}");
+        assert!(matches!(&stalled, TransportError::Request(source)
+            if source.downcast_ref::<reqwest::Error>()
+                .is_some_and(|error| error.is_timeout() && error.is_decode())));
+
+        let malformed = edit(b"{").await;
+        assert_eq!(malformed.fate(), PostFate::Refused, "{malformed:?}");
+        assert!(matches!(&malformed, TransportError::Service { code } if code == "http-429"));
+    }
+
+    #[tokio::test]
     async fn an_answer_finalizes_in_place_or_says_why_it_cannot() {
         let (endpoint, server) = loopback(vec![(200, "{}".to_owned())]);
         let driver = driver(&endpoint);

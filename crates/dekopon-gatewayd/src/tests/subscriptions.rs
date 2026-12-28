@@ -934,12 +934,30 @@ async fn asks_to_follow(
 
 #[tokio::test]
 async fn only_a_personal_watch_owner_can_join_and_only_for_an_explicit_request() {
+    use crate::settings::{Patch, RepeatChoice};
     use dekopon_agent::wake::WatchConsent::{Requested, Suggested};
     let space = subscription_wake();
     let mut personal = wakes::slack_message("follow");
     personal.message_id = space.message_id.clone();
-    for message in [&space, &personal] {
+    let owner = "alice".parse().unwrap();
+    for (message, choice) in [
+        (&space, None),
+        (&personal, None),
+        (&personal, Some(RepeatChoice::Never)),
+        (&personal, Some(RepeatChoice::NotFor30Days)),
+    ] {
         let directory = temporary();
+        if let Some(choice) = choice {
+            wakes::wake_store(directory.path())
+                .durable_for_test()
+                .unwrap()
+                .patch_settings(
+                    &owner,
+                    &journal_route().agent,
+                    Patch::repeating_wakes(choice),
+                )
+                .unwrap();
+        }
         let wakes = session_wakes(
             directory.path(),
             message,
@@ -947,19 +965,27 @@ async fn only_a_personal_watch_owner_can_join_and_only_for_an_explicit_request()
             json!(["acme.widget"]),
         )
         .await
-        .with_speaker(message, Some(&"alice".parse().unwrap()));
+        .with_speaker(message, Some(&owner));
         let follow = |consent| {
             wakes.subscribe(dekopon_agent::wake::SubscriptionRequest {
                 consent,
                 ..request(subscription_target("acme/widget", 42), "review".into())
             })
         };
+        assert_eq!(follow(Requested).unwrap_err(), WakeRefusal::NoButtons);
         wakes.person_wrote(&Subject::slack_user(TEAM, "U2").unwrap());
         assert_eq!(follow(Requested).unwrap_err(), WakeRefusal::NoButtons);
         wakes.person_wrote(message.subject.name());
         assert_eq!(follow(Suggested).unwrap_err(), WakeRefusal::NoButtons);
         if crate::wake::space_wake(message) {
             assert_eq!(follow(Requested).unwrap_err(), WakeRefusal::NoButtons);
+        } else if choice.is_some() {
+            assert!(matches!(
+                follow(Requested),
+                Err(WakeRefusal::Offer(question))
+                    if matches!(question.kind, dekopon_shell::QuestionKind::ConfirmRepeat(_))
+            ));
+            assert!(wakes.list_subscriptions().unwrap().is_empty());
         } else {
             assert!(matches!(follow(Requested), Ok(Subscribed::New(_))));
         }

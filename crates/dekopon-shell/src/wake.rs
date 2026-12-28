@@ -975,7 +975,7 @@ pub(crate) fn wake(
             let questions = context.invoker.questions().ok_or_else(|| {
                 match recurrence {
                     Recurrence::Requested => CommandFailure::usage(
-                        "wake: This person's saved choice requires a button press to confirm this request. This chat has no buttons. Continue without setting it.",
+                        "wake: This person's saved choice requires a button press to confirm this request. This turn cannot show confirmation buttons. Continue without setting it.",
                     ),
                     Recurrence::Other | Recurrence::Suggested => {
                         CommandFailure::usage(format!("wake: {}", WakeRefusal::NoButtons))
