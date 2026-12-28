@@ -43,14 +43,12 @@ sends the password. Give each credential the narrowest upstream scope.
 
 ### VM test logins
 
-For roles the site defines, put `drn:secret:shop/login/*` on a `signedJwt` VM login and in
-the agent’s `pick` list. Omit `claims`. Optionally set `menu: /.well-known/logins` in the
-source so help points to the site’s roles. An agent can then request
-`drn:secret:shop/login/supplier@https://a.site.example`. Exact entries win and keep their
-fixed claims.
+Put `drn:secret:shop/login/*` on a `signedJwt` VM login and in the agent’s `pick` list.
+Omit `claims`. Optionally set `menu: /.well-known/logins` in the source to advertise roles in help.
+An agent can request `drn:secret:shop/login/supplier@https://a.site.example`. Exact entries
+win and keep their fixed claims.
 
-For a family login, the site verifies the signature, checks these claims together and decides
-whether the role exists. There is no `org` or `email`.
+Sites verify the signature and claims together and define roles. Families omit `org` and `email`.
 
 | Claim | Binding |
 |---|---|
@@ -61,8 +59,8 @@ whether the role exists. There is no `org` or `email`.
 | `act.sub` | `drn:agent:NAME` |
 | `role` | Entire suffix, e.g. `supplier` or `staff/admin` |
 
-Every secret belongs to each slash prefix. These rules cover future roles too, except
-the staff branch. Injected text can choose any permitted role.
+Every secret belongs to each slash prefix. Equality stays exact. These rules cover
+future roles except the entire staff branch.
 
 ```cedar
 @id("shop")
@@ -74,12 +72,15 @@ forbid(principal, action == Dekopon::Action::"secret.use",
        resource in Dekopon::Secret::"drn:secret:shop/login/staff");
 ```
 
-The broker and host exclude tokens from proposals, refusals, logs, traces, provider memory
-and boot replies. Guest programs can expose them in later output, job results or artifacts.
+Tokens last at most five minutes. The broker and host exclude them from proposals, refusals,
+logs, traces, provider memory and boot replies. Guests can print them. Later output, job
+results and artifacts reach the model without a search for logins.
 
 ## Prompt injection
 
-Injected text can spend the turn’s full grants. Separate private reads from public writes
+Dekopon neither detects injection nor makes models trustworthy. The broker checks each
+proposal against the person’s and agent’s grants. Text cannot change constraint sets.
+Injected text can use any permitted role. Separate private reads from public writes
 by agent or fence writes with a request `forbid`. In mapped channels scripts can use any
 current participant’s handle, so one participant can steer another’s grants. Unattended
 watch probes can only read.

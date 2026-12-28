@@ -1874,6 +1874,61 @@ fn role_entries(entries: &mut Value) {
 }
 
 #[test]
+fn a_tool_set_can_grant_one_concrete_role_without_granting_its_descendants() {
+    use crate::tools::{Check, ToolProblem, check};
+    use dekopon_core::{SecretDrn, SecretSinkKind};
+    use dekopon_policy::{Handling, PolicyContext, PolicyRequest, PolicyTarget, SecretSelection};
+
+    let world = PolicyWorld::new(
+        ["caller".parse().unwrap()],
+        [("vm.exec".parse().unwrap(), "vm".parse().unwrap())],
+    )
+    .unwrap()
+    .with_secrets([SecretDrn::parse_entry(ROLES.into()).unwrap()]);
+    let principals = serde_json::from_value(json!({"caller":{"use":["buy"]}})).unwrap();
+    let permits = |world: &PolicyWorld, login: &str, mode| {
+        let sets = serde_json::from_value(json!({
+            "buy":{"agents":["agent"],"actions":["vm.exec"],"login":login}
+        }))
+        .unwrap();
+        check(&principals, &sets, &Default::default(), world, mode)
+    };
+    for login in ["drn:secret:shop/login", "drn:secret:shop/loginx/buyer"] {
+        let bound = world.clone().with_secrets([login.parse().unwrap()]);
+        for mode in [Check::Local, Check::GeneratePermits] {
+            assert!(matches!(permits(&world, login, mode),
+                Err(crate::ConfigError::Tools { problems })
+                if matches!(problems.as_slice(), [ToolProblem::UnknownLogin { login: bad, .. }] if bad.as_str() == login)
+            ));
+        }
+        permits(&bound, login, Check::GeneratePermits).unwrap();
+    }
+    let buyer = "drn:secret:shop/login/buyer";
+    permits(&world, buyer, Check::Local).unwrap();
+    let generated = permits(&world, buyer, Check::GeneratePermits).unwrap();
+    let (policy, _) = PolicyEngine::build("", &generated, &world, Handling::Refuse).unwrap();
+    for role in ["buyer", "buyer/admin", "supplier"] {
+        let decision = policy.authorize(PolicyRequest {
+            principal: "caller".parse().unwrap(),
+            target: PolicyTarget::SecretUse {
+                secret: format!("drn:secret:shop/login/{role}").parse().unwrap(),
+                capability: "vm.exec".parse().unwrap(),
+                provider: "vm".parse().unwrap(),
+                sink: SecretSinkKind::VmPrecondition,
+                selection: SecretSelection::Proposed,
+            },
+            context: PolicyContext {
+                via: Some("dekopon-gatewayd".into()),
+                agent: Some("agent".into()),
+                ..PolicyContext::default()
+            },
+        });
+        assert!(!decision.errors_present, "{decision:?}");
+        assert_eq!(decision.allowed, role == "buyer", "{role}");
+    }
+}
+
+#[test]
 fn role_families_can_only_be_listed_as_picks() {
     for credentials in [
         json!([ROLES]),
@@ -1887,6 +1942,48 @@ fn role_families_can_only_be_listed_as_picks() {
     let short: dekopon_broker::ProviderCredentials =
         serde_json::from_value(json!([RUNNER_DRN, ROLES])).unwrap();
     assert_eq!(short.pick.first().unwrap().as_str(), ROLES);
+}
+
+#[tokio::test]
+async fn a_pending_pick_does_not_hide_a_family_role_or_its_permit() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = secret_map(directory.path(), 300, FAMILY, 0o600).await;
+    let mut doc: Value = serde_yaml::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    role_entries(&mut doc["secrets"]);
+    write(&path, &serde_json::to_vec(&doc).unwrap()).await;
+    let catalog = load(&path, crate::current_uid()).await.unwrap();
+    let buyer = "drn:secret:shop/login/buyer";
+    let agents = serde_json::from_value(json!({
+        "agent":{"credentials":{"vm":{"pick":[ROLES]}}},
+        "builder":{"credentials":{"vm":{"pick":[buyer]}}}
+    }))
+    .unwrap();
+    let world = crate::policy_world(
+        &[],
+        &Default::default(),
+        &agents,
+        &crate::Secrets::Shapes(catalog),
+        None,
+    )
+    .unwrap();
+    let policy = PolicyEngine::new(
+        r#"@id("buy") permit(principal, action == Dekopon::Action::"secret.use",
+            resource == Dekopon::Secret::"drn:secret:shop/login/buyer");"#,
+        &world,
+    )
+    .unwrap();
+    let family = dekopon_core::SecretDrn::parse_entry(ROLES.into()).unwrap();
+    assert!(
+        policy
+            .secret_resources(&family)
+            .contains(&buyer.parse().unwrap())
+    );
+    assert!(
+        policy
+            .secret_use_policies(&family)
+            .iter()
+            .any(|p| p.id == "buy")
+    );
 }
 
 async fn check_and_load(path: &Path, document: &Value) -> [Result<(), SecretMapError>; 2] {

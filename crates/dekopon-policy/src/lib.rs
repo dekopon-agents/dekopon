@@ -106,7 +106,8 @@ pub struct PolicyWorld {
     providers: BTreeSet<ProviderId>,
     capabilities: BTreeMap<CapabilityId, ProviderId>,
     read_only: BTreeSet<CapabilityId>,
-    secrets: BTreeSet<SecretDrn>,
+    bound_secrets: BTreeSet<SecretDrn>,
+    listed_secrets: BTreeSet<SecretDrn>,
     memories: BTreeSet<MemoryName>,
     memory_capabilities: BTreeSet<CapabilityId>,
     phantom_capabilities: BTreeSet<CapabilityId>,
@@ -161,12 +162,24 @@ impl PolicyWorld {
 
     #[must_use]
     pub fn with_secrets(mut self, secrets: impl IntoIterator<Item = SecretDrn>) -> Self {
-        self.secrets.extend(secrets);
+        self.bound_secrets.extend(secrets);
+        self
+    }
+
+    #[must_use]
+    pub fn with_listed_secrets(mut self, secrets: impl IntoIterator<Item = SecretDrn>) -> Self {
+        self.listed_secrets.extend(secrets);
         self
     }
 
     pub fn secrets(&self) -> impl Iterator<Item = &SecretDrn> {
-        self.secrets.iter()
+        self.bound_secrets.union(&self.listed_secrets)
+    }
+
+    #[must_use]
+    pub fn covers_secret(&self, secret: &SecretDrn) -> bool {
+        self.secrets()
+            .any(|entry| entry == secret || entry.role(secret).is_some())
     }
 
     #[must_use]
@@ -1609,11 +1622,12 @@ fn classify_policies(
                             secret: value,
                         });
                     }
-                    if !world.secrets.iter().any(|entry| {
-                        entry == &secret
-                            || entry.role(&secret).is_some()
-                            || entry.parents().any(|parent| parent == secret)
-                    }) {
+                    if !world.covers_secret(&secret)
+                        && !world
+                            .secrets()
+                            .flat_map(SecretDrn::parents)
+                            .any(|parent| parent == secret)
+                    {
                         return Err(PolicyBuildError::UnknownSecret {
                             policy: id.clone(),
                             secret: value,
@@ -1866,7 +1880,7 @@ fn policy_digest(
         hasher.update(format!("{PROVIDER_TYPE}::{:?}", provider.as_str()).as_bytes());
         hasher.update([0]);
     }
-    for secret in &world.secrets {
+    for secret in world.secrets() {
         hasher.update(format!("{SECRET_TYPE}::{:?}", secret.as_str()).as_bytes());
         hasher.update([0]);
     }
@@ -1885,7 +1899,7 @@ fn policy_digest(
         .map(|capability| capability.as_str())
         .collect::<Vec<_>>();
     actions.push(AGENT_PROMPT_ACTION);
-    if !world.secrets.is_empty() {
+    if world.secrets().next().is_some() {
         actions.push(SECRET_USE_ACTION);
     }
     actions.sort_unstable();

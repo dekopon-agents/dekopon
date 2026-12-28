@@ -1578,6 +1578,28 @@ fn a_request_the_schema_cannot_express_says_so() {
 }
 
 #[test]
+fn a_family_report_combines_flags_for_each_policy_once() {
+    let family = dekopon_core::SecretDrn::parse_entry("drn:secret:shop/login/*".into()).unwrap();
+    let engine = PolicyEngine::new(
+        r#"@id("exception")
+        forbid(principal, action == Dekopon::Action::"secret.use", resource)
+        unless { resource == Dekopon::Secret::"drn:secret:shop/login/staff" };"#,
+        &world().with_secrets([family.clone()]),
+    )
+    .unwrap();
+    let policies = engine.secret_use_policies(&family);
+    let mut exceptions = policies.iter().filter(|p| p.id == "exception");
+    assert!(
+        exceptions
+            .next()
+            .unwrap()
+            .flags
+            .contains(&crate::SecretUseFlag::AnySecret)
+    );
+    assert!(exceptions.next().is_none());
+}
+
+#[test]
 fn an_exact_secret_inherits_prefix_membership_but_never_prefix_equality() {
     for (operator, allowed) in [("in", true), ("==", false)] {
         let engine = PolicyEngine::new(

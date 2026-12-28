@@ -239,7 +239,7 @@ fn check_sets(
             }
         }
         if let Some(login) = &set.login
-            && !world.secrets().any(|secret| secret == login)
+            && !world.covers_secret(login)
         {
             problems.push(ToolProblem::UnknownLogin {
                 set: name.clone(),

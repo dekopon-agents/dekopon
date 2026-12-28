@@ -141,7 +141,7 @@ impl SecretUseIndex {
             let mut roles = Vec::new();
             for name in &self.resources {
                 if family.role(name).is_some() {
-                    if !world.secrets.contains(name) {
+                    if !world.bound_secrets.contains(name) {
                         roles.push(name.clone());
                     }
                 } else if Some(name.as_str()) != family.family_prefix() {
@@ -310,7 +310,13 @@ impl PolicyEngine {
             .flat_map(|resource| self.resource_policies(resource))
             .collect::<Vec<_>>();
         found.sort_by(|left, right| left.id.cmp(&right.id));
-        found.dedup();
+        found.dedup_by(|other, kept| {
+            if other.id != kept.id {
+                return false;
+            }
+            kept.flags.append(&mut other.flags);
+            true
+        });
         found
     }
 
