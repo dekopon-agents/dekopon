@@ -3814,7 +3814,10 @@ impl ArrivalSource for SessionSteers {
             },
         };
         // A cancellation can follow seal_or_take before the next model request calls take.
-        self.previews.lock().sent();
+        let sent = self.previews.lock().sent();
+        if !sent.is_empty() {
+            self.turn.write(running::Line::PreviewsSent(sent));
+        }
         steers
     }
 
