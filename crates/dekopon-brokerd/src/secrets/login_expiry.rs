@@ -22,8 +22,14 @@ pub(crate) struct LoginExpiries {
 
 #[derive(Default)]
 struct Seen {
-    known: Option<OffsetDateTime>,
+    last: Option<Expiry>,
     warned: Option<OffsetDateTime>,
+}
+
+#[derive(PartialEq)]
+enum Expiry {
+    Known(OffsetDateTime),
+    Unknown(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -119,32 +125,36 @@ impl LoginExpiries {
         self.next_check = now.saturating_add(HOUR);
         self.seen.retain(|drn, _| logins.contains_key(drn));
         for (drn, expiry) in logins {
-            let previous = self.seen.get(&drn);
-            let report_unknown = previous.is_none_or(|seen| seen.known.is_some());
             let seen = self.seen.entry(drn.clone()).or_default();
-            if let Err(reason) = expiry.and_then(|date| seen.record(&drn, date, now)) {
-                seen.known = None;
-                if report_unknown {
-                    dekopon_core::info_event!(
-                        event: "credential_expiry_unknown",
-                        class: "unknown-expiry",
-                        credential = %drn,
-                        cause = %reason
-                    );
-                }
+            if let Err(reason) = expiry.and_then(|date| seen.record(&drn, date, now))
+                && seen.changed(Expiry::Unknown(reason.to_string()))
+            {
+                dekopon_core::info_event!(
+                    event: "credential_expiry_unknown",
+                    class: "unknown-expiry",
+                    credential = %drn,
+                    cause = %reason
+                );
             }
         }
     }
 }
 
 impl Seen {
+    fn changed(&mut self, expiry: Expiry) -> bool {
+        if self.last.as_ref() == Some(&expiry) {
+            return false;
+        }
+        self.last = Some(expiry);
+        true
+    }
+
     fn record(&mut self, drn: &SecretDrn, date: OffsetDateTime, now: u64) -> Result<(), Unknown> {
         let remaining = date
             .unix_timestamp()
             .saturating_sub(i64::try_from(now).unwrap_or(i64::MAX));
         let expiry = date.format(&Rfc3339)?;
-        if self.known != Some(date) {
-            self.known = Some(date);
+        if self.changed(Expiry::Known(date)) {
             dekopon_core::info_event!(
                 event: "credential_expiry",
                 class: "login",
