@@ -3886,6 +3886,7 @@ impl StubJobs {
             .cloned()
             .ok_or(JobRefusal::NotYours(id))?;
         Ok(std::sync::Arc::new(dekopon_shell::JobResult {
+            subagents: Vec::new(),
             outcome: dekopon_process::JobOutcome::Succeeded,
             exit: ExitCode::SUCCESS,
             output,

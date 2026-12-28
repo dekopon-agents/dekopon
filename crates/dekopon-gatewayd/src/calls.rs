@@ -7,21 +7,21 @@ use dekopon_core::{InvocationId, PrincipalId};
 use dekopon_process::{JobId, SubagentId, TreeContext};
 
 use crate::{
-    children::Failures,
+    children::{HelperId, HelperTurn, Histories},
     config::ModelConfig,
     progress::Tally,
     routes::{BoundRoute, RoutingTable},
 };
 
 pub(crate) struct LiveCalls {
-    pub(crate) retained: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) histories: Histories,
     calls: Mutex<HashMap<InvocationId, Vec<Arc<ParentCall>>>>,
 }
 
 impl Default for LiveCalls {
     fn default() -> Self {
         Self {
-            retained: Arc::default(),
+            histories: Histories::default(),
             calls: Mutex::new("calls.live", HashMap::new()),
         }
     }
@@ -79,7 +79,9 @@ impl Caller {
 
 #[derive(Clone)]
 pub(crate) struct Origin {
-    pub(crate) failures: Arc<Failures>,
+    pub(crate) notes: Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>,
+    pub(crate) turn: Arc<HelperTurn>,
+    pub(crate) parent: Option<HelperId>,
     pub(crate) caller: Caller,
     pub(crate) identifiers: IdSequence,
     pub(crate) route: BoundRoute,
@@ -197,8 +199,9 @@ impl Drop for Registered {
 
 #[derive(Clone)]
 pub(crate) struct TurnCalls {
-    pub(crate) failures: Arc<Failures>,
-    live: Arc<LiveCalls>,
+    pub(crate) notes: Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>,
+    pub(crate) turn: Arc<HelperTurn>,
+    pub(crate) live: Arc<LiveCalls>,
     routes: Arc<RoutingTable>,
     running: Running,
     caller: Caller,
@@ -210,7 +213,8 @@ impl TurnCalls {
         Self {
             live,
             routes,
-            failures: Arc::default(),
+            notes: Arc::new(Mutex::new("turn.notes", Default::default())),
+            turn: Arc::default(),
             running: Running::Configured,
             caller: Caller::Turn,
             tally: Arc::default(),
@@ -236,7 +240,7 @@ impl TurnCalls {
 
     pub(crate) fn freeze_for_job(&mut self, id: JobId) {
         self.caller = Caller::Job(id);
-        self.failures = Arc::default();
+        self.notes = Arc::new(Mutex::new("job.notes", Default::default()));
         if let Running::Turn(current) = &self.running {
             let model = Arc::clone(&current.borrow());
             self.running = Running::Selected(model);
@@ -254,7 +258,9 @@ impl TurnCalls {
             running: self.running.clone(),
             origin: Arc::new(Origin {
                 caller: self.caller,
-                failures: Arc::clone(&self.failures),
+                notes: Arc::clone(&self.notes),
+                turn: Arc::clone(&self.turn),
+                parent: None,
                 identifiers: identifiers.clone(),
                 route: route.clone(),
                 routes: Arc::clone(&self.routes),

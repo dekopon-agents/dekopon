@@ -149,6 +149,15 @@ impl Ticket {
         work: Work,
         run: impl FnOnce() -> T + Send + 'static,
     ) -> io::Result<oneshot::Receiver<Result<T, TaskOutcome>>> {
+        self.spawn_then(work, run, std::convert::identity)
+    }
+
+    pub(crate) fn spawn_then<T: Send + 'static, U: Send + 'static>(
+        self,
+        work: Work,
+        run: impl FnOnce() -> T + Send + 'static,
+        joined: impl FnOnce(T) -> U + Send + 'static,
+    ) -> io::Result<oneshot::Receiver<Result<U, TaskOutcome>>> {
         let Self {
             owner,
             permit,
@@ -167,7 +176,7 @@ impl Ticket {
                     .await
                     .map_err(TaskOutcome::from_join_error)
                     .and_then(|result| result.map_err(TaskOutcome::from));
-                match reply.send(result) {
+                match reply.send(result.map(joined)) {
                     Ok(()) | Err(Ok(_)) => {}
                     Err(Err(failure)) => dekopon_core::error_event!(
                         event: "gateway_thread_failed",
@@ -187,6 +196,27 @@ impl Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_dropped_waiter_still_publishes_after_the_native_thread_exits() {
+        let owner = Owner::new(1);
+        let threads = ShellThreads::new(1, tokio::runtime::Handle::current());
+        let ticket = owner.reserve(&threads).unwrap();
+        let (send, received) = oneshot::channel();
+        let reply = ticket
+            .spawn_then(
+                Work::Turn,
+                || 42,
+                move |answer| {
+                    assert!(threads.reserve::<1>().is_ok());
+                    send.send(answer).unwrap();
+                },
+            )
+            .unwrap();
+        drop(reply);
+        owner.drain().await;
+        assert_eq!(received.await.unwrap(), 42);
+    }
 
     #[tokio::test]
     async fn completed_join_receipts_remain_bounded_until_the_owner_reaps_them() {

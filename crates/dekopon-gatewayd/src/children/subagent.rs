@@ -15,14 +15,23 @@ use dekopon_concurrency::Mutex;
 use dekopon_process::{CancelHandle, CancelSignal, SubagentSummary};
 use tokio::sync::watch;
 
-use super::LAST_CALL;
+use super::{HelperId, LAST_CALL};
 use crate::session::{MAILBOX_CAPACITY, MAX_INTERRUPTS};
 
 enum State {
     Open { waiting: Vec<Shown>, interrupts: u8 },
     LastCall,
-    Sealed,
-    Stopped,
+    Sealed(Vec<Shown>),
+    Stopped(Vec<Shown>),
+}
+
+impl State {
+    fn pending(&mut self) -> Vec<Shown> {
+        match self {
+            Self::Open { waiting, .. } => std::mem::take(waiting),
+            Self::Sealed(_) | Self::Stopped(..) | Self::LastCall => Vec::new(),
+        }
+    }
 }
 
 pub(crate) enum Refused {
@@ -31,7 +40,8 @@ pub(crate) enum Refused {
 }
 
 pub(crate) struct Subagent {
-    model: String,
+    pub(super) id: HelperId,
+    pub(crate) note: Arc<Mutex<SubagentSummary>>,
     cutoff: Instant,
     budget: Duration,
     span: tracing::Span,
@@ -55,12 +65,34 @@ impl Drop for Running {
 }
 
 impl Subagent {
+    #[cfg(test)]
     pub(super) fn start(model: &str, cutoff: Instant, budget: Duration) -> Running {
+        Self::launch(HelperId(7), model, "check", cutoff, budget)
+    }
+
+    pub(super) fn launch(
+        id: HelperId,
+        model: &str,
+        task: &str,
+        cutoff: Instant,
+        budget: Duration,
+    ) -> Running {
         let (stop, signal) = CancelSignal::pair();
         let (end, ended) = CancelSignal::pair();
         Running {
             child: Arc::new(Self {
-                model: model.to_owned(),
+                id,
+                note: Arc::new(Mutex::new(
+                    "subagent.result",
+                    SubagentSummary {
+                        id: id.to_string(),
+                        model: model.to_owned(),
+                        task: task.chars().take(40).collect(),
+                        remaining: None,
+                        unread: 0,
+                        unavailable: None,
+                    },
+                )),
                 cutoff,
                 budget,
                 span: tracing::Span::current(),
@@ -97,13 +129,12 @@ impl Subagent {
         self.interrupt.subscribe()
     }
 
-    pub(crate) fn summary(&self, now: Instant) -> Option<SubagentSummary> {
+    pub(crate) fn remaining(&self, now: Instant) -> Option<Duration> {
         match &*self.state.lock() {
-            State::Open { .. } | State::LastCall => Some(SubagentSummary {
-                model: self.model.clone(),
-                remaining: self.cutoff.saturating_duration_since(now),
-            }),
-            State::Sealed | State::Stopped => None,
+            State::Open { .. } | State::LastCall => {
+                Some(self.cutoff.saturating_duration_since(now))
+            }
+            State::Sealed(_) | State::Stopped(_) => None,
         }
     }
 
@@ -124,7 +155,7 @@ impl Subagent {
                 waiting,
                 interrupts,
             } => (waiting, interrupts),
-            State::LastCall | State::Sealed | State::Stopped => {
+            State::LastCall | State::Sealed(_) | State::Stopped(..) => {
                 return Err(Refused::Finished);
             }
         };
@@ -133,6 +164,7 @@ impl Subagent {
         }
         let receipt = sent.map(|sent| ReadReceipt::accepted(sent.clone(), self.span.clone()));
         waiting.push(text.clone().with_receipt(receipt));
+        self.note.lock().unread = waiting.len();
         if matches!(lands, Lands::Interrupt(_)) && *interrupts < MAX_INTERRUPTS {
             *interrupts += 1;
             self.interrupt.send_replace(true);
@@ -140,21 +172,29 @@ impl Subagent {
         Ok(())
     }
 
+    pub(super) fn unread(&self) -> Vec<Shown> {
+        match &mut *self.state.lock() {
+            State::Sealed(messages) | State::Stopped(messages) => std::mem::take(messages),
+            State::Open { .. } | State::LastCall => Vec::new(),
+        }
+    }
+
     pub(crate) fn stop(&self) {
         let mut state = self.state.lock();
         match *state {
             State::Open { .. } | State::LastCall => {
-                *state = State::Stopped;
+                *state = State::Stopped(state.pending());
                 self.stop.cancel();
                 self.end.cancel();
                 self.interrupt.send_replace(true);
             }
-            State::Stopped | State::Sealed => {}
+            State::Stopped(..) | State::Sealed(_) => {}
         }
     }
 
     fn drain(&self, waiting: &mut Vec<Shown>) -> Vec<Shown> {
         self.interrupt.send_replace(false);
+        self.note.lock().unread = 0;
         std::mem::take(waiting)
     }
 
@@ -162,10 +202,10 @@ impl Subagent {
         let leftover = match state {
             State::Open { waiting, .. } => waiting.len(),
             State::LastCall => 0,
-            State::Sealed => return Seal::Sealed { leftover: 0 },
-            State::Stopped => return Seal::Stopped,
+            State::Sealed(_) => return Seal::Sealed { leftover: 0 },
+            State::Stopped(..) => return Seal::Stopped,
         };
-        *state = State::Sealed;
+        *state = State::Sealed(state.pending());
         self.end.cancel();
         Seal::Sealed { leftover }
     }
@@ -175,7 +215,7 @@ impl ArrivalSource for Subagent {
     fn take(&self) -> Vec<Shown> {
         match &mut *self.state.lock() {
             State::Open { waiting, .. } => self.drain(waiting),
-            State::LastCall | State::Sealed | State::Stopped => Vec::new(),
+            State::LastCall | State::Sealed(_) | State::Stopped(..) => Vec::new(),
         }
     }
 
@@ -185,7 +225,7 @@ impl ArrivalSource for Subagent {
             State::Open { waiting, .. } if !waiting.is_empty() => {
                 Handoff::Steers(self.drain(waiting))
             }
-            State::Open { .. } | State::LastCall | State::Sealed | State::Stopped => {
+            State::Open { .. } | State::LastCall | State::Sealed(_) | State::Stopped(..) => {
                 Handoff::Sealed(self.close(&mut state))
             }
         }
@@ -200,7 +240,7 @@ impl ArrivalSource for Subagent {
                 self.end.cancel();
                 accepted
             }
-            State::LastCall | State::Sealed | State::Stopped => Vec::new(),
+            State::LastCall | State::Sealed(_) | State::Stopped(..) => Vec::new(),
         }
     }
 
@@ -212,8 +252,8 @@ impl ArrivalSource for Subagent {
 impl CancellationProbe for Subagent {
     fn is_cancelled(&self) -> bool {
         match *self.state.lock() {
-            State::Stopped => true,
-            State::Open { .. } | State::LastCall | State::Sealed => false,
+            State::Stopped(..) => true,
+            State::Open { .. } | State::LastCall | State::Sealed(_) => false,
         }
     }
 
@@ -290,7 +330,7 @@ mod tests {
             Err(Refused::Finished)
         ));
         assert!(!*model.borrow());
-        assert!(child.summary(Instant::now()).is_some());
+        assert!(child.remaining(Instant::now()).is_some());
         child.stop();
         assert!(child.is_cancelled() && *model.borrow());
         assert!(matches!(child.seal(), Seal::Stopped));
@@ -303,6 +343,7 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq)]
     enum Arrives {
+        BeforeStop,
         DuringAScript,
         DuringAModelCall,
     }
@@ -337,7 +378,13 @@ mod tests {
         ) -> Result<AssistantTurn, InferenceError> {
             self.requests.lock().push(messages.to_vec());
             if messages.len() == 1 {
-                return Ok(crate::tests::script_call("cat a.txt"));
+                let mut batch = crate::tests::script_call("cat a.txt");
+                if self.arrives == Arrives::BeforeStop {
+                    let mut next = crate::tests::script_call("cat b.txt").tool_calls.remove(0);
+                    next.id = "second".into();
+                    batch.tool_calls.push(next);
+                }
+                return Ok(batch);
             }
             if !self.out_of_time.load(Ordering::Relaxed) {
                 self.correct();
@@ -349,8 +396,11 @@ mod tests {
 
     impl ScriptRuntime for Corrected {
         fn run_script(&self, _: &str, _: Option<&str>) -> ScriptOutcome {
-            if self.arrives == Arrives::DuringAScript {
+            if self.arrives != Arrives::DuringAModelCall {
                 self.correct();
+                if self.arrives == Arrives::BeforeStop {
+                    self.child.stop();
+                }
             }
             ScriptOutcome {
                 output: "a".to_owned(),
@@ -377,6 +427,69 @@ mod tests {
                 .load(Ordering::Relaxed)
                 .then_some(self.child.budget)
         }
+    }
+
+    #[test]
+    fn stopping_a_batch_keeps_the_result_the_unsent_call_and_unread_mail() {
+        let budget = Duration::from_secs(60);
+        let running = Subagent::start("reviewer", Instant::now() + budget, budget);
+        let scene = Corrected {
+            child: Arc::clone(&running.child),
+            arrives: Arrives::BeforeStop,
+            out_of_time: AtomicBool::new(false),
+            requests: Mutex::new("test.requests", Vec::new()),
+        };
+        let limits = PromptLimits {
+            max_steps: 8,
+            max_capability_calls: 8,
+        };
+        let mut checkpoint = None;
+        let inputs = SessionInputs::new("read the files", limits)
+            .with_steering(scene.child.as_ref())
+            .with_cancellation(&scene)
+            .with_checkpoint(&mut checkpoint);
+        assert!(matches!(
+            run_prompt_session(&scene, &scene, inputs, &[]).0,
+            Err(dekopon_agent::prompt::PromptError::Cancelled)
+        ));
+        let mut saved = checkpoint.unwrap();
+        let [
+            ..,
+            ModelMessage::ToolResults { content, .. },
+            ModelMessage::ToolResults {
+                tool_call_id,
+                content: skipped,
+            },
+        ] = saved.messages()
+        else {
+            panic!("missing batch result: {:?}", saved.messages())
+        };
+        assert_eq!(content, "a\n[exit code: 0]");
+        assert_eq!(tool_call_id.as_str(), "second");
+        assert_eq!(skipped, "[gateway: not dispatched before Stop]");
+        assert_eq!(scene.child.note.lock().unread, 1);
+        let mail = scene.child.unread();
+        assert_eq!(mail, [Shown::new("read b.txt instead".into())]);
+        saved.append_unread(mail.into_iter().next().unwrap());
+        let mut checkpoint = Some(saved);
+        let next = Subagent::start("reviewer", Instant::now() + budget, budget);
+        let inputs = SessionInputs::new("finish", limits)
+            .with_steering(next.child.as_ref())
+            .with_cancellation(next.child.as_ref())
+            .with_checkpoint(&mut checkpoint);
+        run_prompt_session(&scene, &scene, inputs, &[]).0.unwrap();
+        let prompts = scene.requests.lock();
+        assert_eq!(prompts.len(), 2);
+        let seen: Vec<_> = prompts[1]
+            .iter()
+            .filter_map(ModelMessage::content)
+            .collect();
+        assert!(seen.ends_with(&[
+            "a\n[exit code: 0]",
+            "[gateway: not dispatched before Stop]",
+            "read b.txt instead",
+            "finish"
+        ]));
     }
 
     #[test]

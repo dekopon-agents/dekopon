@@ -20,7 +20,7 @@ use spawn::{Spawn, SpawnInput};
 
 const MODELS_HINT: &str = "run `dekopon agent models` to see what you can use";
 
-const PICKUP: &str = "If a foreground helper’s model fails, run `dekopon agent message s7 \"Finish.\"` with the ID shown before this turn ends. It uses the same model and remaining budget.";
+const PICKUP: &str = "Find the ID under the answer or in `jobs`. Run `dekopon agent message s7 \"Which test covers it?\"` to steer its next step or continue on the same model with your remaining budget. Use & for a background answer.";
 
 struct Control;
 
@@ -38,7 +38,7 @@ struct Command {
 
 #[derive(Subcommand)]
 enum Resource {
-    /// Inspect the agent, delegate a task or message a running subagent or the agent that started you. `dekopon agent models` lists names in one gateway request
+    /// Inspect the agent, delegate a task or message a running or ended subagent or the agent that started you. `dekopon agent models` lists names in one gateway request
     Agent {
         #[command(subcommand)]
         operation: AgentOperation,
@@ -61,12 +61,12 @@ enum AgentOperation {
     Models,
     /// Run a task on another model with optional text from stdin and print its answer
     #[command(after_help = format!(
-        "Example: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  To message it while it runs, start it with & and find its number with jobs.\n  A subagent that runs out of time answers with what it has, and its last line says so.\n\n{MODELS_HINT}"
+        "Example: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  {PICKUP}\n  A subagent that runs out of time answers with what it has, and its last line says so.\n\n{MODELS_HINT}"
     ))]
     Spawn(SpawnInput),
-    /// Continue a failed foreground helper, message a running subagent or ask your parent
+    /// Message a running or ended subagent or ask your parent
     #[command(
-        after_help = format!("{PICKUP} Its answer prints here. Leave out --steer.\n\nA running subagent reads the message at its next step. A script it is running finishes first.\nMessaging a running subagent costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message 3.482913 \"r-7313\"  # answer the one that asked; its question shows this number\n  dekopon agent message 3 \"wrap it up\"  # tell every subagent in job 3\n  dekopon agent message 0 \"which release?\"")
+        after_help = format!("{PICKUP} An ended subagent prints its answer here. Use --steer only while it runs.\n\nA running subagent reads the message at its next step. A script it is running finishes first.\nMessaging a running subagent costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message 3.482913 \"r-7313\"  # answer the one that asked; its question shows this number\n  dekopon agent message 3 \"wrap it up\"  # tell every subagent in job 3\n  dekopon agent message 0 \"which release?\"")
     )]
     Message(MessageInput),
 }

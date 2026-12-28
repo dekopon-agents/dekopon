@@ -366,6 +366,10 @@ pub trait CapabilityInvoker: Send + Sync {
         let _ = (text, eta);
     }
 
+    fn take_uncertain_call(&self) -> bool {
+        false
+    }
+
     fn script_started(&self, _tree: &mut TreeContext) {}
 
     fn script_finished(&self) {}
@@ -444,6 +448,10 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
 
     fn note(&self, text: &str, eta: Option<Duration>) {
         self.as_ref().note(text, eta);
+    }
+
+    fn take_uncertain_call(&self) -> bool {
+        self.as_ref().take_uncertain_call()
     }
 
     fn script_started(&self, tree: &mut TreeContext) {

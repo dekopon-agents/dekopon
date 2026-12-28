@@ -339,6 +339,7 @@ impl Recovered {
                 .unwrap_or_default()
                 .min(record.limit);
             let result = Arc::new(JobResult {
+                subagents: Vec::new(),
                 outcome: JobOutcome::Interrupted,
                 exit: ExitCode::CANCELLED,
                 output: record.output.output("gateway restarted"),
@@ -661,6 +662,55 @@ mod tests {
             .unwrap();
         assert_eq!(job.result.outcome, JobOutcome::Succeeded);
         assert_eq!(job.result.output.fit(|_| true).unwrap().0, "done");
+    }
+
+    #[test]
+    fn a_completed_job_without_subagent_metadata_keeps_its_exit_output_and_receipt() {
+        let directory = crate::tests::temporary();
+        let folder = Folder::beside(&directory.path().join("state.sqlite"));
+        let (anchor, _) = super::super::tests::asked(crate::children::tests::SUBJECT);
+        let id = JobId::new(1);
+        let file = JobFile::start(
+            &folder,
+            id,
+            &anchor,
+            (&Arc::from("build"), &JobProgress::default()),
+            Duration::from_secs(60),
+        )
+        .unwrap()
+        .unwrap();
+        let path = file.path.clone();
+        drop(file);
+        let mut output = OpenOptions::new().append(true).open(&path).unwrap();
+        append(
+            &mut output,
+            &serde_json::json!({"End": {
+                "after": {"secs": 7, "nanos": 0},
+                "result": {
+                    "outcome": "Succeeded", "exit": 0, "assets": [], "asset_errors": [],
+                    "output": {
+                        "text": {"Inline": ["done", null]}, "channels": "Combined",
+                        "receipt": {"bytes": 4, "lines": 1, "copy": {"Whole": {"id": "sample"}}}
+                    }
+                }
+            }}),
+        )
+        .unwrap();
+        let job = Recovered::read(path, id, SystemTime::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.result.outcome, JobOutcome::Succeeded);
+        assert_eq!(job.result.exit, ExitCode::SUCCESS);
+        assert_eq!(job.after, Duration::from_secs(7));
+        assert_eq!(job.file.cut_after, None);
+        assert_eq!(
+            job.result.output.receipt.copy,
+            CopyStatus::Whole {
+                id: "sample".into()
+            }
+        );
+        assert_eq!(job.result.output.fit(|_| true).unwrap().0, "done");
+        assert!(job.result.subagents.is_empty());
     }
 
     #[test]

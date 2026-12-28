@@ -671,13 +671,13 @@ impl ReplyAttachments {
         removed: Vec<u64>,
         sent: Vec<AssetSend>,
         (capability, invocation): (&str, &str),
-        job_assets: Option<&dekopon_process::JobAssets>,
+        job_artifacts: Option<&dekopon_process::JobArtifacts>,
     ) -> String {
         let mut note = String::new();
         for id in removed {
             match self.registrar.remove(id) {
                 Ok(()) => {
-                    if let Some(ids) = job_assets {
+                    if let Some(ids) = job_artifacts {
                         ids.remove(id);
                     }
                 }
@@ -717,7 +717,7 @@ impl ReplyAttachments {
             match self.registrar.register(descriptor, &metadata, capability, invocation) {
                 Ok(id) => {
                     let label: String = metadata.content_type.chars().filter(|c| !c.is_control()).take(128).collect();
-                    if let Some(ids) = job_assets {
+                    if let Some(ids) = job_artifacts {
                         ids.record(id);
                         note.push_str(&format!("[gateway: job asset {id} ({label}, {} bytes) produced. Use jobs --result for available references.]\n", metadata.bytes));
                     } else {

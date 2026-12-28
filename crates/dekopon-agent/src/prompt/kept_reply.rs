@@ -434,6 +434,27 @@ fn a_model_call_that_fails_after_a_kept_reply_fails_the_turn() {
 }
 
 #[test]
+fn resuming_after_a_failed_follow_up_delivers_the_kept_reply_once() {
+    let chat = Chat::default();
+    let mut checkpoint = None;
+    let mut attempt = |prompt, steps| {
+        let model = Model::new(&chat, steps);
+        let inputs = SessionInputs::new(prompt, limits(8, 8)).with_checkpoint(&mut checkpoint);
+        run(&model, &RecordingRuntime::new(0), inputs).0
+    };
+    assert!(matches!(
+        attempt("report", [(answer("the report"), says("and this?"))]),
+        Err(PromptError::Model(InferenceError::Protocol(
+            ProtocolFailure::NoChoices
+        )))
+    ));
+    let next = attempt("continue", [(answer("the detail"), During::Quiet)]).unwrap();
+    assert_eq!(next.answer, "the report\n\nthe detail");
+    let last = attempt("another", [(answer("done"), During::Quiet)]).unwrap();
+    assert_eq!(last.answer, "done");
+}
+
+#[test]
 fn an_empty_answer_is_not_kept_and_its_message_carries_no_note() {
     let chat = Chat::default();
     let model = Model::new(

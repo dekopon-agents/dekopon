@@ -3866,14 +3866,14 @@ impl SessionSteers {
 
     fn observer(
         self: &Arc<Self>,
-        failures: Option<Arc<crate::children::Failures>>,
+        history: Option<(Arc<crate::calls::LiveCalls>, Arc<str>)>,
     ) -> dekopon_agent::memory::TurnObserver {
         let steers = Arc::clone(self);
         Arc::new(move |line| {
             if let dekopon_agent::memory::TurnLine::Forgot = line
-                && let Some(failures) = &failures
+                && let Some((calls, memory)) = &history
             {
-                failures.clear();
+                calls.histories.forget(memory);
             }
             let began = matches!(line, dekopon_agent::memory::TurnLine::Began { .. });
             let files = steers.store.inventory(&steers.access);
@@ -5349,6 +5349,7 @@ async fn session_turn(
     let calls = CallBudget::new(limits.max_capability_calls);
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
+        calls.turn = Arc::new(crate::children::HelperTurn::new(&memory_stem));
         let running = if chain.is_some() {
             Some(calls.track(&model_config))
         } else {
@@ -5539,7 +5540,14 @@ async fn session_turn(
             participants::Table::new(message.subject.name().clone(), Arc::clone(&leg)),
         ))
     });
-    let failures = turn_calls.as_ref().map(|calls| Arc::clone(&calls.failures));
+    let history = turn_calls
+        .as_ref()
+        .map(|calls| (Arc::clone(&calls.live), Arc::clone(&calls.turn.memory)));
+    let script_notes = turn_calls.as_ref().map(|calls| Arc::clone(&calls.notes));
+    let resident_notes = script_notes.clone().filter(|_| runner.journal.is_none());
+    if let (Some(notes), Some(window)) = (&resident_notes, window) {
+        notes.lock().remember(window.limits);
+    }
     let participant_worker = participants::Worker::start(
         participant_requests,
         participants::Inputs {
@@ -5990,7 +5998,8 @@ async fn session_turn(
                 .with_reply_assets(&session_attachments)
                 .with_cancellation(&prompt_cancellation)
                 .with_steering(session_steers.as_ref())
-                .with_observer(Some(SessionSteers::observer(&session_steers, failures)))
+                .with_observer(Some(SessionSteers::observer(&session_steers, history)))
+                .with_script_notes(script_notes.as_deref())
                 .with_progress(Arc::clone(&progress_sink));
             if shows_card && detail == crate::progress::ProgressDetail::Plain {
                 inputs = inputs.with_step_words();
@@ -6311,10 +6320,11 @@ async fn session_turn(
                 if runner.journal.is_some() {
                     Commit::Journal { prior: Vec::new() }
                 } else {
-                    Commit::Owned(
-                        ConversationTurn::from_captured(&captured, answer)
-                            .with_thread_root(thread_root),
-                    )
+                    let mut turn = ConversationTurn::from_captured(&captured, answer);
+                    if let Some(notes) = &resident_notes {
+                        turn = turn.with_subagents(&notes.lock());
+                    }
+                    Commit::Owned(turn.with_thread_root(thread_root))
                 }
             });
             // The note isn't in the stored text, so an unfinished turn leaves no trace of it.

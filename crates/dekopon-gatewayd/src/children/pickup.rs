@@ -2,28 +2,29 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        Arc,
+        Arc, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use dekopon_agent::{
     BrokerLeg,
-    arrival::Speaker,
-    meta::EffectiveCapabilityView,
-    prompt::FailedRequest,
+    arrival::{Arrival as _, Shown, Speaker},
+    prompt::HelperRequest,
     receipt::{ReadReceipt, Sent},
 };
-use dekopon_broker_protocol::Attestation;
+use dekopon_broker_protocol::{ContinuityPolicy, gateway_control::MESSAGE_CAPABILITY};
 use dekopon_concurrency::Mutex;
-use dekopon_core::{CapabilityId, Effort, PrincipalId};
+use dekopon_core::{AgentId, Effort};
 use dekopon_model::model::ModelMessage;
 use dekopon_shell::CapabilityInvoker as _;
 
-use super::{AnswerBy, ChildRefusal, ParentCall, Task, failed, prompt};
+use super::{AnswerBy, ChildRefusal, ParentCall, Refused, Subagent, Task, failed, prompt};
 use crate::metering::measure;
+use crate::{jobs::JobOwner, memory::record::GrantDigest};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize)]
 pub(crate) struct HelperId(pub(crate) u64);
 
 impl fmt::Display for HelperId {
@@ -34,129 +35,449 @@ impl fmt::Display for HelperId {
 
 pub(crate) enum Assignment {
     Start(Task, String),
-    Continue(Arc<Spawn>, String, Option<Sent>),
+    Continue(Arc<Spawn>, String, Option<ReadReceipt>),
 }
 
 #[derive(Clone)]
 pub(crate) struct Spawn {
-    pub(crate) model: String,
+    pub(crate) model: Arc<crate::config::ModelConfig>,
     pub(crate) body: Arc<str>,
-    id: HelperId,
+    pub(crate) id: HelperId,
+    task: Arc<str>,
     pub(super) effort: Option<Effort>,
     pub(super) cache_key: String,
 }
 
-#[derive(PartialEq, serde::Serialize)]
-struct Rights {
-    capabilities: Vec<EffectiveCapabilityView>,
-    space: Option<Vec<CapabilityId>>,
-}
-
-impl Rights {
-    fn of(leg: &BrokerLeg) -> Self {
-        Self {
-            capabilities: leg.effective_capabilities(),
-            space: leg.space_grants().map(<[_]>::to_vec),
-        }
+impl Spawn {
+    fn bytes(&self) -> usize {
+        self.task.len() + self.body.len() + self.model.name().len() + self.cache_key.len()
     }
 }
 
 pub(super) struct Attempt {
     pub(super) prompt: String,
     pub(super) receipt: Option<ReadReceipt>,
-    pub(super) spawn: Spawn,
-    pub(super) checkpoint: Option<FailedRequest>,
-    pub(super) charge: Option<Charge>,
+    pub(super) spawn: Arc<Spawn>,
+    pub(super) checkpoint: Option<HelperRequest>,
 }
 
-impl Assignment {
-    pub(super) fn open(
-        self,
-        model: &str,
-        leg: &BrokerLeg,
+pub(super) struct Pending {
+    id: HelperId,
+    child: Arc<Subagent>,
+    saved: Result<(Box<Saved>, usize), Unavailable>,
+}
+
+struct Saved {
+    request: HelperRequest,
+    pending: Vec<Shown>,
+    ended: Instant,
+}
+
+enum Phase {
+    Live {
+        child: Weak<Subagent>,
         answers: AnswerBy,
-        failures: &Failures,
-    ) -> Result<Attempt, ChildRefusal> {
-        match self {
-            Self::Start(task, body) => Ok(Attempt {
-                spawn: Spawn {
-                    model: model.to_owned(),
-                    id: HelperId(getrandom::u64().map_err(failed)?.max(1)),
-                    body: body.into(),
-                    effort: task.effort,
-                    cache_key: crate::cache_key::for_subagent().map_err(failed)?,
-                },
-                prompt: prompt(task, answers),
-                receipt: None,
-                checkpoint: None,
-                charge: None,
-            }),
-            Self::Continue(spawn, direction, sent) => {
-                let saved = failures.take(&spawn).ok_or(ChildRefusal::Unavailable)?;
-                if saved.rights != Rights::of(leg)
-                    || leg.participant().map(|user| &user.principal) != Some(&saved.principal)
-                    || !leg.is_granted(dekopon_broker_protocol::gateway_control::MESSAGE_CAPABILITY)
-                {
-                    return Err(ChildRefusal::AccessChanged);
-                }
-                Ok(Attempt {
-                    spawn: (*spawn).clone(),
-                    prompt: Speaker::ParentAgent(answers).render(&direction),
-                    receipt: sent.map(|sent| ReadReceipt::accepted(sent, tracing::Span::current())),
-                    checkpoint: Some(saved.request),
-                    charge: Some(saved.charge),
-                })
+    },
+    Ended(Box<Saved>),
+}
+
+struct Record {
+    owner: JobOwner,
+    memory: Arc<str>,
+    agent: AgentId,
+    parent: Option<HelperId>,
+    turn: Option<Weak<HelperTurn>>,
+    grant: GrantDigest,
+    spawn: Arc<Spawn>,
+    phase: Phase,
+    charge: Charge,
+}
+
+impl Record {
+    fn owned(&self, parent: &ParentCall) -> bool {
+        self.parent == parent.origin.parent
+            && parent.claim.as_ref().is_some_and(|claim| {
+                self.agent == claim.agent
+                    && JobOwner::from_claim(claim).as_ref() == Some(&self.owner)
+            })
+            && match (&self.turn, parent.origin.route.memory.window()) {
+                (Some(turn), None) => turn.ptr_eq(&Arc::downgrade(&parent.origin.turn)),
+                (None, Some(_)) => true,
+                (None, None) | (Some(_), Some(_)) => false,
+            }
+    }
+
+    fn accepts(&self, leg: &BrokerLeg) -> bool {
+        leg.is_granted(MESSAGE_CAPABILITY)
+            && match leg.continuity_policy() {
+                ContinuityPolicy::Relaxed => true,
+                ContinuityPolicy::Paranoid => self.grant == GrantDigest::of(&leg.granted()),
+            }
+    }
+
+    fn fresh(&self, now: Instant) -> bool {
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.strong_count() == 0)
+        {
+            return false;
+        }
+        match &self.phase {
+            Phase::Live { child, .. } => child.strong_count() > 0,
+            Phase::Ended(saved) => {
+                now.saturating_duration_since(saved.ended) < Duration::from_secs(24 * 3600)
             }
         }
     }
 }
 
-pub(crate) struct Saved {
-    spawn: Arc<Spawn>,
-    request: FailedRequest,
-    rights: Rights,
-    claim: Attestation,
-    principal: PrincipalId,
-    charge: Charge,
+type Records = HashMap<HelperId, Record>;
+
+#[derive(Default)]
+pub(crate) struct HelperTurn {
+    pub(crate) memory: Arc<str>,
+    records: OnceLock<Arc<Mutex<Records>>>,
 }
 
-impl Saved {
-    pub(super) fn new(
-        leg: &BrokerLeg,
-        total: &Arc<AtomicUsize>,
-        spawn: Spawn,
-        request: FailedRequest,
-        previous: Option<Charge>,
-    ) -> Result<Box<Self>, Unavailable> {
-        if leg.has_uncertain_call() {
-            return Err(Unavailable::Uncertain);
+impl HelperTurn {
+    pub(crate) fn new(memory: &str) -> Self {
+        Self {
+            memory: Arc::from(memory),
+            records: OnceLock::new(),
         }
-        let claim = leg.attestation().ok_or(Unavailable::Incomplete)?;
-        let principal = &leg.participant().ok_or(Unavailable::Incomplete)?.principal;
-        let rights = Rights::of(leg);
-        let bytes = check_exchanges(request.messages())?
-            + measure(&(&request, &rights, claim, principal))?
-            + spawn.body.len()
-            + spawn.model.len()
-            + spawn.cache_key.len();
-        Ok(Box::new(Self {
-            spawn: Arc::new(spawn),
-            request,
-            rights,
-            claim: claim.clone(),
-            principal: principal.clone(),
-            charge: match previous.filter(|charge| charge.bytes == bytes) {
-                Some(charge) => charge,
-                None => Charge::reserve(total, bytes)?,
+    }
+}
+
+impl Drop for HelperTurn {
+    fn drop(&mut self) {
+        if let Some(records) = self.records.get() {
+            let now = Instant::now();
+            records.lock().retain(|_, record| record.fresh(now));
+        }
+    }
+}
+
+pub(crate) struct Histories {
+    records: Arc<Mutex<Records>>,
+    pub(crate) retained: Arc<AtomicUsize>,
+}
+
+impl Default for Histories {
+    fn default() -> Self {
+        Self {
+            records: Arc::new(Mutex::new("children.histories", Records::new())),
+            retained: Arc::default(),
+        }
+    }
+}
+
+pub(crate) enum Undelivered {
+    AccessChanged,
+    Mailbox(Refused),
+}
+
+enum Opening {
+    Start(Task),
+    Resume {
+        direction: String,
+        request: HelperRequest,
+        receipt: Option<ReadReceipt>,
+    },
+}
+
+pub(crate) enum Destination {
+    Live(Arc<Spawn>),
+    Ended(Arc<Spawn>),
+    Changed(String),
+}
+
+impl Assignment {
+    pub(super) fn identity(&self) -> Result<(HelperId, &str), ChildRefusal> {
+        match self {
+            Self::Start(task, _) => Ok((
+                HelperId(getrandom::u64().map_err(failed)?.max(1)),
+                &task.task,
+            )),
+            Self::Continue(spawn, ..) => Ok((spawn.id, &spawn.task)),
+        }
+    }
+}
+
+impl Histories {
+    pub(crate) fn forget(&self, memory: &str) {
+        self.records
+            .lock()
+            .retain(|_, record| record.memory.as_ref() != memory);
+    }
+
+    pub(crate) fn lookup(&self, id: HelperId, parent: &ParentCall) -> Option<Destination> {
+        let now = Instant::now();
+        let mut records = self.records.lock();
+        records.retain(|_, record| record.fresh(now));
+        let record = records.get(&id).filter(|record| record.owned(parent))?;
+        let model = &record.spawn.model;
+        if parent.origin.routes.models.get(model.name()) != Some(model) {
+            return Some(Destination::Changed(model.name().to_owned()));
+        }
+        let spawn = Arc::clone(&record.spawn);
+        Some(match record.phase {
+            Phase::Live { .. } => Destination::Live(spawn),
+            Phase::Ended(_) => Destination::Ended(spawn),
+        })
+    }
+
+    pub(crate) fn deliver(
+        &self,
+        spawn: &Arc<Spawn>,
+        leg: &BrokerLeg,
+        mut message: crate::session::FromParent,
+        sent: Option<&Sent>,
+    ) -> Result<(), Undelivered> {
+        let records = self.records.lock();
+        let record = records
+            .get(&spawn.id)
+            .filter(|r| Arc::ptr_eq(&r.spawn, spawn))
+            .ok_or(Undelivered::Mailbox(Refused::Finished))?;
+        if !record.accepts(leg) {
+            return Err(Undelivered::AccessChanged);
+        }
+        match &record.phase {
+            Phase::Live { child, answers } => {
+                let child = child
+                    .upgrade()
+                    .ok_or(Undelivered::Mailbox(Refused::Finished))?;
+                message.answers = *answers;
+                let lands = message.lands();
+                let text = message
+                    .words()
+                    .at_arrival()
+                    .ok_or(Undelivered::Mailbox(Refused::Finished))?;
+                child
+                    .arrive(&lands, &Shown::new(text), sent)
+                    .map_err(Undelivered::Mailbox)?;
+                child.answered();
+                Ok(())
+            }
+            Phase::Ended(_) => Err(Undelivered::Mailbox(Refused::Finished)),
+        }
+    }
+
+    pub(super) fn open(
+        &self,
+        assignment: Assignment,
+        parent: &ParentCall,
+        leg: &BrokerLeg,
+        child: &Arc<Subagent>,
+        attach: impl FnOnce() -> AnswerBy,
+    ) -> Result<Attempt, ChildRefusal> {
+        let id = child.id;
+        let claim = parent.claim.as_ref().ok_or(ChildRefusal::Unavailable)?;
+        let owner = JobOwner::from_claim(claim).ok_or(ChildRefusal::Unavailable)?;
+        let grant = GrantDigest::of(&leg.granted());
+        let now = Instant::now();
+        let mut records = self.records.lock();
+        records.retain(|_, record| record.fresh(now));
+        if parent.tree.is_cancelled() || child.remaining(now).is_none() {
+            return Err(ChildRefusal::Cancelled);
+        }
+        let (spawn, charge, opening) = match assignment {
+            Assignment::Start(task, body) => {
+                if records.contains_key(&id) {
+                    return Err(ChildRefusal::Unavailable);
+                }
+                let note = child.note.lock();
+                let spawn = Arc::new(Spawn {
+                    model: parent
+                        .origin
+                        .routes
+                        .models
+                        .get(&note.model)
+                        .cloned()
+                        .ok_or(ChildRefusal::UnknownModel)?,
+                    id,
+                    task: Arc::from(note.task.as_str()),
+                    body: body.into(),
+                    effort: task.effort,
+                    cache_key: crate::cache_key::for_subagent().map_err(failed)?,
+                });
+                let bytes = spawn.bytes()
+                    + owner.bytes()
+                    + claim.agent.as_str().len()
+                    + parent.origin.turn.memory.len();
+                let charge = reserve(&mut records, &self.retained, bytes).map_err(failed)?;
+                (spawn, charge, Opening::Start(task))
+            }
+            Assignment::Continue(spawn, direction, receipt) => {
+                let record = records
+                    .get(&id)
+                    .filter(|r| r.owned(parent))
+                    .ok_or(ChildRefusal::Unavailable)?;
+                match record.phase {
+                    Phase::Ended(_) if Arc::ptr_eq(&record.spawn, &spawn) => {}
+                    Phase::Ended(_) | Phase::Live { .. } => return Err(ChildRefusal::Finishing),
+                }
+                if !record.accepts(leg) {
+                    return Err(ChildRefusal::AccessChanged);
+                }
+                let record = records.remove(&id).ok_or(ChildRefusal::Unavailable)?;
+                let saved = match record.phase {
+                    Phase::Ended(saved) => saved,
+                    Phase::Live { .. } => return Err(ChildRefusal::Finishing),
+                };
+                let Saved {
+                    mut request,
+                    pending,
+                    ..
+                } = *saved;
+                for shown in pending {
+                    request.append_unread(shown);
+                }
+                if let Some(receipt) = &receipt {
+                    receipt.accept();
+                }
+                (
+                    Arc::new((*spawn).clone()),
+                    record.charge,
+                    Opening::Resume {
+                        direction,
+                        request,
+                        receipt,
+                    },
+                )
+            }
+        };
+        let answers = attach();
+        records.insert(
+            id,
+            Record {
+                owner,
+                memory: Arc::clone(&parent.origin.turn.memory),
+                grant,
+                agent: claim.agent.clone(),
+                turn: parent.origin.route.memory.window().is_none().then(|| {
+                    let turn = &parent.origin.turn;
+                    turn.records.get_or_init(|| Arc::clone(&self.records));
+                    Arc::downgrade(turn)
+                }),
+                parent: parent.origin.parent,
+                spawn: Arc::clone(&spawn),
+                phase: Phase::Live {
+                    child: Arc::downgrade(child),
+                    answers,
+                },
+                charge,
             },
-        }))
+        );
+        parent
+            .origin
+            .notes
+            .lock()
+            .runs
+            .record(Arc::clone(&child.note));
+        if let Some(job) = &parent.tree.job_artifacts {
+            job.record_subagent(Arc::clone(&child.note));
+        }
+        Ok(match opening {
+            Opening::Start(task) => Attempt {
+                spawn,
+                prompt: prompt(task, answers),
+                checkpoint: None,
+                receipt: None,
+            },
+            Opening::Resume {
+                direction,
+                request,
+                receipt,
+            } => Attempt {
+                spawn,
+                prompt: Speaker::ParentAgent(answers).render(&direction),
+                checkpoint: Some(request),
+                receipt,
+            },
+        })
+    }
+}
+
+impl Attempt {
+    pub(super) fn finish(self, child: Arc<Subagent>) -> Pending {
+        let id = self.spawn.id;
+        let pending = child.unread();
+        let saved = (|| {
+            let request = self.checkpoint.ok_or(Unavailable::Incomplete)?;
+            let bytes = check_exchanges(request.messages())?
+                + measure(&request)?
+                + pending
+                    .iter()
+                    .map(|shown| shown.text().len())
+                    .sum::<usize>()
+                + self.spawn.bytes();
+            Ok((
+                Box::new(Saved {
+                    request,
+                    pending,
+                    ended: Instant::now(),
+                }),
+                bytes,
+            ))
+        })();
+        Pending { id, child, saved }
+    }
+}
+
+impl Histories {
+    pub(super) fn publish(&self, pending: Pending) -> Result<HelperId, Unavailable> {
+        let Pending { id, child, saved } = pending;
+        let mut records = self.records.lock();
+        match &records.get(&id).ok_or(Unavailable::Incomplete)?.phase {
+            Phase::Live { child: running, .. } if running.ptr_eq(&Arc::downgrade(&child)) => {}
+            Phase::Live { .. } | Phase::Ended(_) => return Err(Unavailable::Incomplete),
+        };
+        let mut record = records.remove(&id).ok_or(Unavailable::Incomplete)?;
+        let (saved, charge) = saved
+            .and_then(|(saved, bytes)| {
+                let bytes = bytes
+                    + record.owner.bytes()
+                    + record.agent.as_str().len()
+                    + record.memory.len();
+                drop(record.charge);
+                Ok((saved, reserve(&mut records, &self.retained, bytes)?))
+            })
+            .inspect_err(|error| {
+                child.note.lock().unavailable = Some(error.to_string());
+            })?;
+        record.charge = charge;
+        record.phase = Phase::Ended(saved);
+        records.insert(id, record);
+        Ok(id)
+    }
+}
+
+fn reserve(
+    records: &mut Records,
+    total: &Arc<AtomicUsize>,
+    bytes: usize,
+) -> Result<Charge, Unavailable> {
+    loop {
+        match Charge::reserve(total, bytes) {
+            Err(Unavailable::Full) => {
+                let oldest = records
+                    .iter()
+                    .filter_map(|(id, record)| match &record.phase {
+                        Phase::Live { .. } => None,
+                        Phase::Ended(saved) => Some((*id, saved.ended)),
+                    })
+                    .min_by_key(|(_, ended)| *ended)
+                    .ok_or(Unavailable::Full)?;
+                records.remove(&oldest.0);
+            }
+            result => return result,
+        }
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Unavailable {
-    #[error("a call may have taken effect")]
-    Uncertain,
     #[error("the helper's history is incomplete")]
     Incomplete,
     #[error("the helper's history exceeds 4 MiB")]
@@ -226,46 +547,57 @@ fn check_exchanges(messages: &[ModelMessage]) -> Result<usize, Unavailable> {
     Ok(extra)
 }
 
-pub(crate) struct Failures(Mutex<HashMap<HelperId, Box<Saved>>>);
-
-impl Default for Failures {
-    fn default() -> Self {
-        Self(Mutex::new("children.failed", HashMap::new()))
-    }
-}
-
-impl Failures {
-    pub(crate) fn clear(&self) {
-        self.0.lock().clear();
-    }
-
-    pub(super) fn keep(&self, saved: Box<Saved>) -> HelperId {
-        let id = saved.spawn.id;
-        self.0.lock().insert(id, saved);
-        id
-    }
-
-    pub(crate) fn lookup(&self, id: HelperId, parent: &ParentCall) -> Option<Arc<Spawn>> {
-        let records = self.0.lock();
-        let saved = records.get(&id)?;
-        (parent.claim.as_ref() == Some(&saved.claim)
-            && parent.principal.as_ref() == Some(&saved.principal))
-        .then(|| Arc::clone(&saved.spawn))
-    }
-
-    fn take(&self, spawn: &Arc<Spawn>) -> Option<Box<Saved>> {
-        let id = spawn.id;
-        let mut records = self.0.lock();
-        if !Arc::ptr_eq(&records.get(&id)?.spawn, spawn) {
-            return None;
-        }
-        records.remove(&id)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_idle_histories_expire_and_the_oldest_is_evicted_first() {
+        use crate::children::tests::{Fixture, claim, direct, task};
+        let fixture = Fixture::new(false, Vec::new(), 2).await;
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &claim(
+                "writer",
+                dekopon_broker_protocol::ChatTransportKind::Local,
+                direct("second"),
+                None,
+            ),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
+        for text in ["first", "second"] {
+            fixture
+                .children
+                .run(Arc::clone(&parent), "local-qwen", task(text))
+                .await
+                .unwrap();
+        }
+        let histories = &fixture.live.histories;
+        let runs = parent.origin.notes.lock().runs.snapshot();
+        let first = HelperId(runs[0].id[1..].parse().unwrap());
+        let last = HelperId(runs[1].id[1..].parse().unwrap());
+        assert!(histories.lookup(first, &parent).is_some());
+        assert!(Histories::default().lookup(first, &parent).is_none());
+        {
+            let mut records = histories.records.lock();
+            let Phase::Ended(saved) = &records[&first].phase else {
+                panic!()
+            };
+            let ended = saved.ended;
+            assert!(records[&first].fresh(ended + Duration::from_secs(23 * 3600)));
+            assert!(!records[&first].fresh(ended + Duration::from_secs(24 * 3600)));
+            let total = &fixture.live.histories.retained;
+            let _held: Vec<_> = (0..15)
+                .map(|_| Charge::reserve(total, Charge::PER_HELPER).unwrap())
+                .collect();
+            let _rest =
+                Charge::reserve(total, Charge::TOTAL - total.load(Ordering::Relaxed)).unwrap();
+            let _new = reserve(&mut records, total, 1).unwrap();
+            assert!(!records.contains_key(&first));
+            assert!(records.contains_key(&last));
+        }
+    }
 
     #[test]
     fn pickup_reserves_whole_histories_and_releases_the_space_on_drop() {

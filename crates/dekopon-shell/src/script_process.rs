@@ -19,7 +19,7 @@ use dekopon_broker_protocol::{DescriptorStream, FrameLimits, HARD_MAX_FRAME_BYTE
 use dekopon_concurrency::AsyncMutex;
 use dekopon_core::{env_file::SCRIPT_PROCESS_MARKER, error_chain, tool_output::Strategy};
 use dekopon_process::{
-    AssetChange, CancelHandle, CancelSignal, ExitCode, JobAssets, LimitExceeded, Limits,
+    AssetChange, CancelHandle, CancelSignal, ExitCode, JobArtifacts, LimitExceeded, Limits,
     ProcessLink, ThreadName, TreeContext,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -188,6 +188,7 @@ enum Ran {
 
 #[derive(Deserialize, Serialize)]
 struct Answer {
+    subagents: Vec<dekopon_process::SubagentSummary>,
     ran: Ran,
     result: CapabilityCallResult,
     assets: Vec<AssetChange>,
@@ -196,6 +197,7 @@ struct Answer {
 impl Answer {
     fn unrun(reason: String) -> Self {
         Self {
+            subagents: Vec::new(),
             ran: Ran::NotRun,
             result: CapabilityCallResult::Denied { reason },
             assets: Vec::new(),
@@ -710,7 +712,7 @@ impl<'env> Host<'env> {
     fn tree_of(self, in_job: bool) -> TreeContext {
         let mut tree = self.tree.clone();
         if in_job {
-            tree.job_assets = Some(JobAssets::default());
+            tree.job_artifacts = Some(JobArtifacts::default());
         }
         tree
     }
@@ -750,11 +752,12 @@ impl<'env> Host<'env> {
                 (Ran::NotRun, result)
             }
         };
-        let assets = match (in_job, &tree.job_assets) {
-            (true, Some(assets)) => assets.take_changes(),
-            (true, None) | (false, _) => Vec::new(),
+        let (assets, subagents) = match (in_job, &tree.job_artifacts) {
+            (true, Some(job)) => (job.take_changes(), job.subagents()),
+            (true, None) | (false, _) => (Vec::new(), Vec::new()),
         };
         Answer {
+            subagents,
             ran,
             result,
             assets,

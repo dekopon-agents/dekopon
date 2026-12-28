@@ -103,6 +103,12 @@ impl ConversationTurn {
     }
 
     #[must_use]
+    pub fn with_subagents(mut self, notes: &super::ScriptNotes) -> Self {
+        self.user.push_str(&notes.history);
+        self
+    }
+
+    #[must_use]
     pub fn with_thread_root(mut self, root: ThreadRoot) -> Self {
         self.thread_root = root;
         self
