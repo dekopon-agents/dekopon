@@ -267,10 +267,7 @@ async fn unread_mail_survives_a_cut_but_forgetting_wins_over_the_finishing_worke
     let tree = fixture
         .tree(Duration::from_secs(60))
         .with_cancel(vec![signal]);
-    let turn = fixture.register(
-        &claim("writer", ChatTransportKind::Local, direct("second"), None),
-        &tree,
-    );
+    let turn = fixture.register(&group_claim(SUBJECT), &tree);
     let parent = fixture.call(&turn);
     let (outcome, (id, nested)) = tokio::join!(
         fixture
@@ -314,7 +311,8 @@ async fn unread_mail_survives_a_cut_but_forgetting_wins_over_the_finishing_worke
     );
     let mut restarted = Fixture::new(false, Vec::new(), 1).await;
     restarted.install(DurableStore::acquire(&copy).unwrap().store, &model);
-    let turn = restarted.writer_call();
+    let tree = restarted.tree(Duration::from_secs(60));
+    let turn = restarted.register(&group_claim("drn:slack:user:t0123abc:u8xyz"), &tree);
     let parent = restarted.call(&turn);
     assert!(restarted.live.histories.lookup(nested, &parent).is_none());
     let owner = restarted.subagent_with_id(&turn.scope, id);
@@ -328,7 +326,7 @@ async fn unread_mail_survives_a_cut_but_forgetting_wins_over_the_finishing_worke
     let next = follow_up(&restarted, &parent, id);
     restarted
         .children
-        .run(parent, "local-qwen", next)
+        .run(Arc::clone(&parent), "local-qwen", next)
         .await
         .unwrap();
     let messages = model.prompt(2);
@@ -346,6 +344,23 @@ async fn unread_mail_survives_a_cut_but_forgetting_wins_over_the_finishing_worke
     );
     assert!(messages[index + 1].1.contains("continue"));
     assert!(restarted.broker.runs().is_empty());
+    let first = restarted.register(&group_claim(SUBJECT), &tree);
+    for reader in [&restarted.call(&first), &parent] {
+        let leg = BrokerLeg::connect(restarted.children.client().unwrap(), reader.claim.clone())
+            .await
+            .unwrap();
+        let log = restarted
+            .live
+            .histories
+            .logs(reader, &leg, id, None)
+            .unwrap();
+        assert_eq!(
+            log.contains("urgent direction"),
+            !Arc::ptr_eq(reader, &parent),
+            "{log}"
+        );
+        assert_eq!(log.contains("done"), Arc::ptr_eq(reader, &parent), "{log}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

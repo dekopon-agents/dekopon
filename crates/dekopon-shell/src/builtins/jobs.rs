@@ -29,8 +29,7 @@ pub(crate) enum Display {
     Room(String),
 }
 
-fn room(control: &dyn crate::JobControl, tree: &dekopon_process::TreeContext) -> String {
-    let room = control.room(tree);
+fn room(room: &crate::JobRoom) -> String {
     let seconds = room.runtime.as_secs();
     let time = if seconds >= 60 && seconds.is_multiple_of(60) {
         format!("{} min", seconds / 60)
@@ -114,7 +113,7 @@ pub(crate) fn jobs(
         _ => return Err(CommandFailure::usage("usage: jobs [-l | -p | --result N]")),
     };
     let control = control(context);
-    let lines = control
+    let mut lines: Vec<_> = control
         .list()
         .into_iter()
         .map(|row| {
@@ -148,10 +147,13 @@ pub(crate) fn jobs(
             format!("{line} {text}")
         })
         .collect();
-    let mut result = CommandResult::lines(lines);
-    if !ids_only {
-        result.job = Some(Display::Room(room(control, context.budget.tree())));
+    if ids_only {
+        return Ok(CommandResult::lines(lines));
     }
+    let available = control.room(context.budget.tree());
+    lines.extend(available.helpers.lines().map(str::to_owned));
+    let mut result = CommandResult::lines(lines);
+    result.job = Some(Display::Room(room(&available)));
     Ok(result)
 }
 

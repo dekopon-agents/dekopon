@@ -86,6 +86,10 @@ impl fmt::Display for Step<'_> {
     }
 }
 
+pub(super) fn step_count(request: &HelperRequest) -> usize {
+    steps(request.messages(), 0).count()
+}
+
 fn steps(messages: &[ModelMessage], from: usize) -> impl Iterator<Item = Step<'_>> {
     let start = messages[..from]
         .iter()
@@ -198,13 +202,22 @@ fn page(
 
 impl Histories {
     pub(crate) fn list(&self, parent: &ParentCall, leg: &BrokerLeg) -> String {
-        let required = required_grant(leg);
+        if let Some(viewer) = Viewer::of(parent) {
+            let listing = self.summaries(&viewer, required_grant(leg).as_ref());
+            if !listing.is_empty() {
+                return listing;
+            }
+        }
+        "No subagents of yours in this chat.".to_owned()
+    }
+
+    pub(crate) fn summaries(&self, viewer: &Viewer<'_>, required: Option<&GrantDigest>) -> String {
         let now = SystemTime::now();
         let records = self.records.lock();
         let mut visible: Vec<_> = records
             .values()
             .filter(|record| {
-                record.fresh(now) && record.owned(parent) && record.continuous(required.as_ref())
+                record.fresh(now) && viewer.sees(record) && record.continuous(required)
             })
             .collect();
         visible.sort_unstable_by_key(|record| std::cmp::Reverse(record.identity.started));
@@ -220,8 +233,13 @@ impl Histories {
                 .duration_since(record.identity.started)
                 .unwrap_or_default()
                 .as_secs();
+            let starter = if record.identity.owner.subject == viewer.owner.subject {
+                ""
+            } else {
+                "  (started by somebody else)"
+            };
             let row = format!(
-                "{}  {state:<10} {seconds} s   {}  {}\n",
+                "{}  {state:<10} {seconds} s   {}  {}{starter}\n",
                 spawn.id,
                 spawn.model,
                 spawn.task.replace(crate::config::LINE_BREAKS, " ")
@@ -232,9 +250,6 @@ impl Histories {
                 break;
             }
             listing.push_str(&row);
-        }
-        if listing.is_empty() {
-            return "No subagents of yours in this chat.".to_owned();
         }
         listing.pop();
         listing
@@ -247,36 +262,62 @@ impl Histories {
         id: HelperId,
         before: Option<NonZeroU64>,
     ) -> Result<String, LogError> {
+        let viewer = Viewer::of(parent).ok_or(LogError::Missing(id))?;
         let required = required_grant(leg);
         let now = SystemTime::now();
         let records = self.records.lock();
         let record = records
             .get(&id)
-            .filter(|r| r.fresh(now) && r.owned(parent) && r.continuous(required.as_ref()))
+            .filter(|r| r.fresh(now) && viewer.sees(r) && r.continuous(required.as_ref()))
             .ok_or(LogError::Missing(id))?;
+        let current = record.identity.owner.subject == viewer.owner.subject;
+        let earlier = &record.identity.earlier;
+        let mine = |run: &Run| {
+            run.subject == viewer.owner.subject
+                && required.as_ref().is_none_or(|grant| *grant == run.grant)
+        };
+        if !current && !earlier.iter().any(mine) {
+            return Err(LogError::Missing(id));
+        }
+        let mut runs = earlier.iter();
+        let mut include = |index: usize| {
+            while runs.as_slice().first().is_some_and(|run| index >= run.end) {
+                runs.next();
+            }
+            runs.as_slice().first().map_or(current, mine)
+        };
         let started = record.identity.started;
         let seconds = |end: SystemTime| end.duration_since(started).unwrap_or_default().as_secs();
+        let footer = |line: String| {
+            if current {
+                line
+            } else {
+                "end of your runs".to_owned()
+            }
+        };
         match &record.phase {
             Phase::Live { child, .. } => {
                 let child = child.upgrade().ok_or(LogError::Missing(id))?;
-                drop(records);
                 let log = child.log.lock();
                 if log.bytes > Charge::PER_HELPER {
                     return Err(LogError::Lost(Unavailable::TooLarge.to_string()));
                 }
-                Ok(page(
-                    id,
-                    before,
-                    &log.lines,
-                    &format!("running for {} s", seconds(now)),
-                ))
+                let lines: Vec<_> = log
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, line)| include(i).then_some(line))
+                    .collect();
+                drop(records);
+                let status = footer(format!("running for {} s", seconds(now)));
+                Ok(page(id, before, &lines, &status))
             }
             Phase::Ended(saved) => {
                 let ending = record.identity.state.ending();
-                let mut footer = format!("{} after {} s", ending.name(), seconds(saved.ended));
+                let mut status = format!("{} after {} s", ending.name(), seconds(saved.ended));
                 if !ending.detail().is_empty() {
-                    footer.push_str(": ");
-                    footer.push_str(ending.detail());
+                    status.push_str(": ");
+                    status.push_str(ending.detail());
                 }
                 let lines: Vec<_> = steps(saved.request.messages(), 0)
                     .chain(
@@ -285,8 +326,10 @@ impl Histories {
                             .iter()
                             .map(|message| Step::Message(message.text())),
                     )
+                    .enumerate()
+                    .filter_map(|(i, line)| include(i).then_some(line))
                     .collect();
-                Ok(page(id, before, &lines, &footer))
+                Ok(page(id, before, &lines, &footer(status)))
             }
             Phase::Lost { reason, .. } => Err(LogError::Lost(reason.clone())),
         }

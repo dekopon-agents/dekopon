@@ -300,6 +300,7 @@ impl Unsent {
         match self {
             Self::Unavailable(_) => "unavailable",
             Self::Changed(_) => "model-changed",
+            Self::Undelivered(Undelivered::RunningForOther(_)) => "running-for-other",
             Self::Undelivered(Undelivered::AccessChanged) => "access-changed",
             Self::Undelivered(Undelivered::Mailbox(crate::children::Refused::Finished)) => {
                 "finishing"
@@ -331,6 +332,10 @@ impl IntoResponse for Unsent {
                 format!(
                     "model {name} changed or is missing. Run `dekopon agent models` and start a new subagent"
                 ),
+            ),
+            Self::Undelivered(Undelivered::RunningForOther(id)) => text(
+                StatusCode::CONFLICT,
+                dekopon_shell::JobRefusal::RunningForOther(id).to_string(),
             ),
             Self::Undelivered(Undelivered::AccessChanged) => {
                 text(StatusCode::FORBIDDEN, ACCESS_CHANGED.to_owned())
@@ -472,7 +477,7 @@ pub(super) fn logs_openapi() -> serde_json::Value {
     serde_json::json!({
         "post": {
             "operationId": "readSubagentLogs",
-            "summary": "List your subagents here or read completed steps before an optional step number",
+            "summary": "List subagents here or read your runs' completed steps before an optional step number",
             "description": format!("Sign as {LOGS_OPERATION}. Each reply fits in 64 KiB."),
             "security": [{"brokerAssertion": []}],
             "requestBody": {
@@ -879,6 +884,10 @@ async fn run_child(
         Err(ChildRefusal::Unavailable) => (
             StatusCode::NOT_FOUND,
             "subagent unavailable. Find the ID under the answer or in jobs".to_owned(),
+        ),
+        Err(ChildRefusal::RunningForOther(id)) => (
+            StatusCode::CONFLICT,
+            dekopon_shell::JobRefusal::RunningForOther(id).to_string(),
         ),
         Err(ChildRefusal::Finishing) => (StatusCode::CONFLICT, FINISHING.to_owned()),
         Err(ChildRefusal::AccessChanged) => (StatusCode::FORBIDDEN, ACCESS_CHANGED.to_owned()),

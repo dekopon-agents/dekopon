@@ -5565,7 +5565,9 @@ async fn session_turn(
         });
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
-        calls.turn = Arc::new(cancellation.helper_turn(&memory_stem, Arc::downgrade(&turn)));
+        let mut helpers = cancellation.helper_turn(&memory_stem, Arc::downgrade(&turn));
+        helpers.shared = window.is_some() && (shared_state || room.is_some());
+        calls.turn = Arc::new(helpers);
         if let Some(opens) = &opens {
             turn.opening_room.get_or_init(|| running::OpeningRoom {
                 helpers: Arc::clone(&calls.turn),
@@ -5586,27 +5588,26 @@ async fn session_turn(
     };
     let read_only_run = crate::jobs::ReadOnlyRun::of_turn(&runner.jobs, message);
     if let Some(anchor) = Anchor::for_job(message, route) {
-        leg = leg.with_job_control(Arc::new(
-            JobContext::for_turn(
-                Arc::clone(&runner.jobs),
-                message,
-                anchor,
-                runner.broker.clone(),
-                route.job_limits(),
-            )
-            .with_history(
-                crate::jobs::History {
-                    key: key.clone(),
-                    access: assets.access().clone(),
-                },
-                Arc::clone(&turn),
-            )
-            .within(read_only_run.as_ref())
-            .with_invitation(invitation.clone())
-            .with_assets(Arc::clone(&assets), thread_asset_import.clone())
-            .with_participant(asker_handle.map(participants::Handle::as_str))
-            .with_calls(turn_calls.clone().map(|calls| (calls, route.clone()))),
-        ));
+        leg = JobContext::for_turn(
+            Arc::clone(&runner.jobs),
+            message,
+            anchor,
+            runner.broker.clone(),
+            route.job_limits(),
+        )
+        .with_history(
+            crate::jobs::History {
+                key: key.clone(),
+                access: assets.access().clone(),
+            },
+            Arc::clone(&turn),
+        )
+        .within(read_only_run.as_ref())
+        .with_invitation(invitation.clone())
+        .with_assets(Arc::clone(&assets), thread_asset_import.clone())
+        .with_participant(asker_handle.map(participants::Handle::as_str))
+        .with_calls(turn_calls.clone().map(|calls| (calls, route.clone())))
+        .bind(leg);
     }
     let space_access = leg.space_grants().is_some() && !is_space_wake;
     let is_subscription = message

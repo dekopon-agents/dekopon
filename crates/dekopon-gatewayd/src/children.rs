@@ -73,6 +73,7 @@ pub(crate) enum ChildRefusal {
     Unavailable,
     AccessChanged,
     Finishing,
+    RunningForOther(HelperId),
     UnknownModel,
     UnbudgetedModel,
     Busy,
@@ -97,6 +98,7 @@ pub(crate) enum ModelFailure {
 mod pickup;
 pub(crate) use pickup::{
     Assignment, Destination, HelperId, HelperTurn, Histories, LogError, Unavailable, Undelivered,
+    Viewer, required_grant,
 };
 
 mod report;
@@ -1142,7 +1144,13 @@ pub(crate) mod tests {
         ) -> Parent {
             let identifiers = IdSequence::for_session();
             let invocation = identifiers.next_invocation();
-            let watch = TurnCalls::new(Arc::clone(&self.live), Arc::clone(&self.routes)).bound(
+            let mut calls = TurnCalls::new(Arc::clone(&self.live), Arc::clone(&self.routes));
+            if claim.scope.as_ref().is_some_and(|scope| {
+                scope.conversation.kind == ConversationKind::GroupDirectMessage
+            }) {
+                Arc::get_mut(&mut calls.turn).unwrap().shared = true;
+            }
+            let watch = calls.bound(
                 &identifiers,
                 &BoundRoute {
                     memory: self.memory,
@@ -1453,6 +1461,68 @@ pub(crate) mod tests {
                 (Ok(_), Err(ChildRefusal::Finishing)) | (Err(ChildRefusal::Finishing), Ok(_))
             ),
             "{one:?} {two:?}"
+        );
+        assert_eq!(fixture.script.calls(), 2);
+    }
+
+    fn group_claim(subject: &str) -> Attestation {
+        let mut speaker = claim(
+            "writer",
+            ChatTransportKind::Slack,
+            Conversation {
+                kind: ConversationKind::GroupDirectMessage,
+                ..direct("group")
+            },
+            None,
+        );
+        speaker.subjects = AttestedSubject::one(subject.parse().unwrap()).unwrap();
+        speaker
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_speakers_who_saw_the_same_ended_run_cannot_both_resume_it() {
+        let mut fixture = Fixture::new(false, Vec::new(), 3).await;
+        fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
+        fixture.broker.messaging.store(true, Ordering::Release);
+        let tree = fixture.tree(Duration::from_secs(60));
+        let first = fixture.register(&group_claim(SUBJECT), &tree);
+        let second = fixture.register(&group_claim("drn:slack:user:t0123abc:u8xyz"), &tree);
+        let parent = fixture.call(&first);
+        fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("review"))
+            .await
+            .unwrap();
+        fixture.drain().await;
+        let id = first_id(&parent);
+        let resume = |speaker: &Parent| {
+            let parent = fixture.call(speaker);
+            let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, &parent) else {
+                panic!("missing {id}")
+            };
+            fixture.children.run(
+                parent,
+                "local-qwen",
+                Assignment::Continue(spawn, "[wait on pickup]".into(), None),
+            )
+        };
+        let (one, two) = (resume(&first), resume(&second));
+        tokio::pin!(one, two);
+        let (lost, winner) = tokio::select! {
+            result = &mut one => (result, two),
+            result = &mut two => (result, one),
+        };
+        assert!(
+            matches!(lost, Err(ChildRefusal::RunningForOther(other)) if other == id),
+            "{lost:?}"
+        );
+        let (stopped, ()) = tokio::join!(winner, async {
+            fixture.script.entered().await;
+            assert!(fixture.live.histories.only_live_child().stop());
+        });
+        assert!(
+            matches!(stopped, Err(ChildRefusal::Stopped(Ok(other))) if other == id),
+            "{stopped:?}"
         );
         assert_eq!(fixture.script.calls(), 2);
     }

@@ -473,6 +473,10 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         (&["agent", "message", "--help"], PICKUP),
         (&["--help"], "message a running or ended subagent"),
         (&["agent", "spawn", "--help"], PICKUP),
+        (
+            &["agent", "spawn", "--help"],
+            "If a finished subagent here already looked into this, message its ID whoever started it. It keeps what it read.",
+        ),
         (&["--help"], "or the agent that started you"),
         (
             &["agent", "spawn", "--help"],

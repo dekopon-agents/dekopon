@@ -166,12 +166,22 @@ struct Identity {
     state: AtRestart,
     waiting: Vec<HelperId>,
     owner: JobOwner,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<Run>,
     memory: Arc<str>,
     room: Option<Arc<str>>,
     agent: AgentId,
     parent: Option<HelperId>,
     grant: GrantDigest,
     spawn: Arc<Spawn>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Run {
+    subject: String,
+    grant: GrantDigest,
+    end: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -193,6 +203,11 @@ impl AtRestart {
 impl Identity {
     fn bytes(&self) -> usize {
         self.owner.bytes()
+            + self
+                .earlier
+                .iter()
+                .map(|run| size_of::<Run>() + run.subject.len())
+                .sum::<usize>()
             + self.agent.as_str().len()
             + self.memory.len()
             + self.room.as_deref().map_or(0, str::len)
@@ -208,21 +223,64 @@ struct Record {
     charge: Charge,
 }
 
-impl Record {
-    fn owned(&self, parent: &ParentCall) -> bool {
-        self.identity.parent == parent.origin.parent
-            && parent.claim.as_ref().is_some_and(|claim| {
-                self.identity.agent == claim.agent
-                    && JobOwner::from_claim(claim).as_ref() == Some(&self.identity.owner)
-            })
-            && self.in_memory(&parent.origin.turn, parent.origin.route.memory)
+pub(crate) struct Viewer<'a> {
+    pub(crate) owner: std::borrow::Cow<'a, JobOwner>,
+    pub(crate) turn: &'a Arc<HelperTurn>,
+    pub(crate) agent: &'a AgentId,
+    pub(crate) memory: crate::config::MemoryPolicy,
+    pub(crate) parent: Option<HelperId>,
+}
+
+impl<'a> Viewer<'a> {
+    fn of(parent: &'a ParentCall) -> Option<Self> {
+        let claim = parent.claim.as_ref()?;
+        Some(Self {
+            owner: std::borrow::Cow::Owned(JobOwner::from_claim(claim)?),
+            turn: &parent.origin.turn,
+            agent: &claim.agent,
+            memory: parent.origin.route.memory,
+            parent: parent.origin.parent,
+        })
     }
 
+    fn sees(&self, record: &Record) -> bool {
+        let saved = &record.identity;
+        saved.agent == *self.agent
+            && saved.parent == self.parent
+            && record.in_memory(self.turn, self.memory)
+            && (saved.owner == *self.owner
+                || (self.turn.shared
+                    && record.turn.is_none()
+                    && (saved.memory == self.turn.memory
+                        || saved.room.as_ref() == Some(&self.turn.memory))))
+    }
+}
+
+impl Record {
     fn in_memory(&self, turn: &Arc<HelperTurn>, memory: crate::config::MemoryPolicy) -> bool {
         match (&self.turn, memory.window()) {
             (Some(saved), None) => saved.ptr_eq(&Arc::downgrade(turn)),
             (None, Some(_)) => true,
             (None, None) | (Some(_), Some(_)) => false,
+        }
+    }
+
+    fn check_pickup(
+        &self,
+        spawn: &Arc<Spawn>,
+        owner: &JobOwner,
+        leg: &BrokerLeg,
+    ) -> Result<(), ChildRefusal> {
+        if !self.accepts(leg) {
+            return Err(ChildRefusal::AccessChanged);
+        }
+        match self.phase {
+            Phase::Live { .. } if self.identity.owner.subject != owner.subject => {
+                Err(ChildRefusal::RunningForOther(spawn.id))
+            }
+            Phase::Ended(_) if Arc::ptr_eq(&self.identity.spawn, spawn) => Ok(()),
+            Phase::Lost { .. } => Err(ChildRefusal::Unavailable),
+            Phase::Ended(_) | Phase::Live { .. } => Err(ChildRefusal::Finishing),
         }
     }
 
@@ -251,7 +309,7 @@ impl Record {
     }
 }
 
-fn required_grant(leg: &BrokerLeg) -> Option<GrantDigest> {
+pub(crate) fn required_grant(leg: &BrokerLeg) -> Option<GrantDigest> {
     match leg.continuity_policy() {
         ContinuityPolicy::Relaxed => None,
         ContinuityPolicy::Paranoid => Some(GrantDigest::of(&leg.granted())),
@@ -264,6 +322,7 @@ type Records = HashMap<HelperId, Record>;
 pub(crate) struct HelperTurn {
     pub(crate) foreground: crate::session::Foreground,
     pub(crate) memory: Arc<str>,
+    pub(crate) shared: bool,
     room: OnceLock<Arc<str>>,
     records: OnceLock<Arc<Mutex<Records>>>,
     file: Weak<crate::session::TurnFile>,
@@ -278,6 +337,7 @@ impl HelperTurn {
         Self {
             foreground,
             memory: Arc::from(memory),
+            shared: false,
             room: OnceLock::new(),
             records: OnceLock::new(),
             file,
@@ -322,6 +382,7 @@ impl Default for Histories {
 }
 
 pub(crate) enum Undelivered {
+    RunningForOther(HelperId),
     AccessChanged,
     Mailbox(Refused),
 }
@@ -628,39 +689,38 @@ impl Histories {
         }
     }
 
-    pub(crate) fn stop_outside_job(
+    pub(crate) fn stop(
         &self,
         id: HelperId,
-        owner: &JobOwner,
-        turn: &Arc<HelperTurn>,
-        route: &crate::routes::BoundRoute,
+        viewer: &Viewer<'_>,
+        required: Option<&GrantDigest>,
     ) -> Option<Result<(), JobRefusal>> {
-        let records = self.records.lock();
-        let record = records.get(&id).filter(|record| {
-            record.identity.owner == *owner
-                && record.identity.agent == route.agent
-                && record.identity.parent.is_none()
-                && record.in_memory(turn, route.memory)
-                && record.fresh(SystemTime::now())
-        })?;
-        match &record.phase {
-            Phase::Live { job: Some(_), .. } => None,
-            Phase::Live { job: None, child }
-                if child.upgrade().is_some_and(|child| child.stop()) =>
-            {
-                Some(Ok(()))
-            }
-            Phase::Live { job: None, .. } | Phase::Ended(_) | Phase::Lost { .. } => {
-                Some(Err(JobRefusal::SubagentEnded(id)))
-            }
-        }
-    }
-
-    pub(crate) fn lookup(&self, id: HelperId, parent: &ParentCall) -> Option<Destination> {
         let records = self.records.lock();
         let record = records
             .get(&id)
-            .filter(|record| record.owned(parent) && record.fresh(SystemTime::now()))?;
+            .filter(|record| viewer.sees(record) && record.fresh(SystemTime::now()))?;
+        if record.identity.owner != *viewer.owner && !record.continuous(required) {
+            return None;
+        }
+        Some(match &record.phase {
+            Phase::Live { .. } if record.identity.owner.subject != viewer.owner.subject => {
+                Err(JobRefusal::RunningForOther(id))
+            }
+            Phase::Live { child, .. } if child.upgrade().is_some_and(|child| child.stop()) => {
+                Ok(())
+            }
+            Phase::Live { .. } | Phase::Ended(_) | Phase::Lost { .. } => {
+                Err(JobRefusal::SubagentEnded(id))
+            }
+        })
+    }
+
+    pub(crate) fn lookup(&self, id: HelperId, parent: &ParentCall) -> Option<Destination> {
+        let viewer = Viewer::of(parent)?;
+        let records = self.records.lock();
+        let record = records
+            .get(&id)
+            .filter(|record| viewer.sees(record) && record.fresh(SystemTime::now()))?;
         let model = &record.identity.spawn.model;
         if !parent.origin.routes.models.get(model).is_some_and(|config| {
             fingerprint(config).inspect_err(|error| {
@@ -693,6 +753,9 @@ impl Histories {
         if !record.accepts(leg) {
             return Err(Undelivered::AccessChanged);
         }
+        if record.identity.owner.subject != message.who.person.canonical() {
+            return Err(Undelivered::RunningForOther(spawn.id));
+        }
         match &record.phase {
             Phase::Live { child, job } => {
                 let child = child
@@ -724,8 +787,7 @@ impl Histories {
         launch: Launch<'_>,
     ) -> Result<Attempt, ChildRefusal> {
         let id = child.id;
-        let claim = parent.claim.as_ref().ok_or(ChildRefusal::Unavailable)?;
-        let owner = JobOwner::from_claim(claim).ok_or(ChildRefusal::Unavailable)?;
+        let viewer = Viewer::of(parent).ok_or(ChildRefusal::Unavailable)?;
         let grant = GrantDigest::of(&leg.granted());
         let mut records = self.records.lock();
         self.expire(&mut records);
@@ -734,6 +796,7 @@ impl Histories {
         }
         let mut memory = Arc::clone(&parent.origin.turn.memory);
         let mut room = parent.origin.turn.room.get().cloned();
+        let mut earlier = Vec::new();
         let (spawn, charge, opening) = match assignment {
             Assignment::Start(task, body) => {
                 if records.contains_key(&id) {
@@ -759,8 +822,8 @@ impl Histories {
                     cache_key: crate::cache_key::for_subagent().map_err(failed)?,
                 });
                 let bytes = spawn.bytes()
-                    + owner.bytes()
-                    + claim.agent.as_str().len()
+                    + viewer.owner.bytes()
+                    + viewer.agent.as_str().len()
                     + memory.len()
                     + room.as_deref().map_or(0, str::len);
                 let charge = self.reserve(&mut records, bytes).map_err(failed)?;
@@ -769,16 +832,9 @@ impl Histories {
             Assignment::Continue(spawn, direction, receipt) => {
                 let record = records
                     .get(&id)
-                    .filter(|r| r.owned(parent))
+                    .filter(|r| viewer.sees(r))
                     .ok_or(ChildRefusal::Unavailable)?;
-                match record.phase {
-                    Phase::Ended(_) if Arc::ptr_eq(&record.identity.spawn, &spawn) => {}
-                    Phase::Lost { .. } => return Err(ChildRefusal::Unavailable),
-                    Phase::Ended(_) | Phase::Live { .. } => return Err(ChildRefusal::Finishing),
-                }
-                if !record.accepts(leg) {
-                    return Err(ChildRefusal::AccessChanged);
-                }
+                record.check_pickup(&spawn, &viewer.owner, leg)?;
                 let record = records.remove(&id).ok_or(ChildRefusal::Unavailable)?;
                 if record.identity.room.is_some() {
                     memory = record.identity.memory;
@@ -797,6 +853,16 @@ impl Histories {
                 } = *saved;
                 for shown in pending {
                     request.append_unread(shown);
+                }
+                earlier = record.identity.earlier;
+                if record.identity.owner.subject != viewer.owner.subject
+                    || (parent.origin.turn.shared && record.identity.grant != grant)
+                {
+                    earlier.push(Run {
+                        subject: record.identity.owner.subject,
+                        grant: record.identity.grant,
+                        end: logs::step_count(&request),
+                    });
                 }
                 if let Some(receipt) = &receipt {
                     receipt.accept();
@@ -829,11 +895,12 @@ impl Histories {
                     started: SystemTime::now(),
                     state: AtRestart::Running,
                     waiting: Vec::new(),
-                    owner,
+                    owner: viewer.owner.into_owned(),
+                    earlier,
                     memory,
                     room,
                     grant,
-                    agent: claim.agent.clone(),
+                    agent: viewer.agent.clone(),
                     parent: parent.origin.parent,
                     spawn: Arc::clone(&spawn),
                 },
