@@ -809,25 +809,24 @@ impl SessionWakes {
                 Err(WakeRefusal::NoButtons)
             };
         };
-        let kind = match (policy, asked) {
+        match (policy, asked) {
             (RepeatPolicy::Yes, _) | (RepeatPolicy::Ask, true) => return Ok(()),
-            (RepeatPolicy::Ask, false) => QuestionKind::RepeatingWakes,
             (RepeatPolicy::Never, false) => return Err(WakeRefusal::Never),
             (RepeatPolicy::NotUntil(date), false) => return Err(WakeRefusal::Paused(date)),
-            (RepeatPolicy::Never | RepeatPolicy::NotUntil(_), true) => {
-                let key = serde_json::json!([self.principal, parameters()]);
-                let id = Sha256::digest(key.to_string()).into();
-                if let Audience::ApprovedOnce { proposal, used } = &self.audience
-                    && *proposal == id
-                    && used.set(()).is_ok()
-                {
-                    return Ok(());
-                }
-                QuestionKind::ConfirmRepeat(id)
-            }
-        };
+            (RepeatPolicy::Ask, false)
+            | (RepeatPolicy::Never | RepeatPolicy::NotUntil(_), true) => {}
+        }
+        let key = serde_json::json!([self.principal, parameters()]);
+        let id = Sha256::digest(key.to_string()).into();
+        if asked
+            && let Audience::ApprovedOnce { proposal, used } = &self.audience
+            && *proposal == id
+            && used.set(()).is_ok()
+        {
+            return Ok(());
+        }
         Err(WakeRefusal::Offer(Box::new(dekopon_shell::Question {
-            kind,
+            kind: QuestionKind::ConfirmRepeat(id),
             question: format!(
                 "{}\n\nYes also lets me set future repeating reminders and GitHub watches for you across chats. Just this once allows only this one. The other choices skip this and stop suggestions for 30 days or forever.",
                 proposal()

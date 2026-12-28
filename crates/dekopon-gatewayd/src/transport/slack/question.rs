@@ -51,8 +51,7 @@ impl Pending {
     fn decision(&self, index: usize, label: &str) -> Option<Decision> {
         let proposal = match self.question.kind {
             QuestionKind::Ask => return Some(Decision::default()),
-            QuestionKind::RepeatingWakes => None,
-            QuestionKind::ConfirmRepeat(proposal) => Some(proposal),
+            QuestionKind::ConfirmRepeat(proposal) => proposal,
         };
         let &(expected, choice) = crate::wake::REPEAT_ANSWERS.get(index)?;
         if label != expected {
@@ -71,7 +70,7 @@ impl Pending {
         };
         Some(Decision {
             save: choice,
-            repeat_once: proposal.filter(|_| choice.is_none()),
+            repeat_once: choice.is_none().then_some(proposal),
             instruction,
         })
     }
@@ -328,7 +327,7 @@ fn notification(kind: QuestionKind, text: &str, answer: Option<&str>) -> String 
     let selection = answer.map_or_else(String::new, |answer| format!("\n{answer}"));
     let limit = match kind {
         QuestionKind::Ask => return format!("{}{selection}", notification_text(text)),
-        QuestionKind::RepeatingWakes | QuestionKind::ConfirmRepeat(_) => {
+        QuestionKind::ConfirmRepeat(_) => {
             NOTIFICATION_MAX_LENGTH.saturating_sub(notification_length(&selection))
         }
     };

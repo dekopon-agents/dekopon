@@ -426,7 +426,7 @@ async fn a_long_repeat_offer_and_its_choice_survive_restart_in_one_message() {
     let limit = format!("{}<🔎&", "a".repeat(2_997));
     for (proposal, count) in [(long_watch(), 2), (format!("{limit}>"), 2), (limit, 1)] {
         let question = Question {
-            kind: dekopon_shell::QuestionKind::RepeatingWakes,
+            kind: dekopon_shell::QuestionKind::ConfirmRepeat([7; 32]),
             question: proposal,
             choices: crate::wake::REPEAT_ANSWERS
                 .map(|(label, _)| label.to_owned())

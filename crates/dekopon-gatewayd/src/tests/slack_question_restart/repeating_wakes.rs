@@ -550,6 +550,10 @@ async fn offer(
     let [post] = offer.posts.as_slice() else {
         panic!("expected one offer: {:?}", offer.posts);
     };
+    repeat_offer(post)
+}
+
+fn repeat_offer(post: &Value) -> Value {
     let buttons = post["blocks"][1]["elements"].as_array().unwrap();
     assert_eq!(
         buttons
@@ -559,6 +563,70 @@ async fn offer(
         REPEAT_LABELS
     );
     as_slack_returns(post.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn just_this_once_honors_a_pending_suggestion_after_another_thread_saves_a_refusal() {
+    let routes = routes().await;
+    let link = "https://github.com/acme/widget/actions/workflows/ci.yml";
+    let watch = format!("wake on {link} check --where branch=main");
+    let other = "1700000000.000002";
+    let in_thread = |id| inbound_at(Chat::Group, other, id, "Review the work");
+    for (first, second, changed) in [
+        (watch.as_str(), REPEAT, REPEAT.replace("1d", "1h")),
+        (REPEAT, watch.as_str(), watch.replace("main", "next")),
+    ] {
+        let requested = format!("{second} --asked");
+        let changed = format!("{changed} --asked");
+        let twice = format!("{requested}; {requested}");
+        for (refusal, restarted) in [(2, false), (3, true)] {
+            for (command, prompts, count) in [(&requested, 0, 1), (&changed, 1, 0), (&twice, 1, 1)]
+            {
+                let directory = temporary();
+                let path = directory.path();
+                assert_eq!(saved_policy(path, &routes), RepeatPolicy::Ask);
+                let declined = offer(path, &routes, inbound(Chat::Group, "Review"), first).await;
+                let pending = turn(path, &routes, "alice", in_thread(other), second).await;
+                let [post] = pending.posts.as_slice() else {
+                    panic!("expected one suggestion: {:?}", pending.posts);
+                };
+                let shown = repeat_offer(post);
+                assert_eq!(declined["thread_ts"], ROOT);
+                assert_eq!(shown["thread_ts"], other);
+                press(path, &routes, &declined, refusal, None).await;
+                let saved = saved_policy(path, &routes);
+                assert!(matches!(
+                    (refusal, &saved),
+                    (2, RepeatPolicy::NotUntil(_)) | (3, RepeatPolicy::Never)
+                ));
+                let driver = (!restarted).then_some(pending.driver);
+                let answer = press(path, &routes, &shown, 1, driver).await;
+                assert!(answer.text.contains("--asked for this one only"));
+                assert!(stored_wakes(&wake_store(path)).is_empty());
+                let resumed = turn(path, &routes, "alice", answer, command).await;
+                assert_eq!(resumed.posts.len(), prompts, "{command}");
+                let rows = stored_wakes(&wake_store(path));
+                assert_eq!(rows.len(), count, "{command}");
+                assert_eq!(saved_policy(path, &routes), saved);
+                if let [row] = rows.as_slice() {
+                    assert_eq!(row["anchor"]["conversation"]["thread"], other);
+                    if second == REPEAT {
+                        assert_eq!(row["note"], "Look at the open pull requests.");
+                        assert_eq!(row["kind"]["everySeconds"], 86400);
+                    } else {
+                        assert_eq!(row["note"], "check");
+                        assert_eq!(row["kind"]["target"], json!([link]));
+                        assert_eq!(row["kind"]["branches"], json!(["main"]));
+                    }
+                }
+                if prompts == 0 {
+                    offer(path, &routes, in_thread("1700000000.000300"), &requested).await;
+                    assert_eq!(stored_wakes(&wake_store(path)), rows);
+                    assert_eq!(saved_policy(path, &routes), saved);
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
