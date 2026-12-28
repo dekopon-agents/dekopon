@@ -109,6 +109,10 @@ impl<I: CapabilityInvoker> ShellRuntime<I> {
 }
 
 impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
+    fn take_uncertain_call(&self) -> bool {
+        self.invoker.take_uncertain_call()
+    }
+
     fn questions(&self) -> Option<&dekopon_shell::Questions> {
         self.invoker.questions()
     }
@@ -443,11 +447,6 @@ impl BrokerLeg {
     }
 
     #[must_use]
-    pub fn has_uncertain_call(&self) -> bool {
-        self.uncertain.load(Ordering::Acquire)
-    }
-
-    #[must_use]
     pub fn effective_capabilities(&self) -> Vec<EffectiveCapabilityView> {
         self.effective_capabilities.clone()
     }
@@ -613,6 +612,10 @@ impl CapabilityInvoker for BrokerLeg {
 
     fn cancel_signals(&self) -> Vec<CancelSignal> {
         vec![self.cancel.clone()]
+    }
+
+    fn take_uncertain_call(&self) -> bool {
+        self.uncertain.swap(false, Ordering::AcqRel)
     }
 
     fn script_started(&self, tree: &mut TreeContext) {

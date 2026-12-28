@@ -339,6 +339,7 @@ impl Recovered {
                 .unwrap_or_default()
                 .min(record.limit);
             let result = Arc::new(JobResult {
+                subagents: Vec::new(),
                 outcome: JobOutcome::Interrupted,
                 exit: ExitCode::CANCELLED,
                 output: record.output.output("gateway restarted"),

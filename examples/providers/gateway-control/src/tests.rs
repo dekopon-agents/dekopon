@@ -471,11 +471,12 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
     for (args, wanted) in [
         (&["--help"][..], PICKUP),
         (&["agent", "message", "--help"], PICKUP),
-        (&["--help"], "message a running subagent"),
+        (&["--help"], "message a running or ended subagent"),
+        (&["agent", "spawn", "--help"], PICKUP),
         (&["--help"], "or the agent that started you"),
         (
             &["agent", "spawn", "--help"],
-            "\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  To message it while it runs, start it with & and find its number with jobs.\n",
+            "\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n",
         ),
         (
             &["agent", "message", "--help"],

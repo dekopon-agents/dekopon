@@ -2401,6 +2401,7 @@ impl<'a> Evaluator<'a> {
         }
         let exit = ran.exit_code;
         let result = crate::JobResult {
+            subagents: Vec::new(),
             exit,
             outcome: match limit {
                 Some(LimitExceeded::Cancelled) => JobOutcome::Cancelled,

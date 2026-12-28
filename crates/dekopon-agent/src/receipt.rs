@@ -66,6 +66,14 @@ impl ReadReceipt {
         }))
     }
 
+    #[must_use]
+    pub fn was_accepted(&self) -> bool {
+        match *self.0.reading.lock() {
+            Reading::Offered => false,
+            Reading::Waiting | Reading::Recorded => true,
+        }
+    }
+
     pub fn accept(&self) {
         let mut reading = self.0.reading.lock();
         match *reading {

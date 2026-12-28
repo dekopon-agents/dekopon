@@ -296,7 +296,7 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
         charged(script_call("dekopon agent models"), 10, 2),
         charged(
             script_call(
-                "printf '%s' 'changed line' | dekopon agent spawn --model local-qwen --effort high 'review this'",
+                r#"X=$(printf '%s' 'changed line' | dekopon agent spawn --model local-qwen --effort high 'review this'); printf '<%s>' "$X""#,
             ),
             10,
             2,
@@ -377,7 +377,12 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
         tool_message(&reviewer, 1),
         "local-qwen  qwen3 [you]\n[exit code: 0]"
     );
-    assert_eq!(tool_message(&writer, 2), "No issues found.\n[exit code: 0]");
+    let captured = tool_message(&writer, 2);
+    let id = run_id(&captured);
+    assert_eq!(
+        captured,
+        format!("<No issues found.>\n[exit code: 0]\n[{id} local-qwen \"review this\"]")
+    );
     assert_eq!(
         tool_message(&writer, 3),
         format!(
@@ -630,7 +635,7 @@ async fn assert_spawn_ungranted(broker: &ResolvedBroker) {
     let page = &ungranted.command_word_help["dekopon"];
     assert!(
         page.contains("dekopon agent models")
-            && page.contains("message a running subagent")
+            && page.contains("message a running or ended subagent")
             && page
                 .split_once("not granted in this chat: ")
                 .is_some_and(|(_, denied)| denied.contains(MESSAGE) && denied.contains(MODELS)),
@@ -790,11 +795,12 @@ async fn jobs_lists_live_children_with_or_without_the_brokers_message_grant() {
         reviewer.wait_until_entered().await;
         run("message").await;
         let listing = tool_message(&writer, 3);
+        let id = run_id(&listing);
         let (_, left) = listing
-            .split_once("[subagent local-qwen ")
+            .split_once(" local-qwen ")
             .unwrap_or_else(|| panic!("{listing}"));
         assert!(
-            left.split_once("s left]")
+            left.split_once("s left \"review\"]")
                 .unwrap()
                 .0
                 .parse::<u64>()
@@ -842,7 +848,8 @@ async fn jobs_lists_live_children_with_or_without_the_brokers_message_grant() {
         run("finished").await;
         let listing = tool_message(&writer, 7);
         assert!(
-            listing.contains("[1] succeeded") && !listing.contains("[subagent"),
+            listing.contains("[1] succeeded")
+                && listing.contains(&format!("[{id} local-qwen \"review\"]")),
             "{listing}"
         );
         let mut requests = vec![("POST", "/v1/subagents/local-qwen")];
@@ -2297,9 +2304,13 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
     )
     .await;
     runner.thread_owner.drain().await;
-    assert_eq!(writer.last(2), "all done\n[exit code: 0]");
+
     let failure = writer.last(1);
     let id = failed_helper(&failure);
+    assert_eq!(
+        writer.last(2),
+        format!("all done\n[exit code: 0]\n[{id} local-qwen \"read this\"]")
+    );
     serving
         .finish(&[
             ("POST", "/v1/subagents/local-qwen"),
@@ -2327,7 +2338,6 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
             .0
             >= 355
     );
-    assert_eq!(calls.retained.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2408,9 +2418,207 @@ async fn forgetting_a_record_drops_pickup_before_the_parent_turn_ends() {
         writer.last(4)
     );
     assert!(
-        writer.last(5).contains("helper unavailable"),
+        writer.last(5).contains("of yours in this chat"),
         "{}",
         writer.last(5)
     );
     assert_eq!(reviewer.requests(), 1);
+}
+
+fn run_id(text: &str) -> &str {
+    text.split('[')
+        .filter_map(|line| line.split_once(' '))
+        .find_map(|(id, _)| id.strip_prefix('s')?.parse::<u64>().ok().map(|_| id))
+        .unwrap_or_else(|| panic!("no subagent ID in {text}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_delivers_the_answer_and_other_output_when_the_history_is_too_large() {
+    for via_notice in [true, false] {
+        let directory = temporary();
+        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+        let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+        let settled = room.settled();
+        let start = "{ echo before; dekopon agent spawn --model local-qwen review; } &";
+        if via_notice {
+            writer
+                .then(move |_| script_call(start))
+                .then(|_| answer("Started."));
+        } else {
+            writer.then(move |_| script_call(&format!("{start} wait 1")));
+        }
+        writer
+            .then(|_| script_call("jobs --result 1"))
+            .then(|_| answer("Done."));
+        reviewer
+            .then(move |_| {
+                if via_notice {
+                    settled(1);
+                }
+                let mut call = script_call("echo settled");
+                call.content = Some("x".repeat(4 * 1024 * 1024));
+                call
+            })
+            .then(|_| answer("Checked."));
+        room.converse(if via_notice { 2 } else { 1 }).await;
+        let delivery = if via_notice {
+            writer
+                .prompt(2)
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            writer.last(1)
+        };
+        let id = run_id(&delivery).to_owned();
+        for output in [delivery, writer.last(if via_notice { 3 } else { 2 })] {
+            assert!(
+                output.contains(&id)
+                    && output.contains("review")
+                    && output.contains("before")
+                    && output.contains("Checked."),
+                "{output}"
+            );
+            assert!(output.contains("history exceeds 4 MiB"), "{output}");
+        }
+        assert_eq!(reviewer.asked(), 2);
+        room.serving
+            .finish(&[("POST", "/v1/subagents/local-qwen")])
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tagged_and_followed_turns_share_the_job_and_resume_its_subagent_by_id() {
+    use crate::follow::{FollowHome, FollowTable, FollowTicket};
+    for tagged_first in [true, false] {
+        let directory = temporary();
+        let writer = Arc::new(Steps::default());
+        let reviewer = Arc::new(Steps::default());
+        let policy =
+            asking_policy().replace(r#"principal == Dekopon::Principal::"alice""#, "principal");
+        let mut room = AskingRoom::open_on(
+            directory.path(),
+            &writer,
+            &reviewer,
+            owned_slack_message("Check", false),
+            routes().await,
+            &policy,
+        )
+        .await;
+        let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+        Arc::get_mut(&mut room.runner).unwrap().follow = Some(Arc::clone(&table));
+        let mut bound = route(&room.routes, "writer");
+        bound.follow = true;
+        bound.memory = MemoryPolicy::Persistent(window());
+        bound.memory_knobs = Some(knobs(window()));
+        bound.limits.max_steps = 8;
+        bound.limits.max_capability_calls = 8;
+        let key = bound.follow_key(&owned_slack_message("Check", false).conversation);
+        table
+            .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
+            .unwrap();
+        let FollowTicket::Active { invitation, .. } = table.ticket(&key, SystemTime::now()) else {
+            panic!()
+        };
+        writer
+            .then(|_| script_call("dekopon agent spawn --model local-qwen 'Read the fixture.' &"))
+            .then(|_| answer("Started."))
+            .then(|_| script_call("wait 1"))
+            .then(|_| script_call("jobs --result 1"))
+            .then(|prompt| {
+                let id = run_id(
+                    &prompt
+                        .iter()
+                        .rev()
+                        .find(|(_, text)| text.contains("[s") && text.contains("local-qwen"))
+                        .unwrap()
+                        .1,
+                );
+                script_call(&format!("dekopon agent message {id} 'What color?'"))
+            })
+            .then(|_| answer("Green."))
+            .then(|_| answer("Done."));
+        reviewer
+            .then(|_| script_call("echo fixture-green"))
+            .then(|_| answer("Checked."))
+            .then(|_| answer("green"));
+        for (index, tagged) in [tagged_first, !tagged_first, tagged_first]
+            .into_iter()
+            .enumerate()
+        {
+            let mut inbound =
+                owned_slack_message(["Check", "What color?", "Thanks"][index], !tagged);
+            inbound.transport = bound.transport.to_string();
+            inbound.thread_continuation = None;
+            inbound.slack_private_follow = true;
+            inbound.slack_room_text = Some(crate::transport::SlackRoomText::Authored(
+                inbound.text.clone(),
+            ));
+            let number = format!("1700000000.{:06}", index + 2);
+            inbound.message_id = if tagged {
+                MessageId::Native(number)
+            } else {
+                MessageId::Follow(number, invitation)
+            };
+            run_session_serving(
+                Arc::clone(&room.runner),
+                bound.clone(),
+                (inbound, Default::default()),
+                Arc::clone(&room.driver) as Arc<dyn ChatDriver>,
+                room.generation.load().serving(Some(&room.calls)),
+                |_, _| None,
+            )
+            .await;
+            room.runner.thread_owner.drain().await;
+        }
+        let wait = writer.last(3);
+        assert!(
+            wait.contains("Checked.") && !wait.contains("fixture-green"),
+            "{wait}"
+        );
+        let id = run_id(&wait);
+        let result = writer.last(4);
+        assert!(
+            result.contains(id)
+                && result.contains("Read the fixture.")
+                && result.contains("Checked."),
+            "{result}"
+        );
+        assert_eq!(
+            writer.last(5),
+            format!("green\n[exit code: 0]\n[{id} local-qwen \"Read the fixture.\"]")
+        );
+        assert!(
+            writer
+                .prompt(6)
+                .iter()
+                .any(|(_, text)| text.contains(id) && text.contains("green")),
+            "{:?}",
+            writer
+                .prompt(6)
+                .iter()
+                .filter(|(role, _)| role != "system")
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(reviewer.asked(), 3);
+        let prompt = reviewer.prompt(2);
+        assert_eq!(
+            prompt
+                .iter()
+                .filter(|(role, text)| role == "tool" && text.contains("fixture-green"))
+                .count(),
+            1
+        );
+        assert!(prompt[prompt.len() - 2].1.contains("Checked."));
+        assert!(prompt.last().unwrap().1.ends_with("What color?"));
+        assert_eq!(room.driver.replies(), ["Started.", "Green.", "Done."]);
+        room.serving
+            .finish(&[
+                ("POST", "/v1/subagents/local-qwen"),
+                ("POST", &format!("{MESSAGE_PATH}/{id}")),
+            ])
+            .await;
+    }
 }

@@ -218,6 +218,7 @@ impl JobOutput {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JobResult {
+    pub subagents: Vec<dekopon_process::SubagentSummary>,
     pub outcome: JobOutcome,
     pub exit: ExitCode,
     pub output: JobOutput,

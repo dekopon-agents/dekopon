@@ -96,8 +96,37 @@ pub enum JobState {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SubagentSummary {
+    pub id: String,
     pub model: String,
-    pub remaining: Duration,
+    pub task: String,
+    pub remaining: Option<Duration>,
+    pub unread: usize,
+    pub unavailable: Option<String>,
+}
+
+impl fmt::Display for SubagentSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{} {}", self.id, self.model)?;
+        if let Some(time) = self.remaining {
+            write!(f, " {}s left", time.as_secs())?;
+        }
+        write!(f, " {:?}", self.task)?;
+        if self.unread > 0 {
+            let noun = if self.unread == 1 {
+                "message"
+            } else {
+                "messages"
+            };
+            write!(f, " · {} {noun} unread", self.unread)?;
+        }
+        if let Some(reason) = &self.unavailable {
+            write!(
+                f,
+                " · cannot continue: {reason}. Check its work before starting again."
+            )?;
+        }
+        f.write_str("]")
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

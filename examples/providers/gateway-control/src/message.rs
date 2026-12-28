@@ -81,7 +81,7 @@ impl fmt::Display for Address {
 #[derive(Args, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MessageInput {
-    /// s7 continues a failed foreground helper. 3 is every running subagent in job 3; `jobs` lists the jobs. 3.482913 is only the one whose question shows 3.482913. 0 is the agent that started you
+    /// s7 reaches a running or ended subagent. 3 is every running subagent in job 3; `jobs` lists the jobs. 3.482913 is only the one whose question shows 3.482913. 0 is the agent that started you
     #[schemars(with = "String")]
     #[arg(value_name = "TARGET")]
     job: Address,
@@ -123,8 +123,7 @@ pub(super) struct Message;
 impl Capability for Message {
     type Provider = Control;
     const NAME: &'static str = "agent.message";
-    const DESCRIPTION: &'static str =
-        "Continue a failed foreground helper or message a running subagent or your parent";
+    const DESCRIPTION: &'static str = "Message a running or ended subagent or your parent";
     const EFFECT: EffectKind = EffectKind::ExternalWrite;
     const RISK: RiskLevel = RiskLevel::Medium;
     type Input = MessageInput;

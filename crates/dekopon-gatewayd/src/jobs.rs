@@ -82,6 +82,24 @@ impl Keeper {
 }
 
 impl JobOwner {
+    pub(crate) fn from_claim(claim: &dekopon_broker_protocol::Attestation) -> Option<Self> {
+        let scope = claim.scope.as_ref()?;
+        Some(Self {
+            transport: scope.transport.to_string(),
+            conversation: scope.conversation.key(),
+            subject: claim.subjects.name().canonical(),
+            keeper: Keeper::Conversation,
+        })
+    }
+
+    pub(crate) fn same_chat(&self, other: &Self) -> bool {
+        self.transport == other.transport && self.conversation == other.conversation
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.transport.len() + self.conversation.len() + self.subject.len()
+    }
+
     pub(crate) fn of(message: &InboundMessage) -> Self {
         Self {
             transport: message.transport.clone(),
@@ -115,6 +133,7 @@ impl MayAsk {
 }
 
 struct Attached {
+    note: Arc<Mutex<dekopon_process::SubagentSummary>>,
     id: Option<SubagentId>,
     child: Weak<Subagent>,
     may_ask: MayAsk,
@@ -352,10 +371,25 @@ impl Row {
         }
     }
 
+    fn subagents(&self, now: Instant) -> Vec<dekopon_process::SubagentSummary> {
+        match &self.state {
+            RowState::Running { subagents, .. } => subagents
+                .iter()
+                .map(|entry| {
+                    let mut summary = entry.note.lock().clone();
+                    summary.remaining =
+                        entry.child.upgrade().and_then(|child| child.remaining(now));
+                    summary
+                })
+                .collect(),
+            RowState::Finished { result, .. } => result.subagents.clone(),
+        }
+    }
+
     fn summary(&self, now: Instant) -> JobSummary {
         JobSummary {
             id: self.id,
-            subagents: self.live().filter_map(|child| child.summary(now)).collect(),
+            subagents: self.subagents(now),
             state: match &self.state {
                 RowState::Running { .. } => JobState::Running {
                     elapsed: now.saturating_duration_since(self.started),
@@ -753,6 +787,7 @@ impl Jobs {
             let now = Instant::now();
             let (scope, assets) = ended.assets.unzip();
             let result = Arc::new(JobResult {
+                subagents: row.subagents(now),
                 outcome,
                 exit: ended.exit,
                 output: ended.output,
@@ -1233,8 +1268,8 @@ impl Jobs {
                 stop: None,
                 ..
             } => {
-                subagents.retain(|entry| entry.child.strong_count() != 0);
                 subagents.push(Attached {
+                    note: Arc::clone(&child.note),
                     id: caller.subagent(),
                     child: Arc::downgrade(child),
                     may_ask: may_ask.clone(),
@@ -1319,7 +1354,7 @@ impl Jobs {
                     .rows
                     .iter()
                     .filter(|row| {
-                        row.owner == owner && row.live().any(|child| child.summary(now).is_some())
+                        row.owner == owner && row.live().any(|child| child.remaining(now).is_some())
                     })
                     .map(|row| row.id.to_string())
                     .collect();
@@ -1735,6 +1770,9 @@ pub(crate) fn notice_text_room() -> usize {
 }
 
 fn notice_body(mut body: String, source: &str, result: &JobResult) -> (String, usize) {
+    for subagent in &result.subagents {
+        body.push_str(&format!("{subagent}\n"));
+    }
     body.push_str(&source[..floor_boundary(source, MAX_INBOUND_TEXT_BYTES)]);
     body.push('\n');
     let metadata = fit_notice(&mut body, &result.output);
@@ -2399,8 +2437,22 @@ impl JobControl for JobContext {
         ids: &[JobId],
         keep_waiting: &dyn Fn() -> bool,
     ) -> Vec<Result<JobWait, JobRefusal>> {
-        self.jobs
-            .wait_in(&self.owner, ids, keep_waiting, &self.recording)
+        let results = self
+            .jobs
+            .wait_in(&self.owner, ids, keep_waiting, &self.recording);
+        if let Some((calls, _)) = &self.calls {
+            for result in &results {
+                if let Ok(JobWait::Exited(result)) = result {
+                    calls.notes.lock().extend(
+                        result
+                            .subagents
+                            .iter()
+                            .map(|summary| Arc::new(Mutex::new("job.subagent", summary.clone()))),
+                    );
+                }
+            }
+        }
+        results
     }
 
     fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
@@ -2608,7 +2660,30 @@ pub(crate) mod tests {
             context: impl FnOnce(JobContext) -> JobContext,
             folder: Arc<crate::session::Folder>,
         ) -> Self {
-            let mut fixture = Fixture::new(false, Vec::new(), 2).await;
+            Self::with_budget(dispatch, context, folder, Vec::new()).await
+        }
+
+        pub(crate) async fn budgeted(
+            budget: dekopon_model_token_governor::Budget,
+        ) -> (Self, dekopon_broker_protocol::gateway_control::Scope) {
+            let job = Self::with_budget(
+                quiet(),
+                |context| context,
+                crate::session::Folder::new(None),
+                vec![budget],
+            )
+            .await;
+            let (claim, invocation) = job.run();
+            (job, scope_of(&claim, "alice", &invocation))
+        }
+
+        async fn with_budget(
+            dispatch: tracing::Dispatch,
+            context: impl FnOnce(JobContext) -> JobContext,
+            folder: Arc<crate::session::Folder>,
+            budgets: Vec<dekopon_model_token_governor::Budget>,
+        ) -> Self {
+            let mut fixture = Fixture::new(false, budgets, 2).await;
             let children = Arc::get_mut(&mut fixture.children).unwrap();
             Arc::get_mut(&mut children.jobs).unwrap().folder = folder;
             let directory = crate::tests::temporary();
