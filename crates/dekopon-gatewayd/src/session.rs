@@ -7024,16 +7024,20 @@ async fn session_turn(
     // The turn's record saves the files this leaves undelivered.
     attachments.finish(match (&outcome, delivery) {
         (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
-        (Ok(_), Delivery::MissingAttachments(failed))
-        | (
+        (Ok(_), Delivery::MissingAttachments(failed)) => AssetDeliveryDisposition::Partial {
+            failed,
+            unconfirmed: None,
+        },
+        (
             Ok(_),
             Delivery::Undelivered {
+                answer,
                 files: UnsentFiles::Only(failed),
                 ..
             },
         ) => AssetDeliveryDisposition::Partial {
+            unconfirmed: UnsentFiles::unconfirmed_index(answer.fate, &failed),
             failed,
-            unconfirmed: None,
         },
         (
             Ok(_),
