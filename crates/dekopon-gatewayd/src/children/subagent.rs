@@ -18,9 +18,11 @@ use tokio::sync::watch;
 use super::{HelperId, LAST_CALL};
 use crate::session::{MAILBOX_CAPACITY, MAX_INTERRUPTS};
 
+#[derive(PartialEq)]
 pub(super) enum CancelledBy {
     Stop,
     Deadline,
+    Store,
 }
 
 enum State {
@@ -151,12 +153,13 @@ impl Subagent {
     }
 
     pub(super) fn timed_out(&self) -> bool {
-        match *self.state.lock() {
-            State::Stopped(_, CancelledBy::Deadline) => true,
-            State::Stopped(_, CancelledBy::Stop)
-            | State::Open { .. }
-            | State::LastCall
-            | State::Sealed(_) => false,
+        self.cancelled_by(CancelledBy::Deadline)
+    }
+
+    pub(super) fn cancelled_by(&self, cause: CancelledBy) -> bool {
+        match &*self.state.lock() {
+            State::Stopped(_, by) => *by == cause,
+            State::Open { .. } | State::LastCall | State::Sealed(_) => false,
         }
     }
 

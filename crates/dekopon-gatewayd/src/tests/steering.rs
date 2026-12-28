@@ -815,7 +815,7 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
     assert_eq!(gate.take_steers(&key).len(), 1);
     assert!(active.next_or_release().is_none());
 
-    let opened = "[message from your subagent in job 3; answer with `dekopon agent message 3.1 \"...\"`]\nwhich release?";
+    let opened = "[message from your subagent s1; answer with `dekopon agent message s1 \"...\"`]\nwhich release?";
     let mut check = message("scheduled");
     check.message_id = MessageId::Wake {
         due: std::time::SystemTime::now(),

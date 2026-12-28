@@ -1154,13 +1154,18 @@ async fn check_secrets(
     };
     let mut material_problems = Vec::new();
     let mut lints = Vec::new();
-    let shapes = secrets::load_shapes(
-        path,
-        uid,
-        report.materialized.then_some(&mut material_problems),
-        &mut lints,
-    )
-    .await;
+    let shapes = match storage {
+        CheckStorage::Scratch => {
+            secrets::load_shapes(
+                path,
+                uid,
+                report.materialized.then_some(&mut material_problems),
+                &mut lints,
+            )
+            .await
+        }
+        CheckStorage::ReadOnly => secrets::load_references(path, uid, &mut lints).await,
+    };
     report
         .warnings
         .extend(lints.into_iter().map(StartupWarning::SecretLint));

@@ -225,7 +225,9 @@ calls. To run it again in a later message, save it to the workspace: `CMD | fs p
 There are no flags: put `set -e` in the file. To keep its functions and variables, use `source FILE`.
 In `case`, `[[ == ]]`, `[[ != ]]`, prefix and suffix removal and substitution, quote literal parts.
 Unquoted `*`, `?` and brackets are globs. `f=a.tar.gz; echo \"${f%.*}\"` prints `a.tar`. Double the
-`#` or `%` for the longest match. `${f/x/y}` replaces the first match, `${f//x/y}` all matches.";
+`#` or `%` for the longest match. `${f/x/y}` replaces the first match, `${f//x/y}` all matches.
+Compare saved output literally with `[[ $actual == \"$saved\" ]]`. Unquoted, `$saved` is a pattern
+and the backslash in `\\\"` escapes the quote.";
 
 const SOURCE_HELP: &str = "run a script you saved, in this shell: `source FILE [ARG]...` or `. FILE [ARG]...`. Its functions
 and variables stay.
@@ -273,7 +275,7 @@ The exit status is the last one's. Files a job wrote with `> NAME` can be read a
 In a pipeline, a stage waits for the jobs that write into its pipe, so
 `for u in a b; do fetch $u & done | sort` sorts all of it.
 If the script's time runs out first, a background job keeps going and reports back later.";
-    Kill => "kill", "stop jobs by number, and any it started. What a job already did stays done.";
+    Kill => "kill", "use `jobs` to find IDs. `kill s7` stops one subagent and its work. Its command fails and the script can continue. `kill 4` stops the whole job and its descendants. Work already done stays done.";
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
     Tail => "tail", "-n N --lines N -N -n +N -c N -c +N --bytes N";
@@ -320,7 +322,12 @@ impl Builtin {
                  the comments.",
                 patterns!("echo ab | sed -E 's/a|ab/X/'` prints `Xb")
             )),
-            Self::Awk | Self::Cut | Self::Uniq | Self::Sort => Some(one_operand!()),
+            Self::Sort => Some(concat!(
+                one_operand!(),
+                "\n`-n` reads only the leading decimal. `printf '1e3\\n5\\n' | sort -rn` puts 5 first \
+                 because the key for 1e3 is 1. For JSON numbers, see `jq --help`."
+            )),
+            Self::Awk | Self::Cut | Self::Uniq => Some(one_operand!()),
             Self::Bash | Self::Sh | Self::Source | Self::Dot => Some(concat!(
                 one_operand!(),
                 " Reading it from the workspace costs one capability call each time it runs."

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 use dekopon_process::{
-    ExitCode, JobId, JobOutcome, JobState, JobSummary, LimitExceeded, TreeContext,
+    ExitCode, JobId, JobOutcome, JobState, JobSummary, LimitExceeded, SubagentHandle, TreeContext,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Error, PartialEq, Serialize)]
@@ -25,6 +25,10 @@ pub enum JobRefusal {
     NotYours(JobId),
     #[error("job {0} already finished. `jobs --result {0}` has its output.")]
     Finished(JobId),
+    #[error("no subagent {0} of yours in this chat. `jobs` lists them.")]
+    NotYourSubagent(SubagentHandle),
+    #[error("subagent {0} already stopped. Use `dekopon agent message {0} \"...\"` to continue.")]
+    SubagentEnded(SubagentHandle),
     #[error("background jobs are unavailable")]
     Off,
     #[error("the gateway could not take this job request; run the command without `&`")]
@@ -47,7 +51,12 @@ impl JobRefusal {
             Self::Full { .. } | Self::Uncopied => Some(self.to_string()),
             Self::Limit(LimitExceeded::ShellThreads { .. }) => Some("no thread is free".to_owned()),
             Self::Off => Some("the gateway is shutting down".to_owned()),
-            Self::Limit(_) | Self::NotYours(_) | Self::Finished(_) | Self::Unserved => None,
+            Self::Limit(_)
+            | Self::NotYours(_)
+            | Self::Finished(_)
+            | Self::NotYourSubagent(_)
+            | Self::SubagentEnded(_)
+            | Self::Unserved => None,
         }
     }
 }
@@ -293,6 +302,10 @@ pub trait JobControl: Send + Sync {
     }
 
     fn kill(&self, id: JobId) -> Result<(), JobRefusal>;
+
+    fn kill_subagent(&self, id: SubagentHandle) -> Result<(), JobRefusal> {
+        Err(JobRefusal::NotYourSubagent(id))
+    }
 }
 
 pub(crate) struct LocalJobs {
