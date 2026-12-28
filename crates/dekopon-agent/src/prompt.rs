@@ -3065,7 +3065,7 @@ Run a saved script with `bash NAME ARGS`; `source NAME` keeps its functions.";
 
 #[derive(Debug, Error)]
 pub enum PromptError {
-    #[error("the helper's model changed. Check its work before starting again")]
+    #[error("the subagent's model changed. Check its work before starting again")]
     IncompatibleHistory,
     #[error("prompt session was cancelled")]
     Cancelled,

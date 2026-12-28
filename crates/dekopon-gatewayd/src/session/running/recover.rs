@@ -214,7 +214,7 @@ impl Cut {
         {
             self.script_cut = true;
             let text = format!(
-                "[gateway: dekopon restarted at {} and cut this script. Any of its commands may have taken effect. Helpers it waited for in the foreground stopped with it.]",
+                "[gateway: dekopon restarted at {} and cut this script. Any of its commands may have taken effect. Subagents it waited for in the foreground stopped with it.]",
                 humantime::format_rfc3339_seconds(now)
             );
             original.push(Item::Exchange(Exchange {

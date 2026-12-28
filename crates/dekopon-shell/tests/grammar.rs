@@ -4004,6 +4004,17 @@ impl JobControl for StubJobs {
 }
 
 #[test]
+fn an_invalid_subagent_id_stops_nothing_in_a_mixed_kill() {
+    let invoker = WithJobs::default();
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for id in ["s0", "s07", "s+7", "s3.1"] {
+        let outcome = shell.run(&format!("kill 1 {id}"), &invoker);
+        assert!(outcome.output.contains("`kill s7`"), "{outcome:?}");
+        assert!(invoker.jobs.killed.lock().is_empty());
+    }
+}
+
+#[test]
 fn killing_several_jobs_stops_each_before_the_job_that_started_it() {
     let invoker = WithJobs::default();
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run("kill 1 3 2", &invoker);
@@ -4896,6 +4907,9 @@ fn waiting_for_more_jobs_than_a_script_previews_loses_none_of_their_results() {
 
 #[test]
 fn job_help_explains_collection_and_cost() {
+    let kill = run("kill --help").output;
+    assert!(kill.contains("`kill s7` stops one subagent"));
+    assert!(kill.contains("`kill 4` stops the whole job"));
     let wait = run("wait --help").output;
     assert!(wait.contains("print what each wrote"));
     assert!(wait.contains("Files a job wrote with `> NAME` can be read after its wait."));

@@ -273,7 +273,7 @@ The exit status is the last one's. Files a job wrote with `> NAME` can be read a
 In a pipeline, a stage waits for the jobs that write into its pipe, so
 `for u in a b; do fetch $u & done | sort` sorts all of it.
 If the script's time runs out first, a background job keeps going and reports back later.";
-    Kill => "kill", "stop jobs by number, and any it started. What a job already did stays done.";
+    Kill => "kill", "use `jobs` to find IDs. `kill s7` stops one subagent and its work. Its command fails and the script can continue. `kill 4` stops the whole job and its descendants. Work already done stays done.";
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
     Tail => "tail", "-n N --lines N -N -n +N -c N -c +N --bytes N";

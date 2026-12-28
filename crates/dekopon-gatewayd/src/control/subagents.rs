@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{
     calls::{Caller, Parent},
-    jobs::{Jobs, Landed, MessageRefusal, Reached, To},
+    jobs::{JobOwner, Jobs, Landed, MessageRefusal},
     session::When,
 };
 use axum::{
@@ -25,7 +25,7 @@ use dekopon_broker_protocol::{
     },
 };
 use dekopon_core::strict_json;
-use dekopon_process::{CallBudget, JobId, SubagentId};
+use dekopon_process::{CallBudget, JobId};
 use sha2::{Digest as _, Sha256};
 use tracing::Instrument as _;
 
@@ -198,8 +198,9 @@ impl Message {
 #[derive(Clone, Copy)]
 enum Target {
     Parent,
-    Helper(HelperId),
-    Subagents(To),
+    Subagent(HelperId),
+    Job(JobId),
+    Zero,
 }
 
 impl Target {
@@ -208,24 +209,22 @@ impl Target {
             let plain = text.bytes().all(|b| b.is_ascii_digit()) && !text.starts_with('0');
             plain.then(|| text.parse().ok())?
         };
-        if address == "0" {
-            return Some(Self::Parent);
+        match address {
+            "parent" => Some(Self::Parent),
+            "0" => Some(Self::Zero),
+            _ => match address.strip_prefix('s') {
+                Some(id) => Some(Self::Subagent(HelperId(number(id)?))),
+                None => Some(Self::Job(JobId::new(number(address)?))),
+            },
         }
-        if let Some(id) = address.strip_prefix('s') {
-            return Some(Self::Helper(HelperId(number(id)?)));
-        }
-        Some(Self::Subagents(match address.split_once('.') {
-            None => To::All(JobId::new(number(address)?)),
-            Some((job, one)) => To::One(SubagentId::new(JobId::new(number(job)?), number(one)?)),
-        }))
     }
 
     fn address(self) -> String {
         match self {
             Self::Parent => "parent".to_owned(),
-            Self::Helper(id) => id.to_string(),
-            Self::Subagents(To::All(job)) => format!("job {job}"),
-            Self::Subagents(To::One(id)) => format!("job {id}"),
+            Self::Subagent(id) => id.to_string(),
+            Self::Job(job) => format!("job {job}"),
+            Self::Zero => "0".to_owned(),
         }
     }
 }
@@ -236,7 +235,7 @@ fn sender(caller: Caller) -> Option<String> {
         Caller::Job(job) | Caller::Subagent(Parent::Blocked(Some(job))) => {
             Some(format!("job {job}"))
         }
-        Caller::Subagent(Parent::Free(id)) => Some(format!("job {id}")),
+        Caller::Subagent(Parent::Free(id)) => Some(id.to_string()),
         Caller::Subagent(Parent::Blocked(None)) => None,
     }
 }
@@ -270,7 +269,7 @@ struct Taken {
 }
 
 const FINISHING: &str = "the subagent is finishing. Send the message again when it ends";
-const ACCESS_CHANGED: &str = "the helper's access changed. Check its work before starting again";
+const ACCESS_CHANGED: &str = "the subagent's access changed. Check its work before starting again";
 
 enum Unsent {
     Unavailable(HelperId),
@@ -282,6 +281,8 @@ enum Unsent {
     Check(Unlisted),
     Child(StatusCode, String),
     Address,
+    Job(String),
+    Zero,
     Body,
     TooLong,
     Refused(MessageRefusal),
@@ -307,7 +308,7 @@ impl Unsent {
             Self::SpawnDenied => "spawn-denied",
             Self::Check(_) => "check-failed",
             Self::Child(..) | Self::Admitted(..) => "helper-failed",
-            Self::Address => "invalid-address",
+            Self::Address | Self::Job(_) | Self::Zero => "invalid-address",
             Self::Body => "invalid-body",
             Self::TooLong => "too-long",
             Self::Refused(reason) => reason.name(),
@@ -342,23 +343,28 @@ impl IntoResponse for Unsent {
                     .to_owned(),
             ),
             Self::SteeredHelper => {
-                usage("the helper has stopped. Send the message without --steer")
+                usage("the subagent has stopped. Send the message without --steer")
             }
             Self::SpawnDenied => text(
                 StatusCode::FORBIDDEN,
-                "you can't start this helper's model. Run `dekopon agent models`".to_owned(),
+                "you can't start this subagent's model. Run `dekopon agent models`".to_owned(),
             ),
             Self::Check(error) => {
                 dekopon_core::warn_event!(event: "gateway_pickup_check_failed", class: "broker", error: &error);
                 text(
                     StatusCode::BAD_GATEWAY,
-                    "could not check access to the helper's model. Try again this turn".to_owned(),
+                    "could not check access to the subagent's model. Try again this turn"
+                        .to_owned(),
                 )
             }
             Self::Child(status, line) | Self::Admitted(status, line) => text(status, line),
             Self::Address => usage(
-                "use a subagent ID such as s7 from under the answer or in jobs, a job number from jobs, the number a subagent's question shows, or 0 for the agent that started you",
+                "use `dekopon agent message s7 \"...\"` with the ID from `jobs` or the question, or use `parent`",
             ),
+            Self::Zero => usage(
+                "to ask the agent that started you, use `dekopon agent message parent \"...\"`",
+            ),
+            Self::Job(hint) => text(StatusCode::BAD_REQUEST, hint),
             Self::Body => usage(r#"send {"text": string} with an optional boolean "steer""#),
             Self::TooLong => usage("the message is over 8192 bytes as JSON; shorten it"),
             Self::Refused(reason) => refused(&reason),
@@ -429,43 +435,36 @@ impl Sending {
         }
         let sent = dekopon_telemetry::span_trace_context(&self.span)
             .map(|context| Sent::new(context, target.address()));
-        let to = match (target, &self.caller) {
-            (Target::Helper(id), _) => {
-                return self
-                    .pickup(state, id, message, sent)
+        match (target, &self.caller) {
+            (Target::Subagent(id), _) => {
+                self.pickup(state, id, message, sent)
                     .instrument(self.span.clone())
-                    .await;
+                    .await
             }
             (Target::Parent, _) => {
                 let landed = self.ask(jobs, message, sent).await?;
-                return Ok(Taken {
+                Ok(Taken {
                     receivers: 1,
                     report: landed.report().to_owned(),
-                });
+                })
             }
-            (Target::Subagents(_), Some((Caller::Subagent(Parent::Free(id)), calls))) => {
-                return Err(jobs.only_the_parent(id.job(), calls).into());
+            (Target::Zero, _) => Err(Unsent::Zero),
+            (Target::Job(_), Some((Caller::Subagent(Parent::Free(id)), calls))) => {
+                Err(jobs.only_the_parent(id.job(), calls).into())
             }
-            (Target::Subagents(_), Some((Caller::Subagent(Parent::Blocked(_)), _))) => {
-                return Err(MessageRefusal::NoJobs.into());
+            (Target::Job(_), Some((Caller::Subagent(Parent::Blocked(_)), _))) => {
+                Err(MessageRefusal::NoJobs.into())
             }
-            (Target::Subagents(to), Some((Caller::Turn | Caller::Job(_), _)) | None) => to,
-        };
-        let Reached { accepted, full } =
-            jobs.message(&self.scope, to, &message.text, message.steer, sent.as_ref())?;
-        let report = match to {
-            To::One(id) => format!("subagent {id} accepted the message"),
-            To::All(job) if full > 0 => format!(
-                "job {job}: {accepted} of {} running subagents accepted the message; {full} had no room",
-                accepted + full
-            ),
-            To::All(job) if accepted == 1 => format!("job {job}: 1 subagent accepted the message"),
-            To::All(job) => format!("job {job}: {accepted} subagents accepted the message"),
-        };
-        Ok(Taken {
-            receivers: accepted,
-            report,
-        })
+            (Target::Job(job), Some((Caller::Turn | Caller::Job(_), _))) => {
+                let owner = state
+                    .calls
+                    .parent(&self.scope)
+                    .and_then(|call| JobOwner::from_claim(call.claim.as_ref()?))
+                    .ok_or(Unsent::Address)?;
+                Err(Unsent::Job(jobs.job_hint(&owner, job)))
+            }
+            (Target::Job(_), None) => Err(Unsent::Address),
+        }
     }
 
     async fn pickup(
@@ -520,7 +519,13 @@ impl Sending {
                     answers: AnswerBy::FinalAnswer,
                 };
                 histories
-                    .deliver(&spawn, &current, arrival, sent.as_ref())
+                    .deliver(
+                        &spawn,
+                        &current,
+                        &state.children.jobs,
+                        arrival,
+                        sent.as_ref(),
+                    )
                     .map_err(Unsent::Undelivered)?;
                 return Ok(Taken {
                     receivers: 1,
@@ -645,17 +650,12 @@ pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<
 
 fn refused(reason: &MessageRefusal) -> Response {
     let status = match reason {
-        MessageRefusal::NotYours(..) | MessageRefusal::NoSubagent(_) | MessageRefusal::NoParent => {
-            StatusCode::NOT_FOUND
-        }
+        MessageRefusal::NoParent => StatusCode::NOT_FOUND,
         MessageRefusal::NoJobs | MessageRefusal::ParentOnly | MessageRefusal::InvitationEnded => {
             StatusCode::FORBIDDEN
         }
-        MessageRefusal::JobEnded(_)
-        | MessageRefusal::NotStarted(_)
-        | MessageRefusal::SubagentEnded(_)
-        | MessageRefusal::ParentWaiting => StatusCode::CONFLICT,
-        MessageRefusal::Full(_) | MessageRefusal::ParentBusy => StatusCode::TOO_MANY_REQUESTS,
+        MessageRefusal::ParentWaiting => StatusCode::CONFLICT,
+        MessageRefusal::ParentBusy => StatusCode::TOO_MANY_REQUESTS,
         MessageRefusal::MissingText | MessageRefusal::SteeredParent => StatusCode::BAD_REQUEST,
     };
     text(status, reason.to_string())
@@ -800,6 +800,17 @@ async fn run_child(
             (StatusCode::BAD_GATEWAY, line)
         }
         Err(ChildRefusal::Failed(reason)) => (StatusCode::BAD_GATEWAY, reason),
+        Err(ChildRefusal::Stopped(pickup)) => (
+            StatusCode::BAD_GATEWAY,
+            match pickup {
+                Ok(id) => format!(
+                    "subagent {id} stopped. Use `dekopon agent message {id} \"...\"` to continue."
+                ),
+                Err(reason) => format!(
+                    "subagent stopped. Cannot continue: {reason}. Check its work before starting again."
+                ),
+            },
+        ),
         Err(ChildRefusal::Cancelled) => (StatusCode::BAD_GATEWAY, "cancelled".to_owned()),
         Err(ChildRefusal::Deadline(after)) => (
             StatusCode::GATEWAY_TIMEOUT,
@@ -860,6 +871,7 @@ const fn outcome_name(outcome: &Result<String, ChildRefusal>) -> &'static str {
         Err(ChildRefusal::OverBudget(..)) => "over-budget",
         Err(ChildRefusal::Deadline(_)) => "deadline",
         Err(ChildRefusal::Cancelled) => "cancelled",
+        Err(ChildRefusal::Stopped(_)) => "stopped",
         Err(ChildRefusal::Model { .. } | ChildRefusal::Failed(_)) => "failed",
     }
 }
@@ -880,27 +892,27 @@ pub(super) fn message_openapi() -> serde_json::Value {
         "post": {
             "operationId": "messageSubagents",
             "summary": "Message a running or ended subagent or your parent",
-            "description": format!("Sign as {MESSAGE_OPERATION}. Text must be nonblank and at most {} bytes as a JSON string. Set steer to interrupt a subagent's model reply. Scripts finish first. A message to 0 starts a turn when none is running.", Message::MAX_JSON_BYTES),
+            "description": format!("Sign as {MESSAGE_OPERATION}. Text must be nonblank and at most {} bytes as a JSON string. Set steer to interrupt a subagent's model reply. Scripts finish first. A message to parent starts a turn when none is running.", Message::MAX_JSON_BYTES),
             "security": [{"brokerAssertion": []}],
             "parameters": [{
                 "name": "job", "in": "path", "required": true,
-                "description": "s7 is the ID under the answer or in jobs. Message it to steer the next step or continue on the same model with your remaining budget, 3 is every running subagent of job 3, 3.482913 is one of them",
-                "schema": {"type": "string", "pattern": r"^(0|s[1-9][0-9]*|[1-9][0-9]*(\.[1-9][0-9]*)?)$"}
+                "description": "Use the subagent ID shown in jobs, its answer or its question, or parent for the agent that started you.",
+                "schema": {"type": "string", "pattern": r"^(parent|s[1-9][0-9]*)$"}
             }],
             "requestBody": {
                 "required": true,
                 "content": {"application/json": {"schema": super::inline_schema::<Message>()}}
             },
             "responses": {
-                "200": plain("Helper answer, count accepted and any partial refusal, or when the parent agent reads it"),
+                "200": plain("Subagent answer, acceptance for its next step, or when the parent agent reads it"),
                 "400": plain("Invalid address or message"),
                 "401": {"description": "Missing, invalid, or mismatched broker assertion"},
-                "403": plain("Helper access refused, subagents cannot message jobs, or the invitation has ended"),
-                "404": plain("No such job for this person and conversation, subagent or parent agent"),
-                "409": plain("The job or its subagent is not running, or the parent agent is waiting for it"),
-                "429": plain("No free helper thread, all running subagents have full queues, or the parent agent takes no messages"),
-                "502": plain("Helper or authorization check failed"),
-                "504": plain("Helper deadline"),
+                "403": plain("Subagent access refused or invitation ended"),
+                "404": plain("No such subagent or parent agent for this person and conversation"),
+                "409": plain("The subagent is finishing, its model changed or the parent agent is waiting for it"),
+                "429": plain("No free subagent thread, the queue is full or the parent agent takes no messages"),
+                "502": plain("Subagent or authorization check failed"),
+                "504": plain("Subagent deadline"),
                 "503": {"description": "The verifier clock is unavailable"}
             }
         }
