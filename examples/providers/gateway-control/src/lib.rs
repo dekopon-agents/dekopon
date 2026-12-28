@@ -34,7 +34,7 @@ struct Control;
     version,
     about = Control::DESCRIPTION,
     after_help = format!(
-        "Examples and tips:\n  [if agent.inspect] dekopon agent inspect\n  [if settings.read] dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n  {MODELS_HINT}\n  [if agent.spawn] printf '2 + 2 = 5' | dekopon agent spawn --model NAME 'Check this claim.'\n  [if agent.spawn] dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n  [if agent.spawn] For a long task, end the command with & and end your script. You can reply right away, and its answer starts your next turn here. Leave out & or use wait for an answer in this reply.\n  {PICKUP}\n  {LOGS}"
+        "Examples and tips:\n  [if agent.inspect] dekopon agent inspect\n  [if settings.read] dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n  {MODELS_HINT}\n  [if agent.spawn] echo '2 + 2 = 5' | dekopon agent spawn --model NAME 'Check this claim.' &\n  [if agent.spawn] dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n  [if agent.spawn] For a long task, end the command with & and end your script. You can reply right away, and its answer starts your next turn here. Leave out & or use wait for an answer in this reply.\n  {PICKUP}\n  {LOGS}"
     )
 )]
 struct Command {

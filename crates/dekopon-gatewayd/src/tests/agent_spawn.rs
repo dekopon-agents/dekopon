@@ -290,6 +290,8 @@ async fn helper_help_and_refusals_offer_only_the_callers_granted_commands() {
             script_call(SPAWN),
             script_call("dekopon agent spawn --model missing-model review & wait"),
             script_call("dekopon agent logs --help"),
+            script_call("dekopon agent logs s0"),
+            script_call("dekopon agent message s0 hi"),
             answer("Done."),
         ]);
         let runner = runner(mounted.broker.clone(), Arc::clone(&writer), 1);
@@ -317,6 +319,11 @@ async fn helper_help_and_refusals_offer_only_the_callers_granted_commands() {
         let denied = tool_message(&writer, 5);
         let unknown = tool_message(&writer, 6);
         let log_help = tool_message(&writer, 7);
+        let bad_log = tool_message(&writer, 8);
+        let bad_message = tool_message(&writer, 9);
+        for page in [&bash, &root] {
+            assert!(page.contains("'Check this claim.' &"), "{page}");
+        }
         assert!(!agent.contains("[if "), "{agent}");
         for page in [&bash, &root, &spawn, &vendor, &denied, &unknown] {
             assert_eq!(page.contains("dekopon agent models"), models, "{page}");
@@ -340,6 +347,15 @@ async fn helper_help_and_refusals_offer_only_the_callers_granted_commands() {
                 granted,
                 "{agent}"
             );
+        }
+        for (page, example, granted) in [
+            (&bad_log, "dekopon agent list", logs),
+            (&bad_log, "dekopon agent logs", logs),
+            (&bad_message, "dekopon agent message", messaging),
+        ] {
+            assert!(page.contains("invalid value 's0'"), "{page}");
+            assert!(page.ends_with("[exit code: 2]"), "{page}");
+            assert_eq!(page.contains(example), granted, "{page}");
         }
         for page in [&spawn, &root] {
             assert_eq!(page.contains("dekopon agent message"), messaging, "{page}");

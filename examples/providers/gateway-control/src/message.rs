@@ -29,13 +29,11 @@ impl fmt::Display for AddressError {
         match self {
             Self::Number(error) => write!(f, "{error}; ")?,
             Self::Zero => {
-                return f.write_str(
-                    "to ask the agent that started you, use `dekopon agent message parent \"...\"`",
-                );
+                return f.write_str("to ask the agent that started you, use `parent`");
             }
             Self::Respelled => {}
         }
-        f.write_str("use `dekopon agent message s7 \"...\"` with the ID from `jobs` or the question, or use `parent`")
+        f.write_str("use the subagent ID from `jobs` or the question, such as s7, or use `parent`")
     }
 }
 
@@ -53,7 +51,7 @@ impl fmt::Display for HelperError {
         if let AddressError::Number(error) = &self.0 {
             write!(f, "{error}; ")?;
         }
-        f.write_str("copy a subagent ID such as s7 from dekopon agent list")
+        f.write_str("copy a subagent ID such as s7 from the answer")
     }
 }
 

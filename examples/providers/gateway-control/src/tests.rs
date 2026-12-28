@@ -548,9 +548,9 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         assert!(
             job == "-1"
                 || stderr.contains(if job == "0" {
-                    "dekopon agent message parent"
+                    "to ask the agent that started you, use `parent`"
                 } else {
-                    "dekopon agent message s7"
+                    "use the subagent ID"
                 }),
             "{stderr}"
         );

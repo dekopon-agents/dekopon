@@ -1531,8 +1531,8 @@ fn granted_help(page: &mut String, owner: &ProviderManifest, granted: &BTreeSet<
             if granted.contains(&cap.id) {
                 visible.push_str(prefix);
                 visible.push_str(text);
-            } else if prefix.is_empty() && visible.is_empty() {
-                // A condition on the page title covers the usage and examples below it.
+            } else if prefix.is_empty() {
+                // A title covers the rest of the page even when the SDK prepends a usage error.
                 break;
             }
         } else {
