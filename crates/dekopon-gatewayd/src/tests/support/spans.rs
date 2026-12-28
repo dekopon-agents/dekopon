@@ -85,7 +85,7 @@ impl Messages {
         Self(spans)
     }
 
-    fn named(&self, name: &str) -> Vec<&opentelemetry_sdk::trace::SpanData> {
+    pub(crate) fn named(&self, name: &str) -> Vec<&opentelemetry_sdk::trace::SpanData> {
         let mut spans: Vec<_> = self.0.iter().filter(|span| span.name == name).collect();
         spans.sort_by_key(|span| span.start_time);
         spans
@@ -106,11 +106,24 @@ impl Messages {
         &self,
         send: &opentelemetry_sdk::trace::SpanData,
     ) -> Vec<(String, Option<&str>)> {
+        self.receipts(send)
+            .into_iter()
+            .map(|read| {
+                let outcome = attribute(read, "agent.message.outcome").unwrap();
+                (outcome, self.parent(read))
+            })
+            .collect()
+    }
+
+    pub(crate) fn receipts(
+        &self,
+        send: &opentelemetry_sdk::trace::SpanData,
+    ) -> Vec<&opentelemetry_sdk::trace::SpanData> {
         let id = attribute(send, "agent.message.id").unwrap();
         self.named("agent.message.read")
             .into_iter()
             .filter(|read| attribute(read, "agent.message.id").as_ref() == Some(&id))
-            .map(|read| {
+            .inspect(|read| {
                 assert_eq!(read.links.len(), 1);
                 let linked = &read.links[0].span_context;
                 assert_eq!(linked.span_id(), send.span_context.span_id());
@@ -119,8 +132,6 @@ impl Messages {
                     attribute(read, "agent.message.to"),
                     attribute(send, "agent.message.to")
                 );
-                let outcome = attribute(read, "agent.message.outcome").unwrap();
-                (outcome, self.parent(read))
             })
             .collect()
     }
