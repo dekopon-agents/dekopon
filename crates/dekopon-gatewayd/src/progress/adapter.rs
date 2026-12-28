@@ -21,6 +21,15 @@ const NO_TURN: u32 = 0;
 const MAX_NOTES_PER_SESSION: u32 = 24;
 
 #[derive(Debug, Default)]
+pub(super) enum Notes {
+    #[default]
+    Hidden,
+    Line,
+    Plan(watch::Sender<Option<Plan>>),
+    Card(watch::Sender<Steps>),
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct ProgressCounters {
     pub session_renewal: Option<std::time::Duration>,
     pub accepted: tokio::sync::Notify,
@@ -31,9 +40,7 @@ pub(crate) struct ProgressCounters {
     pub answered: AtomicBool,
     pub cooldown_skips: AtomicU32,
     pub note_generation: AtomicU64,
-    pub steps: Option<watch::Sender<Steps>>,
-    // Set where a checklist shows in a message of its own; a card keeps its own in `steps`.
-    pub plan: Option<watch::Sender<Option<Plan>>>,
+    pub(super) notes: Notes,
     pub live_answer: bool,
 }
 
@@ -95,12 +102,22 @@ impl ProgressAdapter {
 }
 
 impl ProgressAdapter {
-    fn update_card(&self, event: &ProgressEvent) {
-        if let Some(steps) = &self.counters.steps {
-            steps.send_if_modified(|steps| steps.observe(event));
+    pub(crate) fn tracks_steps(&self) -> bool {
+        match self.counters.notes {
+            Notes::Card(_) => true,
+            Notes::Hidden | Notes::Line | Notes::Plan(_) => false,
         }
-        if let Some(plan) = &self.counters.plan {
-            plan.send_if_modified(|plan| Plan::observe(plan, event));
+    }
+
+    fn update_card(&self, event: &ProgressEvent) {
+        match &self.counters.notes {
+            Notes::Card(steps) => {
+                steps.send_if_modified(|steps| steps.observe(event));
+            }
+            Notes::Plan(plan) => {
+                plan.send_if_modified(|plan| Plan::observe(plan, event));
+            }
+            Notes::Hidden | Notes::Line => {}
         }
         if let ProgressEvent::Started { .. } = event {
             self.text.send_if_modified(|stream| stream.card.is_some());
@@ -160,11 +177,12 @@ impl ProgressAdapter {
 
 impl ProgressSink for ProgressAdapter {
     fn unmoved_checklist(&self, note: &ProgressNote) -> Option<String> {
-        if let Some(steps) = &self.counters.steps {
-            return steps.borrow().unmoved(note);
+        match &self.counters.notes {
+            Notes::Hidden => Some("not shown: this turn shows no progress in the chat".to_owned()),
+            Notes::Line => None,
+            Notes::Plan(plan) => Plan::unmoved(plan.borrow().as_ref(), note),
+            Notes::Card(steps) => steps.borrow().unmoved(note),
         }
-        let shown = self.counters.plan.as_ref()?.borrow();
-        Plan::unmoved(shown.as_ref(), note)
     }
 
     fn text_overflow(&self, turn: u32, delta: &ModelText, text: &ModelText) {
@@ -191,7 +209,7 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn child_started(&self, model: &str) {
-        if self.counters.session_renewal.is_some() || self.counters.steps.is_some() {
+        if self.counters.session_renewal.is_some() || self.tracks_steps() {
             self.work_started();
         } else {
             self.emit(ProgressEvent::Note {
@@ -340,7 +358,7 @@ impl ProgressSink for ProgressAdapter {
             self.text.send_modify(StreamedText::restart);
         }
         if let ProgressEvent::StepStarted { .. } | ProgressEvent::StepFinished { .. } = event {
-            if self.counters.steps.is_some() {
+            if self.tracks_steps() {
                 record(&event);
             }
             return;

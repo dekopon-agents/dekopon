@@ -25,7 +25,9 @@ use crate::{
     },
     progress::{
         Delivery, KeepAlive, StopCause, UndeliveredAnswer, Words,
-        adapter::{CallLines, EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
+        adapter::{
+            CallLines, EVENT_QUEUE, Notes, ProgressAdapter, ProgressCounters, QueuedEvent, record,
+        },
         cancel_label,
         card::{Cards, Surface},
         live_answer::{
@@ -41,7 +43,7 @@ use crate::{
         receipt::{Attempt, Receipt},
         slack::{
             Sent, SlackReplier, StreamFailure,
-            card::{Phase, Steps},
+            card::{CardStart, Phase, Steps},
             plan::Plan,
         },
     },
@@ -125,19 +127,22 @@ pub(crate) async fn bounded<T>(
 
 impl ProgressCounters {
     fn end_checklist_item(&self) {
-        if let Some(steps) = &self.steps {
-            steps.send_if_modified(|steps| {
-                steps.end_item();
-                false
-            });
-        }
-        if let Some(plan) = &self.plan {
-            plan.send_if_modified(|plan| {
-                if let Some(plan) = plan {
-                    plan.end_item();
-                }
-                false
-            });
+        match &self.notes {
+            Notes::Card(steps) => {
+                steps.send_if_modified(|steps| {
+                    steps.end_item();
+                    false
+                });
+            }
+            Notes::Plan(plan) => {
+                plan.send_if_modified(|plan| {
+                    if let Some(plan) = plan {
+                        plan.end_item();
+                    }
+                    false
+                });
+            }
+            Notes::Hidden | Notes::Line => {}
         }
     }
 
@@ -195,6 +200,8 @@ pub(crate) enum Visibility {
     FollowActivity,
     FollowWork,
     QuietFollowWork,
+    FollowCard,
+    QuietFollowCard,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -207,22 +214,32 @@ pub(crate) enum AnswerPlace {
 impl Visibility {
     fn defers_activity(self) -> bool {
         match self {
-            Self::FollowActivity | Self::FollowWork | Self::QuietFollowWork => true,
+            Self::FollowActivity
+            | Self::FollowWork
+            | Self::QuietFollowWork
+            | Self::FollowCard
+            | Self::QuietFollowCard => true,
             Self::Normal | Self::Quiet => false,
         }
     }
 
-    fn draws_card(self) -> bool {
+    fn card_start(self) -> Option<CardStart> {
         match self {
-            Self::Normal | Self::FollowWork => true,
-            Self::Quiet | Self::FollowActivity | Self::QuietFollowWork => false,
+            Self::Normal | Self::FollowWork => Some(CardStart::Step),
+            Self::FollowCard | Self::QuietFollowCard => Some(CardStart::Note),
+            Self::Quiet | Self::FollowActivity | Self::QuietFollowWork => None,
         }
     }
 
     fn keeps_partial_on_silent(self) -> bool {
         match self {
             Self::Normal => true,
-            Self::Quiet | Self::FollowActivity | Self::FollowWork | Self::QuietFollowWork => false,
+            Self::Quiet
+            | Self::FollowActivity
+            | Self::FollowWork
+            | Self::QuietFollowWork
+            | Self::FollowCard
+            | Self::QuietFollowCard => false,
         }
     }
 
@@ -230,19 +247,22 @@ impl Visibility {
         match (self, terminal) {
             // Only a turn that a person wrote into has this line.
             (_, terminal @ Terminal::Stopped(StopCause::Restarted(_))) => terminal,
-            (Self::Quiet | Self::QuietFollowWork, Terminal::Failed(_) | Terminal::Stopped(_)) => {
-                Terminal::Silent
-            }
+            (
+                Self::Quiet | Self::QuietFollowWork | Self::QuietFollowCard,
+                Terminal::Failed(_) | Terminal::Stopped(_),
+            ) => Terminal::Silent,
             (
                 Self::Quiet
                 | Self::Normal
                 | Self::FollowActivity
                 | Self::FollowWork
-                | Self::QuietFollowWork,
+                | Self::QuietFollowWork
+                | Self::FollowCard
+                | Self::QuietFollowCard,
                 terminal @ (Terminal::Answered(_) | Terminal::Question(_) | Terminal::Silent),
             )
             | (
-                Self::Normal | Self::FollowActivity | Self::FollowWork,
+                Self::Normal | Self::FollowActivity | Self::FollowWork | Self::FollowCard,
                 terminal @ (Terminal::Failed(_) | Terminal::Stopped(_)),
             ) => terminal,
         }
@@ -480,33 +500,6 @@ impl ProgressShown {
     }
 }
 
-// The card is all a transport set to it draws, so nothing shows where this says no.
-pub(crate) fn shows_card(
-    driver: &dyn ChatDriver,
-    settings: &LivenessSettings,
-    target: Option<&LivenessTarget>,
-    detail: ProgressDetail,
-    visibility: Visibility,
-) -> bool {
-    settings.mode == LivenessMode::Native
-        && settings.progress == ProgressSurface::Card
-        && detail != ProgressDetail::Off
-        && visibility.draws_card()
-        && target.is_some()
-        && driver.slack().is_some()
-}
-
-fn shows_plan(
-    driver: &dyn ChatDriver,
-    settings: &LivenessSettings,
-    target: Option<&LivenessTarget>,
-) -> bool {
-    settings.mode == LivenessMode::Native
-        && settings.progress != ProgressSurface::Card
-        && target.is_some()
-        && driver.slack().is_some()
-}
-
 pub(crate) struct ProgressPolicy {
     coordination: Arc<Coordination>,
     counters: Arc<ProgressCounters>,
@@ -519,25 +512,29 @@ impl ProgressPolicy {
     pub(crate) fn start(inputs: ProgressInputs) -> (Self, Arc<ProgressAdapter>) {
         let turn = Arc::clone(&inputs.turn);
         let coordination = Arc::new(Coordination::default());
-        let (steps, cards) = if shows_card(
-            inputs.driver.as_ref(),
-            &inputs.settings,
-            inputs.target.as_ref(),
-            inputs.detail,
-            inputs.visibility,
-        ) {
-            let (steps, taken) = watch::channel(Steps::new(inputs.detail));
-            (Some(steps), Some(Cards::new(taken)))
-        } else {
-            (None, None)
+        let shown = inputs.target.as_ref().map_or(ProgressShown::Nothing, |_| {
+            ProgressShown::of(&inputs.settings)
+        });
+        let mut cards = None;
+        let mut shown_plan = None;
+        let notes = match shown {
+            ProgressShown::Card
+                if inputs.detail != ProgressDetail::Off
+                    && inputs.driver.slack().is_some()
+                    && let Some(start) = inputs.visibility.card_start() =>
+            {
+                let (steps, taken) = watch::channel(Steps::new(inputs.detail, start));
+                cards = Some(Cards::new(taken));
+                Notes::Card(steps)
+            }
+            ProgressShown::Line if inputs.driver.slack().is_some() => {
+                let (plan, receiver) = watch::channel(None);
+                shown_plan = Some(receiver);
+                Notes::Plan(plan)
+            }
+            ProgressShown::Line => Notes::Line,
+            ProgressShown::Card | ProgressShown::Nothing => Notes::Hidden,
         };
-        let (plan, shown_plan) = shows_plan(
-            inputs.driver.as_ref(),
-            &inputs.settings,
-            inputs.target.as_ref(),
-        )
-        .then(|| watch::channel(None))
-        .unzip();
         let live_answer = writes_live_answer(
             inputs.driver.as_ref(),
             inputs.settings,
@@ -545,8 +542,7 @@ impl ProgressPolicy {
             &inputs.reply,
         );
         let counters = Arc::new(ProgressCounters {
-            steps,
-            plan,
+            notes,
             live_answer,
             session_renewal: session_status_renewal(inputs.driver.as_ref(), &inputs.settings),
             ..ProgressCounters::default()
@@ -1181,7 +1177,10 @@ impl Live {
             activity: match inputs.visibility {
                 Visibility::Normal | Visibility::Quiet => Activity::Open,
                 Visibility::FollowActivity => Activity::AfterToolOr(now + FOLLOW_ACTIVITY_DELAY),
-                Visibility::FollowWork | Visibility::QuietFollowWork => {
+                Visibility::FollowWork
+                | Visibility::QuietFollowWork
+                | Visibility::FollowCard
+                | Visibility::QuietFollowCard => {
                     if counters.session_renewal.is_some() {
                         Activity::OnAcceptance
                     } else {

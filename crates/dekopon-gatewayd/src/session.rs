@@ -5365,12 +5365,6 @@ async fn session_turn(
             Some(crate::transport::slack::SlackTrigger::Message(_)) => true,
             Some(crate::transport::slack::SlackTrigger::ThumbsUp(_)) | None => false,
         };
-    // A turn nobody addressed shows no card.
-    let detail = if unaddressed && settings.progress == crate::config::ProgressSurface::Card {
-        crate::progress::ProgressDetail::Off
-    } else {
-        detail
-    };
     // On Slack a turn nobody addressed answers whole.
     if driver.slack().is_some()
         && (reply_optional || unaddressed || message.message_id.is_from_job())
@@ -5383,9 +5377,25 @@ async fn session_turn(
             Some(crate::transport::LivenessTarget::Slack { .. })
         )
         && settings.mode == crate::config::LivenessMode::Native
-        && settings.progress == crate::config::ProgressSurface::Message
         && leg.is_granted("gateway-actions.progress");
-    let visibility = if slack_follow_note || (reply_optional && session_status.is_some()) {
+    let follow_card =
+        slack_follow_note && settings.progress == crate::config::ProgressSurface::Card;
+    let detail =
+        if unaddressed && settings.progress == crate::config::ProgressSurface::Card && !follow_card
+        {
+            crate::progress::ProgressDetail::Off
+        } else {
+            detail
+        };
+    let visibility = if follow_card && detail != crate::progress::ProgressDetail::Off {
+        if room_follow {
+            Visibility::FollowCard
+        } else {
+            Visibility::QuietFollowCard
+        }
+    } else if (slack_follow_note && settings.progress == crate::config::ProgressSurface::Message)
+        || (reply_optional && session_status.is_some())
+    {
         settings.stream = false;
         if room_follow || !is_follow {
             Visibility::FollowWork
@@ -5406,13 +5416,6 @@ async fn session_turn(
         }
         Visibility::Normal
     };
-    let shows_card = crate::progress::shows_card(
-        driver.as_ref(),
-        &settings,
-        message.liveness.as_ref(),
-        detail,
-        visibility,
-    );
     let options = options.with_live_text(crate::progress::live_text(
         driver.as_ref(),
         settings,
@@ -6221,7 +6224,7 @@ async fn session_turn(
                 .with_observer(Some(SessionSteers::observer(&session_steers, history)))
                 .with_script_notes(script_notes.as_deref())
                 .with_progress(Arc::clone(&progress_sink));
-            if shows_card && detail == crate::progress::ProgressDetail::Plain {
+            if adapter.tracks_steps() && detail == crate::progress::ProgressDetail::Plain {
                 inputs = inputs.with_step_words();
             }
             let memory_tools = memory_journal.as_ref().map(|journal| {
