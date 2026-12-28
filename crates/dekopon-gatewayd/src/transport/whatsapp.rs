@@ -33,8 +33,8 @@ use crate::{
     asset::{AssetSourceRef, PendingAsset},
     transport::{
         AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, InputRefusal,
-        LivenessTarget, MediaRefusal, MessageDispatch, MessageId, OutboundReply, RateLimitRetry,
-        ReplyTarget, SeenIds, SteerAck, TextUnit, TransportError, TransportEvent,
+        LivenessTarget, MediaRefusal, MessageDispatch, MessageId, MessagePurpose, OutboundReply,
+        RateLimitRetry, ReplyTarget, SeenIds, SteerAck, TextUnit, TransportError, TransportEvent,
         TransportIdentity, TypingLease, bound_inbound, credential_client,
         limits::whatsapp::{ATTACHMENTS_PER_REPLY, MAX_CAPTION_CHARS, MAX_WHATSAPP_TEXT_CHARS},
         receive_span, record_conversation,
@@ -796,6 +796,7 @@ impl WhatsappDriver {
         &self,
         recipient: &str,
         body: &str,
+        kind: MessagePurpose,
         dispatch: &mut MessageDispatch,
     ) -> Result<(), TransportError> {
         self.send_message(
@@ -806,7 +807,7 @@ impl WhatsappDriver {
                 "type": "text",
                 "text": { "preview_url": false, "body": body }
             }),
-            RateLimitRetry::Once,
+            kind,
             dispatch,
         )
         .await
@@ -815,12 +816,12 @@ impl WhatsappDriver {
     async fn send_message(
         &self,
         body: &Value,
-        retry: RateLimitRetry,
+        kind: MessagePurpose,
         dispatch: &mut MessageDispatch,
     ) -> Result<(), TransportError> {
         let payload = axum::body::Bytes::from(body.to_string());
         let value = self
-            .post(retry, dispatch, || {
+            .post(kind, dispatch, || {
                 Ok(self
                     .http
                     .post(self.messages_url())
@@ -834,26 +835,33 @@ impl WhatsappDriver {
                 .and_then(Value::as_str)
                 .is_some_and(canonical_whatsapp_message_id)
         {
-            return Err(media::unreadable("message-acceptance"));
+            return Err(match kind {
+                MessagePurpose::Footer => TransportError::Response,
+                MessagePurpose::Reply | MessagePurpose::Reaction => {
+                    media::unreadable("message-acceptance")
+                }
+            });
         }
         Ok(())
     }
 
     async fn post(
         &self,
-        mut retry: RateLimitRetry,
+        kind: MessagePurpose,
         dispatch: &mut MessageDispatch,
         request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
     ) -> Result<Value, TransportError> {
+        let mut retry = kind.retry();
+        let request_failed = match kind {
+            MessagePurpose::Footer => super::request_failed,
+            MessagePurpose::Reply | MessagePurpose::Reaction => media::request_failed,
+        };
         loop {
             let request = request()
-                .map_err(media::request_failed)?
+                .map_err(request_failed)?
                 .bearer_auth(self.access_token.expose());
             let previous = *dispatch;
-            let response = dispatch
-                .send(request)
-                .await
-                .map_err(media::request_failed)?;
+            let response = dispatch.send(request).await.map_err(request_failed)?;
             let status = response.status();
             let header = super::retry_after_header(&response);
             let body = super::reply_body(status, bounded_response(response).await)?;
@@ -872,7 +880,18 @@ impl WhatsappDriver {
             if throttled && retry.wait(delay.or(header)).await {
                 continue;
             }
-            return Err(super::reply_refused(status, code));
+            if let MessagePurpose::Reply | MessagePurpose::Reaction = kind {
+                dekopon_core::warn_event!(
+                    event: "gateway_reply_refused",
+                    class: "service",
+                    http.response.status_code = status.as_u16(),
+                    service_code = code
+                );
+            }
+            return Err(TransportError::ReplyRefused {
+                status: status.as_u16(),
+                service_code: code,
+            });
         }
     }
 }
@@ -949,7 +968,7 @@ impl WhatsappDriver {
                 "type": "reaction",
                 "reaction": { "message_id": inbound_message_id, "emoji": emoji }
             }),
-            RateLimitRetry::Never,
+            MessagePurpose::Reaction,
             &mut MessageDispatch::Preparing,
         )
         .await
@@ -1049,13 +1068,15 @@ impl ChatDriver for WhatsappDriver {
         {
             return Ok(());
         }
-        for chunk in crate::progress::Footer::chunks(
+        for (kind, chunk) in MessagePurpose::reply_parts(
             if caption_fits { "" } else { &text },
             suffix.as_deref(),
             MAX_WHATSAPP_TEXT_CHARS,
             TextUnit::Scalar,
+            (accepted > 0).then_some(confirmed),
         ) {
-            if let Err(error) = self.send_text(recipient, &chunk.text, dispatch).await {
+            let sent = self.send_text(recipient, &chunk.text, kind, dispatch).await;
+            if let Err(error) = kind.finish(sent) {
                 return Err(self.reply_failure(error, accepted, confirmed, total..total));
             }
             accepted += 1;

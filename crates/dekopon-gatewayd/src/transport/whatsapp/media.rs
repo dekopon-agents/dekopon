@@ -599,7 +599,7 @@ impl WhatsappDriver {
             let bytes = axum::body::Bytes::from(image.bytes);
             let uploaded = self
                 .post(
-                    RateLimitRetry::Once,
+                    MessagePurpose::Reply,
                     &mut MessageDispatch::Preparing,
                     || {
                         let part = reqwest::multipart::Part::stream_with_length(
@@ -650,7 +650,7 @@ impl WhatsappDriver {
             if let Some(caption) = caption {
                 payload[kind]["caption"] = json!(caption);
             }
-            self.send_message(&payload, RateLimitRetry::Once, dispatch)
+            self.send_message(&payload, MessagePurpose::Reply, dispatch)
                 .await
         }
         .instrument(send.clone())

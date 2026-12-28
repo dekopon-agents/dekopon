@@ -5097,7 +5097,7 @@ async fn session_turn(
             .as_ref()
             .is_none_or(|(_, authored)| message.text == *authored);
     // A refused opening replays the request, but its unseen delivery notices belong to the next opening.
-    let mut without_delivery = if as_sent
+    let mut refused_request = if as_sent
         && (delivery_notice.is_some()
             || previous_stops
                 .iter()
@@ -5115,7 +5115,7 @@ async fn session_turn(
     // The file list and speaker can cut more of the output than the notice did; a room replays that cut.
     let shown_notice = job.map(|job| {
         let metadata = crate::jobs::fit_notice(&mut text, &job.result);
-        if let Some(clean) = &mut without_delivery {
+        if let Some(clean) = &mut refused_request {
             crate::jobs::push_window(
                 clean,
                 &text[metadata..],
@@ -5128,12 +5128,18 @@ async fn session_turn(
         crate::jobs::push_window(&mut shown, &text[metadata..], limit);
         shown
     });
-    let request_end = text.len();
+    let mut request_end = text.len();
     text.push_str(facts);
     // Ahead of the person's words they would push the end of a long message past the inbound cut.
     if !job_notices.is_empty() {
         text.push_str("\n\n");
         text.push_str(&job_notices.join("\n"));
+        if as_sent && !shared_room {
+            refused_request
+                .get_or_insert_with(|| text[..request_end].to_owned())
+                .push_str(facts);
+            request_end = text.len();
+        }
     }
     if let Some(time) = companion(Opening::Time(time_reference)) {
         text.push_str("\n\n");
@@ -5208,7 +5214,7 @@ async fn session_turn(
         participants::with_handle(attributed_prompt(participant.as_ref(), &text), asker_handle)
     };
     let recorded = (!as_sent).then(|| record_request(&registered, delivery_notice.as_deref()));
-    let without_delivery = if let Some(mut clean) = without_delivery {
+    let refused_request = if let Some(mut clean) = refused_request {
         clean.push_str(&text[request_end..]);
         Some(message.tracking.time_line(clean))
     } else if !as_sent && !shared_room && delivery_notice.is_some() {
@@ -6481,7 +6487,7 @@ async fn session_turn(
     };
 
     let finished = !cancelled && outcome.is_ok();
-    let untold = without_delivery.filter(|_| refused.is_some());
+    let untold = refused_request.filter(|_| refused.is_some());
     let refused_room_request = untold.as_ref().filter(|_| shared_room).cloned();
     let commit_turn = |deferred: &mut Deferred,
                        captured: Option<dekopon_agent::prompt::CapturedTurn>,
