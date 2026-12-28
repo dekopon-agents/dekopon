@@ -215,6 +215,7 @@ async fn an_ended_helper_reopens_on_the_previous_schema_until_forgotten_or_expir
             .unwrap(),
         "value-9572"
     );
+    fixture.drain().await;
     assert_eq!(model.requests(), 3);
     assert_eq!(model.cache_key(1), model.cache_key(2));
     assert!(fixture.broker.runs().is_empty());
