@@ -561,6 +561,19 @@ fn fields_a_newer_release_added_anywhere_in_a_saved_row_are_ignored() {
             }}),
             json!({"type": "subscription", "target": {"repository": "example/project", "number": 7}}),
             json!({
+                "type": "subscription",
+                "target": [
+                    "https://github.com/example/project/pull/7",
+                    "https://github.com/example/other/issues/8",
+                    "https://github.com/example/project/actions/runs/9/attempts/2",
+                ],
+                "news": [{
+                    "type": "issueClosed",
+                    "links": ["https://github.com/example/other/issues/10"],
+                }],
+                "told": 1,
+            }),
+            json!({
                 "type": "watch", "script": "true", "prev": "", "everyMs": 1000, "untilMs": deadline_ms,
             }),
         ];
@@ -568,7 +581,7 @@ fn fields_a_newer_release_added_anywhere_in_a_saved_row_are_ignored() {
             let mut wake = wake.clone();
             wake["id"] = json!(100 + offset);
             wake["kind"] = kind;
-            wake["pending"] = json!({"text": "due", "notice": "due"});
+            wake["pending"] = json!({"text": "due", "notice": wake["note"]});
             snapshot["wakes"].as_array_mut().unwrap().push(wake);
         }
         known = snapshot.clone();
@@ -593,7 +606,20 @@ fn a_saved_row_whose_known_field_is_missing_or_mistyped_refuses_boot() {
     let mistyped: fn(&mut Value) = |snapshot| snapshot["wakes"][0]["note"] = json!(7);
     let unbounded: fn(&mut Value) =
         |snapshot| snapshot["wakes"][0]["anchor"]["conversation"]["id"] = json!("a/b");
-    for edit in [missing, mistyped, unbounded] {
+    let missing_number: fn(&mut Value) = |snapshot| {
+        snapshot["wakes"][0]["kind"] = json!({
+            "type": "subscription", "target": {"repository": "example/project"}
+        });
+    };
+    let invalid_link: fn(&mut Value) = |snapshot| {
+        snapshot["wakes"][0]["kind"] = json!({
+            "type": "subscription", "target": [
+                "https://github.com/example/project/pull/7",
+                "https://github.com/example/project/issues/0"
+            ]
+        });
+    };
+    for edit in [missing, mistyped, unbounded, missing_number, invalid_link] {
         let directory = temporary();
         let path = directory.path().join("state.sqlite");
         let now = SystemTime::now();

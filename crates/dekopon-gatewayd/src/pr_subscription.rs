@@ -173,13 +173,17 @@ impl Batch {
 }
 
 mod targets {
-    use super::{GithubLink, PullRequestRef};
+    use super::{GithubLink, GithubNumber, PullRequestRef, RepoFullName};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Stored {
-        Single(PullRequestRef),
+        // Saved targets may contain fields from a newer release that the broker must reject on input.
+        Single {
+            repository: RepoFullName,
+            number: GithubNumber,
+        },
         Links(Vec<GithubLink>),
     }
 
@@ -197,7 +201,9 @@ mod targets {
         deserializer: D,
     ) -> Result<Vec<GithubLink>, D::Error> {
         Ok(match Stored::deserialize(deserializer)? {
-            Stored::Single(pr) => vec![GithubLink::Pull(pr)],
+            Stored::Single { repository, number } => {
+                vec![GithubLink::Pull(PullRequestRef { repository, number })]
+            }
             Stored::Links(links) => links,
         })
     }
