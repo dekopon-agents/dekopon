@@ -582,6 +582,7 @@ impl WhatsappDriver {
         caption: Option<&str>,
         image: HydratedImage,
         upload_plan: Upload,
+        dispatch: &mut MessageDispatch,
     ) -> Result<(), TransportError> {
         let bytes = image.bytes.len();
         let kind = upload_plan.kind.field();
@@ -645,6 +646,7 @@ impl WhatsappDriver {
             if let Some(caption) = caption {
                 payload[kind]["caption"] = json!(caption);
             }
+            *dispatch = MessageDispatch::Started;
             self.send_message(&payload, RateLimitRetry::Once).await
         }
         .instrument(send.clone())

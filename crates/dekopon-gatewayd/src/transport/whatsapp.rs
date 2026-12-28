@@ -34,9 +34,9 @@ use crate::{
     config::{LivenessMode, LivenessSettings},
     transport::{
         AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, InputRefusal,
-        LivenessTarget, MediaRefusal, MessageId, OutboundReply, RateLimitRetry, ReplyTarget,
-        SeenIds, SteerAck, TextUnit, TransportError, TransportEvent, TransportIdentity,
-        TypingLease, bound_inbound, credential_client,
+        LivenessTarget, MediaRefusal, MessageDispatch, MessageId, OutboundReply, RateLimitRetry,
+        ReplyTarget, SeenIds, SteerAck, TextUnit, TransportError, TransportEvent,
+        TransportIdentity, TypingLease, bound_inbound, credential_client,
         limits::whatsapp::{ATTACHMENTS_PER_REPLY, MAX_CAPTION_CHARS, MAX_WHATSAPP_TEXT_CHARS},
         receive_span, record_conversation,
         webhook::{
@@ -978,6 +978,16 @@ impl ChatDriver for WhatsappDriver {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
+        self.reply_with_dispatch(target, reply, &mut MessageDispatch::Preparing)
+            .await
+    }
+
+    async fn reply_with_dispatch(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        dispatch: &mut MessageDispatch,
+    ) -> Result<(), TransportError> {
         let OutboundReply {
             text,
             images,
@@ -1012,7 +1022,10 @@ impl ChatDriver for WhatsappDriver {
             };
             let caption =
                 (caption_fits && index == 0 && !caption_text.is_empty()).then_some(caption_text);
-            if let Err(error) = self.send_media(recipient, caption, image, upload).await {
+            if let Err(error) = self
+                .send_media(recipient, caption, image, upload, dispatch)
+                .await
+            {
                 return Err(self.reply_failure(error, accepted, confirmed, accepted..total));
             }
             accepted += 1;
@@ -1031,6 +1044,7 @@ impl ChatDriver for WhatsappDriver {
             MAX_WHATSAPP_TEXT_CHARS,
             TextUnit::Scalar,
         ) {
+            *dispatch = MessageDispatch::Started;
             if let Err(error) = self.send_text(recipient, &chunk.text).await {
                 return Err(self.reply_failure(error, accepted, confirmed, total..total));
             }

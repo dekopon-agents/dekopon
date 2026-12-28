@@ -1295,10 +1295,25 @@ impl<'a> CallLine<'a> {
     }
 }
 
+pub(crate) enum MessageDispatch {
+    Preparing,
+    Started,
+}
+
 #[async_trait]
 pub(crate) trait ChatDriver: Send + Sync {
     async fn reply(&self, target: &ReplyTarget, reply: OutboundReply)
     -> Result<(), TransportError>;
+
+    async fn reply_with_dispatch(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        dispatch: &mut MessageDispatch,
+    ) -> Result<(), TransportError> {
+        *dispatch = MessageDispatch::Started;
+        self.reply(target, reply).await
+    }
 
     fn catchup_marks(&self) -> Option<&Arc<marks::Marks>> {
         None
