@@ -6,7 +6,7 @@ use dekopon_core::{
 use super::{
     DocumentFormat, Finding, HARD_MAX_SOURCE_RESPONSE_BYTES, MaterialError, Path, PathBuf,
     SecretDrn, SecretEntry, SecretMapError, SecretMapFile, SecretSinkKind, SecretSource,
-    SourceError, decode_map, load_shapes, material_findings, offload, validate_absolute,
+    SourceError, decode_map, load_references, material_findings, offload, validate_absolute,
 };
 use crate::config::{ConfigError, LoadMode, ResolvedConfig, load_in};
 
@@ -69,7 +69,7 @@ impl SecretSlot {
         let Some(map) = config.secret_map_path.clone() else {
             return Err(SecretSlotError::NoMap { drn });
         };
-        let (_catalog, bytes) = load_shapes(&map, uid, None, &mut Vec::new()).await?;
+        let (_catalog, bytes) = load_references(&map, uid, &mut Vec::new()).await?;
         let mut others = decode_map::<SecretMapFile>(&map, &bytes)?.secrets;
         let Some(index) = others.iter().position(|entry| entry.drn == drn) else {
             return Err(SecretSlotError::Unlisted { drn, map });
