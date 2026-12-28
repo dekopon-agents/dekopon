@@ -1045,6 +1045,7 @@ pub(super) fn subscription_wake() -> InboundMessage {
             crate::pr_subscription::Subscription::new(
                 request(subscription_target("acme/widget", 17), String::new()).links,
                 Vec::new(),
+                None,
             )
             .all(),
         ),
@@ -1352,7 +1353,8 @@ fn renewal_replaces_or_removes_the_script_and_cancel_discards_a_running_result()
         text.contains("exited 7")
             && text.contains("offline")
             && text.contains("#2 finished")
-            && !text.contains("#1 finished"),
+            && text.contains("#1 finished")
+            && !text.contains("stale"),
         "{text}"
     );
     ticket.settle(HANDLED).unwrap();
@@ -1465,4 +1467,258 @@ fn removing_a_link_during_a_check_keeps_only_the_surviving_match() {
     );
     ticket.settle(HANDLED).unwrap();
     assert!(wakes::stored_wakes(&store).is_empty());
+}
+
+#[test]
+fn renewing_the_note_keeps_the_second_look_and_the_next_batch_across_restart() {
+    use crate::wake::{Resolved, Verdict};
+    let now = SystemTime::now();
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    script_watch(&store, now, Some("echo ready"));
+    store.hear(&finished(1, 1), now).unwrap();
+    let wait = || Verdict::Wait {
+        output: String::new(),
+    };
+    one_check(&store, now).resolve(&store, wait(), now).unwrap();
+    store.hear(&finished(2, 1), now).unwrap();
+    let mut watch = request(subscription_target("acme/widget", 17), "updated".into());
+    watch.script = Some("echo ready".into());
+    store
+        .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+        .unwrap();
+    let saved = temporary();
+    copy_wakes(directory.path(), saved.path());
+    let store = wakes::restored_wakes(saved.path(), store.bounds());
+    assert!(!store.follows(&finished(2, 1), now));
+    assert!(store.take_due(now).unwrap().ticks.is_empty());
+    let later = now + Duration::from_secs(60);
+    assert!(matches!(
+        one_check(&store, later)
+            .resolve(&store, wait(), later)
+            .unwrap(),
+        Resolved::Rearmed
+    ));
+    let Resolved::Fired(delivery) = run_check(one_check(&store, later), &store, later) else {
+        panic!("queued completion")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(
+        text.contains("updated")
+            && text.contains("ready")
+            && text.contains("#2 finished")
+            && !text.contains("#1 finished"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+}
+
+#[test]
+fn renewal_applies_the_new_filter_to_unsettled_runs_with_or_without_a_script() {
+    use crate::wake::Resolved;
+    for script in [None, Some("echo updated")] {
+        let now = SystemTime::now();
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        script_watch(&store, now, Some("exit 1"));
+        store.hear(&finished(1, 1), now).unwrap();
+        run_check(one_check(&store, now), &store, now);
+        let mut pass = finished(2, 1);
+        let News::RunFinished(run) = &mut pass.news else {
+            panic!("run")
+        };
+        run.conclusion = dekopon_core::github::GithubWord::new("success").unwrap();
+        store.hear(&pass, now).unwrap();
+        store.hear(&finished(3, 1), now).unwrap();
+        let mut watch = request(subscription_target("acme/widget", 17), "report".into());
+        watch.script = script.map(String::from);
+        watch
+            .conclusions
+            .push(dekopon_core::github::GithubWord::new("failure").unwrap());
+        store
+            .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+            .unwrap();
+        let delivery = if script.is_some() {
+            let Resolved::Fired(delivery) = run_check(one_check(&store, now), &store, now) else {
+                panic!("new script")
+            };
+            *delivery
+        } else {
+            only(store.take_due(now).unwrap())
+        };
+        let (text, ticket) = begun(&store, delivery);
+        assert!(
+            text.contains("#1 finished")
+                && !text.contains("#2 finished")
+                && text.contains("#3 finished"),
+            "{text}"
+        );
+        assert_eq!(text.contains("updated"), script.is_some());
+        ticket.settle(HANDLED).unwrap();
+    }
+}
+
+#[test]
+fn a_full_checked_turn_leaves_room_for_the_last_completion() {
+    use crate::wake::Resolved;
+    let now = SystemTime::now();
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    script_watch(&store, now, Some("echo ready"));
+    for id in 1..=32 {
+        store.hear(&finished(id, 1), now).unwrap();
+    }
+    let Resolved::Fired(delivery) = run_check(one_check(&store, now), &store, now) else {
+        panic!("first turn")
+    };
+    store.hear(&finished(33, 1), now).unwrap();
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(
+        text.contains("1 earlier events omitted") && text.contains("ready"),
+        "{text}"
+    );
+    assert_eq!(text.matches(" finished:").count(), 31);
+    assert!(!text.contains("#1 finished") && !text.contains("#33 finished"));
+    ticket.settle(HANDLED).unwrap();
+    let Resolved::Fired(delivery) = run_check(one_check(&store, now), &store, now) else {
+        panic!("last completion")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(
+        text.contains("#33 finished") && text.contains("ready"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+}
+
+#[test]
+fn overflow_preserves_the_active_verdict_and_the_newest_waiting_runs() {
+    use crate::wake::{Resolved, Verdict};
+    for second_look in [false, true] {
+        let now = SystemTime::now();
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        script_watch(&store, now, Some("echo ready"));
+        store.hear(&finished(1, 1), now).unwrap();
+        let first = one_check(&store, now);
+        let later = now + Duration::from_secs(60);
+        let arrive = |ids: std::ops::RangeInclusive<u64>| {
+            for id in ids {
+                store.hear(&finished(id, 1), now).unwrap();
+            }
+        };
+        arrive(2..=33);
+        let result = if second_look {
+            first
+                .resolve(
+                    &store,
+                    Verdict::Wait {
+                        output: String::new(),
+                    },
+                    now,
+                )
+                .unwrap();
+            arrive(34..=41);
+            assert!(store.take_due(now).unwrap().ticks.is_empty());
+            run_check(one_check(&store, later), &store, later)
+        } else {
+            arrive(34..=41);
+            first
+                .resolve(
+                    &store,
+                    Verdict::Failed {
+                        exit: dekopon_process::ExitCode::SYNTAX,
+                        output: "broken".into(),
+                    },
+                    now,
+                )
+                .unwrap()
+        };
+        let Resolved::Fired(delivery) = result else {
+            panic!("active check lost")
+        };
+        let (text, ticket) = begun(&store, *delivery);
+        let expected = if second_look { "ready" } else { "broken" };
+        assert!(
+            text.contains("#1 finished") && text.contains(expected) && !text.contains("omitted"),
+            "{text}"
+        );
+        ticket.settle(HANDLED).unwrap();
+        let Resolved::Fired(delivery) = run_check(one_check(&store, later), &store, later) else {
+            panic!("newest batch lost")
+        };
+        let (text, ticket) = begun(&store, *delivery);
+        assert!(
+            text.contains("9 earlier events omitted")
+                && text.contains("#11 finished")
+                && text.contains("#41 finished"),
+            "{text}"
+        );
+        assert_eq!(text.matches(" finished:").count(), 31);
+        ticket.settle(HANDLED).unwrap();
+    }
+}
+
+#[test]
+fn a_direct_run_after_renewal_cannot_carry_another_links_probe_output() {
+    use crate::wake::Resolved;
+    use dekopon_shell::HostActionAnswer;
+    for cancel in [true, false] {
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        let anchor = subscription_anchor();
+        let now = SystemTime::now();
+        let mut watch = request(subscription_target("acme/widget", 17), "report".into());
+        watch
+            .links
+            .push("https://github.com/acme/other/pull/17".parse().unwrap());
+        let checked = watch.links[0].clone();
+        watch.script = Some("echo restricted".into());
+        let Subscribed::New(summary) = store
+            .subscribe(anchor.clone(), watch, now, FOLLOWED)
+            .unwrap()
+        else {
+            panic!("new watch")
+        };
+        store.hear(&finished(1, 1), now).unwrap();
+        let Resolved::Fired(delivery) = run_check(one_check(&store, now), &store, now) else {
+            panic!("ready")
+        };
+        let mut other = finished(2, 1);
+        other.repository = subscription_target("acme/other", 17).repository;
+        store.hear(&other, now).unwrap();
+        let mut renewed = request(subscription_target("acme/widget", 17), "renewed".into());
+        renewed.links = summary.links;
+        store
+            .subscribe(anchor.clone(), renewed, now, FOLLOWED)
+            .unwrap();
+        if cancel {
+            store
+                .cancel_subscription(&anchor, Some(&anchor), summary.id, Some(&checked))
+                .unwrap();
+        }
+        let message = delivery.fired.into_inbound();
+        let MessageId::Wake { id, turn, .. } = message.message_id else {
+            panic!("wake")
+        };
+        let mut words = store.start_news(id, &turn).unwrap();
+        assert_eq!(words.text.contains("restricted"), !cancel);
+        assert!(words.text.contains("#2 finished"), "{}", words.text);
+        assert_eq!(
+            words.batch.authorize(|link| if link == &checked {
+                HostActionAnswer::Denied
+            } else {
+                HostActionAnswer::Allowed
+            }),
+            HostActionAnswer::Allowed
+        );
+        let text = words.batch.text(id, &words.notice);
+        assert!(
+            text.contains("#2 finished")
+                && !text.contains("#1 finished")
+                && !text.contains("restricted"),
+            "{text}"
+        );
+        delivery.ticket.settle(HANDLED).unwrap();
+    }
 }

@@ -1006,7 +1006,7 @@ impl WakeRegistrar for SessionWakes {
         }
         if let Some(script) = request.script.take() {
             request.script = Some(
-                self.baseline(&anchor, script, Baseline::Watch, tree)?
+                self.baseline(&self.anchor, script, Baseline::Watch, tree)?
                     .script,
             );
         }

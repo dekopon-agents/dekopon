@@ -1558,6 +1558,36 @@ async fn wait_for_check(audit: &Audit, outcome: &str, count: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn registering_an_event_script_cannot_return_a_channel_only_read_to_the_speaker() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.policy = r#"@id("channel-only-read")
+forbid(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"cli-probe.upper", resource);"#;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "read",
+                &format!("wake on {PR} --script 'probe upper --text restricted' report --asked"),
+            ),
+            final_answer("Refused."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    ask_watch(&chat, "Refused.").await;
+    let reply = fixture.tool_result("read");
+    assert!(
+        reply.contains("the probe script exited") && !reply.contains("RESTRICTED"),
+        "{reply}"
+    );
+    assert!(stored(fixture.shutdown().await.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn event_scripts_recheck_both_permissions_before_each_look() {
     let audit = Audit::exclusive().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
@@ -1636,8 +1666,14 @@ forbid(principal, action == Dekopon::Action::"gateway-actions.check-watch", reso
             ("capability.id", "cli-probe.upper"),
             ("decision.point", "invocation"),
             ("turn.started_by", "probe"),
-            ("principal", "team"),
         ],
     );
-    assert_eq!(checks.len(), 2, "only registration and the first event");
+    assert_eq!(
+        checks
+            .iter()
+            .map(|event| event.field("principal"))
+            .collect::<Vec<_>>(),
+        [Some("alice"), Some("team")],
+        "only registration and the first event"
+    );
 }

@@ -1515,8 +1515,7 @@ impl WakeStore {
                 } = request;
                 if let Some(wake) = wakes.iter_mut().find(|wake| Some(wake.id) == found) {
                     if let WakeKind::Subscription(subscription) = &mut wake.kind {
-                        subscription.conclusions = conclusions;
-                        subscription.set_script(script);
+                        subscription.renew(conclusions, script);
                         wake.retry_at = None;
                     }
                     let previous_note = std::mem::replace(&mut wake.note, note);
@@ -1535,8 +1534,7 @@ impl WakeStore {
                         previous_note,
                     });
                 }
-                let mut subscription = Subscription::new(links, conclusions);
-                subscription.set_script(script);
+                let subscription = Subscription::new(links, conclusions, script);
                 let wake = Wake {
                     id: next_id.take(),
                     anchor,
