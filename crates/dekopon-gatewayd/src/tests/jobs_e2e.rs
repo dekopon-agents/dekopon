@@ -2464,12 +2464,23 @@ async fn the_persons_stop_ends_a_job_a_scheduled_check_is_waiting_for() {
     let stop = crate::transport::CancelRequest::of(&inbound);
     let (stopped, _) = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
     assert_eq!(stopped.len(), 1);
-    tokio::time::timeout(Duration::from_secs(5), check)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    tokio::time::timeout_at(deadline, check)
         .await
         .expect("the check's wait ends")
         .unwrap();
-    let cancelled = [("message", "job.finished"), ("job.outcome", "cancelled")];
-    assert_eq!(capture.events_where("job", &cancelled).len(), 1);
+    tokio::time::timeout_at(deadline, jobs.thread_owner.drain())
+        .await
+        .expect("the job worker exits");
+    let starts = started();
+    let finishes = capture.events_where("job", &[("message", "job.finished")]);
+    let ([start], [finish]) = (starts.as_slice(), finishes.as_slice()) else {
+        panic!("expected one start and one finish: {starts:?} {finishes:?}");
+    };
+    let id = stopped[0].id.to_string();
+    assert_eq!(start.field("job.id"), Some(id.as_str()));
+    assert_eq!(finish.field("job.id"), Some(id.as_str()));
+    assert_eq!(finish.field("job.outcome"), Some("cancelled"));
     drop(run);
 }
 

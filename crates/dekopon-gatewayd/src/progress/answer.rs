@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     config::LivenessSettings,
+    session::PickUp,
     transport::{
         ChatDriver, LivenessTarget, MessageRef, OutboundReply, PostFate, ReplyTarget, StreamedText,
         TextStream, TransportError,
@@ -21,6 +22,7 @@ use tokio::{sync::watch, time::Instant};
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Finalizing {
     Answer,
+    Restart(PickUp),
     Line,
 }
 fn active_stream<'a>(
@@ -77,6 +79,7 @@ pub(super) struct Answer<'a> {
     next: Option<Instant>,
     sent: Option<String>,
     preview: Option<Preview>,
+    restart_edit: Option<(MessageRef, OutboundReply)>,
 }
 impl<'a> Answer<'a> {
     pub fn new(chat: &'a Chat, text: watch::Receiver<StreamedText>) -> Self {
@@ -99,6 +102,7 @@ impl<'a> Answer<'a> {
             next: None,
             sent: None,
             preview: None,
+            restart_edit: None,
         }
     }
     pub fn visible(&self) -> bool {
@@ -251,8 +255,12 @@ impl<'a> Answer<'a> {
                 self.clear().await;
                 Delivery::words(Words::Unsaid)
             }
-            Terminal::Stopped(cause) => self.line(partial, cause.line()).await,
-            Terminal::Failed(line) => self.line(partial, line).await,
+            Terminal::Stopped(StopCause::Restarted(line)) => {
+                self.line(partial, line.line().to_owned(), Finalizing::Restart(line))
+                    .await
+            }
+            Terminal::Stopped(cause) => self.line(partial, cause.line(), Finalizing::Line).await,
+            Terminal::Failed(line) => self.line(partial, line, Finalizing::Line).await,
         };
         self.chat.inputs.cancellation.finish_delivery();
         self.chat.accept(&delivered, self.sent.take());
@@ -279,13 +287,17 @@ impl<'a> Answer<'a> {
             self.stopped_by_reader(&stop.message.target, stop.through);
         }
     }
-    async fn line(&mut self, partial: Option<ModelText>, line: String) -> Delivery {
+    async fn line(
+        &mut self,
+        partial: Option<ModelText>,
+        line: String,
+        kind: Finalizing,
+    ) -> Delivery {
         let text = match partial {
             Some(partial) => ended(partial.as_str(), &line),
             None => line,
         };
-        self.finalize(OutboundReply::text(text), Finalizing::Line)
-            .await
+        self.finalize(OutboundReply::text(text), kind).await
     }
     async fn report_undelivered(
         &mut self,
@@ -330,12 +342,22 @@ impl<'a> Answer<'a> {
         } else {
             self.deliver(OutboundReply::text(line)).await
         };
-        if let Some(StopCause::Restarted(_)) = stop
+        if let Some(StopCause::Restarted(line)) = stop
             && told.accepted()
         {
-            self.chat.inputs.turn.said_restart_line();
+            self.remember_restart(line).await;
         }
         delivery
+    }
+
+    pub async fn remember_restart(&mut self, line: PickUp) {
+        let text = self.chat.accepted.lock().clone();
+        self.chat.inputs.turn.said_restart_line(line, text).await;
+        if let Some((message, reply)) = self.restart_edit.take()
+            && let Some(slack) = self.chat.inputs.driver.slack()
+        {
+            drop(slack_answer::traced(slack.finish_stream(&message, &reply)).await);
+        }
     }
 
     pub fn stopped(&self) -> Terminal {
@@ -427,6 +449,10 @@ impl<'a> Answer<'a> {
                 self.preview = Some(Preview::Stopped(stop.message, showed.unwrap_or_default()));
                 Delivery::words(Words::Stopped { confirmed: 0 })
             }
+            Finalizing::Restart(line) => {
+                self.edit_stopped_stream(&stop.message, reply, line.line().to_owned())
+                    .await
+            }
             Finalizing::Line => {
                 let line = crate::session::STOPPED_REPLY.to_owned();
                 self.edit_stopped_stream(&stop.message, reply, line).await
@@ -480,6 +506,11 @@ impl<'a> Answer<'a> {
             Finished::InPlace(message) => {
                 self.chat.inputs.cancellation.finish_delivery();
                 message
+            }
+            Finished::RestartShown(message) => {
+                self.sent = Some(reply.text.clone());
+                self.restart_edit = Some((message, reply));
+                return Ok(Delivery::words(Words::Arrived));
             }
             Finished::MayHaveLanded(source) => {
                 return Ok(Delivery::unconfirmed(
@@ -572,7 +603,7 @@ impl<'a> Answer<'a> {
             }
         }
         match kind {
-            Finalizing::Line => self.deliver(reply).await,
+            Finalizing::Line | Finalizing::Restart(_) => self.deliver(reply).await,
             Finalizing::Answer => {
                 self.sent = Some(reply.text.clone());
                 let receipt = Receipt::of(&reply);

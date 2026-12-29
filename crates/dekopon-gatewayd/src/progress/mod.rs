@@ -500,9 +500,12 @@ impl ProgressPolicy {
         match dekopon_concurrency::wait("progress.terminal", self.worker.join_next()).await {
             Some(Ok(delivery)) => delivery,
             failed => {
+                let class = failed
+                    .and_then(Result::err)
+                    .map(|error| dekopon_core::TaskOutcome::from_join_error(error).category());
                 tracing::debug!(
                     event = "gateway_progress_worker_failed",
-                    ?failed,
+                    class,
                     "gateway.progress.worker.failed"
                 );
                 Delivery::unconfirmed("progress-worker", "progress-worker".to_owned())
@@ -533,6 +536,8 @@ impl ProgressPolicy {
 impl Drop for ProgressPolicy {
     fn drop(&mut self) {
         self.seal();
-        self.worker.detach_all();
+        if !self.chat.inputs.turn.shutting_down() {
+            self.worker.detach_all();
+        }
     }
 }

@@ -420,15 +420,21 @@ impl Turn<'_> {
             .finish(self.chat, phase, self.started.elapsed())
             .await;
         self.clear_note().await;
-        let restart = matches!(terminal, Terminal::Stopped(StopCause::Restarted(_)));
+        let restart = if let Terminal::Stopped(StopCause::Restarted(line)) = &terminal {
+            Some(*line)
+        } else {
+            None
+        };
         let edits = self.notes_sent + self.posted.draws;
         let delivered = self.answer.finish(terminal, edits, self.ticks).await;
         if timed_out && delivered.accepted() {
             let said = self.chat.accepted.lock().clone();
             i.turn.timeout_posted(said).await;
         }
-        if restart && delivered.accepted() {
-            i.turn.said_restart_line();
+        if let Some(line) = restart
+            && delivered.accepted()
+        {
+            self.answer.remember_restart(line).await;
         }
         if let Some(text) = reminder
             && !delivered.may_have_landed()
