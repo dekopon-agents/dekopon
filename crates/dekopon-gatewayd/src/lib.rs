@@ -177,12 +177,12 @@ where
     clippy::too_many_lines,
     reason = "gateway boot owns resident transports and reload owners until shutdown"
 )]
-async fn run_with_service(
+async fn serve_with_service(
     config_path: &Path,
     (signals, shutdown_wait): (impl Stream<Item = ()> + Send, Duration),
     service: &config::InProcess,
     shell_threads: u32,
-) -> Result<(), GatewaydError> {
+) -> Result<gateway::Exit, GatewaydError> {
     let (
         candidate,
         Prepared {
@@ -192,6 +192,10 @@ async fn run_with_service(
     ) = boot_candidate_with_service(config_path, service).await?;
     let config = &candidate.config;
     let (durable, store_fatal, restored) = acquire_store(config, &generation.load().routes).await?;
+    #[cfg(test)]
+    if let Some(store) = &durable {
+        tests::observe_store(store);
+    }
 
     let broker_client = BrokerClient::new(
         &config.broker.socket_path,
@@ -508,7 +512,9 @@ async fn run_with_service(
             enqueue_boot(&sender, boot).await;
         }
     }
-    let outcome = gateway.serve(receiver, stopped, shutdown_grace).await;
+    let exit = gateway
+        .serve_until_stopped(receiver, stopped, shutdown_grace)
+        .await;
     readers.abort_all();
     owned_tasks.shutdown().await;
     configured.drain_credentials().await;
@@ -537,7 +543,17 @@ async fn run_with_service(
         );
         return Err(error);
     }
-    match outcome {
+    Ok(exit)
+}
+
+async fn run_with_service(
+    config_path: &Path,
+    shutdown: (impl Stream<Item = ()> + Send, Duration),
+    service: &config::InProcess,
+    shell_threads: u32,
+) -> Result<(), GatewaydError> {
+    let exit = serve_with_service(config_path, shutdown, service, shell_threads).await?;
+    match exit.finish().await {
         ServeOutcome::Shutdown => {
             tracing::info!(
                 event = "gateway_stopped",

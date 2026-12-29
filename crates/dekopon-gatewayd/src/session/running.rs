@@ -758,6 +758,10 @@ impl Default for TurnFile {
 }
 
 impl TurnFile {
+    pub(crate) fn shutting_down(&self) -> bool {
+        self.folder.leaving.load(Ordering::Acquire)
+    }
+
     pub(crate) fn repeats_timeout(&self) -> bool {
         self.endings.lock().repeats_failure()
     }
@@ -1032,7 +1036,7 @@ pub(super) struct Closing(pub(super) Arc<TurnFile>);
 impl Drop for Closing {
     fn drop(&mut self) {
         let turn = &self.0;
-        if turn.folder.leaving.load(Ordering::Acquire) {
+        if turn.shutting_down() {
             if !turn.began() {
                 turn.tracking.leave_for_readback();
             }
