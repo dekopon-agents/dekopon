@@ -190,9 +190,16 @@ impl Children {
             .owner
             .reserve(&self.threads)
             .map_err(|_full| ChildRefusal::Busy)?;
-        let (id, preview) = task.identity()?;
+        let id = task.id()?;
         let durable = self.calls.histories.for_turn(parent.origin.route.memory);
-        let running = Subagent::launch(id, model, preview, cutoff.into_std(), budget, durable);
+        let running = Subagent::launch(
+            id,
+            model,
+            task.original_task(),
+            cutoff.into_std(),
+            budget,
+            durable,
+        );
         let outcome = tokio::select! {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
