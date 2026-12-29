@@ -45,10 +45,10 @@ use thiserror::Error;
 use crate::{
     CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed,
     ast::{
-        AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assigned, Assignment, Background,
-        CaseStatement, Command, Conditional, DEV_NULL, ForLoop, HereDocument, IfStatement, Index,
-        ListItem, Modifier, Parameter, Pipeline, Program, Redirect, RedirectTarget, SimpleCommand,
-        Statement, Stream, WhileLoop, Word, WordPart,
+        AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithNode, ArithUnaryOp, Assigned, Assignment,
+        Background, CaseStatement, Command, Conditional, DEV_NULL, ForLoop, HereDocument,
+        IfStatement, Index, ListItem, Modifier, Parameter, Pipeline, Program, Redirect,
+        RedirectTarget, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
     },
     builtins::{
         self, Builtin, BuiltinContext, CommandFailure, CommandResult, ControlWord, FatalError,
@@ -5059,6 +5059,28 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn arithmetic_expansion(
+        &mut self,
+        name: &str,
+        text_index: Option<TextIndex<'_>>,
+    ) -> Result<ArithNode, CommandFailure> {
+        self.budget.check_deadline()?;
+        let text = match name.as_bytes() {
+            [digit @ b'0'..=b'9', ..] => {
+                let position = usize::from(digit - b'0');
+                let mut text = into_text(self.parameter_value(&Parameter::Positional(position))?);
+                text.push_str(&name[1..]);
+                Cow::Owned(text)
+            }
+            _ => self.arithmetic_name(name, text_index)?,
+        };
+        Ok(match to_number(name, &text)? {
+            Operand::Number(Number::Integer(value)) => ArithNode::Integer(value),
+            Operand::Number(Number::Float(value)) => ArithNode::Float(value),
+            Operand::Name(name) => ArithNode::Variable(name),
+        })
+    }
+
     fn arithmetic_value(
         &self,
         name: &str,
@@ -5098,27 +5120,21 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Number, CommandFailure> {
         self.budget.charge_step()?;
         Ok(match expression.node() {
-            crate::ast::ArithNode::Integer(value) => Number::Integer(*value),
-            crate::ast::ArithNode::Float(value) => Number::Float(*value),
-            crate::ast::ArithNode::Variable(name) => {
-                let text = match name.parse::<usize>() {
-                    Ok(position) => {
-                        into_text(self.parameter_value(&Parameter::Positional(position))?)
-                    }
-                    Err(_) => self.arithmetic_name(name, text_index)?.into_owned(),
-                };
-                self.arithmetic_value(name, &text, text_index)?
+            ArithNode::Integer(value) => Number::Integer(*value),
+            ArithNode::Float(value) => Number::Float(*value),
+            ArithNode::Variable(name) => {
+                self.arithmetic_value(name, &self.arithmetic_name(name, text_index)?, text_index)?
             }
-            crate::ast::ArithNode::Item { name, subscript } => {
+            ArithNode::Item { name, subscript } => {
                 self.arithmetic_item(name, subscript, text_index)?
             }
-            crate::ast::ArithNode::Assign {
+            ArithNode::Assign {
                 place,
                 operator,
                 value,
                 yields,
             } => self.arithmetic_assign(place, *operator, value, *yields)?,
-            crate::ast::ArithNode::Unary(operator, operand) => {
+            ArithNode::Unary(operator, operand) => {
                 let operand = self.arithmetic_node(operand, text_index)?;
                 match operator {
                     ArithUnaryOp::Negate => match operand {
@@ -5128,7 +5144,7 @@ impl<'a> Evaluator<'a> {
                     ArithUnaryOp::Not => Number::Integer(i64::from(!operand.is_truthy())),
                 }
             }
-            crate::ast::ArithNode::Binary(operator, left, right) => {
+            ArithNode::Binary(operator, left, right) => {
                 match operator {
                     ArithBinaryOp::And => {
                         let left = self.arithmetic_node(left, text_index)?;

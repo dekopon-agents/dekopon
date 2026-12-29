@@ -1,4 +1,7 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    borrow::Cow,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Program {
@@ -301,6 +304,7 @@ pub struct ArithExpr {
     node: ArithNode,
     height: Height,
     indexes: bool,
+    expands: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -315,6 +319,7 @@ impl ArithExpr {
             node: ArithNode::Integer(value),
             height: Height(0),
             indexes: false,
+            expands: false,
         }
     }
     pub(crate) fn float(value: f64) -> Self {
@@ -322,13 +327,15 @@ impl ArithExpr {
             node: ArithNode::Float(value),
             height: Height(0),
             indexes: false,
+            expands: false,
         }
     }
-    pub(crate) fn variable(value: String) -> Self {
+    pub(crate) fn expansion(value: String) -> Self {
         Self {
             node: ArithNode::Variable(value),
             height: Height(0),
             indexes: false,
+            expands: true,
         }
     }
     pub(crate) fn place(place: Place) -> Self {
@@ -343,6 +350,7 @@ impl ArithExpr {
             },
             height: Height(0),
             indexes,
+            expands: false,
         }
     }
     pub(crate) fn assign(
@@ -354,6 +362,7 @@ impl ArithExpr {
         let height = value.height.next()?;
         let indexes = place.subscript.is_some() || value.indexes;
         Ok(Self {
+            expands: value.expands,
             node: ArithNode::Assign {
                 place,
                 operator,
@@ -368,6 +377,7 @@ impl ArithExpr {
         let height = operand.height.next()?;
         let indexes = operand.indexes;
         Ok(Self {
+            expands: operand.expands,
             node: ArithNode::Unary(op, Box::new(operand)),
             height,
             indexes,
@@ -377,10 +387,38 @@ impl ArithExpr {
         let height = Height(left.height.0.max(right.height.0)).next()?;
         let indexes = left.indexes || right.indexes;
         Ok(Self {
+            expands: left.expands || right.expands,
             node: ArithNode::Binary(op, Box::new(left), Box::new(right)),
             height,
             indexes,
         })
+    }
+    pub(crate) fn expanded<E>(
+        &self,
+        mut read: impl FnMut(&str) -> Result<ArithNode, E>,
+    ) -> Result<Cow<'_, Self>, E> {
+        let mut expression = Cow::Borrowed(self);
+        if self.expands {
+            expression.to_mut().expand(&mut read)?;
+        }
+        Ok(expression)
+    }
+    fn expand<E>(&mut self, read: &mut impl FnMut(&str) -> Result<ArithNode, E>) -> Result<(), E> {
+        if self.expands {
+            match &mut self.node {
+                ArithNode::Variable(name) => self.node = read(name)?,
+                ArithNode::Assign { value, .. } | ArithNode::Unary(_, value) => {
+                    value.expand(read)?
+                }
+                ArithNode::Binary(_, left, right) => {
+                    left.expand(read)?;
+                    right.expand(read)?;
+                }
+                ArithNode::Integer(_) | ArithNode::Float(_) | ArithNode::Item { .. } => {}
+            }
+            self.expands = false;
+        }
+        Ok(())
     }
     pub(crate) fn operators_around_indexes(&self) -> u32 {
         if self.indexes { self.height.0 } else { 0 }

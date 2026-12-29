@@ -29,7 +29,11 @@ impl Evaluator<'_> {
         text_index: Option<TextIndex<'_>>,
     ) -> Result<Number, CommandFailure> {
         let levels = expression.operators_around_indexes() / OPERATORS_PER_LEVEL;
-        self.nested_by(levels, |this| this.arithmetic_node(expression, text_index))
+        self.nested_by(levels, |this| {
+            let expression =
+                expression.expanded(|name| this.arithmetic_expansion(name, text_index))?;
+            this.arithmetic_node(&expression, text_index)
+        })
     }
 
     fn nested_by<T, E: From<LimitExceeded>>(

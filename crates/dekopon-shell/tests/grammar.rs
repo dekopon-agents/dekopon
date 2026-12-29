@@ -1404,6 +1404,38 @@ fn diagnostics_inside_a_substitution_still_reach_the_output() {
 }
 
 #[test]
+fn arithmetic_expands_dollar_names_before_writes_as_in_bash() {
+    ifs::compare(
+        r#"x=1; probe args $(((x=9) + $x)) $x
+           x=4; ((n = ++x + $x)); probe args $n $x
+           x=1; probe args $((x++ + $x)) $x
+           x=1; probe args $(((x=9) + x)) $x
+           x=1; y=x; probe args $(((x=9) + $y))
+           a=(7 8 9); x=1; probe args $((a[$x])) "${a[x++ + $x]}""#,
+    );
+}
+
+#[test]
+fn arithmetic_uses_one_positional_digit_as_in_bash() {
+    ifs::compare(
+        r#"f() { probe args $(($11)) $(($1 + 1)) $(($123)); }
+           f 2
+           f 2 3 4 5 6 7 8 9 10 11 12"#,
+    );
+}
+
+#[test]
+fn arithmetic_checks_unset_dollar_names_before_assignment() {
+    assert_eq!(output("echo $(((x=9) + $x))"), "9");
+    let result = run("set -u; echo $(((x=9) + $x)); echo after");
+    assert_eq!(result.exit_code, ExitCode::FAILURE);
+    assert_eq!(
+        result.output,
+        "dekopon-shell: x: unbound variable, and `set -u` is on"
+    );
+}
+
+#[test]
 fn leading_zero_integers_match_bash_in_arithmetic_and_decimal_tests() {
     for script in [
         "echo $((0644))",
