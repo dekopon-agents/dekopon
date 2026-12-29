@@ -20,6 +20,7 @@ pub(super) struct Settings {
     address: SocketAddr,
     rows: Option<Vec<Value>>,
     receives: Option<Value>,
+    pub(super) route_events: Option<&'static [&'static str]>,
     pub(super) github_api: Option<String>,
     pub(super) follow: &'static str,
     pub(super) subscribe: &'static str,
@@ -42,6 +43,7 @@ impl Settings {
             address: listener.local_addr().unwrap(),
             rows: None,
             receives: None,
+            route_events: None,
             github_api: None,
             follow: "true",
             subscribe: "true",
@@ -63,7 +65,14 @@ impl Settings {
             transport["receives"] = receives.clone();
         }
         config["transports"].as_array_mut().unwrap().push(transport);
-        config["routes"].as_array_mut().unwrap().push(json!({"transport":"github","agent":"triage","githubEvents":["workflow_run"],"githubRunsWithoutPullRequest":"failed","conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget","acme.other"]},"memory":{"mode":"oneShot"}}));
+        let mut route = json!({"transport":"github","agent":"triage","conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget","acme.other"]},"memory":{"mode":"oneShot"}});
+        if let Some(events) = self.route_events {
+            route["githubEvents"] = json!(events);
+        } else {
+            route["githubEvents"] = json!(["workflow_run"]);
+            route["githubRunsWithoutPullRequest"] = json!("failed");
+        }
+        config["routes"].as_array_mut().unwrap().push(route);
     }
 }
 
@@ -2485,16 +2494,33 @@ fn discussion(action: &str, number: u64) -> Value {
     body["action"] = json!(action);
     body["discussion"] = json!({
         "number":number, "author_association":"MEMBER",
+        "category":{"slug":"q-a","is_answerable":true},
         "state":if action == "closed" { "closed" } else { "open" }
     });
+    if action == "answered" {
+        body["discussion"]["answer_chosen_at"] = json!("2026-01-01T12:00:00Z");
+        body["answer"] = discussion_reply();
+    }
     body
+}
+
+fn discussion_reply() -> Value {
+    json!({"id":501, "author_association":"MEMBER",
+        "user":{"login":"renamed","type":"User","id":42424242},
+        "body":"How does this work?"})
 }
 
 fn discussion_comment() -> Value {
     let mut body = discussion("created", 42);
-    body["comment"] = json!({"id":501, "author_association":"MEMBER",
-        "user":{"login":"renamed","type":"User","id":42424242},
-        "body":"How does this work?"});
+    body["comment"] = discussion_reply();
+    body
+}
+
+fn unmapped_discussion_comment() -> Value {
+    let mut body = discussion_comment();
+    body["comment"]["id"] = json!(502);
+    body["comment"]["user"] = json!({"login":"unknown","type":"User","id":999});
+    body["comment"]["body"] = json!("unmapped request");
     body
 }
 
@@ -2599,6 +2625,79 @@ async fn an_answer_keeps_the_discussion_and_closing_it_leaves_the_issue_and_pull
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_discussion_watch_leaves_both_writers_on_the_repository_route() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.receives = Some(json!({"acme":["discussion","discussion_comment"]}));
+    settings.route_events = Some(&["discussion_comment"]);
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "watch",
+                &format!("wake on {DISCUSSION} --comments report --asked"),
+            ),
+            final_answer("Watching."),
+            final_answer("Received."),
+            final_answer("Received."),
+            final_answer("Received."),
+        ],
+        settings,
+        Timing {
+            max_concurrent_sessions: Some(3),
+            ..Timing::default()
+        },
+    )
+    .await;
+    let root = ask_watch(&chat, "Watching.").await;
+    assert!(fixture.tool_result("watch").contains(DISCUSSION));
+    for (delivery, body, expected) in [
+        ("unknown", unmapped_discussion_comment(), 3),
+        ("registered", discussion_comment(), 5),
+    ] {
+        deliver(address, "discussion_comment", body, delivery).await;
+        tokio::time::timeout(WAIT, async {
+            while fixture.model_prompts.lock().len() < expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing turn for {delivery}"));
+    }
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Received."
+    );
+    let mut routed = Vec::new();
+    let mut watched = Vec::new();
+    for index in 2..5 {
+        let prompt = fixture.prompt(index).pop().unwrap().1;
+        assert!(!prompt.contains("unmapped request"), "{prompt}");
+        if prompt.contains("Writer's request:") {
+            watched.push(prompt);
+        } else {
+            assert!(!prompt.contains("How does this work?"), "{prompt}");
+            let event: Value = serde_json::from_str(
+                prompt
+                    .lines()
+                    .find(|line| line.starts_with('{'))
+                    .unwrap_or_else(|| panic!("{prompt}")),
+            )
+            .unwrap();
+            assert_eq!(event["event"], "discussion_comment");
+            routed.push(event["delivery"].clone());
+        }
+    }
+    assert_eq!(routed, ["unknown", "registered"]);
+    assert_eq!(watched.len(), 1);
+    assert!(watched[0].contains(&format!("@renamed on {DISCUSSION}")));
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_a_registered_discussion_writer_starts_a_comment_turn_after_restart() {
     let audit = Audit::exclusive().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
@@ -2640,10 +2739,13 @@ async fn only_a_registered_discussion_writer_starts_a_comment_turn_after_restart
         Timing::default(),
     )
     .await;
-    let mut unknown = discussion_comment();
-    unknown["comment"]["user"] = json!({"login":"unknown","type":"User","id":999});
-    unknown["comment"]["body"] = json!("unmapped");
-    deliver(address, "discussion_comment", unknown, "unmapped").await;
+    deliver(
+        address,
+        "discussion_comment",
+        unmapped_discussion_comment(),
+        "unmapped",
+    )
+    .await;
     let mut issue = comment_body();
     issue["issue"]["number"] = json!(42);
     deliver(address, "issue_comment", issue, "issue").await;
