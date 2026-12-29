@@ -6441,18 +6441,19 @@ async fn session_turn(
                     dekopon_agent::memory_tools::Forgetting::Off => tools,
                     dekopon_agent::memory_tools::Forgetting::On => {
                         tools.with_forgetting(crate::memory::journal::tools::ForgetGrant {
-                            summaries: forget_summaries.as_ref(),
+                            summaries: forget_summaries,
                         })
                     }
                 };
-                match attachment_targets {
+                Arc::new(match attachment_targets {
                     dekopon_agent::memory_tools::AttachmentTargets::Off => tools,
                     dekopon_agent::memory_tools::AttachmentTargets::On => {
                         tools.with_assets(assets.memory_assets())
                     }
-                }
+                })
             });
             if let Some(tools) = memory_tools.as_ref() {
+                let tools = Arc::clone(tools);
                 inputs = inputs.with_memory_tools(tools);
             }
             let listener = listen_model.as_ref().and_then(|config| {
@@ -6552,7 +6553,7 @@ async fn session_turn(
                 request: None,
                 images,
                 commit,
-                pins: memory_tools.map_or_else(Vec::new, |tools| tools.into_pins()),
+                pins: memory_tools.map_or_else(Vec::new, |tools| tools.take_pins()),
                 choice,
                 recalled: recalled_journal,
             }
@@ -7160,7 +7161,6 @@ async fn session_turn(
                     | PromptError::InvalidBash(_)
                     | PromptError::UnknownSkill
                     | PromptError::UnknownSkillResource
-                    | PromptError::InvalidMemory(_)
                     | PromptError::MissingAssetId { .. }
                     | PromptError::InvalidListenRequest { .. }
                     | PromptError::MissingSkillName { .. }

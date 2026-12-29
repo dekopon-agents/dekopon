@@ -136,7 +136,7 @@ impl MemoryNotice {
             let line = match fact {
                 MemoryFact::WindowOmission { first_shown, limits } => {
                     notice.first_shown = Some(*first_shown);
-                    format!("Turns before record {first_shown} are not shown: maxTurns={}, maxBytes={}. read_memory_record reads eligible records by id.\n", limits.max_turns, limits.max_bytes)
+                    format!("Turns before record {first_shown} are not shown: maxTurns={}, maxBytes={}. Use record read N native for eligible records. See record --help.\n", limits.max_turns, limits.max_bytes)
                 }
                 MemoryFact::Omitted { record, reason } => {
                     omitted.push((*record, *reason));

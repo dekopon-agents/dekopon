@@ -106,9 +106,12 @@ async fn one_policy_controls_journal_replay_and_record_reads_across_tool_changes
                 if relaxed {
                     assert!(read.contains(&prior), "{read}");
                 } else {
-                    assert_eq!(
-                        read,
-                        dekopon_agent::memory_tools::MemoryRefusal::RecordIneligible.to_string()
+                    assert!(
+                        read.contains(
+                            &dekopon_agent::memory_tools::MemoryRefusal::RecordIneligible
+                                .to_string()
+                        ),
+                        "{read}"
                     );
                 }
                 let call = result(2);

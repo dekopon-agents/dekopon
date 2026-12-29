@@ -287,6 +287,7 @@ impl Builtin {
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
         match mode {
+            BuiltinMode::Help if self == Self::Record => {}
             BuiltinMode::Help => {
                 return Ok(Executed::Result(builtins::help_result(
                     self.name(),
@@ -331,6 +332,9 @@ impl Builtin {
             }
             Self::False => {
                 return evaluator.run_simple_builtin(builtins::misc::fail, arguments, input);
+            }
+            Self::Record => {
+                return evaluator.run_simple_builtin(builtins::record, arguments, input);
             }
             Self::Ask => {
                 return evaluator.run_simple_builtin(crate::question::ask, arguments, input);

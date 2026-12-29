@@ -363,7 +363,6 @@ impl FailureClass {
             | PromptError::InvalidBash(_)
             | PromptError::UnknownSkill
             | PromptError::UnknownSkillResource
-            | PromptError::InvalidMemory(_)
             | PromptError::MissingAssetId { .. }
             | PromptError::InvalidListenRequest { .. }
             | PromptError::MissingSkillName { .. }

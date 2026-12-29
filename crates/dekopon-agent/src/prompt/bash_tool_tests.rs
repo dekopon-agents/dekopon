@@ -322,10 +322,9 @@ fn the_builtin_list_names_every_text_command() {
         .expect("the description still lists the builtins")
         .map(|name| name.trim_matches('`'))
         .collect::<BTreeSet<_>>();
-    // `progress` is described on its own, only in sessions that offer it.
     let table = dekopon_shell::builtin_pages()
         .map(|page| page.name)
-        .filter(|name| *name != "progress")
+        .filter(|name| !matches!(*name, "progress" | "record"))
         .collect::<BTreeSet<_>>();
     assert_eq!(listed, table);
 }

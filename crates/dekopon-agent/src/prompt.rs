@@ -117,6 +117,14 @@ pub trait ScriptRuntime {
     }
 
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome;
+    fn run_script_with_records(
+        &self,
+        script: &str,
+        participant: Option<&str>,
+        _records: Option<dekopon_process::RecordCommand>,
+    ) -> ScriptOutcome {
+        self.run_script(script, participant)
+    }
 
     fn keep_output(&self, _whole: &WholeOutput, _participant: Option<&str>) -> Kept {
         Kept::Nowhere
@@ -729,7 +737,7 @@ impl PromptLimits {
 
 struct ScriptReport {
     message: usize,
-    exchange: crate::memory::ExchangeIndex,
+    exchange: Option<crate::memory::ExchangeIndex>,
     runs: Vec<dekopon_process::SubagentSummary>,
     suffix: std::ops::Range<usize>,
     notice_bytes: usize,
@@ -757,7 +765,9 @@ impl ScriptReport {
             }
             let end = self.suffix.start + suffix.len() + self.notice_bytes;
             content.replace_range(self.suffix, &suffix);
-            record.revise_result(self.exchange, &content[..end], self.exit, self.receipt);
+            if let Some(exchange) = self.exchange {
+                record.revise_result(exchange, &content[..end], self.exit, self.receipt);
+            }
         }
     }
 }
@@ -803,7 +813,7 @@ pub struct SessionInputs<'a> {
     step_words: bool,
     capture_cap: usize,
     observer: Option<TurnObserver>,
-    memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
+    memory_tools: Option<Arc<dyn crate::memory_tools::MemoryTools>>,
     memory_notice: Option<&'a MemoryNotice>,
     turn_notice: Option<MemoryNotice>,
     native_asset_bytes: usize,
@@ -905,10 +915,7 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub const fn with_memory_tools(
-        mut self,
-        tools: &'a dyn crate::memory_tools::MemoryTools,
-    ) -> Self {
+    pub fn with_memory_tools(mut self, tools: Arc<dyn crate::memory_tools::MemoryTools>) -> Self {
         self.memory_tools = Some(tools);
         self
     }
@@ -1133,7 +1140,7 @@ struct SessionExtensions<'a> {
     skills: &'a [Skill],
     progress_notes: bool,
     step_words: bool,
-    memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
+    memory_tools: Option<Arc<dyn crate::memory_tools::MemoryTools>>,
     native_asset_bytes: usize,
 }
 
@@ -1439,6 +1446,11 @@ where
     if step_words {
         offer_step_words(&mut script);
     }
+    if memory_tools.is_some() {
+        script
+            .description
+            .push_str("\n- Conversation history and pins: `record --help`.");
+    }
     let mut model_tools = vec![script, improvement::improvement_tool()];
     if agent_config.is_some() {
         model_tools.push(agent_config_tool());
@@ -1453,12 +1465,6 @@ where
     let drop_offered = lease.is_open();
     if drop_offered {
         model_tools.push(drop_reply_tool());
-    }
-    if let Some(memory) = memory_tools {
-        model_tools.extend(crate::memory_tools::tools(
-            memory.attachment_targets(),
-            memory.forgetting(),
-        ));
     }
     let request_assets = assets;
     let assets = assets.filter(|source| source.offers_fetch());
@@ -1480,7 +1486,8 @@ where
     let mut script_calls = 0_u32;
     let calls_before = runtime.capability_calls_used();
     let to_report_before = runtime.calls_to_report();
-    let mut removals = 0_u32;
+    let forgot = Arc::clone(&record.forgot);
+    let removals = || u32::from(forgot.get().is_some());
     let mut tool_calls = 0_u32;
     let mut transcribed = Vec::new();
     let mut asset_bytes = AssetBytes {
@@ -1533,17 +1540,17 @@ where
             });
         }
     };
-    let ran = |removals: u32| {
+    let ran = || {
         runtime
             .capability_calls_used()
             .saturating_sub(calls_before)
-            .saturating_add(removals)
+            .saturating_add(removals())
     };
-    let to_report = |removals: u32| {
+    let to_report = || {
         runtime
             .calls_to_report()
             .saturating_sub(to_report_before)
-            .saturating_add(removals)
+            .saturating_add(removals())
     };
     let has_queued_files =
         || reply_assets.is_some_and(crate::attachment::ReplyAttachments::has_queued);
@@ -1574,8 +1581,7 @@ where
                 AtLimit::Answer => {}
             }
             lease.begin_last_call(messages, record, progress, model_turns);
-            let may_decline =
-                decline_offered && lease.permits_decline(reply_mode, to_report(removals));
+            let may_decline = decline_offered && lease.permits_decline(reply_mode, to_report());
             messages.push(ModelMessage::user(now.limit.closing_note(may_decline)));
             closing = Some(now);
         }
@@ -1802,8 +1808,7 @@ where
             "agent.model.answer"
         );
         if closing.is_some() {
-            let may_decline =
-                decline_offered && lease.permits_decline(reply_mode, to_report(removals));
+            let may_decline = decline_offered && lease.permits_decline(reply_mode, to_report());
             turn.tool_calls.retain(|call| {
                 let refused = if call.function.name != DECLINE_REPLY_TOOL_NAME {
                     "turn-closing"
@@ -1938,7 +1943,7 @@ where
                 && others
                     .iter()
                     .any(|call| call.function.name != DECLINE_REPLY_TOOL_NAME);
-            if lease.permits_decline(reply_mode, to_report(removals)) && !drops_the_answer {
+            if lease.permits_decline(reply_mode, to_report()) && !drops_the_answer {
                 for call in others {
                     if !std::ptr::eq(call, decline) {
                         tool_span(model_turns, call).record("error.type", NOT_DISPATCHED);
@@ -1999,7 +2004,7 @@ where
                 });
             }
 
-            if model_turns == limits.max_steps && ran(removals) > 0 {
+            if model_turns == limits.max_steps && ran() > 0 {
                 reached = Some(Closing {
                     limit: Limit::Steps {
                         maximum: limits.max_steps,
@@ -2153,7 +2158,10 @@ where
                     },
                 );
                 record.script_starts(call);
-                let mut outcome = runtime.run_script(&script, arguments.participant.as_deref());
+                let records = memory_tools.as_ref().map(|memory| record.script_records(memory));
+                let command = records.as_ref().map(crate::memory_tools::ScriptRecords::command);
+                let mut outcome = runtime.run_script_with_records(&script, arguments.participant.as_deref(), command);
+                let output_kind = records.map_or(crate::memory_tools::Output::Ordinary, |records| records.output());
                 tracing::info!(
                     target: "dekopon_agent::audit",
                     {
@@ -2221,7 +2229,7 @@ where
                 } else {
                     &outcome.output
                 };
-                let exchange = record.exchange_with_receipt(call, &text, exit, receipt.clone(), Some(output));
+                let exchange = record.exchange_with_receipt(call, &text, exit, receipt.clone(), Some((output, output_kind)));
                 if let Some(receipt) = &receipt {
                     text.push_str(&format!("\n{receipt}\n[exit code: {}]", outcome.exit_code));
                 }
@@ -2247,36 +2255,10 @@ where
                 stopped.inspect_err(|_| undispatched(messages, position + 1))?;
                 return Ok(());
             } else {
-                use crate::memory_tools::Dispatched;
-                match memory_tools.map_or(Ok(Dispatched::NotMemory), |memory| {
-                    crate::memory_tools::dispatch(messages, memory, call)
-                }) {
-                    Ok(Dispatched::Served) => Ok(RecordedOutcome::Exit(0)),
-                    Ok(Dispatched::QuotedRead) => {
-                        rejections.accept(record);
-                        // A second copy could be cut or summarized without its source.
-                        record.exchange(
-                            call,
-                            "[gateway: read the original record for the quoted post]",
-                            RecordedOutcome::Exit(0),
-                        );
-                        return Ok(());
-                    }
-                    Ok(Dispatched::Removed) => {
-                        removals = removals.saturating_add(1);
-                        record.withhold_reads();
-                        Ok(RecordedOutcome::Exit(0))
-                    }
-                    Ok(Dispatched::Refused) => {
-                        span.record("error.type", "refused");
-                        Ok(RecordedOutcome::Refused)
-                    }
-                    Err(error) => Err(error.into()),
-                    Ok(Dispatched::NotMemory) => Err(ToolRejection::new(
+                Err(ToolRejection::new(
                         PromptError::UnknownTool(call.function.name.clone()),
                         unknown_tool_feedback(&model_tools),
-                    )),
-                }
+                    ))
             };
             match result {
                 Ok(outcome) => {
@@ -3438,8 +3420,6 @@ pub enum PromptError {
     UnknownSkill,
     #[error("the skill has no resource by that path")]
     UnknownSkillResource,
-    #[error(transparent)]
-    InvalidMemory(crate::memory_tools::MemoryRefusal),
     #[error("model arguments for tool {tool:?} do not match the suggestion schema")]
     InvalidSuggestion {
         tool: String,
@@ -3482,7 +3462,6 @@ impl PromptError {
             Self::UnexpectedSkillArguments { .. } => "unexpected-skill-arguments",
             Self::UnknownSkill => "unknown-skill",
             Self::UnknownSkillResource => "unknown-resource",
-            Self::InvalidMemory(_) => "invalid-memory-arguments",
             Self::InvalidSuggestion { reason, .. } => reason,
             Self::UnreportedCapabilityWork => "unreported-capability-work",
             Self::EmptyAnswer => "empty-answer",

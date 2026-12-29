@@ -88,6 +88,7 @@ struct Cut {
     helpers: Vec<crate::children::HelperId>,
     script_cut: bool,
     forgot: bool,
+    reads: Vec<bool>,
     took: Vec<Took>,
     previews: slack_history::Previews,
     files: Vec<AssetRow>,
@@ -127,6 +128,7 @@ impl Cut {
             helpers: Vec::new(),
             script_cut: false,
             forgot: false,
+            reads: Vec::new(),
             took: Vec::new(),
             previews: slack_history::Previews::default(),
             files: Vec::new(),
@@ -144,10 +146,14 @@ impl Cut {
     }
 
     fn take(&mut self, line: Line) {
+        let read = matches!(&line, Line::RecordRead(_));
         match line {
             Line::Turn(_) => {}
             Line::Model(model) => self.opening.model = model,
-            Line::Item(item) => {
+            Line::Item(item) | Line::RecordRead(item) => {
+                if matches!(item, Item::Exchange(_)) {
+                    self.reads.push(read);
+                }
                 if let Item::Exchange(exchange) = &item
                     && self
                         .script
@@ -311,7 +317,7 @@ impl Cut {
             model: self.opening.model.clone(),
         };
         if self.forgot {
-            captured.withhold_reads(cap);
+            captured.withhold_reads(cap, &self.reads);
         }
         captured
     }

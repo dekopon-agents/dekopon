@@ -4,7 +4,7 @@ use super::*;
 async fn a_journal_less_session_offers_no_memory_tools() {
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let model = ModelScript::new([answer("still works")]);
+    let model = ModelScript::new([script_call("record read 1 native"), answer("still works")]);
     let runner = runner(broker, Arc::clone(&model), 4);
     let route = persistent_route(model_config(), window());
     let driver = Arc::new(RecordingDriver::default());
@@ -16,6 +16,14 @@ async fn a_journal_less_session_offers_no_memory_tools() {
     )
     .await;
     assert_eq!(driver.replies(), ["still works"]);
+    assert!(
+        model
+            .prompt(1)
+            .last()
+            .unwrap()
+            .1
+            .contains("no journal in this turn")
+    );
     let tools = model.tool_names(0);
     for name in ["read_memory_record", "set_memory_pin", "clear_memory_pin"] {
         assert!(

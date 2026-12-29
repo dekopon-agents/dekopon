@@ -103,7 +103,7 @@ impl Row {
         self.shown = self.rung;
     }
 
-    pub(super) fn prepare(&mut self, head: &Head, access: Option<MemoryAssets<'_>>, visible: bool) {
+    pub(super) fn prepare(&mut self, head: &Head, access: Option<&MemoryAssets>, visible: bool) {
         self.shown = self.rung;
         self.unresident = false;
         self.unshowable = false;
@@ -115,10 +115,10 @@ impl Row {
         } else if let Some(access) = access
             && access
                 .store
-                .is_readable(access.access, self.number, self.kind)
+                .is_readable(&access.access, self.number, self.kind)
             && let Ok(input) = access
                 .store
-                .summary_input(access.access, self.number, self.kind)
+                .summary_input(&access.access, self.number, self.kind)
         {
             let (mime, blob, image) = match input {
                 SummaryInput::Image { mime, blob } => (mime, blob, true),

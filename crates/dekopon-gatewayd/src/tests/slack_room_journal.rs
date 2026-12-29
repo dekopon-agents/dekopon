@@ -496,9 +496,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         ],
     )
     .await;
-    let mut partial = read_record("partial", 3);
-    partial.tool_calls[0].function.arguments =
-        json!({"recordId":3,"representationId":"native","range":[1,5]}).to_string();
+    let partial = script_call("record read 3 native --range 1 5");
     let models = ModelScript::new([
         script_call("printf %s%s ROOM-TOOL- OUTPUT"),
         answer("Public answer naming a kumquat"),
@@ -605,17 +603,11 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     )
     .await;
     assert_eq!(models.requests(), 6);
-    assert_eq!(
-        models.prompt(4).last().unwrap().1,
-        format!(
-            "Read the entire quoted contribution with range [0,{}] to keep its source.",
-            quoted.len()
-        )
-    );
-    assert_eq!(
-        models.prompt(5).last().unwrap(),
-        &("tool".to_owned(), quoted.to_owned())
-    );
+    assert!(models.prompt(4).last().unwrap().1.contains(&format!(
+        "Read the entire quoted contribution with --range 0 {} to keep its source.",
+        quoted.len()
+    )));
+    assert!(models.prompt(5).last().unwrap().1.starts_with(quoted));
     let messages = models.prompt(3);
     let (role, current) = messages.last().unwrap();
     assert_eq!(role, "user");
@@ -6592,7 +6584,7 @@ fn check_interrupted_posts(calls: &[(String, Value)], first: &str, interruption:
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_forgotten_in_one_thread_no_longer_replays_in_a_sibling_thread() {
-    use dekopon_agent::memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME, Forgetting};
+    use dekopon_agent::memory_tools::Forgetting;
     const DECISION: &str = "the Friday deploy is approved";
     const SIBLING: &str = "1700000000.000009";
     let directory = temporary();
@@ -6605,12 +6597,8 @@ async fn a_record_forgotten_in_one_thread_no_longer_replays_in_a_sibling_thread(
     let models = ModelScript::new([
         answer("noted"),
         answer("noted"),
-        tool_call("find", FIND_TOOL_NAME, json!({"terms": ["deploy"]})),
-        tool_call(
-            "forget",
-            FORGET_TOOL_NAME,
-            json!({"topic": "the Friday deploy decision", "recordIds": [1]}),
-        ),
+        script_call("record find deploy"),
+        script_call("record forget --topic 'the Friday deploy decision' 1"),
         answer("forgotten"),
         answer("hello"),
     ]);

@@ -56,7 +56,7 @@ pub(crate) struct ProjectionInput<'a> {
     pub max_bytes: usize,
     pub model: &'a ModelKey,
     pub thread_reader: Option<(Option<&'a str>, ThreadReader)>,
-    pub assets: Option<crate::asset::MemoryAssets<'a>>,
+    pub assets: Option<crate::asset::MemoryAssets>,
 }
 
 impl ProjectionInput<'_> {
@@ -723,7 +723,11 @@ pub(crate) fn project_with_strategy(
         .collect();
     for (index, row) in rows.iter_mut().enumerate() {
         for asset in row {
-            asset.prepare(&records[index], input.assets, content_visible(rungs[index]));
+            asset.prepare(
+                &records[index],
+                input.assets.as_ref(),
+                content_visible(rungs[index]),
+            );
         }
     }
     let mut natives: Vec<_> = records
@@ -765,7 +769,11 @@ pub(crate) fn project_with_strategy(
         for (i, assets) in rows.iter_mut().enumerate() {
             for asset in assets {
                 asset.reset();
-                asset.prepare(&records[i], input.assets, content_visible(rungs[i]));
+                asset.prepare(
+                    &records[i],
+                    input.assets.as_ref(),
+                    content_visible(rungs[i]),
+                );
             }
         }
         for rung in rungs
