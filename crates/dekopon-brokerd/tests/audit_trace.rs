@@ -74,43 +74,17 @@ struct Entered {
     trace_id: String,
 }
 
-#[derive(Clone, Debug)]
-struct Ended {
-    name: String,
-    parent_span_id: String,
-    status: opentelemetry::trace::Status,
-}
-
 #[derive(Clone, Debug, Default)]
 struct Probe {
     exported: dekopon_test_support::ExportedSpans,
     audits: Arc<Mutex<Vec<Captured>>>,
     entered: Arc<Mutex<Vec<Entered>>>,
     fields: Arc<Mutex<Vec<(&'static str, String)>>>,
-    ended: Arc<Mutex<Vec<Ended>>>,
 }
 
 impl Probe {
     fn audits(&self) -> Vec<Captured> {
         self.audits.lock().clone()
-    }
-
-    fn parents_ended(&self, name: &str) -> Vec<String> {
-        self.ended
-            .lock()
-            .iter()
-            .filter(|ended| ended.name == name)
-            .map(|ended| ended.parent_span_id.clone())
-            .collect()
-    }
-
-    fn statuses_ended(&self, name: &str) -> Vec<opentelemetry::trace::Status> {
-        self.ended
-            .lock()
-            .iter()
-            .filter(|ended| ended.name == name)
-            .map(|ended| ended.status.clone())
-            .collect()
     }
 
     fn traces_entered(&self, name: &str) -> Vec<String> {
@@ -220,26 +194,6 @@ impl tracing::field::Visit for Visitor<'_> {
     }
 }
 
-impl opentelemetry_sdk::trace::SpanProcessor for Probe {
-    fn on_start(&self, _span: &mut opentelemetry_sdk::trace::Span, _cx: &opentelemetry::Context) {}
-
-    fn on_end(&self, span: opentelemetry_sdk::trace::SpanData) {
-        self.ended.lock().push(Ended {
-            name: span.name.into_owned(),
-            parent_span_id: span.parent_span_id.to_string(),
-            status: span.status,
-        });
-    }
-
-    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
-        Ok(())
-    }
-
-    fn shutdown_with_timeout(&self, _timeout: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
-        Ok(())
-    }
-}
-
 static SEQUENTIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn install() -> Probe {
@@ -249,7 +203,6 @@ fn install() -> Probe {
             let probe = Probe::default();
             let provider = SdkTracerProvider::builder()
                 .with_span_processor(probe.exported.clone())
-                .with_span_processor(probe.clone())
                 .build();
             tracing_subscriber::registry()
                 .with(
@@ -360,12 +313,19 @@ async fn broker(fixture: Fixture<'_>) -> Arc<Broker> {
     let registry = BrokerProviderRegistry::load([path], BrokerHostLimits::default())
         .await
         .expect("load provider fixture");
-    let world = PolicyWorld::new(
-        [principal("caller"), principal("cpetersen")],
-        [(
+    let actions = std::iter::once(action).chain(match fixture {
+        Fixture::Cli => Some("cli-probe.count"),
+        Fixture::Http(_) | Fixture::Command(_) => None,
+    });
+    let routes = actions.map(|action| {
+        (
             action.parse::<CapabilityId>().expect("capability"),
             provider.parse::<ProviderId>().expect("provider"),
-        )],
+        )
+    });
+    let world = PolicyWorld::new(
+        [principal("caller"), principal("cpetersen")],
+        routes.clone(),
     )
     .expect("distinct fixtures build a world");
     Arc::new(
@@ -373,15 +333,17 @@ async fn broker(fixture: Fixture<'_>) -> Arc<Broker> {
             registry,
             principal("broker-test"),
             PolicyEngine::new(&policy, &world).expect("fixture policy validates"),
-            ConstraintCatalog::new([(
-                action.parse::<CapabilityId>().expect("capability"),
-                ConstraintSet {
-                    egress_profile: None,
-                    provider: provider.parse::<ProviderId>().expect("provider"),
-                    constraints,
-                },
-            )])
-            .expect("one capability builds a catalog"),
+            ConstraintCatalog::new(routes.map(|(action, provider)| {
+                (
+                    action,
+                    ConstraintSet {
+                        egress_profile: None,
+                        provider,
+                        constraints: constraints.clone(),
+                    },
+                )
+            }))
+            .expect("distinct capabilities build a catalog"),
             IdentityDirectory::new([(
                 SUBJECT
                     .parse::<Subject>()
@@ -500,6 +462,7 @@ async fn every_audit_record_carries_the_client_s_w3c_trace_id() {
     let _guard = SEQUENTIAL.lock().await;
     let probe = install();
     let served = serve(Fixture::Cli).await;
+    probe.exported.clear();
     let (host, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
     let captured = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -563,6 +526,20 @@ async fn every_audit_record_carries_the_client_s_w3c_trace_id() {
 
     served.stop().await;
 
+    assert_eq!(probe.exported.statuses("broker.invocation").len(), 2);
+    assert!(
+        probe
+            .exported
+            .find(
+                "broker.authorize",
+                &[
+                    ("invocation", "refused-traced"),
+                    ("outcome", "policy-denied")
+                ]
+            )
+            .is_some()
+    );
+    assert!(probe.exported.statuses("broker.admit").is_empty());
     for (id, word) in [
         ("invoke-traced", "succeeded"),
         ("refused-traced", "refused_by_policy"),
@@ -622,9 +599,6 @@ async fn command_parsing_and_the_grant_check_stay_in_the_invocations_trace() {
     use dekopon_broker_protocol::RunOutcome;
     let _guard = SEQUENTIAL.lock().await;
     let probe = install();
-    let served = serve(Fixture::Cli).await;
-    probe.exported.clear();
-    probe.ended.lock().clear();
     probe.entered.lock().clear();
     let mut outcomes = Vec::new();
     for (invocation, argv, word) in [
@@ -632,17 +606,40 @@ async fn command_parsing_and_the_grant_check_stay_in_the_invocations_trace() {
         ("run-granted", &["upper", "--text", "hi"][..], "succeeded"),
         ("run-invalid", &["unknown-option"][..], "exited_nonzero"),
     ] {
+        let served = serve(Fixture::Cli).await;
         probe.exported.clear();
         outcomes.push(served.run(invocation, argv).await);
+        served.stop().await;
+        let spans = &probe.exported;
+        let call = spans
+            .find("broker.invocation", &[("invocation", invocation)])
+            .unwrap();
+        assert_eq!(call.parent_span_id.to_bytes(), CLIENT_SPAN_ID);
+        let command = spans.find("broker.command_run", &[]).unwrap();
+        assert_eq!(command.parent_span_id, call.span_context.span_id());
+        if let Some(RunOutcome::Invoked { .. }) = outcomes.last() {
+            for name in ["broker.authorize", "broker.execute"] {
+                let step = spans.find(name, &[]).unwrap();
+                assert_eq!(step.parent_span_id, call.span_context.span_id());
+            }
+            spans.assert_outcome("provider.invoke", "succeeded");
+        }
+        for name in [
+            "broker.command_grant",
+            "broker.admit",
+            "broker.storage_grant",
+        ] {
+            assert!(spans.statuses(name).is_empty(), "{name}");
+        }
         for name in [
             "broker.command_run",
             "provider.run_command",
             "broker.invocation",
         ] {
-            probe.exported.assert_outcome(name, word);
+            assert_eq!(spans.statuses(name).len(), 1, "{name}");
+            spans.assert_outcome(name, word);
         }
     }
-    served.stop().await;
     assert!(
         matches!(outcomes[0], RunOutcome::Rendered { status: 0, .. }),
         "{outcomes:?}"
@@ -655,37 +652,63 @@ async fn command_parsing_and_the_grant_check_stay_in_the_invocations_trace() {
     for name in [
         "broker.command_run",
         "provider.run_command",
-        "broker.command_grant",
-        "broker.admit",
+        "broker.invocation",
     ] {
         let traces = probe.traces_entered(name);
         assert!(!traces.is_empty(), "{name} was never entered");
         assert!(traces.iter().all(|trace| trace == CLIENT_TRACE_HEX));
     }
-    let invocation = probe
-        .ended
-        .lock()
-        .iter()
-        .find(|span| span.name == "broker.invocation")
-        .unwrap()
-        .clone();
-    assert_eq!(invocation.parent_span_id, "00f067aa0ba902b7");
-    let parsed = probe.parents_ended("broker.command_run");
-    assert_eq!(parsed.len(), 3);
-    let granted = probe.parents_ended("broker.command_grant");
-    assert_eq!(granted.len(), 1, "only the proposal checks its grant");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ungranted_proposal_records_the_reply_on_its_only_invocation() {
+    use dekopon_broker_protocol::RunOutcome;
+    let _guard = SEQUENTIAL.lock().await;
+    let probe = install();
+    let served = serve(Fixture::Cli).await;
+    let spans = &probe.exported;
+    probe.entered.lock().clear();
+    spans.clear();
+    let reply = served.run("run-refused", &["count", "--text", "hi"]).await;
+    served.stop().await;
+    let RunOutcome::Rendered {
+        stdout,
+        stderr,
+        status,
+    } = reply
+    else {
+        panic!("expected a rendered refusal: {reply:?}");
+    };
+    assert_eq!(status, 127);
+    assert!(stdout.is_empty());
     assert_eq!(
-        granted[0], parsed[1],
-        "the grant check sits beside the parse under the invocation"
+        stderr,
+        "dekopon-shell: probe: cli-probe.count isn't granted in this chat. Granted here: cli-probe.upper. `probe --help` shows command syntax.\n"
     );
     assert_eq!(
-        probe.statuses_ended("broker.command_run"),
-        [
-            opentelemetry::trace::Status::Unset,
-            opentelemetry::trace::Status::Unset,
-            opentelemetry::trace::Status::Unset
-        ]
+        spans.statuses("broker.invocation"),
+        [opentelemetry::trace::Status::Unset]
     );
+    assert!(
+        spans
+            .find(
+                "broker.invocation",
+                &[
+                    ("invocation", "run-refused"),
+                    ("capability", "cli-probe.count"),
+                    ("outcome", "refused_by_policy"),
+                    ("broker.refusal", &stderr),
+                ]
+            )
+            .is_some()
+    );
+    assert_eq!(
+        probe.traces_entered("broker.invocation"),
+        [CLIENT_TRACE_HEX]
+    );
+    for name in ["broker.authorize", "broker.command_grant"] {
+        assert!(spans.statuses(name).is_empty(), "{name}");
+    }
 }
 
 async fn run_http_probe(authority: &str, scheme: &str) {

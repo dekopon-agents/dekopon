@@ -44,6 +44,7 @@ use super::{Control, Refused, clock, question::Question, refuse, text, verify, v
 const REFUSAL_BYTES: usize = 512;
 
 pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    let asked_in = trace_parent(request.headers());
     let scope = match verify_get(&state, request, MODELS_OPERATION).await {
         Ok(assertion) => assertion.scope,
         Err(status) => return status.into_response(),
@@ -54,7 +55,7 @@ pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<B
             "list models from a turn or a job".to_owned(),
         );
     };
-    let startable = match startable(&state, &parent, &scope).await {
+    let startable = match startable(&state, &parent, &scope, asked_in).await {
         Ok(startable) => startable,
         Err(error) => {
             dekopon_core::warn_event!(event: "gateway_agent_models_failed", class: "broker", error: &error);
@@ -106,6 +107,7 @@ async fn startable<'a>(
     state: &Control,
     parent: &'a ParentCall,
     scope: &Scope,
+    asked_in: Option<TraceParent>,
 ) -> Result<Vec<&'a ModelConfig>, Unlisted> {
     let (Some(claim), Some(provider)) = (&parent.claim, &scope.provider) else {
         return Err(Unlisted::Unnamed);
@@ -118,7 +120,7 @@ async fn startable<'a>(
     let question = Question {
         client: state.children.client()?,
         claim,
-        trace_parent: parent.origin.identifiers.trace_parent(),
+        trace_parent: asked_in.unwrap_or_else(|| parent.origin.identifiers.trace_parent()),
         invocation: scope.invocation.clone(),
         provider: provider.clone(),
     };
@@ -243,7 +245,7 @@ fn sender(caller: Caller) -> Option<String> {
     }
 }
 
-fn trace_parent(headers: &axum::http::HeaderMap) -> Option<TraceParent> {
+pub(super) fn trace_parent(headers: &axum::http::HeaderMap) -> Option<TraceParent> {
     headers.get("traceparent")?.to_str().ok()?.parse().ok()
 }
 
@@ -749,7 +751,9 @@ impl Sending {
             let question = Question {
                 client: state.children.client()?,
                 claim: parent.claim.as_ref().ok_or(Unlisted::Unnamed)?,
-                trace_parent: parent.origin.identifiers.trace_parent(),
+                trace_parent: self
+                    .asked_in
+                    .unwrap_or_else(|| parent.origin.identifiers.trace_parent()),
                 invocation: self.scope.invocation.clone(),
                 provider: "gateway-control".parse()?,
             };

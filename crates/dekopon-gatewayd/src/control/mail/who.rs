@@ -20,7 +20,7 @@ use super::{REQUEST_BYTES, UNSIGNED};
 use crate::control::{
     Control, inline_schema,
     question::Question,
-    subagents::{decode, plain, signed_body, usage},
+    subagents::{decode, plain, signed_body, trace_parent, usage},
     text,
 };
 
@@ -137,6 +137,7 @@ pub(in crate::control) async fn who(
     State(state): State<Arc<Control>>,
     request: Request<Body>,
 ) -> Response {
+    let asked_in = trace_parent(request.headers());
     let (scope, bytes) = match signed_body(&state, request, MAIL_WHO_OPERATION, REQUEST_BYTES).await
     {
         Ok(signed) => signed,
@@ -175,7 +176,7 @@ pub(in crate::control) async fn who(
             question: Question {
                 client: state.children.client()?,
                 claim,
-                trace_parent: call.origin.identifiers.trace_parent(),
+                trace_parent: asked_in.unwrap_or_else(|| call.origin.identifiers.trace_parent()),
                 invocation: invocation.clone(),
                 provider,
             },
