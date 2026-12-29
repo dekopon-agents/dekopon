@@ -104,6 +104,3 @@ jobs:
           path: ${{ runner.temp }}/times/*.json
           overwrite: true
           retention-days: 7
-      - name: Build optimized release CLIs
-        if: github.event_name != 'pull_request'
-        run: cargo --config .cargo/wasmtime-optimization.toml build --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console
