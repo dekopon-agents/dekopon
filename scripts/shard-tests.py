@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import selectors
+import shlex
 import shutil
 import stat
 import subprocess
@@ -706,12 +707,22 @@ def run(root, args):
 
 
 def doc_results(output, expected):
-    targets = {name: key for key, name in expected.items()}
+    targets = {}
+    for key, name in expected.items():
+        targets.setdefault(name, []).append(key)
     sections = re.split(r"(?m)^ +Doc-tests (\S+)\s*$", output)
-    if Counter(sections[1::2]) != Counter(targets.keys()) or len(targets) != len(expected):
+    if Counter(sections[1::2]) != Counter(expected.values()):
         raise Error("doctest targets differ from the workspace inventory")
     results = {}
     for name, body in zip(sections[1::2], sections[2::2]):
+        keys = targets[name]
+        if len(keys) > 1:
+            invocation = re.search(r"(?m)^ +Running `(.+)`$", body)
+            args = shlex.split(invocation[1]) if invocation else []
+            sources = [value for flag, value in zip(args, args[1:]) if flag == "--test"]
+            keys = [key for key in keys if sources == [key.split(":", 3)[-1]]]
+        if len(keys) != 1 or keys[0] in results:
+            raise Error(f"ambiguous or duplicate doctest target: {name}")
         lines = body.splitlines()
         summaries = [match for line in lines if (match := profile.RESULT.fullmatch(line))]
         cases = {}
@@ -724,7 +735,7 @@ def doc_results(output, expected):
                 or Counter(cases.values()) != Counter(ok=sum(int(m[2]) for m in summaries),
                                                      ignored=sum(int(m[4]) for m in summaries))):
             raise Error(f"incomplete doctest results for {name}")
-        results[targets[name]] = cases
+        results[keys[0]] = cases
     if not any(results.values()):
         raise Error("empty doctest group")
     return results
@@ -735,11 +746,14 @@ def run_group(root, args):
     metadata = workspace(root)
     receipt = {"identity": identity(root), "group": args.group}
     if args.group == "docs":
+        targets = group_plan(root, metadata)["docs"]
         command = ("cargo", "test", "--workspace", "--all-features", "--locked", "--doc", "--color", "never")
+        if len(set(targets.values())) != len(targets):
+            command += ("--verbose",)
         process = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         print(process.stdout, flush=True)
         process.check_returncode()
-        receipt["docs"] = doc_results(process.stdout, group_plan(root, metadata)["docs"])
+        receipt["docs"] = doc_results(process.stdout, targets)
     else:
         manifest, _, _ = compile_group(root, output, metadata, args.group)
         binaries = manifest["binaries"]

@@ -139,6 +139,21 @@ class GroupTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(shard.Error):
                 shard.doc_results(bad, targets)
 
+    def test_same_named_doctest_libraries_are_matched_by_rustdoc_source(self):
+        targets = {"a:lib:common:a/src/lib.rs": "common", "b:lib:common:b/src/lib.rs": "common"}
+
+        def section(package):
+            return ("   Doc-tests common\n"
+                    f"     Running `rustdoc --crate-name common --test {package}/src/lib.rs --test-run-directory /{package}`\n"
+                    f"test {package}/src/lib.rs - (line 1) ... ok\n"
+                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
+
+        self.assertEqual(shard.doc_results(section("b") + section("a"), targets),
+                         {key: {key.split(":")[-1] + " - (line 1)": "ok"} for key in targets})
+        for bad in (section("a") * 2, section("b") + section("c")):
+            with self.assertRaisesRegex(shard.Error, "doctest target"):
+                shard.doc_results(bad, targets)
+
     def test_partial_rerun_requires_one_successful_receipt_per_group_from_this_run(self):
         earlier = {"revision": "a", "run_id": "42", "run_attempt": "1"}
         current = dict(earlier, run_attempt="2")
