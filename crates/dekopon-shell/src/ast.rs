@@ -1,7 +1,4 @@
-use std::{
-    borrow::Cow,
-    sync::{Arc, OnceLock},
-};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Program {
@@ -301,10 +298,10 @@ pub enum ReplaceMode {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArithExpr {
-    node: ArithNode,
+    pub(crate) node: ArithNode,
     height: Height,
     indexes: bool,
-    expands: bool,
+    pub(crate) expands: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -341,6 +338,7 @@ impl ArithExpr {
     pub(crate) fn place(place: Place) -> Self {
         let indexes = place.subscript.is_some();
         Self {
+            expands: place.expands(),
             node: match place.subscript {
                 Some(subscript) => ArithNode::Item {
                     name: place.name,
@@ -350,7 +348,6 @@ impl ArithExpr {
             },
             height: Height(0),
             indexes,
-            expands: false,
         }
     }
     pub(crate) fn assign(
@@ -362,7 +359,7 @@ impl ArithExpr {
         let height = value.height.next()?;
         let indexes = place.subscript.is_some() || value.indexes;
         Ok(Self {
-            expands: value.expands,
+            expands: place.expands() || value.expands,
             node: ArithNode::Assign {
                 place,
                 operator,
@@ -392,33 +389,6 @@ impl ArithExpr {
             height,
             indexes,
         })
-    }
-    pub(crate) fn expanded<E>(
-        &self,
-        mut read: impl FnMut(&str) -> Result<ArithNode, E>,
-    ) -> Result<Cow<'_, Self>, E> {
-        let mut expression = Cow::Borrowed(self);
-        if self.expands {
-            expression.to_mut().expand(&mut read)?;
-        }
-        Ok(expression)
-    }
-    fn expand<E>(&mut self, read: &mut impl FnMut(&str) -> Result<ArithNode, E>) -> Result<(), E> {
-        if self.expands {
-            match &mut self.node {
-                ArithNode::Variable(name) => self.node = read(name)?,
-                ArithNode::Assign { value, .. } | ArithNode::Unary(_, value) => {
-                    value.expand(read)?
-                }
-                ArithNode::Binary(_, left, right) => {
-                    left.expand(read)?;
-                    right.expand(read)?;
-                }
-                ArithNode::Integer(_) | ArithNode::Float(_) | ArithNode::Item { .. } => {}
-            }
-            self.expands = false;
-        }
-        Ok(())
     }
     pub(crate) fn operators_around_indexes(&self) -> u32 {
         if self.indexes { self.height.0 } else { 0 }
@@ -462,6 +432,17 @@ impl Eq for ArithExpr {}
 pub(crate) struct Place {
     pub(crate) name: String,
     pub(crate) subscript: Option<Word>,
+}
+
+impl Place {
+    fn expands(&self) -> bool {
+        self.subscript.as_ref().is_some_and(|word| {
+            !matches!(
+                word.parts.as_slice(),
+                [WordPart::Literal(_) | WordPart::SingleQuoted(_)]
+            )
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

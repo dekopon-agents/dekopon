@@ -1416,6 +1416,22 @@ fn arithmetic_expands_dollar_names_before_writes_as_in_bash() {
 }
 
 #[test]
+fn arithmetic_expands_subscripts_before_writes_as_in_bash() {
+    ifs::compare(
+        r#"a=(10 20 30 40); x=1; probe args $((x++ + a[$x])) $((a[x]))
+           x=1; probe args $(((x=2) + a[$x] + a[x]))
+           x=1; probe args $((x++ + a[${x}] + a[$(echo "$x")]))
+           x=1; probe args $((a[$((x++))] + $x + a[$x]))
+           i=0; probe args $((a[$i] + i++ + a[$i]))
+           x=1; ((x++ && (a[$x]=7))); probe args "${a[@]}"
+           x=1; ((x++ && (a[$x]+=3))); probe args "${a[@]}"
+           x=1; ((n=x++ + a[$x]++)); probe args $n "${a[@]}"
+           x=1; ((x++ && (++a[$x]))); probe args "${a[@]}"
+           declare -A m=([1]=5 [2]=6); k=1; probe args $((k++ + m[$k]))"#,
+    );
+}
+
+#[test]
 fn arithmetic_uses_one_positional_digit_as_in_bash() {
     ifs::compare(
         r#"f() { probe args $(($11)) $(($1 + 1)) $(($123)); }
