@@ -3803,7 +3803,7 @@ async fn private_room(root: &Path, writer: &Arc<Steps>, reviewer: &Arc<Steps>) -
     use crate::follow::{FollowTable, STAY};
     let policy = format!(
         r#"{} @id("stay") permit(principal, action == Dekopon::Action::"{STAY}", resource);"#,
-        asking_policy()
+        logs::both_speakers()
     );
     let mounted = Mounted::configured(root, &policy, |config| {
         config["providers"]
@@ -3846,15 +3846,20 @@ async fn private_room(root: &Path, writer: &Arc<Steps>, reviewer: &Arc<Steps>) -
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forgetting_the_opening_post_in_a_private_room_removes_its_helper_across_restart() {
+    use crate::children::{HelperId, Histories};
     use dekopon_agent::memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME, Forgetting};
     let directory = temporary();
     let root = directory.path();
     let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
     writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen elsewhere"))
+        .then(|_| answer("Done."))
         .then(|_| script_call("dekopon agent spawn --model local-qwen review"))
         .then(|_| script_call("follow stay"))
         .then(|_| script_call("dekopon agent spawn --model local-qwen proofread"))
         .then(|_| answer("Checked."))
+        .then(|_| script_call("dekopon agent list"))
+        .then(|_| answer("Listed."))
         .then(|_| tool_call("find", FIND_TOOL_NAME, json!({"terms":["draft"]})))
         .then(|_| {
             tool_call(
@@ -3865,6 +3870,7 @@ async fn forgetting_the_opening_post_in_a_private_room_removes_its_helper_across
         })
         .then(|_| answer("Removed."));
     reviewer
+        .then(|_| answer("Done."))
         .then(|_| answer("Draft checked."))
         .then(|_| answer("No typos."));
     let room = private_room(root, &writer, &reviewer).await;
@@ -3877,34 +3883,51 @@ async fn forgetting_the_opening_post_in_a_private_room_removes_its_helper_across
     });
     bound.limits.max_steps = 8;
     bound.limits.max_capability_calls = 8;
+    let mut dm = message_from(SUBJECT, "Check elsewhere.");
+    dm.conversation = direct("second");
+    room.turn(&bound, dm).await;
     room.turn(&bound, room.inbound.clone()).await;
-    assert_eq!(journal_files(&root.join("journal"), &bound).len(), 2);
-    assert_eq!(reviewer.asked(), 2);
-    assert!(room.calls.histories.retained.load(Ordering::Relaxed) > 0);
-    let mut forget = room.inbound.clone();
-    forget.message_id = MessageId::Native("1700000000.000003".into());
-    forget.text = "Forget that.".into();
-    forget.slack_room_text = Some(crate::transport::SlackRoomText::Authored(
-        forget.text.clone(),
-    ));
-    room.turn(&bound, forget).await;
+    assert_eq!(journal_files(&root.join("journal"), &bound).len(), 3);
+    assert_eq!(reviewer.asked(), 3);
+    let [elsewhere, review, proofread] =
+        [1, 3, 5].map(|step| HelperId(run_id(&writer.last(step))[1..].parse().unwrap()));
+    let post = |number, text: &str| {
+        let mut inbound = room.inbound.clone();
+        inbound.message_id = MessageId::Native(format!("1700000000.{number:06}"));
+        inbound.text = text.into();
+        inbound.slack_room_text = Some(crate::transport::SlackRoomText::Authored(text.into()));
+        inbound
+    };
+    let mut list = post(3, "List helpers.");
+    list.slack_private_follow = true;
+    room.turn(&bound, list).await;
+    let listing = writer.last(7);
+    assert!(
+        listing.contains("review")
+            && listing.contains("proofread")
+            && !listing.contains("elsewhere"),
+        "{listing}"
+    );
+    room.turn(&bound, post(4, "Forget that.")).await;
     room.runner.thread_owner.drain().await;
+    let spawn = ("POST", "/v1/subagents/local-qwen");
     room.serving
-        .finish(&[("POST", "/v1/subagents/local-qwen"); 2])
+        .finish(&[spawn, spawn, spawn, ("POST", LOGS_PATH)])
         .await;
     assert!(
-        writer.last(6).contains("Removed 1 records"),
+        writer.last(10).contains("Removed 1 records"),
         "{}",
-        writer.last(6)
+        writer.last(10)
     );
-    let retained = room.calls.histories.retained.load(Ordering::Relaxed);
+    let only_elsewhere = |histories: &Histories| {
+        assert_eq!(histories.restart_state(elsewhere), Some("ended"));
+        assert_eq!(histories.restart_state(review), None);
+        assert_eq!(histories.restart_state(proofread), None);
+    };
+    only_elsewhere(&room.calls.histories);
     drop((room.runner, room.calls));
-    let restored =
-        crate::children::Histories::restore(durable_store(root), SystemTime::now()).unwrap();
-    assert_eq!(
-        (retained, restored.retained.load(Ordering::Relaxed)),
-        (0, 0)
-    );
+    let restored = Histories::restore(durable_store(root), SystemTime::now()).unwrap();
+    only_elsewhere(&restored);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
