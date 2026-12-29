@@ -65,6 +65,7 @@ struct Chats {
     reads: Vec<(String, Option<u64>, tokio::time::Instant)>,
     refused: HashMap<String, u16>,
     posts: Vec<(String, Value)>,
+    hold_post: Option<oneshot::Receiver<()>>,
     prompts: Vec<String>,
     messages: Vec<String>,
     scripted: VecDeque<AssistantTurn>,
@@ -198,7 +199,14 @@ async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> 
                 return json_response(200, json!(rows));
             }
             let post: Value = serde_json::from_str(&body).unwrap();
-            discord.chats.lock().posts.push((channel.to_owned(), post));
+            let hold = {
+                let mut chats = discord.chats.lock();
+                chats.posts.push((channel.to_owned(), post));
+                chats.hold_post.take()
+            };
+            if let Some(hold) = hold {
+                hold.await.unwrap();
+            }
             return json_response(
                 200,
                 json!({"channel_id": channel, "id": current_snowflake().to_string()}),
@@ -555,15 +563,56 @@ async fn discord_shutdown_reports_the_last_writers_failure() {
 }
 
 #[tokio::test]
-async fn discord_shutdown_is_bounded_when_a_writer_blocks_the_final_checkpoint() {
-    let mut world = World::new(vec![vec![]]).await;
+async fn discord_shutdown_preserves_the_second_drivers_marks_after_a_checkpoint_timeout() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let mut slack = spawn_socket_mock(vec![]);
+    let http = spawn_http_mock(slack_handler(vec![
+        slack.url,
+        spawn_socket_mock(vec![]).url,
+    ]));
+    world.config["transports"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name": "first", "kind": "slackSocketMode", "endpoint": http.base,
+            "appTokenEnv": "CARGO_PKG_NAME", "botTokenEnv": "CARGO_PKG_VERSION"
+        }));
+    world.config["routes"].as_array_mut().unwrap().push(json!({
+        "transport": "first", "conversation": {"kind": "any"}, "agent": "reviewer"
+    }));
     let first = world.start().await;
-    world.seed(DIRECT).await;
     let store = first.store.upgrade().unwrap();
+    world
+        .until("Slack connected", || {
+            !world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd",
+                    &[
+                        ("event", "gateway_transport_connected"),
+                        ("transport", "first"),
+                    ],
+                )
+                .is_empty()
+        })
+        .await;
+    let (respond, held_post) = oneshot::channel();
+    world.discord.chats.lock().hold_post = Some(held_post);
+    let request = world.post(DIRECT, "", false);
+    world.deliver(&request);
+    let stamp = format!("{:020}", snowflake(&request));
+    world
+        .until("refusal in flight with a pending mark", || {
+            let saved = store.read_meta::<Value>(MARKS).unwrap().unwrap();
+            !world.discord.chats.lock().posts.is_empty()
+                && saved["chats"][DIRECT]["discord_waiting"]["newest"] == stamp
+        })
+        .await;
     let (locked, ready) = oneshot::channel();
     let (release, held) = oneshot::channel::<()>();
+    let writing = Arc::clone(&store);
     let writer = dekopon_concurrency::offload(move || {
-        store.write_meta("last", || {
+        writing.write_meta("last", || {
             locked.send(()).unwrap();
             held.blocking_recv().unwrap();
             Some(42)
@@ -571,6 +620,13 @@ async fn discord_shutdown_is_bounded_when_a_writer_blocks_the_final_checkpoint()
     });
     ready.await.unwrap();
     first.stop.send(()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), slack.acks.recv())
+            .await
+            .unwrap(),
+        None
+    );
+    respond.send(()).unwrap();
     let result = tokio::time::timeout(Duration::from_secs(3), first.task).await;
     release.send(()).unwrap();
     writer.await.unwrap().unwrap();
@@ -580,6 +636,19 @@ async fn discord_shutdown_is_bounded_when_a_writer_blocks_the_final_checkpoint()
             crate::StoreError::ShutdownTimeout
         ))
     ));
+    world
+        .until("final checkpoints complete", || {
+            Arc::strong_count(&store) == 1
+        })
+        .await;
+    let saved = store.read_meta::<Value>(MARKS).unwrap().unwrap();
+    drop(store);
+    world.post(DIRECT, "while stopped", false);
+    let next = world.start().await;
+    world.answers(1).await;
+    next.stop().await;
+    assert_eq!(world.discord.chats.lock().posts.len(), 2);
+    assert_eq!(saved["chats"][DIRECT]["threads"][""], stamp);
 }
 
 #[tokio::test]

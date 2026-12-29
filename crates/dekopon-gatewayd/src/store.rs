@@ -59,6 +59,8 @@ pub enum StoreError {
     Owned { path: PathBuf },
     #[error("the gateway could not release the durable store before the shutdown deadline")]
     ShutdownTimeout,
+    #[error("the final chat checkpoint task failed")]
+    CheckpointTask(#[source] dekopon_core::TaskOutcome),
     #[error("the durable store schema {found} is newer than this gateway's {known}")]
     SchemaTooNew {
         found: SchemaVersion,
@@ -100,6 +102,7 @@ impl StoreError {
             Self::Sqlite { .. } => "sqlite",
             Self::Owned { .. } => "owned",
             Self::ShutdownTimeout => "shutdown-timeout",
+            Self::CheckpointTask(_) => "checkpoint-task",
             Self::SchemaTooNew { .. } => "schema-too-new",
             Self::MigrationFailed { .. } => "migration-failed",
             Self::UpgradeUndone { .. } => "upgrade-undone",
@@ -116,6 +119,7 @@ impl StoreError {
             Self::Helper(_)
             | Self::Owned { .. }
             | Self::ShutdownTimeout
+            | Self::CheckpointTask(_)
             | Self::SchemaTooNew { .. }
             | Self::MigrationFailed { .. }
             | Self::UpgradeUndone { .. }
