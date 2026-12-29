@@ -19,6 +19,10 @@ impl Chat {
         let directory = temporary();
         let (broker, _observed) =
             host_stub_broker(directory.path(), listings(9, &["cli-probe.upper"])).await;
+        Self::new(directory, broker, timeout)
+    }
+
+    fn new(directory: tempfile::TempDir, broker: ResolvedBroker, timeout: Duration) -> Self {
         let jobs = Arc::new(Jobs::new(3, crate::threads::Owner::new(32)));
         let inbound = message("run");
         let anchor = crate::wake::Anchor::for_job(&inbound, &route(model_config())).unwrap();
@@ -54,19 +58,55 @@ impl Chat {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_outlives_a_script_that_ran_out_of_memory_and_reports() {
-    let mut chat = Chat::with_jobs_ending_after(Duration::from_secs(30)).await;
-    let script = format!("word=outlived; {{ sleep 2; echo $word; }} & {GROWS}");
+    struct ReleaseOnDrop<'a>(&'a HeldRun);
+
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.release.notify_one();
+        }
+    }
+
+    let directory = temporary();
+    let gate = Arc::new(HeldRun::default());
+    let (broker, _observed) = scripted_broker(
+        directory.path(),
+        vec![
+            plain_response(probe_listing()),
+            plain_response(rendered("", "", 0)),
+        ],
+        &[],
+        Some(Arc::clone(&gate)),
+    )
+    .await;
+    let mut chat = Chat::new(directory, broker, Duration::from_secs(30));
+    let release = ReleaseOnDrop(&gate);
+    let script = format!("word=outlived; {{ probe gate && echo $word; }} & {GROWS}");
     let started = chat.run(&script);
     let said = GREEDY_OUTPUT.strip_prefix("said\n").unwrap();
+    assert_eq!(started.exit_code, ExitCode::SYNTAX);
     assert_eq!(started.output, format!("[1]\n{said}"));
+    tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+        .await
+        .expect("the background job reached the broker");
     assert_eq!(chat.result(1)["outcome"], "running");
+    drop(release);
     let notice = chat.notice().await;
     assert!(
         notice.starts_with("[gateway: job 1 finished, exit 0, "),
         "{notice}"
     );
     assert!(notice.ends_with("\noutlived"), "{notice}");
-    assert_eq!(chat.result(1)["output"], "outlived");
+    let result = chat.result(1);
+    assert_eq!(result["outcome"], "succeeded");
+    assert_eq!(result["exit"], 0);
+    assert_eq!(result["output"], "outlived");
+    tokio::time::timeout(Duration::from_secs(10), chat.jobs.thread_owner.drain())
+        .await
+        .expect("the job thread finished");
+    assert_eq!(
+        chat.notices.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

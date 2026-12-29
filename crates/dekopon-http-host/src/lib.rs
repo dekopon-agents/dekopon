@@ -704,11 +704,25 @@ pub type AssertionIssuer = Arc<
     dyn Fn(&str, std::ops::Range<u64>, Option<[u8; 32]>) -> Option<Redacted<String>> + Send + Sync,
 >;
 
+pub type SiteIssuer = Arc<
+    dyn Fn(String) -> futures_util::future::BoxFuture<'static, Result<SecretBytes, UnusableLogin>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+enum BearerIssuer {
+    Control {
+        issue: AssertionIssuer,
+        exchange: Option<ExchangeLogin>,
+    },
+    Site(SiteIssuer),
+}
+
 #[derive(Clone)]
 struct HttpAssertion {
     scope: AssertionScope,
-    issue: AssertionIssuer,
-    exchange: Option<ExchangeLogin>,
+    issuer: BearerIssuer,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -825,14 +839,25 @@ impl BoundCredential {
         issue: AssertionIssuer,
         exchange: Option<ExchangeLogin>,
     ) -> Self {
+        Self::signed_bearer(grant, scope, BearerIssuer::Control { issue, exchange })
+    }
+
+    pub fn site_bearer(
+        grant: &SecretUseGrant,
+        issue: SiteIssuer,
+    ) -> Result<Self, ConfigurationError> {
+        Ok(Self::signed_bearer(
+            grant,
+            AssertionScope::try_from(grant)?,
+            BearerIssuer::Site(issue),
+        ))
+    }
+
+    fn signed_bearer(grant: &SecretUseGrant, scope: AssertionScope, issuer: BearerIssuer) -> Self {
         Self {
             header_name: AUTHORIZATION,
             header_value: Redacted::new(String::new()),
-            assertion: Some(HttpAssertion {
-                scope,
-                issue,
-                exchange,
-            }),
+            assertion: Some(HttpAssertion { scope, issuer }),
             companion_header: None,
             destinations: grant.allowed_hosts.clone(),
             secret_binding: Some(SecretBindingIdentity {
@@ -855,47 +880,73 @@ impl BoundCredential {
             request.headers.insert(name, value);
             return Ok(());
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
-        let body_sha256 = (assertion.scope.aws.is_none() && !request.body.is_empty())
-            .then(|| Sha256::digest(&request.body).into());
-        let audience = assertion.exchange.as_ref().map_or_else(
-            || request.url.origin().ascii_serialization(),
-            ExchangeLogin::audience,
-        );
-        let token = (assertion.issue)(
-            &audience,
-            now.as_secs()..now.saturating_add(remaining).as_secs(),
-            body_sha256,
-        )
-        .ok_or_else(|| http_error(ErrorCode::Denied, "could not issue an attested bearer"))?;
-        let token = match &mut assertion.exchange {
-            Some(exchange) => exchange.token(&token, request, ceilings, remaining).await?,
-            None => exchange::Login::Bearer(token),
+        let token = match &mut assertion.issuer {
+            BearerIssuer::Site(issue) => {
+                let origin = request.url.origin().ascii_serialization();
+                timeout(
+                    remaining,
+                    dekopon_concurrency::wait("http.site_login", issue(origin)),
+                )
+                .await
+                .map_err(|_elapsed| http_error(ErrorCode::Timeout, "site login timed out"))?
+                .map_err(|failure| {
+                    login::refused(LoginRefusal::Failed(failure), AskedScope::new(request))
+                })?
+            }
+            BearerIssuer::Control { issue, exchange } => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_error| {
+                        http_error(ErrorCode::Internal, "assertion clock is unavailable")
+                    })?;
+                let body_sha256 = (assertion.scope.aws.is_none() && !request.body.is_empty())
+                    .then(|| Sha256::digest(&request.body).into());
+                let audience = exchange.as_ref().map_or_else(
+                    || request.url.origin().ascii_serialization(),
+                    ExchangeLogin::audience,
+                );
+                let token = issue(
+                    &audience,
+                    now.as_secs()..now.saturating_add(remaining).as_secs(),
+                    body_sha256,
+                )
+                .ok_or_else(|| {
+                    http_error(ErrorCode::Denied, "could not issue an attested bearer")
+                })?;
+                let token = match exchange {
+                    Some(exchange) => exchange.token(&token, request, ceilings, remaining).await?,
+                    None => exchange::Login::Bearer(token),
+                };
+                match (&assertion.scope.aws, token) {
+                    (Some(scope), exchange::Login::Role(credentials)) => {
+                        return scope.inject(
+                            request,
+                            credentials.into_inner(),
+                            &mut self.echo_values,
+                            SystemTime::now(),
+                        );
+                    }
+                    (None, exchange::Login::Bearer(token)) => {
+                        SecretBytes::new(token.into_inner().into_bytes())
+                    }
+                    (Some(_), exchange::Login::Bearer(_)) | (None, exchange::Login::Role(_)) => {
+                        return Err(http_error(
+                            ErrorCode::Denied,
+                            "credential exchange does not match the login sink",
+                        ));
+                    }
+                }
+            }
         };
-        match (&assertion.scope.aws, token) {
-            (Some(scope), exchange::Login::Role(credentials)) => scope.inject(
-                request,
-                credentials.into_inner(),
-                &mut self.echo_values,
-                SystemTime::now(),
-            ),
-            (None, exchange::Login::Bearer(token)) => {
-                self.header_value = Redacted::new(format!("Bearer {}", token.expose()));
-                self.echo_values
-                    .push(SecretBytes::new(token.into_inner().into_bytes()));
-                let (name, value) = self.render()?;
-                request.headers.insert(name, value);
-                Ok(())
-            }
-            (Some(_), exchange::Login::Bearer(_)) | (None, exchange::Login::Role(_)) => {
-                Err(http_error(
-                    ErrorCode::Denied,
-                    "credential exchange does not match the login sink",
-                ))
-            }
-        }
+        let text = std::str::from_utf8(token.expose()).map_err(|error| {
+            tracing::debug!(%error, "invalid signed bearer");
+            http_error(ErrorCode::Internal, "could not render a signed bearer")
+        })?;
+        self.header_value = Redacted::new(format!("Bearer {text}"));
+        self.echo_values.push(token);
+        let (name, value) = self.render()?;
+        request.headers.insert(name, value);
+        Ok(())
     }
 
     pub fn with_chatgpt_account(mut self, account_id: &str) -> Result<Self, ConfigurationError> {
@@ -1033,9 +1084,15 @@ impl BoundCredential {
     }
 
     fn matches(&self, host: &str, port: u16, scheme: &str) -> bool {
+        let matches = match self.assertion.as_ref().map(|assertion| &assertion.issuer) {
+            Some(BearerIssuer::Site(_)) if !self.pushes_egress() => authority_matches,
+            Some(BearerIssuer::Site(_) | BearerIssuer::Control { .. }) | None => {
+                exact_authority_matches
+            }
+        };
         self.destinations
             .iter()
-            .any(|destination| exact_authority_matches(destination, host, port, scheme))
+            .any(|destination| matches(destination, host, port, scheme))
     }
 
     pub fn with_egress_push(

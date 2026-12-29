@@ -285,8 +285,8 @@ A plain list makes the first login the default and the rest picks. Write `{pick:
 remove the default without promoting a pick.
 
 As `reader`, append `--bearer drn:secret:slack/archive`. A pick requires an owner grant
-(`reader-may-select-archive`) and a binding. An open default always goes first; with none open, the
-only open pick goes without being named.
+(`reader-may-select-archive`) and a binding. An open default always goes first. With none open,
+the only open pick goes unnamed unless it needs a [role](security-model.md#test-logins).
 Refusals conceal which unlisted names exist, but a public DRN can reveal its purpose. `--help` lists
 the speaker's own logins, and a shared chat keeps that list for everyone in it.
 

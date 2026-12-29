@@ -17,6 +17,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
+  SOURCE_HEAD: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha || github.sha }}
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   CHART_KUBERNETES_VERSION: 1.33.0
@@ -137,7 +138,8 @@ jobs:
           manifest=examples/providers/Cargo.toml
           cargo fmt --all --manifest-path "$manifest" -- --check
           cargo clippy --locked --workspace --manifest-path "$manifest" --all-targets -- -D warnings
-          cargo test --locked --workspace --manifest-path "$manifest"
+          python3 scripts/shard-tests.py cargo --group examples --output "$RUNNER_TEMP/times" \
+            cargo test --locked --workspace --manifest-path "$manifest"
       - name: Install Rust provider target
         run: rustup target add wasm32-unknown-unknown
       - name: Check Rust provider examples
@@ -149,6 +151,14 @@ jobs:
       - name: Check guest host-interface bindings for Wasm
         run: |
           cargo check --locked -p dekopon-provider-sdk --target wasm32-unknown-unknown
+      - name: Save test timings
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: timing-examples
+          path: ${{ runner.temp }}/times/*.json
+          overwrite: true
+          retention-days: 7
 
   quality_checks:
     concurrency: &checks-slot
@@ -266,12 +276,16 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Test documentation
         if: github.event_name == 'push'
-        run: cargo test --workspace --all-features --locked --doc
+        run: python3 scripts/shard-tests.py group --group docs --output "$RUNNER_TEMP/docs"
+      - name: Include main's doctest timings
+        if: github.event_name == 'push'
+        continue-on-error: true
+        run: cp "$RUNNER_TEMP/docs/group-docs.json" "$RUNNER_TEMP/suite/"
       - name: Upload manifest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-${{ github.run_id }}-${{ github.run_attempt }}-manifest
-          path: ${{ runner.temp }}/suite/manifest.json
+          path: ${{ runner.temp }}/suite/*.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -434,6 +448,17 @@ jobs:
           flags=()
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then flags+=(--groups); fi
           python3 scripts/shard-tests.py verify "${flags[@]}" --input "$RUNNER_TEMP/suite"
+      - name: Collect timings from verified receipts
+        continue-on-error: true
+        run: python3 scripts/shard-tests.py timings --input "$RUNNER_TEMP/suite" --output "$RUNNER_TEMP/workspace.json"
+      - name: Save test timings
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: timing-workspace
+          path: ${{ runner.temp }}/workspace.json
+          overwrite: true
+          retention-days: 7
 
   # Releases ship aarch64-unknown-linux-gnu, where Wasmtime generates different machine code: run the
   # component host's own tests natively there rather than a second copy of the workspace suite.
@@ -457,7 +482,17 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
       - name: Test broker-host component boundaries
-        run: cargo test -p dekopon-broker-host --test host --all-features --locked
+        run: |
+          python3 scripts/shard-tests.py cargo --group arm --output "$RUNNER_TEMP/times" \
+            cargo test -p dekopon-broker-host --test host --all-features --locked
+      - name: Save test timings
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: timing-arm
+          path: ${{ runner.temp }}/times/*.json
+          overwrite: true
+          retention-days: 7
 
   # The RPi runs the Wasmtime-optimized ARM64 image, so pull requests test that flavor on that architecture.
   wasmtime_optimization:
@@ -624,10 +659,10 @@ jobs:
         run: python3 .github/scripts/test_render_homebrew_formula.py
       - name: Test image variant staging
         run: python3 .github/scripts/test_stage_image_context.py
-      - name: Test workspace test sharding
+      - name: Test workspace sharding and timing reports
         run: python3 -B -m unittest discover -s scripts -p "test_*tests.py"
       - name: Check package shell scripts
-        run: shellcheck .github/scripts/prepare-package-cache.sh ci/stage-image-context.sh
+        run: shellcheck scripts/timed-rustdoc.sh .github/scripts/prepare-package-cache.sh ci/stage-image-context.sh
       - name: Install Rust
         run: rustup toolchain install
       # Package verification recompiles unpacked sources under target/package, so its paths do not
@@ -1104,3 +1139,71 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/broker/dekopon-brokerd"
           PLATFORM=linux/amd64 BROKER_BINARY="$RUNNER_TEMP/broker/dekopon-brokerd" \
             charts/dekopon/ci/verify-init-permissions.sh
+
+  timing:
+    name: CI timing
+    needs: [changes, lint, release_check, examples, quality_checks, test_build, test_group, test_shard, test, arm64_components, wasmtime_optimization, docs, otel-e2e, package, cli-smoke, deny, chart_checks, chart, quality]
+    if: ${{ !cancelled() && github.event_name != 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check out the tested revision and parents
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Read job times and matched main run
+        id: snapshot
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_RUST: ${{ needs.changes.outputs.run_rust }}
+        run: |
+          actions="repos/$GITHUB_REPOSITORY/actions"
+          snapshot_jobs() {
+            local dir=$1 id=$2 attempt=$3
+            for ((i=attempt; i>0 && i>attempt-4; i--)); do
+              gh api "$actions/runs/$id/attempts/$i/jobs?per_page=100" > "$dir/jobs-$i.json"
+            done
+          }
+          gh api "$actions/runs/$GITHUB_RUN_ID" > "$RUNNER_TEMP/run.json"
+          snapshot_jobs "$RUNNER_TEMP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          if [[ $GITHUB_EVENT_NAME != pull_request ]]; then exit 0; fi
+          # The event base can lag the first parent of the merge that actually ran.
+          test "$(git rev-parse "$GITHUB_SHA^2")" = "$SOURCE_HEAD"
+          base=$(git rev-parse "$GITHUB_SHA^1")
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          if [[ $RUN_RUST == false ]]; then exit 0; fi
+          dir="$RUNNER_TEMP/main"
+          mkdir "$dir"
+          gh api "$actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$base&status=success&per_page=1" \
+            --jq '.workflow_runs[0] // empty' > "$dir/run.json"
+          if [[ ! -s $dir/run.json ]]; then exit 0; fi
+          id=$(jq -er .id "$dir/run.json")
+          snapshot_jobs "$dir" "$id" "$(jq -er .run_attempt "$dir/run.json")"
+          if ! gh run download "$id" --repo "$GITHUB_REPOSITORY" --dir "$dir" \
+            --name timing-workspace --name timing-arm --name timing-examples; then
+            echo "Base measurements unavailable for run $id"
+          fi
+      - name: Collect selected test timings
+        if: github.event_name == 'pull_request' && needs.changes.outputs.run_rust != 'false'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: timing-*
+          path: ${{ runner.temp }}/timings
+          merge-multiple: true
+      - name: Report CI timing
+        env:
+          SOURCE_BASE: ${{ steps.snapshot.outputs.base }}
+          FLAGS: ${{ toJSON(needs.changes.outputs) }}
+        run: |
+          if ! python3 -I scripts/ci_timing.py; then
+            echo "CI timing unavailable. See the report step log." >> "$GITHUB_STEP_SUMMARY"
+          fi

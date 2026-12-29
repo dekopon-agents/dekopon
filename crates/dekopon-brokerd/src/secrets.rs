@@ -15,6 +15,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_broker::{
     AuthenticatedContext, BrokerBuildError, LoginFailure, MAX_SECRET_BINDINGS, SecretCatalog,
     SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
+    VmLoginError,
 };
 use dekopon_capability::{HostScope, HttpPathRule, SecretUseGrantError};
 use dekopon_concurrency::{OffloadTrace, offload};
@@ -764,21 +765,48 @@ impl fmt::Debug for MapResolver {
 }
 
 impl MapResolver {
-    fn vm_issuer(
-        &self,
-        secret: &SecretDrn,
-    ) -> Result<&SelfSignedIssuer, dekopon_broker::VmLoginError> {
+    fn persona(&self, secret: &SecretDrn) -> Option<&Arc<SelfSignedIssuer>> {
         match self
             .entries
             .get(secret)
             .and_then(|entry| entry.minted.as_deref())
         {
-            Some(Minted::SignedJwt(Issuer::Persona(issuer))) => Ok(issuer),
+            Some(Minted::SignedJwt(Issuer::Persona(issuer))) => Some(issuer),
             Some(
                 Minted::SignedJwt(Issuer::Http(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_),
             )
-            | None => Err(dekopon_broker::VmLoginError::Unavailable),
+            | None => None,
         }
+    }
+}
+
+impl SelfSignedIssuer {
+    async fn issue_for(
+        &self,
+        entry: &SecretDrn,
+        secret: &SecretDrn,
+        origin: Option<&str>,
+        context: &AuthenticatedContext,
+    ) -> Result<dekopon_broker::IssuedToken, VmLoginError> {
+        let agent = match context.actor() {
+            Actor::Agent { agent } => agent,
+            Actor::Human { .. } | Actor::Service { .. } => {
+                return Err(VmLoginError::Unavailable);
+            }
+        };
+        let site = self.site(secret, origin)?;
+        self.issue(site, context.principal(), agent, entry.role(secret))
+            .await
+            .map_err(|error| {
+                dekopon_core::warn_event!(
+                    event: "secret_source_resolution_failed",
+                    class: error.category(),
+                    error: &error,
+                    secret = %secret,
+                    source_kind = "signed-jwt"
+                );
+                error.vm_failure()
+            })
     }
 }
 
@@ -794,15 +822,12 @@ impl SecretResolver for MapResolver {
     }
 
     fn vm_sites(&self, secret: &SecretDrn) -> Option<String> {
-        self.vm_issuer(secret).ok().map(SelfSignedIssuer::sites)
+        self.persona(secret).map(|issuer| issuer.sites())
     }
 
-    fn check_vm_site(
-        &self,
-        entry: &SecretDrn,
-        slot: &VmPrecondition,
-    ) -> Result<(), dekopon_broker::VmLoginError> {
-        self.vm_issuer(entry)?
+    fn check_vm_site(&self, entry: &SecretDrn, slot: &VmPrecondition) -> Result<(), VmLoginError> {
+        self.persona(entry)
+            .ok_or(VmLoginError::Unavailable)?
             .site(&slot.secret, slot.site.as_deref())
             .map(drop)
     }
@@ -812,29 +837,43 @@ impl SecretResolver for MapResolver {
         entry: &SecretDrn,
         slot: &VmPrecondition,
         context: &AuthenticatedContext,
-    ) -> Result<dekopon_broker::IssuedToken, dekopon_broker::VmLoginError> {
-        let agent = match context.actor() {
-            Actor::Agent { agent } => agent,
-            Actor::Human { .. } | Actor::Service { .. } => {
-                return Err(dekopon_broker::VmLoginError::Unavailable);
-            }
-        };
-        let secret = &slot.secret;
-        let issuer = self.vm_issuer(entry)?;
-        let site = issuer.site(secret, slot.site.as_deref())?;
-        issuer
-            .issue(site, context.principal(), agent, entry.role(secret))
+    ) -> Result<dekopon_broker::IssuedToken, VmLoginError> {
+        self.persona(entry)
+            .ok_or(VmLoginError::Unavailable)?
+            .issue_for(entry, &slot.secret, slot.site.as_deref(), context)
             .await
-            .map_err(|error| {
-                dekopon_core::warn_event!(
-                    event: "secret_source_resolution_failed",
-                    class: error.category(),
-                    error: &error,
-                    secret = %secret,
-                    source_kind = "signed-jwt"
-                );
-                error.vm_failure()
+    }
+
+    fn site_issuer(
+        &self,
+        entry: &SecretDrn,
+        secret: &SecretDrn,
+        context: &AuthenticatedContext,
+    ) -> Option<dekopon_http_host::SiteIssuer> {
+        let issuer = Arc::clone(self.persona(entry)?);
+        let caller = Arc::new((entry.clone(), secret.clone(), context.clone()));
+        Some(Arc::new(move |origin| {
+            let issuer = Arc::clone(&issuer);
+            let caller = Arc::clone(&caller);
+            Box::pin(async move {
+                let (entry, secret, context) = caller.as_ref();
+                issuer
+                    .issue_for(entry, secret, Some(&origin), context)
+                    .await
+                    .map(|issued| issued.token)
+                    .map_err(|error| {
+                        let failure = match error {
+                            VmLoginError::Retry(_) => LoginFailure::Unanswered,
+                            VmLoginError::Permanent(_)
+                            | VmLoginError::Unavailable
+                            | VmLoginError::OtherSite { .. }
+                            | VmLoginError::NoSite { .. }
+                            | VmLoginError::OutsideFamily { .. } => LoginFailure::Permanent,
+                        };
+                        failure.into()
+                    })
             })
+        }))
     }
 
     async fn egress_profile(
@@ -2446,29 +2485,13 @@ fn entry_bindings(
             "{drn} destinations must be a nonempty list of host or host:port authorities"
         ));
     }
-    let scope = if entry
-        .iter()
-        .all(|binding| binding.sink == SecretSinkKind::Nothing)
-    {
-        HostScope::WithSubdomains
-    } else {
-        HostScope::Exact
-    };
-    for destination in scope.invalid_destinations(destinations) {
-        problems.push(format!(
-            "{drn} invalid destination {destination:?}: use an exact authority or, only for sink: none, a single entry per *.example.com pattern"
-        ));
-    }
     let (checks_operation, source) = match source {
         BoundSource::Absent => (true, None),
         BoundSource::Templated => (false, None),
         BoundSource::Resolved(source) => (true, Some(source)),
     };
-    let mut control = source.and_then(|source| match source {
-        SecretSource::SignedJwt(config) => match config.as_mut() {
-            JwtSource::Control(config) => Some(config),
-            JwtSource::Persona(_) => None,
-        },
+    let jwt = source.and_then(|source| match source {
+        SecretSource::SignedJwt(config) => Some(config.as_mut()),
         SecretSource::SecureFile { .. }
         | SecretSource::KubernetesProjection { .. }
         | SecretSource::OnePasswordConnect { .. }
@@ -2484,6 +2507,28 @@ fn entry_bindings(
         | SecretSource::GithubApp { .. }
         | SecretSource::OAuth2Refresh { .. } => None,
     });
+    let (mut control, persona) = match jwt {
+        Some(JwtSource::Control(config)) => (Some(config), None),
+        Some(JwtSource::Persona(config)) => (None, Some(config)),
+        None => (None, None),
+    };
+    let scope = if (persona.is_some()
+        && entry
+            .iter()
+            .any(|binding| binding.sink == SecretSinkKind::HttpBearer))
+        || entry
+            .iter()
+            .all(|binding| binding.sink == SecretSinkKind::Nothing)
+    {
+        HostScope::WithSubdomains
+    } else {
+        HostScope::Exact
+    };
+    for destination in scope.invalid_destinations(destinations) {
+        problems.push(format!(
+            "{drn} invalid destination {destination:?}: use an exact authority or, for sink: none or a site-signed bearer, a single entry per *.example.com pattern"
+        ));
+    }
     let egress = entry
         .iter()
         .filter(|binding| binding.sink == SecretSinkKind::VmEgressProfile)
@@ -2538,6 +2583,15 @@ fn entry_bindings(
             ));
         }
 
+        if let Some(config) = &persona
+            && resolved.sink == SecretSinkKind::HttpBearer
+        {
+            for host in config.outside_audience(&resolved.allowed_hosts) {
+                problems.push(format!(
+                    "{drn} binding #{}: narrow allowedHosts to the signedJwt aud, which excludes {host:?}", position + 1
+                ));
+            }
+        }
         for host in resolved
             .allowed_hosts
             .iter()
@@ -2561,7 +2615,7 @@ fn entry_bindings(
                 position + 1
             ));
         }
-        if let Err(error) = resolved.validate() {
+        if let Err(error) = resolved.grant().validate_with_bearer_scope(scope) {
             let reason = if let SecretUseGrantError::InvalidPath { .. } = error {
                 "secret path is not canonical".to_owned()
             } else {
@@ -2978,6 +3032,9 @@ fn signed_jwt_binding_problems(
     }
     for binding in bindings {
         let jwt = personas.contains(&binding.secret);
+        if jwt && binding.sink == SecretSinkKind::HttpBearer {
+            continue;
+        }
         if jwt != (binding.sink == SecretSinkKind::VmPrecondition)
             || jwt
                 && (binding.allow_query

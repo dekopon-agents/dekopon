@@ -32,7 +32,8 @@ def load_profiler():
 
 profile = load_profiler()
 Error = profile.ProfileError
-VERSION = 3
+VERSION = 4
+DOC_SELECTION = ("--workspace", "--all-features", "--locked", "--doc")
 INTEGRATIONS = ("integration-0", "integration-1")
 GATEWAY_LIB = "dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs"
 GATEWAY = "dekopon-gatewayd:test:gateway:crates/dekopon-gatewayd/tests/gateway.rs"
@@ -179,7 +180,8 @@ def rustc_output(root, *arguments):
 
 
 def venue(root):
-    return {"os": platform.system(), "arch": platform.machine(), "rustc": rustc_output(root, "-vV")}
+    return {"os": platform.system(), "arch": platform.machine(), "rustc": rustc_output(root, "-vV"),
+            "cpus": os.cpu_count(), "threads": os.environ.get("RUST_TEST_THREADS")}
 
 
 def files_from_git(root, pattern):
@@ -317,7 +319,7 @@ def native_result(root, binary, artifacts, output):
                 if row["profile"]["test"] and row["executable"]]
     if executed != [str(root / binary["executable"])] or not all(row["fresh"] for row in artifacts):
         raise Error("Cargo did not reuse the original gateway test build")
-    outer = profile.parse_harness(output, binary["cases"])
+    outer = profile.timed_harness(output.decode(errors="replace"), binary["cases"])
     result = {"id": binary["id"], "exit_code": 0, "outer": outer}
     checked_results(binary, result)
     return result
@@ -327,10 +329,14 @@ def run_native(root, binary, fixtures):
     # Keep the timing-sensitive gateway harness in Cargo's original build tree.
     # Its results go in the authenticated manifest before any shards are released.
     command = ("cargo", "test", "--workspace", "--all-features", "--locked",
-               "--test", "gateway", "--message-format=json-render-diagnostics")
+               "--test", "gateway", "--message-format=json-render-diagnostics",
+               *profile.CARGO_RUNNER, "--", *profile.TIMING_FLAGS)
     print(" ".join(command), flush=True)
     env = {**os.environ, **{key: str(root / name) for key, name in fixtures.items()}}
-    process = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE)
+    process = profile.bounded_output(command, root, env)
+    if process.stdout is None:
+        process.check_returncode()
+        raise Error(f"gateway output exceeds {profile.MAX_LOG} bytes")
     lines = iter(process.stdout.splitlines(keepends=True))
     artifacts = []
     for line in lines:
@@ -629,10 +635,15 @@ def stream_binary(command, cwd, env, stdout_file, stderr_file):
                               stderr=subprocess.PIPE) as process, selectors.DefaultSelector() as ready:
             ready.register(process.stdout, selectors.EVENT_READ, (stdout_log, sys.stdout.buffer))
             ready.register(process.stderr, selectors.EVENT_READ, (stderr_log, sys.stderr.buffer))
+            remaining = profile.MAX_LOG
             while ready.get_map():
                 for event, _ in ready.select():
                     chunk = os.read(event.fd, 65536)
                     if chunk:
+                        remaining -= len(chunk)
+                        if remaining < 0:
+                            process.kill()
+                            raise Error(f"test output exceeds {profile.MAX_LOG} bytes for {command[0]}")
                         for destination in event.data:
                             destination.write(chunk)
                             destination.flush()
@@ -646,7 +657,8 @@ def run_binary(root, manifest, binary, logs, slot, show_output=False, subset=Non
     stderr = logs / f"{slot:03}.stderr.log"
     executable = workspace_path(root, binary["executable"])
     cwd, env = test_environment(root, manifest, binary)
-    command = (executable,)
+    command = (executable, *profile.TIMING_FLAGS)
+    env["RUSTC_BOOTSTRAP"] = "1"
     if subset is not None:
         if not subset:
             raise Error("cannot run an empty exact subset")
@@ -659,7 +671,7 @@ def run_binary(root, manifest, binary, logs, slot, show_output=False, subset=Non
         if exit_code < 0:
             raise Error(f"{binary['id']} terminated by signal {-exit_code}; see {logs}")
         raise Error(f"{binary['id']} exited {exit_code}; see {logs}")
-    outer = profile.parse_harness(stdout.read_bytes(), binary["cases"], subset=subset)
+    outer = profile.timed_harness(profile.timing_log(stdout), binary["cases"], subset)
     result = {"id": binary["id"], "exit_code": exit_code, "outer": outer}
     checked_results(binary, result, subset)
     return result
@@ -676,7 +688,8 @@ def run(root, args):
     manifest, digest = read_manifest(root, args.input)
     if args.show_output and in_actions():
         raise Error("--show-output is reserved for local reproduction")
-    if manifest["checkout"] != str(root) or manifest["venue"] != venue(root):
+    runner = venue(root)
+    if manifest["checkout"] != str(root) or any(manifest["venue"][k] != runner[k] for k in ("os", "arch", "rustc")):
         raise Error("shard requires the builder's absolute checkout path, platform and Rust toolchain")
     if not 0 <= args.index < len(manifest["shards"]):
         raise Error(f"unknown shard index {args.index}")
@@ -702,11 +715,28 @@ def run(root, args):
     results = [run_binary(root, manifest, item, logs, slot, args.show_output,
                           shard.get("gateway") if item["id"] == GATEWAY_LIB else None)
                for slot, item in enumerate(binaries)]
-    profile.write_json(receipt, {"manifest_sha256": digest, "identity": manifest["identity"],
-                                 "index": args.index, "results": results})
+    profile.write_json(receipt, {"manifest_sha256": digest, "identity": identity(root),
+                                 "venue": runner, "index": args.index, "results": results})
+
+
+def suite_cases(output, target, *, single=False):
+    suites = profile.timed_suites(output)
+    if single and len(suites) != 1:
+        raise Error(f"expected exactly one timed libtest suite for {target}")
+    cases = {}
+    for suite in suites:
+        if suite["filtered"] or suite["status"] != "ok":
+            raise Error(f"filtered or failed Cargo test output in {target}")
+        for case in suite["cases"]:
+            if case["name"] in cases:
+                raise Error(f"duplicate case in {target}: {case['name']}")
+            cases[case["name"]] = case
+    return list(cases.values())
 
 
 def doc_results(output, expected):
+    if output is None:
+        raise Error(f"doctest output exceeds {profile.MAX_LOG} bytes")
     targets = {}
     for key, name in expected.items():
         targets.setdefault(name, []).append(key)
@@ -723,37 +753,61 @@ def doc_results(output, expected):
             keys = [key for key in keys if sources == [key.split(":", 3)[-1]]]
         if len(keys) != 1 or keys[0] in results:
             raise Error(f"ambiguous or duplicate doctest target: {name}")
-        lines = body.splitlines()
-        summaries = [match for line in lines if (match := profile.RESULT.fullmatch(line))]
-        cases = {}
-        for line in lines:
-            if match := profile.CASE_RESULT.fullmatch(line):
-                if match[1] in cases:
-                    raise Error(f"duplicate doctest in {name}: {match[1]}")
-                cases[match[1]] = match[2].split(",")[0]
-        if (not summaries or any(m[1] != "ok" or m[3] != "0" or m[5] != "0" or m[6] != "0" for m in summaries)
-                or Counter(cases.values()) != Counter(ok=sum(int(m[2]) for m in summaries),
-                                                     ignored=sum(int(m[4]) for m in summaries))):
-            raise Error(f"incomplete doctest results for {name}")
-        results[keys[0]] = cases
+        results[keys[0]] = suite_cases(body, name)
     if not any(results.values()):
         raise Error("empty doctest group")
     return results
 
 
+def case_times(cases):
+    times = {}
+    for case in cases:
+        name = case["name"]
+        if case["status"] == "ignored":
+            times[name] = None
+        elif "observed_s" in case:
+            times[name] = case["observed_s"]
+        else:
+            raise Error(f"missing or invalid exec_time for {name}")
+    return times
+
+
+def cargo_cases(output):
+    if output is None:
+        raise Error(f"Cargo output exceeds {profile.MAX_LOG} bytes")
+    parts = re.split(r"(?m)^ +(?:Running (?:unittests )?(.+?) \((.+)\)|Doc-tests (\S+)) *$", output)
+    cases = {}
+    for source, exe, doc, section in zip(parts[1::4], parts[2::4], parts[3::4], parts[4::4]):
+        key = "doc:" + doc if doc else Path(exe).name.rsplit("-", 1)[0] + ":" + source
+        if key in cases:
+            raise Error(f"duplicate Cargo test target {key}")
+        cases[key] = case_times(suite_cases(section, key, single=bool(source)))
+    if not cases:
+        raise Error("missing Cargo test output")
+    return cases
+
+
+def cargo_group(root, args):
+    output = profile.timed_cargo(args.command)
+    try:
+        cases = cargo_cases(output)
+        result = profile.measurement(identity(root), venue(root), cases, args.command)
+        args.output.mkdir(exist_ok=True, parents=True)
+        profile.write_json(args.output / f"{args.group}.json", {args.group: result})
+    except (Error, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        print(f"{args.group} timings unavailable: {error}", file=sys.stderr)
+
+
 def run_group(root, args):
     output = profile.prepare_output(args.output)
     metadata = workspace(root)
-    receipt = {"identity": identity(root), "group": args.group}
+    receipt = {"identity": identity(root), "group": args.group, "venue": venue(root)}
     if args.group == "docs":
         targets = group_plan(root, metadata)["docs"]
-        command = ("cargo", "test", "--workspace", "--all-features", "--locked", "--doc", "--color", "never")
+        command = ("cargo", "test", *DOC_SELECTION)
         if len(set(targets.values())) != len(targets):
             command += ("--verbose",)
-        process = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        print(process.stdout, flush=True)
-        process.check_returncode()
-        receipt["docs"] = doc_results(process.stdout, targets)
+        receipt["docs"] = doc_results(profile.timed_cargo(command), targets)
     else:
         manifest, _, _ = compile_group(root, output, metadata, args.group)
         binaries = manifest["binaries"]
@@ -776,8 +830,10 @@ def verify_groups(directory, current, groups, counts):
             if docs.keys() != targets.keys() or not any(docs.values()):
                 raise Error("empty or incomplete doctest receipt")
             for cases in docs.values():
-                for status in cases.values():
-                    counts[{"ok": "passed", "ignored": "ignored"}[status]] += 1
+                for case in cases:
+                    if case["status"] not in ("passed", "ignored"):
+                        raise Error(f"unexpected doctest outcome for {case['name']}")
+                    counts[case["status"]] += 1
             continue
         cases = receipt["cases"]
         if (cases.keys() != targets.keys() or not any(cases.values())
@@ -791,19 +847,42 @@ def verify_groups(directory, current, groups, counts):
             counts.update({field: result["outer"][field] for field in profile.COUNTS})
 
 
+def measurement(receipt, results=None):
+    if "docs" in receipt:
+        cases = {key: case_times(rows) for key, rows in receipt["docs"].items()}
+        return profile.measurement(receipt["identity"], receipt["venue"], cases, DOC_SELECTION)
+    if results is None:
+        results = receipt["results"]
+    cases = {item["id"]: case_times(item["outer"]["cases"]) for item in results}
+    return profile.measurement(receipt["identity"], receipt["venue"], cases, profile.SELECTION)
+
+
+def timings(root, args):
+    manifest = profile.load_json(args.input / "manifest.json")
+    groups = {}
+    if "builder" in manifest:
+        groups["builder"] = measurement(manifest, [manifest["builder"]])
+    for path in args.input.glob("group-*.json"):
+        groups[path.stem.removeprefix("group-")] = measurement(profile.load_json(path))
+    for index in range(len(manifest["shards"])):
+        groups[f"shard-{index}"] = measurement(profile.load_json(args.input / f"receipt-{index}.json"))
+    profile.write_json(args.output, groups)
+
+
 def verify(root, args):
     manifest, digest = read_manifest(root, args.input)
     expected = {args.input / f"receipt-{index}.json" for index in range(len(manifest["shards"]))}
     if set(args.input.glob("receipt-*.json")) != expected:
         raise Error("receipt set differs from the manifest shard partition")
     counts = Counter()
+    current = identity(root)
     total = len(manifest["binaries"])
     if args.groups:
         groups = group_plan(root, workspace(root))
         if (manifest["binaries"].keys() != groups.pop("libraries").keys()
                 or "gateway" not in manifest["shards"][0]):
             raise Error("library manifest differs from the workspace inventory")
-        verify_groups(args.input, identity(root), groups, counts)
+        verify_groups(args.input, current, groups, counts)
         total += sum(len(group) for group in groups.values())
     elif "gateway" in manifest["shards"][0]:
         raise Error("library shards require the other Cargo groups")
@@ -811,7 +890,8 @@ def verify(root, args):
         counts.update({key: manifest["builder"]["outer"][key] for key in profile.COUNTS})
     for index, shard in enumerate(manifest["shards"]):
         receipt = profile.load_json(args.input / f"receipt-{index}.json")
-        if (receipt["identity"] != manifest["identity"] or receipt["manifest_sha256"] != digest
+        if (not same_run(manifest["identity"], receipt["identity"])
+                or not same_run(receipt["identity"], current) or receipt["manifest_sha256"] != digest
                 or receipt["index"] != index):
             raise Error(f"receipt does not match this manifest and shard: {index}")
         if [item["id"] for item in receipt["results"]] != shard["binaries"]:
@@ -828,6 +908,11 @@ def verify(root, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     phases = parser.add_subparsers(required=True)
+    cargo_args = phases.add_parser("cargo")
+    cargo_args.set_defaults(handler=cargo_group)
+    cargo_args.add_argument("--group", required=True)
+    cargo_args.add_argument("--output", type=Path, required=True)
+    cargo_args.add_argument("command", nargs=argparse.REMAINDER)
     build_args = phases.add_parser("build")
     build_args.set_defaults(handler=build)
     build_args.add_argument("--count", type=profile.positive, required=True)
@@ -845,6 +930,10 @@ def main():
     group_args.set_defaults(handler=run_group)
     group_args.add_argument("--group", required=True, choices=["gateway", *INTEGRATIONS, "docs"])
     group_args.add_argument("--output", type=Path, required=True)
+    timing_args = phases.add_parser("timings")
+    timing_args.set_defaults(handler=timings)
+    timing_args.add_argument("--input", type=Path, required=True)
+    timing_args.add_argument("--output", type=Path, required=True)
     verify_args = phases.add_parser("verify")
     verify_args.add_argument("--groups", action="store_true")
     verify_args.set_defaults(handler=verify)
