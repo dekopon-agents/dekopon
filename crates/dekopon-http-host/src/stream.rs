@@ -522,7 +522,7 @@ impl BufferedHttpClient {
             .await
             .map_err(|error| self.asset_error(error))?;
         let remaining = self.remaining()?;
-        let client = self.pinned_client(&prepared.host, &prepared.addresses, remaining)?;
+        let client = self.pinned_client(&prepared, remaining)?;
         let response = timeout(
             remaining,
             client

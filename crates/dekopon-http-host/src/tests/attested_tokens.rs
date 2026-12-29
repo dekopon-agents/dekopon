@@ -85,20 +85,25 @@ async fn an_attested_body_must_be_a_strict_json_object_before_request_authorizat
     }
 }
 
-fn attested_post_client(
+fn mixed_client(
     authority: &str,
     ceilings: HttpHostCeilings,
     issue: super::AssertionIssuer,
 ) -> BufferedHttpClient {
     let mut secret = secret_grant(authority, SecretSinkKind::HttpBearer, None, "/");
-    secret.allowed_methods = vec!["POST".to_owned()];
+    secret.allowed_methods.push("POST".to_owned());
+    secret.max_injections = 2;
     secret.allowed_paths = vec![HttpPathRule::SegmentPrefix {
         path: "/v1/subagents".to_owned(),
     }];
     let scope = super::AssertionScope::try_from(&secret).unwrap();
     let credential = BoundCredential::attested_bearer(&secret, scope, issue);
     BufferedHttpClient::authorized_with_secret_credential(
-        grant(authority.to_owned(), "POST"),
+        HttpConstraints {
+            allowed_hosts: vec![authority.to_owned(), "other.example.test".to_owned()],
+            allowed_methods: ["GET", "POST", "PUT"].map(str::to_owned).into(),
+            ..grant(authority.to_owned(), "POST")
+        },
         secret,
         credential,
         ceilings,
@@ -120,7 +125,7 @@ async fn an_attested_post_under_its_prefix_signs_the_digest_of_the_body_it_sends
     let authority = listed.authority.clone();
     let digests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&digests);
-    let mut client = attested_post_client(
+    let mut client = mixed_client(
         &authority,
         listed.ceilings.clone(),
         Arc::new(move |_, _, digest| {
@@ -240,7 +245,7 @@ async fn a_signed_token_a_later_answer_echoes_is_discarded_when_the_host_picks_t
 }
 
 #[tokio::test]
-async fn an_attested_post_outside_its_segment_prefix_is_refused_before_signing() {
+async fn a_request_outside_the_binding_is_refused_before_signing() {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -251,27 +256,45 @@ async fn an_attested_post_outside_its_segment_prefix_is_refused_before_signing()
     let minted = Arc::clone(&signed);
     let issue: super::AssertionIssuer = Arc::new(move |_, _, _| {
         minted.fetch_add(1, Ordering::Relaxed);
-        Some(Redacted::new("fixture-attested-bearer".to_owned()))
+        None
     });
-    for path in [
-        "/v1/subagents-other/kimi",
-        "/v1/subagent",
-        "/v1",
-        "/v2/subagents/kimi",
-    ] {
-        let mut client =
-            attested_post_client(authority, HttpHostCeilings::default(), Arc::clone(&issue));
+    let client = || {
+        let mut client = mixed_client(authority, HttpHostCeilings::default(), Arc::clone(&issue));
         client.resolver_answer = Some(vec![address("93.184.216.34", 443)]);
-        let error = client
-            .send(json_request(
-                "POST",
-                &format!("https://{authority}{path}"),
-                br#"{"input":"summarize the thread"}"#,
-            ))
+        client
+    };
+    for (method, target, body) in [
+        (
+            "POST",
+            "control.example.test/v1/subagents-other/kimi",
+            b"{}".as_slice(),
+        ),
+        ("POST", "control.example.test/v1/subagent", b"{}"),
+        ("POST", "control.example.test/v1", b"{}"),
+        ("POST", "control.example.test/v2/subagents/kimi", b"{}"),
+        ("GET", "control.example.test/v1/subagents/%2e%2e/items", b""),
+        ("GET", "control.example.test/v1/subagents/../subagents", b""),
+        ("GET", "control.example.test/v1/subagents?q=1", b""),
+        ("GET", "control.example.test/v1/subagents", b"{}"),
+        ("GET", "other.example.test/v1/subagents", b""),
+        ("PUT", "control.example.test/v1/subagents", b"{}"),
+    ] {
+        let error = client()
+            .send(json_request(method, &format!("https://{target}"), body))
             .await
             .unwrap_err();
-        assert_eq!(error.code, ErrorCode::Denied, "{path}");
+        assert_eq!(error.code, ErrorCode::Denied, "{target}");
     }
+    let mut request = json_request("GET", "https://control.example.test/v1/subagents", b"");
+    let lengths = crate::stream::RequestLengths {
+        literal: 1,
+        decoded_assets: 0,
+        total: 1,
+    };
+    let streamed = client()
+        .authorize_request(&mut request, Some(lengths))
+        .await;
+    assert_eq!(streamed.err().unwrap().code, ErrorCode::Denied);
     assert_eq!(signed.load(Ordering::Relaxed), 0);
 }
 
@@ -284,10 +307,18 @@ async fn an_attested_post_refused_by_http2_is_sent_exactly_once() {
 
     let listed = ListedLoopback::bind("127.0.0.1:0").await.unwrap();
     let authority = listed.authority.clone();
-    let mut client = attested_post_client(&authority, listed.ceilings.clone(), fixture_bearer());
+    let mut client = mixed_client(&authority, listed.ceilings.clone(), fixture_bearer());
     listed.resolving_to_itself(&mut client);
     let attempts = Arc::new(AtomicUsize::new(0));
-    let server = tokio::spawn(listed.refuse_every_stream(Arc::clone(&attempts)));
+    let server = tokio::spawn(listed.refuse_writes(Arc::clone(&attempts)));
+    client
+        .send(json_request(
+            "GET",
+            &format!("https://{authority}/v1/subagents"),
+            b"",
+        ))
+        .await
+        .unwrap();
 
     client
         .send(json_request(

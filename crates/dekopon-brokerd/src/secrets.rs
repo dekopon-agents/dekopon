@@ -2514,7 +2514,7 @@ fn entry_bindings(
             if operation.is_none()
                 || dekopon_http_host::AssertionScope::try_from(&resolved.grant()).is_err()
             {
-                problems.push(format!("{} binding #{} requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, or one segment-prefix POST, with an httpBearer sink and no query", drn, position + 1));
+                problems.push(format!("{} binding #{} requires a signedJwt operation of [a-z0-9._-] and an httpBearer sink", drn, position + 1));
             }
             if let Some(operation) = operation {
                 operations.insert(resolved.binding_id.clone(), operation.into());

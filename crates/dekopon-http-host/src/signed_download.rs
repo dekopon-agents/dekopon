@@ -188,8 +188,7 @@ impl Destination {
         } else {
             validator
                 .pinned_client(
-                    &prepared.host,
-                    &prepared.addresses,
+                    &prepared,
                     validator.remaining().map_err(DownloadError::from)?,
                 )
                 .map_err(DownloadError::from)?

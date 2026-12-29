@@ -211,6 +211,28 @@ Rotate the key with step 3. To revoke access, remove the permit first so request
 out unauthenticated. Remove both DRNs from the agent and map. If that empties the map,
 delete it and the `secretMapPath` line. Delete `api-key` and revoke the key.
 
+For a private API, publish the broker's public key and configure the API to trust the issuer
+for audience `https://api.example.com`. Skip step 3. Keep the `/v1` binding for queries like
+`GET /v1/items?label=web`, add `operation: api.read` beside `sink: httpBearer` and replace its
+`source` as shown.
+
+```yaml
+source:
+  kind: signedJwt
+  privateKey: /run/keys/api.pem
+  iss: https://issuer.example.com
+  jwksUri: https://issuer.example.com/jwks.json
+```
+
+In `broker.yaml`, admit private addresses and trust the CA only for this HTTPS origin.
+Restart the broker after replacing the CA file.
+
+```yaml
+http:
+  nonPublicHttps: [api.example.com:443]
+  hostCABundles: {api.example.com: /run/keys/api-ca.pem}
+```
+
 ## `secret.use` and public DRNs
 
 Defaults have a built-in permit. Once an agent lists a login, unbound hosts are refused.

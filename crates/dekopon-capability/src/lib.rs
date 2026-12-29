@@ -295,7 +295,8 @@ pub fn is_dns_hostname(host: &str) -> bool {
             .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn is_destination_scope(value: &str) -> bool {
+#[must_use]
+pub fn is_destination_scope(value: &str) -> bool {
     !value.is_empty()
         && value.trim() == value
         && !value
