@@ -230,7 +230,7 @@ fn offered_script_tool(inputs: SessionInputs<'_>) -> ModelTool {
 }
 
 #[test]
-fn the_shell_tool_asks_for_step_words_only_where_a_person_sees_them() {
+fn the_shell_tool_explains_how_plain_cards_can_use_step_words() {
     let plain = offered_script_tool(SessionInputs::new("work", limits(1, 1)));
     let words = RecordingRuntime::new(0).command_words();
     let unchanged = script_tool(&words, &BTreeMap::new(), &BTreeMap::new());
@@ -238,6 +238,11 @@ fn the_shell_tool_asks_for_step_words_only_where_a_person_sees_them() {
     assert_eq!(plain.parameters, unchanged.parameters);
 
     let offered = offered_script_tool(SessionInputs::new("work", limits(1, 1)).with_step_words());
+    assert!(
+        offered
+            .description
+            .contains("Plain progress cards can show `doing`")
+    );
     assert_eq!(offered.parameters["required"], json!(["command"]));
     assert_eq!(
         offered.parameters["properties"]["doing"]["type"],

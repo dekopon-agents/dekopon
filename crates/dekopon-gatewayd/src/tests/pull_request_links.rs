@@ -410,36 +410,42 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
 }
 
 #[test]
-fn other_speakers_stay_queued_before_and_after_pr_link_mapping_resolves() {
+fn other_speakers_stay_queued_before_and_after_trigger_mapping_resolves() {
+    use crate::transport::slack::SlackTrigger;
+
     for resolved_first in [false, true] {
-        let gate = SessionGate::new(1);
-        let route = persistent_route(model_config(), window());
-        let mut first = owned_slack_message(PR, false);
-        first.trigger_instructions = Some(crate::transport::slack::SlackTrigger::Message(
-            "trigger".to_owned(),
-        ));
-        let key = (first.transport.clone(), first.conversation.key());
-        let Admit::Admitted(admission, _, _) = gate.admit(&route, first, Dispositions::new(vec![]))
-        else {
-            panic!("PR link admitted")
-        };
-        if resolved_first {
-            gate.resolve_mapping(&key, &admission.cancellation(), true);
+        for trigger in [
+            SlackTrigger::Message("trigger".to_owned()),
+            SlackTrigger::ThumbsUp("reviewer".parse().unwrap()),
+        ] {
+            let gate = SessionGate::new(1);
+            let route = persistent_route(model_config(), window());
+            let mut first = owned_slack_message(PR, false);
+            first.trigger_instructions = Some(trigger);
+            let key = (first.transport.clone(), first.conversation.key());
+            let Admit::Admitted(admission, _, _) =
+                gate.admit(&route, first, Dispositions::new(vec![]))
+            else {
+                panic!("expected a trigger turn")
+            };
+            if resolved_first {
+                gate.resolve_mapping(&key, &admission.cancellation(), true);
+            }
+            let mut other = owned_slack_message("Bob asks", false);
+            other.subject =
+                dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, "u8other").unwrap())
+                    .expect("one-form subject");
+            assert!(matches!(
+                gate.admit(&route, other.clone(), Dispositions::new(vec![])),
+                Admit::Queued
+            ));
+            if !resolved_first {
+                gate.resolve_mapping(&key, &admission.cancellation(), true);
+            }
+            assert!(gate.take_steers(&key).is_empty());
+            let (_, next) = admission.next_or_release().unwrap();
+            assert_eq!(next.message.subject, other.subject);
+            assert!(next.message.trigger_instructions.is_none());
         }
-        let mut other = owned_slack_message("Bob asks", false);
-        other.subject =
-            dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, "u8other").unwrap())
-                .expect("one-form subject");
-        assert!(matches!(
-            gate.admit(&route, other.clone(), Dispositions::new(vec![])),
-            Admit::Queued
-        ));
-        if !resolved_first {
-            gate.resolve_mapping(&key, &admission.cancellation(), true);
-        }
-        assert!(gate.take_steers(&key).is_empty());
-        let (_, next) = admission.next_or_release().unwrap();
-        assert_eq!(next.message.subject, other.subject);
-        assert!(next.message.trigger_instructions.is_none());
     }
 }

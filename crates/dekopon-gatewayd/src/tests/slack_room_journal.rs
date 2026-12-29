@@ -2107,7 +2107,7 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
     let journal = temporary();
     let (broker, _) = stub_broker(
         directory.path(),
-        (0..4).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+        principal_listings(&["alice", "alice", "alice", "bob"]),
     )
     .await;
     let script = ModelScript::new([
@@ -2116,65 +2116,71 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
         answer("F-REPLY"),
         answer("A2-REPLY"),
     ]);
-    let requests = Arc::new(Requests::default());
-    let model = Arc::new(RecordingModel {
-        script: ScriptedModel(Arc::clone(&script)),
-        requests: Arc::clone(&requests),
-    });
-    let mut runner = journaled_runner(broker, Arc::new(model), journal.path());
-    let (route, followed) = followed_room(&mut runner, "FOLLOW-ROOT");
+    let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&script)), journal.path());
+    let store = durable_store(directory.path());
+    Arc::get_mut(&mut runner).unwrap().durable = Some(Arc::clone(&store));
+    let (mut route, followed) = followed_room(&mut runner, "FOLLOW-ROOT");
+    route.indicators.insert(
+        ConversationKind::GroupDirectMessage,
+        super::slack_card::liveness_with(ProgressSurface::Card),
+    );
     let MessageId::Follow(root, invitation) = followed.message_id else {
         panic!("the followed room starts from a follow turn");
     };
-    let inbound = |id: &str, text: &str, addressed: bool| {
-        let mut msg = room_message("u1", id, &root, text);
+    let inbound = |user: &str, id: &str, text: &str, addressed: bool| {
+        let mut msg = said(user, id, &root, text);
         msg.addressed = Some(addressed);
-        msg.assets.clear();
         msg.liveness = Some(LivenessTarget::Slack {
             channel_id: "GROOM".into(),
             thread_ts: root.clone(),
             message_ts: id.into(),
-            initiator_user_id: "U1".into(),
+            initiator_user_id: user.to_ascii_uppercase(),
             initiator_team_id: "T0123ABC".to_owned(),
             conversation_id: msg.conversation.key(),
         });
         msg
     };
-    let addressed = |id: &str, text: &str| inbound(id, text, true);
     let follow_id = "1700000000.000004";
-    let mut follow = inbound(follow_id, "F-QUESTION", false);
+    let mut follow = inbound("u1", follow_id, "F-QUESTION", false);
     follow.message_id = MessageId::Follow(follow_id.into(), invitation);
     let http =
         spawn_http_mock(|_, _| json!({"ok": true, "channel": "GROOM", "ts": "1700000000.000009"}));
     let driver = slack(&http.base).driver();
-    for inbound in [
-        addressed("1700000000.000002", "SEED-QUESTION"),
-        addressed("1700000000.000003", "A1-QUESTION"),
+    for message in [
+        inbound("u1", "1700000000.000002", "SEED-QUESTION", true),
+        inbound("u1", "1700000000.000003", "A1-QUESTION", true),
         follow,
-        addressed("1700000000.000005", "A2-QUESTION"),
     ] {
         run_session(
             Arc::clone(&runner),
             route.clone(),
-            inbound,
+            message,
             Arc::clone(&driver),
         )
         .await;
     }
-    let recorded = requests.0.lock().clone();
-    assert_eq!(recorded.len(), 4);
-    let tools = script.tools.lock().clone();
-    let heads = recorded[1..]
-        .iter()
-        .map(|(messages, _)| {
-            messages
-                .iter()
-                .take_while(|message| message.starts_with("system\n"))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(heads[0].len(), 2, "the system prompt and the memory notice");
+    let last = inbound("u2", "1700000000.000005", "A2-QUESTION", true);
+    let owner = crate::settings::Owner::of(&last.transport, &last.conversation, None).unwrap();
+    store
+        .patch_settings(
+            owner,
+            &route.agent,
+            serde_json::from_value(json!({"set":{"progressDetail":"detailed"}})).unwrap(),
+        )
+        .unwrap();
+    run_session(runner, route, last, driver).await;
+    assert_eq!(script.requests(), 4);
+    super::slack_card::assert_shared_card_prefix(&script, 1);
+    let first = script.prompt(1);
+    assert_eq!(
+        first
+            .iter()
+            .take_while(|(role, _)| role == "system")
+            .count(),
+        2,
+        "the system prompt and the memory notice"
+    );
+    let tools = script.tools.lock();
     assert!(
         tools[1]
             .iter()
@@ -2182,9 +2188,168 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
     );
     let bash = tools[1].iter().find(|tool| tool.name == "bash").unwrap();
     assert!(bash.description.contains("`wake`, `ask`"));
-    for measured in 2..=3 {
-        assert_eq!(tools[measured], tools[1], "tools of request {measured}");
-        assert_eq!(heads[measured - 1], heads[0], "head of request {measured}");
+}
+
+pub(super) async fn assert_room_card_instructions(
+    server: LoopbackServer,
+    models: Arc<dyn ModelFactory>,
+) {
+    use crate::transport::slack::SlackTrigger;
+    use serde_json::value::RawValue;
+
+    #[derive(serde::Deserialize)]
+    struct Request {
+        #[serde(alias = "system")]
+        instructions: Box<RawValue>,
+        #[serde(alias = "toolConfig")]
+        tools: Box<RawValue>,
+        #[serde(alias = "messages")]
+        input: Box<RawValue>,
+    }
+
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        principal_listings(&["alice", "alice", "bob", "alice"]),
+    )
+    .await;
+    let mut runner = journaled_runner(broker, models, journal.path());
+    let (mut route, mut follow) = followed_room(&mut runner, "Follow up");
+    route.indicators.insert(
+        ConversationKind::GroupDirectMessage,
+        super::slack_card::liveness_with(ProgressSurface::Card),
+    );
+    route.wake_on_thumbs_up = true;
+    let mut first = said("u1", ROOT, ROOT, "Opening question");
+    first.addressed = Some(true);
+    let MessageId::Follow(id, _) = &mut follow.message_id else {
+        panic!("expected a followed message");
+    };
+    *id = "1700000000.000002".into();
+    let mut revisit = said("u2", "1700000000.000003", ROOT, "Thumbs-up on Slack reply");
+    revisit.addressed = Some(true);
+    revisit.trigger_instructions = Some(SlackTrigger::ThumbsUp(route.agent.clone()));
+    let mut next = said("u1", "1700000000.000004", ROOT, "Next question");
+    next.addressed = Some(true);
+    let driver = Arc::new(RoomDriver::default());
+    for inbound in [first, follow, revisit, next] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    let requests = request_bodies::<Request>(server);
+    assert_eq!(requests.len(), 4);
+    let head = requests[0].instructions.get();
+    assert!(head.contains("Answer briefly."));
+    assert!(head.contains("Shared Slack history"));
+    for (index, request) in requests.iter().enumerate() {
+        assert_eq!(request.instructions.get(), head);
+        assert_eq!(request.tools.get(), requests[0].tools.get());
+        let input = request.input.get();
+        assert!(input.contains("This conversation is a Slack group DM."));
+        let (_, after_opening) = input.split_once("Opening question").unwrap();
+        for (turn, notice) in [(1, "This message carries no tag"), (2, "A thumbs-up asks")] {
+            assert_eq!(input.matches(notice).count(), usize::from(index == turn));
+            assert_eq!(after_opening.contains(notice), index == turn);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_and_its_repeating_check_share_the_prefix_but_only_the_check_can_decline() {
+    for (detail, asks) in [("plain", true), ("detailed", false), ("off", false)] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = host_action_responses(
+            directory.path(),
+            principal_listings(&["alice", "alice"]),
+            &[crate::wake::DELIVER_WAKE_CAPABILITY],
+        )
+        .await;
+        let script = ModelScript::new([decline_reply(), answer("Checking."), decline_reply()]);
+        let requests = Arc::new(Requests::default());
+        let model = Arc::new(RecordingModel {
+            script: ScriptedModel(Arc::clone(&script)),
+            requests: Arc::clone(&requests),
+        });
+        let mut runner = journaled_runner(broker, Arc::new(model), journal.path());
+        let mut route = journal_route();
+        route.indicators.insert(
+            ConversationKind::DirectMessage,
+            super::slack_card::liveness_with(ProgressSurface::Card),
+        );
+        let store = durable_store(directory.path());
+        store
+            .patch_settings(
+                &"alice".parse().unwrap(),
+                &route.agent,
+                serde_json::from_value(json!({"set":{"progressDetail":detail}})).unwrap(),
+            )
+            .unwrap();
+        Arc::get_mut(&mut runner).unwrap().durable = Some(store);
+        let mut dm =
+            super::main_box_stop::direct(("u9xyz", "d0123abc"), ROOT, ROOT, "Check the build.");
+        dm.liveness = Some(super::slack_removals::target(&dm.conversation.id));
+        let check = crate::wake::Anchor::from_inbound(&dm, &route)
+            .unwrap()
+            .inbound(
+                (dekopon_agent::wake::WakeId(1), SystemTime::now()),
+                "Check again.".into(),
+                (String::new(), crate::wake::Owed::Turn),
+                crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
+                crate::wake::WakeTurn::default(),
+            );
+        let chat =
+            super::slack_removals::ScriptedSlack::start(|_, _| super::slack_removals::Reply::Taken);
+        let driver = slack(&chat.base).driver();
+        run_session(Arc::clone(&runner), route.clone(), dm, Arc::clone(&driver)).await;
+        let posted = chat.of("chat.postMessage");
+        assert_eq!(
+            posted.last().unwrap()["text"],
+            "Checking.",
+            "{detail}: {posted:?}"
+        );
+        run_session(runner, route, check, driver).await;
+        assert_eq!(chat.of("chat.postMessage"), posted, "{detail}");
+
+        let recorded = requests.0.lock();
+        assert_eq!(recorded.len(), 3);
+        let (first, stable) = &recorded[0];
+        let (repeat, next) = &recorded[2];
+        let head = stable.unwrap();
+        assert!(head > 0);
+        assert_eq!(*next, Some(head));
+        assert_eq!(first[..head], repeat[..head]);
+        let tools = script.tools.lock();
+        assert_eq!(
+            serde_json::to_string(&tools[0]).unwrap(),
+            serde_json::to_string(&tools[2]).unwrap()
+        );
+        let bash = tools[0].iter().find(|tool| tool.name == "bash").unwrap();
+        assert_eq!(bash.parameters["properties"]["doing"].is_object(), asks);
+        assert!(
+            tools[0]
+                .iter()
+                .any(|tool| tool.name == DECLINE_REPLY_TOOL_NAME)
+        );
+        assert_eq!(
+            recorded[1].0.last().unwrap(),
+            "tool\nThis turn requires a reply. No tool calls from this step ran."
+        );
+        let history = repeat
+            .iter()
+            .position(|line| line == "assistant\nChecking.")
+            .unwrap();
+        assert!(
+            repeat[history + 1..]
+                .iter()
+                .any(|line| line.contains("This is a repeating check."))
+        );
     }
 }
 
@@ -2235,6 +2400,10 @@ struct WireRequest {
 }
 
 fn wire_requests(server: LoopbackServer) -> Vec<WireRequest> {
+    request_bodies(server)
+}
+
+fn request_bodies<T: serde::de::DeserializeOwned>(server: LoopbackServer) -> Vec<T> {
     let requests = server
         .recorded()
         .iter()
