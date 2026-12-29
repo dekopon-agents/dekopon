@@ -239,7 +239,7 @@ async fn session_spans_keep_the_generation_activated_for_each_turn() {
     sessions.join_next().await.unwrap().unwrap();
     config["routes"][0]["steering"] = json!("boundary");
     for route in config["routes"].as_array_mut().unwrap() {
-        route["indicators"] = json!({"mode": "off"});
+        route["indicators"] = json!({"reaction":{"working":"on"}});
     }
     write_config(root.path(), &config);
     reconcile_to_observe(&mut gateway, &mut broker).await;
@@ -251,7 +251,7 @@ async fn session_spans_keep_the_generation_activated_for_each_turn() {
     assert!(
         indicators
             .iter()
-            .all(|record| record.field("mode") == Some("Off"))
+            .all(|record| record.field("working") == Some("On"))
     );
     let new_digest = gateway.digest_for_test();
     assert_ne!(old_digest, new_digest);

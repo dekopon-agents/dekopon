@@ -13,10 +13,7 @@ use super::{
 
 #[test]
 fn a_bash_call_runs_its_command_and_names_the_arguments_it_ignored_on_the_span() {
-    use dekopon_test_support::CaptureLayer;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    let capture = CaptureLayer::workspace();
+    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
     let model = ScriptedModel::new([
         tool_call(
             "call-1",
@@ -27,39 +24,38 @@ fn a_bash_call_runs_its_command_and_names_the_arguments_it_ignored_on_the_span()
         answer("done"),
     ]);
     let runtime = RecordingRuntime::new(0);
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(capture.clone()), || {
-        run_prompt_session(
-            &model,
-            &runtime,
-            SessionInputs::new("go", limits(3, 4)),
-            &[],
-        )
-        .0
-    })
+    run_prompt_session(
+        &model,
+        &runtime,
+        SessionInputs::new("go", limits(3, 4)),
+        &[],
+    )
+    .0
     .expect("extra arguments do not end the session");
 
     assert_eq!(*runtime.scripts.lock(), ["echo hi", "echo again"]);
-    let scripts = capture
-        .spans()
-        .into_iter()
-        .filter(|(name, _)| *name == "prompt.script")
-        .map(|(_, fields)| fields)
-        .collect::<Vec<_>>();
-    assert_eq!(scripts.len(), 2, "{}", capture.spans_text());
-    assert!(
-        scripts[0].contains(r#"tool_call.ignored_arguments="cwd,timeout""#),
-        "{}",
-        scripts[0]
-    );
-    assert!(!scripts[1].contains("ignored_arguments"), "{}", scripts[1]);
-    let records = capture.records();
-    let script_records = records.iter().filter(|record| match record {
-        dekopon_test_support::Record::Span { name, .. } => *name == "prompt.script",
-        dekopon_test_support::Record::Event { .. } => false,
-    });
-    for (record, id) in script_records.zip(["call-1", "call-2"]) {
-        assert_eq!(record.field("gen_ai.tool.call.id"), Some(id));
-        assert_eq!(record.field(concat!("tool_call", ".index")), None);
+    assert_eq!(spans.statuses("tool.call").len(), 2);
+    for (id, bytes, ignored) in [("call-1", "7", Some("cwd,timeout")), ("call-2", "10", None)] {
+        let span = spans
+            .find(
+                "tool.call",
+                &[
+                    ("gen_ai.tool.name", "bash"),
+                    ("gen_ai.tool.call.id", id),
+                    ("script.bytes", bytes),
+                    ("script.max_capability_calls", "4"),
+                    ("tool_call.exit_code", "0"),
+                ],
+            )
+            .unwrap();
+        let field = |key: &str| {
+            span.attributes
+                .iter()
+                .find(|item| item.key.as_str() == key)
+                .map(|item| item.value.as_str())
+        };
+        assert_eq!(field("tool_call.ignored_arguments").as_deref(), ignored);
+        assert_eq!(field(concat!("tool_call", ".index")), None);
     }
 }
 
@@ -305,7 +301,8 @@ fn refusal_list() -> Vec<&'static str> {
 #[test]
 fn the_bash_description_stays_short() {
     let words = SCRIPT_TOOL_DESCRIPTION.split_whitespace().count();
-    assert!(words <= 334, "{words} words: cut before appending");
+    assert!(words <= 350, "{words} words: cut before appending");
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("`[failed, script continued: gh exit 3]` names provider commands that failed without the script testing them."));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("Quote literal glob parts (`*`, `?`, brackets)"));
@@ -746,7 +743,79 @@ fn formats_an_empty_script_outcome_without_a_leading_blank_line() {
         capability_calls: 0,
         steps: 1,
         whole: None,
+        failed_commands: Default::default(),
     };
 
     assert_eq!(format_script_outcome(&outcome), "[exit code: 127]");
+}
+
+#[test]
+fn revising_a_steps_helper_report_keeps_each_scripts_own_failures() {
+    use dekopon_process::{SubagentDetails, SubagentReport, SubagentSummary};
+
+    struct Batch {
+        calls: std::cell::Cell<u32>,
+        notes: dekopon_concurrency::Mutex<super::ScriptNotes>,
+    }
+    impl ScriptRuntime for Batch {
+        fn capability_calls_used(&self) -> u32 {
+            self.calls.get()
+        }
+
+        fn run_script(&self, script: &str, _: Option<&str>) -> ScriptOutcome {
+            let outcome = dekopon_shell::Interpreter::new(
+                Default::default(),
+                dekopon_test_support::shell_threads(),
+            )
+            .with_tool_output(Default::default())
+            .run(script, &OutcomeCapabilities);
+            self.calls.set(self.calls.get() + outcome.capability_calls);
+            if self.calls.get() == 1 {
+                self.notes.lock().runs.update(SubagentSummary {
+                    details: SubagentDetails {
+                        id: "helper".into(),
+                        model: "model".into(),
+                        task: "read".into(),
+                        remaining: None,
+                        unread: 0,
+                        unavailable: None,
+                    },
+                    run: 1,
+                    report: Some(SubagentReport::Completed("done".into())),
+                    one_shot: None,
+                });
+            }
+            outcome
+        }
+    }
+
+    let runtime = Batch {
+        calls: Default::default(),
+        notes: dekopon_concurrency::Mutex::new("test.notes", Default::default()),
+    };
+    let mut batch = script_call(
+        "first",
+        r#"probe door 2>/dev/null; awk 'BEGIN {for (i=0;i<2000;i++) printf "%030d\n",i}'"#,
+    );
+    batch
+        .tool_calls
+        .extend(script_call("second", "probe broken 2>/dev/null; true").tool_calls);
+    let model = ScriptedModel::new([batch, answer("done")]);
+    let inputs = SessionInputs::new("try", limits(3, 2)).with_script_notes(Some(&runtime.notes));
+    let (result, captured) = run_prompt_session(&model, &runtime, inputs, &[]);
+    result.unwrap();
+    let captured = captured.unwrap();
+    let exchanges = super::exchanges(&captured);
+    let messages = model.tool_messages();
+    let first = &exchanges[0].result;
+    let receipt = first.receipt.as_ref().unwrap();
+    let body = first.text.text();
+    assert!(body.ends_with("[helper done · cannot continue: your capability calls ran out]\n[failed, script continued: probe exit 126]"));
+    assert_eq!(body.matches("[failed, script continued:").count(), 1);
+    assert_eq!(messages[0], format!("{body}\n{receipt}\n[exit code: 0]"));
+    assert_eq!(
+        messages[1],
+        "[failed, script continued: probe exit 1]\n[exit code: 0]"
+    );
+    assert_eq!(exchanges[1].result.text.text(), messages[1]);
 }

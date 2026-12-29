@@ -23,7 +23,7 @@ use dekopon_core::strict_json;
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    progress::{ProgressDetail, ProgressShown, TemplateView, takes_template},
+    progress::{ProgressDetail, TemplateView, takes_template},
     routes::BoundRoute,
     settings::{
         Defaults, Overrides, Owner, Patch, PatchError, Reply, RoomProgress, TemplateChange,
@@ -36,7 +36,7 @@ use super::{Control, Refused, clock, refuse, text, verify};
 struct Target {
     conversation: String,
     reactions: Option<ReactionsView>,
-    progress: ProgressShown,
+    progress: crate::config::ProgressSurface,
     saved: Saved,
 }
 
@@ -109,8 +109,8 @@ fn target(state: &Control, scope: Scope) -> Result<Target, Response> {
     let progress = route
         .indicators
         .get(&scope.conversation.kind)
-        .map_or(ProgressShown::Nothing, |liveness| {
-            ProgressShown::of(&liveness.settings)
+        .map_or(crate::config::ProgressSurface::Off, |liveness| {
+            liveness.settings.progress
         });
     let unsaved = |saved| Target {
         conversation: conversation.clone(),

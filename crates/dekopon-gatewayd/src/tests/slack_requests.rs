@@ -66,10 +66,6 @@ fn posted() -> Vec<u8> {
     slack_answer(&json!({"ok": true, "channel": "d0123abc", "ts": POSTED}))
 }
 
-fn agent(endpoint: &str) -> crate::transport::slack::SlackTransport {
-    slack_with(endpoint, SlackExperience::Agent, LivenessConfig::default())
-}
-
 fn target() -> LivenessTarget {
     target_in("d0123abc")
 }
@@ -121,7 +117,7 @@ async fn a_turn_exports_its_status_and_reply_calls_and_a_connection_open_is_a_ro
         "/api/agents.sessions.setStatus" => json!({"ok": true}),
         _ => connect(path, body),
     });
-    let mut transport = agent(&http.base);
+    let mut transport = slack(&http.base);
     transport.connect().await.expect("Slack connects");
     let message = next_message(&mut transport).await;
     serve_turn(&transport.driver(), message).await;
@@ -138,6 +134,9 @@ async fn a_turn_exports_its_status_and_reply_calls_and_a_connection_open_is_a_ro
         "nothing was skipped"
     );
     let calls = requests(&exported);
+    for call in &calls {
+        assert_eq!(call.span_kind, opentelemetry::trace::SpanKind::Client);
+    }
     let of = |method: &str| {
         calls
             .iter()
@@ -175,7 +174,7 @@ fn a_429_exports_its_wait_and_starts_one_cooldown_that_the_next_turn_counts() {
     let (provider, exported, _guard) = exporting();
     let runtime = tracing::dispatcher::get_default(message_traces::dispatched_runtime);
     runtime.block_on(async {
-        let driver = agent(&paused_slack("agents.sessions.setStatus")).driver();
+        let driver = slack(&paused_slack("agents.sessions.setStatus")).driver();
         for channel in ["d0123abc", "d0456def"] {
             let mut inbound = message("question");
             inbound.conversation.id = channel.to_owned();
@@ -320,7 +319,7 @@ async fn no_exported_span_holds_the_reply_the_token_or_a_file_address() {
         }
     });
     base.set(endpoint.clone()).expect("bound once");
-    let transport = agent(&endpoint);
+    let transport = slack(&endpoint);
     let driver = transport.driver();
     async {
         driver
@@ -434,7 +433,7 @@ async fn each_failed_answer_ends_its_span_with_what_went_wrong() {
     ] {
         let (provider, exported, _guard) = exporting();
         let endpoint = serve_http(move |_, _, _| answer.clone());
-        agent(&endpoint)
+        slack(&endpoint)
             .driver()
             .reply(&thread(), OutboundReply::text("hello"))
             .await
@@ -454,7 +453,7 @@ async fn each_failed_answer_ends_its_span_with_what_went_wrong() {
 async fn a_file_over_its_limit_ends_its_span_as_too_large() {
     let (provider, exported, _guard) = exporting();
     let endpoint = serve_http(|_, _, _| response("200 OK", "", b"pixels"));
-    let refused = agent(&endpoint)
+    let refused = slack(&endpoint)
         .asset_fetcher()
         .expect("Slack fetches files")
         .fetch(
@@ -477,7 +476,7 @@ async fn a_file_over_its_limit_ends_its_span_as_too_large() {
 #[tokio::test]
 async fn a_call_that_never_connects_ends_its_span_without_a_status() {
     let (provider, exported, _guard) = exporting();
-    let driver = agent("http://127.0.0.1:1").driver();
+    let driver = slack("http://127.0.0.1:1").driver();
     let status = driver.status().expect("the agent experience has a status");
     status
         .set(&target(), Status::Working)
@@ -502,7 +501,7 @@ async fn a_call_that_never_connects_ends_its_span_without_a_status() {
 async fn a_429_that_names_no_wait_exports_none_and_the_cooldown_says_the_length_used() {
     let (provider, exported, _guard) = exporting();
     let endpoint = serve_http(|_, _, _| response("429 Too Many Requests", "", b""));
-    let driver = agent(&endpoint).driver();
+    let driver = slack(&endpoint).driver();
     let status = driver.status().expect("the agent experience has a status");
     status
         .set(&target(), Status::Working)
@@ -583,7 +582,7 @@ async fn a_stopped_call_is_cancelled_however_close_it_was_to_its_limit() {
         let (provider, exported, _guard) = exporting();
         let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a silent endpoint binds");
         let endpoint = format!("http://{}", silent.local_addr().expect("silent address"));
-        let driver = agent(&endpoint).driver();
+        let driver = slack(&endpoint).driver();
         let status = driver.status().expect("the agent experience has a status");
         let ended = tokio::time::timeout(
             Duration::from_millis(stopped_after),
@@ -626,7 +625,7 @@ fn a_steer_acknowledgement_held_back_by_a_cooldown_is_counted_on_its_own_message
             stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
         let model = BlockedModel::new("finished");
         let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
-        let mut route = route(model_config());
+        let mut route = super::waiting_line::reaction_route();
         route.steering = crate::config::Steering::Boundary;
         let inbound = |text| {
             let mut inbound = message(text);
@@ -675,7 +674,7 @@ fn a_steer_acknowledgement_held_back_by_a_cooldown_is_counted_on_its_own_message
 #[tokio::test]
 async fn a_message_edit_held_back_by_a_cooldown_still_tells_the_model_it_was_ratelimited() {
     let (provider, exported, _guard) = exporting();
-    let driver = agent(&paused_slack("chat.update")).driver();
+    let driver = slack(&paused_slack("chat.update")).driver();
     driver
         .reply(&thread(), OutboundReply::text("hello"))
         .await
@@ -687,7 +686,7 @@ async fn a_message_edit_held_back_by_a_cooldown_still_tells_the_model_it_was_rat
     driver
         .progress()
         .expect("Slack edits its progress")
-        .finalize(&progress, &OutboundReply::text("answered"))
+        .edit(&progress, &ProgressText::for_test("Checking"))
         .await
         .expect_err("Slack asks for a pause");
     let edited = driver
@@ -820,7 +819,7 @@ async fn a_body_that_never_finishes_decides_the_outcome_and_keeps_the_status() {
         "/api/agents.sessions.setStatus",
         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 9\r\n\r\n",
     );
-    let driver = agent(&slack_api.base).driver();
+    let driver = slack(&slack_api.base).driver();
     let status = driver.status().expect("the agent experience has a status");
     let target = target();
     let (ended, ()) = tokio::join!(

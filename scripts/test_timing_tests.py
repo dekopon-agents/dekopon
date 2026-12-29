@@ -57,13 +57,13 @@ class ReplayTests(unittest.TestCase):
             self.record(key, {"steady": .25})
         self.durations = {"changes": 7, "builder": 244, "shard-2": 157, "test": 20, "quality": 6}
 
-    def record(self, key, values):
+    def record(self, key, values, **targets):
         arm = timing.AUX.get(key) in (*timing.ARM, "arm")
         venue = dict(os="Linux", arch="aarch64" if arm else "x86_64", rustc="pinned", cpus=4, threads=None)
         ident = dict(revision="tested", run_attempt="1", run_id="14")
-        self.groups[key] = profile.measurement(ident, venue, {key: values}, profile.SELECTION)
+        self.groups[key] = profile.measurement(ident, venue, {key: values, **targets}, profile.SELECTION)
 
-    def history(self, values=None, **changes):
+    def history(self, values=None, shard_targets=None, **changes):
         folder = self.root / "main"
         folder.mkdir(exist_ok=True)
         run = dict(self.run_data, id=7, event="push", head_sha="parent", head_branch="main", conclusion="success")
@@ -78,6 +78,8 @@ class ReplayTests(unittest.TestCase):
                 cases = {target: values if key == "shard-2" and values is not None else {"steady": .25}}
                 if key == "shard-0":
                     cases.update({k: {"steady": .25} for k in ("integration-0", "integration-1")})
+                if key == "shard-2" and shard_targets:
+                    cases.update(shard_targets)
                 group = profile.measurement(ident, venue, cases, profile.SELECTION)
                 subject = key if key in ("arm", "examples") else "workspace"
                 dest = folder / ("timing-" + subject)
@@ -106,6 +108,31 @@ class ReplayTests(unittest.TestCase):
                      "+12.00s added shard-2::new", "-2.00s removed shard-2::deleted",
                      "+4.00s shared shard-2::steady", "1 over 10s"):
             self.assertIn(text, summary)
+
+    def test_split_target_rename_or_deletion_keeps_totals_without_guessing_a_job(self):
+        self.durations["shard-1"] = 200
+        for slow, replacement in (("z", {"renamed": 12}), ("a", {"renamed": 12}), ("z", {})):
+            with self.subTest(slow=slow, replacement=replacement):
+                self.history(shard_targets={"gateway_lib": {slow: 2, "middle": 1, "old": 12}})
+                self.record("shard-1", {"steady": .25}, gateway_lib={slow: 2})
+                self.record("shard-2", {"steady": .25}, gateway_lib={"middle": 1, **replacement})
+                summary = self.report()
+                added = "1 (+12.00s)" if replacement else "0 (+0.00s)"
+                for text in ("477s · changes → builder → shard-1 → test → quality",
+                             f"{16 + len(replacement)} active tests measured",
+                             f"Added {added}, removed 1 (-12.00s)", "11 shared tests (+0.00s)",
+                             "-12.00s removed gateway_lib::old",
+                             "Estimated wall change unavailable", "target is split across jobs"):
+                    self.assertIn(text, summary)
+                self.assertNotRegex(summary, r"Estimated wall change [+-]")
+                if replacement:
+                    self.assertIn("+12.00s added gateway_lib::renamed", summary)
+
+    def test_deletion_uses_the_targets_only_pr_job(self):
+        self.history(shard_targets={"library": {"steady": 1, "old": 12}})
+        self.record("shard-1", {"steady": .25}, library={"steady": 1})
+        self.durations["shard-1"] = 200
+        self.assertIn("Estimated wall change -3.00s", self.report())
 
     def test_cold_build_and_dispatch_spike_do_not_charge_a_slow_unchanged_test(self):
         self.record("shard-2", {"steady": 35})

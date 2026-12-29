@@ -156,6 +156,9 @@ async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> 
         );
     }
     if let Some(channel) = url.path().strip_prefix("/api/v10/channels/") {
+        if channel.ends_with("/typing") {
+            return json_response(200, Value::Null);
+        }
         if let Some(channel) = channel.strip_suffix("/messages") {
             if method == reqwest::Method::GET {
                 while discord.chats.lock().held_history.as_deref() == Some(channel) {
@@ -306,8 +309,7 @@ impl World {
         let mut config = document(directory.path());
         config["broker"]["serverUid"] = json!(crate::current_uid());
         config["transports"] = json!([{"name":TRANSPORT, "kind":"discordGateway",
-            "botTokenEnv":"CARGO_PKG_VERSION", "endpoint":base, "messageContent": true,
-            "indicators":{"mode":"off"}}]);
+            "botTokenEnv":"CARGO_PKG_VERSION", "endpoint":base, "messageContent": true}]);
         config["models"][0]["endpoint"] = json!(format!("{base}/v1"));
         config["models"][0]["stream"] = json!(false);
         config["routes"][0] = json!({"transport":TRANSPORT, "conversation":{"kind":"any"},

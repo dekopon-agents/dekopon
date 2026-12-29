@@ -14,8 +14,7 @@ fn start_native_follow(
         kind,
         Arc::new(ResolvedLiveness {
             settings: LivenessSettings {
-                mode: LivenessMode::Native,
-                progress: ProgressSurface::Message,
+                progress: ProgressSurface::Off,
                 ..LivenessSettings::default()
             },
             ..ResolvedLiveness::default()
@@ -55,11 +54,7 @@ fn start_native_follow(
     );
     Arc::get_mut(&mut runner).unwrap().follow = Some(table);
 
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     tokio::spawn(run_session(runner, route, inbound, transport.driver()))
 }
 
@@ -206,11 +201,7 @@ async fn slack_agent_keeps_native_stop_through_retry_and_every_answer_part() {
             json!({"ok":true, "channel":"C1", "ts":"1700000000.000002"})
         });
         let root = "1700000000.000001";
-        let transport = slack_with(
-            &http.base,
-            SlackExperience::Agent,
-            LivenessConfig::default(),
-        );
+        let transport = slack(&http.base);
         let (mut policy, sink) = ProgressPolicy::start(ProgressInputs {
             turn: std::sync::Arc::default(),
             driver: transport.driver(),
@@ -228,17 +219,10 @@ async fn slack_agent_keeps_native_stop_through_retry_and_every_answer_part() {
             },
             transport: "slack".into(),
             detail: ProgressDetail::Plain,
-            settings: LivenessSettings {
-                mode: LivenessMode::Native,
-                status_text: true,
-                ..LivenessSettings::default()
-            },
-            keep_alive: KeepAlive::default(),
-            liveness: Arc::new(ResolvedLiveness::default()),
+            settings: LivenessSettings::default(),
             cancellation: crate::session::SessionCancellation::new(),
             max_duration: None,
             visibility: Visibility::Normal,
-            answer: crate::progress::AnswerPlace::Progress,
             sign: None,
         });
         if retry {
@@ -305,26 +289,15 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             _ => json!({"ok": false, "error": "unknown_method"}),
         });
         let settings = LivenessConfig {
-            mode: Some(LivenessMode::Native),
             reaction: Some(crate::config::ReactionConfig {
                 working: Some(WorkingReaction::Auto),
                 ..Default::default()
             }),
             ..LivenessConfig::default()
         };
-        let mut transport = slack_with(&http.base, SlackExperience::Agent, settings.clone());
+        let mut transport = slack(&http.base);
         transport.connect().await.expect("Slack connects");
         let message = next_message(&mut transport).await;
-        let keep_alive = KeepAlive {
-            at: vec![Duration::from_millis(20)],
-            every: Duration::from_millis(20),
-            max: 2,
-        };
-        let liveness = Arc::new(ResolvedLiveness {
-            settings: settings.settings(),
-            keep_alive: keep_alive.clone(),
-            ..ResolvedLiveness::default()
-        });
         let (mut policy, sink) = ProgressPolicy::start(ProgressInputs {
             turn: std::sync::Arc::default(),
             driver: transport.driver(),
@@ -333,12 +306,9 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             transport: "slack".to_owned(),
             detail: ProgressDetail::Plain,
             settings: settings.settings(),
-            keep_alive,
-            liveness,
             cancellation: crate::session::SessionCancellation::new(),
             max_duration: None,
             visibility: crate::progress::Visibility::Normal,
-            answer: crate::progress::AnswerPlace::Progress,
             sign: None,
         });
         sink.emit(ProgressEvent::Started {
@@ -457,13 +427,13 @@ async fn slack_cleanup_removes_only_a_reaction_this_generation_confirmed_adding(
             )
         });
         let mut transport = slack(&http.base);
-        transport.connect().await.expect("classic Slack connects");
+        transport.connect().await.expect("Slack connects");
         let target = next_message(&mut transport)
             .await
             .liveness
             .expect("reaction target");
         let driver = transport.driver();
-        let reaction = driver.reaction().expect("the classic fallback reacts");
+        let reaction = driver.reaction().expect("the fallback reacts");
         let set = reaction.set(&target, true).await;
         assert_eq!(set.is_ok(), added, "{case}: {set:?}");
         reaction
@@ -506,11 +476,7 @@ async fn slack_agent_stop_events_are_acknowledged_and_decoded_as_control_not_pro
         ),
     ]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-    let mut transport = slack_with(
-        &http.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
+    let mut transport = slack(&http.base);
     transport.connect().await.expect("Slack Agent connects");
 
     for (case, thread) in [

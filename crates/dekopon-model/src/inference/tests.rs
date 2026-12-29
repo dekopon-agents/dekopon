@@ -216,9 +216,9 @@ async fn a_520_repeats_the_same_request_and_delivers_one_answer() {
     assert_eq!(body["prompt_cache_key"], "conversation");
     let trace = call.trace.text();
     for field in [
-        "http.status=520",
+        "http.response.status_code=520",
         "provider.request_id=\"first\"",
-        "http.status=200",
+        "http.response.status_code=200",
         "provider.request_id=\"second\"",
     ] {
         assert!(trace.contains(field), "{trace}");
@@ -336,7 +336,10 @@ async fn a_content_filter_error_keeps_its_trace_and_overrides_retryable_statuses
             .unwrap_err();
         assert_eq!(error.kind(), crate::error::InferenceErrorKind::Declined);
         assert_eq!(server.connections(), 1);
-        assert_eq!(call.trace.field("http.status"), Some(status.to_string()));
+        assert_eq!(
+            call.trace.field("http.response.status_code"),
+            Some(status.to_string())
+        );
         assert_eq!(
             call.trace.field("provider.code").as_deref(),
             Some("\"content_filter\"")

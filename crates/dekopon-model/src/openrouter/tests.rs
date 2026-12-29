@@ -1445,22 +1445,44 @@ async fn openrouter_trace_records_requested_controls_and_native_usage_without_pr
         };
         let client = client(&server, settings).with_name("router-trace");
         let capture = crate::trace_capture::TraceCapture::default();
-        let turn = generate_with_effort(
-            &client,
-            &[ModelMessage::system("rules")],
-            Some(dekopon_core::Effort::High),
-        )
-        .with_subscriber(capture.subscriber())
-        .await
-        .unwrap();
+        let (turn, span) = capture
+            .export(generate_with_effort(
+                &client,
+                &[ModelMessage::system("rules")],
+                Some(dekopon_core::Effort::High),
+            ))
+            .await;
+        let turn = turn.unwrap();
+        let tokens: &[(&str, i64)] = if body == TOOL {
+            &[
+                ("gen_ai.usage.input_tokens", 100),
+                ("gen_ai.usage.output_tokens", 12),
+                ("usage.total_tokens", 112),
+                ("gen_ai.usage.cache_read.input_tokens", 75),
+                ("gen_ai.usage.cache_write.input_tokens", 10),
+                ("gen_ai.usage.reasoning.output_tokens", 5),
+            ]
+        } else {
+            &[]
+        };
+        crate::trace_capture::assert_answer(
+            &span,
+            "openrouter",
+            "openrouter",
+            ("router-trace", "vendor/model"),
+            tokens,
+        );
         capture.assert_exchange("openrouter", "chat-completions");
+        for expected in [
+            opentelemetry::KeyValue::new("gen_ai.request.max_tokens", 7_i64),
+            opentelemetry::KeyValue::new("gen_ai.request.temperature", 0.5),
+            opentelemetry::KeyValue::new("gen_ai.request.top_p", 0.8),
+            opentelemetry::KeyValue::new("gen_ai.request.reasoning.level", "high"),
+        ] {
+            assert!(span.attributes.contains(&expected), "{expected:?}");
+        }
         for (field, value) in [
-            ("model.name", "\"router-trace\""),
             ("model.stream", "true"),
-            ("generation.max_output_tokens", "7"),
-            ("generation.temperature", "0.5"),
-            ("generation.top_p", "0.8"),
-            ("model.effort", "\"high\""),
             ("routing.only", "\"alpha\""),
             ("routing.allow_fallbacks", "false"),
             ("routing.require_parameters", "true"),
@@ -1480,22 +1502,9 @@ async fn openrouter_trace_records_requested_controls_and_native_usage_without_pr
                 Some("\"alpha\"")
             );
             assert_eq!(
-                capture.field("model.returned").as_deref(),
+                capture.field("gen_ai.response.model").as_deref(),
                 Some("\"vendor/model\"")
             );
-            for (field, value) in [
-                ("input_tokens", 100),
-                ("output_tokens", 12),
-                ("total_tokens", 112),
-                ("cached_input_tokens", 75),
-                ("cache_write_tokens", 10),
-                ("reasoning_output_tokens", 5),
-            ] {
-                assert_eq!(
-                    capture.field(&format!("usage.{field}")),
-                    Some(value.to_string())
-                );
-            }
             assert_eq!(
                 capture.field("gen_ai.response.id").as_deref(),
                 Some("\"gen-1761100000-first\""),

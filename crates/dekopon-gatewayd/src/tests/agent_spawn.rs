@@ -1542,11 +1542,36 @@ fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
             some(["accepted", "accepted", "unavailable"])
         );
         assert_eq!(said("agent.message.receivers"), some(["1", "1", "0"]));
-        for (send, reads) in sends.iter().zip([1, 1, 0]) {
+        let helpers = messages.named("gateway.subagent");
+        assert_eq!(helpers.len(), 2);
+        for helper in helpers {
+            assert_eq!(
+                attribute(helper, "prompt.max_steps"),
+                Some(config::DEFAULT_MAX_STEPS.to_string())
+            );
+            assert_eq!(
+                attribute(helper, "prompt.max_capability_calls"),
+                Some(config::DEFAULT_MAX_CAPABILITY_CALLS.to_string())
+            );
+            assert!(
+                messages
+                    .named("prompt.model_turn")
+                    .iter()
+                    .any(|turn| turn.parent_span_id == helper.span_context.span_id())
+            );
+        }
+        assert!(messages.named("prompt.session").is_empty());
+        for (send, reader) in
+            sends
+                .iter()
+                .zip([Some("gateway.session"), Some("gateway.subagent"), None])
+        {
             assert_eq!(messages.parent(send), Some("http.request"), "{parent:?}");
             assert_eq!(
                 messages.reads(send),
-                vec![("read".to_owned(), Some("prompt.session")); reads],
+                reader
+                    .map(|span| ("read".to_owned(), Some(span)))
+                    .as_slice(),
                 "{parent:?}"
             );
         }
@@ -4174,12 +4199,14 @@ async fn a_job_delivers_the_answer_and_other_output_when_the_history_is_too_larg
             assert!(output.contains("history exceeds 4 MiB"), "{output}");
         }
         let refusal = writer.last(if via_notice { 4 } else { 3 });
-        assert!(refusal.contains("history exceeds 4 MiB"), "{refusal}");
-        assert!(
-            refusal.ends_with(&format!(
-                "subagent {id} already stopped. If its history is available, try `dekopon agent message {id} \"...\"`. If it cannot continue, check its work before starting again.\n[exit code: 1]"
-            )),
-            "{refusal}"
+        assert_eq!(
+            refusal,
+            format!(
+                "the subagent's history exceeds 4 MiB. Check its work before starting again\n\
+                 subagent {id} already stopped. If its history is available, try `dekopon agent message {id} \"...\"`. If it cannot continue, check its work before starting again.\n\
+                 [failed, script continued: dekopon exit 1]\n\
+                 [exit code: 1]"
+            )
         );
         assert_eq!(reviewer.asked(), 2);
         room.serving

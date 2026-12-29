@@ -68,9 +68,8 @@ def configure(root, slack_endpoint, port):
         "broker": {"socketPath": socket_path, "serverUid": os.getuid()},
         "transports": [{
             "name": "slack", "kind": "slackSocketMode", "endpoint": slack_endpoint,
-            "experience": "agent", "appTokenEnv": "FIXTURE_SLACK_APP_TOKEN",
+            "appTokenEnv": "FIXTURE_SLACK_APP_TOKEN",
             "botTokenEnv": "FIXTURE_SLACK_BOT_TOKEN",
-            "indicators": {"mode": "native", "progress": "auto"},
         }],
         "models": [{
             "name": "stub", "kind": "openaiCompatible", "model": "stub",

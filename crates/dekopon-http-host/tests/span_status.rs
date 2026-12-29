@@ -64,6 +64,10 @@ async fn a_server_error_or_a_dropped_connection_marks_the_request_and_a_404_does
             Status::Unset
         };
         assert_eq!(exported.statuses("http.request"), [expected], "{result:?}");
+        let span = exported
+            .find("http.request", &[])
+            .expect("HTTP request span");
+        assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Client);
     }
 }
 

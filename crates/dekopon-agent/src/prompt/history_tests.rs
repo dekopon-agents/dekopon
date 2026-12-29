@@ -211,6 +211,7 @@ fn a_failed_script_is_captured_as_evidence_not_replayed_as_a_tool_call() {
                 capability_calls: 0,
                 steps: 1,
                 whole: None,
+                failed_commands: Default::default(),
             }
         }
     }

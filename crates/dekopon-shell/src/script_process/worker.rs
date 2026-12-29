@@ -55,18 +55,17 @@ impl Control {
         })
     }
 
-    fn end(&self, exit: ExitCode) {
+    fn end(&self, end: ScriptEnd) {
         self.ended.store(true, Ordering::Release);
         let closing = self.closing.lock().take().unwrap_or_default();
-        let exit = exit.get();
-        let ended = Message::Ended { closing, exit };
+        let ended = Message::Ended { closing, end };
         let sent = self.runtime.block_on(self.send(&ended, &[]));
-        if let (Err(TooLarge { .. }), Message::Ended { closing, .. }) = (sent, ended) {
+        if let (Err(TooLarge { .. }), Message::Ended { closing, end }) = (sent, ended) {
             for printed in closing {
                 self.tell(&Message::Print(printed));
             }
             let closing = Vec::new();
-            self.tell(&Message::Ended { closing, exit });
+            self.tell(&Message::Ended { closing, end });
         }
     }
 
@@ -546,7 +545,7 @@ async fn refuse(control: Arc<Control>, cause: FatalError) {
     let message = format!("{}\n", interp::fatal_message(&cause)).into_bytes();
     let ended = Message::Ended {
         closing: vec![Printed::Bytes(crate::limits::OutputStream::Stderr, message)],
-        exit: fatal_exit_code(&cause).get(),
+        end: fatal_exit_code(&cause).into(),
     };
     let mut stream = control.stream.lock().await;
     sent(
@@ -672,7 +671,7 @@ impl Script {
         let relay = Arc::clone(&control);
         let relayed = tracing_subscriber::registry()
             .with(RelayLayer(move |event| relay.tell(&Message::Trace(event))));
-        let exit = tracing::subscriber::with_default(relayed, || match ready {
+        let end = tracing::subscriber::with_default(relayed, || match ready {
             Ready::Script { text, prev, stdin } => {
                 let stdin =
                     stdin.map(|socket| PipeReader::from_timed_socket(socket, None, stage_read));
@@ -687,11 +686,11 @@ impl Script {
                     ..
                 } = copy.run(progress, &gateway, &budget);
                 control.hand_back(assets, files.as_ref());
-                exit_code
+                exit_code.into()
             }
         });
         control.tell(&Message::ReturnSteps(tree.take_unused_steps()));
-        control.end(exit);
+        control.end(end);
     }
 }
 

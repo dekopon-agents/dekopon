@@ -249,6 +249,27 @@ fn any_limit_reached_mid_job_makes_one_more_call_that_answers_with_the_findings(
 }
 
 #[test]
+fn an_interrupted_failed_or_over_budget_request_still_exports_its_turn() {
+    for (response, reason) in [
+        (Err(InferenceError::Cancelled), "cancelled"),
+        (failed(), "protocol"),
+        (refused(), "over-budget"),
+    ] {
+        let model = Model::new([response]);
+        let (result, spans) = super::tool_traces::traced(1, || {
+            run(
+                &model,
+                &RecordingRuntime::new(0),
+                SessionInputs::new("go", limits(2, 4)),
+            )
+            .0
+        });
+        assert_eq!(result.unwrap_err().telemetry_kind(), reason);
+        assert!(spans.statuses("tool.call").is_empty());
+    }
+}
+
+#[test]
 fn a_refused_first_call_is_not_followed_by_another() {
     let model = Model::new([refused()]);
     let (result, _) = run(

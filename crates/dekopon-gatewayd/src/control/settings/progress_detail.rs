@@ -3,7 +3,7 @@ use dekopon_broker_protocol::gateway_control::ConfirmedKey;
 use serde_json::{Value, json};
 
 use crate::{
-    config::{LivenessMode, LivenessSettings, ProgressSurface, ResolvedLiveness},
+    config::{LivenessSettings, ProgressSurface, ResolvedLiveness},
     control::{
         router,
         tests::{AUDIENCE, routes, scope, signing_fixture, stores},
@@ -91,7 +91,6 @@ impl Gateway {
         for liveness in route.indicators.values_mut() {
             *liveness = Arc::new(ResolvedLiveness {
                 settings: LivenessSettings {
-                    mode: LivenessMode::Native,
                     progress: ProgressSurface::Card,
                     ..Default::default()
                 },

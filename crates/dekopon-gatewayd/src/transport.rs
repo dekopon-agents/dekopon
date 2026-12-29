@@ -980,27 +980,6 @@ pub(crate) struct StreamLimits {
     pub max_chars: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum AckToken {
-    Discord {
-        interaction_id: String,
-        interaction_token: String,
-    },
-    Telegram {
-        callback_query_id: String,
-    },
-    Slack {
-        envelope_id: String,
-    },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CancelPress {
-    pub target: LivenessTarget,
-    pub subject: String,
-    pub ack: AckToken,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
@@ -1234,13 +1213,6 @@ pub(crate) trait StatusText: Send + Sync {
     async fn clear(&self, target: &LivenessTarget) -> Result<(), TransportError>;
 }
 
-#[derive(Debug)]
-pub(crate) enum LinkPreviews {
-    Default,
-    Disabled,
-    Enabled,
-}
-
 #[async_trait]
 pub(crate) trait ProgressMessage: Send + Sync {
     fn limits(&self) -> ProgressLimits;
@@ -1248,28 +1220,17 @@ pub(crate) trait ProgressMessage: Send + Sync {
         &self,
         target: &LivenessTarget,
         text: &ProgressText,
-        cancel: bool,
     ) -> Result<MessageRef, TransportError>;
-    async fn edit(
-        &self,
-        message: &MessageRef,
-        text: &ProgressText,
-        cancel: bool,
-    ) -> Result<(), TransportError>;
+    async fn edit(&self, message: &MessageRef, text: &ProgressText) -> Result<(), TransportError>;
     // The last edit of a message that stays.
     async fn settle(
         &self,
         message: &MessageRef,
         text: &ProgressText,
     ) -> Result<(), TransportError> {
-        self.edit(message, text, false).await
+        self.edit(message, text).await
     }
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError>;
-    async fn finalize(
-        &self,
-        message: &MessageRef,
-        reply: &OutboundReply,
-    ) -> Result<(), TransportError>;
 }
 
 #[async_trait]
@@ -1286,7 +1247,6 @@ pub(crate) trait TextStream: Send + Sync {
         target: &LivenessTarget,
         message: Option<&MessageRef>,
         text: &StreamedText,
-        cancel: bool,
     ) -> Result<MessageRef, TransportError>;
     async fn finalize(
         &self,
@@ -1310,11 +1270,6 @@ pub(crate) trait InboundReaction: Send + Sync {
 #[async_trait]
 pub(crate) trait SteerAck: Send + Sync {
     async fn seen(&self, target: &LivenessTarget) -> Result<(), TransportError>;
-}
-
-#[async_trait]
-pub(crate) trait CancelButton: Send + Sync {
-    async fn ack(&self, press: &CancelPress) -> Result<(), TransportError>;
 }
 
 #[derive(Debug, Serialize)]
@@ -1431,10 +1386,6 @@ pub(crate) trait ChatDriver: Send + Sync {
     }
 
     fn steer_ack(&self) -> Option<&dyn SteerAck> {
-        None
-    }
-
-    fn cancel_button(&self) -> Option<&dyn CancelButton> {
         None
     }
 

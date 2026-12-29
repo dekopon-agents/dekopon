@@ -107,26 +107,36 @@ async fn text_reaches_the_observer_before_bedrock_finishes() {
             .stalled_after(prefix.len());
     let server = MockServer::start(vec![response]);
     let mut deltas = Vec::new();
-    let turn = client(&server)
-        .generate(
-            GenerateRequest {
-                messages: &[ModelMessage::user("hello")],
-                tools: &[],
-                options: &CompletionOptions::default(),
-            },
-            &mut |event| {
-                if let TurnEvent::TextDelta(delta) = event {
-                    if deltas.is_empty() {
-                        release.send(()).unwrap();
-                    }
-                    deltas.push(delta.as_str().to_owned());
+    let (turn, span) = crate::trace_capture::exported_model_span(client(&server).generate(
+        GenerateRequest {
+            messages: &[ModelMessage::user("hello")],
+            tools: &[],
+            options: &CompletionOptions::default(),
+        },
+        &mut |event| {
+            if let TurnEvent::TextDelta(delta) = event {
+                if deltas.is_empty() {
+                    release.send(()).unwrap();
                 }
-                ControlFlow::Continue(())
-            },
-            &control(),
-        )
-        .await
-        .unwrap();
+                deltas.push(delta.as_str().to_owned());
+            }
+            ControlFlow::Continue(())
+        },
+        &control(),
+    ))
+    .await;
+    let turn = turn.unwrap();
+    crate::trace_capture::assert_answer(
+        &span,
+        "bedrock",
+        "aws.bedrock",
+        ("chat", "demo:1"),
+        &[
+            ("gen_ai.usage.input_tokens", 41),
+            ("gen_ai.usage.output_tokens", 7),
+            ("usage.total_tokens", 48),
+        ],
+    );
     assert_eq!(deltas, ["first", " second"]);
     assert_eq!(turn.content.as_deref(), Some("first second"));
     let usage = turn.usage.unwrap();

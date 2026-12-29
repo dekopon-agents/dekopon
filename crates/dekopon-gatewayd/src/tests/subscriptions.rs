@@ -1407,11 +1407,7 @@ async fn a_subscription_wake_decline_makes_no_slack_http_calls() {
     let models = ModelScript::new([decline_reply()]);
     let running = runner(broker, Arc::clone(&models), 4);
     let http = spawn_http_mock(slack_handler(Vec::new()));
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     let message = subscription_wake();
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
@@ -1459,11 +1455,7 @@ async fn a_revoked_space_subscription_wake_makes_no_slack_http_calls() {
     let models = ModelScript::new([]);
     let running = runner(broker, Arc::clone(&models), 4);
     let http = spawn_http_mock(slack_handler(Vec::new()));
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     let mut bound = route(model_config());
     bound.transport = "scientist-slack".into();
     run_session(running, bound, subscription_wake(), transport.driver()).await;
@@ -1535,11 +1527,7 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
         let models = ModelScript::new([]);
         let running = runner(broker, Arc::clone(&models), 4);
         let http = spawn_http_mock(slack_handler(Vec::new()));
-        let transport = slack_with(
-            &http.base,
-            SlackExperience::Classic,
-            LivenessConfig::default(),
-        );
+        let transport = slack(&http.base);
         let mut bound = route(model_config());
         bound.transport = "scientist-slack".into();
         run_settled(running, bound, subscription_wake(), transport.driver()).await;
@@ -1559,11 +1547,7 @@ async fn busy_subscription_wakes_remain_audited_without_slack_http_calls() {
     let models = ModelScript::new([]);
     let running = runner(broker, Arc::clone(&models), 1);
     let http = spawn_http_mock(slack_handler(Vec::new()));
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     let mut bound = route(model_config());
     bound.transport = "scientist-slack".into();
     let _held = running

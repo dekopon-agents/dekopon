@@ -115,6 +115,7 @@ pub(super) async fn send(
     let mut request = Request {
         span: tracing::info_span!(
             "slack.request",
+            otel.kind = "client",
             slack.method = method,
             http.response.status_code = tracing::field::Empty,
             slack.error = tracing::field::Empty,

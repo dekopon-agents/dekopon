@@ -7,7 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use dekopon_agent::{CancelVia, CommandWord, ToolOutcome};
+use dekopon_agent::{CommandWord, ToolOutcome};
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted, Subject};
 use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
@@ -21,20 +21,18 @@ use super::{SeenIds, catchup, marks};
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
     config::DISCORD_ENDPOINT,
-    progress::{ProgressDetail, ProgressText},
+    progress::ProgressDetail,
     transport::{
-        AckToken, Arrival, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
-        ChatTransport, InboundMessage, InboundReaction, InputRefusal, LinkPreviews, LivenessTarget,
-        MessageId, MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry,
-        ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit,
-        TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
-        bound_inbound, credential_client, floor_boundary, jitter_below,
+        Arrival, AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction,
+        InputRefusal, LivenessTarget, MessageId, MessageRef, OutboundReply, RateLimitRetry,
+        ReplyTarget, SteerAck, StreamLimits, StreamedText, TextStream, TextUnit, TransportError,
+        TransportEvent, TransportIdentity, TypingLease, asset_buffer, bound_inbound,
+        credential_client, floor_boundary, jitter_below,
         limits::discord::{
             ATTACHMENTS_PER_REPLY, MAX_ATTACHMENTS, MAX_DESCRIPTION, MAX_MESSAGE_CHARS,
         },
         receipt::{Part, Receipt, Sending},
         receive_span, record_conversation, reserve_for_chunk, retry_after_from_body, split_answer,
-        split_message,
     },
 };
 
@@ -60,8 +58,6 @@ const ANSWER_COLOR: u32 = 0xf28c28;
 const LIVE_LINES: usize = 5;
 const LIVE_CHARS: usize = 320;
 const LIVENESS_REACTION: &str = "🍊";
-const CANCEL_CUSTOM_ID_PREFIX: &str = "stop:";
-const MAX_INTERACTION_TOKEN_BYTES: usize = 256;
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
 const MAX_REST_COOLDOWN_WAITS: u8 = 2;
 
@@ -719,29 +715,6 @@ impl DiscordTransport {
                             None => PumpResult::Idle,
                         })
                     }
-                    // The cancel-button acknowledgment must happen before the event reaches the
-                    // routing loop, since that handoff blocks on a bounded queue and Discord fails
-                    // the interaction after three seconds.
-                    "INTERACTION_CREATE" => {
-                        let received = receive_span(ChatTransportKind::Discord);
-                        let press =
-                            received.in_scope(|| self.cancel_press(&frame["d"], &received))?;
-                        let Some((press, request)) = press else {
-                            return Ok(PumpResult::Idle);
-                        };
-                        let driver = Arc::clone(&self.driver);
-                        if let Err(error) = driver.ack(&press).instrument(received).await {
-                            tracing::debug!(
-                                event = "gateway_cancel_ack_failed",
-                                transport = %self.name,
-                                category = error.category(),
-                                "gateway.cancel.ack.failed"
-                            );
-                        }
-                        Ok(PumpResult::Event(Pending::Event(
-                            TransportEvent::CancelRequested(request),
-                        )))
-                    }
                     _ => Ok(PumpResult::Idle),
                 }
             }
@@ -1334,83 +1307,6 @@ impl DiscordTransport {
         Some(role)
     }
 
-    fn cancel_press(
-        &self,
-        interaction: &Value,
-        received: &Span,
-    ) -> Result<Option<(CancelPress, CancelRequest)>, TransportError> {
-        // Interaction type 3 is a message component and component type 2 is a button; anything else
-        // is an application command or modal this gateway never registered.
-        if interaction["type"].as_u64() != Some(3)
-            || interaction["data"]["component_type"].as_u64() != Some(2)
-        {
-            received.record("drop.reason", "not-a-component-press");
-            return Ok(None);
-        }
-        let custom_id = interaction["data"]["custom_id"]
-            .as_str()
-            .unwrap_or_default();
-        let Some(conversation_id) = custom_id
-            .strip_prefix(CANCEL_CUSTOM_ID_PREFIX)
-            .filter(|conversation| is_conversation_key(conversation))
-        else {
-            received.record("drop.reason", "not-a-cancel-button");
-            return Ok(None);
-        };
-        let presser = if interaction["member"].is_null() {
-            &interaction["user"]
-        } else {
-            &interaction["member"]["user"]
-        };
-        let (Some(user_id), Some(interaction_id), Some(token), Some(message_id)) = (
-            presser["id"].as_str(),
-            interaction["id"].as_str(),
-            interaction["token"].as_str(),
-            interaction["message"]["id"].as_str(),
-        ) else {
-            received.record("drop.reason", "malformed-envelope");
-            return Ok(None);
-        };
-        if !is_snowflake(user_id)
-            || !is_snowflake(interaction_id)
-            || !is_snowflake(message_id)
-            || !is_interaction_token(token)
-        {
-            received.record("drop.reason", "malformed-envelope");
-            return Ok(None);
-        }
-        let channel_id = key_channel(conversation_id);
-        if interaction["channel_id"].as_str() != Some(channel_id) {
-            received.record("drop.reason", "conversation-mismatch");
-            return Ok(None);
-        }
-        if self.identity.user_id.as_deref() == Some(user_id) {
-            received.record("drop.reason", "self-authored");
-            return Ok(None);
-        }
-        received.record("message.id", message_id);
-        let subject = Subject::discord_user(user_id).map_err(TransportError::Subject)?;
-        let press = CancelPress {
-            target: LivenessTarget::Discord {
-                channel_id: channel_id.to_owned(),
-                message_id: message_id.to_owned(),
-                conversation_id: conversation_id.to_owned(),
-            },
-            subject: subject.canonical(),
-            ack: AckToken::Discord {
-                interaction_id: interaction_id.to_owned(),
-                interaction_token: token.to_owned(),
-            },
-        };
-        let request = CancelRequest {
-            transport: self.name.clone(),
-            place: StopPlace::Key(conversation_id.to_owned()),
-            subject: subject.canonical(),
-            via: CancelVia::Button,
-        };
-        Ok(Some((press, request)))
-    }
-
     fn clear_session(&mut self) {
         self.sequence = None;
         self.session_id = None;
@@ -1808,10 +1704,6 @@ impl ChatDriver for DiscordDriver {
         Some(self)
     }
 
-    fn progress(&self) -> Option<&dyn ProgressMessage> {
-        Some(self)
-    }
-
     fn stream(&self) -> Option<&dyn TextStream> {
         Some(self)
     }
@@ -1821,10 +1713,6 @@ impl ChatDriver for DiscordDriver {
     }
 
     fn steer_ack(&self) -> Option<&dyn SteerAck> {
-        Some(self)
-    }
-
-    fn cancel_button(&self) -> Option<&dyn CancelButton> {
         Some(self)
     }
 }
@@ -1881,62 +1769,6 @@ impl SteerAck for DiscordDriver {
 }
 
 #[async_trait]
-impl ProgressMessage for DiscordDriver {
-    fn limits(&self) -> ProgressLimits {
-        ProgressLimits {
-            max_chars: MAX_MESSAGE_CHARS,
-            min_edit_interval: MIN_EDIT_INTERVAL,
-        }
-    }
-
-    async fn post(
-        &self,
-        target: &LivenessTarget,
-        text: &ProgressText,
-        cancel: bool,
-    ) -> Result<MessageRef, TransportError> {
-        let content = one_message(text.as_str()).ok_or(TransportError::Response)?;
-        self.post_liveness_message(target, text_body(&content), cancel, LinkPreviews::Disabled)
-            .await
-    }
-
-    async fn edit(
-        &self,
-        message: &MessageRef,
-        text: &ProgressText,
-        cancel: bool,
-    ) -> Result<(), TransportError> {
-        let content = one_message(text.as_str()).ok_or(TransportError::Response)?;
-        self.edit_liveness_message(message, text_body(&content), cancel, LinkPreviews::Disabled)
-            .await
-    }
-
-    async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
-        let (channel_id, _, _) = discord_coordinates(&message.target)?;
-        if !is_snowflake(&message.id) {
-            return Err(TransportError::Misaddressed);
-        }
-        self.liveness_empty(
-            &Route::new(Call::Delete, channel_id),
-            self.http.delete(format!(
-                "{}/api/v{API_VERSION}/channels/{channel_id}/messages/{}",
-                self.endpoint, message.id
-            )),
-        )
-        .await
-    }
-
-    async fn finalize(
-        &self,
-        message: &MessageRef,
-        reply: &OutboundReply,
-    ) -> Result<(), TransportError> {
-        self.finalize_in_place(message, reply, LinkPreviews::Enabled)
-            .await
-    }
-}
-
-#[async_trait]
 impl TextStream for DiscordDriver {
     fn limits(&self) -> StreamLimits {
         StreamLimits {
@@ -1957,24 +1789,30 @@ impl TextStream for DiscordDriver {
         target: &LivenessTarget,
         message: Option<&MessageRef>,
         text: &StreamedText,
-        cancel: bool,
     ) -> Result<MessageRef, TransportError> {
         let body = live_body(text);
         match message {
             Some(message) => {
-                self.edit_liveness_message(message, body, cancel, LinkPreviews::Default)
-                    .await?;
+                self.edit_liveness_message(message, body).await?;
                 Ok(message.clone())
             }
-            None => {
-                self.post_liveness_message(target, body, cancel, LinkPreviews::Default)
-                    .await
-            }
+            None => self.post_liveness_message(target, body).await,
         }
     }
 
     async fn discard(&self, message: &MessageRef) -> Result<(), TransportError> {
-        ProgressMessage::delete(self, message).await
+        let (channel_id, _, _) = discord_coordinates(&message.target)?;
+        if !is_snowflake(&message.id) {
+            return Err(TransportError::Misaddressed);
+        }
+        self.liveness_empty(
+            &Route::new(Call::Delete, channel_id),
+            self.http.delete(format!(
+                "{}/api/v{API_VERSION}/channels/{channel_id}/messages/{}",
+                self.endpoint, message.id
+            )),
+        )
+        .await
     }
 
     async fn finalize(
@@ -1983,49 +1821,7 @@ impl TextStream for DiscordDriver {
         reply: &OutboundReply,
         _generation: u64,
     ) -> Result<(), TransportError> {
-        self.finalize_in_place(message, reply, LinkPreviews::Default)
-            .await
-    }
-}
-
-#[async_trait]
-impl CancelButton for DiscordDriver {
-    async fn ack(&self, press: &CancelPress) -> Result<(), TransportError> {
-        let LivenessTarget::Discord { .. } = &press.target else {
-            return Err(TransportError::Response);
-        };
-        let AckToken::Discord {
-            interaction_id,
-            interaction_token,
-        } = &press.ack
-        else {
-            return Err(TransportError::Response);
-        };
-        if !is_snowflake(interaction_id) || !is_interaction_token(interaction_token) {
-            return Err(TransportError::Response);
-        }
-        let body = json!({"type": 6});
-        let response = self
-            .http
-            .post(format!(
-                "{}/api/v{API_VERSION}/interactions/{interaction_id}/{interaction_token}/callback",
-                self.endpoint
-            ))
-            .header("content-type", "application/json")
-            .body(encode(&body)?)
-            .timeout(LIVENESS_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(super::request_failed)?;
-        if response.status().is_success() {
-            return Ok(());
-        }
-        Err(TransportError::Service {
-            code: dekopon_core::RemoteText::numbered(
-                "http-",
-                i64::from(response.status().as_u16()),
-            ),
-        })
+        self.finalize_in_place(message, reply).await
     }
 }
 
@@ -2217,14 +2013,8 @@ impl DiscordDriver {
         &self,
         target: &LivenessTarget,
         mut body: Value,
-        cancel: bool,
-        previews: LinkPreviews,
     ) -> Result<MessageRef, TransportError> {
-        let (channel_id, inbound_message_id, conversation_id) = discord_coordinates(target)?;
-        body["components"] = cancel_components(cancel, conversation_id);
-        if let LinkPreviews::Disabled = previews {
-            body["flags"] = json!(4);
-        }
+        let (channel_id, inbound_message_id, _) = discord_coordinates(target)?;
         body["message_reference"] = json!({
             "message_id": inbound_message_id,
             "fail_if_not_exists": false,
@@ -2259,19 +2049,11 @@ impl DiscordDriver {
     async fn edit_liveness_message(
         &self,
         message: &MessageRef,
-        mut body: Value,
-        cancel: bool,
-        previews: LinkPreviews,
+        body: Value,
     ) -> Result<(), TransportError> {
-        let (channel_id, _, conversation_id) = discord_coordinates(&message.target)?;
+        let (channel_id, _, _) = discord_coordinates(&message.target)?;
         if !is_snowflake(&message.id) {
             return Err(TransportError::Misaddressed);
-        }
-        body["components"] = cancel_components(cancel, conversation_id);
-        match previews {
-            LinkPreviews::Default => {}
-            LinkPreviews::Disabled => body["flags"] = json!(4),
-            LinkPreviews::Enabled => body["flags"] = json!(0),
         }
         self.liveness_empty(
             &Route::new(Call::Edit, channel_id),
@@ -2290,7 +2072,6 @@ impl DiscordDriver {
         &self,
         message: &MessageRef,
         reply: &OutboundReply,
-        previews: LinkPreviews,
     ) -> Result<(), TransportError> {
         if !reply.images.is_empty() {
             return Err(TransportError::Service {
@@ -2307,8 +2088,7 @@ impl DiscordDriver {
         if body.get("embeds").is_none() {
             body["embeds"] = json!([]);
         }
-        self.edit_liveness_message(message, body, false, previews)
-            .await
+        self.edit_liveness_message(message, body).await
     }
 
     async fn create_message(
@@ -2708,12 +2488,6 @@ fn is_conversation_key(value: &str) -> bool {
     )
 }
 
-fn key_channel(conversation_id: &str) -> &str {
-    conversation_id
-        .split_once(':')
-        .map_or(conversation_id, |(_, thread)| thread)
-}
-
 fn text_body(content: &str) -> Value {
     json!({
         "content": content,
@@ -2884,27 +2658,6 @@ fn allowed_mentions_none() -> Value {
     })
 }
 
-fn cancel_components(cancel: bool, conversation_id: &str) -> Value {
-    if !cancel {
-        return json!([]);
-    }
-    json!([{
-        "type": 1,
-        "components": [{
-            "type": 2,
-            "style": 4,
-            "label": "Stop",
-            "custom_id": format!("{CANCEL_CUSTOM_ID_PREFIX}{conversation_id}"),
-        }],
-    }])
-}
-
-fn one_message(text: &str) -> Option<String> {
-    split_message(text, MAX_MESSAGE_CHARS, TextUnit::Utf16)
-        .into_iter()
-        .next()
-}
-
 #[allow(
     clippy::map_err_ignore,
     reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys and \
@@ -2925,14 +2678,6 @@ fn percent_encoded(value: &str) -> String {
             }
         })
         .collect()
-}
-
-fn is_interaction_token(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_INTERACTION_TOKEN_BYTES
-        && value.bytes().all(|byte| {
-            byte.is_ascii_graphic() && !matches!(byte, b'/' | b'?' | b'#' | b'%' | b'\\')
-        })
 }
 
 fn is_snowflake(value: &str) -> bool {
@@ -3047,7 +2792,7 @@ async fn decode(response: reqwest::Response) -> Result<Value, TransportError> {
 mod unit_tests {
     use std::{sync::Arc, time::Duration};
 
-    use dekopon_agent::{CancelVia, ProgressEvent, ProgressSink, attachment::GeneratedImage};
+    use dekopon_agent::{ProgressEvent, ProgressSink, attachment::GeneratedImage};
     use dekopon_broker_protocol::ChatTransportKind;
     use dekopon_core::Redacted;
     use dekopon_test_support::{CaptureLayer, Record};
@@ -3060,28 +2805,20 @@ mod unit_tests {
     use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
     use super::{
-        CANCEL_CUSTOM_ID_PREFIX, Call, ChannelShape, ConversationKind, Cooldowns, DiscordDriver,
-        DiscordTransport, InboundReaction as _, LimitScope, LinkPreviews, MAX_MESSAGE_CHARS,
-        MessageContent, Route, SessionStarts, SteerAck as _, TextUnit, TypingLease as _,
-        allowed_asset_url, cancel_components, client, gateway_url, is_fatal, is_interaction_token,
-        percent_encoded, split_message,
+        Call, ChannelShape, ConversationKind, Cooldowns, DiscordDriver, DiscordTransport,
+        InboundReaction as _, LimitScope, MAX_MESSAGE_CHARS, MessageContent, Route, SessionStarts,
+        SteerAck as _, TextUnit, TypingLease as _, allowed_asset_url, client, gateway_url,
+        is_fatal,
     };
     use crate::{
-        config::{
-            IndicatorSurface, LivenessMode, LivenessSettings, ResolvedLiveness, WorkingReaction,
-        },
-        progress::{
-            Footer, KeepAlive, ProgressDetail, ProgressInputs, ProgressPolicy, ProgressText,
-            Templates, Terminal, Visibility,
-        },
-        session::{Admit, CancelOutcome, SessionCancellation, SessionGate},
+        config::LivenessSettings,
+        progress::{Footer, ProgressDetail, ProgressInputs, ProgressPolicy, Terminal, Visibility},
+        session::SessionCancellation,
         transport::{
-            AckToken, CancelPress, ChatDriver as _, LivenessTarget, MessageRef, OutboundReply,
-            ReplyTarget, TransportError, TransportIdentity, receive_span,
+            ChatDriver as _, LivenessTarget, MessageRef, OutboundReply, ReplyTarget,
+            TransportError, TransportIdentity, receive_span,
         },
     };
-
-    const MAX_CUSTOM_ID_BYTES: usize = 100;
 
     #[derive(Debug)]
     struct Recorded {
@@ -3206,10 +2943,6 @@ mod unit_tests {
         }
     }
 
-    fn progress_text(text: &str) -> ProgressText {
-        ProgressText::for_test(text)
-    }
-
     #[test]
     fn gateway_and_asset_urls_are_origin_bounded() {
         assert!(gateway_url("wss://gateway.discord.gg", true).is_ok());
@@ -3277,7 +3010,7 @@ mod unit_tests {
     #[test]
     fn long_answers_split_without_losing_text() {
         let answer = format!("{}\n{}", "a".repeat(1_999), "🦀".repeat(2_001));
-        let chunks = split_message(&answer, MAX_MESSAGE_CHARS, TextUnit::Utf16);
+        let chunks = crate::transport::split_message(&answer, MAX_MESSAGE_CHARS, TextUnit::Utf16);
         assert!(
             chunks
                 .iter()
@@ -3341,110 +3074,14 @@ mod unit_tests {
         assert_eq!(recorded[2].path, recorded[1].path);
     }
 
-    #[tokio::test]
-    async fn a_progress_message_is_posted_edited_and_deleted() {
-        let (endpoint, server) = loopback(vec![
-            (200, json!({ "id": "555", "channel_id": "100" }).to_string()),
-            (200, "{}".to_owned()),
-            (204, String::new()),
-        ]);
-        let driver = driver(&endpoint);
-        let progress = driver.progress().expect("Discord posts progress messages");
-
-        let message = progress
-            .post(&target(), &progress_text("Working on it…"), true)
-            .await
-            .expect("the progress message is posted");
-        assert_eq!(message, progress_message());
-        progress
-            .edit(&message, &progress_text("Running gpt-image…"), true)
-            .await
-            .expect("the same message is rewritten");
-        progress.delete(&message).await.expect("and removed");
-
-        let recorded = server.await.expect("the stand-in joins");
-        assert_eq!(recorded[0].method, "POST");
-        assert_eq!(recorded[0].path, "/api/v10/channels/100/messages");
-        assert_eq!(recorded[0].body["content"], "Working on it…");
-        assert_eq!(
-            recorded[0].body["message_reference"]["message_id"], "200",
-            "the surface answers the question it was asked"
-        );
-        let button = &recorded[0].body["components"][0]["components"][0];
-        assert_eq!(button["type"], 2);
-        assert_eq!(button["style"], 4, "a stop control is danger-styled");
-        assert_eq!(button["custom_id"], format!("{CANCEL_CUSTOM_ID_PREFIX}100"));
-        assert_eq!(recorded[1].method, "PATCH");
-        assert_eq!(recorded[1].path, "/api/v10/channels/100/messages/555");
-        assert_eq!(recorded[1].body["content"], "Running gpt-image…");
-        for request in &recorded[..2] {
-            assert_eq!(
-                request.body["allowed_mentions"]["parse"],
-                json!([]),
-                "no edit of gateway text may ping a channel"
-            );
-        }
-        assert_eq!(recorded[2].method, "DELETE");
-        assert_eq!(recorded[2].path, "/api/v10/channels/100/messages/555");
-    }
-
-    #[tokio::test]
-    async fn progress_finalization_clears_the_stored_suppression_flag() {
-        use parking_lot::Mutex;
-        use std::sync::Arc;
-
-        let states = Arc::new(Mutex::new(Vec::new()));
-        let observed = Arc::clone(&states);
-        let mut flags = 0;
-        let (endpoint, server) = loopback_observed(
-            vec![
-                (200, json!({"id": "555", "channel_id": "100"}).to_string()),
-                (200, "{}".to_owned()),
-                (200, "{}".to_owned()),
-            ],
-            move |request| {
-                if let Some(updated) = request.body["flags"].as_u64() {
-                    flags = updated;
-                }
-                observed.lock().push(flags);
-            },
-        );
-        let driver = driver(&endpoint);
-        let progress = driver.progress().unwrap();
-        let text = progress_text("https://example.com…");
-        let message = progress.post(&target(), &text, false).await.unwrap();
-        progress.edit(&message, &text, false).await.unwrap();
-        progress
-            .finalize(&message, &OutboundReply::text("https://example.com"))
-            .await
-            .unwrap();
-        let recorded = server.await.unwrap();
-        for request in &recorded[..2] {
-            assert_eq!(request.body["flags"], 4);
-            assert_eq!(request.body["allowed_mentions"]["parse"], json!([]));
-        }
-        assert_eq!(*states.lock(), [4, 4, 0]);
-    }
-
     fn start_stream(
         driver: Arc<DiscordDriver>,
         cancellation: SessionCancellation,
     ) -> (ProgressPolicy, Arc<crate::progress::ProgressAdapter>) {
         let settings = LivenessSettings {
-            mode: LivenessMode::Native,
-            typing: IndicatorSurface::Off,
             stream: true,
-            cancel_button: true,
             ..LivenessSettings::default()
         };
-        start_progress(driver, cancellation, settings)
-    }
-
-    fn start_progress(
-        driver: Arc<DiscordDriver>,
-        cancellation: SessionCancellation,
-        settings: LivenessSettings,
-    ) -> (ProgressPolicy, Arc<crate::progress::ProgressAdapter>) {
         let (policy, sink) = ProgressPolicy::start(ProgressInputs {
             turn: std::sync::Arc::default(),
             driver,
@@ -3455,18 +3092,10 @@ mod unit_tests {
             },
             transport: "dev".into(),
             detail: ProgressDetail::Plain,
-            liveness: Arc::new(ResolvedLiveness {
-                settings,
-                keep_alive: KeepAlive::default(),
-                templates: Templates::resolve(&crate::config::TemplateOverrides::default()).0,
-                strangers: crate::config::StrangerReply::default(),
-            }),
             settings,
-            keep_alive: KeepAlive::default(),
             cancellation,
             max_duration: None,
             visibility: Visibility::Normal,
-            answer: crate::progress::AnswerPlace::Progress,
             sign: None,
         });
         sink.emit(ProgressEvent::Started {
@@ -3474,131 +3103,6 @@ mod unit_tests {
             max_steps: 8,
         });
         (policy, sink)
-    }
-
-    fn message_only() -> LivenessSettings {
-        LivenessSettings {
-            mode: LivenessMode::Native,
-            typing: IndicatorSurface::Off,
-            working: WorkingReaction::Off,
-            stream: false,
-            ..LivenessSettings::default()
-        }
-    }
-
-    async fn tool_started(word: &str) -> ProgressEvent {
-        crate::progress::producer_events("checking", None, Some(word))
-            .await
-            .into_iter()
-            .find(|event| matches!(event, ProgressEvent::ToolStarted { .. }))
-            .expect("the call starts")
-    }
-
-    #[tokio::test]
-    async fn updates_held_back_by_a_rate_limit_are_skipped_and_the_next_one_is_sent() {
-        let (held, newest) = (tool_started("probe").await, tool_started("search").await);
-        let capture = CaptureLayer::workspace();
-        let _subscriber = tracing_subscriber::registry()
-            .with(capture.clone())
-            .set_default();
-        let posted = Arc::new(tokio::sync::Notify::new());
-        let notify = Arc::clone(&posted);
-        let (endpoint, server) = loopback_observed(
-            vec![
-                (429, json!({"retry_after":1}).to_string()),
-                (200, json!({"id":"555","channel_id":"100"}).to_string()),
-                (200, "{}".into()),
-            ],
-            move |request| {
-                if request.body["content"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("search"))
-                {
-                    notify.notify_one();
-                }
-            },
-        );
-        let driver = Arc::new(driver(&endpoint));
-        let turn = tracing::info_span!("turn", progress.cooldown_skips = tracing::field::Empty);
-        let (mut policy, sink) = turn.in_scope(|| {
-            start_progress(
-                Arc::clone(&driver),
-                SessionCancellation::new(),
-                message_only(),
-            )
-        });
-        for _ in 0..4 {
-            sink.emit(held.clone());
-        }
-        let post = Route::new(Call::Post, "100");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while driver.rest_cooldown(&post).is_none() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            while let Some(wait) = driver.rest_cooldown(&post) {
-                tokio::time::sleep(wait).await;
-            }
-            sink.emit(newest);
-            posted.notified().await;
-        })
-        .await
-        .expect("the update after the wait is sent");
-        let answer = Terminal::Answered(OutboundReply::text("answer"));
-        assert!(policy.terminal(answer).await.accepted());
-        let requests = server.await.unwrap();
-        assert_eq!(
-            requests
-                .iter()
-                .map(|request| &*request.method)
-                .collect::<Vec<_>>(),
-            ["POST", "POST", "PATCH"]
-        );
-        assert_eq!(requests[2].body["content"], "answer");
-        let skips: Vec<_> = capture
-            .records()
-            .iter()
-            .filter_map(|record| record.field("progress.cooldown_skips").map(str::to_owned))
-            .collect();
-        assert_eq!(skips, ["3"]);
-    }
-
-    #[tokio::test]
-    async fn two_refusals_end_the_progress_of_the_turn() {
-        let started = tool_started("probe").await;
-        let refused = json!({"code":50013}).to_string();
-        let (asked, mut asks) = tokio::sync::mpsc::unbounded_channel();
-        let (endpoint, server) = loopback_observed(
-            vec![
-                (403, refused.clone()),
-                (403, refused),
-                (200, json!({"id":"555","channel_id":"100"}).to_string()),
-            ],
-            move |_| asked.send(()).unwrap(),
-        );
-        let (mut policy, sink) = start_progress(
-            Arc::new(driver(&endpoint)),
-            SessionCancellation::new(),
-            message_only(),
-        );
-        for _ in 0..3 {
-            sink.emit(started.clone());
-        }
-        for _ in 0..2 {
-            tokio::time::timeout(Duration::from_secs(5), asks.recv())
-                .await
-                .unwrap();
-        }
-        let third = tokio::time::timeout(Duration::from_millis(200), asks.recv()).await;
-        assert!(third.is_err(), "progress has ended, so nothing is sent");
-        let answer = Terminal::Answered(OutboundReply::text("answer"));
-        assert!(policy.terminal(answer).await.accepted());
-        let requests = server.await.unwrap();
-        assert!(
-            requests[..2]
-                .iter()
-                .all(|request| request.body["content"].as_str().unwrap().contains("probe"))
-        );
-        assert_eq!(requests[2].body["content"], "answer");
     }
 
     fn model_text(fragment: &str) -> dekopon_model::ModelText {
@@ -3632,11 +3136,18 @@ mod unit_tests {
         let notify = Arc::clone(&changed);
         let (endpoint, server) = loopback_observed(
             vec![
+                (204, String::new()),
                 (200, json!({"id":"555","channel_id":"100"}).to_string()),
+                (200, "{}".into()),
+                (204, String::new()),
                 (200, "{}".into()),
                 (200, "{}".into()),
             ],
-            move |_| notify.notify_one(),
+            move |request| {
+                if !request.path.ends_with("/typing") {
+                    notify.notify_one()
+                }
+            },
         );
         let (mut policy, sink) =
             start_stream(Arc::new(driver(&endpoint)), SessionCancellation::new());
@@ -3658,11 +3169,22 @@ mod unit_tests {
         tokio::time::timeout(Duration::from_secs(5), changed.notified())
             .await
             .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        crate::tests::step_clock(Duration::from_secs(15)).await;
+        tokio::time::timeout(Duration::from_secs(5), changed.notified())
+            .await
+            .expect("the live card refreshes without another delta");
         let line = "queue 3 s · 42 tokens";
         let reply = OutboundReply::text(&answer).with_footer(Some(Footer::Custom(line.into())));
         assert!(policy.terminal(Terminal::Answered(reply)).await.accepted());
         assert_eq!(policy.accepted_text().as_ref(), Some(&answer));
         let requests = server.await.unwrap();
+        assert!(requests[0].path.ends_with("/typing"));
+        assert!(requests[3].path.ends_with("/typing"));
+        let requests: Vec<_> = requests
+            .iter()
+            .filter(|r| !r.path.ends_with("/typing"))
+            .collect();
         assert_eq!(requests[0].method, "POST");
         for edit in &requests[1..] {
             assert_eq!(edit.method, "PATCH");
@@ -3670,12 +3192,7 @@ mod unit_tests {
         }
         for request in &requests {
             assert_eq!(request.body["allowed_mentions"]["parse"], json!([]));
-        }
-        for request in &requests[..2] {
-            assert_eq!(
-                request.body["components"][0]["components"][0]["custom_id"],
-                "stop:100"
-            );
+            assert!(request.body.get("components").is_none());
         }
         let first = &requests[0].body["embeds"][0];
         assert_eq!(first["description"], format!("…{}🦀", "a".repeat(319)));
@@ -3698,8 +3215,10 @@ mod unit_tests {
             .unwrap();
         assert!(seconds.parse::<u64>().unwrap() >= 2);
         assert_eq!(steps, summary);
-        let final_body = &requests[2].body;
-        assert_eq!(final_body["components"], json!([]));
+        let refreshed = &requests[2].body["embeds"][0];
+        assert_eq!(refreshed["description"], second["description"]);
+        assert_ne!(refreshed["footer"], second["footer"]);
+        let final_body = &requests[3].body;
         let embed = &final_body["embeds"][0];
         assert_eq!(embed["description"], answer);
         assert_eq!(embed["fields"], json!([{"name":"Steps", "value":summary}]));
@@ -3712,10 +3231,15 @@ mod unit_tests {
         let notify = Arc::clone(&changed);
         let (endpoint, server) = loopback_observed(
             vec![
+                (204, String::new()),
                 (200, json!({"id":"555","channel_id":"100"}).to_string()),
                 (200, "{}".into()),
             ],
-            move |_| notify.notify_one(),
+            move |request| {
+                if !request.path.ends_with("/typing") {
+                    notify.notify_one()
+                }
+            },
         );
         let (mut policy, sink) =
             start_stream(Arc::new(driver(&endpoint)), SessionCancellation::new());
@@ -3729,6 +3253,8 @@ mod unit_tests {
             .terminal(Terminal::Answered(OutboundReply::text(&answer)))
             .await;
         let requests = server.await.unwrap();
+        assert!(requests[0].path.ends_with("/typing"));
+        let requests = &requests[1..];
         assert_eq!(
             requests[0].body["embeds"][0]["description"],
             format!("…{}end", "語".repeat(317))
@@ -3936,9 +3462,7 @@ mod unit_tests {
         assert!(matches!(other, TransportError::RestCooldown));
         assert_eq!(other.category(), "rest-cooldown");
         let edit = driver
-            .progress()
-            .unwrap()
-            .finalize(&progress_message(), &OutboundReply::text("answer"))
+            .finalize_in_place(&progress_message(), &OutboundReply::text("answer"))
             .await;
         assert!(
             matches!(edit, Err(TransportError::ProgressCooldown)),
@@ -4001,7 +3525,7 @@ mod unit_tests {
             driver.lookup(&route, path, "dev", "event", limit).await
         };
         let round = async || {
-            let progress = driver.progress().unwrap();
+            let stream = driver.stream().unwrap();
             assert!(lookup(Call::FetchChannel, "channels/100").await.is_err());
             assert!(lookup(Call::FetchRoles, "guilds/100/roles").await.is_err());
             assert!(
@@ -4017,8 +3541,8 @@ mod unit_tests {
             [
                 driver.set(&target, true).await,
                 driver.set(&target, false).await,
-                progress.finalize(&message, &text).await,
-                progress.delete(&message).await,
+                driver.finalize_in_place(&message, &text).await,
+                stream.discard(&message).await,
                 driver.renew(&target).await,
             ]
         };
@@ -4030,7 +3554,7 @@ mod unit_tests {
         }
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 8);
         let live = driver
-            .post_liveness_message(&target, json!({}), false, LinkPreviews::Default)
+            .post_liveness_message(&target, json!({}))
             .await
             .map(|_| ());
         let held = round().await;
@@ -4184,7 +3708,7 @@ mod unit_tests {
         let message = progress_message();
         let reply = OutboundReply::text("the answer");
         let edit = async |body: &[u8]| {
-            let finalize = driver.finalize_in_place(&message, &reply, LinkPreviews::Default);
+            let finalize = driver.finalize_in_place(&message, &reply);
             tokio::pin!(finalize);
             let (mut socket, _) = tokio::select! {
                 request = request(&listener, "100/messages/555") => request,
@@ -4213,15 +3737,14 @@ mod unit_tests {
     async fn an_answer_finalizes_in_place_or_says_why_it_cannot() {
         let (endpoint, server) = loopback(vec![(200, "{}".to_owned())]);
         let driver = driver(&endpoint);
-        let progress = driver.progress().expect("Discord posts progress messages");
 
-        progress
-            .finalize(&progress_message(), &OutboundReply::text("the answer"))
+        driver
+            .finalize_in_place(&progress_message(), &OutboundReply::text("the answer"))
             .await
-            .expect("the answer replaces the progress message");
+            .expect("the answer completes the live card");
 
-        let too_long = progress
-            .finalize(
+        let too_long = driver
+            .finalize_in_place(
                 &progress_message(),
                 &OutboundReply::text("x".repeat(super::MAX_DESCRIPTION + 1)),
             )
@@ -4233,8 +3756,8 @@ mod unit_tests {
         );
 
         let png = GeneratedImage::from_png(b"\x89PNG\r\n\x1a\n".to_vec()).expect("a PNG fixture");
-        let attached = progress
-            .finalize(
+        let attached = driver
+            .finalize_in_place(
                 &progress_message(),
                 &OutboundReply::with_images("here it is", vec![png]),
             )
@@ -4253,288 +3776,7 @@ mod unit_tests {
         );
         assert_eq!(recorded[0].method, "PATCH");
         assert_eq!(recorded[0].body["content"], "the answer");
-        assert_eq!(
-            recorded[0].body["components"],
-            json!([]),
-            "the stop control goes with the answer"
-        );
-    }
-
-    #[tokio::test]
-    async fn only_the_requesters_stop_changes_the_partial_answer_and_controls() {
-        let mut transport = transport("dev");
-        let incoming = transport
-            .routable(
-                &message(json!({})),
-                &receive_span(ChatTransportKind::Discord),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        let gate = SessionGate::new(1);
-        let Admit::Admitted(admission, _, _) = gate.admit(
-            &crate::tests::journal_route(),
-            incoming,
-            crate::collection::Dispositions::new(Vec::new()),
-        ) else {
-            panic!("admitted the question")
-        };
-        let (posted, mut posts) = tokio::sync::mpsc::channel(4);
-        let (endpoint, server) = loopback_observed(
-            vec![
-                (200, json!({"id": "555", "channel_id": "100"}).to_string()),
-                (204, String::new()),
-                (204, String::new()),
-                (200, "{}".into()),
-            ],
-            move |request| posted.try_send(request.body.clone()).unwrap(),
-        );
-        let driver = Arc::new(driver(&endpoint));
-        let (mut policy, sink) = start_stream(Arc::clone(&driver), admission.cancellation());
-        sink.emit(delta("partial", 7));
-        let live = tokio::time::timeout(Duration::from_secs(5), posts.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(live["embeds"][0]["description"], "partial");
-        let button = &live["components"][0]["components"][0];
-        assert_eq!(button["label"], "Stop");
-        for (id, user, expected) in [
-            ("300", "43", CancelOutcome::OtherSubject),
-            ("301", "42", CancelOutcome::Cancelled),
-        ] {
-            let (press, request) = transport
-                .cancel_press(
-                    &json!({
-                        "id": id, "token":"interaction-token-1", "type":3, "channel_id":"100",
-                        "data": {"component_type":2, "custom_id":button["custom_id"]},
-                        "message":{"id":"555"}, "member":{"user":{"id":user}}
-                    }),
-                    &receive_span(ChatTransportKind::Discord),
-                )
-                .unwrap()
-                .unwrap();
-            driver.cancel_button().unwrap().ack(&press).await.unwrap();
-            assert_eq!(posts.recv().await.unwrap(), json!({"type":6}));
-            assert_eq!(gate.cancel(&request).running, expected);
-            assert_eq!(admission.cancellation().source().is_some(), user == "42");
-        }
-        let requests = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap();
-        policy.terminal(Terminal::Silent).await;
-        for ack in &requests[1..3] {
-            assert_eq!(ack.method, "POST");
-            assert!(!ack.head.to_ascii_lowercase().contains("authorization"));
-        }
-        assert_eq!(
-            requests[1].path,
-            "/api/v10/interactions/300/interaction-token-1/callback"
-        );
-        assert_eq!(requests[3].method, "PATCH");
-        assert_eq!(requests[3].path, "/api/v10/channels/100/messages/555");
-        assert_eq!(
-            requests[3].body["content"],
-            format!("partial\n\n{}", crate::session::STOPPED_REPLY)
-        );
-        assert_eq!(requests[3].body["embeds"], json!([]));
-        assert_eq!(requests[3].body["components"], json!([]));
-    }
-
-    #[tokio::test]
-    async fn an_acknowledgment_token_that_is_not_discords_is_refused() {
-        let driver = driver(UNREACHABLE);
-        let button = driver.cancel_button().expect("Discord has a stop button");
-
-        for ack in [
-            AckToken::Slack {
-                envelope_id: "other".into(),
-            },
-            AckToken::Telegram {
-                callback_query_id: "9".to_owned(),
-            },
-            AckToken::Discord {
-                interaction_id: "300".to_owned(),
-                interaction_token: "../../channels/100/messages".to_owned(),
-            },
-            AckToken::Discord {
-                interaction_id: "not-a-snowflake".to_owned(),
-                interaction_token: "interaction-token-1".to_owned(),
-            },
-        ] {
-            let refused = button
-                .ack(&CancelPress {
-                    target: target(),
-                    subject: "drn:discord:user::42".to_owned(),
-                    ack,
-                })
-                .await
-                .expect_err("the acknowledgment is refused");
-            assert_eq!(refused.category(), "response");
-        }
-
-        assert!(is_interaction_token("aW50ZXJhY3Rpb246MTIz.abc-_~"));
-        assert!(!is_interaction_token(""));
-        assert!(!is_interaction_token("has space"));
-        assert!(!is_interaction_token("has/slash"));
-    }
-
-    #[test]
-    fn only_this_gateways_button_becomes_a_cancel_request() {
-        let mut transport = transport("elote");
-        transport.identity = TransportIdentity {
-            user_id: Some("999".to_owned()),
-            handle: None,
-        };
-        let press = |overrides: Value| {
-            let mut interaction = json!({
-                "id": "300",
-                "token": "interaction-token-1",
-                "type": 3,
-                "channel_id": "100",
-                "data": { "component_type": 2, "custom_id": "stop:100" },
-                "message": { "id": "555" },
-                "member": { "user": { "id": "42" } },
-            });
-            for (key, value) in overrides.as_object().expect("an object of overrides") {
-                interaction[key] = value.clone();
-            }
-            interaction
-        };
-
-        let span = receive_span(ChatTransportKind::Discord);
-        let (pressed, request) = transport
-            .cancel_press(&press(json!({})), &span)
-            .expect("a well-formed envelope")
-            .expect("this gateway's own button");
-        assert_eq!(request.transport, "elote");
-        assert_eq!(
-            request.place,
-            crate::transport::StopPlace::Key("100".to_owned())
-        );
-        assert_eq!(request.subject, "drn:discord:user::42");
-        assert_eq!(request.via, CancelVia::Button);
-        assert_eq!(pressed.subject, request.subject);
-        assert_eq!(
-            pressed.ack,
-            AckToken::Discord {
-                interaction_id: "300".to_owned(),
-                interaction_token: "interaction-token-1".to_owned(),
-            }
-        );
-        assert_eq!(
-            pressed.target,
-            LivenessTarget::Discord {
-                channel_id: "100".to_owned(),
-                message_id: "555".to_owned(),
-                conversation_id: "100".to_owned(),
-            },
-            "the press names the message the button was on"
-        );
-
-        let direct = press(json!({ "member": null, "user": { "id": "42" } }));
-        assert!(
-            transport
-                .cancel_press(&direct, &span)
-                .expect("a well-formed envelope")
-                .is_some()
-        );
-
-        for ignored in [
-            press(json!({ "type": 2 })),
-            press(json!({ "data": { "component_type": 2, "custom_id": "vote:100" } })),
-            press(json!({ "channel_id": "101" })),
-            press(json!({ "token": null })),
-            press(json!({ "member": { "user": { "id": "999" } } })),
-        ] {
-            assert!(
-                transport
-                    .cancel_press(&ignored, &span)
-                    .expect("a refusal is not a transport failure")
-                    .is_none(),
-                "{ignored} should not stop a run"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_stop_pressed_in_a_thread_names_the_conversation_routing_minted() {
-        let mut transport = transport("elote");
-        transport.identity = TransportIdentity {
-            user_id: Some("999".to_owned()),
-            handle: None,
-        };
-        transport.channels.insert(
-            "100".to_owned(),
-            ChannelShape::Thread {
-                parent: "50".to_owned(),
-            },
-        );
-        let span = receive_span(ChatTransportKind::Discord);
-        let routed = transport
-            .routable(
-                &message(json!({ "guild_id": "300", "mentions": [{ "id": "999" }] })),
-                &span,
-            )
-            .instrument(span.clone())
-            .await
-            .expect("a routable message")
-            .expect("the thread places the message");
-        drop(span);
-        let target = routed.liveness.clone().expect("a live Discord message");
-
-        let (endpoint, server) = loopback(vec![(
-            200,
-            json!({ "id": "555", "channel_id": "100" }).to_string(),
-        )]);
-        driver(&endpoint)
-            .progress()
-            .expect("Discord posts progress messages")
-            .post(&target, &progress_text("Working on it…"), true)
-            .await
-            .expect("the progress message is posted");
-        let recorded = server.await.expect("the stand-in joins");
-        let custom_id = recorded[0].body["components"][0]["components"][0]["custom_id"]
-            .as_str()
-            .expect("the button carries a custom_id")
-            .to_owned();
-
-        let span = receive_span(ChatTransportKind::Discord);
-        let (_, request) = transport
-            .cancel_press(
-                &json!({
-                    "id": "300",
-                    "token": "interaction-token-1",
-                    "type": 3,
-                    "channel_id": "100",
-                    "data": { "component_type": 2, "custom_id": custom_id },
-                    "message": { "id": "555" },
-                    "member": { "user": { "id": "42" } },
-                }),
-                &span,
-            )
-            .expect("a well-formed envelope")
-            .expect("this gateway's own button");
-
-        assert_eq!(
-            request.place,
-            crate::transport::StopPlace::Key(routed.conversation.key())
-        );
-        assert_eq!(routed.conversation.key(), "50:100");
-        assert_eq!(request.via, CancelVia::Button);
-    }
-
-    #[test]
-    fn a_stop_buttons_custom_id_fits_discords_ceiling() {
-        let components = cancel_components(true, &format!("{0}:{0}", u64::MAX));
-        let widest = components[0]["components"][0]["custom_id"]
-            .as_str()
-            .expect("the button carries a custom_id");
-        assert!(widest.starts_with(CANCEL_CUSTOM_ID_PREFIX), "{widest}");
-        assert!(widest.len() <= MAX_CUSTOM_ID_BYTES, "{widest}");
-        assert_eq!(percent_encoded("🍊"), "%F0%9F%8D%8A");
-        assert_eq!(percent_encoded("a-b_c.d~e"), "a-b_c.d~e");
+        assert!(recorded[0].body.get("components").is_none());
     }
 
     #[tokio::test]
@@ -4959,9 +4201,7 @@ mod unit_tests {
             Duration::from_millis(7999),
         )));
         driver
-            .progress()
-            .unwrap()
-            .finalize(&progress_message(), &reply)
+            .finalize_in_place(&progress_message(), &reply)
             .await
             .unwrap();
         let posted = server.await.unwrap();

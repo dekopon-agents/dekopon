@@ -1602,6 +1602,38 @@ mod tests {
     }
 
     #[test]
+    fn the_console_omits_provider_and_http_span_fields_from_nested_events() {
+        let output = Output::default();
+        let (trace, provider) = trace_layer_for(None).unwrap();
+        let subscriber = registry().with(vec![output_console(&output), trace]);
+        tracing::subscriber::with_default(subscriber, || {
+            let _invoke = tracing::info_span!("provider.invoke", input = "private-input").entered();
+            tracing::info!("invoking");
+            let _request = tracing::info_span!(
+                "http.request",
+                otel.kind = "client",
+                url.full = "https://example.internal/private-path"
+            )
+            .entered();
+            tracing::info!("sending");
+        });
+        provider.shutdown().unwrap();
+        let lines = json_lines(&output);
+        assert_eq!(lines.len(), 2);
+        for line in lines {
+            let text = line.to_string();
+            for hidden in [
+                "provider.invoke",
+                "http.request",
+                "private-input",
+                "private-path",
+            ] {
+                assert!(!text.contains(hidden), "{line}");
+            }
+        }
+    }
+
+    #[test]
     fn a_record_outside_any_span_carries_no_trace_ids() {
         let output = Output::default();
         let (trace, provider) = trace_layer_for(None).expect("ids without a block");

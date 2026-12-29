@@ -1,23 +1,20 @@
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted, Subject};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tracing::{Instrument as _, Span};
+use tracing::Span;
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
-    progress::ProgressText,
     transport::{
-        AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
-        ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
-        MessageRef, OutboundReply, PostFate, ProgressLimits, ProgressMessage, RateLimitRetry,
-        ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit,
-        TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
-        bound_inbound, credential_client, floor_boundary,
+        AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, LivenessTarget,
+        MessageId, MessageRef, OutboundReply, PostFate, RateLimitRetry, ReplyTarget, SteerAck,
+        StreamLimits, StreamedText, TextStream, TextUnit, TransportError, TransportEvent,
+        TransportIdentity, TypingLease, asset_buffer, bound_inbound, credential_client,
+        floor_boundary,
         limits::telegram::{
             ATTACHMENTS_PER_REPLY, MAX_MEDIA_CAPTION_CHARS, MAX_MESSAGE_CHARS, MAX_STREAM_CHARS,
         },
@@ -35,7 +32,6 @@ const TYPING_RENEW_INTERVAL: Duration = Duration::from_secs(4);
 const MAX_LIVENESS_COOLDOWN: Duration = Duration::from_secs(300);
 const MIN_EDIT_INTERVAL: Duration = Duration::from_secs(3);
 const WORKING_REACTION: &str = "👀";
-const CANCEL_CALLBACK_PREFIX: &str = "stop:";
 const NOT_MODIFIED: &str = "message is not modified";
 const TRUNCATION_MARKER: &str = "\u{2026}";
 
@@ -47,35 +43,11 @@ pub(crate) struct TelegramTransport {
     pending: VecDeque<TransportEvent>,
 }
 
-enum Routed {
-    Message(Box<InboundMessage>),
-    Cancel(Box<StopPress>),
-}
-
-struct StopPress {
-    press: CancelPress,
-    request: CancelRequest,
-}
-
 fn topic_id(message: &Value) -> Option<i64> {
     // Ordinary supergroup replies also carry message_thread_id, naming the replied-to message.
     message["message_thread_id"]
         .as_i64()
         .filter(|_| message["is_topic_message"] == true)
-}
-
-fn conversation_id(chat_id: i64, message_thread_id: Option<i64>) -> String {
-    Conversation {
-        kind: if message_thread_id.is_some() {
-            ConversationKind::Thread
-        } else {
-            ConversationKind::Channel
-        },
-        container: None,
-        id: chat_id.to_string(),
-        thread: message_thread_id.map(|topic| topic.to_string()),
-    }
-    .key()
 }
 
 impl TelegramTransport {
@@ -136,34 +108,12 @@ impl TelegramTransport {
             let received = receive_span(ChatTransportKind::Telegram);
             let routed = received.in_scope(|| {
                 self.offset = self.offset.max(update_id + 1);
-                if update["callback_query"].is_object() {
-                    return Ok(self.pressed(&update["callback_query"], &received));
-                }
                 self.routable(&update["message"], &received)
-                    .map(|message| message.map(|message| Routed::Message(Box::new(message))))
             })?;
-            match routed {
-                Some(Routed::Message(message)) => {
-                    received.record("message.id", message.message_id.to_string().as_str());
-                    self.pending.push_back(TransportEvent::Message(message));
-                }
-                Some(Routed::Cancel(pressed)) => {
-                    let StopPress { press, request } = *pressed;
-                    // Acknowledge inside the reader before the cancel request reaches the channel,
-                    // or the button spins until the run notices it stopped.
-                    let driver = Arc::clone(&self.driver);
-                    if let Err(error) = driver.ack(&press).instrument(received.clone()).await {
-                        dekopon_core::warn_event!(
-                            event: "gateway_transport_ack_failed",
-                            class: error.category(),
-                            error: &error,
-                            transport = %self.name
-                        );
-                    }
-                    self.pending
-                        .push_back(TransportEvent::CancelRequested(request));
-                }
-                None => {}
+            if let Some(message) = routed {
+                received.record("message.id", message.message_id.to_string().as_str());
+                self.pending
+                    .push_back(TransportEvent::Message(Box::new(message)));
             }
         }
         Ok(())
@@ -267,77 +217,6 @@ impl TelegramTransport {
             asset_overflow: false,
             input_refusal: None,
         }))
-    }
-
-    fn pressed(&self, callback: &Value, received: &Span) -> Option<Routed> {
-        let ignored = |reason: &'static str| -> Option<Routed> {
-            tracing::debug!(
-                event = "gateway_transport_press_ignored",
-                transport = %self.name,
-                reason,
-                "gateway.transport.press.ignored"
-            );
-            None
-        };
-        let (Some(callback_query_id), Some(from), Some(message)) = (
-            callback["id"].as_str(),
-            callback["from"].as_object(),
-            callback["message"].as_object(),
-        ) else {
-            return ignored("malformed");
-        };
-        if from.get("is_bot").and_then(Value::as_bool) == Some(true) {
-            return ignored("bot");
-        }
-        let (Some(user), Some(chat_id), Some(message_id), Some(data)) = (
-            from.get("id").and_then(Value::as_i64),
-            message
-                .get("chat")
-                .and_then(Value::as_object)
-                .and_then(|chat| chat.get("id"))
-                .and_then(Value::as_i64),
-            message.get("message_id").and_then(Value::as_i64),
-            callback["data"].as_str(),
-        ) else {
-            return ignored("malformed");
-        };
-        let Some(claimed) = data.strip_prefix(CANCEL_CALLBACK_PREFIX) else {
-            return ignored("malformed");
-        };
-        let topic = message
-            .get("message_thread_id")
-            .and_then(Value::as_i64)
-            .filter(|_| message.get("is_topic_message").and_then(Value::as_bool) == Some(true));
-        if topic.is_some_and(|id| id <= 0) {
-            return ignored("malformed");
-        }
-        let conversation_id = conversation_id(chat_id, topic);
-        if claimed != conversation_id {
-            return ignored("conversation-mismatch");
-        }
-        let Ok(subject) = Subject::telegram_user(&user.to_string()) else {
-            return ignored("subject");
-        };
-        received.record("message.id", message_id.to_string().as_str());
-        Some(Routed::Cancel(Box::new(StopPress {
-            press: CancelPress {
-                target: LivenessTarget::Telegram {
-                    chat_id,
-                    message_thread_id: topic,
-                    message_id,
-                },
-                subject: subject.canonical(),
-                ack: AckToken::Telegram {
-                    callback_query_id: callback_query_id.to_owned(),
-                },
-            },
-            request: CancelRequest {
-                transport: self.name.clone(),
-                place: StopPlace::Key(conversation_id),
-                subject: subject.canonical(),
-                via: CancelVia::Button,
-            },
-        })))
     }
 
     fn pending_assets(message: &Value) -> Vec<PendingAsset> {
@@ -575,65 +454,6 @@ impl SteerAck for TelegramDriver {
 }
 
 #[async_trait]
-impl ProgressMessage for TelegramDriver {
-    fn limits(&self) -> ProgressLimits {
-        ProgressLimits {
-            max_chars: MAX_MESSAGE_CHARS,
-            min_edit_interval: MIN_EDIT_INTERVAL,
-        }
-    }
-
-    async fn post(
-        &self,
-        target: &LivenessTarget,
-        text: &ProgressText,
-        cancel: bool,
-    ) -> Result<MessageRef, TransportError> {
-        self.post_text(
-            target,
-            bounded(text.as_str()),
-            cancel,
-            LinkPreviews::Disabled,
-        )
-        .await
-    }
-
-    async fn edit(
-        &self,
-        message: &MessageRef,
-        text: &ProgressText,
-        cancel: bool,
-    ) -> Result<(), TransportError> {
-        self.edit_text(
-            message,
-            bounded(text.as_str()),
-            cancel,
-            LinkPreviews::Disabled,
-            Edit::Update,
-        )
-        .await
-    }
-
-    async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
-        let (chat_id, _, message_id) = addressed(message)?;
-        self.liveness_call(
-            "deleteMessage",
-            &json!({ "chat_id": chat_id, "message_id": message_id }),
-        )
-        .await
-        .map(drop)
-    }
-
-    async fn finalize(
-        &self,
-        message: &MessageRef,
-        reply: &OutboundReply,
-    ) -> Result<(), TransportError> {
-        self.finalize_in_place(message, reply).await
-    }
-}
-
-#[async_trait]
 impl TextStream for TelegramDriver {
     fn limits(&self) -> StreamLimits {
         StreamLimits {
@@ -647,7 +467,6 @@ impl TextStream for TelegramDriver {
         target: &LivenessTarget,
         message: Option<&MessageRef>,
         text: &StreamedText,
-        cancel: bool,
     ) -> Result<MessageRef, TransportError> {
         let mut rendered = bounded(text.text.as_str());
         if text.truncated {
@@ -658,23 +477,20 @@ impl TextStream for TelegramDriver {
             rendered.push_str(TRUNCATION_MARKER);
         }
         let Some(message) = message else {
-            return self
-                .post_text(target, rendered, cancel, LinkPreviews::Default)
-                .await;
+            return self.post_text(target, rendered).await;
         };
-        self.edit_text(
-            message,
-            rendered,
-            cancel,
-            LinkPreviews::Default,
-            Edit::Update,
-        )
-        .await?;
+        self.edit_text(message, rendered, Edit::Update).await?;
         Ok(message.clone())
     }
 
     async fn discard(&self, message: &MessageRef) -> Result<(), TransportError> {
-        ProgressMessage::delete(self, message).await
+        let (chat_id, _, message_id) = addressed(message)?;
+        self.liveness_call(
+            "deleteMessage",
+            &json!({ "chat_id": chat_id, "message_id": message_id }),
+        )
+        .await
+        .map(drop)
     }
 
     async fn finalize(
@@ -684,21 +500,6 @@ impl TextStream for TelegramDriver {
         _generation: u64,
     ) -> Result<(), TransportError> {
         self.finalize_in_place(message, reply).await
-    }
-}
-
-#[async_trait]
-impl CancelButton for TelegramDriver {
-    async fn ack(&self, press: &CancelPress) -> Result<(), TransportError> {
-        let AckToken::Telegram { callback_query_id } = &press.ack else {
-            return Err(TransportError::Response);
-        };
-        self.liveness_call(
-            "answerCallbackQuery",
-            &json!({ "callback_query_id": callback_query_id, "text": "Stopping\u{2026}" }),
-        )
-        .await
-        .map(drop)
     }
 }
 
@@ -772,8 +573,6 @@ impl TelegramDriver {
         &self,
         target: &LivenessTarget,
         text: String,
-        cancel: bool,
-        previews: LinkPreviews,
     ) -> Result<MessageRef, TransportError> {
         let LivenessTarget::Telegram {
             chat_id,
@@ -786,13 +585,9 @@ impl TelegramDriver {
         let mut body = json!({
             "chat_id": chat_id,
             "text": text,
-            "reply_markup": reply_markup(*chat_id, *message_thread_id, cancel),
         });
         if let Some(message_thread_id) = message_thread_id {
             body["message_thread_id"] = json!(message_thread_id);
-        }
-        if let LinkPreviews::Disabled = previews {
-            body["link_preview_options"] = json!({"is_disabled": true});
         }
         let posted = self.liveness_call("sendMessage", &body).await?;
         let id = posted["result"]["message_id"]
@@ -809,20 +604,14 @@ impl TelegramDriver {
         &self,
         message: &MessageRef,
         text: String,
-        cancel: bool,
-        previews: LinkPreviews,
         edit: Edit<'_>,
     ) -> Result<(), TransportError> {
-        let (chat_id, message_thread_id, message_id) = addressed(message)?;
+        let (chat_id, _, message_id) = addressed(message)?;
         let mut body = json!({
             "chat_id": chat_id,
             "message_id": message_id,
             "text": text,
-            "reply_markup": reply_markup(chat_id, message_thread_id, cancel),
         });
-        if let LinkPreviews::Disabled = previews {
-            body["link_preview_options"] = json!({"is_disabled": true});
-        }
         let result = match edit {
             Edit::Update => self.liveness_call("editMessageText", &body).await,
             Edit::Final(footer) => {
@@ -883,8 +672,6 @@ impl TelegramDriver {
         self.edit_text(
             message,
             chunks[0].text.clone(),
-            false,
-            LinkPreviews::Default,
             Edit::Final(reply.footer.as_ref()),
         )
         .await
@@ -933,21 +720,6 @@ fn addressed(message: &MessageRef) -> Result<(i64, Option<i64>, i64), TransportE
     };
     check_address(*chat_id, *message_thread_id, Some(id))?;
     Ok((*chat_id, *message_thread_id, id))
-}
-
-fn reply_markup(chat_id: i64, message_thread_id: Option<i64>, cancel: bool) -> Value {
-    if !cancel {
-        return json!({ "inline_keyboard": [] });
-    }
-    json!({
-        "inline_keyboard": [[{
-            "text": "Stop",
-            "callback_data": format!(
-                "{CANCEL_CALLBACK_PREFIX}{}",
-                conversation_id(chat_id, message_thread_id)
-            ),
-        }]]
-    })
 }
 
 fn bounded(text: &str) -> String {
@@ -1150,10 +922,6 @@ impl ChatDriver for TelegramDriver {
         Some(self)
     }
 
-    fn progress(&self) -> Option<&dyn ProgressMessage> {
-        Some(self)
-    }
-
     fn stream(&self) -> Option<&dyn TextStream> {
         Some(self)
     }
@@ -1163,10 +931,6 @@ impl ChatDriver for TelegramDriver {
     }
 
     fn steer_ack(&self) -> Option<&dyn SteerAck> {
-        Some(self)
-    }
-
-    fn cancel_button(&self) -> Option<&dyn CancelButton> {
         Some(self)
     }
 }
@@ -1359,8 +1123,6 @@ mod tests {
 
     use super::*;
 
-    const MAX_CALLBACK_DATA_BYTES: usize = 64;
-
     struct BotApi {
         base: String,
         calls: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
@@ -1537,14 +1299,6 @@ mod tests {
         }
     }
 
-    fn topic_target() -> LivenessTarget {
-        LivenessTarget::Telegram {
-            chat_id: 42,
-            message_thread_id: Some(11),
-            message_id: 7,
-        }
-    }
-
     fn surface() -> MessageRef {
         MessageRef {
             target: target(),
@@ -1580,10 +1334,10 @@ mod tests {
     async fn telegram_advertises_every_surface_the_bot_api_has() {
         let driver = driver("http://127.0.0.1:1");
         assert!(driver.typing().is_some());
-        assert!(driver.progress().is_some());
+        assert!(driver.progress().is_none());
         assert!(driver.stream().is_some());
         assert!(driver.reaction().is_some());
-        assert!(driver.cancel_button().is_some());
+
         assert!(
             driver.status().is_none(),
             "the Bot API has no durable working state to set"
@@ -1637,94 +1391,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_progress_message_is_posted_edited_and_deleted() {
-        let api = bot_api(posting);
-        let driver = driver(&api.base);
-        assert_eq!(
-            ProgressMessage::limits(&driver),
-            ProgressLimits {
-                max_chars: MAX_MESSAGE_CHARS,
-                min_edit_interval: Duration::from_secs(3),
-            }
-        );
-        let message = driver
-            .post(&target(), &ProgressText::for_test("Working on it…"), false)
-            .await
-            .expect("the progress message posts");
-        assert_eq!(message.id, "9");
-        assert_eq!(message.target, target());
-        driver
-            .edit(
-                &message,
-                &ProgressText::for_test("Running gpt-image…"),
-                false,
-            )
-            .await
-            .expect("the progress message edits");
-        driver
-            .delete(&message)
-            .await
-            .expect("the progress message deletes");
-        assert_eq!(
-            api.methods(),
-            ["sendMessage", "editMessageText", "deleteMessage"]
-        );
-        let posted = api.body("sendMessage");
-        assert_eq!(posted["chat_id"], 42);
-        assert_eq!(posted["text"], "Working on it…");
-        let edited = api.body("editMessageText");
-        assert_eq!(edited["chat_id"], 42);
-        assert_eq!(edited["message_id"], 9);
-        assert_eq!(edited["text"], "Running gpt-image…");
-        let deleted = api.body("deleteMessage");
-        assert_eq!(deleted["chat_id"], 42);
-        assert_eq!(deleted["message_id"], 9);
-    }
-
-    #[tokio::test]
-    async fn progress_finalization_restores_the_apis_default_preview_state() {
-        use parking_lot::Mutex;
-        use std::sync::Arc;
-
-        let states = Arc::new(Mutex::new(Vec::new()));
-        let observed = Arc::clone(&states);
-        let api = bot_api(move |method, body| {
-            let disabled = body["link_preview_options"]["is_disabled"]
-                .as_bool()
-                .unwrap_or(false);
-            observed.lock().push(disabled);
-            posting(method, body)
-        });
-        let driver = driver(&api.base);
-        let text = ProgressText::for_test("https://example.com…");
-        let message = ProgressMessage::post(&driver, &target(), &text, false)
-            .await
-            .unwrap();
-        ProgressMessage::edit(&driver, &message, &text, false)
-            .await
-            .unwrap();
-        ProgressMessage::finalize(
-            &driver,
-            &message,
-            &OutboundReply::text("https://example.com"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            api.body("sendMessage")["link_preview_options"],
-            json!({"is_disabled": true})
-        );
-        let edits = api.bodies("editMessageText");
-        assert_eq!(edits.len(), 2);
-        assert_eq!(
-            edits[0]["link_preview_options"],
-            json!({"is_disabled": true})
-        );
-        assert!(edits[1].get("link_preview_options").is_none());
-        assert_eq!(*states.lock(), [true, true, false]);
-    }
-
-    #[tokio::test]
     async fn an_edit_that_changes_nothing_is_the_success_it_describes() {
         let api = bot_api(|_, _| {
             json!({
@@ -1737,7 +1403,7 @@ mod tests {
         });
         let driver = driver(&api.base);
         driver
-            .edit(&surface(), &ProgressText::for_test("Working on it…"), false)
+            .edit_text(&surface(), "draft".to_owned(), Edit::Update)
             .await
             .expect("a re-render of unchanged state is not a failure");
     }
@@ -1749,7 +1415,7 @@ mod tests {
         );
         let driver = driver(&api.base);
         let error = driver
-            .edit(&surface(), &ProgressText::for_test("Working on it…"), false)
+            .edit_text(&surface(), "draft".to_owned(), Edit::Update)
             .await
             .expect_err("a deleted message cannot be edited");
         assert!(
@@ -1791,7 +1457,8 @@ mod tests {
             matches!(&second, TransportError::ProgressCooldown),
             "{second:?}"
         );
-        let edit = ProgressMessage::finalize(&driver, &surface(), &OutboundReply::text("done"))
+        let edit = driver
+            .finalize_in_place(&surface(), &OutboundReply::text("done"))
             .await
             .expect_err("the cooldown prevents dispatch");
         assert_eq!(edit.fate(), PostFate::Refused);
@@ -1848,22 +1515,20 @@ mod tests {
             }
 
             step_clock(Duration::from_secs(remaining - 1)).await;
-            let skipped = driver.delete(&surface()).await;
+            let skipped = driver.discard(&surface()).await;
             assert_eq!(api.methods().len(), 2, "second wait: {second:?}");
             assert_eq!(skipped.unwrap_err().fate(), PostFate::Refused);
 
             step_clock(Duration::from_secs(1)).await;
-            driver.delete(&surface()).await.unwrap();
+            driver.discard(&surface()).await.unwrap();
             assert_eq!(api.methods()[2..], ["deleteMessage"]);
         }
     }
     #[tokio::test]
     async fn typing_resumes_after_cooldown_and_only_real_refusals_stop_it() {
         use crate::{
-            config::{LivenessMode, LivenessSettings, ProgressSurface, ResolvedLiveness},
-            progress::{
-                AnswerPlace, ProgressDetail, ProgressInputs, ProgressPolicy, Terminal, Visibility,
-            },
+            config::{LivenessSettings, ProgressSurface},
+            progress::{ProgressDetail, ProgressInputs, ProgressPolicy, Terminal, Visibility},
             session::SessionCancellation,
             tests::{capture_spans, wait_for_events},
         };
@@ -1884,14 +1549,10 @@ mod tests {
                 posting(method, body)
             });
             let settings = LivenessSettings {
-                mode: LivenessMode::Native,
                 progress: ProgressSurface::Off,
                 ..LivenessSettings::default()
             };
-            let liveness = Arc::new(ResolvedLiveness {
-                settings,
-                ..ResolvedLiveness::default()
-            });
+
             let (capture, _guard) = capture_spans();
             let turn = tracing::info_span!("turn", progress.cooldown_skips = tracing::field::Empty);
             let (mut policy, sink) = turn.in_scope(|| {
@@ -1902,12 +1563,9 @@ mod tests {
                     transport: "family".into(),
                     detail: ProgressDetail::Plain,
                     settings,
-                    keep_alive: liveness.keep_alive.clone(),
-                    liveness,
                     cancellation: SessionCancellation::new(),
                     max_duration: None,
                     visibility: Visibility::Normal,
-                    answer: AnswerPlace::Progress,
                     sign: None,
                     turn: Arc::default(),
                 })
@@ -1978,11 +1636,11 @@ mod tests {
             ..StreamedText::default()
         };
         let message = driver
-            .show(&target(), None, &streamed, true)
+            .show(&target(), None, &streamed)
             .await
             .expect("the stream posts its message");
         let again = driver
-            .show(&target(), Some(&message), &streamed, true)
+            .show(&target(), Some(&message), &streamed)
             .await
             .expect("the stream edits the message it posted");
         assert_eq!(
@@ -2012,11 +1670,11 @@ mod tests {
         };
 
         let message = driver
-            .show(&target(), None, &streamed, false)
+            .show(&target(), None, &streamed)
             .await
             .expect("the stream posts its message");
         driver
-            .show(&target(), Some(&message), &streamed, false)
+            .show(&target(), Some(&message), &streamed)
             .await
             .expect("the stream edits the message it posted");
 
@@ -2066,7 +1724,7 @@ mod tests {
         };
 
         driver
-            .show(&target(), None, &streamed, false)
+            .show(&target(), None, &streamed)
             .await
             .expect("the stream posts its message");
 
@@ -2085,35 +1743,6 @@ mod tests {
                 .as_str()
                 .starts_with(posted.trim_end_matches(TRUNCATION_MARKER)),
             "the marker replaced the last scalar that fit, not text the model never wrote"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_cancel_button_carries_the_conversation_and_is_cleared_when_it_is_not_wanted() {
-        let api = bot_api(posting);
-        let driver = driver(&api.base);
-        let message = driver
-            .post(
-                &topic_target(),
-                &ProgressText::for_test("Working on it…"),
-                true,
-            )
-            .await
-            .expect("the progress message posts");
-        assert_eq!(
-            api.body("sendMessage")["reply_markup"],
-            json!({
-                "inline_keyboard": [[{ "text": "Stop", "callback_data": "stop:42:11" }]]
-            })
-        );
-        driver
-            .edit(&message, &ProgressText::for_test("Stopped."), false)
-            .await
-            .expect("the progress message edits");
-        assert_eq!(
-            api.body("editMessageText")["reply_markup"],
-            json!({ "inline_keyboard": [] }),
-            "an edit that omitted the markup would leave a dead button on screen"
         );
     }
 
@@ -2225,145 +1854,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_cancel_payload_always_fits_the_bot_api_ceiling() {
-        let widest = format!(
-            "{CANCEL_CALLBACK_PREFIX}{}",
-            conversation_id(i64::MIN, Some(i64::MAX))
-        );
-        assert!(
-            widest.len() <= MAX_CALLBACK_DATA_BYTES,
-            "{widest} is {} bytes",
-            widest.len()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_cancel_press_is_answered_before_the_request_is_queued() {
-        let api = bot_api(one_update(json!({
-            "update_id": 100,
-            "callback_query": {
-                "id": "callback-1",
-                "from": { "id": 16034700182_i64, "is_bot": false },
-                "message": { "message_id": 9, "chat": { "id": 42, "type": "private" } },
-                "data": "stop:42"
-            }
-        })));
-        let mut transport = transport(&api.base);
-        transport.poll_once().await.expect("one poll cycle");
-        assert_eq!(
-            api.methods(),
-            ["getUpdates", "answerCallbackQuery"],
-            "Telegram spins the button until this lands, so it leaves before anything is queued"
-        );
-        let answered = api.body("answerCallbackQuery");
-        assert_eq!(answered["callback_query_id"], "callback-1");
-        let event = transport.next().await.expect("the queued request follows");
-        let TransportEvent::CancelRequested(request) = event else {
-            panic!("a callback query is a cancel request, not a message");
-        };
-        assert_eq!(request.transport, "family");
-        assert_eq!(request.place, StopPlace::Key("42".to_owned()));
-        assert_eq!(
-            request.subject, "drn:telegram:user::16034700182",
-            "the presser comes from the authenticated envelope, never from the payload"
-        );
-        assert_eq!(request.via, CancelVia::Button);
-    }
-
-    #[tokio::test]
-    async fn a_refused_acknowledgement_logs_its_class_and_not_the_text_the_service_echoed() {
-        // A one-word description looks like a code and can still be the person's word.
-        for echoed in [
-            "Bad Request: start tag \"meet-me-at-noon\" for bot test-token",
-            "lunch",
-            "meet-me-at-noon",
-        ] {
-            let capture = CaptureLayer::workspace();
-            let _subscriber = tracing_subscriber::registry()
-                .with(capture.clone())
-                .set_default();
-            let api = bot_api(move |method, body| match method {
-                "getUpdates" => accepted(json!([{
-                    "update_id": 100,
-                    "callback_query": {
-                        "id": "callback-1",
-                        "from": { "id": 16034700182_i64, "is_bot": false },
-                        "message": { "message_id": 9, "chat": { "id": 42, "type": "private" } },
-                        "data": "stop:42"
-                    }
-                }])),
-                "answerCallbackQuery" => {
-                    json!({ "ok": false, "error_code": 400, "description": echoed })
-                }
-                _ => posting(method, body),
-            });
-            let mut transport = transport(&api.base);
-            transport.poll_once().await.expect("one poll cycle");
-            let failed = capture.events_where(
-                "dekopon_gatewayd",
-                &[
-                    ("event", "gateway_transport_ack_failed"),
-                    ("error.type", "service"),
-                ],
-            );
-            assert_eq!(failed.len(), 1, "{}", capture.events_text());
-            assert_eq!(
-                failed[0].field("error"),
-                Some(
-                    format!(
-                        "chat service returned an error: [{} bytes of remote text]",
-                        echoed.len()
-                    )
-                    .as_str()
-                )
-            );
-            let logged = capture.text();
-            for echo in ["meet-me-at-noon", "lunch", "test-token", "Bad Request"] {
-                assert!(!logged.contains(echo), "{echo} in {logged}");
-            }
-            assert!(matches!(
-                transport.next().await,
-                Ok(TransportEvent::CancelRequested(_))
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn a_press_claiming_another_conversation_is_neither_answered_nor_queued() {
-        let api = bot_api(one_update(json!({
-            "update_id": 100,
-            "callback_query": {
-                "id": "callback-1",
-                "from": { "id": 16034700182_i64, "is_bot": false },
-                "message": { "message_id": 9, "chat": { "id": 42, "type": "private" } },
-                "data": "stop:99"
-            }
-        })));
-        let mut transport = transport(&api.base);
-        transport.poll_once().await.expect("one poll cycle");
-        assert_eq!(api.methods(), ["getUpdates"]);
-        assert!(transport.pending.is_empty());
-        assert_eq!(
-            transport.offset, 101,
-            "an update this daemon drops is still acknowledged"
-        );
-    }
-
     #[tokio::test]
     async fn finalize_turns_the_surface_into_the_answer_and_refuses_what_an_edit_cannot_carry() {
         let api = bot_api(posting);
         let driver = driver(&api.base);
-        ProgressMessage::finalize(&driver, &surface(), &OutboundReply::text("the answer"))
+        driver
+            .finalize_in_place(&surface(), &OutboundReply::text("the answer"))
             .await
-            .expect("the progress message becomes the answer");
+            .expect("the streamed answer finishes in place");
         let edited = api.body("editMessageText");
         assert_eq!(edited["text"], "the answer");
-        assert_eq!(
-            edited["reply_markup"],
-            json!({ "inline_keyboard": [] }),
-            "the answer keeps no stop button"
-        );
+        assert!(edited.get("reply_markup").is_none());
 
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.extend_from_slice(b"kitty pixels");
@@ -2374,7 +1875,8 @@ mod tests {
                     .expect("generated PNG fixture"),
             ],
         );
-        let refused = ProgressMessage::finalize(&driver, &surface(), &with_image)
+        let refused = driver
+            .finalize_in_place(&surface(), &with_image)
             .await
             .expect_err("an edit cannot add a photo");
         assert!(
@@ -2382,7 +1884,8 @@ mod tests {
             "{refused:?}"
         );
         let oversized = OutboundReply::text("x".repeat(MAX_MESSAGE_CHARS + 1));
-        let refused = ProgressMessage::finalize(&driver, &surface(), &oversized)
+        let refused = driver
+            .finalize_in_place(&surface(), &oversized)
             .await
             .expect_err("an edit cannot split an answer past the ceiling");
         assert!(
@@ -2430,11 +1933,12 @@ mod tests {
             id: "2".to_owned(),
         };
         let error = driver
-            .delete(&foreign)
+            .discard(&foreign)
             .await
             .expect_err("a Discord surface is not a Telegram one");
         assert!(matches!(&error, TransportError::Misaddressed), "{error:?}");
-        let error = ProgressMessage::finalize(&driver, &foreign, &OutboundReply::text("done"))
+        let error = driver
+            .finalize_in_place(&foreign, &OutboundReply::text("done"))
             .await
             .expect_err("a local address failure still allows a separate reply");
         assert!(matches!(error, TransportError::Misaddressed));
@@ -2450,9 +1954,7 @@ mod tests {
             1,
             Duration::from_millis(7999),
         )));
-        ProgressMessage::finalize(&driver, &surface(), &reply)
-            .await
-            .unwrap();
+        driver.finalize_in_place(&surface(), &reply).await.unwrap();
         let posted = api.body("editMessageText");
         assert_eq!(posted["text"], "😀 done\n\nmodel-a · 1 step · 8 s");
         assert_eq!(

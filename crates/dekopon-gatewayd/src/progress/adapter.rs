@@ -192,9 +192,13 @@ impl ProgressSink for ProgressAdapter {
             ));
         }
         let feedback = match &self.counters.notes {
-            Notes::Hidden => Some("not shown: this turn shows no progress in the chat".to_owned()),
-            Notes::Line => None,
-            Notes::Plan(plan) => Plan::unmoved(plan.borrow().as_ref(), &text),
+            Notes::Plan(plan) if text.checklist().is_some() => {
+                Plan::unmoved(plan.borrow().as_ref(), &text)
+            }
+            Notes::Plan(_) | Notes::Line if self.calls.driver.status_text().is_some() => None,
+            Notes::Hidden | Notes::Plan(_) | Notes::Line => {
+                Some("not shown: this turn shows no progress in the chat".to_owned())
+            }
             Notes::Card(steps) => steps.borrow().unmoved(&text),
         };
         self.emit(ProgressEvent::Note { text, eta });

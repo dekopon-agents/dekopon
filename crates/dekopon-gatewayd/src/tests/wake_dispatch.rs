@@ -59,7 +59,6 @@ impl Serving {
     ) -> Self {
         let mut input = document(directory);
         input["routes"][0]["steering"] = json!("queue");
-        input["transports"][0]["indicators"] = json!({"templates": {"stopped": HALTED}});
         let mut runner = Arc::into_inner(runner_with(broker, models, 4)).unwrap();
         runner.wakes = Some(store);
         Self::serve(directory, &input, Arc::new(runner), driver, (replay, asked)).await
@@ -795,7 +794,6 @@ fn room_document(directory: &Path) -> Value {
         "kind": "slackSocketMode",
         "appTokenEnv": "APP",
         "botTokenEnv": "BOT",
-        "indicators": {"mode": "native", "templates": {"stopped": HALTED}},
     });
     input["routes"][0]["conversation"] =
         json!({"kind": ["directMessage", "channel", "groupDirectMessage"]});

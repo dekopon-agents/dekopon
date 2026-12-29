@@ -178,7 +178,7 @@ async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
     for (during, resumed) in [(During::Script, "answer 3"), (During::Answer, "answer 4")] {
         let mut world = World::granted(Grant::PicturesOnly).await;
         world.config["transports"][0]["indicators"] = json!({
-            "mode": "native", "progress": "off", "status": "off", "reaction": {"working": "on"}
+            "reaction": {"working": "on"}
         });
         world.see(|chats| chats.parked.insert(("reactions.remove", "")));
         let request = said(DIRECT, None, ASKER, "file the release notes");
@@ -242,9 +242,7 @@ async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
 async fn a_streamed_restart_notice_survives_a_stalled_formatting_edit() {
     let mut world = World::new().await;
     world.config["models"][0]["stream"] = json!(true);
-    world.config["transports"][0]["indicators"] = json!({
-        "mode": "native", "stream": true, "progress": "off", "status": "off"
-    });
+    world.config["transports"][0]["indicators"] = json!({"stream": true});
     let partial = "The release includes several changes. ".repeat(8);
     world.see(|chats| {
         chats.scripted.push_back(answer(&partial));

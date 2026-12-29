@@ -132,12 +132,7 @@ impl Chat {
         posts.extend(frames);
         let socket = spawn_socket_mock(posts);
         let http = spawn_http_mock(slack_handler(vec![socket.url]));
-        let mut transport = slack_with(
-            &http.base,
-            SlackExperience::Agent,
-            LivenessConfig::default(),
-        )
-        .with_generation(generation.clone());
+        let mut transport = slack(&http.base).with_generation(generation.clone());
         let identity = transport.connect().await.unwrap();
         let stay: AvailableCapability = serde_json::from_value(json!({
             "provider": "dekopon-provider-follow",
