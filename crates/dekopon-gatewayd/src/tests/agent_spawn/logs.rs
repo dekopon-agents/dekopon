@@ -176,7 +176,7 @@ async fn logs_have_their_own_grant_and_a_full_page_reaches_the_pipe() {
     }
 }
 
-fn both_speakers() -> String {
+pub(super) fn both_speakers() -> String {
     asking_policy().replace(r#"principal == Dekopon::Principal::"alice""#, "principal")
 }
 
