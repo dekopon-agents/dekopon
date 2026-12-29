@@ -124,12 +124,8 @@ impl TestRegistry {
         Self::start_with_competing_blob(component, None).await
     }
 
-    pub(super) async fn start_with_competing_blob(
-        component: Vec<u8>,
-        competing_blob: Option<PathBuf>,
-    ) -> Self {
-        let component_digest = prefixed_sha256(&component);
-        let manifest = serde_json::to_vec(&serde_json::json!({
+    pub(super) fn manifest(component: &[u8]) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
             "mediaType": OCI_MANIFEST_MEDIA_TYPE,
             "artifactType": PROVIDER_ARTIFACT_TYPE,
@@ -141,12 +137,19 @@ impl TestRegistry {
             },
             "layers": [{
                 "mediaType": PROVIDER_LAYER_MEDIA_TYPE,
-                "digest": component_digest,
+                "digest": prefixed_sha256(component),
                 "size": component.len(),
                 "annotations": {"org.opencontainers.image.title": "provider.wasm"}
             }]
         }))
-        .expect("manifest fixture encodes");
+        .expect("manifest fixture encodes")
+    }
+
+    pub(super) async fn start_with_competing_blob(
+        component: Vec<u8>,
+        competing_blob: Option<PathBuf>,
+    ) -> Self {
+        let manifest = Self::manifest(&component);
         let state = RegistryState {
             manifest_digest: prefixed_sha256(&manifest),
             manifest: Arc::new(manifest),
