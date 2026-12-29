@@ -33,7 +33,10 @@ impl Message {
             }
             Self::Question => {
                 let slack = driver.slack().expect("a Slack driver");
-                slack.ask(&target(channel), pending(channel)).await
+                slack
+                    .ask(&target(channel), pending(channel))
+                    .await
+                    .map(drop)
             }
         }
     }

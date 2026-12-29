@@ -378,11 +378,38 @@ fn event_field(span: &opentelemetry_sdk::trace::SpanData, name: &str, field: &st
         .to_string()
 }
 
+fn assert_job_summaries(
+    spans: &[opentelemetry_sdk::trace::SpanData],
+    starter_trace: opentelemetry::trace::TraceId,
+    job: &opentelemetry_sdk::trace::SpanData,
+) {
+    use super::message_traces::{field, strings, summary};
+    let job_trace = job.span_context.trace_id();
+    let root = spans
+        .iter()
+        .find(|s| s.name == "gateway.message" && s.span_context.trace_id() == starter_trace)
+        .unwrap();
+    assert_eq!(
+        strings(summary(root), "summary.child_traces"),
+        [job_trace.to_string()]
+    );
+    let row = summary(job);
+    assert_eq!(field(row, "summary.answered"), Some(&"finished".into()));
+    assert!(
+        field(row, "summary.asked")
+            .unwrap()
+            .to_string()
+            .contains("echo finished")
+    );
+    assert!(field(row, "summary.delivered").is_none());
+}
+
 fn assert_job_trace(
     starter: &opentelemetry_sdk::trace::SpanData,
     job: &opentelemetry_sdk::trace::SpanData,
     outcome: &str,
 ) {
+    super::message_traces::summary(job);
     let starter_trace = starter.span_context.trace_id();
     let job_trace = job.span_context.trace_id();
     assert_ne!(starter_trace, job_trace);
@@ -502,6 +529,7 @@ async fn a_detached_job_records_its_start_root_finish_and_notice() {
         .find(|span| span.events.iter().any(|event| event.name == "job.started"))
         .expect("job.started exported");
     let starter_trace = starter.span_context.trace_id();
+    assert_job_summaries(&spans, starter_trace, job);
     assert_job_trace(starter, job, "succeeded");
     let logged = capture.events_where("job", &[("message", "job.started")]);
     let [log] = logged.as_slice() else {
@@ -578,10 +606,12 @@ fn finished_job_span(
         tokio::task::block_in_place(|| shell.run(script, &invoker));
         threads.drain().await;
     });
-    spans
+    let job = spans
         .into_iter()
         .find(|span| span.name == "gateway.job")
-        .unwrap()
+        .unwrap();
+    super::message_traces::summary(&job);
+    job
 }
 
 #[test]

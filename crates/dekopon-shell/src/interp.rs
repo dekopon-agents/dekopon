@@ -3683,6 +3683,7 @@ impl<'a> Evaluator<'a> {
             CapabilityCallResult::Succeeded => {}
             CapabilityCallResult::SucceededWithStderr(stderr)
             | CapabilityCallResult::Exited { stderr, .. } => {
+                telemetry::record_error(&tracing::Span::current(), status, &stderr);
                 if status == ExitCode::NOT_FOUND {
                     copied.lookup = lookup;
                 } else if status != ExitCode::SUCCESS
@@ -3703,10 +3704,9 @@ impl<'a> Evaluator<'a> {
             | CapabilityCallResult::Denied { .. }
             | CapabilityCallResult::Failed { .. } => {
                 self.failures.record(word, status);
-                return Err(CommandFailure::Status {
-                    message: ended_call(capability, &result),
-                    status,
-                });
+                let message = ended_call(capability, &result);
+                telemetry::record_error(&tracing::Span::current(), status, &message);
+                return Err(CommandFailure::Status { message, status });
             }
         }
         copied.status = status;

@@ -134,6 +134,15 @@ async fn a_message_past_the_last_place_shows_the_working_sign_until_its_turn_ans
     let waits = waits(&capture);
     assert_eq!(waits.len(), 1);
     assert_eq!(waits[0].0, "started");
+    assert_eq!(
+        capture
+            .events_where(
+                "dekopon_gatewayd::summary",
+                &[("summary.outcome", "queued"), ("summary.asked", "two")]
+            )
+            .len(),
+        1
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -157,6 +166,15 @@ async fn a_message_past_the_last_waiting_place_is_told_at_once() {
     assert_eq!(refused.replies(), [CAPACITY_REPLY]);
     assert!(waiting.replies().is_empty());
     assert_eq!(waits(&capture), [("line-full".to_owned(), 0)]);
+    assert_eq!(
+        capture
+            .events_where(
+                "dekopon_gatewayd::summary",
+                &[("summary.outcome", "busy"), ("summary.asked", "three")]
+            )
+            .len(),
+        1
+    );
     second.abort();
 }
 
@@ -397,6 +415,15 @@ async fn a_message_whose_route_is_gone_leaves_the_line_without_a_turn() {
     assert!(driver.replies().is_empty());
     assert_eq!(driver.rendered().last().unwrap(), "status:idle");
     assert_eq!(waits(&capture)[0].0, "route-lost");
+    assert_eq!(
+        capture
+            .events_where(
+                "dekopon_gatewayd::summary",
+                &[("summary.outcome", "route-lost"), ("summary.asked", "two")]
+            )
+            .len(),
+        1
+    );
     drop(fill(&runner));
 }
 

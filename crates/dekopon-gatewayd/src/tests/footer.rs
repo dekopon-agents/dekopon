@@ -251,26 +251,25 @@ async fn a_short_slack_image_answer_is_one_file_share_ending_with_its_footer() {
         }),
         "/upload" => json!({"uploaded":true}),
         "/api/files.completeUploadExternal" => json!({"ok":true,"files":[{"id":"f-generated"}]}),
+        "/api/files.info?file=f-generated" => {
+            json!({"ok":true,"file":{"shares":{"private":{"d0123abc":[{"thread_ts":"1712345678.000100","ts":"1712345678.000101"}]}}}})
+        }
         _ => json!({"ok":true,"channel":"d0123abc","ts":"1712345678.000101"}),
     });
     *base.lock() = http.base.clone();
-    slack(&http.base)
-        .driver()
-        .reply(
-            &ReplyTarget::Slack {
-                channel: "d0123abc".into(),
-                thread_ts: Some("1712345678.000100".into()),
-            },
-            OutboundReply::with_images("Here is your kitty.", generated_images(1)).with_footer(
-                Some(crate::progress::Footer::new(
-                    &["model-a".into()],
-                    1,
-                    Duration::from_secs(7),
-                )),
-            ),
-        )
-        .await
-        .unwrap();
+    let delivery = crate::progress::Delivery::send(
+        slack(&http.base).driver().as_ref(),
+        &ReplyTarget::Slack {
+            channel: "d0123abc".into(),
+            thread_ts: Some("1712345678.000100".into()),
+        },
+        OutboundReply::with_images("Here is your kitty.", generated_images(1)).with_footer(Some(
+            crate::progress::Footer::new(&["model-a".into()], 1, Duration::from_secs(7)),
+        )),
+    )
+    .await;
+    assert!(delivery.accepted());
+    assert_eq!(delivery.reply_id.as_deref(), Some("1712345678.000101"));
     let calls = http.calls();
     assert_eq!(
         calls.len(),

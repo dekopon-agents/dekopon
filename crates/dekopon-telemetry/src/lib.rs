@@ -68,6 +68,33 @@ where
     emit()
 }
 
+pub fn event_with_arrays(
+    name: &'static str,
+    mut fields: Vec<opentelemetry::KeyValue>,
+    arrays: impl IntoIterator<Item = EventStringArray>,
+    log: impl FnOnce(),
+) {
+    let mut native = EventStringArrays::new();
+    for EventStringArray { name, values } in arrays {
+        let strings: Vec<opentelemetry::StringValue> = values.into_iter().map(Into::into).collect();
+        native.push(EventStringArray {
+            name,
+            values: strings
+                .iter()
+                .cloned()
+                .map(opentelemetry::Value::String)
+                .collect(),
+        });
+        fields.push(opentelemetry::KeyValue::new(
+            name,
+            opentelemetry::Value::Array(opentelemetry::Array::String(strings)),
+        ));
+    }
+    tracing::Span::current().add_event(name, fields);
+    let _scope = Context::current().with_value(native).attach();
+    log();
+}
+
 pub fn link_span(execution: &tracing::Span, receipt: &tracing::Span) {
     let context = receipt.context();
     let span = context.span();

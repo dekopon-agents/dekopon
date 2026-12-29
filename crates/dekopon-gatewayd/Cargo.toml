@@ -15,6 +15,7 @@ categories = ["command-line-utilities", "network-programming"]
 include = ["src/**", "tests/**", "README.md", "Cargo.toml", "store-schema"]
 
 [dependencies]
+opentelemetry.workspace = true
 regex = "1"
 parking_lot.workspace = true
 arc-swap.workspace = true
@@ -84,7 +85,6 @@ dekopon-http-host = { workspace = true, features = ["native-test"] }
 ring.workspace = true
 rcgen.workspace = true
 tokio-rustls.workspace = true
-opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 tracing-opentelemetry.workspace = true
 dekopon-test-support = { path = "../dekopon-test-support" }

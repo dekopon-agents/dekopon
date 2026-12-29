@@ -156,7 +156,30 @@ where
     }
 }
 
+#[derive(Default)]
+struct Command {
+    name: String,
+    arguments: Option<String>,
+    status: u64,
+    error: Option<String>,
+}
+
+impl Command {
+    fn record(&mut self, fields: &mut Fields) {
+        if let Some(Value::String(args)) = fields.0.remove("shell.command.arguments") {
+            self.arguments = Some(args);
+        }
+        if fields.0.contains_key("shell.command.exit_code") {
+            self.status = fields.number("shell.command.exit_code");
+        }
+        if let Some(Value::String(error)) = fields.0.remove("shell.command.error") {
+            self.error = Some(error);
+        }
+    }
+}
+
 struct OpenSpan {
+    command: Option<Command>,
     span: tracing::Span,
     unsettled: Vec<&'static str>,
 }
@@ -172,6 +195,7 @@ impl Drop for OpenSpan {
 pub(crate) struct Replay {
     open: IndexMap<u64, OpenSpan>,
     pipelines: BTreeMap<u64, u64>,
+    pub(crate) commands: crate::CommandSummary,
 }
 
 impl Replay {
@@ -190,10 +214,15 @@ impl Replay {
             } => {
                 let open = self.span(parent).in_scope(|| match kind {
                     Kind::Script => OpenSpan {
+                        command: None,
                         span: script_span(),
                         unsettled: vec![OUTCOME],
                     },
                     Kind::Command => OpenSpan {
+                        command: Some(Command {
+                            name: fields.text("shell.command.name").to_owned(),
+                            ..Default::default()
+                        }),
                         span: labelled_command_span(
                             fields.text("shell.command.name"),
                             fields.text("shell.command.kind"),
@@ -214,6 +243,20 @@ impl Replay {
                 if let Some(open) = self.open.get_mut(&id) {
                     open.unsettled.retain(|name| !fields.0.contains_key(*name));
                     fields.record_on(&open.span);
+                    if let Some(command) = &mut open.command {
+                        command.record(&mut fields);
+                    }
+                    if fields.0.contains_key(OUTCOME)
+                        && let Some(command) = open.command.take()
+                    {
+                        self.commands.ended(
+                            &open.span,
+                            command.name,
+                            command.arguments,
+                            command.status,
+                            command.error,
+                        );
+                    }
                 }
             }
             TraceEvent::Close { id } => {
@@ -230,7 +273,17 @@ impl Replay {
 
     pub(crate) fn close_all(&mut self, fatal: &super::FatalError) {
         // Worker IDs can be reused, so close children first by reversing opening order.
-        while let Some((_, open)) = self.open.pop() {
+        while let Some((_, mut open)) = self.open.pop() {
+            if let Some(command) = open.command.take() {
+                let status = super::fatal_exit_code(fatal);
+                self.commands.ended(
+                    &open.span,
+                    command.name,
+                    command.arguments,
+                    status.get().into(),
+                    super::fatal_reason(fatal),
+                );
+            }
             for &field in &open.unsettled {
                 if field == OUTCOME {
                     super::record_fatal(&open.span, fatal);
@@ -256,5 +309,45 @@ fn log(warning: bool, name: &str, fields: &Fields) {
             error = fields.text("error"),
             "shell.script_process.debug"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interp::FatalError;
+    use dekopon_process::LimitExceeded;
+
+    #[test]
+    fn forced_commands_keep_the_shell_reason_except_on_cancellation() {
+        for fatal in [
+            FatalError::Limit(LimitExceeded::Steps { maximum: 3 }),
+            FatalError::Limit(LimitExceeded::Deadline { timeout_ms: 10 }),
+            FatalError::OutOfMemory,
+            FatalError::Limit(LimitExceeded::Cancelled),
+        ] {
+            let mut replay = Replay::default();
+            replay.apply(TraceEvent::Open {
+                id: 1,
+                parent: None,
+                kind: Kind::Command,
+                fields: Fields::default(),
+            });
+            replay.close_all(&fatal);
+            assert_eq!(replay.commands.exited_nonzero, 0);
+            if matches!(fatal, FatalError::Limit(LimitExceeded::Cancelled)) {
+                assert_eq!(replay.commands.failed, 0);
+            } else {
+                assert_eq!(replay.commands.failed, 1);
+                assert_eq!(
+                    replay.commands.first[0].reason,
+                    format!(
+                        "exit {}: {}",
+                        super::super::fatal_exit_code(&fatal),
+                        crate::interp::fatal_message(&fatal)
+                    )
+                );
+            }
+        }
     }
 }

@@ -197,6 +197,16 @@ async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
         first.stop().await;
         assert_eq!(world.posted(), [GOES_ON]);
         assert_eq!(world.events("gateway_sessions_abandoned"), 1);
+        assert_eq!(
+            world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd::summary",
+                    &[("summary.outcome", "cancelled")]
+                )
+                .len(),
+            1
+        );
         assert_eq!(world.told(), [PickUp::ByItself]);
         assert!(
             !journal_lines(&world.running()[0])

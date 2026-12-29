@@ -117,6 +117,16 @@ enum JobText {
 }
 
 impl JobOutput {
+    #[must_use]
+    pub fn last_line(&self) -> Option<&str> {
+        match &self.text {
+            JobText::Inline(text, _) => text,
+            JobText::Cut(window) => window.tail(),
+        }
+        .lines()
+        .next_back()
+    }
+
     pub fn inline(
         text: String,
         receipt: dekopon_core::spool::Receipt,

@@ -373,7 +373,7 @@ impl SlackReplier {
         &self,
         target: &LivenessTarget,
         task: Box<Pending>,
-    ) -> Result<(), TransportError> {
+    ) -> Result<String, TransportError> {
         let LivenessTarget::Slack {
             channel_id,
             initiator_user_id,
@@ -427,10 +427,11 @@ impl SlackReplier {
         let posted = self
             .post_message(channel_id, &body, &stopped, None, None)
             .await;
+        let timestamp;
         let cancelled = {
             let mut questions = self.questions.lock();
             let state = questions.take(&key);
-            let timestamp = match posted {
+            timestamp = match posted {
                 Ok(timestamp) => timestamp,
                 Err(failure) => {
                     if let PostFailure::Lost(PostFate::Unconfirmed, _) = &failure
@@ -452,7 +453,13 @@ impl SlackReplier {
             };
             match state {
                 Some(State::Posting { task, .. }) => {
-                    questions.insert(key, State::Open { timestamp, task });
+                    questions.insert(
+                        key,
+                        State::Open {
+                            timestamp: timestamp.clone(),
+                            task,
+                        },
+                    );
                     None
                 }
                 Some(
@@ -472,7 +479,7 @@ impl SlackReplier {
         if let Some(edit) = cancelled {
             self.close_question(edit).await;
         }
-        Ok(())
+        Ok(timestamp)
     }
 
     pub(crate) fn cancel_questions(

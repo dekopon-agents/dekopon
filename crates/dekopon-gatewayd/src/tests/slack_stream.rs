@@ -1897,6 +1897,7 @@ async fn files_follow_the_streamed_answer_and_a_question_or_a_quiet_ending_remov
     reply.images = generated_images(1);
     let delivery = turn.end(Terminal::Answered(reply)).await;
     assert!(delivery.accepted());
+    assert_eq!(delivery.reply_id.as_deref(), Some("1700000001.000100"));
     let shares = slack.of("files.completeUploadExternal");
     assert_eq!(shares.len(), 1);
     assert_eq!(shares[0]["channel_id"], CHANNEL);

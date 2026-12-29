@@ -68,6 +68,7 @@ pub(super) struct CallLines {
 }
 
 pub(crate) struct ProgressAdapter {
+    pub(crate) tally: Arc<super::Tally>,
     transport: String,
     calls: CallLines,
     events: Sender<QueuedEvent, Refuse>,
@@ -96,6 +97,7 @@ impl ProgressAdapter {
             notes: AtomicU32::new(0),
             counters,
             footer: Mutex::new("progress.footer", None),
+            tally: crate::summary::tally(),
             models: Mutex::new("progress.models", Default::default()),
         }
     }
@@ -150,6 +152,8 @@ impl ProgressAdapter {
     ) {
         if let Some(meter) = &mut self.models.lock().meter {
             meter.attempt(outcome, timing, wait, effort);
+        } else {
+            self.tally.call(outcome, timing);
         }
     }
 
@@ -160,6 +164,8 @@ impl ProgressAdapter {
     ) {
         if let Some(meter) = &mut self.models.lock().meter {
             meter.listened(outcome, timing);
+        } else {
+            self.tally.call(outcome, timing);
         }
     }
 
@@ -245,6 +251,18 @@ impl ProgressSink for ProgressAdapter {
         }
     }
 
+    fn tool_ended(&self, outcome: dekopon_core::SpanOutcome) {
+        self.tally.update(|activity| {
+            activity.tools += 1;
+            activity.failed_tools += u64::from(outcome != dekopon_core::SpanOutcome::Succeeded);
+        });
+    }
+
+    fn commands(&self, commands: dekopon_shell::CommandSummary) {
+        self.tally
+            .update(|activity| activity.commands.append(commands));
+    }
+
     fn tools_done(&self) {
         if let Some(meter) = &mut self.models.lock().meter {
             meter.tools_done();
@@ -252,6 +270,9 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn emit(&self, mut event: ProgressEvent) {
+        if let ProgressEvent::ModelTurn { turn, .. } = &event {
+            self.tally.update(|activity| activity.steps = *turn);
+        }
         if let Some(call) = CallLine::of(&event) {
             let CallLines {
                 driver,
@@ -290,6 +311,7 @@ impl ProgressSink for ProgressAdapter {
             models,
             outcome,
             elapsed,
+            turns,
             ..
         } = &mut event
         {
@@ -316,6 +338,12 @@ impl ProgressSink for ProgressAdapter {
                     models.push(child);
                 }
             }
+            self.tally.update(|activity| {
+                activity.steps = *turns;
+                for model in models.iter() {
+                    activity.model(model);
+                }
+            });
             *self.footer.lock() = match outcome {
                 SessionOutcome::Answered => {
                     let names = labels.as_deref().unwrap_or(models);

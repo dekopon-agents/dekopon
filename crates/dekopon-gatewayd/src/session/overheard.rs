@@ -159,8 +159,8 @@ impl FollowUp {
         self.receipts = Dispositions::new(vec![self.message.receive_span.clone()]);
         let queued = MessageOutcome::Queued.label();
         let span = message_span(&self.route, &self.message, &self.receipts);
-        span.record("outcome", queued);
-        span.in_scope(|| {
+        span.outcome(MessageOutcome::Queued);
+        span.span.in_scope(|| {
             crate::collection::record_received(&self.message);
             record_admission(&self.message, queued, depth, None);
         });
@@ -572,7 +572,7 @@ impl SessionGate {
         route: &BoundRoute,
         mut message: InboundMessage,
         table: Option<&FollowTable>,
-    ) -> Hearing<(Box<Admitting>, tracing::Span)> {
+    ) -> Hearing<(Box<Admitting>, Arc<crate::summary::Message>)> {
         let Some(table) = table.filter(|_| route.supports_follow(&message.conversation)) else {
             return Hearing::Ignored;
         };
@@ -613,7 +613,7 @@ impl SessionGate {
             listen(&mut message, id, invitation);
             let receipts = Dispositions::new(vec![message.receive_span.clone()]);
             let span = message_span(route, &message, &receipts);
-            let admitting = span.in_scope(|| {
+            let admitting = span.span.in_scope(|| {
                 Admitting::of(message, |message| {
                     self.admit_in(&mut floor, route, (message, Bid::Nothing), receipts, due)
                 })

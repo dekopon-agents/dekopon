@@ -105,6 +105,7 @@ impl Failures {
             }
         }
         ScriptFailures {
+            commands: CommandSummary::default(),
             fatal: self.fatal,
             continued: continued.finish(more),
             own: own.entries,
@@ -122,9 +123,80 @@ impl Failures {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct ScriptFailures {
+    #[serde(skip)]
+    pub commands: CommandSummary,
     fatal: Option<dekopon_core::SpanOutcome>,
     pub continued: FailedCommands,
     pub(super) own: Vec<Entry>,
+}
+
+#[derive(Debug, Default)]
+pub struct CommandSummary {
+    pub failed: u64,
+    pub exited_nonzero: u64,
+    pub first: Vec<CommandError>,
+}
+
+#[derive(Debug)]
+pub struct CommandError {
+    pub command: String,
+    pub reason: String,
+    pub span_id: Option<[u8; 8]>,
+}
+
+impl CommandSummary {
+    const LIMIT: usize = 3;
+
+    pub(crate) fn ended(
+        &mut self,
+        span: &tracing::Span,
+        mut command: String,
+        arguments: Option<String>,
+        status: u64,
+        error: Option<String>,
+    ) {
+        if matches!(status, 0 | 130 | 141) {
+            return;
+        }
+        let Some(reason) = error else {
+            self.exited_nonzero += 1;
+            return;
+        };
+        self.failed += 1;
+        if self.first.len() < Self::LIMIT {
+            if let Some(arguments) = arguments {
+                match serde_json::from_str::<Vec<String>>(&arguments) {
+                    Ok(args) => {
+                        for arg in args {
+                            command.push(' ');
+                            command.push_str(&arg);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "shell.command.arguments.cut");
+                        command.push(' ');
+                        command.push_str(&arguments);
+                    }
+                }
+            }
+            self.first.push(CommandError {
+                command,
+                reason,
+                span_id: dekopon_telemetry::span_trace_context(span).map(|parts| parts.span_id),
+            });
+        }
+    }
+
+    pub fn append(&mut self, other: Self) {
+        self.failed += other.failed;
+        self.exited_nonzero += other.exited_nonzero;
+        self.first.extend(
+            other
+                .first
+                .into_iter()
+                .take(Self::LIMIT.saturating_sub(self.first.len())),
+        );
+    }
 }
 
 impl ScriptFailures {
