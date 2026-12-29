@@ -18,6 +18,7 @@ use dekopon_shell::{
     JobControl, JobRefusal, JobSeed, JobWait, ProbeRun, RunCall, RunResult, ScriptOutcome,
     StartedSeed, Streams,
 };
+use dekopon_test_support::ExportedSpans;
 use parking_lot::Mutex;
 use tracing::{field::Visit, span};
 use tracing_subscriber::{
@@ -205,12 +206,17 @@ impl CapabilityInvoker for Provider {
                 let path = call.argv.last().unwrap().to_string();
                 if path == "busy.md" {
                     return RunResult::NotRun(CapabilityCallResult::Exited {
-                        status: std::num::NonZeroU8::MIN,
+                        status: std::num::NonZeroU8::new(75).unwrap(),
                         stderr: "out of memory".to_owned(),
                     });
                 }
-                if path == "held.md" || path == "lost.md" {
-                    while path == "held.md" && tree.check_active().is_ok() {
+                if path == "lost.md" {
+                    return RunResult::Uncertain(CapabilityCallResult::Unanswered {
+                        reason: "it may have completed".to_owned(),
+                    });
+                }
+                if path == "held.md" {
+                    while tree.check_active().is_ok() {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     return RunResult::Uncertain(CapabilityCallResult::Denied {
@@ -369,6 +375,91 @@ fn a_script_its_commands_and_a_providers_own_script_are_one_trace() {
     );
 }
 
+fn assert_command_times(spans: &ExportedSpans, outcome: &str, commands: &[(&str, Option<&str>)]) {
+    let script = spans.find("shell.script", &[]).unwrap();
+    let command = |name: &str| {
+        spans
+            .find(
+                "shell.command",
+                &[("shell.command.name", name), ("outcome", outcome)],
+            )
+            .unwrap_or_else(|| panic!("missing {outcome} command {name}"))
+    };
+    for &(name, parent) in commands {
+        let child = command(name);
+        let enclosing = parent.map(command);
+        let enclosing = enclosing.as_ref().unwrap_or(&script);
+        assert_eq!(
+            child.parent_span_id,
+            enclosing.span_context.span_id(),
+            "{name}"
+        );
+        assert!(enclosing.start_time <= child.start_time, "{name}");
+        assert!(
+            child.end_time <= enclosing.end_time,
+            "{name} outlasted {}",
+            parent.unwrap_or("shell.script")
+        );
+    }
+}
+
+#[test]
+fn a_script_span_lasts_for_its_sleep_command() {
+    let (spans, _guard) = ExportedSpans::install();
+    assert_eq!(check("sleep 2").exit_code, ExitCode::SUCCESS);
+    let script = spans.find("shell.script", &[]).unwrap();
+    let duration = script.end_time.duration_since(script.start_time).unwrap();
+    assert!(duration >= Duration::from_secs(2), "{duration:?}");
+    assert_command_times(&spans, "succeeded", &[("sleep", None)]);
+}
+
+#[test]
+fn a_function_span_lasts_through_its_child() {
+    let (spans, _guard) = ExportedSpans::install();
+    assert_eq!(check("f() { sleep 1; }; f").exit_code, ExitCode::SUCCESS);
+    assert_command_times(&spans, "succeeded", &[("sleep", Some("f")), ("f", None)]);
+}
+
+#[test]
+fn a_loop_span_lasts_through_its_child() {
+    let (spans, _guard) = ExportedSpans::install();
+    assert_eq!(
+        check("for x in 1; do sleep 1; done | cat").exit_code,
+        ExitCode::SUCCESS
+    );
+    assert_command_times(
+        &spans,
+        "succeeded",
+        &[
+            ("sleep", Some("{ ...; }")),
+            ("{ ...; }", None),
+            ("cat", None),
+        ],
+    );
+}
+
+#[test]
+fn a_deadline_closes_command_spans_before_their_parents() {
+    let (spans, _guard) = ExportedSpans::install();
+    let limits = Limits {
+        timeout: Duration::from_millis(700),
+        ..Limits::default()
+    };
+    let outcome = check_with(
+        "echo ready; f() { jq -n 'def f: f; f'; }; f",
+        limits,
+        &Provider::default(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::TIMEOUT, "{outcome:?}");
+    assert!(
+        spans
+            .find("shell.script", &[("outcome", "timed-out")])
+            .is_some()
+    );
+    assert_command_times(&spans, "succeeded", &[("echo", None)]);
+    assert_command_times(&spans, "timed-out", &[("jq", Some("f")), ("f", None)]);
+}
+
 #[test]
 fn a_check_past_its_time_limit_leaves_nothing_running_and_closes_its_spans() {
     let limits = Limits {
@@ -447,7 +538,7 @@ fn a_stop_ends_the_check_and_names_the_command_it_cut_off() {
     assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
     assert_eq!(
         outcome.output,
-        "said\nprobe.upper: denied: stopped while running; it may have completed\ndekopon-shell: script cancelled"
+        "said\nprobe.upper: stopped while running; it may have completed\ndekopon-shell: script cancelled"
     );
 }
 
@@ -477,7 +568,7 @@ fn a_file_read_cut_off_while_running_is_traced_as_stopped_and_not_as_denied() {
     );
     assert_eq!(
         traced_read("lost.md", whole, &Provider::default()),
-        read("denied")
+        ("failed".to_owned(), "5".to_owned())
     );
 
     let (stop, signal) = CancelSignal::pair();
@@ -507,10 +598,13 @@ fn text_over_the_message_limit_still_goes_through_a_pipe() {
 #[test]
 fn an_answer_over_the_message_limit_says_the_command_ran() {
     let outcome = check("huge");
-    assert_eq!(outcome.exit_code, ExitCode::DENIED);
-    assert!(
-        outcome.output.contains("it ran, but its answer is over"),
-        "{outcome:?}"
+    assert_eq!(outcome.exit_code, ExitCode::UNCERTAIN);
+    assert_eq!(
+        outcome.output,
+        format!(
+            "probe.upper: it ran, but its answer is over the {}-byte limit for one message; do not run it again to see it",
+            dekopon_broker_protocol::DEFAULT_MAX_FRAME_BYTES
+        )
     );
     assert_eq!(outcome.capability_calls, 1);
 }
@@ -600,7 +694,7 @@ fn a_command_the_gateway_cannot_start_stops_the_check_before_a_later_stage_answe
             &Provider::default(),
         );
         drop(held);
-        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{outcome:?}");
+        assert_eq!(outcome.exit_code, ExitCode::TEMPORARY, "{outcome:?}");
         assert!(
             outcome.output.starts_with("said\ndekopon-shell: all "),
             "{outcome:?}"
@@ -873,7 +967,7 @@ fn a_process_that_ignores_a_stop_is_killed_and_the_gateway_says_the_script_ended
         });
         assert_eq!(
             outcome.output,
-            "said\nprobe.upper: denied: stopped while running; it may have completed\ndekopon-shell: script cancelled"
+            "said\nprobe.upper: stopped while running; it may have completed\ndekopon-shell: script cancelled"
         );
         assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
         assert!(took >= Duration::from_secs(1), "{took:?}");
@@ -941,9 +1035,9 @@ fn job_of(script: &str) -> (Provider, StartedSeed, TreeContext) {
 fn check_last_call(script: &'static str, expected: &str) {
     for (first, exit, used) in [
         ("upper first", ExitCode::SUCCESS, 1),
-        ("cat lost.md", ExitCode::DENIED, 1),
+        ("cat lost.md", ExitCode::UNCERTAIN, 1),
         ("usage", ExitCode::SYNTAX, 0),
-        ("cat busy.md", ExitCode::FAILURE, 0),
+        ("cat busy.md", ExitCode::TEMPORARY, 0),
     ] {
         let limits = Limits::default();
         let tree = TreeContext::new(limits, CallBudget::new(1), shell_threads());
@@ -1016,6 +1110,14 @@ fn a_job_and_its_providers_script_are_one_process_killed_if_it_ignores_a_stop() 
 }
 
 #[test]
+fn a_job_reports_an_unanswered_command_and_its_status() {
+    let (provider, job, tree) = job_of("cat lost.md");
+    let outcome = job.run(&provider, &tree);
+    assert_eq!(outcome.exit_code.get(), 5);
+    assert_eq!(outcome.output.render(), "cat: fs: it may have completed");
+}
+
+#[test]
 fn an_append_in_a_jobs_own_process_starts_from_the_workspace_files_text() {
     let (provider, job, tree) = job_of("{ echo new >> notes.md; cat notes.md; }");
     let outcome = job.run(&provider, &tree);
@@ -1078,9 +1180,22 @@ fn an_append_in_a_scripts_own_process_stops_when_its_read_never_ran() {
     );
     assert_eq!(
         outcome.output,
-        "`>> busy.md` did not run: out of memory; a name that isn't in the workspace starts empty\n1\ncat: out of memory"
+        "`>> busy.md` did not run: out of memory; a name that isn't in the workspace starts empty\n75\ncat: out of memory"
     );
     assert_eq!(outcome.capability_calls, 0, "{outcome:?}");
+}
+
+#[test]
+fn the_model_sees_both_streams_in_order_but_a_providers_pipe_reads_only_child_stdout() {
+    let script = "echo first; echo warning >&2; echo last";
+    let shell = interpreter(Limits::default());
+    let model = shell.run(script, &Provider::default());
+    assert_eq!(model.output, "first\nwarning\nlast");
+
+    let (provider, job, tree) = job_of(&format!("own-script '{script}' | cat"));
+    let outcome = job.run(&provider, &tree);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(outcome.output.render(), "first\nlast");
 }
 
 #[test]

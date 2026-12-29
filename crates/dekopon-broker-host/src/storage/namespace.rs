@@ -201,9 +201,9 @@ fn map_durable_error(error: StorageHostError) -> durable::StorageError {
         StorageHostError::PermissionDenied | StorageHostError::GrantHostMismatch => {
             durable::StorageError::PermissionDenied
         }
-        StorageHostError::QuotaExceeded | StorageHostError::Arithmetic => {
-            durable::StorageError::QuotaExceeded
-        }
+        StorageHostError::Limit(_)
+        | StorageHostError::QuotaExceeded
+        | StorageHostError::Arithmetic => durable::StorageError::QuotaExceeded,
         StorageHostError::Busy => durable::StorageError::Busy,
         StorageHostError::Timeout => durable::StorageError::Timeout,
         StorageHostError::Unsupported => durable::StorageError::Unsupported,

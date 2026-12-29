@@ -338,21 +338,11 @@ impl State {
             return Ok(());
         }
         self.utf8.extend_from_slice(chunk);
-        let complete = match std::str::from_utf8(&self.utf8) {
-            Ok(_) => self.utf8.len(),
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(_) => {
-                return Err(CommandFailure::failed(
-                    "standard input is not valid UTF-8 text",
-                ));
-            }
-        };
-        for ch in std::str::from_utf8(&self.utf8[..complete])
-            .map_err(|_invalid_utf8| {
-                CommandFailure::failed("standard input is not valid UTF-8 text")
-            })?
-            .chars()
-        {
+        let text = super::utf8_prefix(&self.utf8).map_err(|_invalid_utf8| {
+            CommandFailure::failed("standard input is not valid UTF-8 text")
+        })?;
+        let complete = text.len();
+        for ch in text.chars() {
             if ch.is_whitespace() {
                 self.in_word = false;
             } else if !self.in_word {

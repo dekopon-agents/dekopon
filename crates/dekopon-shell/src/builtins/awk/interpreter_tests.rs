@@ -64,7 +64,8 @@ fn dynamic_formats_fail_at_the_current_record_with_their_refusal_variant() {
             panic!("usage error")
         };
         assert_eq!(outcome.exit_code, status);
-        assert_eq!(outcome.output, format!("ok\n{message}\n").as_bytes());
+        assert_eq!(outcome.output, b"ok\n");
+        assert_eq!(outcome.stderr, format!("{message}\n"));
     }
     let outcome = run_input(
         "awk -v fmt=% '{printf fmt}'",
@@ -84,7 +85,8 @@ fn dynamic_formats_fail_at_the_current_record_with_their_refusal_variant() {
         panic!("usage error")
     };
     assert_eq!(outcome.exit_code, status);
-    assert_eq!(outcome.output, format!("{message}\n").as_bytes());
+    assert!(outcome.output.is_empty());
+    assert_eq!(outcome.stderr, format!("{message}\n"));
 }
 
 #[test]
@@ -119,11 +121,9 @@ fn repeated_regex_searches_reread_the_interpreters_deadline() {
         },
     );
     assert_eq!(outcome.exit_code.get(), 124);
+    assert!(outcome.output.is_empty());
     assert_eq!(
-        std::str::from_utf8(&outcome.output)
-            .unwrap()
-            .strip_suffix('\n')
-            .unwrap(),
+        outcome.stderr.strip_suffix('\n').unwrap(),
         crate::interp::fatal_message(&crate::builtins::FatalError::Limit(
             dekopon_process::LimitExceeded::Deadline { timeout_ms: 100 }
         ))
@@ -775,7 +775,8 @@ fn invalid_utf8_input_fails_after_preserving_earlier_output() {
     let crate::builtins::CommandFailure::Status { message, .. } = expected else {
         panic!("usage error")
     };
-    assert_eq!(outcome.output, format!("x\n{message}\n").as_bytes());
+    assert_eq!(outcome.output, b"x\n");
+    assert_eq!(outcome.stderr, format!("{message}\n"));
 }
 
 #[test]

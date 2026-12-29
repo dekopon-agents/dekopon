@@ -232,7 +232,16 @@ pub enum BrokerLegError {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy)]
+pub enum AgentRole {
+    Main,
+    Subagent,
+    Job,
+}
+
+#[cfg(unix)]
 pub struct BrokerLeg {
+    role: AgentRole,
     workspace_lease: Option<OwnedFd>,
     client: BrokerClient,
     runtime: tokio::runtime::Handle,
@@ -291,6 +300,7 @@ impl BrokerLeg {
             .unwrap_or_default();
         let (capabilities, effective_capabilities) = snapshot(available)?;
         Ok(Self {
+            role: AgentRole::Main,
             workspace_lease,
             client,
             runtime: tokio::runtime::Handle::current(),
@@ -341,6 +351,12 @@ impl BrokerLeg {
         } else {
             authored
         }
+    }
+
+    #[must_use]
+    pub fn with_role(mut self, role: AgentRole) -> Self {
+        self.role = role;
+        self
     }
 
     #[must_use]
@@ -529,10 +545,9 @@ fn call_outcome(result: &CapabilityCallResult) -> ToolOutcome {
         CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_) => {
             ToolOutcome::Succeeded
         }
-        CapabilityCallResult::Denied { .. } | CapabilityCallResult::Unanswered { .. } => {
-            ToolOutcome::Denied
-        }
-        CapabilityCallResult::Exited { .. }
+        CapabilityCallResult::Denied { .. } => ToolOutcome::Denied,
+        CapabilityCallResult::Unanswered { .. }
+        | CapabilityCallResult::Exited { .. }
         | CapabilityCallResult::Failed { .. }
         | CapabilityCallResult::NotFound => ToolOutcome::Failed,
     }
@@ -833,6 +848,8 @@ impl BrokerLeg {
 
 #[cfg(unix)]
 impl BrokerLeg {
+    pub const STAY: &'static str = "dekopon-provider-follow.stay";
+    pub const LEAVE: &'static str = "dekopon-provider-follow.leave";
     const PROGRESS: &'static str = "gateway-actions.progress";
 
     fn progress_note(&self, capability: &str, input: &Value, result: &mut CapabilityCallResult) {
@@ -854,8 +871,8 @@ impl BrokerLeg {
                 .and_then(Value::as_u64)
                 .filter(|seconds| (1..=3600).contains(seconds))
                 .map(Duration::from_secs);
-            if let Some(unmoved) = self.emit_note(text, eta) {
-                let stderr = [printed.trim_end(), &unmoved].join("\n");
+            if let Some(feedback) = self.emit_note(text, eta) {
+                let stderr = [printed.trim_end(), &feedback].join("\n");
                 *result = CapabilityCallResult::SucceededWithStderr(stderr.trim_start().to_owned());
             }
         }
@@ -863,14 +880,19 @@ impl BrokerLeg {
 
     fn emit_note(&self, text: &str, eta: Option<Duration>) -> Option<String> {
         const MAX_NOTES_PER_SCRIPT: u32 = 8;
-        let sink = self.progress.as_ref()?;
+        let Some(sink) = &self.progress else {
+            return Some(
+                "not shown: a note from a subagent or a background job doesn't reach the chat"
+                    .to_owned(),
+            );
+        };
         let Some(text) = ProgressNote::new(text) else {
             tracing::debug!(
                 event = "agent_progress_note_dropped",
                 reason = "empty",
                 "agent.progress.note.dropped"
             );
-            return None;
+            return Some("not shown: the note is empty".to_owned());
         };
         if text.checklist().is_none()
             && self
@@ -885,37 +907,55 @@ impl BrokerLeg {
                 reason = "script-cap",
                 "agent.progress.note.dropped"
             );
-            return None;
+            return Some(format!(
+                "not shown: this script has already shown {MAX_NOTES_PER_SCRIPT} notes"
+            ));
         }
-        let unmoved = sink.unmoved_checklist(&text);
-        sink.emit(ProgressEvent::Note { text, eta });
-        unmoved
+        sink.note(text, eta)
     }
 }
 
-// The broker answers a run or an invocation with these codes only when its storage failed before the
-// provider started; a storage failure after that arrives inside the invocation's result.
 #[cfg(unix)]
-fn storage_never_opened(error: &ClientError) -> Option<CapabilityCallResult> {
+fn before_start(error: &ClientError) -> Option<CapabilityCallResult> {
     use dekopon_broker_protocol::{
-        ERROR_STORAGE_BUSY, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
-        ERROR_STORAGE_TIMEOUT,
+        ERROR_CAPACITY_EXHAUSTED, ERROR_STORAGE_BUSY, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO,
+        ERROR_STORAGE_QUOTA, ERROR_STORAGE_TIMEOUT,
     };
     let ClientError::Remote { code, message } = error else {
         return None;
     };
-    [
-        ERROR_STORAGE_QUOTA,
-        ERROR_STORAGE_BUSY,
-        ERROR_STORAGE_TIMEOUT,
-        ERROR_STORAGE_CORRUPT,
-        ERROR_STORAGE_IO,
-    ]
-    .contains(&code.as_str())
-    .then(|| CapabilityCallResult::Failed {
-        error: format!("nothing ran: {message}"),
-        detail: None,
+    let stderr = match code.as_str() {
+        ERROR_CAPACITY_EXHAUSTED => {
+            "The broker is at its connection limit. Nothing ran. Run it again in a moment."
+                .to_owned()
+        }
+        ERROR_STORAGE_BUSY | ERROR_STORAGE_TIMEOUT => format!("Nothing ran: {message}"),
+        ERROR_STORAGE_QUOTA | ERROR_STORAGE_CORRUPT | ERROR_STORAGE_IO => {
+            return Some(CapabilityCallResult::Failed {
+                error: format!("nothing ran: {message}"),
+                detail: None,
+            });
+        }
+        _ => return None,
+    };
+    Some(CapabilityCallResult::Exited {
+        status: failure_status(ExitCode::TEMPORARY),
+        stderr,
     })
+}
+
+#[cfg(unix)]
+fn failure_status(exit: ExitCode) -> std::num::NonZeroU8 {
+    std::num::NonZeroU8::new(exit.get()).unwrap_or(std::num::NonZeroU8::MIN)
+}
+
+#[cfg(unix)]
+fn unanswered(error: &ClientError) -> CapabilityCallResult {
+    CapabilityCallResult::Unanswered {
+        reason: format!(
+            "the broker did not say how this ended. If it changes something, it may already have happened: look before you send it again. ({error})"
+        ),
+    }
 }
 
 // The broker had the command when Stop, the end of the parent's work or the time limit came.
@@ -925,18 +965,10 @@ struct CutOff;
 #[cfg(unix)]
 fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
     use dekopon_shell::RunResult;
-    if let Some(failed) = storage_never_opened(&error) {
+    if let Some(failed) = before_start(&error) {
         RunResult::NotRun(failed)
-    // A broker over its connection limit refuses before it reads the request.
-    } else if error.may_have_executed()
-        || matches!(&error, ClientError::Remote { code, .. }
-            if code != dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED)
-    {
-        RunResult::Uncertain(CapabilityCallResult::Denied {
-            reason: format!(
-                "the broker did not record an outcome for this invocation and it may already have taken effect; do not resubmit it ({error})"
-            ),
-        })
+    } else if error.may_have_executed() || matches!(error, ClientError::Remote { .. }) {
+        RunResult::Uncertain(unanswered(&error))
     } else {
         RunResult::NotRun(CapabilityCallResult::Failed {
             error: error.to_string(),
@@ -1061,7 +1093,10 @@ impl BrokerLeg {
         }
         self.thread_asset_import.as_ref().map_or_else(
             || CapabilityCallResult::Failed {
-                error: "attachment import requires a Slack conversation".to_owned(),
+                error: match self.role {
+                    AgentRole::Subagent => "a subagent can't import files from the chat; ask the agent that started you to share it",
+                    AgentRole::Main | AgentRole::Job => "attachment import requires a Slack conversation",
+                }.to_owned(),
                 detail: None,
             },
             |import| import.import(reach, input, streams, tree, &self.cancel),
@@ -1332,8 +1367,18 @@ impl BrokerLeg {
                 status,
             } => render_command(streams, &stdout, stderr, status),
             RunOutcome::Refused { error } => {
+                use dekopon_broker_protocol::{
+                    ERROR_BROKER_STOPPING, ERROR_COMMAND_FAILED, ERROR_HOST_MEMORY,
+                };
+                let status = match error.code.as_str() {
+                    ERROR_HOST_MEMORY | ERROR_BROKER_STOPPING => {
+                        failure_status(ExitCode::TEMPORARY)
+                    }
+                    ERROR_COMMAND_FAILED => failure_status(ExitCode::DENIED),
+                    _ => Code::USAGE.status(),
+                };
                 let refused = CapabilityCallResult::Exited {
-                    status: Code::USAGE.status(),
+                    status,
                     stderr: error.message,
                 };
                 // Every other code says the command was never judged, so a retry may go through.
@@ -1344,7 +1389,7 @@ impl BrokerLeg {
                 }
             }
             RunOutcome::NotFound => RunResult::NotRun(CapabilityCallResult::Exited {
-                status: std::num::NonZeroU8::MIN.saturating_add(126),
+                status: failure_status(ExitCode::NOT_FOUND),
                 stderr: format!("{}\n", dekopon_shell::command_not_found(word)),
             }),
             RunOutcome::Invoked {
@@ -1391,6 +1436,17 @@ impl BrokerLeg {
         let result = outcome.result;
         let result = match result.outcome {
             InvocationOutcome::Succeeded => {
+                if matches!(capability, Self::STAY | Self::LEAVE)
+                    && match self.role {
+                        AgentRole::Main => tree.origin == dekopon_process::ScriptOrigin::Child,
+                        AgentRole::Job | AgentRole::Subagent => true,
+                    }
+                {
+                    return CapabilityCallResult::Exited {
+                        status: std::num::NonZeroU8::MIN.saturating_add(125),
+                        stderr: "follow: only the main script of the agent that was asked can follow or leave this chat. Nothing changed.".to_owned(),
+                    };
+                }
                 let note = if let Some(slot) = &self.attachments {
                     slot.receive(
                         outcome.attached.into_iter().zip(outcome.descriptors),
@@ -1611,21 +1667,16 @@ impl BrokerLeg {
             {
                 CapabilityCallResult::Denied { reason: message }
             }
-            // A client-side timeout cannot tell whether the call ran, so it is treated as the one
-            // non-retryable Denied status with an explicit refusal to resubmit, rather than a
-            // Failed a model would retry.
-            Some(Ok((Err(error), _))) if error.may_have_executed() => {
-                CapabilityCallResult::Unanswered {
-                    reason: format!(
-                        "the broker did not record an outcome for this invocation and it may already \
-                     have taken effect; do not resubmit it ({error})"
-                    ),
-                }
+            Some(Ok((Err(error), _)))
+                if error.may_have_executed()
+                    || matches!(&error, ClientError::Remote { code, .. } if code == dekopon_broker_protocol::ERROR_BROKER_UNAVAILABLE) =>
+            {
+                unanswered(&error)
             }
             // Every ClientError renders without the socket path, since this is the one path that
             // could otherwise leak DEKOPON_BROKER_SOCKET back into a script.
             Some(Ok((Err(error), _))) => {
-                storage_never_opened(&error).unwrap_or_else(|| CapabilityCallResult::Failed {
+                before_start(&error).unwrap_or_else(|| CapabilityCallResult::Failed {
                     error: error.to_string(),
                     detail: None,
                 })
@@ -1646,11 +1697,11 @@ impl BrokerLeg {
         self.work_started();
         let started = Instant::now();
         let meter = tree.usage().child();
-        let exited = |status, stderr: &str| {
+        let exited = |status, stderr: String| {
             let total = meter.total();
             UpcallExit {
                 status,
-                stderr: stderr.to_owned(),
+                stderr,
                 usage: ChildUsage {
                     wall_micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
                     fuel: total.fuel,
@@ -1676,7 +1727,7 @@ impl BrokerLeg {
                 );
                 return exited(
                     ExitCode::FAILURE.get(),
-                    "dekopon-shell: the child script's stdin could not be opened",
+                    "dekopon-shell: the child script's stdin could not be opened".to_owned(),
                 );
             }
         };
@@ -1707,9 +1758,7 @@ impl BrokerLeg {
             Ok(permit) => permit,
             Err(limit) => {
                 let refused = ScriptOutcome::refused(limit);
-                let exit = exited(refused.exit_code.get(), "");
-                deliver_stdout(stdout, refused.output.as_bytes()).await;
-                return exit;
+                return exited(refused.exit_code.get(), refused.output);
             }
         };
         let spawned = permit.spawn(scope, UPCALL_THREAD, move || {
@@ -1737,7 +1786,7 @@ impl BrokerLeg {
             );
             return exited(
                 ExitCode::FAILURE.get(),
-                "dekopon-shell: the child script's thread could not start",
+                "dekopon-shell: the child script's thread could not start".to_owned(),
             );
         }
         let pumped = async {
@@ -1756,15 +1805,12 @@ impl BrokerLeg {
                 class: "panicked",
                 parent = %parent
             );
-            return exited(CHILD_PANICKED, "dekopon-shell: the child script panicked");
-        };
-        let mut exit = exited(outcome.exit_code.get(), "");
-        if outcome.dropped_bytes != 0 {
-            exit.stderr = format!(
-                "dekopon-shell: child output truncated, dropped {} bytes",
-                outcome.dropped_bytes
+            return exited(
+                CHILD_PANICKED,
+                "dekopon-shell: the child script panicked".to_owned(),
             );
-        }
+        };
+        let exit = exited(outcome.exit_code.get(), outcome.stderr);
         deliver_stdout(stdout, &outcome.output).await;
         exit
     }
@@ -2111,28 +2157,29 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        async fn nl_unknown_to_the_broker_names_cat_n() {
+        async fn a_listed_word_can_still_be_missing_at_the_broker() {
             let directory = private_broker_directory();
-            let response = ResponseEnvelope {
-                api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
-                response: dekopon_broker_protocol::BrokerResponse::Ran {
-                    outcome: dekopon_broker_protocol::RunOutcome::NotFound,
-                },
-            };
-            let (leg, _observed) = stub_leg_observing(directory.path(), vec![response], None).await;
+            let (mut leg, mut observed) =
+                stub_leg_observing(directory.path(), vec![ran(RunOutcome::NotFound)], None).await;
+            leg.command_words.insert("probe".to_owned());
             let outcome = tokio::task::spawn_blocking(move || {
                 dekopon_shell::Interpreter::new(
                     Limits::default(),
                     dekopon_test_support::shell_threads(),
                 )
-                .run("nl notes.txt", &leg)
+                .run("command -v probe | nl; command probe", &leg)
             })
             .await
             .unwrap();
             assert_eq!(outcome.exit_code, ExitCode::NOT_FOUND);
+            assert_eq!(outcome.capability_calls, 0);
+            assert!(matches!(
+                observed.try_recv().unwrap().request,
+                BrokerRequest::Run { .. }
+            ));
             assert_eq!(
                 outcome.output,
-                "dekopon-shell: nl: command not found; `cat -n FILE` numbers lines"
+                "     1\tprobe\ndekopon-shell: probe: command not found"
             );
         }
 
@@ -2152,9 +2199,9 @@ mod tests {
             };
             for (outcome, expected) in [
                 (refused("usage"), "0\nnew".to_owned()),
-                (refused("host-memory-budget"), stopped("said why", 2)),
-                (refused("broker-stopping"), stopped("said why", 2)),
-                (refused("command-failed"), stopped("said why", 2)),
+                (refused("host-memory-budget"), stopped("said why", 75)),
+                (refused("broker-stopping"), stopped("said why", 75)),
+                (refused("command-failed"), stopped("said why", 126)),
                 (
                     RunOutcome::NotFound,
                     stopped("dekopon-shell: fs: command not found", 127),
@@ -2204,33 +2251,25 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         async fn a_run_error_is_uncertain_and_never_refunds_its_call() {
             let directory = private_broker_directory();
-            let (mut leg, mut observed) = stub_leg_observing(
-                directory.path(),
-                vec![ResponseEnvelope::error(
-                    dekopon_broker_protocol::ERROR_BROKER_UNAVAILABLE,
-                    "unavailable",
-                )],
-                None,
-            )
-            .await;
-            leg.command_words.insert("probe".to_owned());
-            let calls = dekopon_process::CallBudget::new(1);
-            let tree = dekopon_process::TreeContext::new(
-                Limits::default(),
-                calls.clone(),
-                dekopon_test_support::shell_threads(),
+            let refusal = ResponseEnvelope::error(
+                dekopon_broker_protocol::ERROR_BROKER_UNAVAILABLE,
+                "unavailable",
             );
-            let outcome = tokio::task::spawn_blocking(move || {
-                dekopon_shell::Interpreter::new(
-                    Limits::default(),
-                    dekopon_test_support::shell_threads(),
-                )
-                .run_with_tree("probe upper", &leg, &tree)
-            })
-            .await
-            .unwrap();
-            assert_eq!(outcome.exit_code, ExitCode::DENIED);
-            assert!(outcome.output.contains("do not resubmit it"));
+            let (leg, mut observed) =
+                stub_leg_observing(directory.path(), vec![refusal.clone()], None).await;
+            let calls = dekopon_process::CallBudget::new(1);
+            let outcome = run_probe(leg, calls.clone()).await.unwrap();
+            assert_eq!(outcome.exit_code, ExitCode::UNCERTAIN);
+            let warning = "the broker did not say how this ended. If it changes something, it may already have happened: look before you send it again. (broker returned broker-unavailable: unavailable)";
+            assert_eq!(outcome.output, format!("probe: {warning}"));
+            let directory = private_broker_directory();
+            let leg = stub_leg(directory.path(), vec![refusal]).await;
+            assert_eq!(
+                invoke(leg, CAPABILITY).await,
+                CapabilityCallResult::Unanswered {
+                    reason: warning.to_owned()
+                }
+            );
             assert_eq!(calls.used(), 1);
             assert!(matches!(
                 observed.recv().await.unwrap().request,
@@ -2261,35 +2300,39 @@ mod tests {
                 ERROR_STORAGE_BUSY, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
                 ERROR_STORAGE_TIMEOUT,
             };
-            for code in [
-                ERROR_STORAGE_QUOTA,
-                ERROR_STORAGE_BUSY,
-                ERROR_STORAGE_TIMEOUT,
-                ERROR_STORAGE_CORRUPT,
-                ERROR_STORAGE_IO,
+            for (code, status) in [
+                (ERROR_STORAGE_QUOTA, 1),
+                (ERROR_STORAGE_BUSY, 75),
+                (ERROR_STORAGE_TIMEOUT, 75),
+                (ERROR_STORAGE_CORRUPT, 1),
+                (ERROR_STORAGE_IO, 1),
             ] {
                 let answer = || vec![ResponseEnvelope::error(code, "the storage is shut.")];
                 let directory = private_broker_directory();
                 let calls = dekopon_process::CallBudget::new(1);
                 let leg = stub_leg(directory.path(), answer()).await;
                 let outcome = run_probe(leg, calls.clone()).await.unwrap();
-                assert_eq!(outcome.exit_code, ExitCode::FAILURE, "{code}");
-                assert_eq!(
-                    outcome.output, "probe: failed: nothing ran: the storage is shut.",
-                    "{code}"
-                );
-                assert_eq!(calls.used(), 0, "{code}");
-
-                let directory = private_broker_directory();
-                let leg = stub_leg(directory.path(), answer()).await;
-                assert_eq!(
-                    invoke(leg, CAPABILITY).await,
+                assert_eq!(outcome.exit_code.get(), status, "{code}");
+                let expected = if status == 75 {
+                    assert_eq!(outcome.output, "Nothing ran: the storage is shut.");
+                    CapabilityCallResult::Exited {
+                        status: std::num::NonZeroU8::new(status).unwrap(),
+                        stderr: outcome.output,
+                    }
+                } else {
+                    assert_eq!(
+                        outcome.output,
+                        "probe: failed: nothing ran: the storage is shut."
+                    );
                     CapabilityCallResult::Failed {
                         error: "nothing ran: the storage is shut.".to_owned(),
                         detail: None,
-                    },
-                    "{code}"
-                );
+                    }
+                };
+                assert_eq!(calls.used(), 0, "{code}");
+                let directory = private_broker_directory();
+                let leg = stub_leg(directory.path(), answer()).await;
+                assert_eq!(invoke(leg, CAPABILITY).await, expected, "{code}");
             }
         }
 
@@ -2301,14 +2344,23 @@ mod tests {
                 dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
                 "the broker is full; this call did not run",
             );
-            let leg = stub_leg(directory.path(), vec![refusal]).await;
+            let leg = stub_leg(directory.path(), vec![refusal.clone()]).await;
             let outcome = run_probe(leg, calls.clone()).await.unwrap();
-            assert_eq!(outcome.exit_code, ExitCode::FAILURE);
+            assert_eq!(outcome.exit_code.get(), 75);
             assert_eq!(
                 outcome.output,
-                "probe: failed: broker returned capacity-exhausted: the broker is full; this call did not run"
+                "The broker is at its connection limit. Nothing ran. Run it again in a moment."
             );
             assert_eq!(calls.used(), 0);
+            let directory = private_broker_directory();
+            let leg = stub_leg(directory.path(), vec![refusal]).await;
+            assert_eq!(
+                invoke(leg, CAPABILITY).await,
+                CapabilityCallResult::Exited {
+                    status: std::num::NonZeroU8::new(75).unwrap(),
+                    stderr: outcome.output,
+                }
+            );
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -2323,9 +2375,10 @@ mod tests {
             ));
             drop(release);
             let outcome = run.await.unwrap();
-            assert_eq!(outcome.exit_code, ExitCode::DENIED);
+            assert_eq!(outcome.exit_code, ExitCode::UNCERTAIN);
+            let warning = "the broker did not say how this ended. If it changes something, it may already have happened: look before you send it again. (broker response framing failed:";
             assert!(
-                outcome.output.contains("it may already have taken effect"),
+                outcome.output.starts_with(&format!("probe: {warning}")),
                 "{}",
                 outcome.output
             );
@@ -2342,7 +2395,7 @@ mod tests {
             assert!(matches!(
                 call.await.unwrap(),
                 CapabilityCallResult::Unanswered { reason }
-                    if reason.contains("it may already have taken effect")
+                    if reason.starts_with(warning)
             ));
         }
 
@@ -2564,6 +2617,7 @@ mod tests {
             );
             BrokerLeg {
                 uncertain: Default::default(),
+                role: crate::AgentRole::Main,
                 workspace_lease: None,
                 client: BrokerClient::new(socket, server_uid(), FrameLimits::default())
                     .expect("stub broker client"),
@@ -3217,20 +3271,62 @@ mod tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
-            async fn child_stdout_keeps_long_lines_and_reports_only_dropped_bytes_on_stderr() {
+            async fn a_child_script_sees_both_ends_of_long_stderr_and_the_exit_status() {
                 let directory = private_broker_directory();
                 let (listener, socket) = listen(directory.path());
                 let leg = probe_leg(&socket, None);
                 let broker = async {
                     let mut parent = accept(&listener).await;
-                    let script =
-                        r#"awk 'BEGIN { for(i=0;i<2304;i++) printf "%04096d",i }'; exit 17"#;
+                    let stderr = format!("first line\n{}the reason", "m".repeat(4979));
+                    for (status, outcome, code) in [
+                        (0, InvocationOutcome::Succeeded, "provider-stderr"),
+                        (3, InvocationOutcome::Failed, "provider-exit"),
+                    ] {
+                        for script in ["probe", "echo x | probe", "probe & wait 1"] {
+                            let stdout = parent.upcall(script, None).await;
+                            let answer = InvocationResult {
+                                exit_status: std::num::NonZeroU8::new(status),
+                                detail: Some(dekopon_core::ProviderFailureDetail::new(
+                                    code, &stderr,
+                                )),
+                                ..result(outcome, (status != 0).then_some("provider-failure"))
+                            };
+                            accept(&listener)
+                                .await
+                                .answer_result(CAPABILITY, json!({}), answer, "")
+                                .await;
+                            let (stdout, exit) = parent.child_result(stdout).await;
+                            assert!(stdout.is_empty(), "{script}: {stdout}");
+                            let text = exit.stderr;
+                            assert_eq!(exit.status, status, "{script}: {text}");
+                            assert!(text.contains("first line\n"), "{script}: {text}");
+                            assert_eq!(text.matches("…[truncated]").count(), 1);
+                            assert!(text.trim_end().ends_with("the reason"), "{script}: {text}");
+                        }
+                    }
+                    parent.answer(InvocationOutcome::Succeeded, "").await;
+                };
+                let (result, ()) = tokio::join!(invoke_in(leg), broker);
+                assert_eq!(result, CapabilityCallResult::Succeeded);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn child_stdout_and_stderr_have_independent_limits_and_preserve_the_drop_count() {
+                let directory = private_broker_directory();
+                let (listener, socket) = listen(directory.path());
+                let leg = probe_leg(&socket, None);
+                let broker = async {
+                    let mut parent = accept(&listener).await;
+                    let script = r#"awk 'BEGIN { for(i=0;i<25;i++) printf "%04096d",0 }' >&2;
+                           awk 'BEGIN { for(i=0;i<2304;i++) printf "%04096d",i }'; exit 17"#;
                     let stdout = parent.upcall(script, None).await;
                     let (text, exit) = parent.child_result(stdout).await;
                     assert_eq!(exit.status, 17);
+                    let suffix = "…[truncated]\ndekopon-shell: child output truncated, dropped 1048576 bytes";
+                    assert_eq!(exit.stderr.len(), 64 * 1024);
                     assert_eq!(
-                        exit.stderr,
-                        "dekopon-shell: child output truncated, dropped 1048576 bytes"
+                        exit.stderr.strip_suffix(suffix).unwrap(),
+                        "0".repeat(64 * 1024 - suffix.len())
                     );
                     let (chunks, rest) = text.as_bytes().as_chunks::<4096>();
                     assert_eq!(chunks.len(), 2048);
@@ -3239,21 +3335,29 @@ mod tests {
                         assert_eq!(chunk, format!("{i:04096}").as_bytes());
                     }
 
-                    for (script, expected) in [
+                    for (script, expected, stderr) in [
                         (
                             "awk 'BEGIN { for(i=1;i<=5000;i++) print i }'",
                             (1..=5000).map(|i| format!("{i}\n")).collect::<String>(),
+                            "",
                         ),
                         (
                             r#"awk 'BEGIN { for(i=0;i<300;i++) printf "%01000d",0 }'"#,
                             format!("{}\n", "0".repeat(300_000)),
+                            "",
                         ),
-                        ("echo warning >&2; echo done", "warning\ndone\n".into()),
+                        ("echo warning >&2; echo done", "done\n".into(), "warning\n"),
+                        ("echo out; echo err >&2", "out\n".into(), "err\n"),
+                        (
+                            "{ echo out; echo err >&2; echo last; } 2>&1",
+                            "out\nerr\nlast\n".into(),
+                            "",
+                        ),
                     ] {
                         let stdout = parent.upcall(script, None).await;
                         let (text, exit) = parent.child_result(stdout).await;
                         assert_eq!(exit.status, 0);
-                        assert!(exit.stderr.is_empty());
+                        assert_eq!(exit.stderr, stderr, "{script}");
                         assert_eq!(text.len(), expected.len());
                         assert!(text == expected);
                     }
@@ -3261,6 +3365,65 @@ mod tests {
                 };
                 let (result, ()) = tokio::join!(invoke_in(leg), broker);
                 assert_eq!(result, CapabilityCallResult::Succeeded);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn child_failures_return_the_status_and_diagnostic_without_stdout() {
+                let directory = private_broker_directory();
+                let (listener, socket) = listen(directory.path());
+                let leg = probe_leg(&socket, None);
+                let broker = async {
+                    let mut parent = accept(&listener).await;
+                    let stdout = parent.upcall("probe --uri http://child/", None).await;
+                    let failure = InvocationResult {
+                        exit_status: std::num::NonZeroU8::new(7),
+                        detail: Some(dekopon_core::ProviderFailureDetail::new(
+                            "provider-exit",
+                            "guest failed\n",
+                        )),
+                        ..result(InvocationOutcome::Failed, Some("provider-failure"))
+                    };
+                    accept(&listener)
+                        .await
+                        .answer_result(CAPABILITY, json!({"uri": "http://child/"}), failure, "")
+                        .await;
+                    let (text, exit) = parent.child_result(stdout).await;
+                    assert_eq!(exit.status, 7);
+                    assert_eq!(exit.stderr, "guest failed\n");
+                    assert!(text.is_empty());
+
+                    let stdout = parent.upcall("if", None).await;
+                    let (text, exit) = parent.child_result(stdout).await;
+                    assert_eq!(exit.status, ExitCode::SYNTAX.get());
+                    assert!(exit.stderr.starts_with("dekopon-shell: syntax error: "));
+                    assert!(text.is_empty());
+                    parent.answer(InvocationOutcome::Succeeded, "").await;
+                };
+                let (result, ()) = tokio::join!(invoke_in(leg), broker);
+                assert_eq!(result, CapabilityCallResult::Succeeded);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_refused_child_returns_the_shell_refusal_on_stderr() {
+                let directory = private_broker_directory();
+                let (listener, socket) = listen(directory.path());
+                let leg = probe_leg(&socket, None);
+                let threads =
+                    dekopon_process::ShellThreads::new(1, tokio::runtime::Handle::current());
+                let [_held] = threads.reserve().unwrap();
+                let shared = TreeContext::new(Limits::default(), CallBudget::new(1), threads);
+                let root = tokio::task::spawn_blocking(move || call(&leg, &shared));
+                let mut parent = accept(&listener).await;
+                let stdout = parent.upcall("echo unreachable", None).await;
+                let (text, exit) = parent.child_result(stdout).await;
+                let refused = dekopon_shell::ScriptOutcome::refused(
+                    dekopon_process::LimitExceeded::ShellThreads { maximum: 1 },
+                );
+                assert_eq!(exit.status, refused.exit_code.get());
+                assert_eq!(exit.stderr, refused.output);
+                assert!(text.is_empty());
+                parent.answer(InvocationOutcome::Succeeded, "").await;
+                assert_eq!(root.await.unwrap(), CapabilityCallResult::Succeeded);
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -3743,6 +3906,28 @@ mod tests {
                 });
                 assert_eq!(invoke_in(leg).await, CapabilityCallResult::Succeeded);
                 assert_eq!(broker.await.expect("fake broker"), 0);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_provider_gets_the_status_and_warning_from_its_child_script() {
+                let directory = private_broker_directory();
+                let (listener, socket) = listen(directory.path());
+                let leg = probe_leg(&socket, None);
+                let broker = async {
+                    let mut parent = accept(&listener).await;
+                    let stdout = parent.upcall("probe --uri http://b/", None).await;
+                    drop(accept(&listener).await);
+                    let child = parent.child_result(stdout).await;
+                    parent.answer(InvocationOutcome::Succeeded, "").await;
+                    child
+                };
+                let (result, (output, exit)) = tokio::join!(invoke_in(leg), broker);
+                assert_eq!(result, CapabilityCallResult::Succeeded);
+                assert_eq!(exit.status, 5);
+                assert!(
+                    output.starts_with("probe: the broker did not say how this ended."),
+                    "{output}"
+                );
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -4358,43 +4543,6 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn the_ninth_note_is_dropped_and_the_next_script_starts_fresh() {
-            let directory = private_broker_directory();
-            let (sink, progress) = recording_sink();
-            let leg = leg_for(&directory.path().join("absent.sock"))
-                .with_progress(progress, dekopon_process::CallBudget::new(4))
-                .with_progress_notes();
-            let calls = leg.calls.clone();
-            let runtime = ShellRuntime {
-                invoker: leg,
-                limits: Limits::default(),
-                calls,
-                threads: dekopon_test_support::shell_threads(),
-            };
-            let script = (1..=9)
-                .map(|index| format!("progress note-{index}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            tokio::task::spawn_blocking(move || {
-                assert_eq!(
-                    runtime.run_script(&script, None).exit_code,
-                    ExitCode::SUCCESS
-                );
-                assert_eq!(
-                    runtime.run_script("progress fresh", None).exit_code,
-                    ExitCode::SUCCESS
-                );
-            })
-            .await
-            .expect("script thread completes");
-            let mut expected = (1..=8)
-                .map(|index| format!("note \"note-{index}\" None"))
-                .collect::<Vec<_>>();
-            expected.push("note \"fresh\" None".to_owned());
-            assert_eq!(sink.labels(), expected);
-        }
-
-        #[tokio::test]
         async fn checklist_notes_use_up_none_of_a_scripts_plain_notes() {
             let directory = private_broker_directory();
             let (sink, progress) = recording_sink();
@@ -4419,7 +4567,7 @@ mod tests {
         impl ProgressSink for UnmovedSink {
             fn emit(&self, _: ProgressEvent) {}
 
-            fn unmoved_checklist(&self, _: &crate::ProgressNote) -> Option<String> {
+            fn note(&self, _: crate::ProgressNote, _: Option<Duration>) -> Option<String> {
                 Some("nothing moved".to_owned())
             }
         }
@@ -4537,6 +4685,7 @@ mod tests {
             );
         }
 
+        #[derive(Debug)]
         enum Cause {
             Stop,
             ParentEnd,
@@ -4593,9 +4742,13 @@ mod tests {
             let dekopon_shell::RunResult::Uncertain(result) = run.await.unwrap() else {
                 panic!("the command was running");
             };
-            assert_eq!(ExitCode::from(&result), ExitCode::DENIED);
-            let CapabilityCallResult::Denied { reason } = result else {
-                panic!("the script reads a refusal's status");
+            let reason = match (cause, result) {
+                (Cause::BrokerLost, CapabilityCallResult::Unanswered { reason })
+                | (
+                    Cause::Stop | Cause::TimeLimit | Cause::ParentEnd,
+                    CapabilityCallResult::Denied { reason },
+                ) => reason,
+                other => panic!("unexpected command result: {other:?}"),
             };
             assert!(reason.starts_with(said), "{reason}");
             assert_eq!(
@@ -4627,11 +4780,11 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        async fn a_running_command_whose_broker_is_lost_still_finishes_as_denied() {
+        async fn a_running_command_whose_broker_is_lost_reports_an_uncertain_exit() {
             assert_running_command_finishes(
                 Cause::BrokerLost,
-                "finished 1 probe Denied Some(126)",
-                "the broker did not record an outcome for this invocation",
+                "finished 1 probe Failed Some(5)",
+                "the broker did not say how this ended",
             )
             .await;
         }

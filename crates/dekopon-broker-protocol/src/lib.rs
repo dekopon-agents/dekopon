@@ -62,6 +62,8 @@ use tokio::net::UnixStream;
 pub const PROTOCOL_VERSION: &str = "dekopon.dev/broker/v1alpha2";
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 pub const HARD_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_STDERR_BYTES: usize = 64 * 1024;
+pub const STDERR_TRUNCATION_MARKER: &str = "\u{2026}[truncated]";
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ERROR_UNAUTHENTICATED: &str = "unauthenticated";
 const ERROR_UNMAPPED_SUBJECT: &str = "unmapped-subject";
@@ -101,6 +103,9 @@ pub const ERROR_STORAGE_ABSENT: &str = "storage-absent";
 pub const MAX_CARRIED_THREADS: usize = 8_000;
 
 pub const ERROR_CAPACITY_EXHAUSTED: &str = "capacity-exhausted";
+pub const ERROR_HOST_MEMORY: &str = "host-memory-budget";
+pub const ERROR_BROKER_STOPPING: &str = "broker-stopping";
+pub const ERROR_COMMAND_FAILED: &str = "command-failed";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ProtocolVersion {

@@ -752,13 +752,13 @@ impl Jobs {
                 id,
                 keeper,
                 anchor,
-                starter: trace,
                 file,
                 completion: None,
                 permit: Some(permit),
-                completed_trace: None,
-                completed_span: None,
+                trace: None,
+                span: tracing::Span::none(),
             },
+            starter: trace,
             signal,
             thread,
         })
@@ -855,12 +855,9 @@ impl Jobs {
         self.ended.notify_all();
         if let Some((result, (waited, _), text, after, (turn_received_at, invitation))) = finished {
             let outcome = result.outcome;
-            let record = || record_finish(&run.anchor, id, &result, after, Execution::Background);
-            if let Some(span) = &run.completed_span {
-                span.in_scope(record);
-            } else {
-                record();
-            }
+            run.span.in_scope(|| {
+                record_finish(&run.anchor, id, &result, after, Execution::Background);
+            });
             tracing::debug!(
                 event = "gateway_job_finished",
                 job.id = id.get(),
@@ -882,7 +879,7 @@ impl Jobs {
                         body,
                         receipt: JobNotice { result, metadata },
                     },
-                    trace: run.completed_trace,
+                    trace: run.trace,
                     ended: std::time::SystemTime::now(),
                     withdrawal: Withdrawal::default(),
                     turn_received_at,
@@ -1583,6 +1580,7 @@ struct Slot {
 
 pub(crate) struct Admitted {
     pub(crate) run: JobRun,
+    starter: Option<TraceParent>,
     pub(crate) signal: CancelSignal,
     pub(crate) thread: crate::threads::Ticket,
 }
@@ -1907,18 +1905,15 @@ pub(crate) struct JobRun {
     id: JobId,
     keeper: Keeper,
     anchor: Anchor,
-    starter: Option<TraceParent>,
     file: Option<Arc<JobFile>>,
     completion: Option<dekopon_shell::JobCompletion>,
     permit: Option<Permit>,
-    completed_trace: Option<TraceParent>,
-    completed_span: Option<tracing::Span>,
+    trace: Option<TraceParent>,
+    span: tracing::Span,
 }
 
 impl JobRun {
-    fn finish_with_trace(mut self, ended: Ended, trace: Option<TraceParent>, span: tracing::Span) {
-        self.completed_trace = trace;
-        self.completed_span = Some(span);
+    fn finish(mut self, ended: Ended) {
         if let Some(permit) = self.permit.take() {
             self.jobs.finish(&self, ended, permit);
         }
@@ -2193,6 +2188,7 @@ impl JobContext {
         Some(
             nested.bind(
                 leg.with_identifiers(identifiers)
+                    .with_role(dekopon_agent::AgentRole::Job)
                     .with_cancel_signal(signal)
                     .with_thread_asset_import(self.thread_asset_import.clone()),
             ),
@@ -2292,38 +2288,10 @@ impl Started {
             tree,
             signal,
         } = self;
-        let span = tracing::info_span!(
-            target: "job",
-            parent: None,
-            "gateway.job",
-            job.id = run.id.get(),
-        );
-        if let Some(parent) = run.starter {
-            dekopon_telemetry::link_remote(
-                &span,
-                dekopon_telemetry::TraceContextParts {
-                    trace_id: parent.trace_id(),
-                    span_id: parent.parent_id(),
-                    flags: parent.flags(),
-                },
-            );
-        }
-        let parent = span.in_scope(current_trace_parent);
-        let identifiers = span.in_scope(IdSequence::for_session);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            span.in_scope(|| context.run(seed, &tree, signal, identifiers))
-        }));
-        match result {
-            Ok(ended) => run.finish_with_trace(ended, parent, span),
-            Err(panic) => {
-                run.finish_with_trace(
-                    Ended::abandoned("[gateway: the job stopped before it could finish]"),
-                    parent,
-                    span,
-                );
-                std::panic::resume_unwind(panic);
-            }
-        }
+        let ended = run
+            .span
+            .in_scope(|| context.run(seed, &tree, signal, IdSequence::for_session()));
+        run.finish(ended);
     }
 }
 
@@ -2348,9 +2316,10 @@ impl JobControl for JobContext {
         let tree = self.tree(&seed);
         let started =
             Interpreter::new(self.limits, tree.shell_threads().clone()).start_seed(seed, &tree)?;
-        let text = &Arc::clone(started.seed().text());
+        let text = started.seed().text();
         let Admitted {
             mut run,
+            starter,
             signal,
             thread,
         } = self.jobs.admit_to(
@@ -2362,14 +2331,43 @@ impl JobControl for JobContext {
         )?;
         run.completion = Some(started.seed().completion.clone());
         let id = run.id;
+        let head = dekopon_core::bounded_attribute(text);
+        let agent = run.anchor.agent();
+        let conversation = run.anchor.conversation().key();
+        let subject = run.anchor.subject().canonical();
+        run.span = tracing::info_span!(
+            target: "job",
+            parent: None,
+            "gateway.job",
+            job.id = id.get(),
+            parent.trace_id = starter.map(|parent| tracing::field::display(parent.trace())),
+            gen_ai.agent.name = %agent,
+            conversation.id = %conversation,
+            subject = %subject,
+            job.script.head = head.as_ref(),
+        );
+        if let Some(parent) = starter {
+            dekopon_telemetry::link_remote(
+                &run.span,
+                dekopon_telemetry::TraceContextParts {
+                    trace_id: parent.trace_id(),
+                    span_id: parent.parent_id(),
+                    flags: parent.flags(),
+                },
+            );
+        }
+        if !run.span.is_disabled() {
+            run.trace = run.span.in_scope(current_trace_parent);
+        }
         tracing::info!(name: "job.started", target: "job", {
             job.id = %id,
+            job.trace_id = run.trace.map(|job| tracing::field::display(job.trace())),
             job.deadline_ms = tree.remaining().as_millis() as u64,
-            job.script.head = %dekopon_core::bounded_display(text).text(),
+            job.script.head = head.as_ref(),
             job.script.bytes = text.len(),
-            agent = %self.anchor.agent(),
-            conversation.id = %self.anchor.conversation().key(),
-            subject = %self.anchor.subject().canonical(),
+            agent = %agent,
+            conversation.id = %conversation,
+            subject = %subject,
         }, "job.started");
         let mut context = self.clone();
         context.job = Some(id);
@@ -2385,10 +2383,7 @@ impl JobControl for JobContext {
             signal,
         };
         let _runtime = self.runtime.enter();
-        let subscriber = tracing::dispatcher::get_default(Clone::clone);
-        match thread.spawn(crate::threads::Work::Job, move || {
-            tracing::dispatcher::with_default(&subscriber, || started.run());
-        }) {
+        match thread.spawn(crate::threads::Work::Job, move || started.run()) {
             Ok(result) => drop(result),
             Err(error) => dekopon_core::error_event!(
                 event: "gateway_job_thread_failed",

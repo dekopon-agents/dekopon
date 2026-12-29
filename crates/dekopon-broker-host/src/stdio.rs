@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dekopon_broker_protocol::Streams;
+pub use dekopon_broker_protocol::{MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER};
 use dekopon_concurrency::Mutex;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
@@ -16,8 +17,6 @@ use crate::bindings::dekopon::stdio::streams as wit;
 
 // Lowered before the read buffer is allocated, so a guest cannot ask the host for 4 GiB.
 pub const MAX_READ_BYTES: u32 = 256 * 1024;
-pub const MAX_STDERR_BYTES: usize = 64 * 1024;
-pub const STDERR_TRUNCATION_MARKER: &str = "\u{2026}[truncated]";
 pub const ZERO_FAILURE_STATUS_NOTE: &str =
     "provider reported failure with exit status 0; reported as status 1\n";
 // Handles live in the host table, outside the guest's memory limit, so a guest may not mint them

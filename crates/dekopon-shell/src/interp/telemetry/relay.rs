@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, fmt};
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tracing::{
@@ -160,9 +161,16 @@ struct OpenSpan {
     unsettled: Vec<&'static str>,
 }
 
+impl Drop for OpenSpan {
+    fn drop(&mut self) {
+        // tracing-opentelemetry uses the last exit as the span's end time.
+        drop(self.span.enter());
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Replay {
-    open: BTreeMap<u64, OpenSpan>,
+    open: IndexMap<u64, OpenSpan>,
     pipelines: BTreeMap<u64, u64>,
 }
 
@@ -209,7 +217,7 @@ impl Replay {
                 }
             }
             TraceEvent::Close { id } => {
-                self.open.remove(&id);
+                self.open.shift_remove(&id);
             }
             TraceEvent::Log {
                 span,
@@ -221,8 +229,9 @@ impl Replay {
     }
 
     pub(crate) fn close_all(&mut self, reason: &str) {
-        for open in std::mem::take(&mut self.open).into_values().rev() {
-            for field in open.unsettled {
+        // Worker IDs can be reused, so close children first by reversing opening order.
+        while let Some((_, open)) = self.open.pop() {
+            for &field in &open.unsettled {
                 open.span.record(field, reason);
             }
         }

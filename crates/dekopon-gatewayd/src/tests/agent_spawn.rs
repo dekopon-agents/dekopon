@@ -3123,6 +3123,12 @@ async fn each_ending_is_under_the_answer_once_in_the_foreground_and_after_wait()
                 "{result}"
             );
             assert!(!output.contains(&format!("[{id} ")), "{result}");
+            assert_eq!(subagent_field(&capture, "gen_ai.agent.name"), "writer");
+            assert_eq!(
+                subagent_field(&capture, "gen_ai.operation.name"),
+                "invoke_agent"
+            );
+            assert_eq!(subagent_field(&capture, "subagent.task"), "review");
             assert_eq!(subagent_field(&capture, "subagent.id"), id);
             assert_eq!(subagent_field(&capture, "subagent.outcome"), ending);
             assert_eq!(subagent_field(&capture, "subagent.model"), "local-qwen");

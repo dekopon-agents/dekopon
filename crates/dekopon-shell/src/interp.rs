@@ -13,6 +13,7 @@ pub(crate) use case_pattern::{UnsupportedBracket, validate_pattern};
 mod file_operand;
 pub(crate) use file_operand::reads_workspace;
 mod live;
+mod lookup;
 use live::Live;
 mod nesting;
 mod place;
@@ -58,7 +59,7 @@ use crate::{
         Change, Collection, Definition, Files, FinishedFile, FinishedFiles, JobPart, JobRouting,
         LocalJobs, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Stored, Writer, WrittenFiles,
     },
-    limits::{Budget, OutputBuffer, OutputStream},
+    limits::{Audience, Budget, OutputBuffer, OutputStream},
     parser::{ParseError, Refusal, Script, arithmetic_integer, parse_subscript},
     value::display,
 };
@@ -120,6 +121,7 @@ enum BuiltinMode {
 enum ParsedStream<'a> {
     Cat(&'a [String]),
     Base64(&'a [String]),
+    Tr(builtins::text::tr::Translation),
     Lines(builtins::text::lines::Selection),
     Headed(
         builtins::text::lines::Selection,
@@ -138,7 +140,7 @@ enum ParsedStream<'a> {
     ),
     Jq(builtins::jq::Options),
     Awk(builtins::awk::Options),
-    Number(&'a mut builtins::misc::LineNumbers),
+    Number(&'a mut builtins::text::nl::LineNumbers),
 }
 
 impl ParsedStream<'_> {
@@ -155,6 +157,7 @@ impl ParsedStream<'_> {
             }
             Self::Cat(_)
             | Self::Base64(_)
+            | Self::Tr(_)
             | Self::Lines(_)
             | Self::Headed(..)
             | Self::Text(_)
@@ -190,6 +193,9 @@ impl ParsedStream<'_> {
             Self::Jq(options) => {
                 builtins::jq::stream(options, &mut reader, budget, emit).map(|()| ExitCode::SUCCESS)
             }
+            Self::Tr(translation) => translation
+                .run(&mut reader, budget, emit)
+                .map(|()| ExitCode::SUCCESS),
             Self::Base64(arguments) => {
                 builtins::encode::stream(arguments, &mut reader, budget, emit)
                     .map(|()| ExitCode::SUCCESS)
@@ -216,6 +222,7 @@ impl ParsedStream<'_> {
             Self::TextIn(operation, _) => operation.failure_status(),
             Self::Cat(_)
             | Self::Base64(_)
+            | Self::Tr(_)
             | Self::Lines(_)
             | Self::Headed(..)
             | Self::Extra(_)
@@ -251,6 +258,7 @@ impl ParsedStream<'_> {
             )
             | Self::Cat(_)
             | Self::Base64(_)
+            | Self::Tr(_)
             | Self::Text(_)
             | Self::TextIn(..)
             | Self::Extra(_)
@@ -287,6 +295,8 @@ impl Builtin {
             BuiltinMode::Run => {}
         };
         let parsed = match self {
+            Self::Command => return evaluator.command_query(arguments),
+            Self::Type => return evaluator.type_query(arguments),
             Self::Echo => {
                 return evaluator.run_simple_builtin(builtins::misc::echo, arguments, input);
             }
@@ -384,12 +394,27 @@ impl Builtin {
             Self::Awk => builtins::awk::parse(arguments, &evaluator.budget)
                 .map(|(options, operand)| Reading::One(ParsedStream::Awk(options), operand))
                 .map_err(CommandFailure::from),
+            Self::Tr => builtins::text::tr::parse(arguments)
+                .map(|translation| Reading::One(ParsedStream::Tr(translation), None)),
+            Self::Nl => match builtins::text::nl::parse(arguments) {
+                Ok((numbers, files)) => {
+                    let names = files.iter().map(String::as_str).collect::<Vec<_>>();
+                    return evaluator.numbered(self.name(), numbers, &names, input, stdout_sink);
+                }
+                Err(failure) => Err(failure),
+            },
             Self::Cat => match builtins::misc::cat_mode(arguments) {
                 Ok(builtins::misc::CatMode::Copy) => {
                     Ok(Reading::One(ParsedStream::Cat(arguments), None))
                 }
                 Ok(builtins::misc::CatMode::Number(names)) => {
-                    return evaluator.cat_numbered(&names, input, stdout_sink);
+                    return evaluator.numbered(
+                        self.name(),
+                        builtins::text::nl::LineNumbers::cat(),
+                        &names,
+                        input,
+                        stdout_sink,
+                    );
                 }
                 Err(failure) => Err(failure),
             },
@@ -804,27 +829,24 @@ pub(crate) fn run_with_tree(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn run_child(
-    script: &str,
+pub(crate) fn run_script(
+    text: &str,
+    prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
     invoker: &dyn CapabilityInvoker,
     budget: Budget,
-) -> crate::ChildOutcome {
-    match Script::parse(script) {
-        Ok(script) => {
-            let (output, exit_code) = execute(script, None, stdin, invoker, budget);
-            output.into_child(exit_code)
+) -> (OutputBuffer, ExitCode) {
+    match Script::parse(text) {
+        Ok(script) => execute(script, prev, stdin, invoker, budget),
+        Err(error) => {
+            let mut output = budget.output();
+            output.write(OutputStream::Stderr, syntax_error(error).as_bytes());
+            (output, ExitCode::SYNTAX)
         }
-        Err(error) => crate::ChildOutcome {
-            output: syntax_error(error).into_bytes(),
-            exit_code: ExitCode::SYNTAX,
-            dropped_bytes: 0,
-        },
     }
 }
 
-pub(crate) fn syntax_error(error: ParseError) -> String {
+fn syntax_error(error: ParseError) -> String {
     format!("dekopon-shell: syntax error: {error}")
 }
 
@@ -845,7 +867,7 @@ fn first_globals(prev: Option<&str>) -> Arc<BTreeMap<String, Binding>> {
     )
 }
 
-pub(crate) fn execute(
+fn execute(
     script: Script,
     prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
@@ -854,6 +876,10 @@ pub(crate) fn execute(
 ) -> (OutputBuffer, ExitCode) {
     let limits = budget.limits;
     let script = Arc::new(script);
+    let routing = match budget.audience {
+        Audience::Child => JobRouting::Separate,
+        Audience::Model | Audience::Internal => JobRouting::Combined,
+    };
     let mut evaluator = Evaluator {
         script: Arc::clone(&script),
         invoker,
@@ -883,7 +909,10 @@ pub(crate) fn execute(
         counters: telemetry::ScriptCounters::default(),
         last_status: ExitCode::SUCCESS,
         last_substitution_status: ExitCode::SUCCESS,
-        jobs: ScriptJobs::default(),
+        jobs: ScriptJobs {
+            routing,
+            ..Default::default()
+        },
         stopped_calls: Vec::new(),
     };
     let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
@@ -2875,10 +2904,10 @@ impl<'a> Evaluator<'a> {
         };
 
         // `--help` wins only when the script wrote it as the command's one bare, unquoted word.
-        let literal_help = argv.len() == 2
+        let literal_help = argv.len() == command.words.len()
             && matches!(
                 command.words.as_slice(),
-                [_, Word { parts }] if matches!(parts.as_slice(), [WordPart::Literal(only)] if only == "--help")
+                [.., Word { parts }] if matches!(parts.as_slice(), [WordPart::Literal(only)] if only == "--help")
             );
 
         let transient = !argv.is_empty();
@@ -3077,16 +3106,37 @@ impl<'a> Evaluator<'a> {
         literal_help: bool,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
-        let command = argv[0].to_string();
-        let command = command.as_str();
-        let typed_arguments = &mut argv[1..];
-
-        let (kind, resolution) = if ControlWord::lookup(command).is_some() {
-            (CommandKind::Control, None)
-        } else {
-            let resolution = builtins::resolve(command, &self.function_names, self.invoker);
-            (CommandKind::of(&resolution), Some(resolution))
+        let mut words = argv;
+        let mut functions = &self.function_names;
+        let no_functions = BTreeSet::new();
+        let (command, resolution, typed_arguments) = loop {
+            let Some((word, rest)) = words.split_first_mut() else {
+                return Ok(Executed::Result(CommandResult::status(ExitCode::SUCCESS)));
+            };
+            let command = word.to_string();
+            if ControlWord::lookup(&command).is_some() {
+                break (command, None, rest);
+            }
+            let resolution = builtins::resolve(&command, functions, self.invoker);
+            if let Resolution::Builtin(Builtin::Command) = resolution {
+                words = match rest.first() {
+                    None => break (command, Some(resolution), rest),
+                    Some(crate::Arg::Text(end)) if end == "--" => &mut rest[1..],
+                    Some(crate::Arg::Text(flag)) if flag.starts_with('-') && flag != "-" => {
+                        break (command, Some(resolution), rest);
+                    }
+                    _ => rest,
+                };
+                functions = &no_functions;
+                continue;
+            }
+            break (command, Some(resolution), rest);
         };
+        let command = command.as_str();
+        let kind = resolution
+            .as_ref()
+            .map_or(CommandKind::Control, CommandKind::of);
+        let literal_help = literal_help && typed_arguments.len() == 1;
         let mut arguments: Vec<_> = match resolution {
             Some(Resolution::Builtin(_)) => typed_arguments
                 .iter_mut()
@@ -3178,7 +3228,8 @@ impl<'a> Evaluator<'a> {
             ParsedStream::Cat(_) => OutputMode::Named,
             ParsedStream::Base64(_) => OutputMode::Base64,
             ParsedStream::Awk(_) => OutputMode::Awk,
-            ParsedStream::Lines(_)
+            ParsedStream::Tr(_)
+            | ParsedStream::Lines(_)
             | ParsedStream::Headed(..)
             | ParsedStream::Text(_)
             | ParsedStream::TextIn(..)
@@ -3205,7 +3256,8 @@ impl<'a> Evaluator<'a> {
                 })
                 .map(|()| status_of(failed))
             }
-            parsed @ (ParsedStream::Base64(_)
+            parsed @ (ParsedStream::Tr(_)
+            | ParsedStream::Base64(_)
             | ParsedStream::Lines(_)
             | ParsedStream::Headed(..)
             | ParsedStream::Text(_)
@@ -3221,19 +3273,20 @@ impl<'a> Evaluator<'a> {
         self.finish_stream(outcome, output)
     }
 
-    fn cat_numbered(
+    fn numbered(
         &mut self,
+        command: &str,
+        mut numbers: builtins::text::nl::LineNumbers,
         names: &[&str],
         input: StageInput,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
         let mut output = StageOut::new(self, stdout_sink, OutputMode::Lines);
-        let mut numbers = builtins::misc::LineNumbers::default();
         let names = if names.is_empty() { &["-"] } else { names };
         let outcome = self
-            .each_file("cat", names, input, |evaluator, file, input| {
+            .each_file(command, names, input, |evaluator, file, input| {
                 let parsed = ParsedStream::Number(&mut numbers);
-                evaluator.run_one_of("cat", file, parsed, input, &mut output)?;
+                evaluator.run_one_of(command, file, parsed, input, &mut output)?;
                 Ok(std::ops::ControlFlow::Continue(()))
             })
             .map(status_of);
@@ -3397,16 +3450,10 @@ impl<'a> Evaluator<'a> {
                 },
                 stdout_sink,
             ),
-            Resolution::ProviderCommand => {
-                let call = crate::RunCall {
-                    word: command.to_owned(),
-                    argv: typed_arguments.to_vec(),
-                };
-                let outcome = self.run_provider(call, input, stdout_sink);
-                self.completed(outcome)
-            }
-            Resolution::NotFound => {
-                if let Some(path) = command.strip_prefix("./") {
+            Resolution::ProviderCommand | Resolution::NotFound => {
+                if let Resolution::NotFound = resolution
+                    && let Some(path) = command.strip_prefix("./")
+                {
                     return self.failed(CommandFailure::Status {
                         message: format!(
                             "dekopon-shell: {command}: a file isn't run by its path; run it as `bash {path}`"
@@ -3418,16 +3465,8 @@ impl<'a> Evaluator<'a> {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
                 };
-                match self.run_provider(call, input, stdout_sink) {
-                    Err(CommandFailure::Fatal(FatalError::Limit(
-                        error @ LimitExceeded::ShellThreads { .. },
-                    ))) => {
-                        tracing::debug!(?error, "shell.command.unresolved.thread_limit");
-                        self.write_line(&crate::command_not_found(command));
-                        Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)))
-                    }
-                    outcome => self.completed(outcome),
-                }
+                let outcome = self.run_provider(call, input, stdout_sink);
+                self.completed(outcome)
             }
         }
     }
@@ -3564,22 +3603,12 @@ impl<'a> Evaluator<'a> {
                     self.write_line(line);
                 }
             }
-            CapabilityCallResult::Denied { reason }
-            | CapabilityCallResult::Unanswered { reason } => {
+            CapabilityCallResult::Unanswered { .. }
+            | CapabilityCallResult::Denied { .. }
+            | CapabilityCallResult::Failed { .. }
+            | CapabilityCallResult::NotFound => {
                 return Err(CommandFailure::Status {
-                    message: denied(&capability, &reason),
-                    status,
-                });
-            }
-            CapabilityCallResult::Failed { error, detail } => {
-                return Err(CommandFailure::Status {
-                    message: call_failed(&capability, &error, detail.as_ref()),
-                    status,
-                });
-            }
-            CapabilityCallResult::NotFound => {
-                return Err(CommandFailure::Status {
-                    message: call_not_found(&capability),
+                    message: ended_call(&capability, &result),
                     status,
                 });
             }
@@ -5528,9 +5557,8 @@ fn ended_call(name: &str, result: &CapabilityCallResult) -> String {
         CapabilityCallResult::Exited { status, stderr } => {
             format!("{name}: exited {status}: {}", stderr.trim_end())
         }
-        CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason } => {
-            denied(name, reason)
-        }
+        CapabilityCallResult::Denied { reason } => denied(name, reason),
+        CapabilityCallResult::Unanswered { reason } => format!("{name}: {reason}"),
         CapabilityCallResult::Failed { error, detail } => call_failed(name, error, detail.as_ref()),
         CapabilityCallResult::NotFound => call_not_found(name),
     }

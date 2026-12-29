@@ -141,7 +141,8 @@ impl HostCallRejection {
                 | dekopon_http_host::PolicyViolation::RedirectRefused
                 | dekopon_http_host::PolicyViolation::HostCallLimit { .. }
                 | dekopon_http_host::PolicyViolation::InvalidHttpRequest
-                | dekopon_http_host::PolicyViolation::ByteLimit(_) => false,
+                | dekopon_http_host::PolicyViolation::ByteLimit(_)
+                | dekopon_http_host::PolicyViolation::WriteResponseTooLarge { .. } => false,
             },
             Self::RandomTooLarge => false,
             Self::AssetCallRejected(rejection) => match rejection.code {
@@ -170,6 +171,10 @@ impl fmt::Display for HostCallRejection {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageRejection {
     Class(StorageFailureClass),
+    Limit {
+        limit: dekopon_storage_host::StorageLimit,
+        saved: bool,
+    },
     Disabled,
     Interface,
 }
@@ -178,6 +183,7 @@ impl StorageRejection {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Class(class) => class.label(),
+            Self::Limit { .. } => StorageFailureClass::Quota.label(),
             Self::Disabled => "disabled",
             Self::Interface => "interface",
         }
@@ -424,6 +430,7 @@ impl BrokerHostLimits {
 #[derive(Debug)]
 pub struct BrokerInvocationFailure {
     pub error: Box<BrokerHostError>,
+    pub interrupted_stderr: Box<str>,
     pub http_calls: Vec<HttpCallEvidence>,
     pub storage: Option<StorageEvidence>,
     pub usage: Option<CallUsage>,
@@ -433,6 +440,7 @@ impl From<BrokerHostError> for BrokerInvocationFailure {
     fn from(error: BrokerHostError) -> Self {
         Self {
             error: Box::new(error),
+            interrupted_stderr: Box::default(),
             http_calls: Vec::new(),
             storage: None,
             usage: None,
@@ -1516,14 +1524,14 @@ impl BrokerWasmProvider {
         if derivable.is_some() {
             tracing::Span::current().record("asset.reused", reused.is_some());
         }
-        let stderr = store.data_mut().stdio.take_stderr();
+        let mut stderr = store.data_mut().stdio.take_stderr();
         executed = match executed {
             Ok(0) => Ok(0),
             Ok(status) => Err(BrokerHostError::ProviderFailure {
                 provider: self.manifest.id.clone(),
                 capability: capability.clone(),
                 status,
-                stderr: stderr.clone(),
+                stderr: std::mem::take(&mut stderr),
             }),
             Err(error) => Err(error),
         };
@@ -1559,6 +1567,7 @@ impl BrokerWasmProvider {
             }),
             Err(error) => Err(BrokerInvocationFailure {
                 error: Box::new(error),
+                interrupted_stderr: stderr.into_boxed_str(),
                 http_calls,
                 storage,
                 usage,
