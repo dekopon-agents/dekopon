@@ -233,6 +233,19 @@ http:
   hostCABundles: {api.example.com: /run/keys/api-ca.pem}
 ```
 
+If the API accepts only its own service's tokens, register a public client for RFC 8693
+exchange. Configure the token service to trust the broker's issuer for audience
+`https://sso.example.com` and map the principal (`sub`), agent (`act.sub`) and `operation`
+to service roles. Add this under `source`. Leave the token endpoint out of the agent's grants.
+
+```yaml
+exchange:
+  tokenEndpoint: https://sso.example.com/token
+  clientId: example-cli
+  scope: openid groups
+  parameters: {connector_id: dekopon}
+```
+
 ## `secret.use` and public DRNs
 
 Defaults have a built-in permit. Once an agent lists a login, unbound hosts are refused.

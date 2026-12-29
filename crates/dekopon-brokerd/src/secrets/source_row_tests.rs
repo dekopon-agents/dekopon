@@ -10,7 +10,6 @@ use std::{
 
 use crate::secrets::signed_jwt_tests::{KEY, published};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use dekopon_broker::SignedLogin;
 use dekopon_broker_protocol::gateway_control::jwks::{Location, PublishedKeys};
 use dekopon_broker_protocol::{
     ChatTransportKind, Conversation, ConversationKind,
@@ -554,7 +553,7 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
         map_revision: None,
     };
     let scope = AssertionScope::try_from(&grant).unwrap();
-    let credential = BoundCredential::attested_bearer(&grant, scope, issue);
+    let credential = BoundCredential::attested_bearer(&grant, scope, issue, None);
     let mut client = BufferedHttpClient::authorized_with_secret_credential(
         HttpConstraints {
             allowed_hosts: vec![authority.clone()],
@@ -944,9 +943,8 @@ async fn any_operation_on_an_attested_shape_reaches_the_issuer() {
         else {
             panic!("expected control issuer for {operation}");
         };
-        let SignedLogin(operations) = &issuer.login;
         assert_eq!(
-            **operations,
+            *issuer.login.operations,
             BTreeMap::from([("spawn".to_owned(), Arc::from(operation))]),
         );
     }

@@ -1544,8 +1544,8 @@ impl Check<'_> {
     fn run(self) -> Result<(), &'static str> {
         match self {
             Self::Absolute(path) => validate_absolute(path),
-            Self::Endpoint(endpoint) => validate_endpoint(endpoint, true),
-            Self::HttpsEndpoint(endpoint) => validate_endpoint(endpoint, false),
+            Self::Endpoint(endpoint) => validate_endpoint(endpoint, true).map(drop),
+            Self::HttpsEndpoint(endpoint) => validate_endpoint(endpoint, false).map(drop),
             Self::Text(value) => validate_text(value),
             Self::Segment(value) => validate_locator_segment(value),
             Self::OneComponent(value) => validate_one_component(value),
@@ -1902,6 +1902,9 @@ fn sanitized_yaml_diagnostic(error: &serde_yaml::Error, bytes: &[u8]) -> String 
         "seedPath",
         "recordPath",
         "tokenEndpoint",
+        "exchange",
+        "scope",
+        "parameters",
         "clientId",
         "timeoutMs",
         "cycle",
@@ -2203,9 +2206,11 @@ async fn read_shapes(
                 problems.push(error);
             }
         } else if let SecretSource::SignedJwt(config) = source {
-            entry_problems.extend(config.audience_problem().map(|source| SignedJwtProblem {
-                secret: entry.drn,
-                source,
+            entry_problems.extend(config.shape_problems().into_iter().map(|source| {
+                SignedJwtProblem {
+                    secret: entry.drn.clone(),
+                    source,
+                }
             }));
         }
     }
@@ -3177,7 +3182,10 @@ fn validate_text(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_endpoint(endpoint: &str, allow_loopback_http: bool) -> Result<(), &'static str> {
+pub(crate) fn validate_endpoint(
+    endpoint: &str,
+    allow_loopback_http: bool,
+) -> Result<Url, &'static str> {
     let url = Url::parse(endpoint).map_err(|source| {
         tracing::debug!(
             event = "secret_source_configuration_cause",
@@ -3199,13 +3207,12 @@ fn validate_endpoint(endpoint: &str, allow_loopback_http: bool) -> Result<(), &'
     {
         return Err("endpoint must be credential-free HTTPS or explicit literal loopback HTTP");
     }
-    Ok(())
+    Ok(url)
 }
 
 fn endpoint_url(endpoint: &str, allow_loopback_http: bool) -> Result<Url, SourceError> {
     validate_endpoint(endpoint, allow_loopback_http)
-        .map_err(|source| classified(SourceError::Config, &source))?;
-    Url::parse(endpoint).map_err(|source| classified(SourceError::Config, &source))
+        .map_err(|source| classified(SourceError::Config, &source))
 }
 
 fn logical_parts(path: &str) -> Result<Vec<&str>, &'static str> {
