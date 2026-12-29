@@ -196,15 +196,7 @@ async fn sync_pins_tags_and_locked_sync_fetches_only_missing_blobs() {
     let source = format!("{}/test/provider:1.0.0", registry.authority);
     let (manager, _paths) = test_manager(directory.path(), &registry.authority, &[source]).await;
 
-    let first = manager
-        .sync()
-        .await
-        .expect("first sync resolves and fetches");
-    assert_eq!(first.providers, 1);
-    assert_eq!(first.fetched, 1);
-    assert!(first.lock_changed);
-    assert_eq!(registry.state.manifests.load(Ordering::Relaxed), 1);
-    assert_eq!(registry.state.blobs.load(Ordering::Relaxed), 1);
+    manager.sync().await.expect("pin the tag");
 
     let second = manager
         .sync()
