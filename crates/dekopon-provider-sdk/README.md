@@ -7,10 +7,10 @@ exits with the capability's code and writes its message to stderr.
 
 ## The model
 
-A `Provider` declares its command words, a clap grammar and a tuple of `Capability` types. When a
-model's script runs one of those words, `propose` turns the arguments into one capability proposal.
-It runs before authorization, so it reaches no host import. Only a call the broker authorizes reaches
-`Capability::run`. `Alias { name: "ls", word: "fs", args: &["ls"] }` in `ALIASES` runs `ls -l` as
+A `Provider` declares command words, a clap grammar and a tuple of `Capability` types.
+Use a `Table` instead when all rows share one input type, set of needs and runner.
+`propose` turns arguments into a proposal without host imports. Only broker-authorized calls reach
+the runner. `Alias { name: "ls", word: "fs", args: &["ls"] }` in `ALIASES` runs `ls -l` as
 `fs ls -l`.
 
 A capability whose stdout and one attached asset depend only on its input, its one input asset's
