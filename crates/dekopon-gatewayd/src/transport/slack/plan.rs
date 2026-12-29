@@ -259,7 +259,7 @@ mod tests {
         ] {
             tokio::time::advance(Duration::from_secs(seconds)).await;
             assert_eq!(Plan::observe(&mut plan, event), changed);
-            assert_eq!(steps.observe(event), changed);
+            assert_eq!(steps.observe(event, 0), changed);
         }
         let plan = plan.unwrap();
         let tasks = json!([
@@ -306,7 +306,7 @@ mod tests {
             let mut plan = None;
             let mut emit = |event: &ProgressEvent| {
                 let changed = Plan::observe(&mut plan, event);
-                assert_eq!(steps.observe(event), changed);
+                assert_eq!(steps.observe(event, 0), changed);
                 changed
             };
             assert!(emit(&start));

@@ -2428,26 +2428,19 @@ impl Priced {
             .await;
         }
         runner.thread_owner.drain().await;
-        let lines = http
+        let posts = http
             .calls()
             .into_iter()
             .filter(|(path, _)| path == "/api/chat.postMessage")
             .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
-            .map(|post| {
-                post["blocks"][1]["elements"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
             .collect::<Vec<_>>();
+        assert_eq!(posts.len(), 2, "{script}");
         assert_eq!(
-            lines,
-            [
-                format!("\u{203a} 2 steps · {line}"),
-                "\u{203a} 1 step".into()
-            ],
+            posts[0]["blocks"][1]["elements"][0]["text"],
+            format!("› 1 step · {line}"),
             "{script}"
         );
+        assert_eq!(posts[1]["blocks"].as_array().unwrap().len(), 1, "{script}");
         for asked in [&writer, &reviewer] {
             for prompt in &*asked.prompts.lock() {
                 assert!(

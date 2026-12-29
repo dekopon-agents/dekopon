@@ -823,13 +823,13 @@ async fn an_answer_names_its_models_and_the_next_prompt_has_no_footer() {
     assert_eq!(first.text, "First answer.");
     let footer = first.context.as_deref().unwrap();
     let seconds = footer
-        .strip_prefix("test-model · 1 step · ")
+        .strip_prefix("test-model · ")
         .unwrap()
         .strip_suffix(" s")
         .unwrap()
         .parse::<u64>()
         .unwrap();
-    assert_eq!(footer, format!("test-model · 1 step · {seconds} s"));
+    assert_eq!(footer, format!("test-model · {seconds} s"));
     alice.reply(&root, "second question").await.unwrap();
     let second = root.thread().next_from("udekopon", WAIT).await;
     assert_eq!(second.text, "Second answer.");

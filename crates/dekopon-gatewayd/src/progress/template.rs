@@ -36,7 +36,7 @@ const VARIABLES: &[Variable] = &[
     },
     Variable {
         name: "steps",
-        means: "model steps",
+        means: "shell tool runs, zero if none",
         read: |line| Value::from(line.steps),
     },
     Variable {

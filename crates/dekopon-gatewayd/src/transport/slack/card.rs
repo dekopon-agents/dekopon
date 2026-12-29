@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::plan::Plan;
-use crate::progress::{ProgressDetail, retry_line};
+use crate::progress::{ProgressDetail, retry_line, step_count};
 
 const STEPS_PER_CARD: usize = 50;
 const MAX_WORDS_CHARS: usize = 80;
@@ -104,6 +104,7 @@ pub(crate) struct Steps {
     start: CardStart,
     detail: ProgressDetail,
     taken: Vec<Step>,
+    count: usize,
     checklist: Option<Checklist>,
     failed: bool,
 }
@@ -126,9 +127,10 @@ impl Steps {
     }
 
     // Says whether the person would see a difference.
-    pub(crate) fn observe(&mut self, event: &ProgressEvent) -> bool {
+    pub(crate) fn observe(&mut self, event: &ProgressEvent, count: usize) -> bool {
         match event {
             ProgressEvent::StepStarted { doing, command } => {
+                self.count = count;
                 let words = match self.detail {
                     ProgressDetail::Detailed => {
                         command.clone().map_or(Words::Script, Words::Written)
@@ -263,7 +265,7 @@ impl Steps {
                 phase
             }
         };
-        let steps = self.taken.len();
+        let steps = self.count;
         let on_card = &self.taken[first..];
         let plan = self.checklist.as_ref().map(|checklist| {
             let mut plan = checklist.plan.clone();
@@ -399,19 +401,13 @@ impl Card {
             Heading::Retrying { until } => {
                 retry_line(until.saturating_duration_since(Instant::now()))
             }
-            Heading::Finished { plan, steps } => {
-                let count = match steps {
-                    0 => None,
-                    1 => Some("1 step".to_owned()),
-                    steps => Some(format!("{steps} steps")),
-                };
-                plan.map(str::to_owned)
-                    .into_iter()
-                    .chain(count)
-                    .chain([clock])
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            }
+            Heading::Finished { plan, steps } => plan
+                .map(str::to_owned)
+                .into_iter()
+                .chain(step_count(*steps))
+                .chain([clock])
+                .collect::<Vec<_>>()
+                .join(" · "),
             Heading::Stopped { step: 0 } => format!("Stopped · {clock}"),
             Heading::Stopped { step } => format!("Stopped at step {step} · {clock}"),
         }
