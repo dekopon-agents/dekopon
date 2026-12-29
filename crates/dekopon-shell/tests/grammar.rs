@@ -5552,6 +5552,28 @@ fn command_runs_the_target_with_its_own_input_help_and_status() {
 }
 
 #[test]
+fn numbering_a_log_fits_the_default_pipeline_budget() {
+    let log = "x\n".repeat(30_000);
+    let excerpt = (40..=60)
+        .map(|n| format!("{n:>6}\tx"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (pipeline, expected) in [
+        ("cat -n f | wc -l", "30000"),
+        ("nl f | wc -l", "30000"),
+        ("nl f | sed -n '40,60p'", excerpt.as_str()),
+    ] {
+        let result = run(&format!("printf '{log}' > f; {pipeline}"));
+        assert_eq!(
+            result.exit_code,
+            ExitCode::SUCCESS,
+            "{pipeline}: {result:?}"
+        );
+        assert_eq!(result.output, expected, "{pipeline}");
+    }
+}
+
+#[test]
 fn nl_and_tr_transform_piped_characters() {
     for (script, expected) in [
         (r"printf 'a\n\nb\n' | nl", "     1\ta\n       \n     2\tb"),
@@ -5573,6 +5595,9 @@ fn nl_and_tr_transform_piped_characters() {
         ),
         (r"printf 'a\nb' | nl -nrn -w3 -s '' -v -1", " -1a\n  0b"),
         ("printf hello | tr a-z A-Z", "HELLO"),
+        ("printf '+/8=' | tr '+/' '-_'", "-_8="),
+        ("printf ab | tr ab '-d'", "-d"),
+        ("printf ab | tr ab '--'", "--"),
         ("printf hello | tr -d l", "heo"),
         (r"printf 'a   b' | tr -s ' ' '\n'", "a\nb"),
         (r"printf 'x12\n3a' | tr -cd '0-9\n'", "12\n3"),
@@ -5613,6 +5638,10 @@ fn tr_names_the_invalid_set_or_extra_operand() {
         (
             "tr a b notes.txt",
             "tr: extra operand notes.txt: tr reads its input from a pipe, as in `cat notes.txt | tr a b`",
+        ),
+        (
+            "tr a b -s",
+            "tr: extra operand -s: tr reads its input from a pipe, as in `cat notes.txt | tr a b`",
         ),
         (
             "tr '[=c=]' x",

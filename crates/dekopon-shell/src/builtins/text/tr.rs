@@ -40,7 +40,7 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Translation, CommandFailure>
         .arg(Arg::new("delete").short('d').action(ArgAction::SetTrue))
         .arg(Arg::new("squeeze").short('s').action(ArgAction::SetTrue))
         .arg(Arg::new("truncate").short('t').action(ArgAction::SetTrue))
-        .arg(Arg::new("sets").num_args(0..));
+        .arg(Arg::new("sets").num_args(0..).trailing_var_arg(true));
     let args = parse_flags(grammar, arguments, "tr", OPTIONS)?;
     let mut operands = args.get_many::<String>("sets").into_iter().flatten();
     let delete = args.get_flag("delete");
@@ -56,7 +56,7 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Translation, CommandFailure>
             "tr a b"
         };
         return Err(CommandFailure::usage(format!(
-            "tr: extra operand {extra}: tr reads its input from a pipe, as in `cat {extra} | {example}`"
+            "tr: extra operand {extra}: tr reads its input from a pipe, as in `cat notes.txt | {example}`"
         )));
     }
     let mut from = Set::parse("SET1", first)?;

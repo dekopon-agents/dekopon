@@ -104,6 +104,7 @@ impl LineNumbers {
     fn prefix(
         &mut self,
         line: &[u8],
+        prefix: &mut Vec<u8>,
         budget: &mut Budget,
         emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
     ) -> Result<bool, CommandFailure> {
@@ -112,28 +113,23 @@ impl LineNumbers {
             Some(Body::Nonempty) => line != b"\n",
             Some(Body::None) => false,
         };
-        fn pad(
-            mut count: usize,
-            block: &[u8; CHUNK_BYTES],
-            budget: &mut Budget,
-            emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
-        ) -> Result<bool, CommandFailure> {
-            while count > CHUNK_BYTES {
-                budget.charge_step()?;
-                if !emit(block)? {
-                    return Ok(false);
+        let mut pad =
+            |prefix: &mut Vec<u8>, mut count: usize, fill: u8| -> Result<bool, CommandFailure> {
+                while count > CHUNK_BYTES - prefix.len() {
+                    budget.charge_step()?;
+                    count -= CHUNK_BYTES - prefix.len();
+                    prefix.resize(CHUNK_BYTES, fill);
+                    if !emit(prefix)? {
+                        return Ok(false);
+                    }
+                    prefix.clear();
                 }
-                count -= CHUNK_BYTES;
-            }
-            Ok(count == 0 || emit(&block[..count])?)
-        }
+                prefix.resize(prefix.len() + count, fill);
+                Ok(true)
+            };
+        prefix.clear();
         if !numbered {
-            return pad(
-                self.width + self.separator.len(),
-                &[b' '; CHUNK_BYTES],
-                budget,
-                emit,
-            );
+            return Ok(pad(prefix, self.width + self.separator.len(), b' ')? && emit(prefix)?);
         }
         let number = self
             .next
@@ -141,27 +137,35 @@ impl LineNumbers {
         self.next = number.checked_add(self.step);
         let text = number.to_string();
         let padding = self.width.saturating_sub(text.len());
-        let wrote = match self.format {
-            Format::Right => {
-                pad(padding, &[b' '; CHUNK_BYTES], budget, emit)? && emit(text.as_bytes())?
-            }
+        let (fill, digits) = match self.format {
+            Format::Right => (b' ', text.as_str()),
             Format::Left => {
-                emit(text.as_bytes())? && pad(padding, &[b' '; CHUNK_BYTES], budget, emit)?
+                prefix.extend_from_slice(text.as_bytes());
+                (b' ', "")
             }
             Format::Zero => {
-                let digits = text.trim_start_matches('-');
-                (number >= 0 || emit(b"-")?)
-                    && pad(padding, &[b'0'; CHUNK_BYTES], budget, emit)?
-                    && emit(digits.as_bytes())?
+                if number < 0 {
+                    prefix.push(b'-');
+                }
+                (b'0', text.trim_start_matches('-'))
             }
         };
-        if !wrote {
+        if !pad(prefix, padding, fill)? {
             return Ok(false);
         }
-        if self.separator.len() > CHUNK_BYTES {
-            return super::sed::emit_chunks(self.separator.as_bytes(), budget, emit);
+        for part in [digits.as_bytes(), self.separator.as_bytes()] {
+            if part.len() > CHUNK_BYTES - prefix.len() {
+                if !emit(prefix)? {
+                    return Ok(false);
+                }
+                prefix.clear();
+            }
+            if part.len() > CHUNK_BYTES {
+                return super::sed::emit_chunks(part, budget, emit);
+            }
+            prefix.extend_from_slice(part);
         }
-        emit(self.separator.as_bytes())
+        emit(prefix)
     }
 
     pub(crate) fn number(
@@ -170,10 +174,11 @@ impl LineNumbers {
         budget: &mut Budget,
         emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
     ) -> Result<(), CommandFailure> {
+        let mut prefix = Vec::with_capacity(CHUNK_BYTES);
         while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
             budget.charge_step()?;
             for line in chunk.split_inclusive(|byte| *byte == b'\n') {
-                if self.at_line_start && !self.prefix(line, budget, emit)? {
+                if self.at_line_start && !self.prefix(line, &mut prefix, budget, emit)? {
                     return Ok(());
                 }
                 if !emit(line)? {

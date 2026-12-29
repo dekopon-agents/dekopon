@@ -311,6 +311,44 @@ fn uniq_count_of_empty_input_prints_nothing() {
 }
 
 #[test]
+fn nl_streams_wide_fields_and_separators_in_bounded_chunks() {
+    let width = pipe::CHUNK_BYTES + 1;
+    let separator = ":".repeat(width);
+    for (style, field) in [
+        ("ln", format!("{:<width$}", -1)),
+        ("rn", format!("{:>width$}", -1)),
+        ("rz", format!("{:0width$}", -1)),
+    ] {
+        let mut reader = PipeReader::from_bytes(
+            b"x\n\n".to_vec(),
+            None,
+            crate::interp::telemetry::stage_read,
+        );
+        let mut budget = Budget::start(Limits::default());
+        let mut output = Vec::new();
+        Builtin::Nl
+            .run_text(
+                &[
+                    format!("-n{style}"),
+                    format!("-w{width}"),
+                    "-v-1".into(),
+                    format!("-s{separator}"),
+                ],
+                &mut reader,
+                &mut budget,
+                |bytes| {
+                    assert!(bytes.len() <= pipe::CHUNK_BYTES);
+                    output.extend_from_slice(bytes);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        let blank = " ".repeat(2 * width);
+        assert_eq!(output, format!("{field}{separator}x\n{blank}\n").as_bytes());
+    }
+}
+
+#[test]
 fn tr_keeps_split_characters_and_squeezes_across_chunks() {
     let (mut writer, mut reader) = pipe::pipe(
         None,
