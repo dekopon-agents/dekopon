@@ -1434,6 +1434,13 @@ where
         native_asset_bytes,
     } = extensions;
     let mut script = bash_tool(runtime, &runtime.builtin_help());
+    if checkpoint.saved.is_some() {
+        script.description = script.description.replacen(
+            "Background jobs report later unless you wait.",
+            "Use `wait` before answering. Your answer stops unfinished jobs and they never start a chat turn.",
+            1,
+        );
+    }
     if progress_notes {
         script.description.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
     }

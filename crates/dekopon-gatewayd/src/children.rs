@@ -16,7 +16,7 @@ use dekopon_process::{Limits as ShellLimits, ShellThreads};
 use dekopon_shell::CapabilityInvoker as _;
 
 use crate::{
-    calls::{Caller, LiveCalls, Origin, Parent, ParentCall, Watch},
+    calls::{Caller, LiveCalls, Origin, Parent, ParentCall, TurnCalls},
     config::{ModelConfig, ResolvedBroker},
     jobs::MayAsk,
     metering::{ChatProviderGovernor, Reports},
@@ -241,6 +241,7 @@ impl Children {
         origin: Origin,
         config: Arc<ModelConfig>,
         running: &subagent::Running,
+        run: &crate::jobs::ScopedRun,
     ) -> Result<ShellRuntime<BrokerLeg>, ChildRefusal> {
         let client = self.client().map_err(failed)?;
         let mut invoker = BrokerLeg::connect(client, parent.claim.clone())
@@ -255,11 +256,21 @@ impl Children {
                     Arc::<crate::asset::SessionAssets>::clone(assets),
                 ));
         }
-        let invoker = invoker.with_call_watch(Watch::child(
-            Arc::clone(&self.calls),
-            Arc::new(origin),
-            config,
+        let calls = TurnCalls::for_child(Arc::clone(&self.calls), &origin, config);
+        let invoker = invoker.with_call_watch(calls.bound(
+            &origin.identifiers,
+            &origin.route,
+            origin.progress.as_ref(),
         ));
+        let invoker = crate::jobs::JobContext::for_helper(
+            run,
+            parent,
+            self.broker.clone(),
+            calls,
+            running.signal.clone(),
+        )
+        .ok_or(ChildRefusal::Unavailable)?
+        .bind(invoker);
         let calls = parent.tree.calls().clone();
         Ok(ShellRuntime {
             invoker,
@@ -296,8 +307,9 @@ impl Children {
             tally: Arc::clone(&helper.tally),
             ..(*parent.origin).clone()
         };
+        let run = crate::jobs::ScopedRun::new(Arc::clone(&self.jobs), Some(running.child.id));
         let runtime = self
-            .runtime(parent, origin, Arc::clone(&config), running)
+            .runtime(parent, origin, Arc::clone(&config), running, &run)
             .await?;
         let may_ask = may_ask(caller, &runtime);
         let route = &parent.origin.route;
@@ -535,11 +547,11 @@ pub(crate) mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use dekopon_agent::{CallStart, CallWatch as _, IdSequence, prompt::Limit};
+    use dekopon_agent::{CallStart, IdSequence, prompt::Limit};
     use dekopon_broker_protocol::{
-        Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
+        Arg, Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
         Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits,
-        ProtocolVersion, RequestEnvelope, ResponseEnvelope, RunOutcome, Trigger,
+        ProtocolVersion, RequestEnvelope, ResponseEnvelope, Trigger,
         gateway_control::{LOGS_CAPABILITY, Scope},
     };
     use dekopon_config::LocalCatalog;
@@ -564,7 +576,6 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
-        calls::TurnCalls,
         routes::{BoundRoute, RoutingTable},
         session::{ModelFactory, SessionCancellation, SessionError, SharedModel},
     };
@@ -704,7 +715,9 @@ pub(crate) mod tests {
                 let command = if prompt.contains("[repeat]") {
                     "wake every 1d review; wake on https://github.com/acme/widget/pull/42 check"
                 } else if prompt.contains("[jobs]") {
-                    "echo first & echo second & wait"
+                    "wait 1; jobs --result 1; kill 1; echo first & echo second & wait"
+                } else if prompt.contains("[background]") {
+                    "probe hold &"
                 } else {
                     "probe"
                 };
@@ -784,6 +797,38 @@ pub(crate) mod tests {
     }
 
     impl Broker {
+        async fn callback(stream: &mut DescriptorStream) -> ResponseEnvelope {
+            use std::os::fd::AsFd;
+            use tokio::io::AsyncReadExt;
+            let (mut output, writer) = tokio::net::UnixStream::pair().unwrap();
+            let frame = FrameLimits::default();
+            stream
+                .write_frame(
+                    &ResponseEnvelope {
+                        api_version: ProtocolVersion::V1Alpha2,
+                        response: BrokerResponse::Upcall {
+                            parent: "invoke-parent".parse().unwrap(),
+                            script: PAIR.to_owned(),
+                            trace_parent: None,
+                            stdin: dekopon_broker_protocol::UpcallStdin::None,
+                        },
+                    },
+                    &[writer.as_fd()],
+                    frame,
+                )
+                .await
+                .unwrap();
+            drop(writer);
+            let (reply, _) = stream.read_frame::<RequestEnvelope>(frame).await.unwrap();
+            assert!(
+                matches!(reply.request, BrokerRequest::UpcallResult { status: 0, .. }),
+                "{reply:?}"
+            );
+            let mut stdout = String::new();
+            output.read_to_string(&mut stdout).await.unwrap();
+            crate::tests::rendered(&stdout, "", 0)
+        }
+
         pub(crate) fn serve(directory: &Path, hold: bool) -> Self {
             let socket = directory.join("broker.sock");
             let listener = UnixListener::bind(&socket).unwrap();
@@ -808,7 +853,9 @@ pub(crate) mod tests {
                 let held = Arc::clone(&held);
                 let closed = Arc::clone(&closed);
                 async move {
+                    let barrier = Arc::new(tokio::sync::Barrier::new(2));
                     while let Ok((stream, _)) = listener.accept().await {
+                        let barrier = Arc::clone(&barrier);
                         let requests = Arc::clone(&requests);
                         let held = Arc::clone(&held);
                         let closed = Arc::clone(&closed);
@@ -826,7 +873,6 @@ pub(crate) mod tests {
                             else {
                                 return;
                             };
-                            let run = matches!(request.request, BrokerRequest::Run { .. });
                             let asked = if let BrokerRequest::WouldPass { question, .. } =
                                 &request.request
                             {
@@ -848,7 +894,7 @@ pub(crate) mod tests {
                                         passes: vec![passes; asked],
                                     },
                                 }
-                            } else if !run {
+                            } else if command.is_none() {
                                 let (word, help) = if workspace {
                                     ("fs", "inspect directories")
                                 } else {
@@ -875,10 +921,18 @@ pub(crate) mod tests {
                                         dekopon_broker_protocol::ContinuityPolicy::Paranoid
                                     },
                                 )
-                            } else if hold
-                                || matches!(command.as_deref(), Some([dekopon_broker_protocol::Arg::Text(word)]) if word == "hold")
+                            } else if matches!(command.as_deref(), Some([Arg::Text(word)]) if word == "callback")
                             {
-                                use dekopon_broker_protocol::Arg;
+                                tokio::time::timeout(WAIT, Self::callback(&mut stream))
+                                    .await
+                                    .unwrap()
+                            } else if matches!(command.as_deref(), Some([Arg::Text(word)]) if word == "meet")
+                            {
+                                tokio::time::timeout(WAIT, barrier.wait()).await.unwrap();
+                                crate::tests::upper_proposal("meet")
+                            } else if hold
+                                || matches!(command.as_deref(), Some([Arg::Text(word)]) if word == "hold")
+                            {
                                 if let Some([Arg::Text(word), Arg::Text(text)]) = command.as_deref()
                                     && word == "create"
                                 {
@@ -891,7 +945,6 @@ pub(crate) mod tests {
                                 closed.store(true, Ordering::SeqCst);
                                 return;
                             } else {
-                                use dekopon_broker_protocol::Arg;
                                 let stdout = match command.as_deref() {
                                     Some([Arg::Text(word)]) if word == "read" => "value-9572\n",
                                     Some([Arg::Text(word), Arg::Text(text)])
@@ -903,16 +956,7 @@ pub(crate) mod tests {
                                     Some([Arg::Text(word)]) if word == "disconnect" => return,
                                     _ => "probed\n",
                                 };
-                                ResponseEnvelope {
-                                    api_version: ProtocolVersion::V1Alpha2,
-                                    response: BrokerResponse::Ran {
-                                        outcome: RunOutcome::Rendered {
-                                            stdout: stdout.to_owned(),
-                                            stderr: String::new(),
-                                            status: 0,
-                                        },
-                                    },
-                                }
+                                crate::tests::rendered(stdout, "", 0)
                             };
                             let _written = stream
                                 .write_frame(&response, &[], FrameLimits::default())
@@ -1266,11 +1310,9 @@ pub(crate) mod tests {
             };
             let identifiers = origin.identifiers.clone();
             let invocation = identifiers.next_invocation();
-            let watch = Watch::child(
-                Arc::clone(&self.live),
-                Arc::new(origin),
-                Arc::clone(&call.model),
-            );
+            let watch =
+                TurnCalls::for_child(Arc::clone(&self.live), &origin, Arc::clone(&call.model))
+                    .bound(&identifiers, &origin.route, origin.progress.as_ref());
             let registered = watch.begin(CallStart {
                 invocation: &invocation,
                 tree: &call.tree,
@@ -1834,20 +1876,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_child_reports_refused_searches_once_across_scripts_and_local_jobs() {
+    async fn a_child_reports_refused_searches_once_across_scripts_and_jobs() {
         use crate::tests::{answer, rendered, script_call, stub_broker, tool_message};
         for ending in [
             Ok(answer("No findings.")),
             Err(InferenceError::DeadlineExceeded),
         ] {
             let directory = crate::tests::temporary();
-            let listing = ResponseEnvelope::capabilities(
-                vec![crate::tests::capability(MESSAGE_CAPABILITY)],
-                vec!["gh".into()],
-                BTreeMap::new(),
-            );
-            let mut replies = vec![listing];
-            replies.extend((0..8).map(|_| rendered("", "refused", 3)));
+            let listing = || {
+                ResponseEnvelope::capabilities(
+                    vec![crate::tests::capability(MESSAGE_CAPABILITY)],
+                    vec!["gh".into()],
+                    BTreeMap::new(),
+                )
+            };
+            let mut replies = vec![listing()];
+            replies.extend((0..6).map(|_| rendered("", "refused", 3)));
+            for _ in 0..2 {
+                replies.extend([listing(), rendered("", "refused", 3)]);
+            }
             let (broker, _requests) = stub_broker(directory.path(), replies).await;
             let mut fixture = Fixture::new(false, Vec::new(), 1).await;
             let model = crate::tests::ModelScript::results([
@@ -1855,7 +1902,7 @@ pub(crate) mod tests {
                     "for i in 1 2 3 4 5 6; do gh search; done; true",
                 )),
                 Ok(script_call(
-                    "gh search | jq . & wait; jobs --result 1 | cat; gh search | jq . &",
+                    "gh search | jq . & wait; jobs --result 1 | cat; gh search | jq . & wait",
                 )),
                 ending,
             ]);
@@ -1899,7 +1946,10 @@ pub(crate) mod tests {
             }
             assert!(tool_message(&model, 1).contains("[failed, script continued: gh exit 3 ×6]"));
             assert!(
-                tool_message(&model, 2).contains("[failed, script continued: job 1: gh exit 3]")
+                tool_message(&model, 2)
+                    .contains("[failed, script continued: job 1: gh exit 3, job 2: gh exit 3]"),
+                "{}",
+                tool_message(&model, 2)
             );
         }
     }
@@ -2284,53 +2334,94 @@ pub(crate) mod tests {
         assert!(fixture.broker.requests.lock().is_empty());
     }
 
+    const PAIR: &str = "{ probe meet && echo met; } & { probe meet && echo met; } & wait";
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_child_runs_with_every_job_permit_held() {
-        let fixture = Fixture::new(false, Vec::new(), 2).await;
-        let jobs = Arc::new(crate::jobs::Jobs::new(1, Arc::clone(&fixture.owner)));
-        let anchor = crate::wake::Anchor::restored(crate::store::AnchorRow {
-            comment: None,
-            transport: "dev".parse().unwrap(),
-            kind: ChatTransportKind::Slack,
-            subject: SUBJECT.parse().unwrap(),
-            subject_id: None,
-            conversation: direct("second"),
-            reply: crate::transport::ReplyTarget::Slack {
-                channel: "d0123".to_owned(),
-                thread_ts: None,
-            },
-            agent: "writer".parse().unwrap(),
-            scheduled_in: None,
-            level: None,
-            private_channel: false,
-        })
+    async fn a_child_runs_jobs_together_directly_and_through_a_provider_on_the_same_budget() {
+        use crate::tests::{ModelScript, answer, script_call, tool_message};
+        for (command, trigger, expected) in [
+            (PAIR, Trigger::Message, Trigger::Job),
+            ("probe callback", Trigger::Probe, Trigger::Probe),
+        ] {
+            let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+            let model = ModelScript::new([script_call(command), answer("done")]);
+            Arc::get_mut(&mut fixture.children).unwrap().models =
+                Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+            let tree = fixture.tree(Duration::from_secs(60));
+            let mut parent = claim("writer", ChatTransportKind::Local, direct("second"), None);
+            parent.scope.as_mut().unwrap().trigger = trigger;
+            let registered = fixture.register(&parent, &tree);
+            let mut notices = fixture.children.jobs.take_notices();
+            fixture
+                .children
+                .run(fixture.call(&registered), "local-qwen", task("check"))
+                .await
+                .unwrap();
+            let output = tool_message(&model, 1);
+            assert_eq!(output.matches("met\n").count(), 2, "{command}: {output}");
+            assert_eq!(tree.calls().used(), 2);
+            parent.scope.as_mut().unwrap().trigger = expected;
+            for (attestation, invocation, _) in fixture.broker.runs() {
+                assert!(attestation == Some(parent.bound_to(invocation)));
+            }
+            assert!(notices.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_cannot_control_its_starter_and_falls_back_when_it_holds_the_only_slot() {
+        let (job, scope) = crate::jobs::tests::Job::with_slots(1).await;
+        let parent = job.fixture.live.parent(&scope).unwrap();
+        assert_eq!(job.fixture.children.jobs.free_permits(), 0);
+        let output = tokio::time::timeout(
+            WAIT,
+            job.fixture
+                .children
+                .run(parent, "local-qwen", task("[jobs]")),
+        )
+        .await
+        .unwrap()
         .unwrap();
-        let message = anchor.job_inbound(dekopon_process::JobId::new(1), "sleep".to_owned(), None);
-        let job = jobs
-            .admit(
-                (
-                    crate::jobs::JobOwner::of(&message),
-                    std::time::Instant::now(),
-                ),
-                anchor,
-                None,
-                Arc::from("sleep"),
-                &fixture.threads,
-            )
-            .unwrap();
-        assert_eq!(jobs.free_permits(), 0);
-
-        let answer = fixture
-            .writer(Duration::from_secs(60), task("[jobs]"))
-            .await;
-
-        let output = answer.unwrap();
-        assert!(
-            output.contains("[2]\nfirst\nsecond\n[exit code: 0]"),
+        assert_eq!(output.matches("no job 1 of yours").count(), 3, "{output}");
+        assert_eq!(
+            output
+                .matches("the only background slot is busy, so this job runs in the foreground")
+                .count(),
+            2,
             "{output}"
         );
-        assert_eq!(output.matches("runs in the foreground").count(), 2);
-        drop(job);
+        assert!(output.contains("first\nsecond\n"), "{output}");
+        job.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn answering_or_reaching_the_cutoff_stops_a_childs_job_without_a_chat_turn() {
+        for (timeout, request) in [
+            (Duration::from_secs(60), "[probe] [background] [pause]"),
+            (
+                CUTOFF_MARGIN + Duration::from_secs(1),
+                "[probe] [background] [wait]",
+            ),
+        ] {
+            let fixture = Fixture::new(false, Vec::new(), 1).await;
+            let jobs = &fixture.children.jobs;
+            let mut notices = jobs.take_notices();
+            let run = fixture.writer(timeout, task(request));
+            tokio::pin!(run);
+            tokio::select! {
+                outcome = &mut run => panic!("ended early: {outcome:?}"),
+                () = fixture.broker.held() => {}
+            }
+            assert_eq!(jobs.free_permits(), 7);
+            if request.contains("[pause]") {
+                fixture.script.release.notify_one();
+                assert_eq!(run.await.unwrap(), "first");
+            } else {
+                assert!(matches!(run.await, Err(ChildRefusal::Deadline(_))));
+            }
+            assert!(settled(|| fixture.broker.closed.load(Ordering::SeqCst) && jobs.free_permits() == 8).await);
+            assert!(notices.try_recv().is_err());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2505,6 +2596,9 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
+        let descriptions = fixture.script.descriptions.lock();
+        assert!(descriptions[0].contains("Use `wait` before answering."));
+        assert!(!descriptions[0].contains("Background jobs report later"));
         assert_eq!(
             *fixture.script.tools.lock(),
             vec![vec![

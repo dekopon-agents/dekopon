@@ -208,6 +208,11 @@ fn the_progress_description_is_offered_only_by_the_session_opt_in() {
         if enabled {
             expected.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
         }
+        assert!(
+            script
+                .description
+                .contains("Background jobs report later unless you wait.")
+        );
         assert_eq!(script.description, expected);
     }
 }

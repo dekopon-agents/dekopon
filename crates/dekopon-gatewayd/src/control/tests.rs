@@ -1920,7 +1920,8 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
     let waiting =
         "the script that started you is waiting for you to finish; put this in your final answer";
     let busy = "your parent agent is not taking messages now; put this in your final answer";
-    let no_jobs = "a subagent has no jobs of its own; put this in your final answer";
+    let hint =
+        r#"use `dekopon agent message s7 "..."` with a subagent ID from `jobs` or the question"#;
     let nobody = "no agent started you; use a subagent ID from jobs";
     let (job, parent) = crate::jobs::tests::Job::with_call().await;
     let mut questions = job.fixture.children.jobs.take_notices();
@@ -1986,16 +1987,10 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
             400,
             "the message is empty; include text after the target",
         ),
-        (
-            &child.scope,
-            "1",
-            &ask,
-            403,
-            "a subagent has no jobs of its own; send this to parent, the agent that started you",
-        ),
+        (&child.scope, "1", &ask, 400, hint),
         (&nested.scope, "parent", &ask, 409, waiting),
         (&nested.scope, "parent", &steer, 409, waiting),
-        (&nested.scope, "1", &ask, 403, no_jobs),
+        (&nested.scope, "1", &ask, 400, hint),
         (&foreground.scope, "parent", &ask, 409, waiting),
         (&turn.scope, "parent", &ask, 404, nobody),
         (&parent, "parent", &ask, 404, nobody),
@@ -2007,7 +2002,7 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
         );
     }
     job.while_waited_for(async {
-        for (to, status, reason) in [("parent", 409, waiting), ("1", 403, no_jobs)] {
+        for (to, status, reason) in [("parent", 409, waiting), ("1", 400, hint)] {
             assert_eq!(
                 listener.message(&child.scope, to, ask.clone()).await,
                 (status, reason.to_owned())
@@ -2109,9 +2104,9 @@ async fn every_send_is_recorded_with_who_sent_it_and_why_it_was_refused() {
     let cases = [
         (&first.scope, "parent", &next, "accepted"),
         (&first.scope, "parent", &steer, "steered-parent"),
-        (&first.scope, "1", &next, "parent-only"),
+        (&first.scope, "1", &next, "invalid-address"),
         (&nested.scope, "parent", &next, "parent-waiting"),
-        (&nested.scope, "1", &next, "no-jobs"),
+        (&nested.scope, "1", &next, "invalid-address"),
         (&foreground.scope, "parent", &next, "parent-waiting"),
         (&parent, "parent", &next, "no-parent"),
         (&parent, "7", &next, "invalid-address"),
@@ -2181,9 +2176,9 @@ async fn every_send_is_recorded_with_who_sent_it_and_why_it_was_refused() {
         [
             [asker, "parent", "11", "false", "1", "accepted"],
             [asker, "parent", "11", "true", "0", "steered-parent"],
-            [asker, "job 1", "11", "false", "0", "parent-only"],
+            [asker, "job 1", "11", "false", "0", "invalid-address"],
             ["job 1", "parent", "11", "false", "0", "parent-waiting"],
-            ["job 1", "job 1", "11", "false", "0", "no-jobs"],
+            ["job 1", "job 1", "11", "false", "0", "invalid-address"],
             ["", "parent", "11", "false", "0", "parent-waiting"],
             ["job 1", "parent", "11", "false", "0", "no-parent"],
             ["job 1", "job 7", "11", "false", "0", "invalid-address"],
@@ -2251,21 +2246,9 @@ async fn the_opening_note_offers_a_question_only_while_an_answer_can_come() {
         !job.while_waited_for(offered(&parent)).await,
         "a script waits for the job"
     );
-    let sibling = json!({"text":"which release?"});
-    let use_the_parent =
-        "a subagent has no jobs of its own; send this to parent, the agent that started you";
-    let use_the_answer = "a subagent has no jobs of its own; put this in your final answer";
-    assert_eq!(
-        listener.message(&child.scope, "1", sibling.clone()).await,
-        (403, use_the_parent.to_owned())
-    );
     let call = job.fixture.live.parent(&parent).unwrap();
     while call.tree.calls().charge().is_ok() {}
     assert!(!offered(&parent).await, "no call is left to ask with");
-    assert_eq!(
-        listener.message(&child.scope, "1", sibling).await,
-        (403, use_the_answer.to_owned())
-    );
     job.stop().await;
 }
 

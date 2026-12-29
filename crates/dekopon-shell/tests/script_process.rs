@@ -1501,6 +1501,17 @@ fn a_helpers_eight_entries_count_repeats_across_scripts_and_jobs_before_truncati
 }
 
 #[test]
+fn a_started_job_reports_its_own_failures_without_importing_foreground_jobs() {
+    let (_, job, tree) = job_of("{ git 4 & wait; gh 3; true; }");
+    let mut outcome = job.run(&Provider::default(), &tree);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(tree.calls().used(), 2);
+    let mut counts = dekopon_shell::CommandCounts::default();
+    counts.collect(&mut outcome.failed_commands);
+    assert_eq!(counts.summary().as_deref(), Some("gh exit 3"));
+}
+
+#[test]
 fn wait_names_only_the_job_exits_the_script_did_not_test_or_return() {
     for (script, exit, failures) in [
         ("gh X & wait $!", 3, None),
