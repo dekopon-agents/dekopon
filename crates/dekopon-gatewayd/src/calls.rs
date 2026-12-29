@@ -83,6 +83,7 @@ impl Caller {
 
 #[derive(Clone)]
 pub(crate) struct Origin {
+    pub(crate) assets: Option<Arc<crate::asset::SessionAssets>>,
     pub(crate) notes: Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>,
     pub(crate) turn: Arc<HelperTurn>,
     pub(crate) parent: Option<HelperId>,
@@ -203,6 +204,7 @@ impl Drop for Registered {
 
 #[derive(Clone)]
 pub(crate) struct TurnCalls {
+    pub(crate) assets: Option<Arc<crate::asset::SessionAssets>>,
     pub(crate) notes: Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>,
     pub(crate) turn: Arc<HelperTurn>,
     pub(crate) live: Arc<LiveCalls>,
@@ -217,6 +219,7 @@ impl TurnCalls {
         Self {
             live,
             routes,
+            assets: None,
             notes: Arc::new(Mutex::new("turn.notes", Default::default())),
             turn: Arc::default(),
             running: Running::Configured,
@@ -262,6 +265,7 @@ impl TurnCalls {
             calls: Arc::clone(&self.live),
             running: self.running.clone(),
             origin: Arc::new(Origin {
+                assets: self.assets.clone(),
                 caller: self.caller,
                 notes: Arc::clone(&self.notes),
                 turn: Arc::clone(&self.turn),

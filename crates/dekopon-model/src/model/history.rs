@@ -14,13 +14,32 @@ enum Message<Text, Calls, State, Id> {
     Tool(Id, Text),
 }
 
+pub fn refetch_notice(id: u64) -> String {
+    format!(
+        "chat-asset:{id} was shown when it was fetched and is not replayed; call fetch_chat_asset to see it again."
+    )
+}
+
+pub fn saved_media(message: &ModelMessage) -> Option<ModelMessage> {
+    let [ContentPart::Text(label), media] = message.parts()? else {
+        return None;
+    };
+    match media {
+        ContentPart::Image { data, .. }
+        | ContentPart::Audio { data, .. }
+        | ContentPart::File { data, .. } => Some(ModelMessage::user(refetch_notice(data.id()))),
+        ContentPart::Text(reason) => Some(ModelMessage::user(format!("{label} {reason}"))),
+    }
+}
+
 pub fn serialize<S: Serializer>(
     messages: &[ModelMessage],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     let mut seq = serializer.serialize_seq(Some(messages.len()))?;
     for message in messages {
-        let saved = match message {
+        let media = saved_media(message);
+        let saved = match media.as_ref().unwrap_or(message) {
             ModelMessage::System { content } => Message::System(content),
             ModelMessage::User {
                 content: MessageContent::Text(text),
@@ -39,7 +58,7 @@ pub fn serialize<S: Serializer>(
             }
             | ModelMessage::Journal { .. } => {
                 return Err(serde::ser::Error::custom(
-                    "a helper cannot read chat assets or journal entries",
+                    "cannot save multipart messages or journal entries in helper history",
                 ));
             }
         };

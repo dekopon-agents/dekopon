@@ -4336,3 +4336,73 @@ async fn tagged_and_followed_turns_share_the_job_and_resume_its_subagent_by_id()
             .await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_background_spawn_and_pickup_share_only_the_requested_pictures() {
+    let directory = temporary();
+    let writer = Arc::new(Steps::default());
+    writer.then(|_| script_call("dekopon agent spawn --model local-qwen --asset chat-asset:2 --asset chat-asset:99 review"))
+        .then(|_| script_call("dekopon agent spawn --model local-qwen --asset chat-asset:2 review & wait"))
+        .then(|prompt| script_call(&format!("dekopon agent message {} --asset chat-asset:1 'Check both'",run_id(&prompt.last().unwrap().1))))
+        .then(|_|answer("Done."));
+    let reviewer = ModelScript::new([
+        fetch_asset_call(1),
+        fetch_asset_call(2),
+        answer("Checked."),
+        fetch_asset_call(1),
+        answer("Both."),
+    ]);
+    reviewer.capture_images.store(true, Ordering::SeqCst);
+    let mounted = Mounted::with_policy(directory.path(), &asking_policy()).await;
+    let mut runner = runner_with(
+        mounted.broker.clone(),
+        Arc::new(Models {
+            writer: Arc::new(Arc::clone(&writer)),
+            reviewer: Arc::new(Arc::clone(&reviewer)),
+        }),
+        4,
+    );
+    Arc::get_mut(&mut runner).unwrap().asset_fetchers.insert(
+        "dev".into(),
+        Arc::new(super::asset_ls::Downloads::default()),
+    );
+    let mut routes = routes().await;
+    Arc::get_mut(&mut routes)
+        .unwrap()
+        .models
+        .insert("local-qwen".into(), Arc::new(image_model()));
+    let mut inbound = message_from(SUBJECT, "Review");
+    inbound.conversation = direct("second");
+    inbound.assets = vec![
+        pending("one.png", "image/png", 8),
+        pending("two.png", "image/png", 8),
+    ];
+    let room = AskingRoom::serve(mounted, runner, routes, Arc::default(), inbound);
+    let mut bound = route(&room.routes, "writer");
+    bound.limits.max_steps = 10;
+    bound.limits.max_capability_calls = 10;
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.thread_owner.drain().await;
+    let received = room.serving.stop().await;
+    assert!(
+        writer
+            .last(1)
+            .contains("chat-asset:99: the conversation has no attachment"),
+        "{}",
+        writer.last(1)
+    );
+    let id = run_id(&writer.last(2)).to_owned();
+    assert_eq!(
+        received,
+        [
+            ("POST".into(), "/v1/subagents/local-qwen".into()),
+            ("POST".into(), format!("/v1/arrivals/message/{id}"))
+        ]
+    );
+    assert!(writer.last(3).contains("Both."), "{}", writer.last(3));
+    assert!(tool_message(&reviewer, 1).contains("no chat-asset:1"));
+    assert_eq!(
+        *reviewer.image_bytes.lock(),
+        [b"\x89PNG\r\n\x1a\n".to_vec(), b"\x89PNG\r\n\x1a\n".to_vec()]
+    );
+}

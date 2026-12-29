@@ -21,6 +21,7 @@ impl From<bool> for When {
 }
 
 pub(crate) struct FromParent {
+    pub(crate) selection: crate::asset::Selection,
     pub(crate) who: RunsAs,
     pub(crate) text: String,
     pub(crate) when: When,

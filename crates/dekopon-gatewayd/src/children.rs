@@ -47,6 +47,8 @@ const ANSWER_CUT: &str = "\n[gateway: the answer was cut at the size limit]";
 pub(crate) struct Task {
     task: String,
     input: String,
+    #[serde(default)]
+    pub(crate) assets: Vec<String>,
     #[serde(
         default,
         deserialize_with = "requested_effort",
@@ -222,16 +224,22 @@ impl Children {
         running: &subagent::Running,
     ) -> Result<ShellRuntime<BrokerLeg>, ChildRefusal> {
         let client = self.client().map_err(failed)?;
-        let invoker = BrokerLeg::connect(client, parent.claim.clone())
+        let mut invoker = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
             .with_identifiers(origin.identifiers.clone())
-            .with_cancel_signal(running.signal.clone())
-            .with_call_watch(Watch::child(
-                Arc::clone(&self.calls),
-                Arc::new(origin),
-                config,
-            ));
+            .with_cancel_signal(running.signal.clone());
+        if let Some(assets) = &origin.assets {
+            invoker =
+                invoker.with_chat_asset_inputs(dekopon_agent::attachment::ChatAssetInputs::new(
+                    Arc::<crate::asset::SessionAssets>::clone(assets),
+                ));
+        }
+        let invoker = invoker.with_call_watch(Watch::child(
+            Arc::clone(&self.calls),
+            Arc::new(origin),
+            config,
+        ));
         let calls = parent.tree.calls().clone();
         Ok(ShellRuntime {
             invoker,
@@ -259,7 +267,13 @@ impl Children {
             "child.notes",
             Default::default(),
         ));
+        let assets = parent
+            .origin
+            .assets
+            .as_ref()
+            .map(|assets| Arc::new(assets.helper(&config, running.signal.clone())));
         let origin = Origin {
+            assets: assets.clone(),
             caller,
             parent: Some(running.child.id),
             notes: Arc::clone(&notes),
@@ -269,12 +283,7 @@ impl Children {
         let runtime = self
             .runtime(parent, origin, Arc::clone(&config), running)
             .await?;
-        let may_ask = match caller {
-            Caller::Subagent(Parent::Free(_)) if runtime.invoker.is_granted(MESSAGE_CAPABILITY) => {
-                MayAsk::Granted(runtime.calls.clone())
-            }
-            Caller::Turn | Caller::Job(_) | Caller::Subagent(_) => MayAsk::Ungranted,
-        };
+        let may_ask = may_ask(caller, &runtime);
         let route = &parent.origin.route;
         let limits = PromptLimits {
             max_steps: route.limits.max_steps,
@@ -329,6 +338,7 @@ impl Children {
                             &runtime.invoker,
                             &child,
                             pickup::Launch {
+                                assets: assets.as_ref(),
                                 jobs: &jobs,
                                 caller,
                                 may_ask,
@@ -355,6 +365,10 @@ impl Children {
                             .with_checkpoint(&mut attempt.checkpoint)
                             .with_step_writer(&save)
                             .with_receipt(attempt.receipt.take());
+                        let inputs = match &assets {
+                            Some(assets) => inputs.with_assets(assets.as_ref()),
+                            None => inputs,
+                        };
                         let outcome = run_prompt_session(model.as_ref(), &runtime, inputs, &[]).0;
                         let usage = active.tally.usage();
                         span.record("usage.total_tokens", usage.tokens);
@@ -396,6 +410,15 @@ impl Children {
             progress.child_answered(&result.upstream);
         }
         Ok(outcome)
+    }
+}
+
+fn may_ask(caller: Caller, runtime: &ShellRuntime<BrokerLeg>) -> MayAsk {
+    match caller {
+        Caller::Subagent(Parent::Free(_)) if runtime.invoker.is_granted(MESSAGE_CAPABILITY) => {
+            MayAsk::Granted(runtime.calls.clone())
+        }
+        Caller::Turn | Caller::Job(_) | Caller::Subagent(_) => MayAsk::Ungranted,
     }
 }
 
@@ -450,7 +473,12 @@ fn refusal(
     }
 }
 
-fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
+fn prompt(Task { task, input, .. }: Task, answers: AnswerBy, files: &str) -> String {
+    let access = if files.is_empty() {
+        "You can't see this chat's files, and a".to_owned()
+    } else {
+        format!("Files shared with you: {files}. A")
+    };
     let input = if input.is_empty() {
         String::new()
     } else {
@@ -466,7 +494,7 @@ fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
     };
     format!(
         "{task}{input}\n\n[gateway: your final answer goes back to the agent that started you; \
-         an answer over {ANSWER_LIMIT} bytes is cut. You can't see this chat's files, and a \
+         an answer over {ANSWER_LIMIT} bytes is cut. {access} \
          picture or file a command makes for the chat is lost, so leave those to the agent that \
          started you{asking}]"
     )
@@ -1034,9 +1062,11 @@ pub(crate) mod tests {
             Task {
                 task: task.to_owned(),
                 input: String::new(),
+                assets: vec![],
                 effort: None,
             },
             json!({"task":task,"input":""}).to_string(),
+            Default::default(),
         )
     }
 
@@ -1055,6 +1085,7 @@ pub(crate) mod tests {
         pub(crate) broker: Broker,
         pub(crate) routes: Arc<RoutingTable>,
         pub(crate) memory: crate::config::MemoryPolicy,
+        pub(crate) assets: Option<Arc<crate::asset::SessionAssets>>,
         threads: ShellThreads,
         _directory: tempfile::TempDir,
     }
@@ -1090,6 +1121,7 @@ pub(crate) mod tests {
                 broker,
                 routes: routes().await,
                 memory: crate::config::MemoryPolicy::OneShot,
+                assets: None,
                 threads,
                 _directory: directory,
             }
@@ -1146,6 +1178,7 @@ pub(crate) mod tests {
             let identifiers = IdSequence::for_session();
             let invocation = identifiers.next_invocation();
             let mut calls = TurnCalls::new(Arc::clone(&self.live), Arc::clone(&self.routes));
+            calls.assets = self.assets.clone();
             if claim.scope.as_ref().is_some_and(|scope| {
                 scope.conversation.kind == ConversationKind::GroupDirectMessage
             }) {
@@ -1336,7 +1369,7 @@ pub(crate) mod tests {
         else {
             panic!("missing {id}")
         };
-        Assignment::Continue(spawn, "continue".into(), None)
+        Assignment::Continue(spawn, "continue".into(), None, Default::default())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1506,7 +1539,7 @@ pub(crate) mod tests {
             fixture.children.run(
                 parent,
                 "local-qwen",
-                Assignment::Continue(spawn, "[wait on pickup]".into(), None),
+                Assignment::Continue(spawn, "[wait on pickup]".into(), None, Default::default()),
             )
         };
         let (one, two) = (resume(&first), resume(&second));
@@ -1690,7 +1723,7 @@ pub(crate) mod tests {
             .run(
                 parent,
                 "local-qwen",
-                Assignment::Continue(spawn, "continue".into(), None),
+                Assignment::Continue(spawn, "continue".into(), None, Default::default()),
             )
             .await
             .unwrap();

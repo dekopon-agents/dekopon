@@ -1162,10 +1162,10 @@ impl BrokerLeg {
         self.cancel.is_cancelled() || tree.is_cancelled() || tree.remaining().is_zero()
     }
 
-    fn asset_refusal(&self, refusal: ChatAssetRefusal) -> CapabilityCallResult {
+    fn asset_refusal(&self, refusal: attachment::RunRefusal) -> CapabilityCallResult {
         let mut reason =
             format!("the gateway refused this call before it reached the broker: {refusal}");
-        if refusal == ChatAssetRefusal::UnknownAsset && self.is_granted(Self::ASSET_LS) {
+        if refusal.cause() == ChatAssetRefusal::UnknownAsset && self.is_granted(Self::ASSET_LS) {
             reason.push_str(". `asset ls` lists this chat's files");
         }
         CapabilityCallResult::Denied { reason }
@@ -1175,7 +1175,7 @@ impl BrokerLeg {
         &self,
         argv: &[dekopon_shell::Arg],
         sends_remaining: u8,
-    ) -> Result<attachment::PreparedRun, ChatAssetRefusal> {
+    ) -> Result<attachment::PreparedRun, attachment::RunRefusal> {
         match &self.asset_inputs {
             Some(inputs) => {
                 inputs
@@ -1184,8 +1184,11 @@ impl BrokerLeg {
             }
             None => {
                 let (argv, ids) = attachment::run_arguments(argv)?;
-                if !ids.is_empty() {
-                    return Err(ChatAssetRefusal::UnknownAsset);
+                if let Some(&id) = ids.first() {
+                    return Err(attachment::RunRefusal::File {
+                        id,
+                        reason: ChatAssetRefusal::UnknownAsset,
+                    });
                 }
                 Ok(attachment::PreparedRun {
                     argv,
@@ -1230,7 +1233,7 @@ impl BrokerLeg {
                     let output = streams.stdout.try_clone().map_err(|error| {
                         ChatAssetRefusal::Storage(dekopon_model::asset::BlobError::from(error))
                     })?;
-                    Ok::<_, ChatAssetRefusal>((prepared, output))
+                    Ok::<_, attachment::RunRefusal>((prepared, output))
                 } => Some(result),
             }
         });
@@ -1249,7 +1252,7 @@ impl BrokerLeg {
                 }));
             }
             Some(Err(refusal)) => {
-                dekopon_core::warn_event!(target: "dekopon_agent::audit", { audit.event = "agent.chat_asset_input.refused", reason = refusal.reason() }, "agent.chat_asset_input.refused");
+                dekopon_core::warn_event!(target: "dekopon_agent::audit", { audit.event = "agent.chat_asset_input.refused", reason = refusal.cause().reason() }, "agent.chat_asset_input.refused");
                 return Ok(RunResult::NotRun(self.asset_refusal(refusal)));
             }
             Some(Ok(prepared)) => prepared,
@@ -1594,7 +1597,7 @@ impl BrokerLeg {
             // This refusal is permanent, the interpreter's non-retryable Denied rather than a
             // retryable Failed, and produces no broker audit record since no proposal was ever
             // submitted.
-            Some(Err(refusal)) => self.asset_refusal(refusal),
+            Some(Err(refusal)) => self.asset_refusal(refusal.into()),
             Some(Ok((Ok(outcome), invocation))) => {
                 record_usage(tree, outcome.result.usage);
                 let receipt = match receipt {

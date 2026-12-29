@@ -709,6 +709,35 @@ async fn platform_refusal_codes_name_platform_gone_and_other_codes_stay_retryabl
     }
 }
 
+#[tokio::test]
+async fn a_helper_can_forward_only_selected_files_and_eviction_is_reported_by_number() {
+    use dekopon_agent::attachment::RunRefusal;
+    let store = store(3);
+    let access = access("helper");
+    let parent = Arc::new(session(&store, &access, &Gate::open(b"aaa")));
+    let (fd, metadata) = received(b"aaa", AssetEncoding::Identity);
+    let id = parent.register(fd, &metadata, "asset.draw", "one").unwrap();
+    let arg = |number: u64| dekopon_shell::Arg::Asset(number.try_into().unwrap());
+    let helper = Arc::new(parent.helper(&crate::tests::image_model(), CancelSignal::never()));
+    helper.accept(
+        parent.select(&[arg(id)]).await.unwrap(),
+        &mut SharedFiles::new(),
+    );
+    let pressure = register(&store, &access, Some(3));
+    assert!(helper.select(&[arg(id)]).await.is_ok());
+    assert!(matches!(
+        helper.select(&[arg(pressure)]).await,
+        Err(RunRefusal::File { id, reason: ChatAssetRefusal::UnknownAsset }) if id == pressure
+    ));
+    drop(store.admit(&access, pressure, b"bbb").unwrap());
+    for session in [parent, helper] {
+        assert!(matches!(
+            session.select(&[arg(id)]).await,
+            Err(RunRefusal::File { id: gone, reason: ChatAssetRefusal::Evicted }) if gone == id
+        ));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_intake_is_silent_and_use_names_eviction_or_oversize() {
     let store = store(3);

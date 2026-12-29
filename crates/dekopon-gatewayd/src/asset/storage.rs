@@ -78,6 +78,10 @@ pub(crate) struct ChatFile {
 }
 
 impl ChatFile {
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<Self>() + self.stem.len()
+    }
+
     pub(crate) fn new(stem: String, id: u64, arrived: Duration) -> Self {
         Self {
             stem,
@@ -112,6 +116,10 @@ impl Sought {
             },
             continuity: key.continuity,
         }
+    }
+
+    pub(super) fn file(self) -> ChatFile {
+        self.key.file
     }
 
     fn finds(&self, stored: &StoredKey) -> bool {

@@ -73,12 +73,12 @@ enum AgentOperation {
     Models,
     /// [if agent.spawn] Run a task on another model with optional text from stdin and print its answer
     #[command(after_help = format!(
-        "Example: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  [if agent.message] Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  {PICKUP}\n  Under the answer you see how the run ended and what it used, for example [s7 completed · reviewer high · 190 s · 41k tokens, 83% cached].\n\n{MODELS_HINT}"
+        "Examples:\n  dekopon agent spawn --model reviewer --asset chat-asset:1001 'Describe this picture in full.'\n  dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  [if agent.message] Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  {PICKUP}\n  Under the answer you see how the run ended and what it used, for example [s7 completed · reviewer high · 190 s · 41k tokens, 83% cached].\n\n{MODELS_HINT}"
     ))]
     Spawn(SpawnInput),
     /// [if agent.message] Message a running or ended subagent or ask your parent
     #[command(
-        after_help = format!("{PICKUP} An ended subagent prints its answer here. Use --steer only while it runs.\n\nA running subagent reads the message at its next step. A script it is running finishes first.\nMessaging a running subagent costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message s7 \"r-7313\"  # answer the ID shown in the question\n  dekopon agent message parent \"which release?\"")
+        after_help = format!("{PICKUP} An ended subagent prints its answer here. Use --steer only while it runs.\n\nA running subagent reads the message at its next step. A script it is running finishes first.\nMessaging a running subagent costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message s7 --asset chat-asset:1001 'Check this picture too.'\n  dekopon agent message s7 \"r-7313\"  # answer the ID shown in the question\n  dekopon agent message parent \"which release?\"")
     )]
     Message(MessageInput),
 }

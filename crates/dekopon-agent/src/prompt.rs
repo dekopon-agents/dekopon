@@ -1374,6 +1374,11 @@ where
         lease.enter_request();
         if let Some(saved) = slot {
             observe(saved.messages());
+            for message in &mut saved.messages {
+                if let Some(notice) = dekopon_model::model::history::saved_media(message) {
+                    *message = notice;
+                }
+            }
             saved.unsent = std::mem::take(&mut lease.unsent);
         }
     }
@@ -2030,7 +2035,7 @@ where
                 ) {
                     Ok(AssetResult::Media { id, message }) => {
                         rejections.accept(record);
-                        record.exchange(call, &format!("chat-asset:{id} was shown when it was fetched and is not replayed; call fetch_chat_asset to see it again."), RecordedOutcome::Exit(0));
+                        record.exchange(call, &dekopon_model::model::history::refetch_notice(id), RecordedOutcome::Exit(0));
                         media.push(*message);
                         return Ok(());
                     }
