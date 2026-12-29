@@ -168,7 +168,7 @@ fn a_session_without_skills_offers_no_listing_and_no_tool() {
     assert!(tools[0].iter().all(|tool| tool.name != SKILL_TOOL_NAME));
 }
 
-struct LocalMemory(crate::memory_tools::Target);
+pub(super) struct LocalMemory(pub(super) crate::memory_tools::Target);
 
 impl crate::memory_tools::MemoryTools for LocalMemory {
     fn attachment_targets(&self) -> crate::memory_tools::AttachmentTargets {
@@ -197,6 +197,9 @@ impl crate::memory_tools::MemoryTools for LocalMemory {
         _: crate::memory_tools::Target,
         representation: &str,
     ) -> Result<String, MemoryRefusal> {
+        if representation == "unavailable" {
+            return Err(MemoryRefusal::RecordIneligible);
+        }
         if representation == "bogus" {
             return Err(MemoryRefusal::UnknownRepresentation {
                 available: vec![crate::memory_tools::Rung::Native],
