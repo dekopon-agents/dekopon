@@ -236,6 +236,66 @@ async fn the_sender_may_write_through_the_gateway_and_nothing_else_may() {
     }
 }
 
+#[test]
+fn the_broker_login_example_allows_search_but_refuses_retrieval_for_the_same_sender() {
+    let root = repository_root().join("examples/broker-logins");
+    let config: BrokerdConfig =
+        serde_yaml::from_str(&read_file(&root.join("broker.yaml"))).expect("broker configuration");
+    let cases = [
+        ("backstage", "backstage.search", true),
+        ("backstage", "backstage.retrieve", false),
+        ("http-probe", "http-probe.fetch", true),
+    ]
+    .map(|(provider, name, allowed)| {
+        (
+            provider.parse::<ProviderId>().expect("provider"),
+            capability(name),
+            allowed,
+        )
+    });
+    let world = PolicyWorld::new(
+        config.principals.keys().cloned(),
+        cases
+            .iter()
+            .map(|(provider, id, _)| (id.clone(), provider.clone())),
+    )
+    .expect("both Backstage actions exist");
+    let policy = PolicyEngine::new(&read_file(&root.join("policies.cedar")), &world)
+        .expect("broker login policy");
+    let context = attested(Some(GATEWAY), Some("reader"));
+    let prompt = prompt_request("reader", context.clone());
+    let subject = &config.principals[&prompt.principal].subjects[0];
+    assert_eq!(context.subject, Some(subject.canonical()));
+    assert!(config.identities.iter().any(|peer| {
+        peer.principal.as_str() == GATEWAY
+            && peer
+                .attestor
+                .iter()
+                .flat_map(|grant| grant.namespaces.iter().flatten())
+                .any(|scope| scope.covers(subject))
+    }));
+    assert!(policy.authorize(prompt).allowed);
+    for (provider, id, allowed) in cases {
+        assert_eq!(
+            config.capabilities[&provider]
+                .capabilities
+                .contains_key(&id),
+            allowed,
+            "{id}"
+        );
+        let decision = policy.authorize(PolicyRequest {
+            principal: PRINCIPAL.parse().expect("principal"),
+            target: PolicyTarget::Capability {
+                capability: id.clone(),
+                provider,
+            },
+            context: context.clone(),
+        });
+        assert!(!decision.errors_present, "{id}");
+        assert_eq!(decision.allowed, allowed, "{id}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_example_constraint_set_matches_the_manifest_it_will_be_checked_against() {
     let config = config();

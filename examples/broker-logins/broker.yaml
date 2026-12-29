@@ -1,0 +1,58 @@
+apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: /run/dekopon/broker.sock
+secretMapPath: secret-map.yaml
+policiesPath: policies.cedar
+strict: true
+providers:
+  - /opt/dekopon/providers/http-probe-provider.wasm
+  - /opt/dekopon/providers/backstage-provider.wasm
+providerSettings:
+  backstage:
+    baseUrl: https://backstage.example.com
+
+identities:
+  - uid: 65532
+    principal: dekopon-pod
+    actor: {type: service, principal: dekopon-pod}
+  - uid: 65533
+    principal: dekopon-gatewayd
+    actor: {type: service, principal: dekopon-gatewayd}
+    attestor:
+      namespaces: ["drn:slack:user:t0123abcd:*"]
+principals:
+  alice:
+    subjects: [drn:slack:user:t0123abcd:u0123abcd]
+
+agents:
+  reader:
+    credentials:
+      backstage: [drn:secret:docs/search]
+      http-probe:
+        default:
+          - drn:secret:inventory/reader
+          - drn:secret:reports/reader
+          - drn:secret:chatgpt/broker
+
+capabilities:
+  backstage:
+    capabilities:
+      backstage.search:
+        constraints:
+          timeoutMs: 10000
+          http:
+            allowedHosts: [backstage.example.com]
+            allowedMethods: [POST]
+            maxRequests: 1
+            maxRequestBytes: 16384
+            maxResponseBytes: 1048576
+  http-probe:
+    capabilities:
+      http-probe.fetch:
+        constraints:
+          timeoutMs: 30000
+          http:
+            allowedHosts: [inventory.example.com, reports.example.com, chatgpt.com]
+            allowedMethods: [GET, POST]
+            maxRequests: 1
+            maxRequestBytes: 16384
+            maxResponseBytes: 1048576
