@@ -24,16 +24,15 @@ The gateway owns the catalog. Misspelled agents match nothing.
 
 ## Subjects, attestation and principals
 
-The broker checks the gateway's Unix peer UID. The gateway attests to sender, agent and chat.
-Its grant must cover every subject form. The [subject map](../crates/dekopon-brokerd/src/config.rs)
-must match at least one and resolve all matches to one principal.
+The broker checks the gateway's Unix peer UID. Its attestation grant must cover every
+subject form. At least one must match the [subject map](../crates/dekopon-brokerd/src/config.rs)
+and all matches must agree.
 
-Pin the gateway (`context.via`) and agent (`context.agent`) so a second gateway or agent inherits
-nothing. Every action requires both. A direct peer lacks `via` and fails Cedar's schema check.
+Pin `context.via` and `context.agent` so grants cannot cross gateways or agents.
+Direct peers lack the required `via` and fail Cedar's schema check.
 
-In channels mapped to a `space` principal, Cedar must allow both person and space.
-Wakes created there run as the space alone, except for watched comments. Those require
-both the writer and the space.
+Mapped channels require Cedar permits for person and space. For watched comments the
+person is the writer. Other wakes run as the space alone.
 
 ## Tool lists
 
@@ -98,22 +97,20 @@ when { context has event
       && ["widget", "tools"].contains(context.event.repo)) };
 ```
 
-Anyone who can read the watching conversation can read answers, even in a DM with someone
-other than the writer. The watch note and shared history can steer the writer's credentials.
-Delivery needs the saved watch owner's permission. Posting to GitHub needs a separate grant.
+Delivery requires the watch owner's grant. Everyone in the watching chat or thread can
+read replies, even in another person's DM. The note and shared history can steer the
+writer's credentials. GitHub posts require separate permission.
 
-Upgrade the broker, [gateway actions](../examples/providers/gateway-actions/broker.yaml) and
-gateway together. Include issue comments in the webhook and its `receives`. Allow the gateway
-to attest `drn:github:user::*` and `drn:github:user-id::*` alongside the destination. Map the
-writer by number so a reused login cannot inherit access.
+Upgrade broker, [gateway actions](../examples/providers/gateway-actions/broker.yaml) and gateway
+together. Enable issue comments in the webhook and `receives`. Add `drn:github:user::*` and
+`drn:github:user-id::*` to gateway attestation. Map writers by ID so reused logins grant nothing.
 
 ```yaml
 principals:
   alice: {subjects: ["drn:github:user-id::42"]}
 ```
 
-With ordinary watch and room permissions in place, allow comment intake only here.
-Grant the writer a prompt there. Apply the same conditions to any tools the writer needs.
+Keep ordinary watch and room grants. Apply the writer's prompt conditions to tools too.
 
 ```cedar
 @id("widget-comments")
@@ -135,10 +132,9 @@ when { context.via == "gateway" && context.agent == "reviewer"
     && context.comment.repo == "widget" && context.comment.number == 17 };
 ```
 
-Saved watches stay quiet for comments until renewed with `--comments`. Before rollback,
-drain replies and jobs and cancel every watch that ever enabled comments. Older gateways cannot read
-queued comments or their remembered IDs. Remove the new grant and declaration and roll
-back all three together.
+Opt in by renewing with `--comments`. Older gateways cannot read queued comments or
+remembered IDs. Drain replies and jobs, cancel every watch that ever enabled comments,
+remove the new grants and declaration, then roll back all three together.
 
 ## Limit reads to the current thread
 
