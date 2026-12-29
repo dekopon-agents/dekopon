@@ -5768,7 +5768,7 @@ async fn session_turn(
     } else {
         None
     };
-    let probe_run = crate::jobs::ProbeRun::of_turn(&runner.jobs, message);
+    let probe_run = crate::jobs::ScopedRun::of_turn(&runner.jobs, message);
     if let Some(anchor) = Anchor::for_job(message, route) {
         leg = JobContext::for_turn(
             Arc::clone(&runner.jobs),

@@ -285,14 +285,17 @@ Costs: jobs share this turn's capability calls, and all chats share the slots. W
 job runs in the foreground: same output, no time saved. It ends with the script and sends no notice.
 Each job has 256 MiB of its own. One that needs more, is killed or runs out of time ends alone, and
 --result still shows what it printed.
-A background job you don't wait for keeps running after your reply, with the same permissions and only the calls
-that are left. Its output starts another turn for you.
+In chat, a background job you don't wait for keeps running after your reply, with the same permissions
+and only the calls that are left. Its output starts another turn for you.
+As a subagent, use `a & b & wait` for parallel work. Wait before answering. Your answer stops
+unfinished jobs and they never start a chat turn.
 In a watch script or a digest, jobs can run the commands policy allows for probes. They stop when the run ends.";
     Wait => "wait", "wait for every job this script started, or only the numbers given, and print what each wrote.
 With numbers, the exit status is the last one's. With none it is 0, as in bash: `wait $!` gives one job's. Files a job wrote with `> NAME` can be read after its wait.
 In a pipeline, a stage waits for the jobs that write into its pipe, so
 `for u in a b; do fetch $u & done | sort` sorts all of it.
-If the script's time runs out first, a background job keeps going and reports back later.";
+In chat, a background job can outlast the script and report back later. As a subagent, wait before
+answering. Your answer stops unfinished jobs.";
     Kill => "kill", "use `jobs` to find IDs. `kill s7` stops one subagent and its work. Its command fails and the script can continue. `kill 4` stops the whole job and its descendants. Work already done stays done.";
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
