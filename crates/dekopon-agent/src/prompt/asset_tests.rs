@@ -118,6 +118,7 @@ fn a_listening_call_takes_a_text_request_and_is_recorded_by_its_literal_name() {
         (json!({"id": 7, "request": 5}), None),
         (json!({"request": "name the bird"}), None),
     ] {
+        let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
         let mut call = asset_call(7);
         call.tool_calls[0].function = ModelFunctionCall {
             name: LISTEN_TOOL_NAME.to_owned(),
@@ -147,7 +148,21 @@ fn a_listening_call_takes_a_text_request_and_is_recorded_by_its_literal_name() {
             crate::memory::Tool::Rejected(crate::memory::Kept::new(LISTEN_TOOL_NAME, 64))
         );
         let requests = ears.observed_messages.lock();
+        assert_eq!(spans.statuses("tool.call").len(), 1);
+        assert!(spans.statuses("prompt.asset_listen").is_empty());
         if let Some(heard) = heard {
+            assert!(
+                spans
+                    .find(
+                        "tool.call",
+                        &[
+                            ("gen_ai.tool.name", LISTEN_TOOL_NAME),
+                            ("gen_ai.tool.call.id", "asset-call"),
+                            ("asset.id", "7"),
+                        ]
+                    )
+                    .is_some()
+            );
             assert_eq!(exchange.result.text.text(), "a wren");
             assert_eq!(exchange.result.outcome, Outcome::Exit(0));
             let [ModelMessage::System { .. }, message] = &requests[0][..] else {

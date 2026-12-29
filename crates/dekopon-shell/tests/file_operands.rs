@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 const READ_LIMIT: usize = 16 * 1024 * 1024;
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 14] = [
     "cat",
     "head",
     "tail",
@@ -31,6 +31,7 @@ const COMMANDS: [&str; 13] = [
     "uniq -c",
     "awk 'END{print NR}'",
     "cat -n",
+    "nl",
     "tail -c 5",
     "grep -o -F e",
 ];
@@ -89,6 +90,9 @@ const SIPS: &[(&str, &[u8], &[u8], u8)] = &[
     ("cat -n", b"a\n\n", b"     1\ta\n     2\t\n", 0),
     ("cat -n", b"one\ntwo", b"     1\tone\n     2\ttwo", 0),
     ("cat -n", b"", b"", 0),
+    ("nl", b"a\n\nb\n", b"     1\ta\n       \n     2\tb\n", 0),
+    ("nl -ba -w2 -s': '", b"a\n\nb\n", b" 1: a\n 2: \n 3: b\n", 0),
+    ("nl -v10 -i5 -nrz -w4", b"a\n\nb", b"0010\ta\n     \n0015\tb\n", 0),
     ("jq '.output'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"\"done\"\n", 0),
     ("jq -r '.output'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"done\n", 0),
     ("jq -c '.n'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"[1,2]\n", 0),
@@ -106,7 +110,7 @@ struct Workspace {
     word: bool,
     grants: &'static [&'static str],
     rg: bool,
-    busy: Mutex<Option<CapabilityCallResult>>,
+    first_run: Mutex<Option<RunResult>>,
     proposals: Mutex<Vec<Value>>,
 }
 
@@ -116,7 +120,7 @@ impl Default for Workspace {
             word: true,
             grants: &["fs.read"],
             rg: false,
-            busy: Mutex::default(),
+            first_run: Mutex::default(),
             proposals: Mutex::default(),
         }
     }
@@ -255,8 +259,8 @@ impl CapabilityInvoker for Workspace {
 
     fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
         assert_eq!(call.word, "fs");
-        if let Some(result) = self.busy.lock().take() {
-            return RunResult::NotRun(result);
+        if let Some(result) = self.first_run.lock().take() {
+            return result;
         }
         let argv = call
             .argv
@@ -266,7 +270,7 @@ impl CapabilityInvoker for Workspace {
         let words = argv.iter().map(String::as_str).collect::<Vec<_>>();
         let mut input = match words.as_slice() {
             ["cat", "lost.txt"] => {
-                return RunResult::Uncertain(CapabilityCallResult::Denied {
+                return RunResult::Uncertain(CapabilityCallResult::Unanswered {
                     reason: "the broker went away".to_owned(),
                 });
             }
@@ -1159,9 +1163,11 @@ fn an_append_with_no_file_to_start_from_starts_empty_and_says_nothing() {
 #[test]
 fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
     let long = long_name();
+    let whole = format!("fs cat: '{long}': name-too-long\n");
     let long_refusal = format!(
-        "{}\u{2026}[truncated]",
-        &format!("fs cat: '{long}")[..dekopon_core::MAX_FAILURE_MESSAGE_BYTES]
+        "{}…[truncated]{}",
+        &whole[..512],
+        &whole[whole.len() - 512..]
     );
     for (path, cause, status) in [
         (
@@ -1176,8 +1182,8 @@ fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
             "fs cat: 'a': not-found: b': is-a-directory",
             1,
         ),
-        ("unanswered.txt", "fs.read: denied: nobody answered", 126),
-        ("lost.txt", "fs: denied: the broker went away", 126),
+        ("unanswered.txt", "fs.read: nobody answered", 5),
+        ("lost.txt", "fs: the broker went away", 5),
         (
             "stopped-early.txt",
             "stopped-early.txt: `fs cat` exited with status 141",
@@ -1205,19 +1211,42 @@ fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
         let (outcome, _) = run(&format!("true >> \"{path}\"; cat \"{path}\""));
         assert_ne!(outcome.exit_code.get(), 0, "{path}: {outcome:?}");
     }
+
+    let whole = format!("fs cat: '{}': not-found", "x".repeat(1100));
+    let cut = dekopon_core::ProviderFailureDetail::new("provider-exit", &whole).message;
+    assert!(cut.ends_with("': not-found"));
+    let workspace = Workspace {
+        first_run: Mutex::new(Some(RunResult::Invoked {
+            capability: "fs.read".to_owned(),
+            input: json!({"path": "two.rs"}),
+            secret_use: None,
+            result: failed(&cut),
+        })),
+        ..Workspace::default()
+    };
+    let outcome = run_in(&workspace, "echo new >> two.rs; echo $?; cat two.rs");
+    assert_eq!(
+        outcome.output,
+        format!(
+            "`>> two.rs` did not run: {cut}; a name that isn't in the workspace starts empty\n1\nhit b\nq"
+        )
+    );
 }
 
 #[test]
 fn an_append_whose_read_never_ran_stops_the_command_and_a_retry_finds_the_file() {
-    let exited = |stderr: &str| CapabilityCallResult::Exited {
-        status: NonZeroU8::new(2).unwrap(),
+    let exited = |code, stderr: &str| CapabilityCallResult::Exited {
+        status: NonZeroU8::new(code).unwrap(),
         stderr: stderr.to_owned(),
     };
     let denied = CapabilityCallResult::Denied {
         reason: "its call thread could not start".to_owned(),
     };
     for (result, cause, status) in [
-        (exited("out of memory"), "out of memory", 2),
+        (exited(75, "out of memory"), "out of memory", 75),
+        (exited(126, "could not run"), "could not run", 126),
+        (exited(124, "time ran out"), "time ran out", 124),
+        (exited(5, "check first"), "check first", 5),
         (denied, "fs: denied: its call thread could not start", 126),
     ] {
         for append in [
@@ -1226,7 +1255,7 @@ fn an_append_whose_read_never_ran_stops_the_command_and_a_retry_finds_the_file()
             "{ echo new >&2; } 2>> two.rs",
         ] {
             let workspace = Workspace {
-                busy: Mutex::new(Some(result.clone())),
+                first_run: Mutex::new(Some(RunResult::NotRun(result.clone()))),
                 ..Workspace::default()
             };
             let outcome = run_in(
@@ -1277,4 +1306,17 @@ fn two_jobs_that_append_to_one_name_never_see_each_others_line() {
         "{outcome:?}"
     );
     assert_eq!(proposals.len(), 2, "{proposals:?}");
+}
+
+#[test]
+fn nl_continues_across_buffers_and_reads_a_workspace_file_for_one_call() {
+    let (outcome, proposals) = run("printf first > a; echo second > b; nl a b");
+    assert_eq!(outcome.output, "     1\tfirst\n     2\tsecond");
+    assert_eq!(outcome.capability_calls, 0);
+    assert!(proposals.is_empty());
+    let (outcome, proposals) = run("nl unended.txt");
+    assert_eq!(outcome.output, "     1\ta\n     2\tb");
+    assert_eq!(outcome.exit_code.get(), 0);
+    assert_eq!(outcome.capability_calls, 1);
+    assert_eq!(proposals, [json!({"path": "unended.txt"})]);
 }

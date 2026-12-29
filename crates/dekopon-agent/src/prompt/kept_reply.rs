@@ -184,6 +184,7 @@ fn every_answer_held_back_by_a_message_goes_out_once_and_in_order() {
         .filter_map(|item| match item {
             Item::Assistant(text) => Some(text.text()),
             Item::Instruction(_)
+            | Item::Quote(_)
             | Item::User(_)
             | Item::Steer(_)
             | Item::Reasoning(_)
@@ -532,7 +533,17 @@ fn a_question_is_refused_while_a_reply_waits_and_a_held_back_one_is_taken_back()
         ],
     );
     let inputs = SessionInputs::new("report", limits(8, 8)).with_steering(&chat);
-    let outcome = run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
+    let (outcome, spans) = super::tool_traces::traced(3, || {
+        run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap()
+    });
+    let asking = spans
+        .find("prompt.model_turn", &[("model.turn", "2")])
+        .unwrap();
+    let ask_span = spans
+        .find("tool.call", &[("gen_ai.tool.call.id", "ask")])
+        .unwrap();
+    assert_eq!(ask_span.parent_span_id, asking.span_context.span_id());
+    assert!(ask_span.end_time <= asking.end_time);
     assert_eq!(outcome.answer, "the report\n\nText or JSON?");
     assert_eq!(
         model.last_shown(),

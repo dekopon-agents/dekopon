@@ -1,4 +1,6 @@
 use super::*;
+use crate::session::PickUp;
+use serde::Deserialize as _;
 
 const GOES_ON: &str = "A restart cut this off. I'll pick it up again in a minute.";
 const WHEN_TOLD: &str = "A restart cut this off. Write \"go on\" and I'll pick it up.";
@@ -62,6 +64,32 @@ impl World {
         self.asleep_in(message).await;
         gateway.end().await;
         assert_eq!(self.running().len(), 1);
+    }
+
+    async fn uploading(&self, request: &Value, delivery: AssistantTurn) {
+        self.see(|chats| {
+            chats.scripted.extend([
+                script_call("gpt-image edit --prompt bars"),
+                script_call(SEND_PICTURE),
+                delivery,
+            ]);
+        });
+        self.say(request);
+        self.until("Slack receives the upload request", |world| {
+            world.see(|chats| chats.calls.iter().any(|(method, _)| method == UPLOAD_URL))
+        })
+        .await;
+    }
+
+    fn told(&self) -> Vec<PickUp> {
+        let [path] = &self.running()[..] else {
+            panic!("one turn was cut");
+        };
+        journal_lines(path)
+            .iter()
+            .filter_map(|line| line.get("told"))
+            .map(|line| PickUp::deserialize(line).unwrap())
+            .collect()
     }
 
     fn posted(&self) -> Vec<String> {
@@ -141,23 +169,162 @@ fn shown(messages: &[Value]) -> String {
 }
 
 #[tokio::test]
+async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
+    enum During {
+        Script,
+        Answer,
+    }
+    dekopon_test_support::supply_worker();
+    for (during, resumed) in [(During::Script, "answer 3"), (During::Answer, "answer 4")] {
+        let mut world = World::granted(Grant::PicturesOnly).await;
+        world.config["transports"][0]["indicators"] = json!({
+            "reaction": {"working": "on"}
+        });
+        world.see(|chats| chats.parked.insert(("reactions.remove", "")));
+        let request = said(DIRECT, None, ASKER, "file the release notes");
+        let first = world.start().await;
+        match during {
+            During::Script => world.asleep_in(&request).await,
+            During::Answer => {
+                world.see(|chats| {
+                    chats
+                        .refused
+                        .insert((UPLOAD_URL, ""), Refusal::RateLimited { seconds: 60 });
+                });
+                world.uploading(&request, answer("here")).await;
+            }
+        }
+        first.stop().await;
+        assert_eq!(world.posted(), [GOES_ON]);
+        assert_eq!(world.events("gateway_sessions_abandoned"), 1);
+        assert_eq!(world.told(), [PickUp::ByItself]);
+        assert!(
+            !journal_lines(&world.running()[0])
+                .iter()
+                .any(|line| line.get("cut").is_some())
+        );
+        assert_eq!(world.scripts_here(), 2);
+        world.see(|chats| {
+            let calls: Vec<_> = chats
+                .calls
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .filter(|method| matches!(*method, "chat.postMessage" | "reactions.remove"))
+                .collect();
+            assert_eq!(calls, ["chat.postMessage", "reactions.remove"]);
+            chats.parked.clear();
+        });
+        world.observation_window().await;
+        world.logs.clear();
+        let second = world.start().await;
+        world.answers(2).await;
+        assert_eq!(world.posted(), [GOES_ON, resumed]);
+        assert!(world.see(|chats| {
+            chats
+                .posts
+                .iter()
+                .all(|post| post["thread_ts"] == ts(&request))
+        }));
+        assert_eq!(world.scripts_here(), 0);
+        match during {
+            During::Script => in_order(&world.shown(), &["first-step-42", "sleep 60", NOTE, GO_ON]),
+            During::Answer => in_order(
+                &world.shown(),
+                &["here", NOTE, "It may not have arrived.", GO_ON],
+            ),
+        }
+        assert!(world.running().is_empty());
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_streamed_restart_notice_survives_a_stalled_formatting_edit() {
+    let mut world = World::new().await;
+    world.config["models"][0]["stream"] = json!(true);
+    world.config["transports"][0]["indicators"] = json!({"stream": true});
+    let partial = "The release includes several changes. ".repeat(8);
+    world.see(|chats| {
+        chats.scripted.push_back(answer(&partial));
+        chats.parked.insert(("chat.update", ""));
+    });
+    let request = said(DIRECT, None, ASKER, "summarize the release");
+    let first = world.start().await;
+    world.say(&request);
+    world
+        .until("the answer appears in the thread", |world| {
+            world.see(|chats| !chats.replies(DIRECT, ts(&request)).is_empty())
+        })
+        .await;
+    first.stop().await;
+    assert_eq!(world.events("gateway_sessions_abandoned"), 1);
+    world.see(|chats| {
+        let messages = chats.replies(DIRECT, ts(&request));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["text"], format!("{partial}\n\n{GOES_ON}"));
+        assert!(
+            chats
+                .calls
+                .iter()
+                .any(|(method, _)| method == "chat.update")
+        );
+        chats.parked.clear();
+    });
+    let told = world.told();
+    world.observation_window().await;
+    world.config["models"][0]["stream"] = json!(false);
+    let second = world.start().await;
+    world.answers(1).await;
+    assert_eq!(world.posted(), ["answer 2"]);
+    assert_eq!(told, [PickUp::ByItself]);
+    in_order(
+        &world.shown(),
+        &[
+            partial.trim_end(),
+            NOTE,
+            "[gateway: finish the answer above.",
+        ],
+    );
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_restart_notice_is_still_owed() {
+    let world = World::new().await;
+    world.see(|chats| {
+        chats
+            .refused
+            .insert(("chat.postMessage", ""), Refusal::Once("internal_error"));
+    });
+    let request = said(DIRECT, None, ASKER, "file the release notes");
+    world.cut_in(End::Stop, &request).await;
+    assert_eq!(world.events("gateway_reply_failed"), 1);
+    assert!(world.told().is_empty());
+    assert!(world.posted().is_empty());
+    let second = world.start().await;
+    world.answers(2).await;
+    assert_eq!(world.posted(), [GOES_ON, "answer 3"]);
+    second.stop().await;
+}
+
+#[tokio::test]
 async fn a_cut_turn_goes_on_once_with_its_finished_steps_and_no_command_runs_again() {
     for how in [End::Kill, End::Stop] {
         let world = World::new().await;
         let request = said(DIRECT, None, ASKER, "file the release notes");
         world.cut_in(how, &request).await;
-        world.append(&[json!({"helper": 7})]);
-        let told = world.posted();
-        assert_eq!(
-            told,
-            match how {
-                End::Kill => vec![],
-                End::Stop => vec![GOES_ON],
+        match how {
+            End::Kill => {
+                assert!(world.told().is_empty());
+                assert!(world.posted().is_empty());
             }
-        );
-        if let End::Stop = how {
-            assert_eq!(world.scripts_here(), 2);
+            End::Stop => {
+                assert_eq!(world.told(), [PickUp::ByItself]);
+                assert_eq!(world.posted(), [GOES_ON]);
+                assert_eq!(world.scripts_here(), 2);
+            }
         }
+        world.append(&[json!({"helper": 7})]);
         world.logs.clear();
         let second = world.start().await;
         world.wait_for_catchup_reports(1).await;
@@ -215,6 +382,16 @@ async fn a_turn_that_went_on_and_is_cut_again_waits_for_the_person() {
             .await;
         world.observation_window().await;
         second.end().await;
+        match how {
+            End::Kill => {
+                assert!(world.told().is_empty());
+                assert_eq!(world.posted(), [GOES_ON]);
+            }
+            End::Stop => {
+                assert_eq!(world.told(), [PickUp::WhenTold]);
+                assert_eq!(world.posted(), [GOES_ON, WHEN_TOLD]);
+            }
+        }
         let third = world.start().await;
         world.answers(2).await;
         assert_eq!(world.posted(), [GOES_ON, WHEN_TOLD]);
@@ -271,23 +448,29 @@ async fn a_kill_on_either_side_of_the_mark_gets_one_answer() {
 
 #[tokio::test]
 async fn a_turn_cut_too_long_ago_waits_for_the_person() {
-    let world = World::new().await;
-    let request = said(DIRECT, None, ASKER, "file the release notes");
-    world.cut_in(End::Kill, &request).await;
-    let file = fs::File::options()
-        .append(true)
-        .open(&world.running()[0])
-        .unwrap();
-    file.set_modified(SystemTime::now() - Duration::from_secs(3700))
-        .unwrap();
-    let second = world.start().await;
-    world.answers(1).await;
-    assert_eq!(world.posted(), [WHEN_TOLD]);
-    assert_eq!(world.asked().len(), 2);
-    world.say(&said(DIRECT, Some(ts(&request)), ASKER, "go on"));
-    world.answers(2).await;
-    in_order(&world.shown(), &["file the release notes", NOTE, "go on"]);
-    second.stop().await;
+    for how in [End::Kill, End::Stop] {
+        let world = World::new().await;
+        let request = said(DIRECT, None, ASKER, "file the release notes");
+        world.cut_in(how, &request).await;
+        let file = fs::File::options()
+            .append(true)
+            .open(&world.running()[0])
+            .unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(3700))
+            .unwrap();
+        let second = world.start().await;
+        let expected = match how {
+            End::Kill => vec![WHEN_TOLD],
+            End::Stop => vec![GOES_ON, WHEN_TOLD],
+        };
+        world.answers(expected.len()).await;
+        assert_eq!(world.posted(), expected);
+        assert_eq!(world.asked().len(), 2);
+        world.say(&said(DIRECT, Some(ts(&request)), ASKER, "go on"));
+        world.answers(expected.len() + 1).await;
+        in_order(&world.shown(), &["file the release notes", NOTE, "go on"]);
+        second.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -967,6 +1150,7 @@ async fn a_persons_stop_ends_the_turn_that_went_on_for_good() {
 
 const QUEUE_NOTE: &str = "The previous reply's attachment queue is empty after restart. Queue a retained, unsent file again if still needed. An earlier upload may have succeeded.]";
 const SEND_PICTURE: &str = "gpt-image send chat-asset:1";
+const UPLOAD_URL: &str = "files.getUploadURLExternal";
 
 async fn cut_queued_picture(how: End, grant: Grant) -> World {
     let world = World::granted(grant).await;
@@ -1020,12 +1204,7 @@ async fn a_resumed_reply_explains_the_empty_queue_and_does_not_start_an_upload()
                     &shown(&chats.asked[3]),
                     &[receipt, "sleep 60", NOTE, BEFORE_ANSWER, QUEUE_NOTE, GO_ON],
                 );
-                assert!(
-                    !chats
-                        .calls
-                        .iter()
-                        .any(|(method, _)| method == "files.getUploadURLExternal")
-                );
+                assert!(!chats.calls.iter().any(|(method, _)| method == UPLOAD_URL));
             });
         }
     }
@@ -1052,20 +1231,9 @@ async fn a_picture_is_marked_sent_before_the_first_upload_request() {
     for delivery in [answer("here"), script_call("chat slack message post bars")] {
         let world = World::granted(Grant::PicturesWithPost).await;
         let first = world.begin(End::Kill).await;
-        let describe = "files.getUploadURLExternal";
-        world.see(|chats| {
-            chats.parked.insert((describe, ""));
-            chats.scripted.extend([
-                script_call("gpt-image edit --prompt bars"),
-                script_call("gpt-image send chat-asset:1"),
-                delivery,
-            ]);
-        });
-        world.say(&said(DIRECT, None, ASKER, "draw the bars"));
+        world.see(|chats| chats.parked.insert((UPLOAD_URL, "")));
         world
-            .until("Slack receives the upload request", |world| {
-                world.see(|chats| chats.calls.iter().any(|(method, _)| method == describe))
-            })
+            .uploading(&said(DIRECT, None, ASKER, "draw the bars"), delivery)
             .await;
         first.end().await;
         assert_eq!(world.asked().len(), 3);

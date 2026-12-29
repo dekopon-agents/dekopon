@@ -244,6 +244,7 @@ fn outcome(exit: u8, output: &str, truncated: bool) -> ScriptOutcome {
         capability_calls: 0,
         steps: 0,
         whole: None,
+        failed_commands: Default::default(),
     }
 }
 
@@ -363,7 +364,7 @@ fn only_exit_zero_fires_only_exit_one_waits_and_oversized_output_is_a_failure() 
             output: "red".to_owned()
         }
     );
-    for exit in [2, 124, 126, 127] {
+    for exit in [2, 5, 75, 124, 126, 127] {
         assert!(matches!(
             Verdict::from(outcome(exit, "", false)),
             Verdict::Failed { exit: code, .. } if code.get() == exit
@@ -588,10 +589,12 @@ impl dekopon_shell::CapabilityInvoker for ChecksStatus {
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         assert_eq!(argv, ["pr", "checks", "42", "-R", "owner/repo"]);
-        let stderr = if self.0 == 2 {
-            "checks unavailable"
-        } else {
-            ""
+        let stderr = match self.0 {
+            2 => "checks unavailable",
+            5 => "check before trying again",
+            75 => "broker busy",
+            124 => "time ran out",
+            _ => "",
         };
         dekopon_shell::render_command(streams, "check table", stderr.to_owned(), self.0)
     }
@@ -633,6 +636,24 @@ fn checks_recipe_waits_on_pending_fires_with_one_word_and_stops_on_errors() {
             120,
             "stopped because its probe exited 2",
             "checks unavailable",
+        ),
+        (
+            5,
+            120,
+            "stopped because its probe exited 5",
+            "check before trying again",
+        ),
+        (
+            75,
+            120,
+            "stopped because its probe exited 75",
+            "broker busy",
+        ),
+        (
+            124,
+            120,
+            "stopped because its probe exited 124",
+            "time ran out",
         ),
         (8, 600, "gave up waiting", ""),
     ] {
@@ -2788,7 +2809,7 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
         r#"
             @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
             @id("calls") permit(principal, action in [Dekopon::Action::"cli-probe.upper",
-                Dekopon::Action::"gateway-actions.watch",
+                Dekopon::Action::"gateway-actions.watch", Dekopon::Action::"gateway-actions.deliver-wake",
                 Dekopon::Action::"gateway-actions.repeat"], resource);
         "#,
         json!({
@@ -2804,13 +2825,25 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
                 },
                 "gateway-actions": {
                     "constraints": {"timeoutMs": 30000},
-                    "capabilities": {"gateway-actions.watch": {}, "gateway-actions.repeat": {}},
+                    "capabilities": {"gateway-actions.watch": {}, "gateway-actions.deliver-wake": {}, "gateway-actions.repeat": {}},
                 },
             },
         }),
         stopped,
     )
     .await;
+    let mut watch = subscriptions::request(
+        subscriptions::subscription_target("acme/widget", 17),
+        "watch".into(),
+    );
+    watch.comments = true;
+    let now = SystemTime::now();
+    let here =
+        Anchor::from_inbound(&owned_slack_message("watch", false), &journal_route()).unwrap();
+    store
+        .subscribe(here, watch, now, subscriptions::FOLLOWED)
+        .unwrap();
+    store.quote(&subscriptions::visitor(7), now).unwrap();
     run_session(
         runner_with_wakes(broker, Arc::clone(&models), &store),
         journal_route(),
@@ -2823,7 +2856,7 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
     provider.force_flush().unwrap();
     assert_eq!(
         stored_wakes(&store).len(),
-        2,
+        3,
         "{}",
         tool_message(&models, 2)
     );
@@ -2855,6 +2888,12 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
         calls
     };
     let decided = calls(("decision.point", "invocation"));
+    assert!(
+        decided
+            .iter()
+            .any(|(_, name)| name == "gateway-actions.deliver-wake"),
+        "{decided:?}"
+    );
     let numbers = decided.iter().map(|(id, _)| id).collect::<BTreeSet<_>>();
     assert_eq!(numbers.len(), decided.len(), "{decided:?}");
     let probes = decided.iter().filter(|(_, name)| name == "cli-probe.upper");

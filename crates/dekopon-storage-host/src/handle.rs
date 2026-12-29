@@ -1,5 +1,5 @@
 use crate::{
-    StorageBounds, StorageEvidence, StorageGrant, StorageHostError, StorageLimits,
+    StorageBounds, StorageEvidence, StorageGrant, StorageHostError, StorageLimit, StorageLimits,
     key::logical_path_token,
     layout::{ENTRY_CHARGE, EntryKind, Usage, scan_usage, usage_with_directory_entry},
     namespace::{Namespace, lease_error, logical_file},
@@ -80,6 +80,7 @@ pub struct StorageHandle {
     lease: Option<FileLockGuard>,
     finalized: bool,
     failed: bool,
+    saved: bool,
     _writer_lock: Arc<dekopon_concurrency::FileLockGuard>,
 }
 
@@ -105,7 +106,9 @@ impl StorageHandle {
                 error.in_namespace(&namespace.base_token, Some(&namespace.generation_token))
             })?;
         if usage.bytes > limits.max_namespace_bytes {
-            return Err(StorageHostError::QuotaExceeded);
+            return Err(StorageHostError::Limit(StorageLimit::NamespaceBytes(
+                limits.max_namespace_bytes,
+            )));
         }
         Ok(Self {
             _writer_lock: writer_lock,
@@ -125,6 +128,7 @@ impl StorageHandle {
             lease: Some(lease),
             finalized: false,
             failed: false,
+            saved: false,
         })
     }
 
@@ -145,7 +149,9 @@ impl StorageHandle {
         let data = &namespace.data_directory;
         for token in data.entries_bounded(limits.max_entries())? {
             if logical_file(data, &token)?.len > limits.max_file_bytes {
-                return Err(StorageHostError::QuotaExceeded);
+                return Err(StorageHostError::Limit(StorageLimit::FileBytes(
+                    limits.max_file_bytes,
+                )));
             }
         }
         Ok((lease, usage))
@@ -164,6 +170,11 @@ impl StorageHandle {
         self.handles.len()
     }
 
+    #[must_use]
+    pub const fn has_saved(&self) -> bool {
+        self.saved
+    }
+
     pub(crate) fn note_call(&mut self) -> Result<(), StorageHostError> {
         if self.failed {
             return Err(StorageHostError::Io);
@@ -178,7 +189,9 @@ impl StorageHandle {
 
     pub(crate) fn charge_read(&mut self, bytes: u64) -> Result<(), StorageHostError> {
         if bytes > self.bounds.read_bytes_per_call {
-            return Err(StorageHostError::QuotaExceeded);
+            return Err(StorageHostError::Limit(StorageLimit::ReadBytes(
+                self.bounds.read_bytes_per_call,
+            )));
         }
         self.evidence.read_bytes = self
             .evidence
@@ -193,7 +206,9 @@ impl StorageHandle {
             return Err(StorageHostError::PermissionDenied);
         }
         if bytes > self.bounds.write_bytes_per_call {
-            return Err(StorageHostError::QuotaExceeded);
+            return Err(StorageHostError::Limit(StorageLimit::WriteBytes(
+                self.bounds.write_bytes_per_call,
+            )));
         }
         self.evidence.write_bytes = self
             .evidence
@@ -289,7 +304,9 @@ impl StorageHandle {
         let mut planned = Vec::with_capacity(changes.len());
         for (token, after) in changes {
             if after.is_some_and(|length| length > self.limits.max_file_bytes) {
-                return Err(StorageHostError::QuotaExceeded);
+                return Err(StorageHostError::Limit(StorageLimit::FileBytes(
+                    self.limits.max_file_bytes,
+                )));
             }
             let before = self
                 .namespace
@@ -307,7 +324,7 @@ impl StorageHandle {
         let grown = self
             .ledger
             .grow(counted_bytes, counted_bytes - self.usage.bytes);
-        if matches!(grown, Err(StorageHostError::QuotaExceeded)) {
+        if matches!(grown, Err(StorageHostError::Limit(_))) {
             self.note_quota_denial();
         }
         grown?;
@@ -377,7 +394,10 @@ impl StorageHandle {
         planned: PlannedMutation,
     ) -> Result<(), StorageHostError> {
         let measured = match &result {
-            Ok(()) => Ok(planned.usage),
+            Ok(()) => {
+                self.saved = true;
+                Ok(planned.usage)
+            }
             Err(_) => self
                 .observed_usage(&planned)
                 .inspect_err(StorageHostError::trace_io_failure),
@@ -722,7 +742,7 @@ mod tests {
         let free = MAX - used.bytes - GROWTH;
         assert!(matches!(
             host.inner.ledger.grow(0, free + 1),
-            Err(StorageHostError::QuotaExceeded)
+            Err(StorageHostError::Limit(crate::StorageLimit::RootBytes))
         ));
         host.inner
             .ledger

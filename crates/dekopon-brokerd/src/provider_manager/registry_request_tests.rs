@@ -280,10 +280,37 @@ async fn request_errors_strip_registry_urls_from_the_complete_source_chain() {
 }
 
 #[test]
-fn redirect_policy_rejects_downgrades_except_exact_loopback_opt_ins() {
+fn token_realms_require_https_or_an_exact_loopback_opt_in() {
+    let client = RegistryClient::new(vec!["127.0.0.1:5000".to_owned()], None).expect("client");
+    for (realm, allowed) in [
+        ("https://registry.example/token", true),
+        ("http://127.0.0.1:5000/token", true),
+        ("http://127.0.0.1:5001/token", false),
+    ] {
+        let result = client.token_realm(realm);
+        if allowed {
+            assert_eq!(result.expect(realm).as_str(), realm);
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(ProviderManagerError::Registry { source: None, .. })
+                ),
+                "{realm}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn redirects_reject_usernames_and_require_https_or_an_exact_loopback_opt_in() {
     let plaintext = BTreeSet::from(["127.0.0.1:5000".to_owned()]);
     assert!(redirect_target_allowed(
         &Url::parse("https://cdn.example/provider.wasm").expect("HTTPS target"),
+        &plaintext
+    ));
+    assert!(!redirect_target_allowed(
+        &Url::parse("https://alice@cdn.example/provider.wasm").expect("username only"),
         &plaintext
     ));
     assert!(!redirect_target_allowed(

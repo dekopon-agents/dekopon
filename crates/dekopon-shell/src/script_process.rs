@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 use crate::{
-    CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed, RunCall, RunResult,
+    CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed, RunCall, RunResult, ScriptEnd,
     ScriptOutcome, SeedOutcome, Streams,
     builtins::{BuiltinContext, CommandFailure, CommandResult, FatalError},
     interp::{
@@ -164,7 +164,7 @@ enum Message {
     },
     Ended {
         closing: Vec<Printed>,
-        exit: u8,
+        end: ScriptEnd,
     },
 }
 
@@ -369,7 +369,7 @@ impl<'env> Loans<'env> {
 }
 
 enum End {
-    Finished(ExitCode),
+    Finished(ScriptEnd),
     Stopped(LimitExceeded),
     Gone,
     Unreadable(String),
@@ -533,11 +533,11 @@ impl<'env> Host<'env> {
                     self.invoker.note(&text, eta);
                     continue;
                 }
-                Message::Ended { closing, exit } => {
+                Message::Ended { closing, end } => {
                     for printed in closing {
                         self.print(printed, output);
                     }
-                    return End::Finished(ExitCode::from(exit));
+                    return End::Finished(end);
                 }
                 Message::Run { span, in_job, call } => {
                     let (Some(answer), Some(stdout)) = (descriptors.next(), descriptors.next())
@@ -727,6 +727,7 @@ impl<'env> Host<'env> {
             invoker: self.invoker,
             budget: &mut budget,
             jobs: &mut ScriptJobs::default(),
+            failures: &mut Default::default(),
         };
         match word {
             HostWord::Wake => wake::wake(&mut context, argv, None),
@@ -907,12 +908,13 @@ impl Script<'_> {
     pub(crate) fn run(self, text: &str, prev: Option<&str>) -> ScriptOutcome {
         let tree = self.budget.tree().clone();
         let calls_before = tree.calls().used();
-        let (mut output, exit_code) = self.in_a_process(text, prev, None);
+        let (mut output, end) = self.in_a_process(text, prev, None);
         ScriptOutcome {
             output: output.render(),
             truncated: output.is_truncated(),
             whole: output.take_whole(),
-            exit_code,
+            exit_code: end.exit,
+            failed_commands: end.failed_commands,
             capability_calls: tree.calls().used().saturating_sub(calls_before),
             steps: tree.steps(),
         }
@@ -923,15 +925,15 @@ impl Script<'_> {
         text: &str,
         prev: Option<&str>,
         stdin: Option<UnixStream>,
-    ) -> (OutputBuffer, ExitCode) {
+    ) -> (OutputBuffer, ScriptEnd) {
         let mut output = self.budget.output();
-        let (exit_code, _) = self.supervised(&mut output, None, |script, tree| {
+        let (end, _) = self.supervised(&mut output, None, |script, tree| {
             let start = script.start(text, prev, tree);
             let connection = connect(&start, stdin.map(OwnedFd::from), tree)?;
             tree.process = Some(connection.link.clone());
             Ok(connection)
         });
-        (output, exit_code)
+        (output, end)
     }
 
     pub(crate) fn joining(
@@ -939,9 +941,9 @@ impl Script<'_> {
         text: &str,
         process: &ProcessLink,
         stdin: Option<UnixStream>,
-    ) -> (OutputBuffer, ExitCode) {
+    ) -> (OutputBuffer, ScriptEnd) {
         let mut output = self.budget.output();
-        let (exit_code, _) = self.supervised(&mut output, None, |script, tree| {
+        let (end, _) = self.supervised(&mut output, None, |script, tree| {
             let start = script.start(text, None, tree);
             let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
             let link = linked(&ours)?;
@@ -964,7 +966,7 @@ impl Script<'_> {
                 sent,
             })
         });
-        (output, exit_code)
+        (output, end)
     }
 
     fn supervised(
@@ -972,7 +974,7 @@ impl Script<'_> {
         output: &mut OutputBuffer,
         job: Option<&dyn crate::JobControl>,
         connect: impl FnOnce(&Self, &mut TreeContext) -> Result<Connection, ProcessError>,
-    ) -> (ExitCode, Returned) {
+    ) -> (ScriptEnd, Returned) {
         let (over, signal) = CancelSignal::pair();
         let mut tree = self.budget.tree().clone().with_parent_cancel(signal);
         let connected = tree
@@ -1016,17 +1018,17 @@ impl Script<'_> {
                 ended
             })
         });
-        let exit_code = match ended {
-            Ok(exit_code) => exit_code,
+        let end = match ended {
+            Ok(end) => end,
             Err(fatal) => {
                 replay.close_all(fatal_outcome(&fatal));
                 output.push_stopped(&std::mem::take(&mut *stopped_calls.lock()));
                 output.diagnostic(&fatal_message(&fatal));
-                fatal_exit_code(&fatal)
+                fatal_exit_code(&fatal).into()
             }
         };
         output.finish();
-        (exit_code, returned)
+        (end, returned)
     }
 }
 
@@ -1128,7 +1130,7 @@ impl StartedSeed {
             invoker,
             budget: Budget::start_tree(limits, tree.clone()),
         };
-        let (exit_code, Returned { assets, files }) =
+        let (end, Returned { assets, files }) =
             script.supervised(&mut output, invoker.job_control(), |script, tree| {
                 // Never its starter's process, which it outlives.
                 tree.process = Some(connection.link.clone());
@@ -1147,7 +1149,8 @@ impl StartedSeed {
         }
         SeedOutcome {
             assets,
-            exit_code,
+            failed_commands: end.failed_commands.continued,
+            exit_code: end.exit,
             output,
         }
     }
@@ -1168,9 +1171,9 @@ fn linked(socket: &UnixStream) -> Result<ProcessLink, ProcessError> {
 fn concluded(
     end: End,
     process: std::io::Result<Option<(ExitStatus, String)>>,
-) -> Result<ExitCode, FatalError> {
+) -> Result<ScriptEnd, FatalError> {
     let failed = match end {
-        End::Finished(exit) => return Ok(exit),
+        End::Finished(end) => return Ok(end),
         End::Stopped(limit) => return Err(FatalError::Limit(limit)),
         End::Unreadable(cause) => FatalError::Process(ProcessError::Unreadable(cause)),
         End::Gone => match &process {

@@ -29,6 +29,7 @@ impl ScriptRuntime for SyntheticRuntime {
             capability_calls: 0,
             steps: 0,
             whole: None,
+            failed_commands: Default::default(),
         }
     }
 }

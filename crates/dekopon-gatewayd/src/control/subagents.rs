@@ -190,6 +190,8 @@ struct Message {
     text: String,
     #[serde(default)]
     steer: When,
+    #[serde(default)]
+    assets: Vec<String>,
 }
 
 impl Message {
@@ -272,8 +274,42 @@ struct Taken {
 const FINISHING: &str = "the subagent is finishing. Send the message again when it ends";
 const ACCESS_CHANGED: &str = "the subagent's access changed. Check its work before starting again";
 
+async fn select_files(
+    parent: &ParentCall,
+    names: &[String],
+) -> Result<crate::asset::Selection, Unsent> {
+    use dekopon_agent::attachment::{ChatAssetRefusal, RunRefusal};
+    let mut args = Vec::with_capacity(names.len());
+    for name in names {
+        let number = dekopon_core::AssetNumber::parse(name).ok_or(Unsent::InvalidAsset)?;
+        args.push(dekopon_shell::Arg::Asset(number));
+    }
+    let Some(dekopon_shell::Arg::Asset(first)) = args.first() else {
+        return Ok(Default::default());
+    };
+    let assets = parent
+        .origin
+        .assets
+        .as_ref()
+        .ok_or(Unsent::Files(RunRefusal::File {
+            id: first.get(),
+            reason: ChatAssetRefusal::UnknownAsset,
+        }))?;
+    tokio::select! {
+        biased;
+        () = parent.tree.cancelled() => Err(Unsent::Interrupted),
+        () = tokio::time::sleep(parent.tree.remaining()) => Err(Unsent::Interrupted),
+        result = assets.select(&args) => result.map_err(Unsent::Files),
+    }
+}
+
 enum Unsent {
+    InvalidAsset,
+    Files(dekopon_agent::attachment::RunRefusal),
+    Interrupted,
     Unavailable(HelperId),
+    Lookup(HelperId),
+    TurnEnded,
     Changed(String, &'static str),
     Admitted(StatusCode, String),
     Undelivered(Undelivered),
@@ -299,6 +335,8 @@ impl Unsent {
     const fn name(&self) -> &'static str {
         match self {
             Self::Unavailable(_) => "unavailable",
+            Self::Lookup(_) => "lookup-failed",
+            Self::TurnEnded => "turn-ended",
             Self::Changed(..) => "model-changed",
             Self::Undelivered(Undelivered::RunningForOther(_)) => "running-for-other",
             Self::Undelivered(Undelivered::AccessChanged) => "access-changed",
@@ -311,6 +349,8 @@ impl Unsent {
             Self::Check(_) => "check-failed",
             Self::Child(..) | Self::Admitted(..) => "helper-failed",
             Self::Address | Self::Job(_) | Self::Zero => "invalid-address",
+            Self::InvalidAsset | Self::Files(_) => "invalid-asset",
+            Self::Interrupted => "interrupted",
             Self::Body => "invalid-body",
             Self::TooLong => "too-long",
             Self::Refused(reason) => reason.name(),
@@ -326,6 +366,16 @@ impl IntoResponse for Unsent {
                 format!(
                     "no subagent {id} of yours in this chat. Find the ID under the answer or in jobs"
                 ),
+            ),
+            Self::Lookup(id) => text(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "could not check access to subagent {id}, so the message was not sent. Try again"
+                ),
+            ),
+            Self::TurnEnded => text(
+                StatusCode::REQUEST_TIMEOUT,
+                "the turn ended before the message was sent".to_owned(),
             ),
             Self::Changed(name, advice) => text(
                 StatusCode::CONFLICT,
@@ -369,6 +419,17 @@ impl IntoResponse for Unsent {
                 "to ask the agent that started you, use `dekopon agent message parent \"...\"`",
             ),
             Self::Job(hint) => text(StatusCode::BAD_REQUEST, hint),
+            Self::InvalidAsset => usage(
+                "use --asset chat-asset:1001 with a number from `asset ls` and a subagent target",
+            ),
+            Self::Files(error) => text(
+                StatusCode::BAD_REQUEST,
+                format!("{error}. Check `asset ls` or omit --asset"),
+            ),
+            Self::Interrupted => text(
+                StatusCode::REQUEST_TIMEOUT,
+                "file selection interrupted. Try again next turn".to_owned(),
+            ),
             Self::Body => usage(r#"send {"text": string} with an optional boolean "steer""#),
             Self::TooLong => usage("the message is over 8192 bytes as JSON; shorten it"),
             Self::Refused(reason) => refused(&reason),
@@ -577,6 +638,7 @@ impl Sending {
                     .instrument(self.span.clone())
                     .await
             }
+            (Target::Parent, _) if !message.assets.is_empty() => Err(Unsent::InvalidAsset),
             (Target::Parent, _) => {
                 let landed = self.ask(jobs, message, sent).await?;
                 Ok(Taken {
@@ -607,7 +669,7 @@ impl Sending {
         &self,
         state: &Control,
         id: HelperId,
-        message: Message,
+        mut message: Message,
         sent: Option<Sent>,
     ) -> Result<Taken, Unsent> {
         if message.text.trim().is_empty() {
@@ -618,10 +680,19 @@ impl Sending {
             .parent(&self.scope)
             .ok_or(Unsent::Unavailable(id))?;
         let current = current_leg(state, &self.scope, &parent)
-            .await.map_err(|error| {
+            .await
+            .map_err(|error| {
                 dekopon_core::warn_event!(event: "gateway_helper_lookup_failed", class: "broker", error: &error);
-                Unsent::Unavailable(id)
-            })?.ok_or(Unsent::Unavailable(id))?;
+                Unsent::Lookup(id)
+            })?
+            .ok_or(Unsent::TurnEnded)?;
+        let selection = select_files(&parent, &message.assets).await?;
+        if !selection.files.is_empty() {
+            message.text.push_str(&format!(
+                "\n\n[gateway: files shared with you: {}]",
+                selection.note()
+            ));
+        }
         let histories = &state.calls.histories;
         let spawn = match histories
             .lookup(
@@ -636,6 +707,7 @@ impl Sending {
             }
             Destination::Live(spawn) => {
                 let arrival = crate::session::FromParent {
+                    selection,
                     who: RunsAs {
                         person: self.scope.subject.clone(),
                         agent: self.scope.agent.clone(),
@@ -653,7 +725,7 @@ impl Sending {
                         .parent(&scope)
                         .is_some_and(|call| Arc::ptr_eq(&call, &parent))
                     {
-                        return Err(Unsent::Unavailable(id));
+                        return Err(Unsent::TurnEnded);
                     }
                     calls
                         .histories
@@ -694,8 +766,8 @@ impl Sending {
         };
         let passes = tokio::select! {
             biased;
-            () = parent.tree.cancelled() => return Err(Unsent::Unavailable(id)),
-            () = tokio::time::sleep(parent.tree.remaining()) => return Err(Unsent::Unavailable(id)),
+            () = parent.tree.cancelled() => return Err(Unsent::TurnEnded),
+            () = tokio::time::sleep(parent.tree.remaining()) => return Err(Unsent::TurnEnded),
             result = check => result.map_err(Unsent::Check)?,
         };
         if passes != [true] {
@@ -706,10 +778,11 @@ impl Sending {
             .parent(&self.scope)
             .is_some_and(|live| Arc::ptr_eq(&live, &parent))
         {
-            return Err(Unsent::Unavailable(id));
+            return Err(Unsent::TurnEnded);
         }
         let receipt = sent.map(|sent| ReadReceipt::offered(sent, &self.span));
-        let task = Assignment::Continue(Arc::clone(&spawn), message.text, receipt.clone());
+        let task =
+            Assignment::Continue(Arc::clone(&spawn), message.text, receipt.clone(), selection);
         let report = run_child(
             state,
             parent,
@@ -832,6 +905,10 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
             "spawn a subagent from a turn or a job".to_owned(),
         );
     };
+    let selection = match select_files(&parent, &task.assets).await {
+        Ok(files) => files,
+        Err(error) => return error.into_response(),
+    };
     let body = match String::from_utf8(bytes.to_vec()) {
         Ok(body) => body,
         Err(error) => {
@@ -844,7 +921,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
         parent,
         &scope,
         &model,
-        Assignment::Start(task, body),
+        Assignment::Start(task, body, selection),
         trace_parent,
     )
     .await
@@ -864,6 +941,11 @@ async fn run_child(
 ) -> Result<String, (StatusCode, String)> {
     let span = tracing::info_span!(
         "gateway.subagent",
+        prompt.max_steps = tracing::field::Empty,
+        prompt.max_capability_calls = tracing::field::Empty,
+        gen_ai.agent.name = %parent.origin.route.agent,
+        gen_ai.operation.name = "invoke_agent",
+        subagent.task = %crate::gateway::stop::task_head(task.original_task()),
         subagent.model = %model,
         subagent.parent_invocation = %scope.invocation,
         subagent.outcome = tracing::field::Empty,
@@ -909,7 +991,10 @@ async fn run_child(
                 model_advice(state, scope).await
             ),
         ),
-        Err(ChildRefusal::Busy) => (StatusCode::TOO_MANY_REQUESTS, "busy".to_owned()),
+        Err(ChildRefusal::Busy) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "the gateway has no room for another subagent right now, so this one didn't start. `jobs` shows your background work".to_owned(),
+        ),
         Err(ChildRefusal::OverBudget(refusal, Ok(_))) if continuing => (
             StatusCode::BAD_GATEWAY,
             format!("message kept; the model request was refused: {refusal}"),

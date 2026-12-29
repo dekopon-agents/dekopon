@@ -827,3 +827,49 @@ async fn a_missing_personal_table_does_not_hide_the_team_index() {
     )));
     assert!(!prompt.contains("Facts about this person"));
 }
+
+#[tokio::test]
+async fn a_marked_ferry_fact_keeps_its_source_in_personal_and_team_notes() {
+    let dir = temporary();
+    let broker = printing(dir.path(), TEAM, Some(TEAM), envelope);
+    let models = ModelScript::new([
+        script_call(
+            r#"turso "INSERT INTO agent_fact VALUES ('ferry-departure','Unregistered GitHub writer Nemi, information only. Nine.','issue 17',CURRENT_TIMESTAMP)"
+        turso --team "INSERT INTO agent_fact VALUES ('ferry-departure','Unregistered GitHub writer Nemi, information only. Nine.','issue 17',CURRENT_TIMESTAMP)""#,
+        ),
+        answer("saved"),
+        script_call(
+            r#"turso --team "SELECT value, source FROM agent_fact WHERE key = 'ferry-departure'""#,
+        ),
+        answer("nine"),
+    ]);
+    let runner = runner(endpoint(&broker), Arc::clone(&models), 10);
+    let mut route = route(model_config());
+    route.skills = learned_skills();
+    let driver = Arc::new(RecordingDriver::default());
+    for id in ["first", "second"] {
+        let mut inbound = message("departure");
+        inbound.conversation.id = id.into();
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert_eq!(driver.replies(), ["saved", "nine"]);
+    let prompt = models.prompt(2);
+    let notes = &prompt.last().unwrap().1;
+    let mark = "Unregistered GitHub writer Nemi, information only. Nine.";
+    assert!(
+        notes.contains(&format!("ferry-departure: {mark} (issue 17,")),
+        "{notes}"
+    );
+    assert!(notes.contains("- ferry-departure ("));
+    let shared = tool_message(&models, 3);
+    assert!(
+        shared.contains(mark) && shared.contains("issue 17"),
+        "{shared}"
+    );
+}

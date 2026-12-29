@@ -365,10 +365,47 @@ async fn an_idle_finished_job_starts_a_notice_turn_with_its_output() {
     service.await.unwrap();
 }
 
+fn event_field(span: &opentelemetry_sdk::trace::SpanData, name: &str, field: &str) -> String {
+    let mut matching = span.events.iter().filter(|event| event.name == name);
+    let event = matching.next().unwrap_or_else(|| panic!("missing {name}"));
+    assert!(matching.next().is_none(), "duplicate {name}");
+    event
+        .attributes
+        .iter()
+        .find(|a| a.key.as_str() == field)
+        .unwrap_or_else(|| panic!("missing {field} on {name}"))
+        .value
+        .to_string()
+}
+
+fn assert_job_trace(
+    starter: &opentelemetry_sdk::trace::SpanData,
+    job: &opentelemetry_sdk::trace::SpanData,
+    outcome: &str,
+) {
+    let starter_trace = starter.span_context.trace_id();
+    let job_trace = job.span_context.trace_id();
+    assert_ne!(starter_trace, job_trace);
+    assert_eq!(job.parent_span_id, opentelemetry::trace::SpanId::INVALID);
+    let [link] = job.links.links.as_slice() else {
+        panic!("gateway.job links once to its starter: {:?}", job.links);
+    };
+    assert_eq!(link.span_context.trace_id(), starter_trace);
+    assert_eq!(link.span_context.span_id(), starter.span_context.span_id());
+    assert_eq!(
+        event_field(starter, "job.started", "job.trace_id"),
+        job_trace.to_string()
+    );
+    assert_eq!(
+        attribute(job, "parent.trace_id"),
+        Some(starter_trace.to_string())
+    );
+    assert_eq!(event_field(job, "job.finished", "job.outcome"), outcome);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_detached_job_records_its_start_root_finish_and_notice() {
     use opentelemetry::trace::{TraceId, TracerProvider as _};
-    use opentelemetry_sdk::trace::SpanData;
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
@@ -450,49 +487,109 @@ async fn a_detached_job_records_its_start_root_finish_and_notice() {
             .iter()
             .any(|span| span.span_context.trace_id() == trace && span.name == name)
     };
-    let linked = |span: &SpanData| -> Vec<(TraceId, opentelemetry::trace::SpanId)> {
-        span.links
-            .links
-            .iter()
-            .map(|link| (link.span_context.trace_id(), link.span_context.span_id()))
-            .collect()
-    };
     let job = spans
         .iter()
         .find(|span| span.name == "gateway.job")
         .expect("gateway.job exported");
     let job_trace = job.span_context.trace_id();
-    let [(starter_trace, starter_span)] = linked(job)[..] else {
-        panic!("gateway.job links once to its starter: {:?}", job.links);
+    let starter = spans
+        .iter()
+        .find(|span| span.events.iter().any(|event| event.name == "job.started"))
+        .expect("job.started exported");
+    let starter_trace = starter.span_context.trace_id();
+    assert_job_trace(starter, job, "succeeded");
+    let logged = capture.events_where("job", &[("message", "job.started")]);
+    let [log] = logged.as_slice() else {
+        panic!("one start record: {logged:?}");
     };
-    assert_ne!(starter_trace, job_trace, "{spans:#?}");
-    assert!(
-        spans
-            .iter()
-            .any(|span| span.span_context.span_id() == starter_span
-                && span.span_context.trace_id() == starter_trace),
-        "the job links to an exported span of its starter: {spans:#?}"
+    assert_eq!(
+        log.field("job.trace_id"),
+        Some(job_trace.to_string().as_str())
     );
+    for (field, job_field, expected) in [
+        ("agent", "gen_ai.agent.name", "reviewer"),
+        ("conversation.id", "conversation.id", conversation.as_str()),
+        ("subject", "subject", canonical.as_str()),
+        ("job.script.head", "job.script.head", "echo finished"),
+    ] {
+        assert_eq!(log.field(field), Some(expected), "{field}");
+        assert_eq!(
+            event_field(starter, "job.started", field),
+            expected,
+            "{field}"
+        );
+        assert_eq!(
+            attribute(job, job_field).as_deref(),
+            Some(expected),
+            "{job_field}"
+        );
+    }
     assert!(in_trace(starter_trace, "gateway.message"), "{spans:#?}");
     assert!(in_trace(job_trace, "shell.script"), "{spans:#?}");
     let notice = spans
         .iter()
-        .find(|span| linked(span).iter().any(|(trace, _)| *trace == job_trace))
+        .find(|span| {
+            span.links
+                .iter()
+                .any(|link| link.span_context.trace_id() == job_trace)
+        })
         .expect("the notice links to its job");
     let notice_trace = notice.span_context.trace_id();
     assert_ne!(notice_trace, job_trace, "{spans:#?}");
     assert_ne!(notice_trace, starter_trace, "{spans:#?}");
     assert!(in_trace(notice_trace, "gateway.message"), "{spans:#?}");
-    assert!(
-        linked(notice)
-            .iter()
-            .all(|(trace, span_id)| *trace == job_trace
-                && spans
-                    .iter()
-                    .any(|span| span.span_context.span_id() == *span_id
-                        && span.span_context.trace_id() == job_trace)),
-        "the notice links to an exported span of the job: {spans:#?}"
+    for link in &notice.links.links {
+        assert_eq!(link.span_context.trace_id(), job_trace);
+        assert!(
+            spans.iter().any(
+                |span| span.span_context.span_id() == link.span_context.span_id()
+                    && span.span_context.trace_id() == job_trace
+            ),
+            "the notice links to an exported span of the job: {spans:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_thread_start_finishes_in_the_announced_job_trace() {
+    let kind = std::io::ErrorKind::WouldBlock;
+    let spans = traced(async {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker(directory.path(), vec![]).await;
+        let mut threads = crate::threads::Owner::new(1);
+        Arc::get_mut(&mut threads).unwrap().spawn_error = Some(kind);
+        let jobs = Arc::new(Jobs::new(1, threads));
+        let inbound = message("start");
+        let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
+        let limits = dekopon_process::Limits::default();
+        let invoker = ProbeInvoker(JobContext::for_turn(
+            Arc::clone(&jobs),
+            &inbound,
+            anchor,
+            broker,
+            limits,
+        ));
+        let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
+        tokio::task::block_in_place(|| shell.run("echo unreachable &", &invoker));
+        assert_eq!(
+            finished(&jobs.list(&JobOwner::of(&inbound))[0]),
+            (JobOutcome::Failed, ExitCode::FAILURE)
+        );
+    });
+    let messages = Messages::of(spans);
+    let jobs = messages.named("gateway.job");
+    let [job] = jobs.as_slice() else {
+        panic!("one job root: {jobs:?}");
+    };
+    let scripts = messages.named("shell.script");
+    let [starter] = scripts.as_slice() else {
+        panic!("only the starter ran: {scripts:?}");
+    };
+    assert_eq!(
+        event_field(starter, "gateway.job.thread.failed", "error.type"),
+        kind.to_string()
     );
+    assert_job_trace(starter, job, "failed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1038,7 +1135,7 @@ async fn wait_returns_the_last_jobs_exit_and_bare_wait_covers_all_started_jobs()
         .1;
     assert_eq!(
         output,
-        "[1]\n[2]\nfirst\nsecond\nstatus=0\nfirst=1\n[exit code: 0]"
+        "[1]\n[2]\nfirst\nsecond\nstatus=0\nfirst=1\n[failed, script continued: job 1 exit 1]\n[exit code: 0]"
     );
     assert_eq!(runner.jobs.free_permits(), 2);
 }
@@ -1453,6 +1550,62 @@ impl CapabilityInvoker for ProbeInvoker {
     ) -> CapabilityCallResult {
         CapabilityCallResult::Succeeded
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_failure_reaches_the_notice_and_later_scripts_outside_the_output() {
+    let directory = temporary();
+    let listing = ResponseEnvelope::capabilities(Vec::new(), vec!["gh".into()], BTreeMap::new());
+    let (broker, _observed) =
+        host_stub_broker(directory.path(), vec![listing, rendered("", "refused", 3)]).await;
+    let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(16)));
+    let mut notices = jobs.take_notices();
+    let inbound = message("run");
+    let anchor = crate::wake::Anchor::for_job(&inbound, &route(model_config())).unwrap();
+    let limits = dekopon_process::Limits::default();
+    let invoker = ProbeInvoker(JobContext::for_turn(
+        Arc::clone(&jobs),
+        &inbound,
+        anchor,
+        broker,
+        limits,
+    ));
+    let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
+    let run = |script| tokio::task::block_in_place(|| shell.run(script, &invoker));
+    assert_eq!(run("gh search | jq . &").output, "[1]");
+    let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        notice
+            .text
+            .starts_with("[gateway: job 1 finished, exit 0, after "),
+        "{}",
+        notice.text
+    );
+    assert!(
+        notice
+            .text
+            .ends_with("\n[failed, script continued: gh exit 3]\nrefused"),
+        "{}",
+        notice.text
+    );
+    for script in ["wait 1", "jobs --result 1 | cat"] {
+        let outcome = run(script);
+        assert_eq!(
+            outcome.failed_commands.line().as_deref(),
+            Some("[failed, script continued: job 1: gh exit 3]")
+        );
+        assert!(!outcome.output.contains("failed"), "{outcome:?}");
+        if script == "wait 1" {
+            assert_eq!(outcome.output, "refused");
+        } else {
+            let result: Value = serde_json::from_str(&outcome.output).unwrap();
+            assert_eq!(result["output"], "refused");
+        }
+    }
+    jobs.thread_owner.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2368,12 +2521,23 @@ async fn the_persons_stop_ends_a_job_a_scheduled_check_is_waiting_for() {
     let stop = crate::transport::CancelRequest::of(&inbound);
     let (stopped, _) = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
     assert_eq!(stopped.len(), 1);
-    tokio::time::timeout(Duration::from_secs(5), check)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    tokio::time::timeout_at(deadline, check)
         .await
         .expect("the check's wait ends")
         .unwrap();
-    let cancelled = [("message", "job.finished"), ("job.outcome", "cancelled")];
-    assert_eq!(capture.events_where("job", &cancelled).len(), 1);
+    tokio::time::timeout_at(deadline, jobs.thread_owner.drain())
+        .await
+        .expect("the job worker exits");
+    let starts = started();
+    let finishes = capture.events_where("job", &[("message", "job.finished")]);
+    let ([start], [finish]) = (starts.as_slice(), finishes.as_slice()) else {
+        panic!("expected one start and one finish: {starts:?} {finishes:?}");
+    };
+    let id = stopped[0].id.to_string();
+    assert_eq!(start.field("job.id"), Some(id.as_str()));
+    assert_eq!(finish.field("job.id"), Some(id.as_str()));
+    assert_eq!(finish.field("job.outcome"), Some("cancelled"));
     drop(run);
 }
 
@@ -3557,7 +3721,7 @@ async fn three_jobs_print_the_same_output_with_one_slot_as_with_six() {
         );
         assert_eq!(
             output.replace(fallback, ""),
-            "[1]\n[2]\n[3]\na\nb\nc\nstatus=1\n1\n2\n3\n[exit code: 0]"
+            "[1]\n[2]\n[3]\na\nb\nc\nstatus=1\n1\n2\n3\n[failed, script continued: job 3 exit 1]\n[exit code: 0]"
         );
         assert_eq!(
             job_triggers(&mut observed).len(),
@@ -3644,9 +3808,14 @@ async fn a_busy_thread_runs_the_job_here_and_sends_no_notice() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_command_deadline_collects_only_finished_jobs_without_waiting() {
     let directory = temporary();
-    let (broker, _) = host_stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let listing = || ResponseEnvelope::capabilities(Vec::new(), vec!["gh".into()], BTreeMap::new());
+    let (broker, _) = host_stub_broker(
+        directory.path(),
+        vec![listing(), listing(), rendered("", "refused", 3)],
+    )
+    .await;
     let models = ModelScript::new([
-        script_call("sleep 30 & echo ready & sleep 5; wait"),
+        script_call("sleep 30 & { gh search 2>/dev/null | jq .; echo ready; } & sleep 5; wait"),
         answer("done"),
     ]);
     let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 1);
@@ -3655,15 +3824,16 @@ async fn a_plain_command_deadline_collects_only_finished_jobs_without_waiting() 
     let output = tool_output_of(
         &runner,
         &models,
-        job_route(Duration::from_secs(1), Duration::from_secs(60)),
+        job_route(Duration::from_secs(3), Duration::from_secs(60)),
         inbound,
     )
     .await;
     assert!(running(&runner.jobs.list(&owner)));
     runner.jobs.seal();
+    runner.thread_owner.drain().await;
     assert_eq!(
         output,
-        "[1]\nthe only background slot is busy, so this job runs in the foreground\n[2]\nready\ndekopon-shell: script exceeded its 1000ms deadline\n[exit code: 124]"
+        "[1]\nthe only background slot is busy, so this job runs in the foreground\n[2]\nready\ndekopon-shell: script exceeded its 3000ms deadline\n[failed, script continued: job 2: gh exit 3]\n[exit code: 124]"
     );
 }
 

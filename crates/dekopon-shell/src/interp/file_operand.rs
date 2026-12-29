@@ -5,7 +5,7 @@ use super::*;
 const WORD: &str = "fs";
 const READ: &str = "fs.read";
 const WRITE: &str = "fs.write";
-const READER_GONE: u8 = 141;
+pub(super) const READER_GONE: u8 = 141;
 const SEARCH_WORD: &str = "rg";
 const UNEXPANDED: &str = "file names aren't expanded here";
 const DIRECTORY_SEARCH: &str =
@@ -297,13 +297,10 @@ fn read_failure(
             "" => format!("{path}: `{WORD} cat` exited with status {status}"),
             stderr => stderr.to_owned(),
         },
-        CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason } => {
-            denied(capability, reason)
-        }
-        CapabilityCallResult::Failed { error, detail } => {
-            call_failed(capability, error, detail.as_ref())
-        }
-        CapabilityCallResult::NotFound => call_not_found(capability),
+        CapabilityCallResult::Denied { .. }
+        | CapabilityCallResult::Unanswered { .. }
+        | CapabilityCallResult::Failed { .. }
+        | CapabilityCallResult::NotFound => ended_call(capability, result),
     };
     Some(CommandFailure::Status {
         message: pointed(format!("{command}: {message}"), pointer),

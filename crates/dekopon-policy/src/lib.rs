@@ -1693,8 +1693,13 @@ fn classify_policies(
                         });
                     }
                 }
+                ACTION_TYPE if reserved_action(&value) => continue,
                 ACTION_TYPE => {
-                    if reserved_action(&value) || action_groups.contains_key(&value) {
+                    if let Some(members) = action_groups.get(&value) {
+                        if world.configured_groups.contains_key(&value) {
+                            referenced_capabilities
+                                .extend(members.iter().map(|&capability| capability.clone()));
+                        }
                         continue;
                     }
                     let kind = match value.parse::<CapabilityId>() {

@@ -8,6 +8,7 @@ use std::{
 use crate::job::{Channels, JobRouting};
 use crate::script_process::worker::Control;
 use crate::window::{Counts, Window, ceiling};
+use dekopon_broker_protocol::{MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER};
 use dekopon_concurrency::{Mutex, MutexGuard};
 use dekopon_core::spool::{CopyStatus, Receipt};
 use dekopon_core::tool_output::{Form, Keep, Strategy, Text, Unit};
@@ -69,7 +70,7 @@ impl Budget {
 
     pub(crate) fn capture_limit(&self) -> Option<usize> {
         match self.audience {
-            Audience::Child => Some(ChildOutput::LIMIT),
+            Audience::Child => Some(ChildOutput::STDOUT_LIMIT),
             Audience::Model => self.tree.tool_output.as_ref().map(|_| spool_ceiling()),
             Audience::Internal => None,
         }
@@ -212,22 +213,55 @@ pub(crate) enum Printed {
 
 #[derive(Debug, Default)]
 struct ChildOutput {
+    stdout: ChildStream,
+    stderr: ChildStream,
+}
+
+#[derive(Debug, Default)]
+struct ChildStream {
     prefix: Vec<u8>,
     dropped: u64,
 }
 
 impl ChildOutput {
-    const LIMIT: usize = 8 * 1024 * 1024;
+    const STDOUT_LIMIT: usize = 8 * 1024 * 1024;
 
-    fn push(&mut self, bytes: &[u8]) {
-        let room = if self.dropped == 0 {
-            Self::LIMIT - self.prefix.len()
+    fn push(&mut self, stream: OutputStream, bytes: &[u8], omitted: u64) {
+        let (target, limit) = match stream {
+            OutputStream::Stdout => (&mut self.stdout, Self::STDOUT_LIMIT),
+            OutputStream::Stderr => (&mut self.stderr, MAX_STDERR_BYTES),
+        };
+        let room = if target.dropped == 0 {
+            limit - target.prefix.len()
         } else {
             0
         };
         let (keep, drop) = bytes.split_at(room.min(bytes.len()));
-        self.prefix.extend_from_slice(keep);
-        self.dropped = self.dropped.saturating_add(drop.len() as u64);
+        target.prefix.extend_from_slice(keep);
+        target.dropped = target
+            .dropped
+            .saturating_add(drop.len() as u64)
+            .saturating_add(omitted);
+    }
+
+    fn stderr(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.stderr.prefix).into_owned();
+        let notice = match self.stdout.dropped {
+            0 => String::new(),
+            n => format!("dekopon-shell: child output truncated, dropped {n} bytes"),
+        };
+        let room = MAX_STDERR_BYTES - notice.len();
+        let separator = !notice.is_empty() && !text.is_empty() && !text.ends_with('\n');
+        if self.stderr.dropped != 0 || text.len() + usize::from(separator) > room {
+            let keep = room - STDERR_TRUNCATION_MARKER.len() - usize::from(!notice.is_empty());
+            text.truncate(text.floor_char_boundary(keep));
+            text.push_str(STDERR_TRUNCATION_MARKER);
+        }
+        if !notice.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&notice);
+        text
     }
 }
 
@@ -710,8 +744,9 @@ impl OutputBuffer {
         let child = self.child.unwrap_or_default();
         crate::ChildOutcome {
             exit_code,
-            output: child.prefix,
-            dropped_bytes: child.dropped,
+            stderr: child.stderr(),
+            output: child.stdout.prefix,
+            dropped_bytes: child.stdout.dropped,
         }
     }
 
@@ -738,7 +773,7 @@ impl OutputBuffer {
             channel.push(bytes);
         }
         if let Some(child) = &mut self.child {
-            child.push(bytes);
+            child.push(stream, bytes, 0);
             return;
         }
         let mut capture = self.whole.lock();
@@ -751,7 +786,7 @@ impl OutputBuffer {
     pub(crate) fn omitted(&mut self, stream: OutputStream, omitted: Counts) {
         self.relay(|| Printed::Omitted(stream, omitted));
         if let Some(child) = &mut self.child {
-            child.dropped = child.dropped.saturating_add(omitted.bytes);
+            child.push(stream, &[], omitted.bytes);
             return;
         }
         if omitted.bytes == 0 {
@@ -838,7 +873,11 @@ impl OutputBuffer {
             return;
         }
         let open = match &self.child {
-            Some(child) => child.prefix.last().is_some_and(|byte| *byte != b'\n'),
+            Some(child) => child
+                .stderr
+                .prefix
+                .last()
+                .is_some_and(|byte| *byte != b'\n'),
             None => self.whole.lock().total.open,
         };
         if open {
@@ -1018,6 +1057,25 @@ mod tests {
         let mut counts = super::Counts::default();
         counts.push(bytes);
         counts
+    }
+
+    #[test]
+    fn omitted_child_bytes_end_only_their_own_stream() {
+        let mut buffer = Budget::start(Limits::default())
+            .read_by(super::Audience::Child)
+            .output();
+        buffer.write(OutputStream::Stderr, b"warn");
+        buffer.omitted(OutputStream::Stderr, omitted(b"ing"));
+        buffer.write(OutputStream::Stderr, b"later");
+        buffer.capture(b"out");
+        buffer.omitted(OutputStream::Stdout, omitted(b"put"));
+        buffer.capture(b"later");
+        let child = buffer.into_child(dekopon_process::ExitCode::SUCCESS);
+        assert_eq!(child.output, b"out");
+        assert_eq!(
+            child.stderr,
+            "warn…[truncated]\ndekopon-shell: child output truncated, dropped 8 bytes"
+        );
     }
 
     fn spooling() -> OutputBuffer {
@@ -1440,6 +1498,7 @@ mod tests {
         use dekopon_core::spool::{CopyStatus, Receipt};
         let mut buffer = spooling();
         let result = std::sync::Arc::new(crate::JobResult {
+            failed_commands: Default::default(),
             subagents: Vec::new(),
             outcome: dekopon_process::JobOutcome::Succeeded,
             exit: dekopon_process::ExitCode::SUCCESS,

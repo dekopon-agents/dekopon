@@ -13,7 +13,7 @@ use tracing_subscriber::prelude::*;
 
 use crate::{
     BrokerdError, Candidate, Coordination, Mode, RECONCILIATION_OWNER, StartupWarning,
-    test_tls::{TestTls, TokenApi, response},
+    test_tls::{ApiFailure, TestTls, TokenApi, response},
     tests::{
         Reload, candidate_or_refusal, generation_invocation, reloaded, write_config,
         write_owner_only,
@@ -68,6 +68,16 @@ impl Service {
 
     fn ok(tls: &TestTls, calls: usize) -> Self {
         Self::answering(tls, vec![response("200 OK", "{}"); calls])
+    }
+
+    async fn assert_fetch(&mut self, broker: &Coordination, login: &str) {
+        let client = visit(broker, FETCH, &self.authority).await;
+        assert_eq!(
+            (client, self.api.finish()),
+            ((Succeeded, None), Ok(())),
+            "{login} at {} (client, HTTPS fixture)",
+            self.authority
+        );
     }
 
     fn authorizations(&self) -> Vec<Option<String>> {
@@ -901,7 +911,7 @@ async fn a_misspelled_default_is_named_when_its_host_is_refused_beside_one_or_tw
 #[tokio::test(flavor = "multi_thread")]
 async fn an_egress_push_rides_whichever_login_the_host_picks_and_never_an_empty_one() {
     let tls = TestTls::new();
-    let [a, b, c] = [1, 1, 1].map(|calls| Service::ok(&tls, calls));
+    let [mut a, mut b, mut c] = [1, 1, 1].map(|calls| Service::ok(&tls, calls));
     let hosts = [&a, &b, &c].map(|service| service.authority.as_str());
     let mut deployment = Deployment::two_logins(&tls, &hosts);
     deployment.needs_none(&[FETCH], &hosts[2..]);
@@ -912,24 +922,33 @@ async fn an_egress_push_rides_whichever_login_the_host_picks_and_never_an_empty_
     deployment.enable_egress();
     let broker = deployment.serving().await;
 
-    for (service, token) in [(&a, TOKEN_A), (&b, TOKEN_B)] {
-        assert_eq!(
-            visit(&broker, FETCH, &service.authority).await,
-            (Succeeded, None)
-        );
+    for (service, login, token) in [(&mut a, LOGIN_A, TOKEN_A), (&mut b, LOGIN_B, TOKEN_B)] {
+        service.assert_fetch(&broker, login).await;
         let heard = service.heard();
         let [heard] = heard.as_slice() else {
-            panic!("one request");
+            panic!("one request for {login}");
         };
-        assert_eq!(heard.authorization, bearer(token));
+        assert!(heard.authorization == bearer(token), "{login}");
         assert!(heard.push.is_some(), "the push rides the picked login");
     }
 
-    let uri = json!({"uri": format!("https://{}/items", hosts[2])});
+    let uri = json!({"uri": format!("https://{}/items", c.authority)});
     let (unbound, _) = run(&broker.active(), FETCH, uri, None).await;
-    assert_eq!(unbound.result.outcome, Failed);
-    assert_eq!(unbound.result.error.as_deref(), Some("egress-unbound"));
-    assert_eq!(c.authorizations(), []);
+    assert_eq!(
+        (
+            unbound.result.outcome,
+            unbound.result.error.as_deref(),
+            c.api.finish()
+        ),
+        (
+            Failed,
+            Some("egress-unbound"),
+            Err(ApiFailure::NoClientAccepted)
+        ),
+        "{NO_LOGIN} at {}",
+        c.authority
+    );
+    assert!(c.heard().is_empty());
 }
 
 fn assert_recorded(captured: &CaptureLayer, span: &str, capability: &str, secrets: &str) {
@@ -963,7 +982,7 @@ fn assert_recorded(captured: &CaptureLayer, span: &str, capability: &str, secret
 #[tokio::test(flavor = "multi_thread")]
 async fn a_misspelled_default_sends_nothing_until_a_reload_fixes_it() {
     let tls = TestTls::new();
-    let a = Service::ok(&tls, 1);
+    let mut a = Service::ok(&tls, 1);
     let mut deployment = Deployment::new(&tls, &[&a.authority]);
     deployment.login(LOGIN_A, "service-a", &[FETCH, PURGE], &a.authority);
     deployment.list("http-probe", json!(["drn:secret:example/servce-a"]));
@@ -974,7 +993,7 @@ async fn a_misspelled_default_sends_nothing_until_a_reload_fixes_it() {
 
     assert_eq!(visit(&broker, FETCH, &a.authority).await, refused(UNBOUND));
 
-    assert_eq!(a.authorizations(), []);
+    assert!(a.heard().is_empty());
     drop(guard);
     assert_recorded(
         &captured,
@@ -985,8 +1004,8 @@ async fn a_misspelled_default_sends_nothing_until_a_reload_fixes_it() {
 
     deployment.list("http-probe", json!([LOGIN_A]));
     deployment.reload(&broker).await;
-    assert_eq!(visit(&broker, FETCH, &a.authority).await, (Succeeded, None));
-    assert_eq!(a.authorizations(), [bearer(TOKEN_A)]);
+    a.assert_fetch(&broker, LOGIN_A).await;
+    assert!(a.authorizations() == [bearer(TOKEN_A)], "{LOGIN_A}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1245,7 +1264,7 @@ async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed()
     }
 }
 
-mod aws;
+pub(crate) mod aws;
 mod exchange;
 mod sites;
 mod tool_lists;

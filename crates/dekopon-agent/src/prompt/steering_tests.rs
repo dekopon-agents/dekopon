@@ -314,6 +314,7 @@ fn a_steer_during_a_script_follows_its_intact_result() {
                 capability_calls: 1,
                 steps: 1,
                 whole: None,
+                failed_commands: Default::default(),
             })
             .as_str()
         )

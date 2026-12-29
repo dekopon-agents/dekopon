@@ -47,6 +47,8 @@ const ANSWER_CUT: &str = "\n[gateway: the answer was cut at the size limit]";
 pub(crate) struct Task {
     task: String,
     input: String,
+    #[serde(default)]
+    pub(crate) assets: Vec<String>,
     #[serde(
         default,
         deserialize_with = "requested_effort",
@@ -188,17 +190,35 @@ impl Children {
             .owner
             .reserve(&self.threads)
             .map_err(|_full| ChildRefusal::Busy)?;
-        let (id, preview) = task.identity()?;
+        let id = task.id()?;
         let durable = self.calls.histories.for_turn(parent.origin.route.memory);
-        let running = Subagent::launch(id, model, preview, cutoff.into_std(), budget, durable);
+        let running = Subagent::launch(
+            id,
+            model,
+            task.original_task(),
+            cutoff.into_std(),
+            budget,
+            durable,
+        );
+        let child = self.child(&parent, config, task, ticket, &running);
+        tokio::pin!(child);
         let outcome = tokio::select! {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
             () = tokio::time::sleep_until(cutoff) => {
                 running.child.cancel(subagent::CancelledBy::Deadline);
+                if running.child.started.get().is_some() {
+                    // The shell returns completed failures on cancellation, so leave half the margin for the reply.
+                    let drain = tokio::time::timeout_at(cutoff + CUTOFF_MARGIN / 2, child);
+                    match dekopon_concurrency::wait("subagent.cutoff", drain).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(reason)) => tracing::debug!(?reason, "subagent stopped at cutoff"),
+                        Err(error) => tracing::debug!(%error, "subagent still stopping at cutoff"),
+                    }
+                }
                 Err(ChildRefusal::Deadline(budget))
             },
-            answer = self.child(&parent, config, task, ticket, &running) => answer,
+            answer = &mut child => answer,
         };
         if let Some(run) = running.child.started.get() {
             run.report(&running.child, &outcome, start.elapsed());
@@ -222,16 +242,23 @@ impl Children {
         running: &subagent::Running,
     ) -> Result<ShellRuntime<BrokerLeg>, ChildRefusal> {
         let client = self.client().map_err(failed)?;
-        let invoker = BrokerLeg::connect(client, parent.claim.clone())
+        let mut invoker = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
             .with_identifiers(origin.identifiers.clone())
-            .with_cancel_signal(running.signal.clone())
-            .with_call_watch(Watch::child(
-                Arc::clone(&self.calls),
-                Arc::new(origin),
-                config,
-            ));
+            .with_role(dekopon_agent::AgentRole::Subagent)
+            .with_cancel_signal(running.signal.clone());
+        if let Some(assets) = &origin.assets {
+            invoker =
+                invoker.with_chat_asset_inputs(dekopon_agent::attachment::ChatAssetInputs::new(
+                    Arc::<crate::asset::SessionAssets>::clone(assets),
+                ));
+        }
+        let invoker = invoker.with_call_watch(Watch::child(
+            Arc::clone(&self.calls),
+            Arc::new(origin),
+            config,
+        ));
         let calls = parent.tree.calls().clone();
         Ok(ShellRuntime {
             invoker,
@@ -255,26 +282,23 @@ impl Children {
     ) -> Result<PromptOutcome, ChildRefusal> {
         let helper = parent.origin.tally.helper();
         let caller = parent.origin.caller.child(running.child.id);
-        let notes = Arc::new(dekopon_concurrency::Mutex::new(
-            "child.notes",
-            Default::default(),
-        ));
+        let assets = parent
+            .origin
+            .assets
+            .as_ref()
+            .map(|assets| Arc::new(assets.helper(&config, running.signal.clone())));
         let origin = Origin {
+            assets: assets.clone(),
             caller,
             parent: Some(running.child.id),
-            notes: Arc::clone(&notes),
+            notes: Arc::clone(&running.child.notes),
             tally: Arc::clone(&helper.tally),
             ..(*parent.origin).clone()
         };
         let runtime = self
             .runtime(parent, origin, Arc::clone(&config), running)
             .await?;
-        let may_ask = match caller {
-            Caller::Subagent(Parent::Free(_)) if runtime.invoker.is_granted(MESSAGE_CAPABILITY) => {
-                MayAsk::Granted(runtime.calls.clone())
-            }
-            Caller::Turn | Caller::Job(_) | Caller::Subagent(_) => MayAsk::Ungranted,
-        };
+        let may_ask = may_ask(caller, &runtime);
         let route = &parent.origin.route;
         let limits = PromptLimits {
             max_steps: route.limits.max_steps,
@@ -329,6 +353,7 @@ impl Children {
                             &runtime.invoker,
                             &child,
                             pickup::Launch {
+                                assets: assets.as_ref(),
                                 jobs: &jobs,
                                 caller,
                                 may_ask,
@@ -351,10 +376,14 @@ impl Children {
                             .with_observer(jobs.steps(caller))
                             .with_cancellation(child.as_ref())
                             .with_options(&options)
-                            .with_script_notes(Some(&notes))
+                            .with_script_notes(Some(&child.notes))
                             .with_checkpoint(&mut attempt.checkpoint)
                             .with_step_writer(&save)
                             .with_receipt(attempt.receipt.take());
+                        let inputs = match &assets {
+                            Some(assets) => inputs.with_assets(assets.as_ref()),
+                            None => inputs,
+                        };
                         let outcome = run_prompt_session(model.as_ref(), &runtime, inputs, &[]).0;
                         let usage = active.tally.usage();
                         span.record("usage.total_tokens", usage.tokens);
@@ -396,6 +425,15 @@ impl Children {
             progress.child_answered(&result.upstream);
         }
         Ok(outcome)
+    }
+}
+
+fn may_ask(caller: Caller, runtime: &ShellRuntime<BrokerLeg>) -> MayAsk {
+    match caller {
+        Caller::Subagent(Parent::Free(_)) if runtime.invoker.is_granted(MESSAGE_CAPABILITY) => {
+            MayAsk::Granted(runtime.calls.clone())
+        }
+        Caller::Turn | Caller::Job(_) | Caller::Subagent(_) => MayAsk::Ungranted,
     }
 }
 
@@ -450,7 +488,12 @@ fn refusal(
     }
 }
 
-fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
+fn prompt(Task { task, input, .. }: Task, answers: AnswerBy, files: &str) -> String {
+    let access = if files.is_empty() {
+        "You can't see this chat's files, and a".to_owned()
+    } else {
+        format!("Files shared with you: {files}. A")
+    };
     let input = if input.is_empty() {
         String::new()
     } else {
@@ -466,7 +509,7 @@ fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
     };
     format!(
         "{task}{input}\n\n[gateway: your final answer goes back to the agent that started you; \
-         an answer over {ANSWER_LIMIT} bytes is cut. You can't see this chat's files, and a \
+         an answer over {ANSWER_LIMIT} bytes is cut. {access} \
          picture or file a command makes for the chat is lost, so leave those to the agent that \
          started you{asking}]"
     )
@@ -1034,9 +1077,11 @@ pub(crate) mod tests {
             Task {
                 task: task.to_owned(),
                 input: String::new(),
+                assets: vec![],
                 effort: None,
             },
             json!({"task":task,"input":""}).to_string(),
+            Default::default(),
         )
     }
 
@@ -1055,6 +1100,7 @@ pub(crate) mod tests {
         pub(crate) broker: Broker,
         pub(crate) routes: Arc<RoutingTable>,
         pub(crate) memory: crate::config::MemoryPolicy,
+        pub(crate) assets: Option<Arc<crate::asset::SessionAssets>>,
         threads: ShellThreads,
         _directory: tempfile::TempDir,
     }
@@ -1090,6 +1136,7 @@ pub(crate) mod tests {
                 broker,
                 routes: routes().await,
                 memory: crate::config::MemoryPolicy::OneShot,
+                assets: None,
                 threads,
                 _directory: directory,
             }
@@ -1146,6 +1193,7 @@ pub(crate) mod tests {
             let identifiers = IdSequence::for_session();
             let invocation = identifiers.next_invocation();
             let mut calls = TurnCalls::new(Arc::clone(&self.live), Arc::clone(&self.routes));
+            calls.assets = self.assets.clone();
             if claim.scope.as_ref().is_some_and(|scope| {
                 scope.conversation.kind == ConversationKind::GroupDirectMessage
             }) {
@@ -1336,7 +1384,7 @@ pub(crate) mod tests {
         else {
             panic!("missing {id}")
         };
-        Assignment::Continue(spawn, "continue".into(), None)
+        Assignment::Continue(spawn, "continue".into(), None, Default::default())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1506,7 +1554,7 @@ pub(crate) mod tests {
             fixture.children.run(
                 parent,
                 "local-qwen",
-                Assignment::Continue(spawn, "[wait on pickup]".into(), None),
+                Assignment::Continue(spawn, "[wait on pickup]".into(), None, Default::default()),
             )
         };
         let (one, two) = (resume(&first), resume(&second));
@@ -1690,7 +1738,7 @@ pub(crate) mod tests {
             .run(
                 parent,
                 "local-qwen",
-                Assignment::Continue(spawn, "continue".into(), None),
+                Assignment::Continue(spawn, "continue".into(), None, Default::default()),
             )
             .await
             .unwrap();
@@ -1782,6 +1830,117 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(model.requests(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_reports_refused_searches_once_across_scripts_and_local_jobs() {
+        use crate::tests::{answer, rendered, script_call, stub_broker, tool_message};
+        for ending in [
+            Ok(answer("No findings.")),
+            Err(InferenceError::DeadlineExceeded),
+        ] {
+            let directory = crate::tests::temporary();
+            let listing = ResponseEnvelope::capabilities(
+                vec![crate::tests::capability(MESSAGE_CAPABILITY)],
+                vec!["gh".into()],
+                BTreeMap::new(),
+            );
+            let mut replies = vec![listing];
+            replies.extend((0..8).map(|_| rendered("", "refused", 3)));
+            let (broker, _requests) = stub_broker(directory.path(), replies).await;
+            let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+            let model = crate::tests::ModelScript::results([
+                Ok(script_call(
+                    "for i in 1 2 3 4 5 6; do gh search; done; true",
+                )),
+                Ok(script_call(
+                    "gh search | jq . & wait; jobs --result 1 | cat; gh search | jq . &",
+                )),
+                ending,
+            ]);
+            let children = Arc::get_mut(&mut fixture.children).unwrap();
+            children.broker = broker;
+            children.models = Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+            let tree = fixture.tree(Duration::from_secs(60));
+            let registered = fixture.register(
+                &claim("writer", ChatTransportKind::Local, direct("second"), None),
+                &tree,
+            );
+            let parent = fixture.call(&registered);
+            let result = fixture
+                .children
+                .run(Arc::clone(&parent), "local-qwen", task("review"))
+                .await;
+            let runs = parent.origin.notes.lock().runs.snapshot();
+            let [run] = runs.as_slice() else {
+                panic!("{result:?} {runs:?}")
+            };
+            let report = run.to_string();
+            assert!(
+                report.contains(" · failed in its scripts: gh exit 3 ×8"),
+                "{report}"
+            );
+            match result {
+                Ok(answer) => {
+                    assert_eq!(answer, "No findings.");
+                    assert!(
+                        report.contains(" completed · ") && report.ends_with("×8]"),
+                        "{report}"
+                    );
+                }
+                Err(error) => {
+                    assert!(matches!(error, ChildRefusal::Model { .. }));
+                    assert!(
+                        report.contains(" failed: ") && report.contains("goes on from here"),
+                        "{report}"
+                    );
+                }
+            }
+            assert!(tool_message(&model, 1).contains("[failed, script continued: gh exit 3 ×6]"));
+            assert!(
+                tool_message(&model, 2).contains("[failed, script continued: job 1: gh exit 3]")
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_cut_off_mid_script_reports_the_search_that_already_failed() {
+        use crate::tests::{rendered, script_call, stub_broker};
+        let directory = crate::tests::temporary();
+        let listing = ResponseEnvelope::capabilities(
+            vec![crate::tests::capability(MESSAGE_CAPABILITY)],
+            vec!["gh".into()],
+            BTreeMap::new(),
+        );
+        let (broker, _requests) =
+            stub_broker(directory.path(), vec![listing, rendered("", "refused", 3)]).await;
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        let model = crate::tests::ModelScript::new([script_call("gh search | jq .; sleep 60")]);
+        let children = Arc::get_mut(&mut fixture.children).unwrap();
+        children.broker = broker;
+        children.models = Arc::new(ModelCache::new(Arc::new(model)));
+        let tree = fixture.tree(CUTOFF_MARGIN + Duration::from_secs(3));
+        let registered = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&registered);
+        let result = fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("review"))
+            .await;
+        assert!(
+            matches!(result, Err(ChildRefusal::Deadline(_))),
+            "{result:?}"
+        );
+        let runs = parent.origin.notes.lock().runs.snapshot();
+        fixture.drain().await;
+        let report = runs[0].to_string();
+        assert!(report.contains(" timed out after "), "{report}");
+        assert!(
+            report.contains(" · failed in its scripts: gh exit 3 · "),
+            "{report}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2292,14 +2451,20 @@ pub(crate) mod tests {
 
         assert!(answer.is_ok());
         let spans = exported.0.lock();
-        let trace = |name: &str| {
-            spans
-                .iter()
-                .find(|span| span.name == name)
-                .map(|span| span.span_context.trace_id())
-                .unwrap()
-        };
-        assert_eq!(trace("prompt.session"), trace("gateway.subagent"));
+        let handler = spans
+            .iter()
+            .find(|span| span.name == "gateway.subagent")
+            .unwrap();
+        let turn = spans
+            .iter()
+            .find(|span| span.name == "prompt.model_turn")
+            .unwrap();
+        assert_eq!(
+            turn.span_context.trace_id(),
+            handler.span_context.trace_id()
+        );
+        assert_eq!(turn.parent_span_id, handler.span_context.span_id());
+        assert!(spans.iter().all(|span| span.name != "prompt.session"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

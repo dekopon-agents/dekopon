@@ -319,11 +319,7 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
     let models = ModelScript::new([decline_reply()]);
     let running = runner(broker, Arc::clone(&models), 4);
     let http = spawn_http_mock(slack_handler(Vec::new()));
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     let mut message = subscriptions::subscription_wake();
     message.message_id = MessageId::Wake {
         due: std::time::SystemTime::now(),
@@ -360,11 +356,7 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     let models = ModelScript::new([script_call("true"), answer(&text)]);
     let running = runner(broker, models, 4);
     let http = spawn_http_mock(slack_handler(Vec::new()));
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     let mut message = subscriptions::subscription_wake();
     let thread = message.conversation.thread.clone().unwrap();
     message.message_id = MessageId::Wake {
@@ -416,11 +408,7 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
         answer("Nothing changed today."),
     ]);
     let http = spawn_http_mock(slack_handler(Vec::new()));
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     let mut message = subscriptions::subscription_wake();
     message.message_id = MessageId::Wake {
         due: std::time::SystemTime::now(),

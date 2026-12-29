@@ -285,8 +285,15 @@ impl Allowance {
 #[derive(Clone, Debug)]
 pub struct ProcessLink(pub Arc<AsyncMutex<OwnedFd, Backpressure>>);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptOrigin {
+    Main,
+    Child,
+}
+
 #[derive(Clone, Debug)]
 pub struct TreeContext {
+    pub origin: ScriptOrigin,
     cancel: Vec<CancelSignal>,
     script_end: Option<ScriptEnd>,
     deadline: Instant,
@@ -305,6 +312,7 @@ impl TreeContext {
     pub fn new(limits: Limits, calls: CallBudget, threads: ShellThreads) -> Self {
         let started = Instant::now();
         Self {
+            origin: ScriptOrigin::Main,
             cancel: Vec::new(),
             script_end: None,
             deadline: started.checked_add(limits.timeout).unwrap_or(started),

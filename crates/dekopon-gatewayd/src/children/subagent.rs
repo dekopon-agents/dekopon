@@ -47,6 +47,7 @@ pub(crate) enum Refused {
 }
 
 pub(crate) struct Subagent {
+    pub(super) notes: Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>,
     pub(super) started: std::sync::OnceLock<super::report::Started>,
     pub(crate) id: HelperId,
     pub(crate) task: Arc<str>,
@@ -95,6 +96,7 @@ impl Subagent {
             child: Arc::new(Self {
                 id,
                 started: Default::default(),
+                notes: Arc::new(Mutex::new("child.notes", Default::default())),
                 task: crate::gateway::stop::task_head(task),
                 durable,
                 log: Mutex::new("subagent.log", Default::default()),
@@ -181,9 +183,9 @@ impl Subagent {
         text: &Shown,
         sent: Option<&Sent>,
     ) -> Result<(), Refused> {
-        let accept = || self.enqueue(lands, text, sent);
+        let accept = || self.enqueue(lands, text, sent, || {});
         match &self.durable {
-            Some(histories) => histories.receive(self, text, accept),
+            Some(histories) => histories.receive(self, text, |_| accept()),
             None => accept(),
         }
     }
@@ -203,7 +205,13 @@ impl Subagent {
         }
     }
 
-    fn enqueue(&self, lands: &Lands, text: &Shown, sent: Option<&Sent>) -> Result<(), Refused> {
+    pub(super) fn enqueue(
+        &self,
+        lands: &Lands,
+        text: &Shown,
+        sent: Option<&Sent>,
+        accept: impl FnOnce(),
+    ) -> Result<(), Refused> {
         let mut state = self.state.lock();
         let (waiting, interrupts) = match &mut *state {
             State::Open {
@@ -217,6 +225,7 @@ impl Subagent {
         if waiting.len() >= MAILBOX_CAPACITY {
             return Err(Refused::Full);
         }
+        accept();
         let receipt = sent.map(|sent| ReadReceipt::accepted(sent.clone(), &self.span));
         waiting.push(text.clone().with_receipt(receipt));
         self.note.lock().details.unread = waiting.len();
@@ -469,6 +478,7 @@ mod tests {
                 capability_calls: 0,
                 steps: 1,
                 whole: None,
+                failed_commands: Default::default(),
             }
         }
 
@@ -654,6 +664,7 @@ mod tests {
                 capability_calls: 0,
                 steps: 1,
                 whole: None,
+                failed_commands: Default::default(),
             }
         }
 
@@ -767,12 +778,12 @@ mod tests {
             (
                 Comes::InterruptingAReply,
                 8,
-                ("read".to_owned(), Some("prompt.session")),
+                ("read".to_owned(), Some("gateway.subagent")),
             ),
             (
                 Comes::BeforeTheStepLimit,
                 1,
-                ("read".to_owned(), Some("prompt.session")),
+                ("read".to_owned(), Some("gateway.subagent")),
             ),
             (
                 Comes::DuringTheLastReply,
@@ -786,15 +797,15 @@ mod tests {
                 .set_default();
             let sent = sent("job 1");
             let start = || {
-                tracing::info_span!("gateway.subagent").in_scope(|| {
-                    Subagent::start(
-                        "reviewer",
-                        Instant::now() + Duration::from_secs(265),
-                        Duration::from_secs(265),
-                    )
-                })
+                Subagent::start(
+                    "reviewer",
+                    Instant::now() + Duration::from_secs(265),
+                    Duration::from_secs(265),
+                )
             };
-            let (running, stopped) = (start(), start());
+            let handler = tracing::info_span!("gateway.subagent");
+            let running = handler.in_scope(start);
+            let stopped = tracing::info_span!("gateway.subagent").in_scope(start);
             let scene = Noted {
                 child: Arc::clone(&running.child),
                 sent: sent.clone(),
@@ -815,7 +826,11 @@ mod tests {
             let inputs = SessionInputs::new("review", limits)
                 .with_steering(scene.child.as_ref())
                 .with_cancellation(scene.child.as_ref());
-            let outcome = run_prompt_session(&scene, &scene, inputs, &[]).0.unwrap();
+            let outcome = handler
+                .in_scope(|| run_prompt_session(&scene, &scene, inputs, &[]))
+                .0
+                .unwrap();
+            drop(handler);
             assert_eq!(outcome.answer, "done");
             let pending = running.child.unread();
             drop((scene, running));
@@ -831,6 +846,19 @@ mod tests {
             provider.force_flush().unwrap();
 
             let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));
+            let turns = messages.named("prompt.model_turn");
+            let expected = match comes {
+                Comes::InterruptingAReply | Comes::BeforeTheStepLimit => 2,
+                Comes::DuringTheLastReply => 1,
+            };
+            assert_eq!(turns.len(), expected, "{comes:?}");
+            for turn in &turns {
+                assert_eq!(messages.parent(turn), Some("gateway.subagent"));
+                assert_eq!(turn.parent_span_id, turns[0].parent_span_id);
+            }
+            if let [first, next] = turns.as_slice() {
+                assert!(first.end_time <= next.start_time);
+            }
             let sends = messages.sends();
             assert_eq!(attribute(sends[0], "agent.message.to").unwrap(), "job 1");
             assert_eq!(
@@ -871,7 +899,7 @@ mod tests {
             assert!(child.arrive(&next, &note, None).is_ok());
         }
         assert!(matches!(
-            child.arrive(&next, &note, None),
+            child.enqueue(&next, &note, None, || panic!("accepted a refused message")),
             Err(Refused::Full)
         ));
         assert!(!*child.model_watch().borrow());
@@ -882,7 +910,7 @@ mod tests {
             }
         );
         assert!(matches!(
-            child.arrive(&next, &note, None),
+            child.enqueue(&next, &note, None, || panic!("accepted a refused message")),
             Err(Refused::Finished)
         ));
     }

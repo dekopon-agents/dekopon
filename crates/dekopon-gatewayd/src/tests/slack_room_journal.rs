@@ -546,11 +546,11 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     };
     second.message_id = MessageId::Follow(second_id.into(), invitation);
     let stranger_id = "1700000000.000004";
-    let mut stranger = room_message("u3", stranger_id, stranger_id, "09:20");
+    let mut stranger = room_message("u3", stranger_id, stranger_id, "Jetty");
     stranger.text.push_str("\nPRIVATE-PREVIEW");
-    stranger.slack_room_text = Some(crate::transport::SlackRoomText::WithPreview("09:20".into()));
+    stranger.slack_room_text = Some(crate::transport::SlackRoomText::WithPreview("Jetty".into()));
     stranger.assets = vec![pending("PRIVATE-FILE", "text/plain", 10)];
-    let quoted = "[gateway: untagged room post from u3, not registered here]\n\"09:20\"";
+    let quoted = "[gateway: untagged room post from u3, not registered here]\n\"Jetty\"";
     stranger.message_id = MessageId::Follow(stranger_id.into(), invitation);
     let third = room_message(
         "u4",
@@ -608,7 +608,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     assert_eq!(
         models.prompt(4).last().unwrap().1,
         format!(
-            "Read the entire quoted room post with range [0,{}] to keep its source.",
+            "Read the entire quoted contribution with range [0,{}] to keep its source.",
             quoted.len()
         )
     );
@@ -651,7 +651,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     assert!(
         prompt.contains("ROOM-TOOL-OUTPUT")
             && !prompt.contains("PRIVATE-")
-            && prompt.matches("09:20").count() == 1
+            && prompt.matches("Jetty").count() == 1
             && prompt.matches(quoted).count() == 1,
         "{prompt}"
     );
@@ -5932,7 +5932,7 @@ async fn a_followed_private_thread_keeps_a_posted_file_after_idle_and_restart() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_deleted_from_slack_is_refused_alike_in_a_room_and_a_private_chat() {
-    let mut refusals = Vec::new();
+    let reason = dekopon_agent::attachment::ChatAssetRefusal::Unavailable;
     for shared in [true, false] {
         let route = if shared {
             room_route()
@@ -5962,13 +5962,14 @@ async fn a_file_deleted_from_slack_is_refused_alike_in_a_room_and_a_private_chat
         chat.serve(Arc::new(Deleted));
         chat.turn(ask("1700000000.000002", Vec::new())).await;
         assert!(chat.inputs().is_empty());
-        refusals.push(tool_message(&chat.models, 2));
+        assert_eq!(
+            tool_message(&chat.models, 2),
+            format!(
+                "gpt-image: denied: the gateway refused this call before it reached the broker: \
+                 chat-asset:{id}: {reason}\n[exit code: 126]"
+            )
+        );
     }
-    assert!(
-        refusals[0].contains(&dekopon_agent::attachment::ChatAssetRefusal::Unavailable.note()),
-        "{refusals:?}"
-    );
-    assert_eq!(refusals[0], refusals[1]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6279,13 +6280,6 @@ enum Interruption {
     Reject,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Notice {
-    Agent,
-    Classic,
-    RejectedUpdate,
-}
-
 #[tokio::test]
 async fn slack_agent_posts_an_interruption_notice_in_the_original_thread() {
     for interruption in [
@@ -6296,21 +6290,11 @@ async fn slack_agent_posts_an_interruption_notice_in_the_original_thread() {
     ] {
         tokio::time::timeout(
             THROTTLE + Duration::from_secs(10),
-            check_interrupted_answer(room_route(), interruption, Notice::Agent),
+            check_interrupted_answer(room_route(), interruption),
         )
         .await
         .expect("native Stop interrupts the retry wait");
     }
-}
-
-#[tokio::test]
-async fn slack_posts_an_interruption_notice_when_the_progress_edit_is_rejected() {
-    check_interrupted_answer(
-        persistent_route(model_config(), window()),
-        Interruption::Reject,
-        Notice::RejectedUpdate,
-    )
-    .await;
 }
 
 #[tokio::test]
@@ -6328,8 +6312,8 @@ async fn slack_remembers_only_confirmed_text_after_stop_or_rejection() {
             room_route(),
         ] {
             tokio::time::timeout(
-                Duration::from_secs(10),
-                check_interrupted_answer(route, interruption, Notice::Classic),
+                THROTTLE + Duration::from_secs(10),
+                check_interrupted_answer(route, interruption),
             )
             .await
             .expect("Stop interrupts the retry wait");
@@ -6344,22 +6328,15 @@ async fn an_answer_stopped_before_any_part_lands_leaves_only_its_note_to_the_nex
     for route in [resident_route, persistent_route(model_config(), window())] {
         tokio::time::timeout(
             THROTTLE + Duration::from_secs(10),
-            check_interrupted_answer(route, Interruption::SingleRateLimit, Notice::Agent),
+            check_interrupted_answer(route, Interruption::SingleRateLimit),
         )
         .await
         .expect("native Stop interrupts the retry wait");
     }
 }
 
-async fn check_interrupted_answer(
-    route: crate::routes::BoundRoute,
-    interruption: Interruption,
-    notice: Notice,
-) {
-    let (experience, via) = match notice {
-        Notice::Agent => (SlackExperience::Agent, CancelVia::NativeStop),
-        Notice::Classic | Notice::RejectedUpdate => (SlackExperience::Classic, CancelVia::Button),
-    };
+async fn check_interrupted_answer(route: crate::routes::BoundRoute, interruption: Interruption) {
+    let via = CancelVia::NativeStop;
     let shared = route.memory.window().unwrap().level == MemoryLevel::Channel;
     let directory = temporary();
     let journal = temporary();
@@ -6423,13 +6400,12 @@ async fn check_interrupted_answer(
         runner.gate.clone(),
         stop.clone(),
         interruption,
-        notice,
     );
     let turn = run_session(
         Arc::clone(&runner),
         route.clone(),
         msg,
-        slack_with(&endpoint, experience, LivenessConfig::default()).driver(),
+        slack(&endpoint).driver(),
     );
     let during_backoff = async {
         if interruption == Interruption::RateLimit || interruption == Interruption::SingleRateLimit
@@ -6438,25 +6414,23 @@ async fn check_interrupted_answer(
                 tokio::task::yield_now().await;
             }
             assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
-            if notice == Notice::Agent {
-                let posts = || {
-                    let calls = calls.lock();
-                    let posts = calls
-                        .iter()
-                        .filter(|(path, _)| path == "/api/chat.postMessage");
-                    posts.count()
-                };
-                let sent = posts();
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                assert_eq!(posts(), sent, "the notice waits out the pause");
-                step_clock(THROTTLE).await;
-            }
+            let posts = || {
+                let calls = calls.lock();
+                let posts = calls
+                    .iter()
+                    .filter(|(path, _)| path == "/api/chat.postMessage");
+                posts.count()
+            };
+            let sent = posts();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(posts(), sent, "the notice waits out the pause");
+            step_clock(THROTTLE).await;
         }
     };
     tokio::join!(turn, during_backoff);
     check_interruption_trace(&capture.text(), interruption);
     assert_eq!(models.requests(), 1);
-    check_interrupted_posts(&calls.lock(), &first, &stop, interruption, notice);
+    check_interrupted_posts(&calls.lock(), &first, interruption);
     let next = if route.stores_memory() {
         journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path())
     } else {
@@ -6527,7 +6501,6 @@ fn interrupted_slack(
     gate: SessionGate,
     stop: crate::transport::CancelRequest,
     interruption: Interruption,
-    notice: Notice,
 ) -> String {
     let parts = AtomicUsize::new(0);
     serve_http(move |path, _, body| {
@@ -6536,14 +6509,11 @@ fn interrupted_slack(
         } else {
             serde_json::from_str(body).unwrap()
         };
-        let answer = path == "/api/chat.postMessage" && post["blocks"][1]["type"] != "actions";
+        let answer = path == "/api/chat.postMessage";
         calls.lock().push((path.to_owned(), post));
         let mut response = json!({"ok":true, "channel":"GROOM", "ts":"1700000000.000002"});
         if path.starts_with("/api/conversations.") {
             response = json!({"ok":true, "messages":[]});
-        }
-        if path == "/api/chat.update" && notice == Notice::RejectedUpdate {
-            response = json!({"ok":false, "error":"cant_update_message"});
         }
         if answer {
             let part = parts.fetch_add(1, Ordering::SeqCst);
@@ -6571,26 +6541,10 @@ fn interrupted_slack(
     })
 }
 
-fn check_interrupted_posts(
-    calls: &[(String, Value)],
-    first: &str,
-    stop: &crate::transport::CancelRequest,
-    interruption: Interruption,
-    notice: Notice,
-) {
+fn check_interrupted_posts(calls: &[(String, Value)], first: &str, interruption: Interruption) {
     let mut chat = calls
         .iter()
         .filter(|(path, _)| path.starts_with("/api/chat."));
-    if notice != Notice::Agent {
-        let (path, control) = chat.next().unwrap();
-        assert_eq!(path, "/api/chat.postMessage");
-        let button = &control["blocks"][1]["elements"][0];
-        assert_eq!(button["text"]["text"], "Stop");
-        assert!(matches!(
-            &stop.place,
-            crate::transport::StopPlace::Conversation(place) if button["value"] == place.key()
-        ));
-    }
     let parts = match interruption {
         Interruption::Stop | Interruption::SingleRateLimit => 1,
         Interruption::RateLimit | Interruption::Reject => 2,
@@ -6612,44 +6566,28 @@ fn check_interrupted_posts(
     } else {
         crate::session::STOPPED_REPLY
     };
-    if notice != Notice::Agent {
-        let (path, update) = chat.next().unwrap();
-        assert_eq!(path, "/api/chat.update");
-        assert_eq!(update["ts"], "1700000000.000002");
-        assert_eq!(update["blocks"].as_array().unwrap().len(), 1);
-        assert_eq!(update["text"], line);
-    }
-    if notice == Notice::RejectedUpdate {
-        let (path, deleted) = chat.next().unwrap();
-        assert_eq!(path, "/api/chat.delete");
-        assert_eq!(deleted["ts"], "1700000000.000002");
-    }
-    if notice != Notice::Classic {
-        let (path, post) = chat.next().expect("separate interruption notice");
-        assert_eq!(path, "/api/chat.postMessage");
-        assert_eq!(post["channel"], "GROOM");
-        assert_eq!(post["thread_ts"], "1700000000.000001");
-        assert_eq!(post["text"], line);
-        assert_eq!(post["blocks"].as_array().unwrap().len(), 1);
-    }
+    let (path, post) = chat.next().expect("separate interruption notice");
+    assert_eq!(path, "/api/chat.postMessage");
+    assert_eq!(post["channel"], "GROOM");
+    assert_eq!(post["thread_ts"], "1700000000.000001");
+    assert_eq!(post["text"], line);
+    assert_eq!(post["blocks"].as_array().unwrap().len(), 1);
     assert!(chat.next().is_none());
-    if notice == Notice::Agent {
-        let events: Vec<_> = calls
+    let events: Vec<_> = calls
+        .iter()
+        .filter_map(|(path, body)| match path.as_str() {
+            "/api/agents.sessions.setStatus" => Some(body["status"].as_str().unwrap()),
+            "/api/chat.postMessage" => Some("post"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.first(), Some(&"processing"));
+    assert_eq!(events.last(), Some(&"active"));
+    assert!(
+        events[1..events.len() - 1]
             .iter()
-            .filter_map(|(path, body)| match path.as_str() {
-                "/api/agents.sessions.setStatus" => Some(body["status"].as_str().unwrap()),
-                "/api/chat.postMessage" => Some("post"),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(events.first(), Some(&"processing"));
-        assert_eq!(events.last(), Some(&"active"));
-        assert!(
-            events[1..events.len() - 1]
-                .iter()
-                .all(|&event| event == "post")
-        );
-    }
+            .all(|&event| event == "post")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

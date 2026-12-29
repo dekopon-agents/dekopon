@@ -540,6 +540,7 @@ impl BufferedHttpClient {
     ) -> Result<reqwest::Response, DownloadError> {
         let span = tracing::info_span!(
             "http.request",
+            otel.kind = "client",
             "server.address" = destination.uri.expose().host_str(),
             "http.request.method" = "GET",
             "http.response.status_code" = tracing::field::Empty,
@@ -1294,12 +1295,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_storage_5xx_marks_its_request_and_a_404_does_not() {
-        use tracing::instrument::WithSubscriber as _;
-        use tracing_subscriber::layer::SubscriberExt as _;
-        for (status, marked) in [(503, true), (404, false)] {
-            let captured = dekopon_test_support::CaptureLayer::workspace();
-            let subscriber = tracing_subscriber::registry().with(captured.clone());
-            async {
+        for (status, expected) in [
+            (503, opentelemetry::trace::Status::error("")),
+            (404, opentelemetry::trace::Status::Unset),
+        ] {
+            let (exported, _guard) = dekopon_test_support::ExportedSpans::install();
+            {
                 let server = LoopbackServer::once(
                     format!(
                         "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1329,22 +1330,11 @@ mod tests {
                 assert!(matches!(fetched, Ok(FetchedRange::Status(actual)) if actual == status));
                 server.join();
             }
-            .with_subscriber(subscriber)
-            .await;
-            let marked_spans = captured
-                .records()
-                .into_iter()
-                .filter(|record| {
-                    matches!(
-                        record,
-                        dekopon_test_support::Record::Span {
-                            name: "http.request",
-                            ..
-                        }
-                    ) && record.field("otel.status_code") == Some("error")
-                })
-                .count();
-            assert_eq!(marked_spans > 0, marked, "{}", captured.spans_text());
+            let span = exported
+                .find("http.request", &[])
+                .expect("HTTP request span");
+            assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Client);
+            assert_eq!(span.status, expected);
         }
     }
 

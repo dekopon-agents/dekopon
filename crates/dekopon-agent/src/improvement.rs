@@ -196,6 +196,7 @@ pub(crate) fn suggest_improvement_into(
 }
 
 fn refuse(model_turn: u32, call_id: &str, reason: &'static str) {
+    tracing::Span::current().record("error.type", reason);
     tracing::info!(
         target: "dekopon_agent::audit",
         {

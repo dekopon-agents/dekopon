@@ -115,8 +115,7 @@ impl Telemetry {
                 ..
             } = &record
             {
-                // The span opens with every field empty, and requests here never overlap.
-                if fields.values().next().is_none() {
+                if fields.get("otel.kind") == Some("client") {
                     requests.push(Vec::new());
                 }
                 requests.last_mut().unwrap().push(record);

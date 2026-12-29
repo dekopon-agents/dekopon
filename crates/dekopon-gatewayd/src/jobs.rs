@@ -171,7 +171,10 @@ pub(crate) struct Starter<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Report {
     NotOwed,
+    Foreground,
     Owed,
+    WithScript,
+    WithModel,
     // That turn can still be refused, and then the report is owed again.
     WithTurn,
 }
@@ -180,9 +183,26 @@ impl Report {
     const fn is_owed(self) -> bool {
         match self {
             Self::Owed => true,
-            Self::NotOwed | Self::WithTurn => false,
+            Self::NotOwed
+            | Self::Foreground
+            | Self::WithScript
+            | Self::WithModel
+            | Self::WithTurn => false,
         }
     }
+
+    const fn awaiting_collection(self) -> bool {
+        match self {
+            Self::Owed | Self::Foreground => true,
+            Self::NotOwed | Self::WithScript | Self::WithModel | Self::WithTurn => false,
+        }
+    }
+}
+
+pub(crate) enum ScriptDelivery {
+    Admitted,
+    Refused,
+    Done,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -296,6 +316,13 @@ impl Row {
             started_in: access,
         };
         Some((self.id, untold))
+    }
+
+    fn is_running(&self) -> bool {
+        match self.state {
+            RowState::Running { .. } => true,
+            RowState::Finished { .. } => false,
+        }
     }
 
     fn caught_by_stop(&mut self, children: Option<&mut StoppedChildren>) -> Option<Caught> {
@@ -752,13 +779,13 @@ impl Jobs {
                 id,
                 keeper,
                 anchor,
-                starter: trace,
                 file,
                 completion: None,
                 permit: Some(permit),
-                completed_trace: None,
-                completed_span: None,
+                trace: None,
+                span: tracing::Span::none(),
             },
+            starter: trace,
             signal,
             thread,
         })
@@ -799,6 +826,7 @@ impl Jobs {
             subagents.collect(&row.subagents(now, |entry| entry.id.is_some()));
             subagents.collect(&ended.subagents);
             let result = Arc::new(JobResult {
+                failed_commands: ended.failed_commands,
                 subagents: subagents.snapshot(),
                 outcome,
                 exit: ended.exit,
@@ -820,15 +848,16 @@ impl Jobs {
                 (
                     Keeper::Conversation,
                     JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Deadline,
-                ) if !waited => Report::Owed,
+                ) => {
+                    if waited {
+                        row.report
+                    } else {
+                        Report::Owed
+                    }
+                }
                 (
                     Keeper::Conversation,
-                    JobOutcome::Succeeded
-                    | JobOutcome::Failed
-                    | JobOutcome::Deadline
-                    | JobOutcome::Cancelled
-                    | JobOutcome::Killed
-                    | JobOutcome::Interrupted,
+                    JobOutcome::Cancelled | JobOutcome::Killed | JobOutcome::Interrupted,
                 )
                 | (Keeper::Run(_), _) => Report::NotOwed,
             };
@@ -855,12 +884,9 @@ impl Jobs {
         self.ended.notify_all();
         if let Some((result, (waited, _), text, after, (turn_received_at, invitation))) = finished {
             let outcome = result.outcome;
-            let record = || record_finish(&run.anchor, id, &result, after, Execution::Background);
-            if let Some(span) = &run.completed_span {
-                span.in_scope(record);
-            } else {
-                record();
-            }
+            run.span.in_scope(|| {
+                record_finish(&run.anchor, id, &result, after, Execution::Background);
+            });
             tracing::debug!(
                 event = "gateway_job_finished",
                 job.id = id.get(),
@@ -882,7 +908,7 @@ impl Jobs {
                         body,
                         receipt: JobNotice { result, metadata },
                     },
-                    trace: run.completed_trace,
+                    trace: run.trace,
                     ended: std::time::SystemTime::now(),
                     withdrawal: Withdrawal::default(),
                     turn_received_at,
@@ -938,10 +964,7 @@ impl Jobs {
         let running = table
             .rows
             .iter()
-            .filter(|row| match row.state {
-                RowState::Running { .. } => row.owner.keeper.holds_a_stop(),
-                RowState::Finished { .. } => false,
-            })
+            .filter(|row| row.is_running() && row.owner.keeper.holds_a_stop())
             .count();
         Activity {
             running,
@@ -1028,6 +1051,13 @@ impl Jobs {
             match table.owned(owner, id) {
                 Ok(row) => {
                     row.waiters += 1;
+                    // Stop can see the finished row while the waiter has the table unlocked.
+                    if let Recording::Turn(turn) = recording
+                        && (row.is_running() || row.report.awaiting_collection())
+                        && turn.waiting_for(id)
+                    {
+                        row.report = Report::WithScript;
+                    }
                     held.push(id);
                     answers.push(None);
                 }
@@ -1061,7 +1091,9 @@ impl Jobs {
                             }
                             if row.report != Report::WithTurn {
                                 collected.push(id);
-                                row.report = Report::NotOwed;
+                                if row.report.awaiting_collection() {
+                                    row.report = Report::NotOwed;
+                                }
                             }
                             *answer = Some(Ok(JobWait::Exited(Arc::clone(result))));
                         }
@@ -1157,7 +1189,15 @@ impl Jobs {
             let was_ending = row.stop.is_some();
             let mut children = StoppedChildren::default();
             let show = !was_ending && request.via == dekopon_agent::CancelVia::MainBox;
-            let Some(caught) = row.caught_by_stop(show.then_some(&mut children)) else {
+            let caught = row
+                .caught_by_stop(show.then_some(&mut children))
+                .or_else(|| {
+                    (row.report == Report::WithScript).then(|| {
+                        row.report = Report::NotOwed;
+                        Caught::Unreported
+                    })
+                });
+            let Some(caught) = caught else {
                 continue;
             };
             match caught {
@@ -1212,6 +1252,26 @@ impl Jobs {
             }
         }
         (stopped, untold)
+    }
+
+    pub(crate) fn script_delivery(&self, ids: &BTreeSet<JobId>, delivery: ScriptDelivery) {
+        if ids.is_empty() {
+            return;
+        }
+        for row in &mut self.table.lock().rows {
+            if ids.contains(&row.id) {
+                match row.report {
+                    Report::WithScript | Report::WithModel => {
+                        row.report = match delivery {
+                            ScriptDelivery::Admitted => Report::WithModel,
+                            ScriptDelivery::Refused => Report::WithScript,
+                            ScriptDelivery::Done => Report::NotOwed,
+                        };
+                    }
+                    Report::NotOwed | Report::Foreground | Report::Owed | Report::WithTurn => {}
+                }
+            }
+        }
     }
 
     pub(crate) fn report_taken(&self, id: JobId) {
@@ -1583,6 +1643,7 @@ struct Slot {
 
 pub(crate) struct Admitted {
     pub(crate) run: JobRun,
+    starter: Option<TraceParent>,
     pub(crate) signal: CancelSignal,
     pub(crate) thread: crate::threads::Ticket,
 }
@@ -1774,20 +1835,29 @@ pub(crate) fn fit_notice_for(
         reports.push('\n');
         reports.push_str(&line);
     }
-    let mut window = match result
-        .output
-        .fit(|text| body.len() + text.len() + reports.len() <= MAX_INBOUND_TEXT_BYTES)
-    {
+    let mut window = String::new();
+    if let Some(line) = result.failed_commands.line() {
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        window = line;
+        window.push('\n');
+    }
+    let header = body.lines().next().map_or(0, str::len);
+    let room = MAX_INBOUND_TEXT_BYTES.saturating_sub(header + 1 + window.len());
+    let output = match result.output.fit(|text| {
+        body.len() + window.len() + text.len() + reports.len() <= MAX_INBOUND_TEXT_BYTES
+    }) {
         Ok((text, _)) => text,
-        Err(error) if error.minimum.len() < MAX_INBOUND_TEXT_BYTES => error.minimum,
+        Err(error) if error.minimum.len() <= room => error.minimum,
         Err(error) => {
             dekopon_core::warn_event!(event: "gateway_job_notice_too_large", class: "size", error: &error, job.notice.bytes = error.minimum.len());
             "[gateway: job result cannot fit in this notice. Use jobs --result to read it.]"
                 .to_owned()
         }
     };
-    let header = body.lines().next().map_or(0, str::len);
-    let room = MAX_INBOUND_TEXT_BYTES.saturating_sub(header + 1 + window.len());
+    window.push_str(&output);
+    let room = room.saturating_sub(output.len());
     if omitted || reports.len() > room {
         const HINT: &str =
             "\n[gateway: more subagent results omitted. Use wait with this job ID to read them.]";
@@ -1860,6 +1930,9 @@ impl Drop for Waiters<'_> {
         for &id in &self.ids {
             if let Ok(row) = self.table.owned(self.owner, id) {
                 row.waiters -= 1;
+                if row.waiters == 0 && row.is_running() {
+                    row.report = Report::NotOwed;
+                }
             }
         }
         self.table.trim_results();
@@ -1873,6 +1946,7 @@ enum Ending {
 }
 
 struct Ended {
+    failed_commands: dekopon_shell::FailedCommands,
     subagents: Vec<dekopon_process::SubagentSummary>,
     exit: ExitCode,
     output: JobOutput,
@@ -1883,6 +1957,7 @@ struct Ended {
 impl Ended {
     fn abandoned(message: &str) -> Self {
         Self {
+            failed_commands: Default::default(),
             subagents: Vec::new(),
             exit: ExitCode::FAILURE,
             output: JobOutput::inline(
@@ -1907,18 +1982,15 @@ pub(crate) struct JobRun {
     id: JobId,
     keeper: Keeper,
     anchor: Anchor,
-    starter: Option<TraceParent>,
     file: Option<Arc<JobFile>>,
     completion: Option<dekopon_shell::JobCompletion>,
     permit: Option<Permit>,
-    completed_trace: Option<TraceParent>,
-    completed_span: Option<tracing::Span>,
+    trace: Option<TraceParent>,
+    span: tracing::Span,
 }
 
 impl JobRun {
-    fn finish_with_trace(mut self, ended: Ended, trace: Option<TraceParent>, span: tracing::Span) {
-        self.completed_trace = trace;
-        self.completed_span = Some(span);
+    fn finish(mut self, ended: Ended) {
         if let Some(permit) = self.permit.take() {
             self.jobs.finish(&self, ended, permit);
         }
@@ -2193,6 +2265,7 @@ impl JobContext {
         Some(
             nested.bind(
                 leg.with_identifiers(identifiers)
+                    .with_role(dekopon_agent::AgentRole::Job)
                     .with_cancel_signal(signal)
                     .with_thread_asset_import(self.thread_asset_import.clone()),
             ),
@@ -2259,6 +2332,7 @@ impl JobContext {
         let outcome = seed.run(&leg, &tree);
         let expired = tree.expired();
         Ended {
+            failed_commands: outcome.failed_commands,
             subagents: self
                 .calls
                 .as_ref()
@@ -2292,38 +2366,10 @@ impl Started {
             tree,
             signal,
         } = self;
-        let span = tracing::info_span!(
-            target: "job",
-            parent: None,
-            "gateway.job",
-            job.id = run.id.get(),
-        );
-        if let Some(parent) = run.starter {
-            dekopon_telemetry::link_remote(
-                &span,
-                dekopon_telemetry::TraceContextParts {
-                    trace_id: parent.trace_id(),
-                    span_id: parent.parent_id(),
-                    flags: parent.flags(),
-                },
-            );
-        }
-        let parent = span.in_scope(current_trace_parent);
-        let identifiers = span.in_scope(IdSequence::for_session);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            span.in_scope(|| context.run(seed, &tree, signal, identifiers))
-        }));
-        match result {
-            Ok(ended) => run.finish_with_trace(ended, parent, span),
-            Err(panic) => {
-                run.finish_with_trace(
-                    Ended::abandoned("[gateway: the job stopped before it could finish]"),
-                    parent,
-                    span,
-                );
-                std::panic::resume_unwind(panic);
-            }
-        }
+        let ended = run
+            .span
+            .in_scope(|| context.run(seed, &tree, signal, IdSequence::for_session()));
+        run.finish(ended);
     }
 }
 
@@ -2348,9 +2394,10 @@ impl JobControl for JobContext {
         let tree = self.tree(&seed);
         let started =
             Interpreter::new(self.limits, tree.shell_threads().clone()).start_seed(seed, &tree)?;
-        let text = &Arc::clone(started.seed().text());
+        let text = started.seed().text();
         let Admitted {
             mut run,
+            starter,
             signal,
             thread,
         } = self.jobs.admit_to(
@@ -2362,14 +2409,43 @@ impl JobControl for JobContext {
         )?;
         run.completion = Some(started.seed().completion.clone());
         let id = run.id;
+        let head = dekopon_core::bounded_attribute(text);
+        let agent = run.anchor.agent();
+        let conversation = run.anchor.conversation().key();
+        let subject = run.anchor.subject().canonical();
+        run.span = tracing::info_span!(
+            target: "job",
+            parent: None,
+            "gateway.job",
+            job.id = id.get(),
+            parent.trace_id = starter.map(|parent| tracing::field::display(parent.trace())),
+            gen_ai.agent.name = %agent,
+            conversation.id = %conversation,
+            subject = %subject,
+            job.script.head = head.as_ref(),
+        );
+        if let Some(parent) = starter {
+            dekopon_telemetry::link_remote(
+                &run.span,
+                dekopon_telemetry::TraceContextParts {
+                    trace_id: parent.trace_id(),
+                    span_id: parent.parent_id(),
+                    flags: parent.flags(),
+                },
+            );
+        }
+        if !run.span.is_disabled() {
+            run.trace = run.span.in_scope(current_trace_parent);
+        }
         tracing::info!(name: "job.started", target: "job", {
             job.id = %id,
+            job.trace_id = run.trace.map(|job| tracing::field::display(job.trace())),
             job.deadline_ms = tree.remaining().as_millis() as u64,
-            job.script.head = %dekopon_core::bounded_display(text).text(),
+            job.script.head = head.as_ref(),
             job.script.bytes = text.len(),
-            agent = %self.anchor.agent(),
-            conversation.id = %self.anchor.conversation().key(),
-            subject = %self.anchor.subject().canonical(),
+            agent = %agent,
+            conversation.id = %conversation,
+            subject = %subject,
         }, "job.started");
         let mut context = self.clone();
         context.job = Some(id);
@@ -2385,10 +2461,7 @@ impl JobControl for JobContext {
             signal,
         };
         let _runtime = self.runtime.enter();
-        let subscriber = tracing::dispatcher::get_default(Clone::clone);
-        match thread.spawn(crate::threads::Work::Job, move || {
-            tracing::dispatcher::with_default(&subscriber, || started.run());
-        }) {
+        match thread.spawn(crate::threads::Work::Job, move || started.run()) {
             Ok(result) => drop(result),
             Err(error) => dekopon_core::error_event!(
                 event: "gateway_job_thread_failed",
@@ -2424,7 +2497,7 @@ impl JobControl for JobContext {
         let mut table = self.jobs.table.lock();
         let ended = Instant::now();
         let id = table.allocate()?;
-        table.insert(
+        let row = table.insert(
             (id, text),
             (self.owner.clone(), self.turn_received_at),
             &self.anchor,
@@ -2435,6 +2508,8 @@ impl JobControl for JobContext {
                 ended,
             },
         );
+        row.history.clone_from(&self.history);
+        row.report = Report::Foreground;
         table.trim_results();
         drop(table);
         record_finish(
@@ -2498,7 +2573,13 @@ impl JobControl for JobContext {
     }
 
     fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
-        self.jobs.result(&self.owner, id, self.assets.as_deref())
+        let read = self.jobs.result(&self.owner, id, self.assets.as_deref())?;
+        if let JobRead::Recovered { result, .. } = &read
+            && let Some((calls, _)) = &self.calls
+        {
+            calls.notes.lock().runs.collect(&result.subagents);
+        }
+        Ok(read)
     }
 
     fn kill_subagent(&self, id: HelperId) -> Result<(), JobRefusal> {
@@ -2536,10 +2617,16 @@ pub(crate) mod tests {
 
     const WAIT: Duration = Duration::from_secs(10);
 
-    #[test]
-    fn a_crowded_notice_keeps_whole_reports_and_points_to_wait_for_the_rest() {
-        let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
-        let result = JobResult {
+    pub(super) fn failed_search() -> dekopon_shell::FailedCommands {
+        serde_json::from_value(serde_json::json!({
+            "entries": [{"word":"gh","status":3,"count":1}], "more":0
+        }))
+        .unwrap()
+    }
+
+    fn crowded_result() -> JobResult {
+        JobResult {
+            failed_commands: Default::default(),
             output: JobOutput::inline(
                 "result".repeat(4000),
                 Receipt {
@@ -2572,7 +2659,39 @@ pub(crate) mod tests {
                     )),
                 })
                 .collect(),
-        };
+        }
+    }
+
+    #[test]
+    fn fitting_a_full_notice_twice_keeps_the_failure_line_once_even_with_reports() {
+        let mut result = crowded_result();
+        result.failed_commands = failed_search();
+        for reports in [500, 0] {
+            result.subagents.truncate(reports);
+            let header = notice_header(JobId::new(3), ExitCode::SUCCESS, 12);
+            let (mut body, metadata) = notice_body(header, "gh search | jq .", &result);
+            let first = body.clone();
+            body.truncate(metadata);
+            fit_notice_for(&mut body, &result, Some(Default::default()), None);
+            for text in [first, body] {
+                assert!(text.len() <= MAX_INBOUND_TEXT_BYTES);
+                assert!(text.starts_with("[gateway: job 3 finished, exit 0, after 12s]\n"));
+                assert_eq!(
+                    text.lines()
+                        .filter(|line| *line == "[failed, script continued: gh exit 3]")
+                        .count(),
+                    1
+                );
+                assert!(text.contains(&result.output.receipt.to_string()));
+                assert_eq!(text.contains("Use wait with this job ID"), reports > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_crowded_notice_keeps_whole_reports_and_points_to_wait_for_the_rest() {
+        let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
+        let result = crowded_result();
         fit_notice(&mut body, &result);
         assert!(body.len() <= MAX_INBOUND_TEXT_BYTES);
         assert!(body.starts_with("[gateway: job 1 finished, exit 0, after 1s]\n"));
@@ -2605,6 +2724,7 @@ pub(crate) mod tests {
             let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
             body.push_str(&"🌱".repeat(5000));
             let result = JobResult {
+                failed_commands: Default::default(),
                 subagents: Vec::new(),
                 output,
                 outcome: JobOutcome::Succeeded,

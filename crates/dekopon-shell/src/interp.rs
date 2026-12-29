@@ -10,9 +10,12 @@ mod declare;
 mod ifs;
 use case_pattern::{Pattern, PatternFields};
 pub(crate) use case_pattern::{UnsupportedBracket, validate_pattern};
+pub(crate) mod failures;
+use failures::{Completion, Failures};
 mod file_operand;
 pub(crate) use file_operand::reads_workspace;
 mod live;
+mod lookup;
 use live::Live;
 mod nesting;
 mod place;
@@ -45,10 +48,10 @@ use thiserror::Error;
 use crate::{
     CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed,
     ast::{
-        AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assigned, Assignment, Background,
-        CaseStatement, Command, Conditional, DEV_NULL, ForLoop, HereDocument, IfStatement, Index,
-        ListItem, Modifier, Parameter, Pipeline, Program, Redirect, RedirectTarget, SimpleCommand,
-        Statement, Stream, WhileLoop, Word, WordPart,
+        AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithNode, ArithUnaryOp, Assigned, Assignment,
+        Background, CaseStatement, Command, Conditional, DEV_NULL, ForLoop, HereDocument,
+        IfStatement, Index, ListItem, Modifier, Parameter, Pipeline, Program, Redirect,
+        RedirectTarget, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
     },
     builtins::{
         self, Builtin, BuiltinContext, CommandFailure, CommandResult, ControlWord, FatalError,
@@ -58,7 +61,7 @@ use crate::{
         Change, Collection, Definition, Files, FinishedFile, FinishedFiles, JobPart, JobRouting,
         LocalJobs, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Stored, Writer, WrittenFiles,
     },
-    limits::{Budget, OutputBuffer, OutputStream},
+    limits::{Audience, Budget, OutputBuffer, OutputStream},
     parser::{ParseError, Refusal, Script, arithmetic_integer, parse_subscript},
     value::display,
 };
@@ -120,6 +123,7 @@ enum BuiltinMode {
 enum ParsedStream<'a> {
     Cat(&'a [String]),
     Base64(&'a [String]),
+    Tr(builtins::text::tr::Translation),
     Lines(builtins::text::lines::Selection),
     Headed(
         builtins::text::lines::Selection,
@@ -138,7 +142,7 @@ enum ParsedStream<'a> {
     ),
     Jq(builtins::jq::Options),
     Awk(builtins::awk::Options),
-    Number(&'a mut builtins::misc::LineNumbers),
+    Number(&'a mut builtins::text::nl::LineNumbers),
 }
 
 impl ParsedStream<'_> {
@@ -155,6 +159,7 @@ impl ParsedStream<'_> {
             }
             Self::Cat(_)
             | Self::Base64(_)
+            | Self::Tr(_)
             | Self::Lines(_)
             | Self::Headed(..)
             | Self::Text(_)
@@ -190,6 +195,9 @@ impl ParsedStream<'_> {
             Self::Jq(options) => {
                 builtins::jq::stream(options, &mut reader, budget, emit).map(|()| ExitCode::SUCCESS)
             }
+            Self::Tr(translation) => translation
+                .run(&mut reader, budget, emit)
+                .map(|()| ExitCode::SUCCESS),
             Self::Base64(arguments) => {
                 builtins::encode::stream(arguments, &mut reader, budget, emit)
                     .map(|()| ExitCode::SUCCESS)
@@ -216,6 +224,7 @@ impl ParsedStream<'_> {
             Self::TextIn(operation, _) => operation.failure_status(),
             Self::Cat(_)
             | Self::Base64(_)
+            | Self::Tr(_)
             | Self::Lines(_)
             | Self::Headed(..)
             | Self::Extra(_)
@@ -251,6 +260,7 @@ impl ParsedStream<'_> {
             )
             | Self::Cat(_)
             | Self::Base64(_)
+            | Self::Tr(_)
             | Self::Text(_)
             | Self::TextIn(..)
             | Self::Extra(_)
@@ -287,6 +297,8 @@ impl Builtin {
             BuiltinMode::Run => {}
         };
         let parsed = match self {
+            Self::Command => return evaluator.command_query(arguments),
+            Self::Type => return evaluator.type_query(arguments),
             Self::Echo => {
                 return evaluator.run_simple_builtin(builtins::misc::echo, arguments, input);
             }
@@ -384,12 +396,27 @@ impl Builtin {
             Self::Awk => builtins::awk::parse(arguments, &evaluator.budget)
                 .map(|(options, operand)| Reading::One(ParsedStream::Awk(options), operand))
                 .map_err(CommandFailure::from),
+            Self::Tr => builtins::text::tr::parse(arguments)
+                .map(|translation| Reading::One(ParsedStream::Tr(translation), None)),
+            Self::Nl => match builtins::text::nl::parse(arguments) {
+                Ok((numbers, files)) => {
+                    let names = files.iter().map(String::as_str).collect::<Vec<_>>();
+                    return evaluator.numbered(self.name(), numbers, &names, input, stdout_sink);
+                }
+                Err(failure) => Err(failure),
+            },
             Self::Cat => match builtins::misc::cat_mode(arguments) {
                 Ok(builtins::misc::CatMode::Copy) => {
                     Ok(Reading::One(ParsedStream::Cat(arguments), None))
                 }
                 Ok(builtins::misc::CatMode::Number(names)) => {
-                    return evaluator.cat_numbered(&names, input, stdout_sink);
+                    return evaluator.numbered(
+                        self.name(),
+                        builtins::text::nl::LineNumbers::cat(),
+                        &names,
+                        input,
+                        stdout_sink,
+                    );
                 }
                 Err(failure) => Err(failure),
             },
@@ -560,6 +587,7 @@ struct StageOutcome {
     status: Result<ExitCode, FatalError>,
     diagnostics: CapturedBytes,
     stopped_calls: Vec<String>,
+    failures: Failures,
     enclosing: Option<PipeReader<StageObservation>>,
 }
 
@@ -781,7 +809,7 @@ pub(crate) fn run_with_tree(
 ) -> crate::ScriptOutcome {
     let tree = budget.tree().clone();
     let calls_before = tree.calls().used();
-    let (mut output, exit_code) = match Script::parse(script) {
+    let (mut output, end) = match Script::parse(script) {
         Ok(script) => execute(script, None, stdin, invoker, budget),
         Err(error) => {
             return crate::ScriptOutcome {
@@ -791,6 +819,7 @@ pub(crate) fn run_with_tree(
                 capability_calls: 0,
                 steps: 0,
                 whole: None,
+                failed_commands: Default::default(),
             };
         }
     };
@@ -798,33 +827,31 @@ pub(crate) fn run_with_tree(
         output: output.render(),
         truncated: output.is_truncated(),
         whole: output.take_whole(),
-        exit_code,
+        exit_code: end.exit,
+        failed_commands: end.failed_commands,
         capability_calls: tree.calls().used().saturating_sub(calls_before),
         steps: tree.steps(),
     }
 }
 
-#[cfg(test)]
-pub(crate) fn run_child(
-    script: &str,
+pub(crate) fn run_script(
+    text: &str,
+    prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
     invoker: &dyn CapabilityInvoker,
     budget: Budget,
-) -> crate::ChildOutcome {
-    match Script::parse(script) {
-        Ok(script) => {
-            let (output, exit_code) = execute(script, None, stdin, invoker, budget);
-            output.into_child(exit_code)
+) -> (OutputBuffer, crate::ScriptEnd) {
+    match Script::parse(text) {
+        Ok(script) => execute(script, prev, stdin, invoker, budget),
+        Err(error) => {
+            let mut output = budget.output();
+            output.write(OutputStream::Stderr, syntax_error(error).as_bytes());
+            (output, ExitCode::SYNTAX.into())
         }
-        Err(error) => crate::ChildOutcome {
-            output: syntax_error(error).into_bytes(),
-            exit_code: ExitCode::SYNTAX,
-            dropped_bytes: 0,
-        },
     }
 }
 
-pub(crate) fn syntax_error(error: ParseError) -> String {
+fn syntax_error(error: ParseError) -> String {
     format!("dekopon-shell: syntax error: {error}")
 }
 
@@ -845,15 +872,19 @@ fn first_globals(prev: Option<&str>) -> Arc<BTreeMap<String, Binding>> {
     )
 }
 
-pub(crate) fn execute(
+fn execute(
     script: Script,
     prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
     invoker: &dyn CapabilityInvoker,
     budget: Budget,
-) -> (OutputBuffer, ExitCode) {
+) -> (OutputBuffer, crate::ScriptEnd) {
     let limits = budget.limits;
     let script = Arc::new(script);
+    let routing = match budget.audience {
+        Audience::Child => JobRouting::Separate,
+        Audience::Model | Audience::Internal => JobRouting::Combined,
+    };
     let mut evaluator = Evaluator {
         script: Arc::clone(&script),
         invoker,
@@ -882,15 +913,25 @@ pub(crate) fn execute(
         stderr_capture: Vec::new(),
         counters: telemetry::ScriptCounters::default(),
         last_status: ExitCode::SUCCESS,
-        last_substitution_status: ExitCode::SUCCESS,
-        jobs: ScriptJobs::default(),
+        last_substitution_status: (ExitCode::SUCCESS, None),
+        jobs: ScriptJobs {
+            routing,
+            ..Default::default()
+        },
         stopped_calls: Vec::new(),
+        failures: Default::default(),
     };
     let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
         evaluator.execute_program(&script.program)
     });
     evaluator.output.finish();
-    (evaluator.output, exit_code)
+    (
+        evaluator.output,
+        crate::ScriptEnd {
+            exit: exit_code,
+            failed_commands: evaluator.failures.finish(),
+        },
+    )
 }
 
 #[derive(Debug, Error)]
@@ -956,7 +997,7 @@ pub(crate) struct JobRan {
     pub(crate) subagents: Vec<dekopon_process::SubagentSummary>,
     pub(crate) assets: Vec<u64>,
     pub(crate) files: Option<Stored>,
-    pub(crate) exit_code: ExitCode,
+    pub(crate) end: crate::ScriptEnd,
     pub(crate) output: OutputBuffer,
 }
 
@@ -1028,13 +1069,14 @@ fn evaluate_job(
         stderr_capture: Vec::new(),
         counters: telemetry::ScriptCounters::default(),
         last_status,
-        last_substitution_status: ExitCode::SUCCESS,
+        last_substitution_status: (ExitCode::SUCCESS, None),
         jobs: ScriptJobs {
             routing,
             local,
             ..Default::default()
         },
         stopped_calls: Vec::new(),
+        failures: Default::default(),
     };
     let (mut exit_code, limit) = conclude(&mut evaluator, &execution, |evaluator| {
         evaluator.execute_statement(&statement)
@@ -1054,7 +1096,10 @@ fn evaluate_job(
             assets: artifacts.take(),
             subagents: artifacts.subagents(),
             files,
-            exit_code,
+            end: crate::ScriptEnd {
+                exit: exit_code,
+                failed_commands: evaluator.failures.finish_job(),
+            },
             output: evaluator.output,
         },
         limit,
@@ -1080,6 +1125,7 @@ fn conclude(
                 evaluator.last_status
             }
             Err(fatal) => {
+                evaluator.failures.current = None;
                 script.record("outcome", telemetry::fatal_outcome(&fatal));
                 if let FatalError::Limit(error) = &fatal {
                     limit = Some(*error);
@@ -1199,10 +1245,11 @@ struct Evaluator<'a> {
     stderr_capture: Vec<StderrCapture>,
     counters: telemetry::ScriptCounters,
     last_status: ExitCode,
-    last_substitution_status: ExitCode,
+    last_substitution_status: (ExitCode, Option<Completion>),
     jobs: ScriptJobs,
     // Reported beside the fatal message: a redirect must not hide a write that may have happened.
     stopped_calls: Vec<String>,
+    failures: Failures,
 }
 
 struct JobScope {
@@ -1482,6 +1529,7 @@ impl<'a> Evaluator<'a> {
     fn execute_statement(&mut self, statement: &Statement) -> Result<Flow, FatalError> {
         self.budget.charge_step()?;
         self.status_origin = StatusOrigin::Checked;
+        self.failures.previous = self.failures.current.take();
         match statement {
             Statement::List(list) => {
                 let (status, flow) = self.execute_list(list)?;
@@ -1536,6 +1584,7 @@ impl<'a> Evaluator<'a> {
             if let Some(flow) = flow {
                 return Ok(flow);
             }
+            self.failures.tested();
             if status == ExitCode::SUCCESS {
                 return self.execute_program(body);
             }
@@ -1630,7 +1679,7 @@ impl<'a> Evaluator<'a> {
         reason = "reshaped by the unit that next rewrites this"
     )]
     fn execute_while(&mut self, statement: &WhileLoop) -> Result<Flow, FatalError> {
-        let mut body_status = (ExitCode::SUCCESS, StatusOrigin::Checked);
+        let mut body_status = (ExitCode::SUCCESS, StatusOrigin::Checked, None);
         loop {
             self.budget.charge_step()?;
             let (status, flow) = self.tested(true, |evaluator| {
@@ -1645,32 +1694,32 @@ impl<'a> Evaluator<'a> {
                     Flow::Return(_) | Flow::Exit(_) => return Ok(flow),
                 }
             }
+            self.failures.tested();
             let satisfied = if statement.until {
                 status != ExitCode::SUCCESS
             } else {
                 status == ExitCode::SUCCESS
             };
             if !satisfied {
-                (self.last_status, self.status_origin) = body_status;
+                (self.last_status, self.status_origin, self.failures.current) = body_status;
                 return Ok(Flow::Normal);
             }
 
-            let flow = self.execute_program(&statement.body)?;
-            body_status = (self.last_status, self.status_origin);
-            match flow {
+            match self.execute_program(&statement.body)? {
                 Flow::Normal => {}
-                Flow::Break(level) => {
-                    (self.last_status, self.status_origin) = body_status;
-                    return Ok(unwind_break(level));
-                }
+                Flow::Break(level) => return Ok(unwind_break(level)),
                 Flow::Continue(level) => {
                     if level > 1 {
-                        (self.last_status, self.status_origin) = body_status;
                         return Ok(Flow::Continue(level - 1));
                     }
                 }
                 terminal => return Ok(terminal),
             }
+            body_status = (
+                self.last_status,
+                self.status_origin,
+                self.failures.current.take(),
+            );
         }
     }
 
@@ -1686,6 +1735,7 @@ impl<'a> Evaluator<'a> {
         let last = list.rest.len().saturating_sub(1);
         let mut final_ran = list.rest.is_empty() && self.trips(&list.first);
         for (index, (operator, pipeline)) in list.rest.iter().enumerate() {
+            self.failures.tested();
             let should_run = match operator {
                 AndOr::And => status == ExitCode::SUCCESS,
                 AndOr::Or => status != ExitCode::SUCCESS,
@@ -1873,8 +1923,13 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn record_pipe_statuses(&mut self, stages: Vec<ExitCode>) {
-        let binding = Binding::Indexed(stages.into_iter().map(|stage| stage.to_string()).collect());
+    fn record_pipe_statuses(&mut self, stages: Vec<(ExitCode, Option<Completion>)>) {
+        let binding = Binding::Indexed(
+            stages
+                .into_iter()
+                .map(|(stage, _)| stage.to_string())
+                .collect(),
+        );
         Arc::make_mut(&mut self.globals).insert("PIPESTATUS".to_owned(), binding);
     }
 
@@ -2018,10 +2073,10 @@ impl<'a> Evaluator<'a> {
                         *slot = reader;
                     }
                     match outcome.status {
-                        Ok(status) => stages.push(status),
+                        Ok(status) => stages.push((status, outcome.failures.current)),
                         Err(error) => {
                             fatal = Some(error.after(fatal.take()));
-                            stages.push(ExitCode::FAILURE);
+                            stages.push((ExitCode::FAILURE, None));
                         }
                     }
                     let pending = fatal.as_ref().or(executed.as_ref().err());
@@ -2031,7 +2086,7 @@ impl<'a> Evaluator<'a> {
                 }
                 Err(StageFailure::Refused(message)) => {
                     self.write_line(&message);
-                    stages.push(ExitCode::FAILURE);
+                    stages.push((ExitCode::FAILURE, None));
                 }
             }
         }
@@ -2049,19 +2104,20 @@ impl<'a> Evaluator<'a> {
             Executed::Flow(flow) => return Ok((self.last_status, Some(flow))),
             Executed::Result(result) => result,
         };
-        stages.push(last.status);
+        stages.push((last.status, self.failures.current));
 
         let mut status = last.status;
         if self.options.pipefail
             && let Some(failed) = stages
                 .iter()
                 .rev()
-                .find(|stage| **stage != ExitCode::SUCCESS)
+                .find(|(stage, _)| *stage != ExitCode::SUCCESS)
         {
-            status = *failed;
+            (status, self.failures.current) = *failed;
         }
         self.record_pipe_statuses(stages);
         if pipeline.negated {
+            self.failures.tested();
             status = invert(status);
         }
         self.emit(last)?;
@@ -2093,6 +2149,7 @@ impl<'a> Evaluator<'a> {
         let mut outcomes = running.into_iter().map(Stage::join).collect::<Vec<_>>();
         for outcome in outcomes.iter_mut().flatten() {
             self.stopped_calls.append(&mut outcome.stopped_calls);
+            self.failures.join(&mut outcome.failures);
         }
         outcomes
     }
@@ -2199,6 +2256,7 @@ impl<'a> Evaluator<'a> {
                     status,
                     diagnostics,
                     stopped_calls: stage.stopped_calls,
+                    failures: stage.failures,
                     enclosing,
                 }
             })
@@ -2242,7 +2300,7 @@ impl<'a> Evaluator<'a> {
             stderr_capture: vec![self.capture_stderr(&Sink::Diagnostics)],
             counters: telemetry::ScriptCounters::default(),
             last_status: self.last_status,
-            last_substitution_status: ExitCode::SUCCESS,
+            last_substitution_status: (ExitCode::SUCCESS, None),
             jobs: ScriptJobs {
                 local: Arc::clone(&self.jobs.local),
                 targets: self
@@ -2258,6 +2316,7 @@ impl<'a> Evaluator<'a> {
                 ..Default::default()
             },
             stopped_calls: Vec::new(),
+            failures: Default::default(),
         }
     }
 
@@ -2383,7 +2442,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn run_foreground(
-        &self,
+        &mut self,
         control: &dyn crate::JobControl,
         background: &Background,
         files: &ReturnedFiles,
@@ -2407,8 +2466,10 @@ impl<'a> Evaluator<'a> {
         if let Some(stored) = ran.files {
             files.get_or_init(|| stored);
         }
-        let exit = ran.exit_code;
+        let exit = ran.end.exit;
+        self.failures.foreground(ran.end.failed_commands.own);
         let result = crate::JobResult {
+            failed_commands: ran.end.failed_commands.continued,
             subagents: ran.subagents,
             exit,
             outcome: match limit {
@@ -2507,7 +2568,9 @@ impl<'a> Evaluator<'a> {
             .map(|(id, _)| id.to_string())
             .collect();
         if !writers.is_empty() {
+            let stage = self.failures.current;
             self.wait_for_jobs(&writers)?;
+            self.failures.current = stage;
         }
         Ok(())
     }
@@ -2521,9 +2584,11 @@ impl<'a> Evaluator<'a> {
         for (id, job) in targets {
             if let Some(output) = job.output
                 && let Some(result) = job.completion.finished()
-                && let Err(error) = self.collect_local(id, job.files, output, Some(result))
             {
-                tracing::debug!(job.id = %id, ?error, "shell.job.collection_failed");
+                self.failures.read(id, &result);
+                if let Err(error) = self.collect_local(id, job.files, output, Some(result)) {
+                    tracing::debug!(job.id = %id, ?error, "shell.job.collection_failed");
+                }
             }
         }
     }
@@ -2857,7 +2922,7 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Executed, FatalError> {
         self.budget.charge_step()?;
 
-        self.last_substitution_status = ExitCode::SUCCESS;
+        self.last_substitution_status = (ExitCode::SUCCESS, None);
         let mut argv = match self.expand_command_argv(&command.words) {
             Ok(argv) => argv,
             Err(failure) => {
@@ -2875,10 +2940,10 @@ impl<'a> Evaluator<'a> {
         };
 
         // `--help` wins only when the script wrote it as the command's one bare, unquoted word.
-        let literal_help = argv.len() == 2
+        let literal_help = argv.len() == command.words.len()
             && matches!(
                 command.words.as_slice(),
-                [_, Word { parts }] if matches!(parts.as_slice(), [WordPart::Literal(only)] if only == "--help")
+                [.., Word { parts }] if matches!(parts.as_slice(), [WordPart::Literal(only)] if only == "--help")
             );
 
         let transient = !argv.is_empty();
@@ -2925,7 +2990,10 @@ impl<'a> Evaluator<'a> {
             return self.failed(failure);
         }
         if argv.is_empty() {
-            return Ok(Executed::Result(CommandResult::status(substitution_status)));
+            self.failures.current = substitution_status.1;
+            return Ok(Executed::Result(CommandResult::status(
+                substitution_status.0,
+            )));
         }
 
         let capturing = self.redirect_stderr(&stdout, &stderr);
@@ -3077,16 +3145,38 @@ impl<'a> Evaluator<'a> {
         literal_help: bool,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
-        let command = argv[0].to_string();
-        let command = command.as_str();
-        let typed_arguments = &mut argv[1..];
-
-        let (kind, resolution) = if ControlWord::lookup(command).is_some() {
-            (CommandKind::Control, None)
-        } else {
-            let resolution = builtins::resolve(command, &self.function_names, self.invoker);
-            (CommandKind::of(&resolution), Some(resolution))
+        self.failures.current = None;
+        let mut words = argv;
+        let mut functions = &self.function_names;
+        let no_functions = BTreeSet::new();
+        let (command, resolution, typed_arguments) = loop {
+            let Some((word, rest)) = words.split_first_mut() else {
+                return Ok(Executed::Result(CommandResult::status(ExitCode::SUCCESS)));
+            };
+            let command = word.to_string();
+            if ControlWord::lookup(&command).is_some() {
+                break (command, None, rest);
+            }
+            let resolution = builtins::resolve(&command, functions, self.invoker);
+            if let Resolution::Builtin(Builtin::Command) = resolution {
+                words = match rest.first() {
+                    None => break (command, Some(resolution), rest),
+                    Some(crate::Arg::Text(end)) if end == "--" => &mut rest[1..],
+                    Some(crate::Arg::Text(flag)) if flag.starts_with('-') && flag != "-" => {
+                        break (command, Some(resolution), rest);
+                    }
+                    _ => rest,
+                };
+                functions = &no_functions;
+                continue;
+            }
+            break (command, Some(resolution), rest);
         };
+        let command = command.as_str();
+        let kind = resolution
+            .as_ref()
+            .map_or(CommandKind::Control, CommandKind::of);
+        let literal_help = literal_help && typed_arguments.len() == 1;
         let mut arguments: Vec<_> = match resolution {
             Some(Resolution::Builtin(_)) => typed_arguments
                 .iter_mut()
@@ -3178,7 +3268,8 @@ impl<'a> Evaluator<'a> {
             ParsedStream::Cat(_) => OutputMode::Named,
             ParsedStream::Base64(_) => OutputMode::Base64,
             ParsedStream::Awk(_) => OutputMode::Awk,
-            ParsedStream::Lines(_)
+            ParsedStream::Tr(_)
+            | ParsedStream::Lines(_)
             | ParsedStream::Headed(..)
             | ParsedStream::Text(_)
             | ParsedStream::TextIn(..)
@@ -3205,7 +3296,8 @@ impl<'a> Evaluator<'a> {
                 })
                 .map(|()| status_of(failed))
             }
-            parsed @ (ParsedStream::Base64(_)
+            parsed @ (ParsedStream::Tr(_)
+            | ParsedStream::Base64(_)
             | ParsedStream::Lines(_)
             | ParsedStream::Headed(..)
             | ParsedStream::Text(_)
@@ -3221,19 +3313,20 @@ impl<'a> Evaluator<'a> {
         self.finish_stream(outcome, output)
     }
 
-    fn cat_numbered(
+    fn numbered(
         &mut self,
+        command: &str,
+        mut numbers: builtins::text::nl::LineNumbers,
         names: &[&str],
         input: StageInput,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
         let mut output = StageOut::new(self, stdout_sink, OutputMode::Lines);
-        let mut numbers = builtins::misc::LineNumbers::default();
         let names = if names.is_empty() { &["-"] } else { names };
         let outcome = self
-            .each_file("cat", names, input, |evaluator, file, input| {
+            .each_file(command, names, input, |evaluator, file, input| {
                 let parsed = ParsedStream::Number(&mut numbers);
-                evaluator.run_one_of("cat", file, parsed, input, &mut output)?;
+                evaluator.run_one_of(command, file, parsed, input, &mut output)?;
                 Ok(std::ops::ControlFlow::Continue(()))
             })
             .map(status_of);
@@ -3355,6 +3448,7 @@ impl<'a> Evaluator<'a> {
             invoker: self.invoker,
             budget: &mut self.budget,
             jobs: &mut self.jobs,
+            failures: &mut self.failures,
         };
         let outcome = run(&mut context, arguments, None);
         self.completed(outcome)
@@ -3397,16 +3491,10 @@ impl<'a> Evaluator<'a> {
                 },
                 stdout_sink,
             ),
-            Resolution::ProviderCommand => {
-                let call = crate::RunCall {
-                    word: command.to_owned(),
-                    argv: typed_arguments.to_vec(),
-                };
-                let outcome = self.run_provider(call, input, stdout_sink);
-                self.completed(outcome)
-            }
-            Resolution::NotFound => {
-                if let Some(path) = command.strip_prefix("./") {
+            Resolution::ProviderCommand | Resolution::NotFound => {
+                if let Resolution::NotFound = resolution
+                    && let Some(path) = command.strip_prefix("./")
+                {
                     return self.failed(CommandFailure::Status {
                         message: format!(
                             "dekopon-shell: {command}: a file isn't run by its path; run it as `bash {path}`"
@@ -3414,32 +3502,25 @@ impl<'a> Evaluator<'a> {
                         status: ExitCode::DENIED,
                     });
                 }
-                let call = crate::RunCall {
-                    word: command.to_owned(),
-                    argv: typed_arguments.to_vec(),
-                };
-                match self.run_provider(call, input, stdout_sink) {
-                    Err(CommandFailure::Fatal(FatalError::Limit(
-                        error @ LimitExceeded::ShellThreads { .. },
-                    ))) => {
-                        tracing::debug!(?error, "shell.command.unresolved.thread_limit");
-                        self.write_line(&crate::command_not_found(command));
-                        Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)))
-                    }
-                    outcome => self.completed(outcome),
-                }
+                let outcome = self.run_provider(command, typed_arguments, input, stdout_sink);
+                self.completed(outcome)
             }
         }
     }
 
     fn run_provider(
         &mut self,
-        call: crate::RunCall,
+        word: &str,
+        arguments: &[crate::Arg],
         input: StageInput,
         sink: &Sink,
     ) -> Result<CommandResult, CommandFailure> {
         self.budget.check_deadline()?;
-        let mut capability = call.word.clone();
+        let call = crate::RunCall {
+            word: word.to_owned(),
+            argv: arguments.to_vec(),
+        };
+        let mut capability = word.to_owned();
         let needs_feeder = match &input {
             StageInput::Inherited => self.provider_reads_script_stdin(),
             StageInput::Piped(_) => true,
@@ -3554,32 +3635,41 @@ impl<'a> Evaluator<'a> {
         if let (Some(slot), Some(reader)) = (self.stdin.last_mut(), fed.settle(&capability)?) {
             *slot = reader;
         }
-        let mut copied = copied?;
+        self.finish_provider(word, &capability, result, copied?)
+    }
+
+    fn finish_provider(
+        &mut self,
+        word: &str,
+        capability: &str,
+        result: CapabilityCallResult,
+        mut copied: CommandResult,
+    ) -> Result<CommandResult, CommandFailure> {
         let status = ExitCode::from(&result);
         match result {
             CapabilityCallResult::Succeeded => {}
             CapabilityCallResult::SucceededWithStderr(stderr)
             | CapabilityCallResult::Exited { stderr, .. } => {
+                if status != ExitCode::SUCCESS
+                    && status != ExitCode::NOT_FOUND
+                    && status.get() != file_operand::READER_GONE
+                    && !stderr.is_empty()
+                {
+                    self.failures.record(word, status);
+                }
                 for line in stderr.lines() {
                     self.write_line(line);
                 }
             }
-            CapabilityCallResult::Denied { reason }
-            | CapabilityCallResult::Unanswered { reason } => {
+            CapabilityCallResult::Unanswered { .. }
+            | CapabilityCallResult::Denied { .. }
+            | CapabilityCallResult::Failed { .. }
+            | CapabilityCallResult::NotFound => {
+                if status != ExitCode::NOT_FOUND {
+                    self.failures.record(word, status);
+                }
                 return Err(CommandFailure::Status {
-                    message: denied(&capability, &reason),
-                    status,
-                });
-            }
-            CapabilityCallResult::Failed { error, detail } => {
-                return Err(CommandFailure::Status {
-                    message: call_failed(&capability, &error, detail.as_ref()),
-                    status,
-                });
-            }
-            CapabilityCallResult::NotFound => {
-                return Err(CommandFailure::Status {
-                    message: call_not_found(&capability),
+                    message: ended_call(capability, &result),
                     status,
                 });
             }
@@ -3653,6 +3743,9 @@ impl<'a> Evaluator<'a> {
                         ExitCode::SYNTAX,
                     ))));
                 }
+                if arguments.is_empty() {
+                    self.failures.current = self.failures.previous;
+                }
                 let status = match parse_status(command, arguments, self.last_status) {
                     Ok(status) => status,
                     Err(failure) => return self.failed(failure).map(Some),
@@ -3660,6 +3753,9 @@ impl<'a> Evaluator<'a> {
                 Executed::Flow(Flow::Return(status))
             }
             ControlWord::Exit => {
+                if arguments.is_empty() {
+                    self.failures.current = self.failures.previous;
+                }
                 let status = match parse_status(command, arguments, self.last_status) {
                     Ok(status) => status,
                     Err(failure) => return self.failed(failure).map(Some),
@@ -3805,6 +3901,7 @@ impl<'a> Evaluator<'a> {
             StageInput::Inherited => None,
         };
         let mut status = ExitCode::SUCCESS;
+        let mut failure = None;
         let mut pieces = template.pieces();
         let mut calls_on_line = 0_usize;
         loop {
@@ -3822,6 +3919,7 @@ impl<'a> Evaluator<'a> {
                 None => b"\n".to_vec(),
             };
             let Ok(text) = String::from_utf8(bytes) else {
+                self.failures.current = None;
                 status = self.absorb(CommandFailure::failed(
                     "xargs: standard input is not valid UTF-8 text",
                 ))?;
@@ -3833,6 +3931,7 @@ impl<'a> Evaluator<'a> {
                     Ok(Some(piece)) => piece,
                     Ok(None) => break,
                     Err(failure) => {
+                        self.failures.current = None;
                         let status = self.absorb(failure)?;
                         return Ok(Executed::Result(CommandResult::status(status)));
                     }
@@ -3856,7 +3955,9 @@ impl<'a> Evaluator<'a> {
                     Executed::Result(result) => {
                         if result.status != ExitCode::SUCCESS {
                             status = result.status;
+                            failure = self.failures.current;
                         }
+                        self.failures.current = failure;
                         self.emit_to(result, stdout_sink)?;
                         if self.reader_gone {
                             return Ok(Executed::Result(CommandResult::status(status)));
@@ -5033,7 +5134,7 @@ impl<'a> Evaluator<'a> {
             this.function_names = function_names;
             this.options = options;
             this.last_status = status;
-            this.last_substitution_status = status;
+            this.last_substitution_status = (status, this.failures.current.take());
             Ok::<_, CommandFailure>((flow, captured))
         });
         self.status_origin = origin;
@@ -5057,6 +5158,28 @@ impl<'a> Evaluator<'a> {
             None if self.options.nounset => Err(unbound(name)),
             None => text_index.map_or(Ok("".into()), |index| Err(index.refusal(name))),
         }
+    }
+
+    fn arithmetic_expansion(
+        &mut self,
+        name: &str,
+        text_index: Option<TextIndex<'_>>,
+    ) -> Result<ArithNode, CommandFailure> {
+        self.budget.check_deadline()?;
+        let text = match name.as_bytes() {
+            [digit @ b'0'..=b'9', ..] => {
+                let position = usize::from(digit - b'0');
+                let mut text = into_text(self.parameter_value(&Parameter::Positional(position))?);
+                text.push_str(&name[1..]);
+                Cow::Owned(text)
+            }
+            _ => self.arithmetic_name(name, text_index)?,
+        };
+        Ok(match to_number(name, &text)? {
+            Operand::Number(Number::Integer(value)) => ArithNode::Integer(value),
+            Operand::Number(Number::Float(value)) => ArithNode::Float(value),
+            Operand::Name(name) => ArithNode::Variable(name),
+        })
     }
 
     fn arithmetic_value(
@@ -5098,27 +5221,21 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Number, CommandFailure> {
         self.budget.charge_step()?;
         Ok(match expression.node() {
-            crate::ast::ArithNode::Integer(value) => Number::Integer(*value),
-            crate::ast::ArithNode::Float(value) => Number::Float(*value),
-            crate::ast::ArithNode::Variable(name) => {
-                let text = match name.parse::<usize>() {
-                    Ok(position) => {
-                        into_text(self.parameter_value(&Parameter::Positional(position))?)
-                    }
-                    Err(_) => self.arithmetic_name(name, text_index)?.into_owned(),
-                };
-                self.arithmetic_value(name, &text, text_index)?
+            ArithNode::Integer(value) => Number::Integer(*value),
+            ArithNode::Float(value) => Number::Float(*value),
+            ArithNode::Variable(name) => {
+                self.arithmetic_value(name, &self.arithmetic_name(name, text_index)?, text_index)?
             }
-            crate::ast::ArithNode::Item { name, subscript } => {
+            ArithNode::Item { name, subscript } => {
                 self.arithmetic_item(name, subscript, text_index)?
             }
-            crate::ast::ArithNode::Assign {
+            ArithNode::Assign {
                 place,
                 operator,
                 value,
                 yields,
             } => self.arithmetic_assign(place, *operator, value, *yields)?,
-            crate::ast::ArithNode::Unary(operator, operand) => {
+            ArithNode::Unary(operator, operand) => {
                 let operand = self.arithmetic_node(operand, text_index)?;
                 match operator {
                     ArithUnaryOp::Negate => match operand {
@@ -5128,7 +5245,7 @@ impl<'a> Evaluator<'a> {
                     ArithUnaryOp::Not => Number::Integer(i64::from(!operand.is_truthy())),
                 }
             }
-            crate::ast::ArithNode::Binary(operator, left, right) => {
+            ArithNode::Binary(operator, left, right) => {
                 match operator {
                     ArithBinaryOp::And => {
                         let left = self.arithmetic_node(left, text_index)?;
@@ -5513,9 +5630,8 @@ fn ended_call(name: &str, result: &CapabilityCallResult) -> String {
         CapabilityCallResult::Exited { status, stderr } => {
             format!("{name}: exited {status}: {}", stderr.trim_end())
         }
-        CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason } => {
-            denied(name, reason)
-        }
+        CapabilityCallResult::Denied { reason } => denied(name, reason),
+        CapabilityCallResult::Unanswered { reason } => format!("{name}: {reason}"),
         CapabilityCallResult::Failed { error, detail } => call_failed(name, error, detail.as_ref()),
         CapabilityCallResult::NotFound => call_not_found(name),
     }

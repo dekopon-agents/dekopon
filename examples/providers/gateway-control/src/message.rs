@@ -132,12 +132,18 @@ pub(super) struct MessageInput {
     #[arg(long)]
     #[serde(default)]
     steer: bool,
+    /// Share a file from `asset ls` with the subagent. Repeat for more files. Reading them uses the subagent's context
+    #[arg(long = "asset", value_name = "chat-asset:N")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    assets: Vec<String>,
 }
 
 #[derive(Serialize)]
 struct Body {
     text: String,
     steer: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    assets: Vec<String>,
 }
 
 impl Body {
@@ -170,12 +176,27 @@ impl Capability for Message {
     type Error = ControlError;
 
     fn run(
-        MessageInput { job, text, steer }: MessageInput,
+        MessageInput {
+            job,
+            text,
+            steer,
+            assets,
+        }: MessageInput,
         (http, settings): Self::Needs,
         out: &mut Stdout,
     ) -> Result<(), Self::Error> {
         let path = format!("/v1/arrivals/message/{job}");
-        let request = json_request("POST", &path, settings, Body { text, steer }.encode()?)?;
+        let request = json_request(
+            "POST",
+            &path,
+            settings,
+            Body {
+                text,
+                steer,
+                assets,
+            }
+            .encode()?,
+        )?;
         let reply = match job {
             Address::Subagent(_) => Reply::Pickup,
             Address::Parent => Reply::Question,
@@ -187,7 +208,14 @@ impl Capability for Message {
 
 #[test]
 fn the_message_limit_counts_json_escapes_and_quotes() {
-    let encode = |text| Body { text, steer: false }.encode();
+    let encode = |text| {
+        Body {
+            text,
+            steer: false,
+            assets: vec![],
+        }
+        .encode()
+    };
     assert!(matches!(
         encode(" \n".into()),
         Err(ControlError::EmptyMessage)

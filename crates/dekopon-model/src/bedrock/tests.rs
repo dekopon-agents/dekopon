@@ -107,26 +107,36 @@ async fn text_reaches_the_observer_before_bedrock_finishes() {
             .stalled_after(prefix.len());
     let server = MockServer::start(vec![response]);
     let mut deltas = Vec::new();
-    let turn = client(&server)
-        .generate(
-            GenerateRequest {
-                messages: &[ModelMessage::user("hello")],
-                tools: &[],
-                options: &CompletionOptions::default(),
-            },
-            &mut |event| {
-                if let TurnEvent::TextDelta(delta) = event {
-                    if deltas.is_empty() {
-                        release.send(()).unwrap();
-                    }
-                    deltas.push(delta.as_str().to_owned());
+    let (turn, span) = crate::trace_capture::exported_model_span(client(&server).generate(
+        GenerateRequest {
+            messages: &[ModelMessage::user("hello")],
+            tools: &[],
+            options: &CompletionOptions::default(),
+        },
+        &mut |event| {
+            if let TurnEvent::TextDelta(delta) = event {
+                if deltas.is_empty() {
+                    release.send(()).unwrap();
                 }
-                ControlFlow::Continue(())
-            },
-            &control(),
-        )
-        .await
-        .unwrap();
+                deltas.push(delta.as_str().to_owned());
+            }
+            ControlFlow::Continue(())
+        },
+        &control(),
+    ))
+    .await;
+    let turn = turn.unwrap();
+    crate::trace_capture::assert_answer(
+        &span,
+        "bedrock",
+        "aws.bedrock",
+        ("chat", "demo:1"),
+        &[
+            ("gen_ai.usage.input_tokens", 41),
+            ("gen_ai.usage.output_tokens", 7),
+            ("usage.total_tokens", 48),
+        ],
+    );
     assert_eq!(deltas, ["first", " second"]);
     assert_eq!(turn.content.as_deref(), Some("first second"));
     let usage = turn.usage.unwrap();
@@ -227,19 +237,7 @@ async fn a_broken_bedrock_stream_never_replays_visible_output_or_accepts_a_parti
 
 #[tokio::test]
 async fn cancelling_a_stalled_bedrock_stream_stops_the_read() {
-    let (response, ready, release) = MockResponse::event_stream(text("late")).stalled();
-    let server = MockServer::start(vec![response]);
-    let (cancel, watch) = tokio::sync::watch::channel(false);
-    let control = TurnControl::new(watch, Duration::from_secs(10)).unwrap();
-    let client = client(&server);
-    let mut call = ModelCall::default();
-    let (result, ()) = tokio::join!(call.generate(&client, &control), async {
-        ready.await.unwrap();
-        cancel.send(true).unwrap();
-    });
-    drop(release);
-    assert!(matches!(result, Err(InferenceError::Cancelled)));
-    assert!(call.text.is_empty());
+    crate::mock::assert_stream_cancelled(MockResponse::event_stream(text("late")), client).await;
 }
 
 #[tokio::test]

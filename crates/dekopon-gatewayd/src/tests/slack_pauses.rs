@@ -70,15 +70,13 @@ fn pending(channel: &str) -> Box<Pending> {
 }
 
 fn line() -> ProgressText {
-    fixture_liveness()[&ConversationKind::DirectMessage]
-        .templates
-        .working(ProgressDetail::Plain, &Default::default())
+    ProgressText::for_test("Checking")
 }
 
 async fn post_card(driver: &Arc<dyn ChatDriver>, channel: &str) -> Result<(), TransportError> {
     let slack = driver.slack().expect("a Slack driver");
     slack
-        .post_card(&target(channel), &thread(channel), &line(), false)
+        .post_card(&target(channel), &thread(channel), &line())
         .await
         .map(|_| ())
 }
@@ -118,7 +116,7 @@ async fn one_chats_refused_answer_holds_back_new_messages_everywhere_and_edits_n
         driver
             .progress()
             .expect("Slack edits its progress")
-            .edit(&shown, &line(), false)
+            .edit(&shown, &line())
             .await
             .expect("an edit is another method");
         assert_eq!(channels(&slack_api), ["d0123abc"], "{second:?}: all wait");

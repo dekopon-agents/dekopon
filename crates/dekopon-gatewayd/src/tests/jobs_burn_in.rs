@@ -477,6 +477,20 @@ async fn an_hour_job_timeout_is_the_deadline_a_turns_job_records() {
     .await;
     let records = capture.records();
     let row = event(&records, "job.started");
+    assert_eq!(row.field("job.trace_id"), None);
+    let job = records
+        .iter()
+        .find(|record| {
+            matches!(
+                record,
+                Record::Span {
+                    name: "gateway.job",
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert_eq!(job.field("parent.trace_id"), None);
     assert!(
         (3_595_000..=3_600_000).contains(
             &row.field("job.deadline_ms")

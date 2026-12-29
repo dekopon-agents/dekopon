@@ -9,8 +9,8 @@ use tracing::instrument::WithSubscriber as _;
 use super::*;
 
 const ROLE: &str = "arn:aws:iam::123456789012:role/ReadReports";
-const ACCESS: &str = "example-access-id";
-const SECRET: &str = "example-signing-material";
+pub(crate) const ACCESS: &str = "example-access-id";
+pub(crate) const SECRET: &str = "example-signing-material";
 
 fn deployment(tls: &TestTls, service: &Service, endpoint: &str) -> Deployment {
     let mut deployment = Deployment::new(tls, &[&service.authority]);
@@ -130,10 +130,8 @@ impl Service {
         assert_eq!(headers["x-amzn-trace-id"], "trace");
         assert_eq!(headers["x-amz-target"], "example.List");
         assert!(headers["x-amz-security-token"] == session);
-        let hash = |text: &str| hex(&Sha256::digest(text));
-        let payload = hash(body);
         let (key, names) = if service == "s3" {
-            assert_eq!(headers["x-amz-content-sha256"], payload);
+            assert_eq!(headers["x-amz-content-sha256"], hex(&Sha256::digest(body)));
             (
                 path,
                 "host;user-agent;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-target;x-amzn-trace-id",
@@ -144,30 +142,50 @@ impl Service {
                 "host;user-agent;x-amz-date;x-amz-security-token;x-amz-target;x-amzn-trace-id",
             )
         };
-        let canonical = names
-            .split(';')
-            .map(|name| format!("{name}:{}\n", headers[name]))
-            .collect::<String>();
-        let request = format!("POST\n{key}\na=first&z=last\n{canonical}\n{names}\n{payload}");
-        let time = headers["x-amz-date"];
-        let date = &time[..8];
-        let scope = format!("{date}/{region}/{service}/aws4_request");
-        let string = format!("AWS4-HMAC-SHA256\n{time}\n{scope}\n{}", hash(&request));
-        let mut key = format!("AWS4{SECRET}").into_bytes();
-        for part in scope.split('/').chain([string.as_str()]) {
-            key = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), part.as_bytes())
-                .as_ref()
-                .to_vec();
-        }
-        let signature = hex(&key);
-        assert!(
-            headers["authorization"]
-                == format!(
-                    "AWS4-HMAC-SHA256 Credential={ACCESS}/{scope}, SignedHeaders={names}, Signature={signature}"
-                )
-        );
-        signature
+        verify_post(
+            &headers,
+            body,
+            (key, "a=first&z=last"),
+            names,
+            service,
+            region,
+        )
     }
+}
+
+pub(crate) fn verify_post(
+    headers: &BTreeMap<&str, &str>,
+    body: &str,
+    (path, query): (&str, &str),
+    names: &str,
+    service: &str,
+    region: &str,
+) -> String {
+    let hash = |text: &str| hex(&Sha256::digest(text));
+    let payload = hash(body);
+    let canonical = names
+        .split(';')
+        .map(|name| format!("{name}:{}\n", headers[name]))
+        .collect::<String>();
+    let request = format!("POST\n{path}\n{query}\n{canonical}\n{names}\n{payload}");
+    let time = headers["x-amz-date"];
+    let date = &time[..8];
+    let scope = format!("{date}/{region}/{service}/aws4_request");
+    let string = format!("AWS4-HMAC-SHA256\n{time}\n{scope}\n{}", hash(&request));
+    let mut key = format!("AWS4{SECRET}").into_bytes();
+    for part in scope.split('/').chain([string.as_str()]) {
+        key = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), part.as_bytes())
+            .as_ref()
+            .to_vec();
+    }
+    let signature = hex(&key);
+    assert!(
+        headers["authorization"]
+            == format!(
+                "AWS4-HMAC-SHA256 Credential={ACCESS}/{scope}, SignedHeaders={names}, Signature={signature}"
+            )
+    );
+    signature
 }
 
 #[tokio::test]

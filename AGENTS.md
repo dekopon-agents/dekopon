@@ -377,7 +377,7 @@ The name states the invariant and the primitives are real; one test per behaviou
 
 A dashboard should never have to parse a string, and the store makes a column of every name.
 
-- Yes: `http.response.body.size = 12288`; `url.query.keys = ["q", "page"]` beside `url.query.values = ["rust", "[redacted]"]`; the OpenTelemetry semantic-convention name where one exists; a job as a `job.started` and a `job.finished` record, linked; a rollup as a log record, which keeps its number types.
+- Yes: `http.response.body.size = 12288`; `url.query.keys = ["q", "page"]` beside `url.query.values = ["rust", "[redacted]"]`; the OpenTelemetry semantic-convention name where one exists; linked `job.started` and `job.finished` records (`job.started` names the job’s trace and `gateway.job` names its parent’s trace); a rollup as a log record, which keeps its number types.
 - No: `url.query.q = "rust"` (data as an attribute name); `"12 KiB"`; a JSON array inside a string; a map attribute; one span held open for a job's life (the store rejects a span that started over five hours ago); a provider argument that changes what is recorded about the provider.
 
 ### Wire formats

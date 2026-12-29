@@ -326,7 +326,7 @@ impl Provider for CodexClient {
         self.http
             .generation(
                 (&self.name, &self.model),
-                "chatgpt-subscription",
+                crate::model::Backend::Codex,
                 "codex-responses",
                 request.options,
                 async {
@@ -626,7 +626,7 @@ impl CodexReducer<'_> {
                 return Err(ProtocolFailure::ContinuationMismatch.into());
             }
             if self.reported_model.is_none() {
-                tracing::Span::current().record("model.returned", model.as_str());
+                tracing::Span::current().record("gen_ai.response.model", model.as_str());
                 self.reported_model = Some(model);
                 if observe(StreamEvent::ModelVerified).is_break() {
                     return Err(InferenceError::Cancelled);
@@ -1545,6 +1545,19 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let body: serde_json::Value =
             serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        crate::trace_capture::assert_answer(
+            &span,
+            "chatgpt-subscription",
+            "openai",
+            ("gpt-test", "gpt-test"),
+            &[
+                ("gen_ai.usage.input_tokens", 23),
+                ("gen_ai.usage.cache_read.input_tokens", 5),
+                ("gen_ai.usage.output_tokens", 3),
+                ("gen_ai.usage.reasoning.output_tokens", 1),
+                ("usage.total_tokens", 26),
+            ],
+        );
         crate::trace_capture::assert_tool_options(&span, &body);
     }
 
@@ -1629,24 +1642,28 @@ mod tests {
                 turn.content.is_some()
             );
             assert_eq!(
-                capture.field("usage.input_tokens"),
+                capture.field("gen_ai.usage.input_tokens"),
                 turn.usage
                     .and_then(|u| u.input_tokens)
                     .map(|n| n.to_string())
             );
             assert_eq!(
-                capture.field("usage.cached_input_tokens"),
+                capture.field("gen_ai.usage.cache_read.input_tokens"),
                 turn.usage
                     .and_then(|u| u.cached_input_tokens)
                     .map(|n| n.to_string())
             );
             assert_eq!(
-                capture.field("usage.reasoning_output_tokens"),
+                capture.field("gen_ai.usage.reasoning.output_tokens"),
                 turn.usage
                     .and_then(|u| u.reasoning_output_tokens)
                     .map(|n| n.to_string())
             );
-            assert!(capture.field("usage.cache_write_tokens").is_none());
+            assert!(
+                capture
+                    .field("gen_ai.usage.cache_write.input_tokens")
+                    .is_none()
+            );
             assert_eq!(turn.usage.is_some(), transcript.contains("\"usage\""));
             if turn.usage.is_none() {
                 assert!(!capture.text().contains("usage."));
@@ -1824,7 +1841,7 @@ mod tests {
             &trace,
             &["synthetic-access-initial", "synthetic-access-rotated"],
         );
-        assert!(trace.text().contains("model.returned"));
+        assert!(trace.text().contains("gen_ai.response.model"));
         assert_eq!(server.requests.lock().len(), 2);
     }
 

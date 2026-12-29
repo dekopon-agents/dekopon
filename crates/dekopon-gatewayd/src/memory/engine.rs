@@ -512,8 +512,8 @@ fn summarize_span(task: &SlotTask, since: &Instant) -> tracing::Span {
         memory.summary.queue_wait_ms = since.elapsed().as_millis() as u64,
         gen_ai.request.model = tracing::field::Empty,
         gen_ai.response.model = tracing::field::Empty,
-        usage.input_tokens = tracing::field::Empty,
-        usage.cached_input_tokens = tracing::field::Empty,
+        gen_ai.usage.input_tokens = tracing::field::Empty,
+        gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
     )
 }
 
@@ -883,9 +883,9 @@ fn complete_request(
     let span = tracing::Span::current();
     if let Some(usage) = usage {
         let count = |tokens| i64::try_from(tokens).unwrap_or(i64::MAX);
-        span.record("usage.input_tokens", usage.input_tokens.map(count));
+        span.record("gen_ai.usage.input_tokens", usage.input_tokens.map(count));
         span.record(
-            "usage.cached_input_tokens",
+            "gen_ai.usage.cache_read.input_tokens",
             usage.cached_input_tokens.map(count),
         );
     }
@@ -1018,6 +1018,7 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
                 | Field::Plain { .. } => text_first,
                 Field::Arguments { .. } | Field::Result { .. } => !text_first,
                 Field::Instruction { .. }
+                | Field::Quote(_)
                 | Field::Opaque { .. }
                 | Field::CallId
                 | Field::RejectedTool
@@ -1053,6 +1054,7 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
                 }
                 .prefix(left as u64)?,
                 Field::Instruction { .. }
+                | Field::Quote(_)
                 | Field::Opaque { .. }
                 | Field::CallId
                 | Field::RejectedTool

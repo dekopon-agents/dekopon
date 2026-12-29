@@ -4,9 +4,7 @@
 use std::path::PathBuf;
 
 use dekopon_config::LocalCatalog;
-use dekopon_gatewayd::{
-    GatewaydConfig, LivenessConfig, LivenessMode, SlackExperience, WorkingReaction,
-};
+use dekopon_gatewayd::{GatewaydConfig, LivenessConfig, WorkingReaction};
 
 fn example(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -46,9 +44,7 @@ fn the_example_gateway_configuration_agrees_with_its_broker_and_its_catalog() {
     assert!(matches!(
         transport,
         dekopon_gatewayd::TransportConfig::SlackSocketMode {
-            experience: SlackExperience::Agent,
             liveness: LivenessConfig {
-                mode: Some(LivenessMode::Native),
                 reaction: Some(dekopon_gatewayd::ReactionConfig {
                     working: Some(WorkingReaction::Auto),
                     ..
@@ -99,101 +95,49 @@ fn the_example_gateway_configuration_agrees_with_its_broker_and_its_catalog() {
 }
 
 #[test]
-fn both_slack_manifests_request_canvas_read_and_follow_events_while_only_agent_enables_agent_ui() {
+fn slack_manifest_requests_canvas_read_follow_events_and_agent_ui() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let load = |name: &str| {
-        let path = root.join("examples/slack").join(name);
-        let bytes = std::fs::read(&path)
-            .unwrap_or_else(|error| panic!("{} reads: {error}", path.display()));
-        serde_yaml::from_slice::<serde_yaml::Value>(&bytes)
-            .unwrap_or_else(|error| panic!("{} decodes: {error}", path.display()))
-    };
-    let classic = load("manifest-legacy.yaml");
-    let agent = load("manifest.yaml");
-
-    assert!(classic["features"].get("agent_view").is_none());
+    let path = root.join("examples/slack/manifest.yaml");
+    let bytes =
+        std::fs::read(&path).unwrap_or_else(|error| panic!("{} reads: {error}", path.display()));
+    let agent = serde_yaml::from_slice::<serde_yaml::Value>(&bytes)
+        .unwrap_or_else(|error| panic!("{} decodes: {error}", path.display()));
     assert!(agent["features"].get("agent_view").is_some());
-    let scopes = |manifest: &serde_yaml::Value| {
-        manifest["oauth_config"]["scopes"]["bot"]
-            .as_sequence()
-            .expect("bot scopes are a sequence")
-            .iter()
-            .filter_map(serde_yaml::Value::as_str)
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-    let classic_scopes = scopes(&classic);
-    let agent_scopes = scopes(&agent);
-    assert!(
-        classic_scopes
-            .iter()
-            .any(|scope| scope == "reactions:write")
-    );
-    assert!(
-        !classic_scopes
-            .iter()
-            .any(|scope| scope == "assistant:write")
-    );
-    assert!(agent_scopes.iter().any(|scope| scope == "assistant:write"));
-    assert!(agent_scopes.iter().any(|scope| scope == "channels:history"));
-    assert!(agent_scopes.iter().any(|scope| scope == "groups:history"));
-    assert!(agent_scopes.iter().any(|scope| scope == "reactions:write"));
-    assert!(agent_scopes.iter().any(|scope| scope == "mpim:history"));
-    assert!(
-        classic_scopes
-            .iter()
-            .any(|scope| matches!(scope.as_str(), "channels:history" | "groups:history"))
-    );
-    for manifest in [&classic, &agent] {
-        assert_eq!(manifest["settings"]["interactivity"]["is_enabled"], true);
-        let scopes = scopes(manifest);
-        assert!(
-            scopes.iter().any(|scope| scope == "canvases:read"),
-            "provider-slack canvas read requires canvases:read"
-        );
-        for required in [
-            "channels:history",
-            "groups:history",
-            "reactions:read",
-            "users:read",
-        ] {
-            assert!(
-                scopes.iter().any(|scope| scope == required),
-                "follow requires {required}"
-            );
-        }
-        let events = manifest["settings"]["event_subscriptions"]["bot_events"]
-            .as_sequence()
-            .expect("bot events are a sequence");
-        for required in ["message.channels", "message.groups", "reaction_added"] {
-            assert!(
-                events.iter().any(|event| event.as_str() == Some(required)),
-                "follow requires {required}"
-            );
-        }
-    }
-    let agent_events = agent["settings"]["event_subscriptions"]["bot_events"]
+    assert_eq!(agent["settings"]["interactivity"]["is_enabled"], true);
+    let scopes = agent["oauth_config"]["scopes"]["bot"]
         .as_sequence()
-        .expect("Agent events are a sequence");
-    assert!(
-        agent_events
-            .iter()
-            .any(|event| event.as_str() == Some("message.mpim"))
-    );
-    assert!(
-        agent_events
-            .iter()
-            .any(|event| event.as_str() == Some("agent_session_stopped"))
-    );
-    assert!(
-        agent_events
-            .iter()
-            .any(|event| event.as_str() == Some("app_home_opened"))
-    );
-    assert_eq!(
-        classic["display_information"]["background_color"],
-        "#ff6a3d"
-    );
+        .expect("bot scopes are a sequence");
+    for required in [
+        "assistant:write",
+        "channels:history",
+        "groups:history",
+        "reactions:write",
+        "mpim:history",
+        "canvases:read",
+        "reactions:read",
+        "users:read",
+    ] {
+        assert!(
+            scopes.iter().any(|scope| scope.as_str() == Some(required)),
+            "missing {required}"
+        );
+    }
+    let events = agent["settings"]["event_subscriptions"]["bot_events"]
+        .as_sequence()
+        .expect("bot events are a sequence");
+    for required in [
+        "message.channels",
+        "message.groups",
+        "reaction_added",
+        "message.mpim",
+        "agent_session_stopped",
+        "app_home_opened",
+    ] {
+        assert!(
+            events.iter().any(|event| event.as_str() == Some(required)),
+            "missing {required}"
+        );
+    }
     assert_eq!(agent["display_information"]["background_color"], "#ff6a3d");
 }
 
@@ -551,7 +495,7 @@ fn gateway_diff(
 }
 
 #[test]
-fn gateway_diff_reports_model_swaps_and_slack_experience_restarts_in_directories() {
+fn gateway_diff_reports_model_swaps_and_slack_token_env_restarts_in_directories() {
     use serde_json::{Value, json};
     use std::{fs, os::unix::fs::PermissionsExt as _};
 
@@ -565,34 +509,33 @@ fn gateway_diff_reports_model_swaps_and_slack_experience_restarts_in_directories
             .expect("secure config directory");
         write_gateway_fixture(&root.join("dekopon.yaml"), &read("dekopon.yaml"));
     }
-    let agent = read("gatewayd.yaml")
-        .replace("catalogPath: dekopon.yaml", "catalogPath: ../dekopon.yaml")
-        .replace("mode: native", "mode: off");
-    let classic = agent.replace("experience: agent", "experience: classic");
+    let agent =
+        read("gatewayd.yaml").replace("catalogPath: dekopon.yaml", "catalogPath: ../dekopon.yaml");
     let previous = previous.join("gateway.d");
     let proposed = proposed.join("gateway.d");
-    write_gateway_fixture(&previous.join("gateway.yaml"), &classic);
+    write_gateway_fixture(&previous.join("gateway.yaml"), &agent);
 
     for (contents, status, expected) in [
         (
-            classic.clone(),
+            agent.clone(),
             0,
             json!({"restart_required": [], "swap": []}),
         ),
         (
-            classic.replace("model: qwen3", "model: qwen3-updated"),
+            agent.replace("model: qwen3", "model: qwen3-updated"),
             0,
             json!({"restart_required": [], "swap": ["models"]}),
         ),
         (
-            classic
-                .replace("seen: off", "seen: on")
-                .replace("sessions:\n", "sessions:\n  indicators: { mode: off }\n"),
+            agent.replace("seen: off", "seen: on").replace(
+                "sessions:\n",
+                "sessions:\n  indicators: { progress: off }\n",
+            ),
             0,
             json!({"restart_required": [], "swap": ["indicators"]}),
         ),
         (
-            agent,
+            agent.replace("DEKOPON_GATEWAYD_SLACK_APP_TOKEN", "ANOTHER_APP_TOKEN"),
             3,
             json!({"restart_required": ["transports"], "swap": []}),
         ),

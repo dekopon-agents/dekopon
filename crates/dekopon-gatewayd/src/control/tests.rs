@@ -901,13 +901,29 @@ impl Subagents {
             .clone()
     }
 
-    async fn post(&self, scope: Scope, model: &str, body: &[u8], signed: &[u8]) -> (u16, String) {
-        let response = self
-            .client
+    fn spawn_request(
+        &self,
+        scope: Scope,
+        model: &str,
+        body: &[u8],
+        signed: &[u8],
+    ) -> reqwest::RequestBuilder {
+        self.client
             .post(format!("{}{SUBAGENTS_PATH}/{model}", self.origin))
             .bearer_auth(self.token(SPAWN_OPERATION, scope, signed))
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(body.to_vec())
+    }
+
+    pub(crate) async fn post(
+        &self,
+        scope: Scope,
+        model: &str,
+        body: &[u8],
+        signed: &[u8],
+    ) -> (u16, String) {
+        let response = self
+            .spawn_request(scope, model, body, signed)
             .send()
             .await
             .unwrap();
@@ -1174,7 +1190,9 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
     });
     let charges = capture.events_where("meter", &[("message", "model call charged")]);
     for efforts in [
-        spans.map(|r| r.field("model.effort")).collect::<Vec<_>>(),
+        spans
+            .map(|r| r.field("gen_ai.request.reasoning.level"))
+            .collect::<Vec<_>>(),
         charges.iter().map(|r| r.field("model.effort")).collect(),
     ] {
         assert_eq!(efforts, expected.map(Some));
@@ -1450,7 +1468,7 @@ async fn a_subagent_request_without_a_free_thread_is_busy_and_a_cancelled_parent
     };
     let (waiting, refused) = tokio::join!(waiting, refused);
 
-    assert_eq!(refused, (429, "busy".to_owned()));
+    assert_eq!(refused, (429, "the gateway has no room for another subagent right now, so this one didn't start. `jobs` shows your background work".to_owned()));
     assert_eq!(waiting, (502, "cancelled".to_owned()));
 }
 
@@ -2599,6 +2617,53 @@ async fn assert_pickup_after_token_refusal() {
     assert!(fixture.live.histories.retained.load(Ordering::Relaxed) > 0);
 }
 
+#[tokio::test]
+async fn a_failed_access_check_never_reports_a_missing_subagent() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
+    let listener = Subagents::serve(&fixture).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let tree = fixture.tree(Duration::from_secs(60));
+    let (cancel, signal) = dekopon_process::CancelSignal::pair();
+    let parent = fixture.register(
+        &local_claim("writer"),
+        &tree.clone().with_cancel(vec![signal]),
+    );
+    let (_, failure) = listener
+        .spawn(parent.scope.clone(), "local-qwen", "[fail]")
+        .await;
+    let id = helper_failure(&failure).0;
+    fixture.broker.requests.lock().clear();
+    let mut send = std::pin::pin!(listener.traced_message(&parent.scope, id, "Finish."));
+    let reply = std::future::poll_fn(|cx| {
+        if fixture.broker.requests.lock().iter().any(|r| {
+            matches!(
+                r.request,
+                dekopon_broker_protocol::BrokerRequest::WouldPass { .. }
+            )
+        }) {
+            cancel.cancel();
+        }
+        send.as_mut().poll(cx)
+    })
+    .await;
+    assert_eq!(
+        reply,
+        (408, "the turn ended before the message was sent".into())
+    );
+    assert_eq!(fixture.script.calls(), 1);
+    std::fs::remove_file(&fixture.broker.socket).unwrap();
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    assert_eq!(
+        listener
+            .traced_message(&parent.scope, "s7", "Finish.")
+            .await,
+        (
+            502,
+            "could not check access to subagent s7, so the message was not sent. Try again".into()
+        )
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
     let mut fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
@@ -2864,6 +2929,70 @@ async fn signed_log_reads_require_the_current_grant_and_direct_parent() {
     }
 }
 
+#[test]
+fn a_helpers_trace_keeps_its_original_task_head_on_pickup() {
+    use crate::tests::{Messages, attribute, traced};
+
+    let caller = dekopon_broker_protocol::TraceParent::new([1; 16], [2; 8], 1).unwrap();
+    let task = format!("  [fail] {}tail", "界".repeat(80));
+    let messages = Messages::of(traced(async {
+        let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
+        fixture.broker.messaging.store(true, Ordering::Release);
+        let listener = Subagents::serve(&fixture).await;
+        let tree = fixture.tree(Duration::from_secs(60));
+        let parent = fixture.register(&local_claim("writer"), &tree);
+        let body = serde_json::to_vec(&json!({"task": task, "input": ""})).unwrap();
+        let response = listener
+            .spawn_request(parent.scope.clone(), "local-qwen", &body, &body)
+            .header("traceparent", caller.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 502);
+        let line = response.text().await.unwrap();
+        fixture.drain().await;
+        let id = helper_failure(&line).0;
+        assert_eq!(
+            listener
+                .traced_message(&parent.scope, id, "finish the review")
+                .await,
+            (200, "child answer".into())
+        );
+        fixture.drain().await;
+    }));
+    let runs = messages.named("gateway.subagent");
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs[0].span_context.trace_id().to_bytes(),
+        caller.trace_id()
+    );
+    assert_eq!(runs[0].parent_span_id.to_bytes(), caller.parent_id());
+    let head = crate::gateway::stop::task_head(&task);
+    for span in &runs {
+        assert_eq!(
+            attribute(span, "gen_ai.agent.name").as_deref(),
+            Some("writer")
+        );
+        assert_eq!(
+            attribute(span, "gen_ai.operation.name").as_deref(),
+            Some("invoke_agent")
+        );
+        assert_eq!(
+            attribute(span, "subagent.task").as_deref(),
+            Some(head.as_ref())
+        );
+    }
+    let sends = messages.sends();
+    let [send] = sends.as_slice() else {
+        panic!("one pickup")
+    };
+    assert_eq!(runs[1].parent_span_id, send.span_context.span_id());
+    assert_eq!(
+        runs[1].span_context.trace_id(),
+        send.span_context.trace_id()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_cancels_a_pickup_but_a_later_turn_continues_it() {
     stopped_pickup(AfterStop::Resume).await;
@@ -2918,7 +3047,10 @@ async fn stopped_pickup(after: AfterStop) {
     };
     let (result, ()) = tokio::join!(send(&first), stop);
     assert_eq!(result, (502, "cancelled".into()));
-    assert_eq!(send(&second).await.0, 404);
+    assert_eq!(
+        send(&second).await,
+        (408, "the turn ended before the message was sent".into())
+    );
     assert_eq!(fixture.script.calls(), 3);
     let notes = Arc::clone(&fixture.call(&parent).origin.notes);
     drop(parent);

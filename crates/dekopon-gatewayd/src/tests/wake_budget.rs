@@ -981,3 +981,235 @@ async fn a_route_timeout_covers_the_job_that_joined_the_request() {
         assert_eq!(room.chat.posted(), [timeout.as_str(), "checked"]);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passive_quotes_wait_for_a_members_first_budget_admission() {
+    let (mut room, models) = room_with([Ok(answer("nine")), Ok(answer("no memory"))]);
+    let refill = empty_budget(&mut room);
+    let mut watch = subscriptions::request(
+        subscriptions::subscription_target("acme/widget", 17),
+        "watch".into(),
+    );
+    watch.comments = true;
+    let now = SystemTime::now();
+    room.store.subscribe(anchor(), watch, now, DAY).unwrap();
+    room.store.quote(&subscriptions::visitor(7), now).unwrap();
+    let pending = || {
+        serde_json::json!(wakes::stored_wakes(&room.store))
+            .to_string()
+            .contains("ferry-7")
+    };
+    let one_shot = || route(model_config());
+    run_on(
+        &room,
+        vec![(wakes::slack_message("time?"), None)],
+        one_shot(),
+    )
+    .await;
+    assert_eq!(models.requests(), 0);
+    assert!(pending());
+    refill();
+    run_on(
+        &room,
+        vec![(wakes::slack_message("time now?"), None)],
+        one_shot(),
+    )
+    .await;
+    assert_eq!(models.requests(), 1);
+    let input = models.prompt(0);
+    assert_eq!(
+        input
+            .iter()
+            .filter(|(_, s)| s.contains("not registered here]\n\"ferry-7\""))
+            .count(),
+        1,
+        "{input:?}"
+    );
+    assert!(!pending());
+    run_on(
+        &room,
+        vec![(wakes::slack_message("repeat?"), None)],
+        one_shot(),
+    )
+    .await;
+    assert!(
+        !models
+            .prompt(1)
+            .iter()
+            .any(|(_, s)| s.contains("ferry-7") || s.contains("Use and attribute facts."))
+    );
+}
+
+fn watch_visitors(room: &Room, number: u64) {
+    let mut watch = subscriptions::request(
+        subscriptions::subscription_target("acme/widget", number),
+        "watch".into(),
+    );
+    watch.comments = true;
+    room.store
+        .subscribe(anchor(), watch, SystemTime::now(), DAY)
+        .unwrap();
+}
+
+fn quote_budget(room: &mut Room, limit: u64, admitted: impl Fn(Tokens) + Send + Sync + 'static) {
+    use dekopon_model_token_governor::{Ledger, RowId};
+    let budget = Budget::new(
+        "reviewer".parse().unwrap(),
+        None,
+        &[MeterSpec::Rolling {
+            limit: Tokens(limit),
+            period: DAY,
+        }],
+        UnixMillis::now(),
+    );
+    let metering = Metering::new(vec![budget], Metering::system_clock()).with_ledger(Ledger {
+        admitted: Box::new(move |call| {
+            admitted(call.estimate);
+            Ok(RowId(1))
+        }),
+        settled: Box::new(|_, _, _| {}),
+    });
+    Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passive_quotes_evicted_during_admission_leave_the_question_and_live_quotes_intact() {
+    let (mut room, models) = room_with([Ok(script_call("echo ferry")), Ok(answer("nine"))]);
+    watch_visitors(&room, 17);
+    let store = Arc::clone(&room.store);
+    let receive = move |id| {
+        store
+            .quote(&subscriptions::visitor(id), SystemTime::now())
+            .unwrap()
+    };
+    receive(1);
+    receive(2);
+    quote_budget(&mut room, 200_000, move |_| {
+        for id in 3..=33 {
+            receive(id);
+        }
+    });
+    run_on(
+        &room,
+        vec![(wakes::slack_message("time?"), None)],
+        route(model_config()),
+    )
+    .await;
+    assert_eq!(models.requests(), 2);
+    for i in 0..2 {
+        let prompt = models
+            .prompt(i)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect::<String>();
+        assert!(
+            prompt.contains("time?") && prompt.contains("ferry-2"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("ferry-1") && !prompt.contains("ferry-3"));
+        assert_eq!(prompt.matches("Use and attribute facts.").count(), 1);
+    }
+    let pending = wakes::stored_wakes(&room.store);
+    assert_eq!(pending[0]["kind"]["quotes"][0]["body"], "ferry-3");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passive_quotes_across_full_watches_fit_one_question_and_leave_unshown_bodies_pending() {
+    let (mut room, models) = room_with([Ok(answer("nine"))]);
+    quote_budget(&mut room, 200_000, |_| {});
+    for number in [17, 18] {
+        watch_visitors(&room, number);
+        for id in 1..=32 {
+            let mut quote = subscriptions::visitor(number * 100 + id);
+            quote.target.number = number.try_into().unwrap();
+            quote.body = format!("report-{}", "x".repeat(16_000));
+            room.store.quote(&quote, SystemTime::now()).unwrap();
+        }
+    }
+    run_on(
+        &room,
+        vec![(wakes::slack_message("time?"), None)],
+        route(model_config()),
+    )
+    .await;
+    assert_eq!(models.requests(), 1);
+    let input = models
+        .prompt(0)
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect::<String>();
+    let shown = input.matches("report-").count();
+    assert!(shown > 0 && shown < 64);
+    assert!(input.contains("time?"));
+    let pending: usize = wakes::stored_wakes(&room.store)
+        .iter()
+        .map(|row| row["kind"]["quotes"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(shown + pending, 64);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passive_quotes_that_cannot_fit_a_full_meter_wait_without_blocking_the_question() {
+    let (mut room, models) = room_with([
+        Ok(answer("first")),
+        Ok(answer("second")),
+        Ok(answer("third")),
+    ]);
+    let estimate = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&estimate);
+    quote_budget(&mut room, 200_000, move |tokens| {
+        observed.store(tokens.0 as usize, Ordering::Relaxed)
+    });
+    let ask = || vec![(wakes::slack_message("time?"), None)];
+    run_on(&room, ask(), route(model_config())).await;
+    let base = estimate.load(Ordering::Relaxed);
+    assert!(base > 0);
+    watch_visitors(&room, 17);
+    room.store
+        .quote(&subscriptions::visitor(7), SystemTime::now())
+        .unwrap();
+    quote_budget(&mut room, base as u64 + 10, |_| {});
+    run_on(&room, ask(), route(model_config())).await;
+    assert_eq!(models.requests(), 2);
+    assert!(
+        !models
+            .prompt(1)
+            .iter()
+            .any(|(_, line)| line.contains("ferry-7") || line.contains("Use and attribute facts."))
+    );
+    quote_budget(&mut room, 200_000, |_| {});
+    run_on(&room, ask(), route(model_config())).await;
+    assert!(
+        models
+            .prompt(2)
+            .iter()
+            .any(|(_, line)| line.contains("ferry-7"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passive_quotes_with_an_unanswered_delivery_check_report_failure_and_wait() {
+    let directory = temporary();
+    let full = ResponseEnvelope::error(dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED, "busy");
+    let broker = broker_back(
+        directory.path(),
+        vec![("gateway-actions.deliver-wake", full)],
+    );
+    let models = ModelScript::new([answer("nine")]);
+    let room = room(broker, directory, &models);
+    watch_visitors(&room, 17);
+    room.store
+        .quote(&subscriptions::visitor(7), SystemTime::now())
+        .unwrap();
+    let ask = || vec![(wakes::slack_message("time?"), None)];
+    run_on(&room, ask(), route(model_config())).await;
+    assert_eq!(models.requests(), 0);
+    assert_eq!(room.chat.posted(), [crate::session::FAILURE_REPLY]);
+    run_on(&room, ask(), route(model_config())).await;
+    assert!(
+        models
+            .prompt(0)
+            .iter()
+            .any(|(_, line)| line.contains("ferry-7"))
+    );
+}

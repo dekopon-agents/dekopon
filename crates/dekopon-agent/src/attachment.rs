@@ -879,6 +879,22 @@ pub trait ThreadAssetImport: Send + Sync {
     ) -> dekopon_shell::CapabilityCallResult;
 }
 
+#[derive(Debug, Error)]
+pub enum RunRefusal {
+    #[error("chat-asset:{id}: {reason}")]
+    File { id: u64, reason: ChatAssetRefusal },
+    #[error(transparent)]
+    Call(#[from] ChatAssetRefusal),
+}
+
+impl RunRefusal {
+    pub fn cause(&self) -> ChatAssetRefusal {
+        match *self {
+            Self::File { reason, .. } | Self::Call(reason) => reason,
+        }
+    }
+}
+
 pub struct PreparedRun {
     pub argv: Vec<dekopon_broker_protocol::Arg>,
     pub assets: InvokeAssets,
@@ -901,6 +917,7 @@ impl ChatAssetInputs {
     ) -> Result<PreparedRun, ChatAssetRefusal> {
         self.prepare_run_offering(argv, sends_remaining, Reuse::Never)
             .await
+            .map_err(|error| error.cause())
     }
 
     pub async fn prepare_run_offering(
@@ -908,7 +925,7 @@ impl ChatAssetInputs {
         argv: &[dekopon_shell::Arg],
         sends_remaining: u8,
         reuse: Reuse,
-    ) -> Result<PreparedRun, ChatAssetRefusal> {
+    ) -> Result<PreparedRun, RunRefusal> {
         let (argv, ids) = run_arguments(argv)?;
         let mut assets = InvokeAssets {
             sends_remaining,
@@ -922,7 +939,11 @@ impl ChatAssetInputs {
         };
         let mut derivation_guard = None;
         for id in ids {
-            let ResolvedInput { mut row, blob } = self.source.resolve_input(id).await?;
+            let ResolvedInput { mut row, blob } = self
+                .source
+                .resolve_input(id)
+                .await
+                .map_err(|reason| RunRefusal::File { id, reason })?;
             let decoded = GeneratedImage::new(blob.clone(), row.content_type.clone(), row.encoding)
                 .decoded_len()
                 .map_err(ChatAssetRefusal::Storage)?;

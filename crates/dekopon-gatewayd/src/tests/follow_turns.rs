@@ -555,3 +555,121 @@ async fn a_follow_delta_then_model_failure_never_reaches_the_chat_surface() {
         "no partial, status, progress, or failure post is sent"
     );
 }
+
+const NESTED_FOLLOW: &str = "follow: only the main script of the agent that was asked can follow or leave this chat. Nothing changed.";
+const NESTED_SCRIPT: &str = "follow stay >/dev/null; echo $?; follow leave >/dev/null; echo $?; chat-progress reading >/dev/null; echo $?; chat slack import";
+
+fn nested_responses() -> Vec<ResponseEnvelope> {
+    use crate::follow::{LEAVE, STAY};
+    let actions = [
+        STAY,
+        LEAVE,
+        "gateway-actions.progress",
+        "chat.slack.asset.import",
+    ];
+    vec![
+        ResponseEnvelope::capabilities(
+            actions.into_iter().map(capability).collect(),
+            vec!["follow".into(), "chat-progress".into(), "chat".into()],
+            BTreeMap::new(),
+        ),
+        invoked(STAY, json!({})),
+        invoked(LEAVE, json!({})),
+        invoked("gateway-actions.progress", json!({"text":"reading"})),
+        invoked("chat.slack.asset.import", json!({})),
+    ]
+}
+
+fn check_nested_output(output: &str, import: &str, notice: &str) {
+    let expected = format!(
+        "{NESTED_FOLLOW}\n126\n{NESTED_FOLLOW}\n126\nnot shown: a note from a subagent or a background job doesn't reach the chat\n0\nchat.slack.asset.import: failed: {import}\n{notice}[exit code: 1]"
+    );
+    assert!(output.ends_with(&expected), "{output}");
+    assert_eq!(
+        output.matches("[failed, script continued:").count(),
+        usize::from(!notice.is_empty()),
+        "{output}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_cannot_follow_or_show_notes_and_can_ask_its_parent_for_files() {
+    use crate::children::tests::{Fixture, claim, direct, task};
+    let directory = temporary();
+    let (broker, _requests) = stub_broker(directory.path(), nested_responses()).await;
+    let model = ModelScript::new([script_call(NESTED_SCRIPT), answer("done")]);
+    let fixture = Fixture::new(false, vec![], 1).await;
+    let child = crate::children::Children::new(
+        Arc::clone(&fixture.live),
+        &runner(broker, Arc::clone(&model), 4),
+    );
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(
+        &claim(
+            "writer",
+            dekopon_broker_protocol::ChatTransportKind::Local,
+            direct("second"),
+            None,
+        ),
+        &tree,
+    );
+    child
+        .run(fixture.call(&parent), "local-qwen", task("test"))
+        .await
+        .unwrap();
+    check_nested_output(
+        &tool_message(&model, 1),
+        "a subagent can't import files from the chat; ask the agent that started you to share it",
+        "[failed, script continued: follow exit 126 ×2]\n",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_cannot_follow_or_show_notes_and_needs_slack_for_import() {
+    let directory = temporary();
+    let mut replies = nested_responses();
+    replies.insert(0, replies[0].clone());
+    let (broker, _requests) = super::jobs_e2e::host_stub_broker(directory.path(), replies).await;
+    let model = ModelScript::new([
+        script_call(&format!("{{ {NESTED_SCRIPT}; }} & wait $!")),
+        answer("done"),
+    ]);
+    run_session(
+        super::jobs_e2e::runner_with_jobs(broker, Arc::clone(&model), 1, 2),
+        route(model_config()),
+        message("test"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    check_nested_output(
+        &tool_message(&model, 1),
+        "attachment import requires a Slack conversation",
+        "[failed, script continued: job 1: follow exit 126 ×2]\n",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_script_cannot_follow_or_leave() {
+    let directory = temporary();
+    let (broker, _requests) = stub_broker(directory.path(), nested_responses()).await;
+    let leg = dekopon_agent::BrokerLeg::connect(broker.leg_client().unwrap(), None)
+        .await
+        .unwrap();
+    let threads = serving_threads();
+    tokio::task::spawn_blocking(move || {
+        let tree = dekopon_process::TreeContext::new(
+            Default::default(),
+            dekopon_process::CallBudget::new(4),
+            threads.clone(),
+        );
+        let shell = dekopon_shell::Interpreter::new(*tree.limits(), threads);
+        for script in ["follow stay >/dev/null", "follow leave >/dev/null"] {
+            let outcome = shell.run_child(script, None, &leg, &tree);
+            assert_eq!(outcome.exit_code.get(), 126);
+            assert!(outcome.output.is_empty());
+            assert_eq!(outcome.stderr, format!("{NESTED_FOLLOW}\n"));
+        }
+    })
+    .await
+    .unwrap();
+}

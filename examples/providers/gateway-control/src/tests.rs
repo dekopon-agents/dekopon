@@ -6,6 +6,8 @@ use dekopon_provider_sdk::{
 use serde_json::json;
 
 const SPAWN: &str = "gateway-control.agent.spawn";
+const PATCH: &str = "gateway-control.settings.patch";
+const MESSAGE: &str = "gateway-control.agent.message";
 
 fn propose(args: &[&str], piped: bool) -> CommandRunOutcome {
     command::<Control>(
@@ -113,9 +115,50 @@ fn spawn_help_explains_the_effort_tradeoff_and_lists_the_accepted_levels() {
     }
 }
 
-struct Gateway {
-    status: u16,
-    reason: &'static str,
+#[test]
+fn spawn_and_message_send_only_named_files_in_order() {
+    for mut args in [
+        vec!["agent", "spawn", "--model", "reviewer"],
+        vec!["agent", "message", "s7"],
+    ] {
+        args.extend([
+            "--asset",
+            "chat-asset:2",
+            "--asset",
+            "chat-asset:1",
+            "review",
+        ]);
+        let CommandRunOutcome::Proposed { input, .. } = propose(&args, false) else {
+            panic!("expected a proposal")
+        };
+        assert_eq!(input["assets"], json!(["chat-asset:2", "chat-asset:1"]));
+    }
+}
+
+enum Gateway {
+    Refusal { status: u16, reason: &'static str },
+    Failure(HttpErrorCode),
+}
+
+impl Gateway {
+    fn check(self, capability: &str, input: &str, exit: u8, expected: &str) {
+        let result = provider::with_port(self, || {
+            provider::invoke_native::<Control>(
+                capability,
+                input,
+                NativeStdio {
+                    stdin: None,
+                    stdout: Box::new(io::sink()),
+                },
+            )
+        });
+        assert_eq!(result.status, exit, "{capability} {input}: {expected}");
+        assert_eq!(
+            result.stderr,
+            format!("{expected}\n"),
+            "{capability} {input}"
+        );
+    }
 }
 
 impl Port for Gateway {
@@ -124,6 +167,15 @@ impl Port for Gateway {
     }
 
     fn send(&mut self, request: Request) -> Result<Response, HttpError> {
+        let (status, reason) = match *self {
+            Self::Failure(code) => {
+                return Err(HttpError {
+                    code,
+                    message: "request failed".into(),
+                });
+            }
+            Self::Refusal { status, reason } => (status, reason),
+        };
         if request.uri.ends_with("/v1/settings") {
             assert_eq!(request.method, "PATCH");
             assert_eq!(request.body, b"{}");
@@ -141,16 +193,7 @@ impl Port for Gateway {
                 request.headers,
                 [Header::text("content-type", "application/json").unwrap()]
             );
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
-                json!({"text":"wrap it up","steer":false})
-            );
-            if self.status == 0 {
-                return Err(HttpError {
-                    code: HttpErrorCode::Timeout,
-                    message: "lost response".to_owned(),
-                });
-            }
+            assert_eq!(request.body, br#"{"text":"wrap it up","steer":false}"#);
         } else {
             assert_eq!(request.method, "POST");
             assert_eq!(
@@ -162,14 +205,14 @@ impl Port for Gateway {
                 [Header::text("content-type", "application/json").unwrap()]
             );
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
-                json!({"task":"review", "input":"line one\n\"two\" €\n"})
+                request.body,
+                r#"{"task":"review","input":"line one\n\"two\" €\n"}"#.as_bytes()
             );
         }
         Ok(Response {
-            status: self.status,
+            status,
             headers: Vec::new(),
-            body: self.reason.as_bytes().to_vec(),
+            body: reason.as_bytes().to_vec(),
         })
     }
 
@@ -198,21 +241,32 @@ fn native_spawn_reports_gateway_refusals_on_stderr() {
             Some("gateway rejected the broker assertion"),
         ),
         (404, "unknown model", 1, None),
+        (
+            408,
+            "file selection interrupted. Try again next turn",
+            1,
+            None,
+        ),
         (409, "unbudgeted model reviewer", 1, None),
-        (429, "busy", 1, None),
+        (
+            429,
+            "the gateway has no room for another subagent right now, so this one didn't start. `jobs` shows your background work",
+            75,
+            None,
+        ),
         (502, "token budget exhausted", 1, None),
         (502, "cancelled", 1, None),
         (502, "failed\nmore details", 1, Some("failed")),
         (503, "ignored", 1, Some("gateway verifier unavailable")),
-        (504, "deadline after 10 s", 1, None),
+        (504, "deadline after 10 s", 124, None),
         (
             500,
-            "ignored",
+            "",
             1,
             Some("gateway request failed with HTTP status 500"),
         ),
     ] {
-        let result = provider::with_port(Gateway { status, reason }, || {
+        let result = provider::with_port(Gateway::Refusal { status, reason }, || {
             provider::invoke_native::<Control>(
                 SPAWN,
                 r#"{"model":"reviewer","task":"review"}"#,
@@ -229,40 +283,25 @@ fn native_spawn_reports_gateway_refusals_on_stderr() {
 
 #[test]
 fn a_refused_settings_patch_prints_the_gateways_reason() {
-    for (status, reason, exit, expected) in [
+    for (status, reason, exit) in [
+        (400, "unknown variable frist_token; use model", 2),
+        (403, "only footerTemplate here", 1),
+        (409, "this gateway saves no settings, so nothing changed", 1),
+        (413, "the patch is over 4096 bytes", 1),
         (
-            400,
-            "unknown variable frist_token; use model",
-            2,
-            "unknown variable frist_token; use model",
-        ),
-        (
-            403,
-            "only footerTemplate here",
+            502,
+            "the settings could not be saved; look with `dekopon settings show`",
             1,
-            "only footerTemplate here",
         ),
-        (
-            413,
-            "the patch is over 4096 bytes",
-            1,
-            "the patch is over 4096 bytes",
-        ),
-        (404, "", 1, "gateway request failed with HTTP status 404"),
-        (503, "", 1, "gateway request failed with HTTP status 503"),
+        (404, "", 1),
+        (503, "", 1),
     ] {
-        let result = provider::with_port(Gateway { status, reason }, || {
-            provider::invoke_native::<Control>(
-                "gateway-control.settings.patch",
-                r#"{"json":"{}"}"#,
-                NativeStdio {
-                    stdin: None,
-                    stdout: Box::new(io::sink()),
-                },
-            )
-        });
-        assert_eq!(result.status, exit);
-        assert_eq!(result.stderr, format!("{expected}\n"));
+        let expected = if reason.is_empty() {
+            format!("gateway request failed with HTTP status {status}")
+        } else {
+            reason.to_owned()
+        };
+        Gateway::Refusal { status, reason }.check(PATCH, r#"{"json":"{}"}"#, exit, &expected);
     }
 }
 
@@ -447,24 +486,11 @@ fn native_listing_aligns_names_and_marks_only_a_listed_current_model() {
 #[test]
 fn native_models_passes_on_the_gateway_hint_outside_a_turn_or_job() {
     let reason = "list models from a turn or a job";
-    let result = provider::with_port(
-        Gateway {
-            status: 404,
-            reason,
-        },
-        || {
-            provider::invoke_native::<Control>(
-                "gateway-control.agent.models",
-                "{}",
-                NativeStdio {
-                    stdin: None,
-                    stdout: Box::new(io::sink()),
-                },
-            )
-        },
-    );
-    assert_eq!(result.status, 1);
-    assert_eq!(result.stderr, format!("{reason}\n"));
+    Gateway::Refusal {
+        status: 404,
+        reason,
+    }
+    .check("gateway-control.agent.models", "{}", 1, reason);
 }
 
 #[test]
@@ -473,6 +499,8 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         (&["--help"][..], PICKUP),
         (&["agent", "message", "--help"], PICKUP),
         (&["agent", "spawn", "--help"], PICKUP),
+        (&["agent", "spawn", "--help"], "--asset <chat-asset:N>"),
+        (&["agent", "message", "--help"], "--asset <chat-asset:N>"),
         (
             &["agent", "spawn", "--help"],
             "If a finished subagent here already looked into this, message its ID whoever started it. It keeps what it read.",
@@ -563,42 +591,128 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
 fn native_message_preserves_the_refusal_or_reports_uncertain_delivery() {
     let reason =
         "job 3 has s41 \"Check the docs\" and s42 \"Check the tests\"; message one by its ID";
-    for (job, status, expected) in [
-        ("3", 400, reason),
+    for (job, status, exit, expected) in [
+        ("3", 400, 2, reason),
         (
             "s7",
-            0,
-            "could not get the subagent's answer (timeout). Check its work before starting again",
+            408,
+            1,
+            "file selection interrupted. Try again next turn",
+        ),
+        ("s7", 408, 1, "the turn ended before the message was sent"),
+        (
+            "s7",
+            502,
+            1,
+            "could not check access to subagent s7, so the message was not sent. Try again",
+        ),
+        (
+            "s7",
+            500,
+            5,
+            "message delivery was interrupted. Check the subagent's work before sending again",
         ),
         (
             "parent",
             409,
+            1,
             "the script that started you is waiting for you to finish; put this in your final answer",
         ),
-        (
-            "parent",
-            0,
-            "the question may or may not have been sent: timeout; carry on, and put it in your final answer if no answer comes",
-        ),
     ] {
-        let result = provider::with_port(
-            Gateway {
-                status,
-                reason: expected,
-            },
-            || {
-                provider::invoke_native::<Control>(
-                    "gateway-control.agent.message",
-                    &json!({"job":job,"text":"wrap it up"}).to_string(),
-                    NativeStdio {
-                        stdin: None,
-                        stdout: Box::new(io::sink()),
-                    },
-                )
-            },
+        Gateway::Refusal {
+            status,
+            reason: expected,
+        }
+        .check(
+            MESSAGE,
+            &json!({"job":job,"text":"wrap it up"}).to_string(),
+            exit,
+            expected,
         );
-        assert_eq!(result.status, if status == 400 { 2 } else { 1 });
-        assert_eq!(result.stderr, format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn native_http_failures_distinguish_unsent_writes_from_lost_answers() {
+    use HttpErrorCode::*;
+    let writes = [
+        (SPAWN, r#"{"model":"reviewer","task":"review"}"#),
+        (PATCH, r#"{"json":"{\"reset\":[\"progressDetail\"]}"}"#),
+        (MESSAGE, r#"{"job":"s7","text":"finish"}"#),
+        (MESSAGE, r#"{"job":"parent","text":"why?"}"#),
+    ];
+    let check = |code, exit, lines: [&str; 4]| {
+        for ((capability, input), line) in writes.into_iter().zip(lines) {
+            Gateway::Failure(code).check(capability, input, exit, line);
+        }
+    };
+    for code in [
+        InvalidMethod,
+        InvalidUri,
+        InvalidHeader,
+        RequestTooLarge,
+        HostCallLimit,
+        Dns,
+        Connect,
+        Tls,
+    ] {
+        let failed = format!("the broker could not send the gateway control request: {code}");
+        let unsent = format!("the message was not sent ({code})");
+        check(code, 1, [&failed, &failed, &unsent, &failed]);
+    }
+    let denied = "check a subagent with jobs, or put a question for the agent that started you in your final answer";
+    check(
+        Denied,
+        1,
+        [
+            "",
+            "the broker could not send the gateway control request: denied",
+            denied,
+            denied,
+        ],
+    );
+    for code in [Timeout, Protocol, Internal, ResponseTooLarge] {
+        check(
+            code,
+            5,
+            [
+                &format!(
+                    "the subagent may have started, but its answer was lost ({code}); `dekopon agent list`, if you have it, or `jobs` for background work shows whether it runs"
+                ),
+                &format!(
+                    "the settings may have been saved, but the answer was lost ({code}); look with `dekopon settings show`"
+                ),
+                &format!(
+                    "could not get the subagent's answer ({code}). Check its work before starting again"
+                ),
+                &format!(
+                    "the question may or may not have been sent: {code}; carry on, and put it in your final answer if no answer comes"
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn read_and_preview_timeouts_report_only_the_failed_request() {
+    for (capability, input) in [
+        ("gateway-control.settings.read", "{}"),
+        (
+            PATCH,
+            r#"{"json":"{\"preview\":true,\"set\":{\"progressDetail\":\"plain\"}}"}"#,
+        ),
+        (
+            "gateway-control.agent.logs",
+            r#"{"read":{"view":"logs","id":"s7"}}"#,
+        ),
+        ("gateway-control.agent.models", "{}"),
+    ] {
+        Gateway::Failure(HttpErrorCode::Timeout).check(
+            capability,
+            input,
+            1,
+            "the broker could not send the gateway control request: timeout",
+        );
     }
 }
 

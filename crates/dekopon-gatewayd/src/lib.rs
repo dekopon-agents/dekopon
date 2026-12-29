@@ -61,11 +61,10 @@ use tracing::Instrument as _;
 pub use config::{
     CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
     DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewayChanges, GatewaydConfig,
-    HARD_MAX_CONFIG_BYTES, IndicatorSurface, KeepAliveConfig, Listener, ListenerOwner,
-    LivenessConfig, LivenessMode, LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel,
-    MemoryPolicy, MemoryWindow, ProgressSurface, ReactionConfig, ResolvedConfig, ResolvedJournal,
-    ResolvedRoute, ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig,
-    TemplateOverrides, TransportConfig, WorkingReaction,
+    HARD_MAX_CONFIG_BYTES, Listener, ListenerOwner, LivenessConfig, LivenessSettings, MemoryConfig,
+    MemoryLevel, MemoryPolicy, MemoryWindow, ProgressSurface, ReactionConfig, ResolvedConfig,
+    ResolvedJournal, ResolvedRoute, ResolvedTelemetry, SeenReaction, TelemetryConfig,
+    TransportConfig, WorkingReaction,
 };
 pub use probe::{NotProbed, ProbeError, ProbeProblem, ProbeScope};
 pub use routes::{RouteError, RouteProblem};
@@ -178,12 +177,12 @@ where
     clippy::too_many_lines,
     reason = "gateway boot owns resident transports and reload owners until shutdown"
 )]
-async fn run_with_service(
+async fn serve_with_service(
     config_path: &Path,
     (signals, shutdown_wait): (impl Stream<Item = ()> + Send, Duration),
     service: &config::InProcess,
     shell_threads: u32,
-) -> Result<(), GatewaydError> {
+) -> Result<gateway::Exit, GatewaydError> {
     let (
         candidate,
         Prepared {
@@ -193,6 +192,10 @@ async fn run_with_service(
     ) = boot_candidate_with_service(config_path, service).await?;
     let config = &candidate.config;
     let (durable, store_fatal, restored) = acquire_store(config, &generation.load().routes).await?;
+    #[cfg(test)]
+    if let Some(store) = &durable {
+        tests::observe_store(store);
+    }
 
     let broker_client = BrokerClient::new(
         &config.broker.socket_path,
@@ -460,7 +463,7 @@ async fn run_with_service(
     fauxlack::socket::listen(config, &mut owned_tasks)
         .await
         .map_err(GatewaydError::Fauxlack)?;
-    let _discovery = fauxlack::gateways::announce(config.fauxlack_socket.as_deref());
+    let _discovery = fauxlack::gateways::announce(config.fauxlack_socket.as_deref()).await;
     let gateway = gateway::Gateway::serving(
         runner,
         generation.clone(),
@@ -509,7 +512,9 @@ async fn run_with_service(
             enqueue_boot(&sender, boot).await;
         }
     }
-    let outcome = gateway.serve(receiver, stopped, shutdown_grace).await;
+    let exit = gateway
+        .serve_until_stopped(receiver, stopped, shutdown_grace)
+        .await;
     readers.abort_all();
     owned_tasks.shutdown().await;
     configured.drain_credentials().await;
@@ -538,7 +543,17 @@ async fn run_with_service(
         );
         return Err(error);
     }
-    match outcome {
+    Ok(exit)
+}
+
+async fn run_with_service(
+    config_path: &Path,
+    shutdown: (impl Stream<Item = ()> + Send, Duration),
+    service: &config::InProcess,
+    shell_threads: u32,
+) -> Result<(), GatewaydError> {
+    let exit = serve_with_service(config_path, shutdown, service, shell_threads).await?;
+    match exit.finish().await {
         ServeOutcome::Shutdown => {
             tracing::info!(
                 event = "gateway_stopped",
@@ -1770,7 +1785,6 @@ fn build_transport(
             name,
             app_token_env,
             bot_token_env,
-            experience,
             endpoint,
             ..
         } => Box::new(
@@ -1781,7 +1795,6 @@ fn build_transport(
                     .unwrap_or_else(|| config::SLACK_ENDPOINT.to_owned()),
                 transport::read_credential(app_token_env)?,
                 transport::read_credential(bot_token_env)?,
-                *experience,
             )?
             .with_generation(generation.clone()),
         ),

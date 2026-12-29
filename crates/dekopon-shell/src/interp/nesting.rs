@@ -1,5 +1,6 @@
-use super::{ArithExpr, CommandFailure, Evaluator, Number, TextIndex};
+use super::{ArithExpr, ArithNode, CommandFailure, Evaluator, Number, TextIndex, Word, WordPart};
 use dekopon_process::LimitExceeded;
+use std::borrow::Cow;
 
 // An index can hold another expression, so the operators around one stay on the stack under it.
 const OPERATORS_PER_LEVEL: u32 = 4;
@@ -29,7 +30,54 @@ impl Evaluator<'_> {
         text_index: Option<TextIndex<'_>>,
     ) -> Result<Number, CommandFailure> {
         let levels = expression.operators_around_indexes() / OPERATORS_PER_LEVEL;
-        self.nested_by(levels, |this| this.arithmetic_node(expression, text_index))
+        self.nested_by(levels, |this| {
+            let mut expression = Cow::Borrowed(expression);
+            if expression.expands {
+                this.expand_arithmetic(expression.to_mut(), text_index)?;
+            }
+            this.arithmetic_node(&expression, text_index)
+        })
+    }
+
+    fn expand_arithmetic(
+        &mut self,
+        expression: &mut ArithExpr,
+        text_index: Option<TextIndex<'_>>,
+    ) -> Result<(), CommandFailure> {
+        if !expression.expands {
+            return Ok(());
+        }
+        match &mut expression.node {
+            ArithNode::Variable(name) => {
+                expression.node = self.arithmetic_expansion(name, text_index)?;
+            }
+            ArithNode::Item { name, subscript } => self.expand_index(name, subscript)?,
+            ArithNode::Assign { place, value, .. } => {
+                if let Some(word) = &mut place.subscript {
+                    self.expand_index(&place.name, word)?;
+                }
+                self.expand_arithmetic(value, text_index)?;
+            }
+            ArithNode::Unary(_, value) => self.expand_arithmetic(value, text_index)?,
+            ArithNode::Binary(_, left, right) => {
+                self.expand_arithmetic(left, text_index)?;
+                self.expand_arithmetic(right, text_index)?;
+            }
+            ArithNode::Integer(_) | ArithNode::Float(_) => {}
+        }
+        Ok(())
+    }
+
+    fn expand_index(&mut self, name: &str, word: &mut Word) -> Result<(), CommandFailure> {
+        let text = self.nested(|this| {
+            if this.is_table(name) {
+                this.expand_quoted(&word.parts)
+            } else {
+                this.subscript_text(word)
+            }
+        })?;
+        word.parts = vec![WordPart::SingleQuoted(text)];
+        Ok(())
     }
 
     fn nested_by<T, E: From<LimitExceeded>>(

@@ -58,7 +58,7 @@ Cedar requires `has` for optional [conversation attributes](../crates/dekopon-po
 
 | Transport | `container` | `id` | `thread` |
 |---|---|---|---|
-| [Slack](../crates/dekopon-gatewayd/src/transport/slack.rs) | team | channel | thread root timestamp (a top-level message is its own root); none in classic DMs |
+| [Slack](../crates/dekopon-gatewayd/src/transport/slack.rs) | team | channel | thread root timestamp (a top-level message is its own root) |
 | [Discord](../crates/dekopon-gatewayd/src/transport/discord.rs) | guild; none in a DM | channel or thread parent | the thread's channel id |
 | [Telegram](../crates/dekopon-gatewayd/src/transport/telegram.rs) | none | chat | topic |
 | [WhatsApp](../crates/dekopon-gatewayd/src/transport/whatsapp.rs) | `waba_id:phone_number_id` | sender | none |
@@ -98,12 +98,12 @@ when { context has event
       && ["widget", "tools"].contains(context.event.repo)) };
 ```
 
-The watch owner's grant controls delivery. Everyone in the destination sees replies,
-including DM subscribers. Notes and history can steer the writer's credentials.
-GitHub posts require separate permission.
+The watch owner's grants control delivery. Everyone there sees replies, including DM subscribers.
+Unregistered comments wait silently as quotes. They can steer the next speaker's grants and credentials.
+Separate repository routes still run. GitHub posting needs separate permission.
 
-Upgrade broker, [gateway actions](../examples/providers/gateway-actions/broker.yaml) and gateway
-together. Enable issue comments in the webhook and `receives`. Attest `drn:github:user::*`
+Upgrade broker, [gateway actions](../examples/providers/gateway-actions/broker.yaml) and gateway together.
+Enable issue comments in the webhook and `receives`. Attest `drn:github:user::*`
 and `drn:github:user-id::*`. Map writers by ID. Reassignment never transfers jobs or private history.
 
 ```yaml
@@ -111,7 +111,7 @@ principals:
   alice: {subjects: ["drn:github:user-id::42"]}
 ```
 
-Keep watch and room grants. Apply prompt conditions to tools too.
+Keep watch and room grants. Match tool and prompt conditions.
 
 ```cedar
 @id("widget-comments")
@@ -133,9 +133,9 @@ when { context.via == "gateway" && context.agent == "reviewer"
     && context.comment.repo == "widget" && context.comment.number == 17 };
 ```
 
-Renew with `--comments`. Older gateways cannot read queued comments or remembered IDs.
-Before rollback, drain replies and jobs, cancel every watch that ever enabled comments
-and remove the new grants and declaration. Downgrade all three together.
+Renew with `--comments`. Before rollback, drain jobs and replies, cancel watches that ever enabled comments,
+remove comment grants and declarations and back up histories. Downgrade all three together.
+Older gateways delete histories containing attributed quotes even after cancellation.
 
 ## Limit reads to the current thread
 

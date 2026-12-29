@@ -384,26 +384,13 @@ async fn invalid_configurations_fail_closed_at_startup() {
             |problem| matches!(problem, ConfigProblem::InvalidEnvironmentName),
         ),
         (
-            json!({"/routes/0/indicators": {"mode": "native", "statusText": true}}),
+            json!({"/routes/0/indicators": {"progress":"card"}}),
             |problem| {
                 matches!(
                     problem,
                     ConfigProblem::UnsupportedRouteIndicator {
                         route: 0,
-                        surface: "statusText",
-                        ..
-                    }
-                )
-            },
-        ),
-        (
-            json!({"/routes/0/indicators": {"mode": "native", "progress": "off", "cancelButton": true}}),
-            |problem| {
-                matches!(
-                    problem,
-                    ConfigProblem::UnsupportedRouteIndicator {
-                        route: 0,
-                        surface: "cancelButton",
+                        surface: "progress",
                         ..
                     }
                 )

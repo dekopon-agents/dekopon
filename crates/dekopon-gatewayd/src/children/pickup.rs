@@ -27,6 +27,7 @@ use super::{
     subagent::CancelledBy,
 };
 use crate::{
+    asset::{Selection, SessionAssets, SharedFiles},
     calls::Caller,
     conversation::StateOwner,
     jobs::{JobOwner, Jobs, MayAsk},
@@ -45,8 +46,8 @@ const LIFETIME: Duration = Duration::from_secs(24 * 3600);
 pub(crate) use dekopon_process::SubagentHandle as HelperId;
 
 pub(crate) enum Assignment {
-    Start(Task, String),
-    Continue(Arc<Spawn>, String, Option<ReadReceipt>),
+    Start(Task, String, Selection),
+    Continue(Arc<Spawn>, String, Option<ReadReceipt>, Selection),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -75,12 +76,40 @@ fn fingerprint(model: &crate::config::ModelConfig) -> Result<[u8; 32], serde_jso
 }
 
 impl Spawn {
+    fn new(
+        child: &Subagent,
+        parent: &ParentCall,
+        body: String,
+        effort: Option<Effort>,
+    ) -> Result<Self, ChildRefusal> {
+        let note = &child.note.lock().details;
+        Ok(Self {
+            model: note.model.clone(),
+            configuration: fingerprint(
+                parent
+                    .origin
+                    .routes
+                    .models
+                    .get(&note.model)
+                    .ok_or(ChildRefusal::UnknownModel)?,
+            )
+            .map_err(failed)?,
+            id: child.id,
+            task: Arc::clone(&child.task),
+            run: 0,
+            body: body.into(),
+            effort,
+            cache_key: crate::cache_key::for_subagent().map_err(failed)?,
+        })
+    }
+
     fn bytes(&self) -> usize {
         self.task.len() + self.body.len() + self.model.len() + self.cache_key.len()
     }
 }
 
 pub(super) struct Launch<'a> {
+    pub(super) assets: Option<&'a Arc<SessionAssets>>,
     pub(super) jobs: &'a Jobs,
     pub(super) caller: Caller,
     pub(super) may_ask: MayAsk,
@@ -151,6 +180,7 @@ struct Saved {
 enum Phase {
     Live {
         child: Weak<Subagent>,
+        assets: Option<Weak<SessionAssets>>,
         job: Option<dekopon_process::JobId>,
     },
     Ended(Box<Saved>),
@@ -163,6 +193,8 @@ enum Phase {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
+    #[serde(default, skip_serializing_if = "SharedFiles::is_empty")]
+    files: SharedFiles,
     started: SystemTime,
     state: AtRestart,
     waiting: Vec<HelperId>,
@@ -201,9 +233,14 @@ impl AtRestart {
     }
 }
 
+fn file_bytes(files: &SharedFiles) -> usize {
+    files.values().map(crate::asset::ChatFile::bytes).sum()
+}
+
 impl Identity {
     fn bytes(&self) -> usize {
         self.owner.bytes()
+            + file_bytes(&self.files)
             + self
                 .earlier
                 .iter()
@@ -392,7 +429,7 @@ pub(crate) enum Undelivered {
 }
 
 enum Opening {
-    Start(Task),
+    Start(Task, String),
     Resume {
         direction: String,
         request: HelperRequest,
@@ -403,9 +440,9 @@ enum Opening {
 impl Opening {
     fn attempt(self, spawn: Arc<Spawn>, answers: AnswerBy) -> Attempt {
         match self {
-            Opening::Start(task) => Attempt {
+            Opening::Start(task, files) => Attempt {
                 spawn,
-                prompt: prompt(task, answers),
+                prompt: prompt(task, answers, &files),
                 checkpoint: None,
                 receipt: None,
             },
@@ -431,13 +468,17 @@ pub(crate) enum Destination {
 }
 
 impl Assignment {
-    pub(super) fn identity(&self) -> Result<(HelperId, &str), ChildRefusal> {
+    pub(super) fn id(&self) -> Result<HelperId, ChildRefusal> {
         match self {
-            Self::Start(task, _) => Ok((
-                HelperId(getrandom::u64().map_err(failed)?.max(1)),
-                &task.task,
-            )),
-            Self::Continue(spawn, ..) => Ok((spawn.id, &spawn.task)),
+            Self::Start(..) => Ok(HelperId(getrandom::u64().map_err(failed)?.max(1))),
+            Self::Continue(spawn, ..) => Ok(spawn.id),
+        }
+    }
+
+    pub(crate) fn original_task(&self) -> &str {
+        match self {
+            Self::Start(task, ..) => &task.task,
+            Self::Continue(spawn, ..) => &spawn.task,
         }
     }
 }
@@ -461,17 +502,23 @@ impl Histories {
         &self,
         child: &Subagent,
         text: &Shown,
-        accept: impl FnOnce() -> Result<(), Refused>,
+        accept: impl FnOnce(&mut SharedFiles) -> Result<(), Refused>,
     ) -> Result<(), Refused> {
         let mut records = self.records.lock();
-        let Some(record) = records.get(&child.id) else {
+        let Some(record) = records.get_mut(&child.id) else {
             return Err(Refused::Finished);
         };
-        let bytes = record.charge.bytes + text.text().len();
-        accept()?;
-        if self.keep(&mut records, child.id, bytes)
+        let before = file_bytes(&record.identity.files);
+        accept(&mut record.identity.files)?;
+        let bytes = record.charge.bytes
+            + text.text().len()
+            + file_bytes(&record.identity.files).saturating_sub(before);
+        if child.durable.is_some()
+            && self.keep(&mut records, child.id, bytes)
             && let Some(store) = &self.store
-            && let Err(StoreFailed) = store.helper_message(child.id, text.text())
+            && let Some(record) = records.get(&child.id)
+            && let Err(StoreFailed) =
+                store.helper_message(child.id, text.text(), &record.identity.files)
         {
             child.cancel(CancelledBy::Store);
             return Err(Refused::Finished);
@@ -770,20 +817,28 @@ impl Histories {
             return Err(Undelivered::RunningForOther(spawn.id));
         }
         match &record.phase {
-            Phase::Live { child, job } => {
+            Phase::Live { child, job, assets } => {
                 let child = child
                     .upgrade()
                     .ok_or(Undelivered::Mailbox(Refused::Finished))?;
+                let assets = assets.as_ref().and_then(Weak::upgrade);
                 message.answers = jobs.answers(*job, &child);
                 drop(records);
+                let selection = std::mem::take(&mut message.selection);
                 let lands = message.lands();
                 let text = message
                     .words()
                     .at_arrival()
                     .ok_or(Undelivered::Mailbox(Refused::Finished))?;
-                child
-                    .arrive(&lands, &Shown::new(text), sent)
-                    .map_err(Undelivered::Mailbox)?;
+                let text = Shown::new(text);
+                self.receive(&child, &text, |files| {
+                    child.enqueue(&lands, &text, sent, || {
+                        if let Some(assets) = assets {
+                            assets.accept(selection, files);
+                        }
+                    })
+                })
+                .map_err(Undelivered::Mailbox)?;
                 child.answered();
                 Ok(())
             }
@@ -810,45 +865,38 @@ impl Histories {
         let mut memory = Arc::clone(&parent.origin.turn.memory);
         let mut room = parent.origin.turn.room.get().cloned();
         let mut earlier = Vec::new();
+        let mut files = SharedFiles::new();
         let (spawn, charge, opening) = match assignment {
-            Assignment::Start(task, body) => {
+            Assignment::Start(task, body, selection) => {
                 if records.contains_key(&id) {
                     return Err(ChildRefusal::Unavailable);
                 }
-                let note = &child.note.lock().details;
-                let spawn = Arc::new(Spawn {
-                    model: note.model.clone(),
-                    configuration: fingerprint(
-                        parent
-                            .origin
-                            .routes
-                            .models
-                            .get(&note.model)
-                            .ok_or(ChildRefusal::UnknownModel)?,
-                    )
-                    .map_err(failed)?,
-                    id,
-                    task: Arc::clone(&child.task),
-                    run: 0,
-                    body: body.into(),
-                    effort: task.effort,
-                    cache_key: crate::cache_key::for_subagent().map_err(failed)?,
-                });
+                let spawn = Arc::new(Spawn::new(child, parent, body, task.effort)?);
                 let bytes = spawn.bytes()
+                    + file_bytes(&selection.files)
                     + viewer.owner.bytes()
                     + viewer.agent.as_str().len()
                     + memory.len()
                     + room.as_deref().map_or(0, str::len);
                 let charge = self.reserve(&mut records, bytes).map_err(failed)?;
-                (spawn, charge, Opening::Start(task))
+                let note = selection.note();
+                if let Some(assets) = launch.assets {
+                    assets.accept(selection, &mut files);
+                }
+                (spawn, charge, Opening::Start(task, note))
             }
-            Assignment::Continue(spawn, direction, receipt) => {
+            Assignment::Continue(spawn, direction, receipt, selection) => {
                 let record = records
                     .get(&id)
                     .filter(|r| viewer.sees(r))
                     .ok_or(ChildRefusal::Unavailable)?;
                 record.check_pickup(&spawn, &viewer.owner, leg)?;
                 let record = records.remove(&id).ok_or(ChildRefusal::Unavailable)?;
+                if let (Some(assets), Some(parent)) = (launch.assets, &parent.origin.assets) {
+                    files = record.identity.files;
+                    assets.restore_files(parent, &files);
+                    assets.accept(selection, &mut files);
+                }
                 if record.identity.room.is_some() {
                     memory = record.identity.memory;
                     room = record.identity.room;
@@ -905,6 +953,7 @@ impl Histories {
             id,
             Record {
                 identity: Identity {
+                    files,
                     started: SystemTime::now(),
                     state: AtRestart::Running,
                     waiting: Vec::new(),
@@ -919,6 +968,7 @@ impl Histories {
                 },
                 turn,
                 phase: Phase::Live {
+                    assets: launch.assets.map(Arc::downgrade),
                     child: Arc::downgrade(child),
                     job: parent.origin.caller.job(),
                 },

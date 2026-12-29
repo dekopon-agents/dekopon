@@ -67,6 +67,7 @@ pub(crate) struct Span {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Field {
+    Quote(dekopon_agent::memory::Unregistered),
     Instruction {
         original_bytes: u64,
     },
@@ -397,7 +398,8 @@ impl<W: Write> BodyWriter<W> {
     fn text(&mut self, item: u32, field: Field, value: &str) -> Result<(), JournalError> {
         let start = self.offset;
         self.json(value)?;
-        let quote_bytes = match field {
+        let quote_bytes = match &field {
+            Field::Quote(by) => Some((by.header().len() + 1 + value.len()) as u64),
             Field::User { .. } | Field::Steer { .. } => {
                 (self.room && RoomMessage::quoted(value)).then_some(value.len() as u64)
             }
@@ -440,6 +442,13 @@ impl<W: Write> BodyWriter<W> {
                     },
                     text,
                 )?;
+            }
+            Item::Quote(quote) => {
+                self.write_all(b"{\"quote\":{\"by\":")?;
+                self.json(&quote.by)?;
+                self.write_all(b",\"words\":")?;
+                self.text(index, Field::Quote(quote.by.clone()), &quote.words)?;
+                self.write_all(b"}")?;
             }
             Item::User(text) => {
                 self.write_all(b"{\"user\":")?;
@@ -1501,7 +1510,8 @@ pub(super) fn visit_text(
                 tool = Some(String::from_utf8_lossy(&name).into_owned());
                 continue;
             }
-            Field::User { .. }
+            Field::Quote(_)
+            | Field::User { .. }
             | Field::Steer { .. }
             | Field::Assistant { .. }
             | Field::Plain { .. } => {
@@ -1534,6 +1544,7 @@ pub(super) fn visit_text(
                     .find_map(|other| match other.field {
                         Field::Result { outcome, .. } if other.item == span.item => Some(outcome),
                         Field::Instruction { .. }
+                        | Field::Quote(_)
                         | Field::User { .. }
                         | Field::Steer { .. }
                         | Field::Assistant { .. }
@@ -1557,6 +1568,10 @@ pub(super) fn visit_text(
         first = false;
         if let Some(bytes) = span.quote_bytes {
             sink.quote(bytes);
+        }
+        if let Field::Quote(by) = &span.field {
+            sink.push(by.header().as_bytes());
+            sink.push(b"\n");
         }
         decode_escaped(file, offset, span.len, &mut buffer, &mut |bytes| {
             sink.push(bytes)

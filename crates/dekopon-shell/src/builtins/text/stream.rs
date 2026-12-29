@@ -444,6 +444,10 @@ mod tests {
                 | Builtin::Progress
                 | Builtin::Sleep
                 | Builtin::Cat
+                | Builtin::Command
+                | Builtin::Type
+                | Builtin::Nl
+                | Builtin::Tr
                 | Builtin::Jobs
                 | Builtin::Wait
                 | Builtin::Kill
@@ -683,6 +687,10 @@ mod tests {
                 | Builtin::Progress
                 | Builtin::Sleep
                 | Builtin::Cat
+                | Builtin::Command
+                | Builtin::Type
+                | Builtin::Nl
+                | Builtin::Tr
                 | Builtin::Jobs
                 | Builtin::Wait
                 | Builtin::Kill

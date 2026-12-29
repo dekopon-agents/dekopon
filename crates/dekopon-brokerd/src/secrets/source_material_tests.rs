@@ -100,17 +100,97 @@ fn only_the_final_newline_is_dropped_from_a_key() {
 }
 
 #[tokio::test]
+async fn aws_secret_reads_sign_the_body_and_session_headers() {
+    use dekopon_test_support::{CaptureLayer, LoopbackServer};
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use crate::{
+        login_tests::aws::{ACCESS, SECRET, verify_post},
+        test_tls::response,
+    };
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let aws = directory.path().join("aws.yaml");
+    write(
+        &aws,
+        format!(
+            "accessKeyId: {ACCESS}\nsecretAccessKey: {SECRET}\nsessionToken: fixture-session\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    let (resolver, client) = resolver();
+    let server = LoopbackServer::sequence([
+        response("200 OK", r#"{"SecretString":"aws-value"}"#),
+        response("200 OK", r#"{"Parameter":{"Value":"ssm-value"}}"#),
+    ]);
+    for (source, service, target, expected) in [
+        (
+            SecretSource::AwsSecretsManager {
+                endpoint: Some(server.url()),
+                region: "us-east-1".to_owned(),
+                credentials_file: aws.clone(),
+                secret_id: "arn:aws:secretsmanager:us-east-1:123:secret:test".to_owned(),
+                version_id: None,
+                version_stage: Some("AWSCURRENT".to_owned()),
+                timeout_ms: 5_000,
+            },
+            "secretsmanager",
+            "secretsmanager.GetSecretValue",
+            b"aws-value",
+        ),
+        (
+            SecretSource::AwsSsmParameter {
+                endpoint: Some(server.url()),
+                region: "us-east-1".to_owned(),
+                credentials_file: aws,
+                name: "/prod/api/password".to_owned(),
+                selector: Some("CURRENT".to_owned()),
+                timeout_ms: 5_000,
+            },
+            "ssm",
+            "AmazonSSM.GetParameter",
+            b"ssm-value",
+        ),
+    ] {
+        let capture = CaptureLayer::new();
+        let value = resolver
+            .resolve_source(&source, &client)
+            .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+            .await
+            .expect("AWS response");
+        assert_eq!(value, expected);
+        assert!(capture.events_where("aws_sigv4", &[]).is_empty());
+        let request = server.request_text();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        let mut lines = head.lines();
+        assert_eq!(lines.next(), Some("POST / HTTP/1.1"));
+        let headers = lines
+            .map(|line| line.split_once(": ").unwrap())
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(headers["host"], server.authority());
+        assert_eq!(headers["content-type"], "application/x-amz-json-1.1");
+        assert_eq!(headers["x-amz-target"], target);
+        assert!(headers["x-amz-security-token"] == "fixture-session");
+        verify_post(
+            &headers,
+            body,
+            ("/", ""),
+            "content-type;host;x-amz-date;x-amz-security-token;x-amz-target",
+            service,
+            "us-east-1",
+        );
+    }
+    server.join();
+}
+
+#[tokio::test]
 #[expect(clippy::too_many_lines, reason = "one long test scenario")]
 async fn remote_adapters_decode_their_native_response_shapes() {
     let directory = tempfile::tempdir().expect("tempdir");
     let token = directory.path().join("token");
     write(&token, b"bootstrap-token\n").await;
-    let aws = directory.path().join("aws.yaml");
-    write(
-        &aws,
-        b"accessKeyId: AKIDEXAMPLE\nsecretAccessKey: fixture-secret-key\nsessionToken: fixture-session\n",
-    )
-    .await;
     let (resolver, client) = resolver();
 
     let (endpoint, request, server) =
@@ -201,57 +281,6 @@ async fn remote_adapters_decode_their_native_response_shapes() {
     );
     assert!(
         !request.to_ascii_lowercase().contains("x-vault-namespace"),
-        "{request}"
-    );
-    server.join().expect("server");
-
-    let (endpoint, request, server) = mock_json(r#"{"SecretString":"aws-value"}"#);
-    let value = resolver
-        .resolve_source(
-            &SecretSource::AwsSecretsManager {
-                endpoint: Some(endpoint),
-                region: "us-east-1".to_owned(),
-                credentials_file: aws.clone(),
-                secret_id: "arn:aws:secretsmanager:us-east-1:123:secret:test".to_owned(),
-                version_id: None,
-                version_stage: Some("AWSCURRENT".to_owned()),
-                timeout_ms: 5_000,
-            },
-            &client,
-        )
-        .await
-        .expect("AWS response");
-    assert_eq!(value, b"aws-value");
-    let request = request.recv().expect("request");
-    assert!(
-        request.contains("x-amz-target: secretsmanager.GetSecretValue"),
-        "{request}"
-    );
-    assert!(
-        request.contains("authorization: AWS4-HMAC-SHA256"),
-        "{request}"
-    );
-    server.join().expect("server");
-
-    let (endpoint, request, server) = mock_json(r#"{"Parameter":{"Value":"ssm-value"}}"#);
-    let value = resolver
-        .resolve_source(
-            &SecretSource::AwsSsmParameter {
-                endpoint: Some(endpoint),
-                region: "us-east-1".to_owned(),
-                credentials_file: aws,
-                name: "/prod/api/password".to_owned(),
-                selector: Some("CURRENT".to_owned()),
-                timeout_ms: 5_000,
-            },
-            &client,
-        )
-        .await
-        .expect("SSM response");
-    assert_eq!(value, b"ssm-value");
-    let request = request.recv().expect("request");
-    assert!(
-        request.contains("x-amz-target: AmazonSSM.GetParameter"),
         "{request}"
     );
     server.join().expect("server");

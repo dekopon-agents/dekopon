@@ -515,6 +515,18 @@ pub enum Backend {
     OpenAiCompatible,
 }
 
+impl Backend {
+    pub(crate) fn trace_names(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Anthropic => ("anthropic", "anthropic"),
+            Self::Bedrock => ("bedrock", "aws.bedrock"),
+            Self::Codex => ("chatgpt-subscription", "openai"),
+            Self::OpenRouter => ("openrouter", "openrouter"),
+            Self::OpenAiCompatible => ("openai-compatible", "openai-compatible"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct UpstreamModel(String);
@@ -879,7 +891,7 @@ pub trait ChatModel: Send + Sync {
         &self,
         request: GenerateRequest<'_>,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
-        budget: CallBudget<'_>,
+        mut budget: CallBudget<'_>,
     ) -> Result<AssistantTurn, InferenceError> {
         let admission = budget.admit(request.options)?;
         let started = tokio::time::Instant::now();
@@ -906,6 +918,16 @@ pub trait ChatModel: Send + Sync {
         };
         settle(&budget, admission, None, timing, &result, None);
         result
+    }
+
+    fn complete_turn(
+        &self,
+        messages: &mut Vec<ModelMessage>,
+        tools: &[ModelTool],
+        options: &CompletionOptions,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> Result<AssistantTurn, InferenceError> {
+        self.complete(messages, tools, options, on_event)
     }
 
     fn complete(

@@ -1796,6 +1796,7 @@ impl JobControl for ProbeJobs {
             .start_seed(seed, &tree)?
             .run(leg.as_ref(), &tree);
         *self.result.lock() = Some(Arc::new(dekopon_shell::JobResult {
+            failed_commands: outcome.failed_commands,
             subagents: Vec::new(),
             outcome: dekopon_process::JobOutcome::Failed,
             exit: outcome.exit_code,
@@ -2298,7 +2299,8 @@ async fn a_stopping_broker_ends_a_command_line_that_never_finishes_parsing() {
     let (response, ()) = tokio::join!(call, stop);
     let outcome = response.expect("the broker answers").outcome;
     assert!(
-        matches!(&outcome, RunOutcome::Refused { error } if error.code == "broker-stopping"),
+        matches!(&outcome, RunOutcome::Refused { error } if error.code == "broker-stopping"
+            && error.message == "The broker is restarting. Nothing ran. Run it again in a moment."),
         "{outcome:?}"
     );
     server

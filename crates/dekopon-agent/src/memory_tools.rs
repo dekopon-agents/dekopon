@@ -86,8 +86,10 @@ pub enum MemoryRefusal {
     RepresentationUnavailable { available: Vec<Rung> },
     #[error("range unavailable: select at most 16384 UTF-8 bytes (0..{len})")]
     Range { len: u64 },
-    #[error("Read the entire quoted room post with range [{start},{end}] to keep its source.")]
+    #[error("Read the entire quoted contribution with range [{start},{end}] to keep its source.")]
     SplitQuote { start: u64, end: u64 },
+    #[error("No summary character fits with attribution. Try another representation.")]
+    SummaryAttributionTooLarge,
     #[error(
         "nothing was removed: find_memory_records did not list record {} in this turn",
         numbers(records)
@@ -210,11 +212,14 @@ fn forgetting_tools() -> [ModelTool; 2] {
         },
     ]
 }
+
+const READ_RANGE: &str = "Range is a UTF-8 byte interval [start,end). If attribution shortens a summary, use one call per page with the range shown, e.g. [15616,16384]. A summary that was not generated is not available.";
+
 fn attachment_tools() -> [ModelTool; 3] {
     [
         ModelTool {
             name: "read_memory_record".into(),
-            description: "Read a retained recordId or asset number (exactly one). An asset offers generated summary-<n> and metadata; read its original with fetch_chat_asset. representationId is `native` (the original turn), `summary-<n>` (generated summary part n) or `metadata` (the record's envelope). Range is a UTF-8 byte interval [start,end). A summary that was not generated is not available.".into(),
+            description: format!("Read a retained recordId or asset number (exactly one). An asset offers generated summary-<n> and metadata; read its original with fetch_chat_asset. representationId is `native` (the original turn), `summary-<n>` (generated summary part n) or `metadata` (the record's envelope). {READ_RANGE}"),
             parameters: json!({"type":"object","properties":{"recordId":{"type":"integer"},"asset":{"type":"integer","minimum":1},"representationId":{"type":"string"},"range":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}},"required":["representationId"],"oneOf":[{"required":["recordId"]},{"required":["asset"]}],"additionalProperties":false}),
         },
         ModelTool {
@@ -233,7 +238,7 @@ fn record_tools() -> [ModelTool; 3] {
     [
         ModelTool {
             name: "read_memory_record".into(),
-            description: "Read a retained record by ID. representationId is `native` (the original turn), `summary-<n>` (generated summary part n) or `metadata` (the record's envelope). Range is a UTF-8 byte interval [start,end). A summary that was not generated is not available.".into(),
+            description: format!("Read a retained record by ID. representationId is `native` (the original turn), `summary-<n>` (generated summary part n) or `metadata` (the record's envelope). {READ_RANGE}"),
             parameters: json!({"type":"object","properties":{"recordId":{"type":"integer"},"representationId":{"type":"string"},"range":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}},"required":["recordId","representationId"],"additionalProperties":false}),
         },
         ModelTool {
@@ -412,6 +417,7 @@ pub fn dispatch(
             | MemoryRefusal::UnknownRepresentation { .. }
             | MemoryRefusal::Range { .. } => return Err(PromptError::InvalidMemory(refusal)),
             MemoryRefusal::SplitQuote { .. }
+            | MemoryRefusal::SummaryAttributionTooLarge
             | MemoryRefusal::RecordUnknown
             | MemoryRefusal::RecordIneligible
             | MemoryRefusal::Storage { .. }
@@ -430,7 +436,7 @@ mod tests {
     #[test]
     fn attachment_memory_off_preserves_the_base_tool_json() {
         let expected = [
-            r#"{"name":"read_memory_record","description":"Read a retained record by ID. representationId is `native` (the original turn), `summary-<n>` (generated summary part n) or `metadata` (the record's envelope). Range is a UTF-8 byte interval [start,end). A summary that was not generated is not available.","parameters":{"type":"object","properties":{"recordId":{"type":"integer"},"representationId":{"type":"string"},"range":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}},"required":["recordId","representationId"],"additionalProperties":false}}"#,
+            r#"{"name":"read_memory_record","description":"Read a retained record by ID. representationId is `native` (the original turn), `summary-<n>` (generated summary part n) or `metadata` (the record's envelope). Range is a UTF-8 byte interval [start,end). If attribution shortens a summary, use one call per page with the range shown, e.g. [15616,16384]. A summary that was not generated is not available.","parameters":{"type":"object","properties":{"recordId":{"type":"integer"},"representationId":{"type":"string"},"range":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}},"required":["recordId","representationId"],"additionalProperties":false}}"#,
             r#"{"name":"set_memory_pin","description":"Pin a record to `native`, `summary-<n>` or `metadata` for future included history; a pin does not force inclusion.","parameters":{"type":"object","properties":{"recordId":{"type":"integer"},"representationId":{"type":"string"}},"required":["recordId","representationId"],"additionalProperties":false}}"#,
             r#"{"name":"clear_memory_pin","description":"Clear one record's pin, or omit recordId to clear all pins in this conversation.","parameters":{"type":"object","properties":{"recordId":{"type":"integer"}},"additionalProperties":false}}"#,
         ];

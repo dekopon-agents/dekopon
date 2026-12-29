@@ -96,6 +96,7 @@ mod ast;
 mod builtins;
 pub use builtins::{BuiltinPage, builtin_pages};
 mod interp;
+pub use interp::failures::{CommandCounts, FailedCommands, ScriptFailures};
 mod job;
 pub use job::{
     FINISHED_JOBS, JobCompletion, JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobRoom,
@@ -322,11 +323,7 @@ pub fn render_run(call: RunCall, parsed: Option<CommandRun>, streams: Streams) -
 
 #[must_use]
 pub fn command_not_found(word: &str) -> String {
-    let hint = match word {
-        "nl" => "; `cat -n FILE` numbers lines",
-        _ => "",
-    };
-    format!("dekopon-shell: {word}: command not found{hint}")
+    format!("dekopon-shell: {word}: command not found")
 }
 
 /// Invoke an explicitly registered authorization capability before a host-owned action.
@@ -524,9 +521,8 @@ impl From<&CapabilityCallResult> for ExitCode {
             }
             CapabilityCallResult::Exited { status, .. } => Self::from(status.get()),
             CapabilityCallResult::Failed { .. } => Self::FAILURE,
-            CapabilityCallResult::Denied { .. } | CapabilityCallResult::Unanswered { .. } => {
-                Self::DENIED
-            }
+            CapabilityCallResult::Denied { .. } => Self::DENIED,
+            CapabilityCallResult::Unanswered { .. } => Self::UNCERTAIN,
             CapabilityCallResult::NotFound => Self::NOT_FOUND,
         }
     }
@@ -534,13 +530,30 @@ impl From<&CapabilityCallResult> for ExitCode {
 
 #[derive(Debug)]
 pub struct SeedOutcome {
+    pub failed_commands: FailedCommands,
     pub assets: Vec<u64>,
     pub exit_code: ExitCode,
     pub output: limits::OutputBuffer,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct ScriptEnd {
+    exit: ExitCode,
+    failed_commands: ScriptFailures,
+}
+
+impl From<ExitCode> for ScriptEnd {
+    fn from(exit: ExitCode) -> Self {
+        Self {
+            exit,
+            failed_commands: ScriptFailures::default(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ScriptOutcome {
+    pub failed_commands: ScriptFailures,
     pub output: String,
     pub exit_code: ExitCode,
     pub truncated: bool,
@@ -560,6 +573,7 @@ impl ScriptOutcome {
             capability_calls: 0,
             steps: 0,
             whole: None,
+            failed_commands: Default::default(),
         }
     }
 }
@@ -568,6 +582,7 @@ impl ScriptOutcome {
 pub struct ChildOutcome {
     pub exit_code: ExitCode,
     pub output: Vec<u8>,
+    pub stderr: String,
     pub dropped_bytes: u64,
 }
 
@@ -659,17 +674,19 @@ impl Interpreter {
         invoker: &dyn CapabilityInvoker,
         tree: &TreeContext,
     ) -> ChildOutcome {
+        let mut child_tree = tree.clone();
+        child_tree.origin = dekopon_process::ScriptOrigin::Child;
         let child = script_process::Script {
             invoker,
-            budget: limits::Budget::start_tree(self.limits, tree.clone())
+            budget: limits::Budget::start_tree(self.limits, child_tree)
                 .read_by(limits::Audience::Child),
         };
         let stdin = stdin.and_then(|ChildStdin(reader)| reader.into_socket());
-        let (output, exit_code) = match &tree.process {
+        let (output, end) = match &tree.process {
             Some(process) => child.joining(script, process, stdin),
             None => child.in_a_process(script, None, stdin),
         };
-        output.into_child(exit_code)
+        output.into_child(end.exit)
     }
 
     pub fn start_seed(&self, seed: JobSeed, tree: &TreeContext) -> Result<StartedSeed, JobRefusal> {
@@ -760,12 +777,9 @@ pub(crate) mod in_place {
             tree: &TreeContext,
         ) -> ChildOutcome {
             let budget = Budget::start_tree(self.0.limits, tree.clone()).read_by(Audience::Child);
-            interp::run_child(
-                script,
-                stdin.map(|ChildStdin(reader)| reader),
-                invoker,
-                budget,
-            )
+            let stdin = stdin.map(|ChildStdin(reader)| reader);
+            let (output, end) = interp::run_script(script, None, stdin, invoker, budget);
+            output.into_child(end.exit)
         }
 
         pub(crate) fn run_seed(
@@ -784,7 +798,8 @@ pub(crate) mod in_place {
             }
             SeedOutcome {
                 assets: ran.assets,
-                exit_code: ran.exit_code,
+                failed_commands: ran.end.failed_commands.continued,
+                exit_code: ran.end.exit,
                 output: ran.output,
             }
         }
@@ -1394,7 +1409,7 @@ mod tests {
     }
 
     #[test]
-    fn child_diagnostics_keep_blank_lines_and_cut_at_the_exact_byte() {
+    fn child_stdout_cuts_at_the_exact_byte_and_stderr_keeps_whole_characters() {
         let limits = Limits::default();
         let interpreter = Interpreter::new(limits, crate::test_threads());
         let tree = TreeContext::new(limits, CallBudget::new(1), crate::test_threads());
@@ -1411,20 +1426,30 @@ mod tests {
                 &tree,
             )
         };
-        const LIMIT: usize = 8 * 1024 * 1024;
-        let whole = run("cat >&2", vec![b'\n'; LIMIT]);
+        let whole = run("cat >&2", vec![b'\n'; 64 * 1024]);
         assert_eq!(whole.exit_code, ExitCode::SUCCESS);
-        assert_eq!(whole.dropped_bytes, 0);
-        assert_eq!(whole.output.len(), LIMIT);
-        assert!(whole.output.iter().all(|&byte| byte == b'\n'));
+        assert!(whole.output.is_empty());
+        assert_eq!(whole.stderr, "\n".repeat(64 * 1024));
 
-        let mut bytes = vec![b'\n'; LIMIT - 1];
-        bytes.extend_from_slice("é".as_bytes());
+        let prefix = "\n".repeat(64 * 1024 - "…[truncated]".len() - 1);
+        let bytes = format!("{prefix}é{}", "x".repeat(64)).into_bytes();
         let cut = run("cat >&2 | cat; printf end", bytes);
         assert_eq!(cut.exit_code, ExitCode::SUCCESS);
+        assert_eq!(cut.dropped_bytes, 0);
+        assert_eq!(cut.output, b"end");
+        assert_eq!(cut.stderr, format!("{prefix}…[truncated]"));
+
+        let mut bytes = vec![b'\n'; 8 * 1024 * 1024 - 1];
+        bytes.extend_from_slice("é".as_bytes());
+        let cut = run("cat; printf end", bytes);
+        assert_eq!(cut.exit_code, ExitCode::SUCCESS);
         assert_eq!(cut.dropped_bytes, 4);
-        assert_eq!(cut.output.len(), LIMIT);
+        assert_eq!(cut.output.len(), 8 * 1024 * 1024);
         assert_eq!(cut.output.last(), Some(&0xc3));
+        assert_eq!(
+            cut.stderr,
+            "dekopon-shell: child output truncated, dropped 4 bytes"
+        );
     }
 
     #[test]
@@ -1707,6 +1732,8 @@ mod tests {
         assert_eq!(ExitCode::SUCCESS.get(), 0);
         assert_eq!(ExitCode::FAILURE.get(), 1);
         assert_eq!(ExitCode::SYNTAX.get(), 2);
+        assert_eq!(ExitCode::UNCERTAIN.get(), 5);
+        assert_eq!(ExitCode::TEMPORARY.get(), 75);
         assert_eq!(ExitCode::TIMEOUT.get(), 124);
         assert_eq!(ExitCode::DENIED.get(), 126);
         assert_eq!(ExitCode::NOT_FOUND.get(), 127);
@@ -1730,6 +1757,12 @@ mod tests {
                 reason: "policy".to_owned()
             }),
             ExitCode::DENIED
+        );
+        assert_eq!(
+            ExitCode::from(&CapabilityCallResult::Unanswered {
+                reason: "lost".to_owned()
+            }),
+            ExitCode::UNCERTAIN
         );
         assert_eq!(
             ExitCode::from(&CapabilityCallResult::NotFound),

@@ -12,7 +12,7 @@ use dekopon_core::AgentId;
 use dekopon_model::{
     TurnEvent,
     error::InferenceError,
-    inference::{CallBudget, GenerateRequest},
+    inference::{AttemptOutcome, CallBudget, GenerateRequest},
     model::{AssistantTurn, ChatModel, CompletionOptions, ContentPart, ModelMessage, ModelTool},
 };
 use dekopon_model_token_governor::{
@@ -24,6 +24,7 @@ use thiserror::Error;
 
 use crate::{
     config::ModelConfig,
+    jobs::ScriptDelivery,
     session::SharedModel,
     store::{DurableStore, StoreError, StoreFailed},
 };
@@ -369,6 +370,7 @@ impl ModelConfig {
 
 pub(crate) enum Reports {
     Answering {
+        steers: Arc<crate::session::SessionSteers>,
         progress: Arc<crate::progress::ProgressAdapter>,
         news: Option<Arc<crate::wake::store::NewsAdmission>>,
     },
@@ -427,26 +429,122 @@ impl ChatModel for ChatProviderGovernor {
         options: &CompletionOptions,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
+        self.complete_turn(&mut messages.to_vec(), tools, options, on_event)
+    }
+
+    fn complete_turn(
+        &self,
+        messages: &mut Vec<ModelMessage>,
+        tools: &[ModelTool],
+        options: &CompletionOptions,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> Result<AssistantTurn, InferenceError> {
         let seen = self.seen.load(Ordering::Relaxed);
         let fresh = messages.get(seen..).unwrap_or(messages);
-        let estimate = Estimate::from_sizes(
-            Sizes {
-                bytes: json_bytes(messages).saturating_add(serialized_bytes(tools)),
-                images: images(messages),
-            },
-            Some((
-                &self.hint,
-                Sizes {
-                    bytes: json_bytes(fresh),
-                    images: images(fresh),
-                },
-            )),
-            self.reserve,
-        );
+        let original_len = messages.len();
+        let mut whole = Sizes {
+            bytes: json_bytes(messages).saturating_add(serialized_bytes(tools)),
+            images: images(messages),
+        };
+        let mut fresh = Sizes {
+            bytes: json_bytes(fresh),
+            images: images(fresh),
+        };
+        let mut estimate = Estimate::from_sizes(whole, Some((&self.hint, fresh)), self.reserve);
+        let news = match &self.reports {
+            Some(Reports::Answering { news, .. }) => news.as_deref(),
+            _ => None,
+        };
+        let mut selected = Vec::new();
+        let quotes = news.filter(|news| !news.offer.keys.is_empty());
+        if let Some(news) = quotes {
+            let keys = if let Some(consumed) = news.consumed() {
+                consumed
+            } else {
+                // A temporary shortage must still take the ordinary budget refusal path.
+                let limit = self
+                    .metering
+                    .statuses(&self.call.agent)
+                    .filter(|_| self.metering.covers(&self.call.agent, &self.call.model))
+                    .into_iter()
+                    .flatten()
+                    .map(|(_, status)| status.limit.0)
+                    .min()
+                    .unwrap_or(u64::MAX);
+                let free = limit
+                    .saturating_sub(estimate.input.0)
+                    .saturating_sub(self.reserve.0);
+                selected = news.offer.fit(Tokens(free));
+                &selected
+            };
+            let extra = json_bytes(&news.offer.project(keys)).saturating_sub(1);
+            whole.bytes = whole.bytes.saturating_add(extra);
+            if seen == 0 {
+                fresh.bytes = fresh.bytes.saturating_add(extra);
+            }
+            estimate = Estimate::from_sizes(whole, Some((&self.hint, fresh)), self.reserve);
+        }
         let resolved;
         let options = if options.effort.is_none() && self.call.effort.is_some() {
             resolved = options.clone().with_effort(self.call.effort);
             &resolved
+        } else {
+            options
+        };
+        let mut budget = CallBudget {
+            first: None,
+            metering: &self.metering,
+            call: &self.call,
+            estimate,
+            admitted: &|| {
+                if let Some(Reports::Helping { tally, .. }) = &self.reports {
+                    tally.admitted();
+                }
+                if let Some(news) = news {
+                    news.admit(&selected)
+                        .map_err(|StoreFailed| InferenceError::Unsaved(Unsaved))?;
+                }
+                if let Some(Reports::Answering { steers, .. }) = &self.reports {
+                    steers.script_delivery(ScriptDelivery::Admitted);
+                }
+                Ok(())
+            },
+            report: &|outcome, timing, wait| match &self.reports {
+                Some(Reports::Answering {
+                    steers, progress, ..
+                }) => {
+                    let delivery = match outcome {
+                        AttemptOutcome::Failed(None) if timing.first_content.is_none() => {
+                            ScriptDelivery::Refused
+                        }
+                        AttemptOutcome::Succeeded(_)
+                        | AttemptOutcome::Cancelled(_)
+                        | AttemptOutcome::Failed(_) => ScriptDelivery::Done,
+                    };
+                    steers.script_delivery(delivery);
+                    progress.attempt(outcome, timing, wait, options.effort);
+                }
+                Some(Reports::Listening(progress)) => progress.listened(outcome, timing),
+                Some(Reports::Helping { progress, tally }) => {
+                    tally.call(outcome, timing);
+                    if let Some(progress) = progress {
+                        progress.helper_model(timing.duration);
+                    }
+                }
+                None => {}
+            },
+        };
+        let adjusted;
+        let options = if let Some(news) = quotes {
+            budget.first = Some(budget.admit(options)?);
+            let extra = news.offer.project(news.consumed().unwrap_or_default());
+            let at = options
+                .stable_prefix()
+                .unwrap_or(messages.len())
+                .min(messages.len());
+            adjusted = options.clone().with_stable_prefix(at + extra.len());
+            messages.splice(at..at, extra);
+            &adjusted
         } else {
             options
         };
@@ -457,37 +555,7 @@ impl ChatModel for ChatProviderGovernor {
                 options,
             },
             on_event,
-            CallBudget {
-                metering: &self.metering,
-                call: &self.call,
-                estimate,
-                admitted: &|| {
-                    if let Some(Reports::Helping { tally, .. }) = &self.reports {
-                        tally.admitted();
-                    }
-                    if let Some(Reports::Answering {
-                        news: Some(news), ..
-                    }) = &self.reports
-                    {
-                        news.admit()
-                            .map_err(|StoreFailed| InferenceError::Unsaved(Unsaved))?;
-                    }
-                    Ok(())
-                },
-                report: &|outcome, timing, wait| match &self.reports {
-                    Some(Reports::Answering { progress, .. }) => {
-                        progress.attempt(outcome, timing, wait, options.effort);
-                    }
-                    Some(Reports::Listening(progress)) => progress.listened(outcome, timing),
-                    Some(Reports::Helping { progress, tally }) => {
-                        tally.call(outcome, timing);
-                        if let Some(progress) = progress {
-                            progress.helper_model(timing.duration);
-                        }
-                    }
-                    None => {}
-                },
-            },
+            budget,
         );
         if let Ok(AssistantTurn {
             usage: Some(usage), ..
@@ -495,7 +563,7 @@ impl ChatModel for ChatProviderGovernor {
             && usage.input_tokens.is_some()
         {
             self.hint.observe(usage);
-            self.seen.store(messages.len(), Ordering::Relaxed);
+            self.seen.store(original_len, Ordering::Relaxed);
         }
         result
     }
@@ -649,9 +717,12 @@ mod tests {
             .unwrap();
         let charges = capture.events_where("meter", &[("message", "model call charged")]);
         assert_eq!(charges.len(), 1);
-        for record in [span, &charges[0]] {
+        for (record, effort) in [
+            (span, "gen_ai.request.reasoning.level"),
+            (&charges[0], "model.effort"),
+        ] {
             assert_eq!(record.field("model.name"), Some("local"), "{kind}");
-            assert_eq!(record.field("model.effort"), expected, "{kind}");
+            assert_eq!(record.field(effort), expected, "{kind}");
         }
         assert!(
             records

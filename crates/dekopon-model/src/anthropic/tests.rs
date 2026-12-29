@@ -68,32 +68,44 @@ async fn anthropic_streams_before_stop_and_counts_cache_tokens_once() {
         MockResponse::sse(&format!("{START}{TEXT}{TAIL}")).stalled_after(START.len() + TEXT.len());
     let server = MockServer::start(vec![response]);
     let mut deltas = Vec::new();
-    let turn = client(&server)
-        .generate(
-            GenerateRequest {
-                messages: &[ModelMessage::user_with_parts(vec![
-                    ContentPart::Text("look".into()),
-                    ContentPart::Image {
-                        mime: "image/png".into(),
-                        data: DiskBlob::from_bytes(&image).unwrap().into(),
-                    },
-                ])],
-                tools: &[],
-                options: &CompletionOptions::default(),
-            },
-            &mut |event| {
-                if let TurnEvent::TextDelta(text) = event {
-                    if deltas.is_empty() {
-                        release.send(()).unwrap();
-                    }
-                    deltas.push(text.as_str().to_owned());
+    let (turn, span) = crate::trace_capture::exported_model_span(client(&server).generate(
+        GenerateRequest {
+            messages: &[ModelMessage::user_with_parts(vec![
+                ContentPart::Text("look".into()),
+                ContentPart::Image {
+                    mime: "image/png".into(),
+                    data: DiskBlob::from_bytes(&image).unwrap().into(),
+                },
+            ])],
+            tools: &[],
+            options: &CompletionOptions::default(),
+        },
+        &mut |event| {
+            if let TurnEvent::TextDelta(text) = event {
+                if deltas.is_empty() {
+                    release.send(()).unwrap();
                 }
-                ControlFlow::Continue(())
-            },
-            &control(),
-        )
-        .await
-        .unwrap();
+                deltas.push(text.as_str().to_owned());
+            }
+            ControlFlow::Continue(())
+        },
+        &control(),
+    ))
+    .await;
+    let turn = turn.unwrap();
+    crate::trace_capture::assert_answer(
+        &span,
+        "anthropic",
+        "anthropic",
+        ("chat", "claude"),
+        &[
+            ("gen_ai.usage.input_tokens", 7 + 11 + 101),
+            ("gen_ai.usage.cache_read.input_tokens", 101),
+            ("gen_ai.usage.cache_write.input_tokens", 11),
+            ("gen_ai.usage.output_tokens", 8),
+            ("usage.total_tokens", 127),
+        ],
+    );
     assert_eq!(deltas, ["first", " second"]);
     assert_eq!(turn.content.as_deref(), Some("first second"));
     assert_eq!(
@@ -201,19 +213,7 @@ async fn anthropic_retries_a_silent_disconnect_but_never_replays_visible_text() 
 
 #[tokio::test]
 async fn cancelling_an_anthropic_stream_stops_the_read() {
-    let (response, ready, release) = MockResponse::sse(START).stalled();
-    let server = MockServer::start(vec![response]);
-    let (cancel, watch) = tokio::sync::watch::channel(false);
-    let control = TurnControl::new(watch, Duration::from_secs(10)).unwrap();
-    let client = client(&server);
-    let mut call = ModelCall::default();
-    let (result, ()) = tokio::join!(call.generate(&client, &control), async {
-        ready.await.unwrap();
-        cancel.send(true).unwrap();
-    });
-    drop(release);
-    assert!(matches!(result, Err(InferenceError::Cancelled)));
-    assert!(call.text.is_empty());
+    crate::mock::assert_stream_cancelled(MockResponse::sse(START), client).await;
 }
 
 #[tokio::test]

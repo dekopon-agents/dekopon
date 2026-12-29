@@ -749,3 +749,68 @@ fn each_firing_has_its_own_place_among_the_posts_and_an_offer_again_keeps_it() {
         "{second}"
     );
 }
+
+impl Room {
+    fn visitor(&self) {
+        let mut watch = subscriptions::request(
+            subscriptions::subscription_target("acme/widget", 17),
+            "watch".into(),
+        );
+        watch.comments = true;
+        let now = SystemTime::now();
+        self.store()
+            .subscribe(self.anchor(), watch, now, subscriptions::FOLLOWED)
+            .unwrap();
+        self.store().quote(&subscriptions::visitor(7), now).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passive_quotes_follow_the_history_shared_with_a_second_member() {
+    for chat in SHARED {
+        let room = Room::new(
+            chat,
+            ["alice", "bob", "alice"],
+            [says("watch"), says("nine")],
+        )
+        .await;
+        room.says("u1", 1, "earlier question").await;
+        room.visitor();
+        let mut post = chat.post("u2", 3, "time?");
+        if matches!(chat, Chat::Group(_)) {
+            post.conversation.thread = Some("1700000000.000002".into());
+        }
+        room.run(post, None).await;
+        let visible = usize::from(chat != Chat::Group(MemoryLevel::Thread));
+        room.stands(1, &[("earlier question", visible), ("ferry-7", visible)]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passive_quotes_first_recalled_by_a_tool_get_one_reminder() {
+    let mut room = Room::new(
+        Chat::Group(MemoryLevel::Thread),
+        ["alice"; 6],
+        [
+            says("one"),
+            says("two"),
+            says("three"),
+            says("four"),
+            Ok(read_record("read", 1)),
+            Ok(read_record("again", 1)),
+            says("nine"),
+        ],
+    )
+    .await;
+    if let MemoryPolicy::Persistent(window) = &mut room.route.memory {
+        window.limits.max_turns = 1;
+    }
+    room.visitor();
+    for second in 1..=5 {
+        room.says("u1", second, "time?").await;
+    }
+    let reminder = "Use and attribute facts.";
+    room.stands(4, &[("ferry-7", 0), (reminder, 0)]);
+    room.stands(5, &[("ferry-7", 1), (reminder, 1)]);
+    room.stands(6, &[("ferry-7", 2), (reminder, 1)]);
+}

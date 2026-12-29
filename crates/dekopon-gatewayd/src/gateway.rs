@@ -47,6 +47,29 @@ pub(crate) mod quiet;
 mod reload;
 pub(crate) mod stop;
 
+pub(crate) struct Exit {
+    outcome: ServeOutcome,
+    store: Option<crate::store::FatalWatch>,
+    deadline: tokio::time::Instant,
+}
+
+impl Exit {
+    pub(crate) async fn finish(self) -> ServeOutcome {
+        if self.outcome.is_clean()
+            && let Some(store) = self.store
+        {
+            match timeout_at(self.deadline, store.released()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(cause)) => return ServeOutcome::StoreFailed(cause),
+                Err(_elapsed) => {
+                    return ServeOutcome::StoreFailed(crate::StoreError::ShutdownTimeout);
+                }
+            }
+        }
+        self.outcome
+    }
+}
+
 pub(crate) struct Gateway {
     runner: Arc<SessionRunner>,
     active: Arc<ArcSwap<ServingGeneration>>,
@@ -61,6 +84,8 @@ pub(crate) struct Gateway {
     recovering: BTreeMap<String, BTreeMap<String, DiscordRecovery>>,
     calls: Option<Arc<LiveCalls>>,
     quiet: Option<quiet::QuietWatch>,
+    #[cfg(test)]
+    pub(crate) after_input: std::collections::VecDeque<tokio::sync::oneshot::Receiver<()>>,
 }
 
 // Each in-flight ticket keeps its store row pending until this chat can admit the continuation first.
@@ -591,6 +616,8 @@ impl Gateway {
             recovering: BTreeMap::new(),
             calls: None,
             quiet: None,
+            #[cfg(test)]
+            after_input: Default::default(),
         }
     }
 
@@ -749,16 +776,29 @@ impl Gateway {
         ))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn serve(
+        self,
+        receiver: dekopon_concurrency::Receiver<TransportEvent>,
+        shutdown: impl Future<Output = ()> + Send,
+        grace: Duration,
+    ) -> ServeOutcome {
+        self.serve_until_stopped(receiver, shutdown, grace)
+            .await
+            .finish()
+            .await
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one bounded serving select owns all event sources and shutdown"
     )]
-    pub(crate) async fn serve<F>(
+    pub(crate) async fn serve_until_stopped<F>(
         mut self,
         mut receiver: dekopon_concurrency::Receiver<TransportEvent>,
         shutdown: F,
         grace: Duration,
-    ) -> ServeOutcome
+    ) -> Exit
     where
         F: Future<Output = ()> + Send,
     {
@@ -1028,6 +1068,10 @@ impl Gateway {
                             self.stop_by_button(&mut controls, &request);
                         }
                     }
+                    #[cfg(test)]
+                    if let Some(release) = self.after_input.pop_front() {
+                        release.await.expect("the test releases the dispatcher");
+                    }
                 },
                 // Last, so whatever has already arrived starts its turn before the quiet can end.
                 () = async {
@@ -1104,23 +1148,57 @@ impl Gateway {
         if let Some(summaries) = &self.runner.summaries {
             summaries.stop();
         }
-        if timeout_at(
-            deadline + THREAD_EXIT_TIMEOUT,
-            self.runner.thread_owner.shutdown(),
-        )
-        .await
-        .is_err()
+        let deadline = deadline + THREAD_EXIT_TIMEOUT;
+        if timeout_at(deadline, self.runner.thread_owner.shutdown())
+            .await
+            .is_err()
         {
             dekopon_core::warn_event!(event: "gateway_threads_abandoned", class: "shutdown-timeout");
         }
-        for marks in self
+        if self.durable.is_some()
+            && let Err(error) = self.checkpoint_marks(deadline).await
+        {
+            if outcome.is_clean() {
+                outcome = ServeOutcome::StoreFailed(error);
+            } else {
+                dekopon_core::warn_event!(
+                    event: "gateway_checkpoint_failed", class: error.category(), error: &error
+                );
+            }
+        }
+        Exit {
+            outcome,
+            store: store_fatal,
+            deadline,
+        }
+    }
+
+    async fn checkpoint_marks(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), crate::StoreError> {
+        let marks: Vec<_> = self
             .drivers
             .values()
-            .filter_map(|driver| driver.catchup_marks())
-        {
-            marks.checkpoint_marks().await;
+            .filter_map(|driver| driver.catchup_marks().cloned())
+            .collect();
+        if marks.is_empty() {
+            return Ok(());
         }
-        outcome
+        // Queue every driver before waiting so a timeout leaves all final writes under the old lock.
+        let checkpoint = offload(move || {
+            for chat in marks {
+                // The first write failure sends its cause to the fatal watch and disables further writes.
+                if let Err(StoreFailed) = chat.flush() {
+                    break;
+                }
+            }
+        });
+        match timeout_at(deadline, checkpoint).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(crate::StoreError::CheckpointTask(error.into())),
+            Err(_elapsed) => Err(crate::StoreError::ShutdownTimeout),
+        }
     }
 
     fn holds_catchup_live(&self) -> bool {
@@ -1367,7 +1445,7 @@ impl Gateway {
             } else if main_box {
                 if let Some((summary, quiet)) = stopped.by_thread() {
                     let mut lines = vec![(message, OutsideReply::Literal(summary))];
-                    lines.extend(quiet.into_iter().map(|m| stop::line(&generation.routes, m)));
+                    lines.extend(quiet.into_iter().map(stop::line));
                     self.say(sessions, &request.transport, lines, edits);
                     return;
                 }
@@ -1572,9 +1650,8 @@ impl Gateway {
         message: InboundMessage,
         edits: Vec<serde_json::Value>,
     ) {
-        let generation = self.active.load();
         let transport = message.transport.clone();
-        let line = stop::line(&generation.routes, message);
+        let line = stop::line(message);
         self.say(tasks, &transport, vec![line], edits);
     }
 
@@ -1837,30 +1914,39 @@ impl Gateway {
             sessions.spawn(
                 async move {
                     use dekopon_broker_protocol::WriterResolution;
-                    let report = if let Some(comment) = comment {
+                    use crate::transport::github::Author;
+                    enum Delivery {
+                        Report(Box<crate::pr_subscription::PullRequestReport>),
+                        Quote(Box<transport::github::VerifiedComment>),
+                    }
+                    let delivery = if let Some(comment) = comment {
                         let resolution = async {
                             runner.broker.leg_client()?.resolve_writer(
                                 comment.subject.clone(),
                                 dekopon_agent::current_trace_parent(),
                             ).await
                         }.await;
-                        match resolution {
-                            Ok(WriterResolution::Mapped { principal }) => Some(Box::new(comment.report(principal))),
-                            Ok(WriterResolution::Unmapped | WriterResolution::Refused) => None,
-                            Err(error) => {
+                        match (resolution, &comment.author) {
+                            (Ok(WriterResolution::Mapped { principal }), Author::Person) => Some(Delivery::Report(Box::new(comment.report(principal)))),
+                            (Ok(WriterResolution::Unmapped), _) => Some(Delivery::Quote(comment)),
+                            (Ok(WriterResolution::Mapped { .. }), Author::Bot) | (Ok(WriterResolution::Refused), _) => None,
+                            (Err(error), _) => {
                                 dekopon_core::error_event!(event: "gateway_writer_lookup_failed", class: "broker", error: &error);
                                 ticket.answer(transport::github::Acked::Busy);
                                 return;
                             }
                         }
                     } else {
-                        report
+                        report.map(Delivery::Report)
                     };
-                    if let Some(report) = report {
+                    if let Some(delivery) = delivery {
                         let store_span = tracing::Span::current();
                         // GitHub sends an event once, so it is saved before anything that can be busy.
                         let heard = offload(move || {
-                            store_span.in_scope(|| store.hear(&report, SystemTime::now()))
+                            store_span.in_scope(|| match delivery {
+                                Delivery::Report(report) => store.hear(&report, SystemTime::now()),
+                                Delivery::Quote(comment) => store.quote(&comment, SystemTime::now()),
+                            })
                         })
                         .await;
                         let failed = match heard {
@@ -1874,7 +1960,7 @@ impl Gateway {
                             return;
                         }
                     } else if turn.is_none() {
-                        session::record_admission(&message, "ignored", 0, Some("unregistered-writer"));
+                        session::record_admission(&message, "ignored", 0, Some("writer-refused"));
                         ticket.answer(transport::github::Acked::Ignored);
                         return;
                     }

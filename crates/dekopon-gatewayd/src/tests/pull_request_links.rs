@@ -31,7 +31,7 @@ async fn refused_ambient_link_then_mention(
     reason: &str,
     reply: &str,
 ) {
-    for experience in [SlackExperience::Classic, SlackExperience::Agent] {
+    {
         let (capture, _guard) = capture_spans();
         let fixture = SlackFollowFixture::with_pull_request_links(true).await;
         let socket = spawn_socket_mock(vec![
@@ -50,8 +50,7 @@ async fn refused_ambient_link_then_mention(
             ),
         ]);
         let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-        let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
-            .with_generation(fixture.generation.clone());
+        let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
         transport.connect().await.unwrap();
         let ambient = next_message(&mut transport).await;
         let mentioned = next_message(&mut transport).await;
@@ -130,7 +129,7 @@ async fn refused_ambient_link_then_mention(
 #[tokio::test(flavor = "multi_thread")]
 async fn only_configured_unaddressed_human_channel_matches_are_admitted() {
     for keyed in [false, true] {
-        for experience in [SlackExperience::Classic, SlackExperience::Agent] {
+        {
             let fixture = SlackFollowFixture::with_pull_request_links(keyed).await;
             let mut bot = channel_message("u9xyz", "1700000000.000002", None, PR);
             bot["bot_id"] = json!("BOTHER");
@@ -174,8 +173,7 @@ async fn only_configured_unaddressed_human_channel_matches_are_admitted() {
                     .collect(),
             );
             let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-            let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
-                .with_generation(fixture.generation.clone());
+            let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
             transport.connect().await.unwrap();
             let reply = next_message(&mut transport).await;
             assert_eq!(
@@ -234,12 +232,7 @@ async fn an_ambient_pr_link_gains_no_forward_from_a_late_unfurl() {
         ),
     ]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-    let mut transport = slack_with(
-        &http.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    )
-    .with_generation(fixture.generation.clone());
+    let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
     transport.connect().await.unwrap();
     let ambient = next_message(&mut transport).await;
     assert!(ambient.trigger_instructions.is_some());
@@ -264,7 +257,7 @@ fn follow_listing() -> ResponseEnvelope {
 #[tokio::test]
 async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
     for mapped in [false, true] {
-        for experience in [SlackExperience::Classic, SlackExperience::Agent] {
+        {
             let (capture, _guard) = capture_spans();
             let fixture = SlackFollowFixture::with_pull_request_links(true).await;
             let event = channel_message(
@@ -285,8 +278,7 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
                 }
                 fallback(path, body)
             });
-            let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
-                .with_generation(fixture.generation.clone());
+            let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
             transport.connect().await.unwrap();
             let inbound = next_message(&mut transport).await;
             assert_eq!(inbound.addressed, Some(false));

@@ -1180,14 +1180,13 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len(),
     );
-    let server = LoopbackServer::once(response.as_bytes());
+    let server = LoopbackServer::answering(2, move |_| response.as_bytes().to_vec());
     let authority = server.authority().to_owned();
     let mut constraints = loopback_constraints(&authority);
-    constraints
-        .http
-        .as_mut()
-        .expect("HTTP grant")
-        .max_response_bytes = 128;
+    let grant = constraints.http.as_mut().expect("HTTP grant");
+    grant.allowed_methods.push("POST".into());
+    grant.max_response_bytes = 128;
+    grant.max_request_bytes = 256;
     let broker = TestBroker::new(
         "broker-response-byte-limit",
         registry,
@@ -1196,32 +1195,75 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
     )
     .build()
     .expect("HTTP constraints match the provider and host ceilings");
-    let result = invoke_as(
-        &broker,
-        "caller",
-        "provider-test",
-        request(
-            "invoke-oversized-response",
-            "http-probe.fetch",
-            json!({"uri": format!("http://{authority}/large")}),
-        ),
-    )
-    .await
-    .expect("the host refusal is returned as an invocation result");
-    assert_eq!(result.result.error.as_deref(), Some("byte-limit"));
-    assert_eq!(
-        result
-            .result
-            .detail
-            .as_ref()
-            .map(|detail| detail.code.as_str()),
-        Some("maxResponseBytes")
+    let warning = format!(
+        ". The POST to {authority} may have gone through. Sending it again could do it twice."
     );
-    let wire = server.request_text();
-    let mut lines = wire.lines();
-    assert_eq!(lines.next(), Some("GET /large HTTP/1.1"));
-    assert!(lines.any(|line| line.eq_ignore_ascii_case(&format!("host: {authority}"))));
-    assert!(!wire.to_ascii_lowercase().contains("authorization:"));
+    for (id, method, data, key, prefix, suffix, status) in [
+        (
+            "read",
+            "GET",
+            "",
+            "maxResponseBytes",
+            "the grant allows 128 bytes and the response is at least ",
+            "",
+            1,
+        ),
+        (
+            "write",
+            "POST",
+            "",
+            "maxResponseBytes",
+            "the grant allows 128 bytes and the response is at least ",
+            warning.as_str(),
+            5,
+        ),
+        (
+            "unsent",
+            "POST",
+            body.as_str(),
+            "maxRequestBytes",
+            "the grant allows 256 bytes and the request is at least ",
+            "",
+            1,
+        ),
+    ] {
+        let result = invoke_as(
+            &broker,
+            "caller",
+            "provider-test",
+            request(
+                id,
+                "http-probe.fetch",
+                json!({"uri": format!("http://{authority}/large"), "method": method, "body": data}),
+            ),
+        )
+        .await
+        .expect("the host refusal is returned as an invocation result")
+        .result;
+        assert_eq!(result.error.as_deref(), Some("byte-limit"));
+        assert_eq!(
+            result.exit_status.map_or(1, std::num::NonZeroU8::get),
+            status
+        );
+        let detail = result.detail.unwrap();
+        assert_eq!(detail.code, key);
+        let size = detail
+            .message
+            .strip_prefix(prefix)
+            .unwrap()
+            .strip_suffix(&format!(" bytes{suffix}"))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert!(size >= body.len());
+        if data.is_empty() {
+            let wire = server.request_text();
+            let mut lines = wire.lines();
+            assert_eq!(lines.next().unwrap(), format!("{method} /large HTTP/1.1"));
+            assert!(lines.any(|line| line.eq_ignore_ascii_case(&format!("host: {authority}"))));
+            assert!(!wire.to_ascii_lowercase().contains("authorization:"));
+        }
+    }
     assert!(server.recorded().is_empty());
     server.join();
 }
@@ -1304,9 +1346,10 @@ async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let authority = listener.local_addr().unwrap().to_string();
     let broker = broker_with_total_memory(8 * MIB, &authority).await;
-    for (method, expected) in [
+    for (method, status, expected) in [
         (
             "POST",
+            5,
             format!(
                 "The broker ran out of memory for this call. The POST to {authority} was sent and \
                  answered, so it may have gone through. Check before trying again."
@@ -1314,6 +1357,7 @@ async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered(
         ),
         (
             "GET",
+            75,
             "The broker ran out of memory for this call.".to_owned(),
         ),
     ] {
@@ -1339,7 +1383,9 @@ async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered(
             serve
         );
         assert!(sent.starts_with(format!("{method} /private-path").as_bytes()));
-        assert_eq!(ran_out_of_memory(&result.unwrap()), expected);
+        let result = result.unwrap();
+        assert_eq!(result.result.exit_status.unwrap().get(), status);
+        assert_eq!(ran_out_of_memory(&result), expected);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), listener.accept())
                 .await
@@ -1373,6 +1419,7 @@ async fn a_call_with_no_memory_to_start_says_it_sent_no_request() {
         refused
     };
     let (_, _, refused) = tokio::join!(call("invoke-first"), call("invoke-second"), third);
+    assert_eq!(refused.result.exit_status.unwrap().get(), 75);
     assert_eq!(
         ran_out_of_memory(&refused),
         "The broker ran out of memory for this call. This command sent no request itself."
@@ -1454,6 +1501,7 @@ async fn a_timeout_after_an_answered_read_names_the_unanswered_write() {
         assert!(wire.contains(&format!("\r\nhost: {authority}\r\n")));
         assert!(!wire.contains("authorization:"));
     }
+    assert_eq!(result.exit_status.unwrap().get(), 5);
     assert_eq!(result.error.as_deref(), Some("provider-timeout"));
     let message = format!(
         "The POST to {authority} got no answer in time, so it may have gone through. \
@@ -3409,57 +3457,97 @@ fn identity_directory_rejects_duplicates_and_resolves_exactly() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_capability_without_a_constraint_set_fails_closed_at_both_layers() {
-    let error = TestBroker::new(
-        "broker-unconstrained-capability",
-        probe_registry(BrokerHostLimits::default()).await,
-        probe_engine(
-            &probe_policy("caller", "provider-test", "cli-probe.reverse"),
-            ["caller"],
-        ),
-        catalog([(
-            "cli-probe.upper",
-            set("cli-probe", ExecutionConstraints::default()),
-        )]),
+    let registry = probe_registry(BrokerHostLimits::default()).await;
+    let world = PolicyWorld::new(
+        [principal("caller")],
+        registry
+            .capabilities()
+            .map(|(provider, capability)| (capability.id.clone(), provider.clone())),
     )
-    .build()
-    .expect_err("a grant nothing knows how to execute must refuse startup");
-    assert!(matches!(
-        error,
-        BrokerBuildError::UnconstrainedCapability { capability } if capability.as_str() == "cli-probe.reverse"
-    ));
-
-    let unscoped = r#"@id("caller-unconstrained")
-        permit(principal == Dekopon::Principal::"caller", action, resource);"#;
-    for (leniency, policy) in [
-        (Leniency::Strict, unscoped.to_owned()),
-        (
-            Leniency::Tolerant,
-            probe_policy("caller", "provider-test", "cli-probe.reverse"),
-        ),
-    ] {
-        let (broker, warnings) = TestBroker::new(
+    .unwrap()
+    .with_action_groups(
+        [(
+            "test:commands".into(),
+            ["cli-probe.reverse".parse().unwrap()].into(),
+        )]
+        .into(),
+    );
+    let start = |action: &str, commands: &[&str], leniency| {
+        let policy = format!(
+            r#"{}
+               @id("caller-commands")
+               permit(principal == Dekopon::Principal::"caller",
+                      {action}, resource == Dekopon::Provider::"cli-probe");"#,
+            agent_prompt_policy("caller", "provider-test", GATEWAY)
+        );
+        TestBroker::new(
             "broker-unconstrained-capability",
-            probe_registry(BrokerHostLimits::default()).await,
-            probe_engine(&policy, ["caller"]),
-            catalog([(
-                "cli-probe.upper",
-                set("cli-probe", ExecutionConstraints::default()),
-            )]),
+            registry.clone(),
+            PolicyEngine::new(&policy, &world).unwrap(),
+            catalog(
+                commands
+                    .iter()
+                    .map(|&command| (command, set("cli-probe", ExecutionConstraints::default()))),
+            ),
         )
         .start(leniency)
-        .expect("an unnamed or tolerated unexecutable grant starts");
+    };
+    let upper = &["cli-probe.upper"];
+    let both = &["cli-probe.upper", "cli-probe.reverse"];
+    let unused = StartupWarning::UnreachableCapability {
+        capability: "cli-probe.upper".parse().unwrap(),
+    };
+    let missing = StartupWarning::UnconstrainedCapability {
+        capability: "cli-probe.reverse".parse().unwrap(),
+    };
+    for leniency in [Leniency::Strict, Leniency::Tolerant] {
+        let (_, warnings) = start(
+            r#"action == Dekopon::Action::"cli-probe.upper""#,
+            upper,
+            leniency,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    let named = [
+        r#"action == Dekopon::Action::"cli-probe.reverse""#,
+        r#"action in Dekopon::Action::"test:commands""#,
+        r#"action in [Dekopon::Action::"test:commands", Dekopon::Action::"cli-probe.reverse"]"#,
+    ];
+    for action in named {
+        let error = start(action, upper, Leniency::Strict).expect_err(action);
+        assert!(matches!(
+            error,
+            BrokerBuildError::UnconstrainedCapability { capability }
+                if capability.as_str() == "cli-probe.reverse"
+        ));
+        for leniency in [Leniency::Strict, Leniency::Tolerant] {
+            let (broker, warnings) = start(action, both, leniency).unwrap();
+            assert_eq!(warnings, std::slice::from_ref(&unused), "{action}");
+            let listed = broker.capabilities(&session("caller", "provider-test"));
+            assert!(
+                matches!(listed.as_slice(), [only] if only.capability.id.as_str() == "cli-probe.reverse")
+            );
+        }
+    }
+
+    let expected = [unused, missing];
+    for (action, leniency) in [
+        ("action", Leniency::Strict),
+        (
+            r#"action in Dekopon::Action::"cli-probe:*""#,
+            Leniency::Strict,
+        ),
+    ]
+    .into_iter()
+    .chain(named.map(|action| (action, Leniency::Tolerant)))
+    {
+        let (broker, warnings) = start(action, upper, leniency).unwrap();
         if leniency == Leniency::Tolerant {
-            assert_eq!(warnings.len(), 2, "{warnings:?}");
-            assert!(matches!(
-                &warnings[0],
-                StartupWarning::UnreachableCapability { capability }
-                    if capability.as_str() == "cli-probe.upper"
-            ));
-            assert!(matches!(
-                &warnings[1],
-                StartupWarning::UnconstrainedCapability { capability }
-                    if capability.as_str() == "cli-probe.reverse"
-            ));
+            assert_eq!(warnings, expected, "{action}");
+        } else {
+            assert!(warnings.is_empty(), "{warnings:?}");
         }
         let result = invoke_as(
             &broker,

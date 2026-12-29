@@ -57,6 +57,14 @@ impl RemoteText {
         }
     }
 
+    #[must_use]
+    pub fn code(&self) -> Option<&str> {
+        match &self.0 {
+            Remote::Code(code) => Some(code),
+            Remote::Prose(_) => None,
+        }
+    }
+
     /// How a logged cause chain prints this text.
     #[must_use]
     pub fn logged(&self) -> Cow<'_, str> {

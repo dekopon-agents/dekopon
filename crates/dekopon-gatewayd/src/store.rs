@@ -57,6 +57,10 @@ pub enum StoreError {
     },
     #[error("another gateway owns the durable store at {path}")]
     Owned { path: PathBuf },
+    #[error("the gateway could not release the durable store before the shutdown deadline")]
+    ShutdownTimeout,
+    #[error("the final chat checkpoint task failed")]
+    CheckpointTask(#[source] dekopon_core::TaskOutcome),
     #[error("the durable store schema {found} is newer than this gateway's {known}")]
     SchemaTooNew {
         found: SchemaVersion,
@@ -97,6 +101,8 @@ impl StoreError {
             Self::Io { .. } => "io",
             Self::Sqlite { .. } => "sqlite",
             Self::Owned { .. } => "owned",
+            Self::ShutdownTimeout => "shutdown-timeout",
+            Self::CheckpointTask(_) => "checkpoint-task",
             Self::SchemaTooNew { .. } => "schema-too-new",
             Self::MigrationFailed { .. } => "migration-failed",
             Self::UpgradeUndone { .. } => "upgrade-undone",
@@ -112,6 +118,8 @@ impl StoreError {
             }
             Self::Helper(_)
             | Self::Owned { .. }
+            | Self::ShutdownTimeout
+            | Self::CheckpointTask(_)
             | Self::SchemaTooNew { .. }
             | Self::MigrationFailed { .. }
             | Self::UpgradeUndone { .. }
@@ -212,10 +220,11 @@ pub(crate) enum Persistence {
 }
 
 pub(crate) struct DurableStore {
-    _owner: dekopon_concurrency::FileLockGuard,
     path: PathBuf,
     connection: Mutex<rusqlite::Connection>,
     migrated: bool,
+    // Drop SQLite before releasing the sidecar, then close the fatal channel to signal release.
+    _owner: dekopon_concurrency::FileLockGuard,
     fatal: StoreFatal,
 }
 
@@ -304,10 +313,10 @@ impl DurableStore {
         let (sender, receiver) = oneshot::channel();
         Ok(Acquired {
             store: Arc::new(Self {
-                _owner: owner,
                 path: path.clone(),
                 connection: Mutex::new("gateway.store", connection),
                 migrated: migration.is_some(),
+                _owner: owner,
                 fatal: StoreFatal {
                     first: Mutex::new("store.first_error", Some(sender)),
                 },
@@ -607,6 +616,13 @@ impl DurableStore {
 }
 
 impl FatalWatch {
+    pub(crate) async fn released(self) -> Result<(), StoreError> {
+        match dekopon_concurrency::wait("gateway.store_release", self.0).await {
+            Ok(error) => Err(error),
+            Err(_closed) => Ok(()),
+        }
+    }
+
     pub(crate) async fn failed(&mut self) -> StoreError {
         match (&mut self.0).await {
             Ok(error) => error,

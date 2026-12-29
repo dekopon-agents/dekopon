@@ -72,17 +72,12 @@ impl Job {
             transport: "scientist-slack".to_owned(),
             detail,
             settings: LivenessSettings {
-                mode: LivenessMode::Native,
                 progress,
-                cancel_button: true,
                 ..Default::default()
             },
-            keep_alive: KeepAlive::default(),
-            liveness: Arc::default(),
             cancellation: cancellation.clone(),
             max_duration: None,
             visibility,
-            answer: crate::progress::AnswerPlace::Progress,
             sign: None,
         });
         sink.emit(ProgressEvent::Started {
@@ -136,7 +131,7 @@ impl Job {
 }
 
 fn driver(base: &str) -> Arc<dyn ChatDriver> {
-    slack_with(base, SlackExperience::Classic, LivenessConfig::default()).driver()
+    slack(base).driver()
 }
 
 fn taken() -> ScriptedSlack {
@@ -211,7 +206,7 @@ async fn a_job_leaves_one_card_of_ticked_steps_above_a_separate_answer() {
     assert_eq!(posts.len(), 2, "{posts:?}");
     assert_eq!(rows(&posts[0]), [row(words[0], "in_progress")]);
     assert!(title(&posts[0]).starts_with("Reading the pull request · step 1 · "));
-    assert_eq!(posts[0]["blocks"][1]["elements"][0]["text"]["text"], "Stop");
+    assert_eq!(posts[0]["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(posts[1]["text"], ANSWER);
     assert_eq!(posts[1]["thread_ts"], posts[0]["thread_ts"]);
     let edits = slack.of("chat.update");
@@ -223,7 +218,10 @@ async fn a_job_leaves_one_card_of_ticked_steps_above_a_separate_answer() {
     let mut block_ids: Vec<_> = posts[..1]
         .iter()
         .chain(&edits)
-        .map(|body| plan(body)["block_id"].to_string())
+        .map(|body| {
+            assert_eq!(body["blocks"].as_array().unwrap().len(), 1);
+            plan(body)["block_id"].to_string()
+        })
         .collect();
     assert!(
         block_ids.iter().all(|id| id.contains("1700000000.000001")),
@@ -261,11 +259,7 @@ async fn two_turns_on_one_message_draw_cards_with_different_ids() {
 #[tokio::test]
 async fn the_agent_status_stays_on_beside_the_card_until_the_answer() {
     let slack = taken();
-    let agent = slack_with(
-        &slack.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
+    let agent = crate::tests::slack(&slack.base);
     let job = Job::on(&agent.driver(), CHANNEL);
     job.begin("Reading").await;
     slack.reached("chat.postMessage", 1).await;
@@ -902,12 +896,7 @@ async fn a_long_list_under_one_item_leaves_out_its_oldest_steps_and_says_so() {
 
 #[tokio::test]
 async fn a_checklist_ends_finished_after_every_plain_note_is_used_up_in_each_mode() {
-    for mode in [
-        ProgressSurface::Auto,
-        ProgressSurface::Message,
-        ProgressSurface::Off,
-        ProgressSurface::Card,
-    ] {
+    for mode in [ProgressSurface::Off, ProgressSurface::Card] {
         let slack = ScriptedSlack::start(|method, _| match method {
             "chat.update" => Reply::Refused("cant_update_message"),
             _ => Reply::Taken,
@@ -1010,7 +999,13 @@ async fn a_card_says_when_the_model_provider_is_having_trouble() {
     let job = Job::start(&slack);
     let deadline = Instant::now() + Duration::from_secs(90);
     job.sink.emit(ProgressEvent::Retrying { deadline });
-    settle().await;
+    slack.reached("assistant.threads.setStatus", 1).await;
+    assert!(
+        last(&slack, "assistant.threads.setStatus")["status"]
+            .as_str()
+            .unwrap()
+            .contains("Retrying")
+    );
     assert!(slack.of("chat.postMessage").is_empty(), "no card yet");
     job.sink.emit(ProgressEvent::RetryAnswered);
     job.quick_step(1);
@@ -1033,7 +1028,6 @@ async fn a_card_says_when_the_model_provider_is_having_trouble() {
 pub(super) fn liveness_with(progress: ProgressSurface) -> Arc<ResolvedLiveness> {
     Arc::new(ResolvedLiveness {
         settings: LivenessSettings {
-            mode: LivenessMode::Native,
             progress,
             ..Default::default()
         },
@@ -1048,8 +1042,6 @@ async fn a_shared_card_always_asks_for_words_and_draws_the_chosen_detail() {
         (ProgressSurface::Card, ProgressDetail::Plain, true),
         (ProgressSurface::Card, ProgressDetail::Detailed, false),
         (ProgressSurface::Card, ProgressDetail::Off, false),
-        (ProgressSurface::Auto, ProgressDetail::Plain, false),
-        (ProgressSurface::Message, ProgressDetail::Plain, false),
         (ProgressSurface::Off, ProgressDetail::Plain, false),
     ] {
         let card = mode == ProgressSurface::Card;
@@ -1099,10 +1091,6 @@ async fn a_shared_card_always_asks_for_words_and_draws_the_chosen_detail() {
             ("system".to_owned(), "Answer briefly.".to_owned()),
             "{mode:?} {untagged}"
         );
-        // Without Slack's agent status, both write the answer into the message they posted.
-        if let ProgressSurface::Message | ProgressSurface::Auto = mode {
-            continue;
-        }
         let posts = slack.of("chat.postMessage");
         let shown = card && detail != ProgressDetail::Off;
         assert_eq!(posts.len(), 1 + usize::from(shown), "{mode:?}: {posts:?}");
@@ -1129,7 +1117,7 @@ async fn a_shared_card_always_asks_for_words_and_draws_the_chosen_detail() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_classic_direct_message_gets_its_card_beside_its_answer() {
+async fn a_direct_message_gets_its_card_beside_its_answer() {
     let event = direct_message("u9xyz", "1700000000.000001", "Where is it?");
     let socket = spawn_socket_mock(vec![events_envelope("start", event)]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
@@ -1173,7 +1161,7 @@ async fn a_classic_direct_message_gets_its_card_beside_its_answer() {
     assert!(footer.starts_with("› portable · 3 steps · "), "{footer}");
     assert_eq!(posts[1]["text"], ANSWER);
     for post in posts {
-        assert!(post.get("thread_ts").is_none(), "{post}");
+        assert_eq!(post["thread_ts"], "1700000000.000001", "{post}");
     }
 }
 
@@ -1186,7 +1174,7 @@ async fn link_and_thumbs_up_turns_share_the_mapped_prefix_and_leave_their_instru
     let route = &mut doc["routes"][0];
     route["conversation"] = json!({"kind":["channel"]});
     route["trigger"] = json!({"match":"/pull/", "instructions":"Review the linked PR."});
-    route["indicators"] = json!({"mode":"native", "progress":"card"});
+    route["indicators"] = json!({"progress":"card"});
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let generation = crate::gateway::CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
@@ -1367,10 +1355,7 @@ fn follow_line(
     Arc::get_mut(runner).unwrap().follow = Some(table);
 }
 
-// Runs a reply in a thread its sender already has with the agent, on an app that shows the
-// agent's own status or on a classic one.
 async fn untagged_reply(
-    experience: SlackExperience,
     follow: bool,
     turns: impl IntoIterator<Item = AssistantTurn>,
 ) -> ScriptedSlack {
@@ -1391,7 +1376,7 @@ async fn untagged_reply(
         runner,
         route,
         inbound,
-        slack_with(&slack.base, experience, LivenessConfig::default()).driver(),
+        crate::tests::slack(&slack.base).driver(),
     )
     .await;
     slack
@@ -1399,10 +1384,10 @@ async fn untagged_reply(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_untagged_reply_from_the_threads_own_person_shows_its_card_and_a_followed_line_none() {
-    for experience in [SlackExperience::Classic, SlackExperience::Agent] {
+    {
         for follow in [false, true] {
             let turns = [script_call("printf found"), answer(ANSWER)];
-            let slack = untagged_reply(experience, follow, turns).await;
+            let slack = untagged_reply(follow, turns).await;
             let mut posts = slack.of("chat.postMessage");
             assert_eq!(posts.pop().expect("an answer")["text"], ANSWER);
             assert_eq!(posts.len(), usize::from(!follow), "{posts:?}");
@@ -1415,12 +1400,12 @@ async fn an_untagged_reply_from_the_threads_own_person_shows_its_card_and_a_foll
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_that_declines_to_answer_leaves_nothing_in_the_thread() {
-    for experience in [SlackExperience::Classic, SlackExperience::Agent] {
-        let slack = untagged_reply(experience, false, [decline_reply()]).await;
+    {
+        let slack = untagged_reply(false, [decline_reply()]).await;
         assert!(slack.of("chat.postMessage").is_empty());
 
         let turns = [script_call("sleep 0.5"), decline_reply()];
-        let slack = untagged_reply(experience, false, turns).await;
+        let slack = untagged_reply(false, turns).await;
         let posts = slack.of("chat.postMessage");
         assert_eq!(posts.len(), 1, "{posts:?}");
         assert_eq!(rows(&posts[0]).len(), 1);
@@ -1433,7 +1418,7 @@ async fn a_reply_that_declines_to_answer_leaves_nothing_in_the_thread() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_followed_decline_before_a_note_leaves_no_card() {
     let turns = [script_call("printf found"), decline_reply()];
-    let slack = untagged_reply(SlackExperience::Agent, true, turns).await;
+    let slack = untagged_reply(true, turns).await;
     assert!(slack.of("chat.postMessage").is_empty());
     assert!(slack.of("chat.delete").is_empty());
 }
@@ -1442,7 +1427,6 @@ fn followed_group_card(
     broker: ResolvedBroker,
     model: &Arc<InterruptibleModel>,
     slack: &ScriptedSlack,
-    experience: SlackExperience,
     working: WorkingReaction,
 ) -> tokio::task::JoinHandle<()> {
     let mut runner = runner_with(broker, Arc::new(Arc::clone(model)), 4);
@@ -1450,9 +1434,6 @@ fn followed_group_card(
     let mut liveness = liveness_with(ProgressSurface::Card);
     let settings = &mut Arc::get_mut(&mut liveness).unwrap().settings;
     settings.working = working;
-    if experience == SlackExperience::Agent {
-        settings.status = IndicatorSurface::Off;
-    }
     let mut inbound = owned_slack_message("Compare them", true);
     inbound.conversation.kind = ConversationKind::GroupDirectMessage;
     inbound.liveness = Some(target(&inbound.conversation.id));
@@ -1462,7 +1443,7 @@ fn followed_group_card(
         runner,
         route,
         inbound,
-        slack_with(&slack.base, experience, LivenessConfig::default()).driver(),
+        crate::tests::slack(&slack.base).driver(),
     ))
 }
 
@@ -1472,13 +1453,7 @@ async fn a_followed_group_card_declined_before_activity_leaves_slack_quiet() {
     let (broker, _requests) = stub_broker(directory.path(), progress_responses(&[])).await;
     let model = InterruptibleModel::new([decline_reply()]);
     let slack = taken();
-    let session = followed_group_card(
-        broker,
-        &model,
-        &slack,
-        SlackExperience::Classic,
-        WorkingReaction::On,
-    );
+    let session = followed_group_card(broker, &model, &slack, WorkingReaction::On);
     model.wait_until_entered().await;
     model.release();
     session.await.unwrap();
@@ -1487,47 +1462,13 @@ async fn a_followed_group_card_declined_before_activity_leaves_slack_quiet() {
 }
 
 #[tokio::test]
-async fn a_followed_group_card_reacts_on_the_tool_before_the_delay() {
-    followed_card_activity(
-        SlackExperience::Classic,
-        WorkingReaction::On,
-        ReactionAt::Tool,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn a_followed_group_card_reacts_on_the_delay_before_the_tool() {
-    followed_card_activity(
-        SlackExperience::Classic,
-        WorkingReaction::On,
-        ReactionAt::Delay,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn a_followed_group_card_keeps_working_off_and_agent_status_off_quiet() {
-    for (experience, working) in [
-        (SlackExperience::Classic, WorkingReaction::Off),
-        (SlackExperience::Agent, WorkingReaction::On),
-    ] {
-        followed_card_activity(experience, working, ReactionAt::Neither).await;
+async fn a_followed_group_card_waits_for_a_note_before_showing_status_and_configured_reaction() {
+    for working in [WorkingReaction::Off, WorkingReaction::On] {
+        followed_card_activity(working).await;
     }
 }
 
-#[derive(Eq, PartialEq)]
-enum ReactionAt {
-    Tool,
-    Delay,
-    Neither,
-}
-
-async fn followed_card_activity(
-    experience: SlackExperience,
-    working: WorkingReaction,
-    reaction: ReactionAt,
-) {
+async fn followed_card_activity(working: WorkingReaction) {
     let directory = temporary();
     let mut responses = progress_responses(&["Comparing"]);
     let note = responses.pop().unwrap();
@@ -1546,62 +1487,32 @@ async fn followed_card_activity(
         2,
     );
     let slack = taken();
-    let deadline = Instant::now() + FOLLOW_ACTIVITY_DELAY;
-    let session = followed_group_card(broker, &model, &slack, experience, working);
+    let session = followed_group_card(broker, &model, &slack, working);
     model.wait_until_entered().await;
     settle().await;
     assert!(slack.calls.lock().is_empty());
-    if reaction != ReactionAt::Tool {
-        pass(FOLLOW_ACTIVITY_DELAY / 2).await;
-        settle().await;
-        assert!(slack.calls.lock().is_empty());
-        pass(FOLLOW_ACTIVITY_DELAY / 2).await;
-        if reaction == ReactionAt::Delay {
-            tokio::time::timeout(Duration::from_secs(2), slack.reached("reactions.add", 1))
-                .await
-                .expect("the delay opens the reaction while the model is waiting");
-        }
-    }
-    let before_tool = slack.of("reactions.add");
+    pass(FOLLOW_ACTIVITY_DELAY).await;
+    settle().await;
+    assert!(slack.calls.lock().is_empty());
     model.release();
     tokio::time::timeout(Duration::from_secs(5), reached.notified())
         .await
         .expect("chat-progress reached the broker");
-    if reaction == ReactionAt::Tool {
-        tokio::time::timeout_at(deadline, slack.reached("reactions.add", 1))
-            .await
-            .expect("tool opens the reaction before the activity delay");
-        settle().await;
-        pass(FOLLOW_ACTIVITY_DELAY).await;
-    }
     settle().await;
-    let before_note = slack.of("reactions.add");
-    let calls = slack.calls.lock().len();
+    assert!(slack.calls.lock().is_empty());
     release.notify_one();
     session.await.unwrap();
 
-    let expected = match reaction {
-        ReactionAt::Tool | ReactionAt::Delay => vec![json!({
-            "channel": CHANNEL, "timestamp": "1700000000.000001", "name": "tangerine"
-        })],
-        ReactionAt::Neither => Vec::new(),
-    };
-    if reaction == ReactionAt::Delay {
-        assert_eq!(before_tool, expected);
-    } else {
-        assert!(before_tool.is_empty());
-    }
-    assert_eq!(before_note, expected);
-    assert_eq!(
-        calls,
-        expected.len(),
-        "only the working reaction before the note"
-    );
+    let expected: Vec<_> = (working == WorkingReaction::On)
+        .then(|| {
+            json!({
+                "channel": CHANNEL, "timestamp": "1700000000.000001", "name": "tangerine"
+            })
+        })
+        .into_iter()
+        .collect();
     assert_eq!(slack.of("reactions.add"), expected);
     assert_eq!(slack.of("reactions.remove"), expected);
-    if !expected.is_empty() {
-        assert_eq!(slack.calls.lock().last().unwrap().0, "reactions.remove");
-    }
     let posts = slack.of("chat.postMessage");
     assert_eq!(posts.len(), 2);
     assert_eq!(rows(&posts[0])[0], row("Reading", "complete"));
@@ -1611,31 +1522,27 @@ async fn followed_card_activity(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_followed_note_shows_prior_steps_and_the_card_disappears_on_decline() {
-    for (kind, experience, detail, notes, reply) in [
+    for (kind, detail, notes, reply) in [
         (
             ConversationKind::Thread,
-            SlackExperience::Classic,
             ProgressDetail::Plain,
             &["plan: A | B", "plan: 2"][..],
             Some(ANSWER),
         ),
         (
             ConversationKind::GroupDirectMessage,
-            SlackExperience::Agent,
             ProgressDetail::Plain,
             &["Comparing"][..],
             Some(ANSWER),
         ),
         (
             ConversationKind::GroupDirectMessage,
-            SlackExperience::Agent,
             ProgressDetail::Plain,
             &["Comparing"][..],
             None,
         ),
         (
             ConversationKind::GroupDirectMessage,
-            SlackExperience::Agent,
             ProgressDetail::Off,
             &["plan: A | B"][..],
             None,
@@ -1673,7 +1580,7 @@ async fn a_followed_note_shows_prior_steps_and_the_card_disappears_on_decline() 
             runner,
             route,
             inbound,
-            slack_with(&slack.base, experience, LivenessConfig::default()).driver(),
+            crate::tests::slack(&slack.base).driver(),
         ));
         model.wait_until_entered().await;
         let prompt = model.prompt(2);
@@ -1717,7 +1624,7 @@ async fn a_followed_note_shows_prior_steps_and_the_card_disappears_on_decline() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_quiet_child_script_gets_hidden_note_feedback_on_stdout_even_in_a_pipeline() {
+async fn a_quiet_child_script_gets_hidden_note_feedback_on_stderr_even_in_a_pipeline() {
     let slack = taken();
     let job = Job::with(
         &driver(&slack.base),
@@ -1750,10 +1657,8 @@ async fn a_quiet_child_script_gets_hidden_note_feedback_on_stdout_even_in_a_pipe
     .await
     .unwrap();
     assert_eq!(outcome.exit_code, dekopon_process::ExitCode::SUCCESS);
-    assert_eq!(
-        outcome.output,
-        format!("{NOT_SHOWN}\n{NOT_SHOWN}\n").as_bytes()
-    );
+    assert!(outcome.output.is_empty());
+    assert_eq!(outcome.stderr, format!("{NOT_SHOWN}\n{NOT_SHOWN}\n"));
     job.answer().await;
     assert_eq!(slack.thread().len(), 1);
 }
@@ -1767,7 +1672,7 @@ async fn replay_checklist_block_ids() {
         note_event("plan: done", None).await,
     ];
     let client = reqwest::Client::new();
-    for mode in [ProgressSurface::Card, ProgressSurface::Message] {
+    for mode in [ProgressSurface::Card, ProgressSurface::Off] {
         let slack = taken();
         let job = Job::with(
             &driver(&slack.base),

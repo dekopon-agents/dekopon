@@ -435,12 +435,9 @@ async fn final_answer(
         transport: "chat".into(),
         detail: ProgressDetail::Plain,
         settings: LivenessSettings::default(),
-        keep_alive: KeepAlive::default(),
-        liveness: Arc::new(ResolvedLiveness::default()),
         cancellation,
         max_duration: None,
         visibility: Visibility::Normal,
-        answer: crate::progress::AnswerPlace::Progress,
         sign: None,
     });
     policy.terminal(Terminal::Answered(answer)).await

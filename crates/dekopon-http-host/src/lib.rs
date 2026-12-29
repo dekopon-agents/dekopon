@@ -291,9 +291,15 @@ fn traced_destination(uri: &str) -> (Option<String>, String) {
 pub enum PolicyViolation {
     Denied(Box<RequestDenial>),
     RedirectRefused,
-    HostCallLimit { max_requests: Option<u32> },
+    HostCallLimit {
+        max_requests: Option<u32>,
+    },
     InvalidHttpRequest,
     ByteLimit(Option<ByteLimitExceeded>),
+    WriteResponseTooLarge {
+        exceeded: ByteLimitExceeded,
+        target: String,
+    },
     Login(Box<UnusableLogin>),
 }
 
@@ -352,7 +358,7 @@ impl PolicyViolation {
             Self::RedirectRefused => "redirect-refused",
             Self::HostCallLimit { .. } => "host-call-limit",
             Self::InvalidHttpRequest => "invalid-http-request",
-            Self::ByteLimit(_) => "byte-limit",
+            Self::ByteLimit(_) | Self::WriteResponseTooLarge { .. } => "byte-limit",
             Self::Login(failure) => failure.code,
         }
     }
@@ -1271,6 +1277,24 @@ pub struct HttpCallEvidence {
     pub usage: Option<HttpUsage>,
 }
 
+impl HttpCallEvidence {
+    #[must_use]
+    pub fn is_write(&self) -> bool {
+        !matches!(self.method.as_str(), "GET" | "HEAD")
+    }
+
+    #[must_use]
+    pub fn write_target(&self) -> Option<String> {
+        self.is_write().then(|| {
+            let host = self
+                .authority
+                .strip_suffix(":443")
+                .unwrap_or(&self.authority);
+            format!("{} to {host}", self.method)
+        })
+    }
+}
+
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_false(value: &bool) -> bool {
     !*value
@@ -1546,6 +1570,7 @@ impl BufferedHttpClient {
     fn open_request_span(&mut self, request: &Request) -> tracing::Span {
         let span = tracing::info_span!(
             "http.request",
+            otel.kind = "client",
             "http.request.method" = tracing::field::Empty,
             "server.address" = tracing::field::Empty,
             "http.response.status_code" = tracing::field::Empty,
@@ -1660,8 +1685,20 @@ impl BufferedHttpClient {
             );
         });
 
-        if violation.is_some() {
-            self.policy_violation = violation;
+        if let Some(violation) = violation {
+            self.policy_violation = Some(
+                if let PolicyViolation::ByteLimit(Some(exceeded)) = violation
+                    && exceeded.key == ByteLimitKey::MaxResponseBytes
+                    && let Some(target) = self
+                        .evidence
+                        .get(evidence_index)
+                        .and_then(HttpCallEvidence::write_target)
+                {
+                    PolicyViolation::WriteResponseTooLarge { exceeded, target }
+                } else {
+                    violation
+                },
+            );
         }
     }
 

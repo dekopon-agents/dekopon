@@ -1036,6 +1036,143 @@ fn pin_ids_map_to_rungs() {
 }
 
 #[test]
+fn a_full_summary_read_reserves_room_for_attribution_and_guidance() {
+    use crate::asset::{MemoryAssets, NativeInputs};
+    use crate::memory::engine::tests::assets::World;
+    use crate::session::quotes::REMINDER;
+    use dekopon_agent::memory::{Item, Quote, Unregistered};
+    use dekopon_agent::memory_tools::Target;
+
+    let world = World::new();
+    let mut record = records::tests::fixture();
+    let by = Unregistered {
+        source: "GitHub comment on issue 17".into(),
+        speaker: "Nemi".into(),
+    };
+    let number = AssetNumber::try_from(1).unwrap();
+    record.original.push(Item::Quote(Quote {
+        by: by.clone(),
+        words: json!("Nine").to_string(),
+    }));
+    record.original.push(Item::Asset(number));
+    let summary = format!("skipHEAD{}TAILstop", "🛳".repeat(4092));
+    let caption = summary.replace("HEAD", "FILE");
+    record.summaries[0] = Slot::Generated(summary.clone());
+    let asset = ArrivedAsset {
+        item: 2,
+        number,
+        kind: AssetKind::Image,
+        bytes: Some(12),
+        summaries: vec![Slot::Generated(caption.clone())],
+    };
+    world
+        .journal
+        .append_record(STEM, &record, vec![asset])
+        .unwrap();
+
+    let id = Target::Record(record.id.0.get());
+    for (target, part, range) in [
+        (id, &summary, Some((0, 16384))),
+        (id, &summary, Some((4, 16380))),
+        (id, &summary, None),
+        (Target::Asset(number), &caption, None),
+    ] {
+        let tools = tools_for(&world.journal, record.grant.clone()).with_assets(MemoryAssets {
+            store: &world.store,
+            access: &world.access,
+            native_inputs: NativeInputs::ALL,
+        });
+        let read = |range| {
+            let MemoryRead::Quoted(page) = tools.read(target, "summary-1", range).unwrap() else {
+                panic!("missing attribution")
+            };
+            assert!(page.len() <= 16384);
+            assert!(page.contains("Generated account of mixed material"));
+            assert!(page.contains(&by.header()));
+            page
+        };
+        let first = read(range);
+        assert!(first.starts_with(REMINDER));
+        let (header, prefix) = first.split_once(&format!("{}\n", by.header())).unwrap();
+        let next = header.lines().find_map(|line| {
+            line.strip_prefix("[gateway: To continue, call read_memory_record with the same target and representationId and range ")
+                .and_then(|range| range.strip_suffix(".]"))
+        }).expect("missing continuation");
+        let (from, to): (u64, u64) = serde_json::from_str(next).unwrap();
+        let (start, end) = range.unwrap_or((0, part.len() as u64));
+        assert_eq!((from, to), (start + prefix.len() as u64, end));
+        assert!(prefix.ends_with('🛳'));
+        let last = read(Some((from, to)));
+        assert!(!last.contains(REMINDER));
+        assert!(!last.contains("read_memory_record"));
+        let (_, suffix) = last.split_once(&format!("{}\n", by.header())).unwrap();
+        assert_eq!(
+            format!("{prefix}{suffix}"),
+            part[start as usize..end as usize]
+        );
+    }
+}
+
+#[test]
+fn a_summary_read_refuses_to_drop_attribution_when_no_character_fits() {
+    use dekopon_agent::memory::{Quote, Unregistered};
+    use dekopon_agent::memory_tools::{Dispatched, Target, dispatch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let tools = tools_for(&journal, grant());
+    let add = |speaker: String| {
+        let mut turn = captured("question", None);
+        turn.original.push(Item::Quote(Quote {
+            by: Unregistered {
+                source: "issue 17".into(),
+                speaker,
+            },
+            words: json!("Nine").to_string(),
+        }));
+        let record = append_turn(&journal, STEM, SystemTime::now(), &turn, Some(plan(1)));
+        assert!(
+            journal
+                .write_slot(STEM, slot(record, 1, Slot::Generated("🛳".into())))
+                .unwrap()
+        );
+        record.0.get()
+    };
+    let short = Target::Record(add("Nemi".into()));
+    let MemoryRead::Quoted(page) = tools_for(&journal, grant())
+        .read(short, "summary-1", None)
+        .unwrap()
+    else {
+        panic!("missing short summary")
+    };
+    assert!(page.starts_with(crate::session::quotes::REMINDER));
+    assert!(page.ends_with("\n🛳"));
+    assert!(!page.contains("read_memory_record"));
+
+    let exact = 16384 - page.len() + "Nemi".len();
+    for width in [exact + 1, 16384] {
+        let call = crate::tests::tool_call(
+            "read",
+            "read_memory_record",
+            json!({"recordId": add("x".repeat(width)), "representationId": "summary-1"}),
+        );
+        let mut messages = Vec::new();
+        assert!(matches!(
+            dispatch(&mut messages, &tools, &call.tool_calls[0]),
+            Ok(Dispatched::Refused)
+        ));
+        assert_eq!(
+            message_text(&messages[0]).1,
+            "No summary character fits with attribution. Try another representation."
+        );
+    }
+    assert_eq!(
+        tools.read(short, "summary-1", None).unwrap(),
+        MemoryRead::Quoted(page)
+    );
+}
+
+#[test]
 fn a_summary_that_is_not_generated_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let journal = open(dir.path());

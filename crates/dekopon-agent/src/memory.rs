@@ -36,6 +36,7 @@ impl Kept {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Item {
+    Quote(Quote),
     Instruction(Kept),
     User(Kept),
     Steer(Kept),
@@ -44,6 +45,35 @@ pub enum Item {
     Exchange(Exchange),
     Asset(AssetNumber),
     Step,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unregistered {
+    pub source: String,
+    pub speaker: String,
+}
+
+impl Unregistered {
+    pub fn header(&self) -> String {
+        format!(
+            "[gateway: {} from {}, not registered here]",
+            self.source, self.speaker
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quote {
+    pub by: Unregistered,
+    pub words: String,
+}
+
+impl Quote {
+    pub fn render(&self) -> String {
+        format!("{}\n{}", self.by.header(), self.words)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -167,7 +197,10 @@ pub enum TurnLine<'a> {
         model: &'a ModelKey,
         opening: &'a [Item],
     },
-    Item(&'a Item),
+    Item {
+        item: &'a Item,
+        script_output: Option<&'a str>,
+    },
     // `replace_instruction` changes the first item after it was handed on.
     Instruction(Option<&'a Kept>),
     Script(&'a Call),
@@ -226,7 +259,14 @@ impl RecordBuilder {
     }
 
     fn push(&mut self, item: Item) {
-        self.tell(TurnLine::Item(&item));
+        self.push_with_output(item, None);
+    }
+
+    fn push_with_output(&mut self, item: Item, script_output: Option<&str>) {
+        self.tell(TurnLine::Item {
+            item: &item,
+            script_output,
+        });
         self.original.push(item);
     }
 
@@ -315,7 +355,7 @@ impl RecordBuilder {
     }
 
     pub(crate) fn exchange(&mut self, call: &ModelToolCall, text: &str, outcome: Outcome) {
-        self.exchange_with_receipt(call, text, outcome, None);
+        self.exchange_with_receipt(call, text, outcome, None, None);
     }
 
     pub(crate) fn exchange_with_receipt(
@@ -324,18 +364,22 @@ impl RecordBuilder {
         text: &str,
         outcome: Outcome,
         receipt: Option<dekopon_core::spool::Receipt>,
+        script_output: Option<&str>,
     ) -> ExchangeIndex {
         let tool = Tool::named(&call.function.name, self.cap);
         let result = self.capture_result(tool.kept_result(text), outcome, receipt);
         let index = ExchangeIndex(self.original.len());
-        self.push(Item::Exchange(Exchange {
-            call: Call {
-                id: call.id.clone(),
-                tool,
-                arguments: Kept::new(&call.function.arguments, usize::MAX),
-            },
-            result,
-        }));
+        self.push_with_output(
+            Item::Exchange(Exchange {
+                call: Call {
+                    id: call.id.clone(),
+                    tool,
+                    arguments: Kept::new(&call.function.arguments, usize::MAX),
+                },
+                result,
+            }),
+            script_output,
+        );
         index
     }
 
@@ -358,17 +402,18 @@ impl RecordBuilder {
         outcome: Outcome,
         receipt: Option<dekopon_core::spool::Receipt>,
     ) -> ToolResult {
+        let shorten = |text: &str| {
+            dekopon_shell::FailedCommands::shorten_result(text, self.cap, |body, room| {
+                dekopon_shell::context_slice(&self.tool_output, body, room)
+            })
+        };
         let (text, receipt) = match (receipt, outcome) {
             (Some(receipt), Outcome::Exit(code)) => {
                 let suffix = format!("\n{receipt}\n[exit code: {code}]");
                 if original.len() + suffix.len() <= self.cap {
                     (Kept::new(original, self.cap), Some(receipt))
                 } else {
-                    let mut shown = dekopon_shell::context_slice(
-                        &self.tool_output,
-                        &format!("{original}{suffix}"),
-                        self.cap,
-                    );
+                    let mut shown = shorten(&format!("{original}{suffix}"));
                     let marker = if shown.ends_with(&suffix) {
                         shown.truncate(shown.len() - suffix.len());
                         Some(receipt)
@@ -386,7 +431,7 @@ impl RecordBuilder {
             }
             (receipt, _) => (
                 Kept {
-                    text: dekopon_shell::context_slice(&self.tool_output, original, self.cap),
+                    text: shorten(original),
                     original_bytes: original.len() as u64,
                 },
                 receipt,
@@ -553,6 +598,7 @@ mod tests {
                 .filter_map(|item| match item {
                     Item::Exchange(exchange) => Some(exchange.result.text.text().to_owned()),
                     Item::Instruction(_)
+                    | Item::Quote(_)
                     | Item::User(_)
                     | Item::Steer(_)
                     | Item::Assistant(_)
