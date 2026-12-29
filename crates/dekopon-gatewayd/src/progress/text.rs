@@ -67,6 +67,13 @@ pub(crate) struct LiveNote {
 }
 
 impl LiveNote {
+    pub(super) fn expires(&self) -> Option<Instant> {
+        self.arrived.checked_add(
+            self.eta
+                .map_or(Duration::from_secs(120), |eta| eta.saturating_mul(2)),
+        )
+    }
+
     pub(super) fn show(&self) -> ProgressText {
         let text = self.text.as_str();
         ProgressText::Line(match self.eta {
