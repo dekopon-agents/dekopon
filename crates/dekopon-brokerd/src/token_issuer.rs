@@ -53,7 +53,7 @@ impl<'de> Deserialize<'de> for JwtSource {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ControlConfig {
     private_key: PathBuf,
-    jwks_uri: String,
+    pub(crate) jwks_uri: String,
     iss: String,
     #[serde(default, deserialize_with = "present")]
     exchange: Option<ExchangeConfig>,
