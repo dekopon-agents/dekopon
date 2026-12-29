@@ -1,6 +1,10 @@
 use std::{path::PathBuf, time::Duration};
 
-use crate::{BrokerdError, current_uid, provider_manager, self_reload::BrokerStop};
+use crate::{
+    BrokerdError, current_uid,
+    provider_manager::{self, PodId},
+    self_reload::BrokerStop,
+};
 
 pub(crate) const POLL: Duration = Duration::from_secs(2);
 const WINDOW: u8 = 3;
@@ -45,30 +49,35 @@ enum Verdict<E> {
 
 pub(crate) struct Observer<'a> {
     loaded: &'a str,
+    pod: Option<PodId>,
     candidate: Option<String>,
     unsettled: u8,
 }
 
 impl<'a> Observer<'a> {
-    pub(crate) const fn new(loaded: &'a str) -> Self {
+    pub(crate) fn new(loaded: &'a str) -> Self {
         Self {
             loaded,
+            pod: PodId::current(),
             candidate: None,
             unsettled: 0,
         }
     }
 
-    fn observe<E>(&mut self, read: Result<String, E>) -> Verdict<E> {
+    fn observe<E>(&mut self, read: Result<(String, Option<PodId>), E>) -> Verdict<E> {
         let failure = match read {
-            Ok(digest) if digest == self.loaded => {
+            Ok((digest, pod))
+                if digest == self.loaded
+                    || self.pod.zip(pod).is_some_and(|(own, target)| own != target) =>
+            {
                 self.candidate = None;
                 self.unsettled = 0;
                 return Verdict::Watching;
             }
-            Ok(digest) if self.candidate.as_deref() == Some(digest.as_str()) => {
+            Ok((digest, _)) if self.candidate.as_deref() == Some(digest.as_str()) => {
                 return Verdict::Changed(digest);
             }
-            Ok(digest) => {
+            Ok((digest, _)) => {
                 self.candidate = Some(digest);
                 None
             }
@@ -90,8 +99,27 @@ impl<'a> Observer<'a> {
 mod tests {
     use super::*;
 
-    fn read(digest: &str) -> Result<String, &'static str> {
-        Ok(digest.to_owned())
+    fn read(digest: &str) -> Result<(String, Option<PodId>), &'static str> {
+        Ok((digest.to_owned(), None))
+    }
+
+    #[test]
+    fn a_foreign_lock_settles_pending_changes_only_for_a_marked_broker() {
+        let mut observer = Observer::new("a");
+        observer.pod = PodId::from_lock(b"# dekopon-pod: aaaaaaaaaaaaaaaa\n");
+        let other = PodId::from_lock(b"# dekopon-pod: bbbbbbbbbbbbbbbb\n");
+        let foreign = || Ok::<_, &'static str>(("c".to_owned(), other));
+        assert_eq!(observer.observe(read("b")), Verdict::Watching);
+        assert_eq!(observer.observe(foreign()), Verdict::Watching);
+        assert_eq!(observer.observe(read("b")), Verdict::Watching);
+        assert_eq!(observer.observe(read("a")), Verdict::Watching);
+        assert_eq!(observer.observe(read("a")), Verdict::Watching);
+        observer.pod = None;
+        assert_eq!(observer.observe(foreign()), Verdict::Watching);
+        assert_eq!(
+            observer.observe(foreign()),
+            Verdict::Changed("c".to_owned())
+        );
     }
 
     #[test]

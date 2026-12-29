@@ -1,5 +1,18 @@
 use super::*;
 
+#[tokio::test]
+async fn the_v1alpha1_lock_reader_accepts_a_pod_comment() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, paths) =
+        test_support::local_locked_fixture(directory.path(), &[("probe", vec![1])]).await;
+    let bytes = fs::read(&paths.lock_file).unwrap();
+    let marked = [b"# dekopon-pod: 0123456789abcdef\n".as_slice(), &bytes].concat();
+    assert_eq!(
+        decode_lock(&paths.lock_file, &marked).unwrap(),
+        decode_lock(&paths.lock_file, &bytes).unwrap()
+    );
+}
+
 #[test]
 fn a_provider_lock_write_leaves_sibling_locks_named_like_legacy_temporaries() {
     let directory = tempfile::tempdir().expect("manager fixture");
@@ -53,8 +66,8 @@ fn lock_encoding_is_sorted_stable_and_timestamp_free() {
             ..lock.providers[0].clone()
         });
     }
-    let first = encode_lock(&lock).expect("lock encodes");
-    let second = encode_lock(&lock).expect("lock encodes identically");
+    let first = encode_lock(&lock, None).expect("lock encodes");
+    let second = encode_lock(&lock, None).expect("lock encodes identically");
     assert_eq!(first, second);
     let text = String::from_utf8(first).expect("YAML is UTF-8");
     assert!(text.find("providerId: a").unwrap() < text.find("providerId: z").unwrap());

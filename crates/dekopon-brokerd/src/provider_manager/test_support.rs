@@ -450,7 +450,7 @@ pub(super) async fn local_locked_fixture(
         api_version: ProviderLockApiVersion::V1Alpha1,
         providers,
     };
-    fs::write(&paths.lock_file, encode_lock(&lock).expect("lock")).expect("write lock");
+    fs::write(&paths.lock_file, encode_lock(&lock, None).expect("lock")).expect("write lock");
     fs::set_permissions(&paths.lock_file, fs::Permissions::from_mode(0o600)).expect("secure lock");
     let manager = ProviderManager::new(ProviderManagerOptions {
         paths: paths.clone(),

@@ -52,6 +52,7 @@ pub const HARD_MAX_PROVIDER_STORE_BLOBS: usize = 1024;
 const BLOB_TEMPORARY_PREFIX: &str = ".provider-";
 
 const REGISTRY_CA_BUNDLE_ENV: &str = "DEKOPON_REGISTRY_CA_BUNDLE";
+const POD_COMMENT: &[u8] = b"# dekopon-pod: ";
 
 const HARD_MAX_TOKEN_BYTES: usize = 64 * 1024;
 const HARD_MAX_REGISTRY_ERROR_BYTES: usize = 64 * 1024;
@@ -63,6 +64,25 @@ const OCI_EMPTY_CONFIG_DIGEST: &str =
     "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
 const OCI_EMPTY_CONFIG_DATA: &str = "e30=";
 const DOCKER_CONTENT_DIGEST: &str = "docker-content-digest";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PodId([u8; 16]);
+
+impl PodId {
+    pub(crate) fn current() -> Option<Self> {
+        Self::parse(std::env::var_os("DEKOPON_POD_ID")?.as_encoded_bytes())
+    }
+
+    pub(crate) fn from_lock(bytes: &[u8]) -> Option<Self> {
+        let line = bytes.split(|&byte| byte == b'\n').next()?;
+        Self::parse(line.strip_prefix(POD_COMMENT)?)
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let id = bytes.as_array()?;
+        id.iter().all(u8::is_ascii_hexdigit).then_some(Self(*id))
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -197,7 +217,7 @@ pub struct ProviderManager {
 
 enum SyncTarget {
     Check,
-    Installation,
+    Installation(Option<PodId>),
 }
 
 impl ProviderManager {
@@ -211,8 +231,12 @@ impl ProviderManager {
     }
 
     pub async fn sync(&self) -> Result<ProviderSyncReport, ProviderManagerError> {
-        self.sync_inner(NonZeroUsize::MIN, None, SyncTarget::Installation)
-            .await
+        self.sync_inner(
+            NonZeroUsize::MIN,
+            None,
+            SyncTarget::Installation(PodId::current()),
+        )
+        .await
     }
 
     pub(crate) async fn sync_for_check(
@@ -241,11 +265,11 @@ impl ProviderManager {
         .await?;
         let store = ProviderStore::open(&self.paths.store, uid, true)?;
         let _store_operation = store.lock()?;
-        let old_lock = load_optional_lock(&self.paths.lock_file, uid).await?;
+        let (old_lock, old_pod) = load_optional_lock(&self.paths.lock_file, uid).await?;
         let mut old_by_source = BTreeMap::new();
         for provider in old_lock.iter().flat_map(|lock| &lock.providers) {
             let reuse = match target {
-                SyncTarget::Installation => true,
+                SyncTarget::Installation(_) => true,
                 SyncTarget::Check => OciReference::parse(&provider.source)?.digest().is_some(),
             };
             if reuse {
@@ -319,9 +343,13 @@ impl ProviderManager {
             ));
         }
         let (lock, _) = validated?;
-        let lock_changed = old_lock.as_ref() != Some(&lock);
+        let pod = match target {
+            SyncTarget::Check => None,
+            SyncTarget::Installation(pod) => pod,
+        };
+        let lock_changed = old_lock.as_ref() != Some(&lock) || old_pod != pod;
         if lock_changed {
-            atomic_write(&self.paths.lock_file, &encode_lock(&lock)?, uid)?;
+            atomic_write(&self.paths.lock_file, &encode_lock(&lock, pod)?, uid)?;
         }
         let mut report = ProviderSyncReport {
             providers: lock.providers.len(),
@@ -642,10 +670,10 @@ pub(crate) async fn load_locked_digest(
 pub(crate) async fn lock_digest(
     lock_path: &Path,
     expected_uid: u32,
-) -> Result<String, ProviderManagerError> {
+) -> Result<(String, Option<PodId>), ProviderManagerError> {
     read_secure_file(lock_path, expected_uid, HARD_MAX_PROVIDER_STATE_BYTES)
         .await
-        .map(|bytes| prefixed_sha256(&bytes))
+        .map(|bytes| (prefixed_sha256(&bytes), PodId::from_lock(&bytes)))
 }
 
 #[derive(Clone)]
@@ -844,13 +872,13 @@ async fn load_provider_set(
 async fn load_optional_lock(
     path: &Path,
     expected_uid: u32,
-) -> Result<Option<ProviderLock>, ProviderManagerError> {
+) -> Result<(Option<ProviderLock>, Option<PodId>), ProviderManagerError> {
     match read_secure_file(path, expected_uid, HARD_MAX_PROVIDER_STATE_BYTES).await {
-        Ok(bytes) => decode_lock(path, &bytes).map(Some),
+        Ok(bytes) => Ok((Some(decode_lock(path, &bytes)?), PodId::from_lock(&bytes))),
         Err(ProviderManagerError::Io { reason, source, .. })
             if reason == READ_PROVIDER_STATE && source.kind() == io::ErrorKind::NotFound =>
         {
-            Ok(None)
+            Ok((None, None))
         }
         Err(error) => Err(error),
     }
@@ -954,16 +982,20 @@ fn validate_lock_shape(lock: &ProviderLock) -> Result<(), ProviderManagerError> 
     Ok(())
 }
 
-fn encode_lock(lock: &ProviderLock) -> Result<Vec<u8>, ProviderManagerError> {
+fn encode_lock(lock: &ProviderLock, pod: Option<PodId>) -> Result<Vec<u8>, ProviderManagerError> {
     let mut lock = lock.clone();
     lock.providers
         .sort_by(|left, right| left.source.cmp(&right.source));
     validate_lock_shape(&lock)?;
-    let mut bytes = serde_yaml::to_string(&lock)
-        .map_err(|source| {
-            ProviderManagerError::config_decode("could not encode provider lock", source)
-        })?
-        .into_bytes();
+    let mut bytes = Vec::new();
+    if let Some(PodId(id)) = pod {
+        bytes.extend_from_slice(POD_COMMENT);
+        bytes.extend_from_slice(&id);
+        bytes.push(b'\n');
+    }
+    serde_yaml::to_writer(&mut bytes, &lock).map_err(|source| {
+        ProviderManagerError::config_decode("could not encode provider lock", source)
+    })?;
     if !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
     }

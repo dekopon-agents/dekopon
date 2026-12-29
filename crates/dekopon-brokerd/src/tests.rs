@@ -5232,7 +5232,7 @@ async fn lock_only_replacement_keeps_reload_candidate_on_the_active_registry() {
     let loaded = active.provider_lock.as_ref().expect("active provider lock");
 
     broker.publish_lock('2');
-    let current = super::provider_manager::lock_digest(&broker.lock(), current_uid())
+    let (current, _) = super::provider_manager::lock_digest(&broker.lock(), current_uid())
         .await
         .unwrap();
     assert_ne!(current, loaded.digest);
@@ -5416,7 +5416,7 @@ async fn observe_names_the_served_files_and_follows_the_brokers_own_reload() {
     task.await.unwrap_err();
 }
 
-const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+pub(super) const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub(super) async fn stopped_within(
     task: tokio::task::JoinHandle<Result<(), super::BrokerdError>>,
