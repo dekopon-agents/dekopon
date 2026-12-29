@@ -19,6 +19,9 @@ use dekopon_agent::{CancelSource, CancelVia};
 use dekopon_model::{ModelText, model::LiveText};
 use std::{sync::atomic::Ordering, time::Duration};
 use tokio::{sync::watch, time::Instant};
+
+const DISCARD_WAIT: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Finalizing {
     Answer,
@@ -106,7 +109,7 @@ impl<'a> Answer<'a> {
         }
     }
     pub fn visible(&self) -> bool {
-        self.message.is_some()
+        self.message.is_some() || self.opened()
     }
     pub fn opened(&self) -> bool {
         self.live_answer.as_ref().is_some_and(SlackAnswer::is_open)
@@ -149,8 +152,12 @@ impl<'a> Answer<'a> {
         let i = &self.chat.inputs;
         if let (Some(stream), Some(target)) = (self.stream, &i.target) {
             let steers = self.chat.counters.steers.load(Ordering::Acquire);
-            if self.message.is_some() && self.steers != steers {
-                self.discard().await;
+            if self.steers != steers
+                && let Some(at) = self.discard().await
+            {
+                self.pace.written_now();
+                self.next = Some(at);
+                return;
             }
             let Some(text) = streamed_render(
                 &self.text.borrow_and_update(),
@@ -229,8 +236,10 @@ impl<'a> Answer<'a> {
                 self.finalize(reply, Finalizing::Answer).await
             }
             Terminal::Question(task) => {
-                self.clear().await;
-                if let (Some(slack), Some(target)) =
+                let cleared = self.clear().await;
+                if let Words::Stopped { .. } = cleared.words {
+                    cleared
+                } else if let (Some(slack), Some(target)) =
                     (self.chat.inputs.driver.slack(), &self.chat.inputs.target)
                 {
                     self.sent = Some(task.question.text());
@@ -246,14 +255,13 @@ impl<'a> Answer<'a> {
                 if let Some(partial) = partial {
                     self.finalize(OutboundReply::text(partial.as_str()), Finalizing::Line)
                         .await;
+                    Delivery::words(Words::Unsaid)
                 } else {
-                    self.clear().await;
+                    self.clear().await
                 }
-                Delivery::words(Words::Unsaid)
             }
             Terminal::Stopped(cause) if partial.is_none() && self.posts_answer_for(cause) => {
-                self.clear().await;
-                Delivery::words(Words::Unsaid)
+                self.clear().await
             }
             Terminal::Stopped(StopCause::Restarted(line)) => {
                 self.line(partial, line.line().to_owned(), Finalizing::Restart(line))
@@ -264,6 +272,7 @@ impl<'a> Answer<'a> {
         };
         self.chat.inputs.cancellation.finish_delivery();
         self.chat.accept(&delivered, self.sent.take());
+        let replying = replying || matches!(delivered.words, Words::Stopped { .. });
         let notice = replying.then(|| self.notice(&delivered)).flatten();
         let ending = match &notice {
             Some(notice) if self.chat.inputs.driver.slack().is_some() => {
@@ -278,14 +287,23 @@ impl<'a> Answer<'a> {
             delivered
         }
     }
-    pub async fn clear(&mut self) {
-        self.discard().await;
+    pub async fn clear(&mut self) -> Delivery {
+        self.discard_before_post().await;
         if let (Some(answer), Some(slack)) =
             (self.live_answer.take(), self.chat.inputs.driver.slack())
-            && let Replacement::StoppedByReader(stop) = answer.remove(slack).await
         {
-            self.stopped_by_reader(&stop.message.target, stop.through);
+            let shown = answer.showing();
+            if let Replacement::StoppedByReader(stop) = answer.remove(slack).await {
+                self.stopped_by_reader(&stop.message.target, stop.through);
+                return self.stopped_preview(stop.message, shown);
+            }
         }
+        Delivery::words(Words::Unsaid)
+    }
+
+    fn stopped_preview(&mut self, message: MessageRef, shown: Option<String>) -> Delivery {
+        self.preview = Some(Preview::Stopped(message, shown.unwrap_or_default()));
+        Delivery::words(Words::Stopped { confirmed: 0 })
     }
     async fn line(
         &mut self,
@@ -445,10 +463,7 @@ impl<'a> Answer<'a> {
     ) -> Delivery {
         self.stopped_by_reader(&stop.message.target, stop.through);
         match finalizing {
-            Finalizing::Answer => {
-                self.preview = Some(Preview::Stopped(stop.message, showed.unwrap_or_default()));
-                Delivery::words(Words::Stopped { confirmed: 0 })
-            }
+            Finalizing::Answer => self.stopped_preview(stop.message, showed),
             Finalizing::Restart(line) => {
                 self.edit_stopped_stream(&stop.message, reply, line.line().to_owned())
                     .await
@@ -540,7 +555,9 @@ impl<'a> Answer<'a> {
                 return Err(reply);
             }
         };
-        let below = Self::images_thread(&message, &reply);
+        let below = (!reply.images.is_empty())
+            .then(|| message.target.slack_thread())
+            .flatten();
         let images = std::mem::take(&mut reply.images);
         self.sent = Some(reply.text);
         Ok(match below {
@@ -549,30 +566,44 @@ impl<'a> Answer<'a> {
         })
     }
 
-    async fn discard(&mut self) {
-        if let (Some(message), Some(stream)) = (self.message.take(), self.stream) {
-            drop(
-                self.chat
-                    .calls
-                    .show("stream-discard", None, stream.discard(&message))
-                    .await,
-            );
+    async fn discard(&mut self) -> Option<Instant> {
+        let message = self.message.as_ref()?;
+        let stream = self.stream?;
+        match self
+            .chat
+            .calls
+            .show("stream-discard", None, stream.discard(message))
+            .await
+        {
+            Err(CallFailure::Skipped) => Some(Instant::now() + stream.limits().min_interval),
+            Ok(()) | Err(CallFailure::Late | CallFailure::Refused(_)) => {
+                self.message = None;
+                None
+            }
         }
     }
+
+    async fn discard_before_post(&mut self) {
+        let until = Instant::now() + DISCARD_WAIT;
+        while let Some(at) = self.discard().await {
+            if at > until {
+                break;
+            }
+            due(Some(at)).await;
+        }
+    }
+
     async fn finalize(&mut self, reply: OutboundReply, kind: Finalizing) -> Delivery {
         let reply = match self.finish_live_answer(reply, kind).await {
             Ok(delivery) => return delivery,
             Err(reply) => reply,
         };
-        if self.message.is_some()
-            && (self.steers != self.chat.counters.steers.load(Ordering::Acquire)
-                || self.chat.posted_since(self.posts).await
-                || reply.replaces.is_some())
+        if let (Some(message), Some(stream)) = (&self.message, self.stream)
+            && self.steers == self.chat.counters.steers.load(Ordering::Acquire)
+            && !self.chat.posted_since(self.posts).await
+            && reply.replaces.is_none()
         {
-            self.discard().await;
-        }
-        let generation = self.text.borrow().generation;
-        if let (Some(message), Some(stream)) = (&self.message, self.stream) {
+            let generation = self.text.borrow().generation;
             match self
                 .chat
                 .calls
@@ -599,8 +630,16 @@ impl<'a> Answer<'a> {
                     return Delivery::unconfirmed(failure.category(), said);
                 }
                 Err(CallFailure::Late) => self.message = None,
-                Err(CallFailure::Skipped | CallFailure::Refused(_)) => self.discard().await,
+                Err(CallFailure::Skipped | CallFailure::Refused(_)) => {}
             }
+        }
+        self.discard_before_post().await;
+        if self.message.is_some() {
+            return Delivery::of(
+                Err(TransportError::ProgressCooldown),
+                Receipt::of(&reply),
+                self.chat.inputs.reply.service(),
+            );
         }
         match kind {
             Finalizing::Line | Finalizing::Restart(_) => self.deliver(reply).await,
@@ -612,26 +651,6 @@ impl<'a> Answer<'a> {
             }
         }
     }
-    fn images_thread(message: &MessageRef, reply: &OutboundReply) -> Option<ReplyTarget> {
-        if reply.images.is_empty() {
-            return None;
-        }
-        match &message.target {
-            LivenessTarget::Slack {
-                channel_id,
-                thread_ts,
-                ..
-            } => Some(ReplyTarget::Slack {
-                channel: channel_id.clone(),
-                thread_ts: Some(thread_ts.clone()),
-            }),
-            LivenessTarget::Fauxlack { .. }
-            | LivenessTarget::Discord { .. }
-            | LivenessTarget::Telegram { .. }
-            | LivenessTarget::WhatsApp { .. } => None,
-        }
-    }
-
     async fn deliver_images(
         &mut self,
         thread: &ReplyTarget,
@@ -721,4 +740,23 @@ fn ended(partial: &str, ending: &str) -> String {
         return ending.to_owned();
     }
     format!("{partial}\n\n{ending}")
+}
+
+impl LivenessTarget {
+    pub(super) fn slack_thread(&self) -> Option<ReplyTarget> {
+        match self {
+            LivenessTarget::Slack {
+                channel_id,
+                thread_ts,
+                ..
+            } => Some(ReplyTarget::Slack {
+                channel: channel_id.clone(),
+                thread_ts: Some(thread_ts.clone()),
+            }),
+            LivenessTarget::Fauxlack { .. }
+            | LivenessTarget::Discord { .. }
+            | LivenessTarget::Telegram { .. }
+            | LivenessTarget::WhatsApp { .. } => None,
+        }
+    }
 }

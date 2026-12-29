@@ -136,6 +136,7 @@ pub(super) struct Calls {
     pub(super) driver: Arc<dyn ChatDriver>,
     pub(super) transport: String,
     skipped: AtomicU32,
+    pub(super) visible: AtomicBool,
 }
 
 impl Calls {
@@ -144,6 +145,7 @@ impl Calls {
             driver,
             transport,
             skipped: AtomicU32::new(0),
+            visible: AtomicBool::new(false),
         }
     }
 
@@ -197,6 +199,17 @@ impl Pace {
     ) -> Result<(), CallFailure> {
         let result = calls.show(self.primitive, None, call).await;
         self.observe(calls, false, &result);
+        result
+    }
+    pub async fn indicate(
+        &mut self,
+        calls: &Calls,
+        call: impl Future<Output = Result<(), TransportError>>,
+    ) -> Result<(), CallFailure> {
+        let result = self.update(calls, call).await;
+        if result.is_ok() {
+            calls.visible.store(true, Ordering::Relaxed);
+        }
         result
     }
     pub fn attempted(&self) -> bool {

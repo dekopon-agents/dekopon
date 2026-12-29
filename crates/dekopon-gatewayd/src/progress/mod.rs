@@ -536,6 +536,12 @@ impl ProgressPolicy {
 impl Drop for ProgressPolicy {
     fn drop(&mut self) {
         self.seal();
+        if self.terminal.is_none() && !self.worker.is_empty() {
+            tracing::debug!(
+                event = "gateway_progress_terminal_unobserved",
+                "gateway.progress.terminal.unobserved"
+            );
+        }
         if !self.chat.inputs.turn.shutting_down() {
             self.worker.detach_all();
         }

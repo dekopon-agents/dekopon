@@ -132,7 +132,6 @@ pub(super) async fn run(
             None => turn.work(&mut events, &mut end, &stage).await,
         };
         chat.seal();
-        let active = *stage.borrow() == Stage::Working;
         match ended {
             Ended::Dropped => {
                 turn.posted
@@ -143,7 +142,7 @@ pub(super) async fn run(
             }
             Ended::Cancelled => {
                 let terminal = turn.answer.stopped();
-                if turn.deliver(terminal, active).await.accepted() {
+                if turn.deliver(terminal).await.accepted() {
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
                 }
             }
@@ -154,7 +153,7 @@ pub(super) async fn run(
                     stage.send_replace(Stage::Delivering);
                     tokio::task::yield_now().await;
                 }
-                return turn.deliver(terminal, active).await;
+                return turn.deliver(terminal).await;
             }
         }
         Delivery::words(Words::Unsaid)
@@ -221,6 +220,12 @@ impl Turn<'_> {
                     None => open = false,
                 },
                 () = due(self.tick), if write => self.tick(),
+                () = due(self.note.as_ref().and_then(LiveNote::expires)), if write && self.tick.is_none() => {
+                    self.note = None;
+                    if self.retry.is_none() {
+                        self.schedule_note();
+                    }
+                }
                 () = self.posted.ready(chat), if post => {
                     self.posted.show(chat, self.started.elapsed()).await;
                     if self.posted.showing_card() {
@@ -302,13 +307,13 @@ impl Turn<'_> {
         }
         .map(|secs| Instant::now() + Duration::from_secs(secs));
         trace::keep_alive(self.started.elapsed(), self.ticks);
-        if self.note.as_ref().is_some_and(|note| {
-            note.arrived.elapsed()
-                > note
-                    .eta
-                    .map_or(Duration::from_secs(120), |eta| eta.saturating_mul(2))
-        }) {
-            self.note = None
+        if self
+            .note
+            .as_ref()
+            .and_then(LiveNote::expires)
+            .is_some_and(|at| at <= Instant::now())
+        {
+            self.note = None;
         }
         self.answer.refresh();
         if self.retry.is_none() {
@@ -356,7 +361,7 @@ impl Turn<'_> {
         self.shown = true;
         let result = self
             .note_pace
-            .update(&self.chat.calls, service.show(target, &text))
+            .indicate(&self.chat.calls, service.show(target, &text))
             .await;
         if !matches!(result, Err(CallFailure::Skipped)) {
             self.notes_sent += 1;
@@ -382,7 +387,7 @@ impl Turn<'_> {
             self.note_pace.reset_clock();
         }
     }
-    async fn deliver(&mut self, terminal: Terminal, active: bool) -> Delivery {
+    async fn deliver(&mut self, terminal: Terminal) -> Delivery {
         let i = &self.chat.inputs;
         let timed_out = matches!(
             terminal,
@@ -402,9 +407,9 @@ impl Turn<'_> {
             Terminal::Failed(line.clone())
         } else if matches!(terminal, Terminal::Stopped(StopCause::Cancelled(_)))
             && i.visibility.defers_activity()
-            && !active
+            && !self.chat.calls.visible.load(Ordering::Relaxed)
+            && !self.posted.visible()
             && !self.answer.visible()
-            && !self.shown
         {
             Terminal::Silent
         } else {

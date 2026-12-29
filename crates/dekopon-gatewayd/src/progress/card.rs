@@ -54,8 +54,11 @@ impl Posted {
     pub fn checklist(&self) -> bool {
         matches!(self.list, List::Checklist(_))
     }
+    pub fn visible(&self) -> bool {
+        !self.messages.is_empty()
+    }
     pub fn showing_card(&self) -> bool {
-        self.working.is_some() && !self.messages.is_empty()
+        self.working.is_some() && self.visible()
     }
     pub fn pending(&self) -> bool {
         if self.pace.given_up() {
@@ -133,7 +136,18 @@ impl Posted {
     fn text(&self, index: usize, phase: Phase, elapsed: Duration) -> Option<ProgressText> {
         match &self.list {
             List::Hidden => None,
-            List::Checklist(plan) if index == 0 => plan.borrow().clone().map(ProgressText::from),
+            List::Checklist(plan) if index == 0 => {
+                let mut plan = plan.borrow().clone()?;
+                match phase {
+                    Phase::Finished => {
+                        plan.answered();
+                        plan.stop();
+                    }
+                    Phase::Stopped => plan.stop(),
+                    Phase::Working | Phase::Retrying(_) => {}
+                }
+                Some(plan.into())
+            }
             List::Checklist(_) => None,
             List::Cards(steps) => {
                 let steps = steps.borrow();
@@ -166,10 +180,18 @@ impl Posted {
                     Phase::Stopped | Phase::Finished => slack.settle(message, &text).await?,
                 }
                 Ok(None)
-            } else if card {
-                slack.post_card(target, &i.reply, &text).await.map(Some)
             } else {
-                slack.post(target, &text).await.map(Some)
+                match &text {
+                    ProgressText::Card { .. } => slack.post_card(target, &i.reply, &text).await,
+                    ProgressText::Plan { .. } => {
+                        let thread = target
+                            .slack_thread()
+                            .ok_or(crate::transport::TransportError::Misaddressed)?;
+                        slack.post_card(target, &thread, &text).await
+                    }
+                    ProgressText::Line(_) => slack.post(target, &text).await,
+                }
+                .map(Some)
             }
         };
         let result = chat.calls.show(self.pace.primitive, None, call).await;
@@ -236,31 +258,33 @@ impl Posted {
         }
         let count = match &self.list {
             List::Hidden => return,
-            List::Checklist(plan) => {
-                let (Some((message, _)), Some(mut plan)) =
-                    (self.messages.first(), plan.borrow().clone())
-                else {
+            List::Checklist(_)
+                if !self.visible()
+                    && self.held.is_some()
+                    && matches!(ending, Some(Phase::Finished)) =>
+            {
+                1
+            }
+            List::Checklist(_) => {
+                let Some((message, _)) = self.messages.first() else {
                     return;
                 };
-                if matches!(ending, Some(Phase::Finished)) {
-                    plan.answered()
-                }
-                if plan.is_complete() {
+                let Some(text) = self.text(0, ending.unwrap_or(Phase::Stopped), elapsed) else {
+                    return;
+                };
+                if matches!(&text, ProgressText::Plan { plan, .. } if plan.is_complete()) {
                     drop(
                         chat.calls
-                            .show("plan-finish", None, slack.settle(message, &plan.into()))
+                            .show("plan-finish", None, slack.settle(message, &text))
                             .await,
                     );
-                } else {
-                    plan.stop();
-                    if chat
-                        .calls
-                        .show("plan-finish", None, slack.edit(message, &plan.into()))
-                        .await
-                        .is_err()
-                    {
-                        drop(chat.calls.show("delete", None, slack.delete(message)).await);
-                    }
+                } else if chat
+                    .calls
+                    .show("plan-finish", None, slack.edit(message, &text))
+                    .await
+                    .is_err()
+                {
+                    drop(chat.calls.show("delete", None, slack.delete(message)).await);
                 }
                 return;
             }
@@ -291,7 +315,13 @@ impl Posted {
                 }
                 if let Some(at) = slack.paused_until("chat.postMessage") {
                     if at > until {
-                        super::trace::rendered(None, "card", None, "ok", Some("held-too-long"));
+                        super::trace::rendered(
+                            None,
+                            self.pace.primitive,
+                            None,
+                            "ok",
+                            Some("held-too-long"),
+                        );
                         return;
                     }
                     due(Some(at)).await;

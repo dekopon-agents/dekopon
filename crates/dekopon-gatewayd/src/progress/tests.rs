@@ -81,6 +81,7 @@ struct Recorder {
     refuse_typing: AtomicU32,
     refuse_status_text: AtomicU32,
     refuse_reaction: AtomicU32,
+    hold_discard: AtomicU32,
     hold_progress: AtomicU32,
     hold_status: AtomicU32,
     hold_status_text: AtomicU32,
@@ -364,6 +365,7 @@ impl TextStream for Surfaces {
     }
 
     async fn discard(&self, _message: &MessageRef) -> Result<(), TransportError> {
+        self.recorder.held(&self.recorder.hold_discard)?;
         self.recorder.push(Call::StreamDiscard);
         Ok(())
     }
@@ -3616,7 +3618,6 @@ async fn auto_reacts_when_the_native_indicator_is_refused() {
 
 #[tokio::test]
 async fn an_unconfirmed_slack_edit_of_a_partial_answer_does_not_confirm_the_whole_answer() {
-    use crate::transport::ChatTransport as _;
     use serde_json::json;
     let started_stream = Arc::new(tokio::sync::Notify::new());
     let signal = Arc::clone(&started_stream);
@@ -3629,30 +3630,9 @@ async fn an_unconfirmed_slack_edit_of_a_partial_answer_does_not_confirm_the_whol
         }
         json!({"ok":true,"channel":SLACK_CHANNEL,"ts":"1700000000.000002"})
     });
-    let mut input = inputs(
-        crate::tests::slack(&api.base).driver(),
-        ProgressDetail::Plain,
-        liveness(true),
-        SessionCancellation::new(),
-        None,
-    );
-    input.target = Some(slack_target());
-    input.reply = ReplyTarget::Slack {
-        channel: SLACK_CHANNEL.to_owned(),
-        thread_ts: Some(SLACK_THREAD.to_owned()),
-    };
-    let (mut policy, sink) = ProgressPolicy::start(input);
+    let (mut policy, sink) = ProgressPolicy::start(slack_input(&api.base));
     sink.emit(started());
-    let delta = recorded_delta();
-    let mut text = delta.clone();
-    while text.as_str().len() < 300 {
-        text.push(&delta)
-    }
-    sink.emit(ProgressEvent::TextDelta {
-        turn: 1,
-        cumulative_chars: text.as_str().chars().count(),
-        text,
-    });
+    sink.emit(long_delta());
     tokio::time::timeout(Duration::from_secs(5), started_stream.notified())
         .await
         .unwrap();
@@ -3764,4 +3744,359 @@ async fn a_pending_working_light_does_not_hold_up_stop() {
             Call::Status(Status::Idle),
         ]
     );
+}
+
+fn long_delta() -> ProgressEvent {
+    let delta = recorded_delta();
+    let mut text = delta.clone();
+    while text.as_str().len() < 300 {
+        text.push(&delta)
+    }
+    ProgressEvent::TextDelta {
+        turn: 1,
+        cumulative_chars: text.as_str().chars().count(),
+        text,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_steered_stream_waits_for_discard_before_replacement_even_at_the_end() {
+    for (redraw, skips) in [(false, 2), (true, 2), (false, u32::MAX)] {
+        let mut h = start(
+            Offers(&[Surface::Stream]),
+            ProgressDetail::Plain,
+            liveness(true),
+        );
+        let text = recorded_delta();
+        let delta = ProgressEvent::TextDelta {
+            turn: 1,
+            cumulative_chars: text.as_str().chars().count(),
+            text: text.clone(),
+        };
+        h.sink.emit(started());
+        h.sink.emit(delta.clone());
+        settle().await;
+        h.recorder.hold_discard.store(skips, Ordering::Relaxed);
+        h.sink.emit(ProgressEvent::Steered { turn: 1 });
+        h.sink.emit(delta);
+        advance(Duration::from_secs(2)).await;
+        let first = Call::Stream(text.as_str().into());
+        assert_eq!(h.recorder.calls(), std::slice::from_ref(&first));
+        if redraw {
+            advance(Duration::from_secs(2)).await;
+            advance(Duration::from_secs(2)).await;
+        }
+        let answer = format!("{} and more", text.as_str());
+        let delivery = h
+            .policy
+            .terminal(Terminal::Answered(OutboundReply::text(&answer)))
+            .await;
+        if skips == u32::MAX {
+            assert_eq!(
+                delivery.failure(),
+                Some(TransportError::ProgressCooldown.category())
+            );
+            assert_eq!(
+                h.recorder.calls(),
+                [first, Call::Reply("I couldn't deliver my answer.".into())]
+            );
+            continue;
+        }
+        assert!(delivery.accepted());
+        let mut expected = vec![first.clone(), Call::StreamDiscard];
+        if redraw {
+            expected.extend([first, Call::StreamFinalize(answer)]);
+        } else {
+            expected.push(Call::Reply(answer));
+        }
+        assert_eq!(h.recorder.calls(), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_with_no_visible_progress_stays_silent_on_stop_or_timeout() {
+    for cause in [
+        CancelSource::User {
+            via: CancelVia::NativeStop,
+        },
+        CancelSource::Budget {
+            limit: BudgetLimit::WallClock,
+        },
+    ] {
+        for offers in [Offers(&[]), Offers(&[Surface::Status, Surface::StatusText])] {
+            let (recorder, driver) = test_driver(offers, Duration::ZERO);
+            recorder.refuse_status.store(1, Ordering::Relaxed);
+            let mut input = inputs(
+                driver,
+                ProgressDetail::Plain,
+                liveness(false),
+                SessionCancellation::new(),
+                None,
+            );
+            input.settings.working = crate::config::WorkingReaction::Off;
+            input.visibility = super::Visibility::FollowActivity;
+            let (mut policy, sink) = ProgressPolicy::start(input);
+            sink.emit(started());
+            settle().await;
+            advance(Duration::from_secs(4)).await;
+            assert_eq!(
+                recorder.calls().contains(&Call::Status(Status::Working)),
+                offers.has(Surface::Status)
+            );
+            let delivered = policy
+                .terminal(Terminal::Stopped(StopCause::Cancelled(cause)))
+                .await;
+            assert_eq!(delivered.words, super::Words::Unsaid);
+            assert!(recorder.writes().is_empty());
+        }
+    }
+}
+
+fn slack_input(base: &str) -> ProgressInputs {
+    use crate::transport::ChatTransport as _;
+    let mut input = inputs(
+        crate::tests::slack(base).driver(),
+        ProgressDetail::Plain,
+        liveness(true),
+        SessionCancellation::new(),
+        None,
+    );
+    input.target = Some(slack_target());
+    input.reply = ReplyTarget::Slack {
+        channel: SLACK_CHANNEL.to_owned(),
+        thread_ts: Some(SLACK_THREAD.to_owned()),
+    };
+    input
+}
+
+#[tokio::test]
+async fn a_reader_stop_while_withdrawing_a_preview_supersedes_a_question_or_silence() {
+    use serde_json::json;
+    let question = || {
+        let asking = crate::tests::owned_slack_message("Export it", false);
+        let question = crate::transport::slack::question::Pending {
+            question: dekopon_agent::prompt::Question {
+                kind: dekopon_shell::QuestionKind::Ask,
+                question: "Which format?".into(),
+                choices: vec!["Text".into(), "JSON".into()],
+                snippet: None,
+                diff_url: None,
+            },
+            request_name: None,
+            request: asking.text,
+            agent: "reviewer".parse().unwrap(),
+            received: std::time::Instant::now(),
+            room: false,
+            private_follow: false,
+            subject: asking.subject.name().clone(),
+            user_id: None,
+            conversation: asking.conversation,
+        };
+        Terminal::Question(Box::new(question))
+    };
+    for (terminal, command) in [
+        (question(), false),
+        (Terminal::Silent, false),
+        (question(), true),
+        (Terminal::Silent, true),
+    ] {
+        let (capture, _guard) = capture();
+        let api = crate::tests::spawn_http_mock(|path, _| {
+            if path.ends_with("chat.stopStream") {
+                return json!({"ok":false,"error":"stopped_by_user"});
+            }
+            json!({"ok":true,"channel":SLACK_CHANNEL,"ts":"1700000000.000002"})
+        });
+        let input = slack_input(&api.base);
+        let cancellation = input.cancellation.clone();
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        sink.emit(long_delta());
+        crate::tests::wait_for_events(
+            &capture,
+            &[("primitive", "live-answer"), ("outcome", "ok")],
+            1,
+        )
+        .await;
+        if command {
+            sink.emit(answered_with_tool(1));
+        }
+        assert!(cancellation.complete());
+        let delivered = policy.terminal(terminal).await;
+        assert_eq!(
+            cancellation.source(),
+            Some(CancelSource::User {
+                via: CancelVia::NativeStop
+            })
+        );
+        let calls: Vec<_> = api
+            .calls()
+            .into_iter()
+            .filter(|(path, _)| path.starts_with("/api/chat."))
+            .collect();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/api/chat.startStream",
+                "/api/chat.stopStream",
+                "/api/chat.update"
+            ]
+        );
+        let body =
+            |index: usize| serde_json::from_str::<serde_json::Value>(&calls[index].1).unwrap();
+        let start = body(0);
+        let shown = start["markdown_text"].as_str().unwrap().trim_end();
+        assert_eq!(body(2)["ts"], "1700000000.000002");
+        if command {
+            assert_eq!(body(2)["text"], STOPPED_REPLY);
+            assert_eq!(delivered.words, super::Words::Stopped { confirmed: 0 });
+            assert_eq!(policy.shown_answer(), None);
+            continue;
+        }
+        assert_eq!(body(2)["text"], format!("{shown}\n\n{STOPPED_REPLY}"));
+        assert_eq!(
+            delivered.words,
+            super::Words::Stopped {
+                confirmed: shown.len()
+            }
+        );
+        assert_eq!(policy.shown_answer().as_deref(), Some(shown));
+    }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_checklist_post_is_never_repeated_on_the_next_step() {
+    use serde_json::json;
+    let first = note_event("plan: Read | Compare", None).await;
+    let next = note_event("plan: 2", None).await;
+    for code in ["internal_error", "fatal_error"] {
+        let (capture, _guard) = capture();
+        let api = crate::tests::spawn_http_mock(move |path, _| {
+            if path.ends_with("chat.postMessage") {
+                return json!({"ok":false,"error":code});
+            }
+            json!({"ok":true})
+        });
+        let mut input = slack_input(&api.base);
+        input.reply = ReplyTarget::Slack {
+            channel: SLACK_CHANNEL.into(),
+            thread_ts: None,
+        };
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        sink.emit(first.clone());
+        crate::tests::wait_for_events(
+            &capture,
+            &[("primitive", "progress"), ("outcome", "error")],
+            1,
+        )
+        .await;
+        sink.emit(next.clone());
+        crate::tests::step_clock(Duration::from_secs(4)).await;
+        settle().await;
+        policy.terminal(Terminal::Silent).await;
+        let posts: Vec<_> = api
+            .calls()
+            .into_iter()
+            .filter(|(path, _)| path.ends_with("chat.postMessage"))
+            .collect();
+        assert_eq!(posts.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(&posts[0].1).unwrap();
+        assert_eq!(body["thread_ts"], SLACK_THREAD);
+        assert_eq!(body["blocks"][0]["type"], "plan");
+        assert_eq!(events_named(&capture, "gateway_progress_degraded").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_note_after_the_last_keep_alive_still_expires() {
+    let note = note_event("still checking", Some(Duration::from_secs(10))).await;
+    tokio::time::pause();
+    let mut h = status_harness();
+    h.sink.emit(started());
+    settle().await;
+    for _ in 0..10 {
+        advance(Duration::from_secs(61)).await;
+    }
+    h.sink.emit(note);
+    settle().await;
+    assert_eq!(
+        h.recorder.writes().last(),
+        Some(&Call::StatusText("still checking (~10 s)…".into()))
+    );
+    advance(Duration::from_secs(21)).await;
+    h.sink.emit(ProgressEvent::ModelTurn { turn: 2, of: 3 });
+    settle().await;
+    assert_eq!(h.recorder.writes().last(), Some(&Call::ClearStatusText));
+    h.policy.terminal(Terminal::Silent).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_pending_terminal_records_the_unobserved_delivery() {
+    let (capture, _guard) = capture();
+    let mut h = status_harness();
+    h.sink.emit(started());
+    settle().await;
+    h.recorder.stall_reply.store(1, Ordering::Relaxed);
+    tokio::select! {
+        biased;
+        _ = h.policy.terminal(Terminal::Answered(OutboundReply::text("answer"))) => panic!("reply is pending"),
+        () = settle() => {}
+    }
+    drop(h.policy);
+    advance(STALL).await;
+    assert_eq!(h.recorder.writes(), [Call::Reply("answer".into())]);
+    assert_eq!(
+        events_named(&capture, "gateway_progress_terminal_unobserved").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_held_checklist_lands_before_the_answer_when_the_turn_ends() {
+    use serde_json::{Value, json};
+    let (capture, _guard) = capture();
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&posts);
+    let base = crate::tests::serve_http(move |path, _, body| {
+        if path.ends_with("chat.postMessage") {
+            let mut requests = recorded.lock();
+            requests.push(serde_json::from_str::<Value>(body).unwrap());
+            if requests.len() == 1 {
+                return b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+            }
+        }
+        let answer =
+            json!({"ok":true,"channel":SLACK_CHANNEL,"ts":"1700000000.000002"}).to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+            answer.len()
+        )
+        .into_bytes()
+    });
+    let (mut policy, sink) = ProgressPolicy::start(slack_input(&base));
+    sink.emit(started());
+    sink.emit(note_event("plan: Read | Compare", None).await);
+    crate::tests::wait_for_events(
+        &capture,
+        &[("primitive", "progress"), ("outcome", "error")],
+        1,
+    )
+    .await;
+    sink.emit(note_event("plan: 2", None).await);
+    sink.emit(note_event("plan: done", None).await);
+    let delivery = policy.terminal(Terminal::Answered(OutboundReply::text("answer")));
+    let clock = async {
+        settle().await;
+        crate::tests::step_clock(Duration::from_secs(11)).await;
+    };
+    let (sent, ()) = tokio::join!(biased; delivery, clock);
+    assert!(sent.accepted());
+    let posts = posts.lock();
+    assert_eq!(posts.len(), 3);
+    assert_eq!(posts[1]["blocks"][0]["tasks"][1]["status"], "complete");
+    assert_eq!(posts[2]["text"], "answer");
 }

@@ -124,7 +124,7 @@ impl Light {
         if !pace.attempted()
             && let Some(mark) = calls.driver.reaction()
         {
-            drop(pace.update(calls, mark.set(target, true)).await);
+            drop(pace.indicate(calls, mark.set(target, true)).await);
         }
     }
 
@@ -148,7 +148,7 @@ impl Light {
         {
             self.status_active = self
                 .status
-                .update(calls, status.set(&self.target, Status::Working))
+                .indicate(calls, status.set(&self.target, Status::Working))
                 .await
                 .is_ok();
             self.status_at = driver
@@ -168,7 +168,7 @@ impl Light {
         {
             self.typing_active = self
                 .typing
-                .update(calls, typing.renew(&self.target))
+                .indicate(calls, typing.renew(&self.target))
                 .await
                 .is_ok();
             self.typing_at =
