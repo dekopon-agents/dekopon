@@ -1761,15 +1761,14 @@ impl ChatDriver for DiscordDriver {
                 let result = self
                     .create_message_with_images(channel_id, &body, images, &mut sending)
                     .await;
-                if let Err(error) = sending.finish(result)
-                    && receipt.file_failed(index, error)?.is_break()
-                {
-                    break;
+                if let Err(error) = sending.finish(result) {
+                    if receipt.file_failed(index, error)?.is_break() {
+                        break;
+                    }
+                } else if caption.is_some() {
+                    reply.footer = None;
+                    reply.steps = None;
                 }
-            }
-            if receipt.rest() == super::receipt::Attempt::Confirmed {
-                reply.footer = None;
-                reply.steps = None;
             }
             receipt.remaining_text(&mut reply.text)?;
             if reply.text.is_empty() {

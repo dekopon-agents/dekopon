@@ -447,6 +447,73 @@ async fn final_answer(
 }
 
 #[tokio::test]
+async fn telegram_file_only_answers_keep_one_footer() {
+    check_file_only_answer(Service::Telegram, None).await;
+}
+
+#[tokio::test]
+async fn discord_file_only_answers_keep_one_footer_and_step_summary() {
+    check_file_only_answer(Service::Discord, Some("probe succeeded")).await;
+}
+
+async fn check_file_only_answer(service: Service, steps: Option<&str>) {
+    use crate::progress::Footer;
+
+    let names = ["asset-1.png", "asset-2.png"];
+    for refused in [None, Some(1), Some(0)] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let endpoint = serve_http(move |path, _, body| {
+            let mut calls = recorded.lock();
+            let reply = if Some(calls.len()) == refused {
+                Reply::Refuses
+            } else {
+                Reply::Takes
+            };
+            calls.push(body.to_owned());
+            reply.bytes(service, path)
+        });
+        let mut answer = OutboundReply::with_images("", generated_images(2))
+            .with_footer(Some(Footer::Custom("42 tokens".into())));
+        answer.steps = steps.map(str::to_owned);
+        let delivery = final_answer(
+            service,
+            &endpoint,
+            answer,
+            crate::session::SessionCancellation::new(),
+        )
+        .await;
+        assert!(delivery.accepted());
+        let calls = calls.lock();
+        assert_eq!(calls.len(), 2 + usize::from(refused.is_some()));
+        for (body, name) in calls.iter().zip(names) {
+            assert!(body.contains(&format!("filename=\"{name}\"")));
+        }
+        let accepted: String = calls
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != refused)
+            .map(|(_, body)| body.as_str())
+            .collect();
+        assert_eq!(
+            accepted.matches("Not attached:").count(),
+            usize::from(refused.is_some())
+        );
+        if let Some(index) = refused {
+            let notice = service.posted("", &calls[2]);
+            assert_eq!(
+                notice.lines().next().unwrap(),
+                format!("Not attached: {}", names[index])
+            );
+        }
+        assert_eq!(accepted.matches("42 tokens").count(), 1, "{refused:?}");
+        if let Some(steps) = steps {
+            assert_eq!(accepted.matches(steps).count(), 1, "{refused:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_refusal_preserves_the_next_file_and_all_words_unless_stopped() {
     use crate::progress::Words;
     use dekopon_agent::attachment::Attempt;

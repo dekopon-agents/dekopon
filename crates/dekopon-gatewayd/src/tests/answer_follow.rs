@@ -394,6 +394,7 @@ impl Room {
             | TransportEvent::LateForward(_)
             | TransportEvent::Delivery(..)
             | TransportEvent::CancelRequested(_)
+            | TransportEvent::Probe(_)
             | TransportEvent::Question(_) => panic!("neither a line nor a thumbs-down"),
         }
     }

@@ -1149,7 +1149,6 @@ impl Live {
         Self {
             cancellation: inputs.cancellation,
             turn: inputs.turn,
-            driver: inputs.driver,
             target: inputs.target,
             reply: inputs.reply,
             transport: inputs.transport,
@@ -1171,13 +1170,18 @@ impl Live {
             streaming: false,
             visibility: inputs.visibility,
             answer: inputs.answer,
-            activity: match inputs.visibility {
-                Visibility::Normal | Visibility::Quiet => Activity::Open,
-                Visibility::FollowActivity => Activity::AfterToolOr(now + FOLLOW_ACTIVITY_DELAY),
-                Visibility::FollowWork
-                | Visibility::QuietFollowWork
-                | Visibility::FollowCard
-                | Visibility::QuietFollowCard => {
+            activity: match (inputs.visibility, inputs.driver.session_status_renewal()) {
+                (Visibility::Normal | Visibility::Quiet, _) => Activity::Open,
+                (Visibility::FollowActivity, _) | (Visibility::FollowCard, None) => {
+                    Activity::AfterToolOr(now + FOLLOW_ACTIVITY_DELAY)
+                }
+                (Visibility::FollowCard, Some(_))
+                | (
+                    Visibility::FollowWork
+                    | Visibility::QuietFollowWork
+                    | Visibility::QuietFollowCard,
+                    _,
+                ) => {
                     if counters.session_renewal.is_some() {
                         Activity::OnAcceptance
                     } else {
@@ -1185,6 +1189,7 @@ impl Live {
                     }
                 }
             },
+            driver: inputs.driver,
             counters,
             text,
             posted_on_text: false,

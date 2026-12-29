@@ -33,9 +33,6 @@ cargo --config .cargo/wasmtime-optimization.toml build --release --locked \
   -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console
 ```
 
-To save runner time, the optional [Wasmtime check](../.github/workflows/wasmtime-optimization.yml)
-stops after the ARM64 broker tests on Rust pull requests.
-
 ## Releases
 
 Feature pull requests never edit `CHANGELOG.md`. Each user-visible change is one unwrapped line,

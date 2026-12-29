@@ -491,6 +491,11 @@ impl Marks {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_chats(&self) -> usize {
+        self.state.lock().looking.len()
+    }
+
     pub(crate) fn holds_live(&self) -> bool {
         !self.state.lock().held.is_empty()
     }

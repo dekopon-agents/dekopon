@@ -1100,17 +1100,17 @@ impl ChatDriver for TelegramDriver {
                 let result = self
                     .send_media(destination, caption, media, &mut sending)
                     .await;
-                if let Err(error) = sending.finish(result)
-                    && receipt
+                if let Err(error) = sending.finish(result) {
+                    if receipt
                         .file_failed(index, error)
                         .map_err(|error| reply_failure(error, receipt))?
                         .is_break()
-                {
-                    break;
+                    {
+                        break;
+                    }
+                } else if let Some((_, Some(_))) = caption {
+                    footer = None;
                 }
-            }
-            if receipt.rest() == Attempt::Confirmed && caption.is_some() {
-                footer = None;
             }
             receipt.remaining_text(&mut reply.text)?;
             if reply.text.is_empty() && footer.is_none() {
