@@ -3,7 +3,7 @@ use std::{
     net::TcpListener,
     os::unix::fs::PermissionsExt as _,
     path::Path,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
 };
 
@@ -101,4 +101,46 @@ pub(super) fn minted_map(entry: &str) -> String {
     format!(
         "apiVersion: dekopon.dev/secret-map/v1alpha1\nmapRevision: test\nsecrets:\n{entry}    bindings:\n      - id: minted\n        capabilities: [http-probe.fetch]\n        sink: httpBearer\n        allowedHosts: [chatgpt.com]\n        allowedMethods: [POST]\n        allowedPaths: [{{ match: exact, path: /backend-api/codex/responses }}]\n"
     )
+}
+
+impl super::GithubAppCredential {
+    pub(crate) async fn from_test_map(pem: &[u8], limits: &str) -> Self {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let key = directory.path().join("github-app.pem");
+        write(&key, pem).await;
+        let map = directory.path().join("map.yaml");
+        let document = format!(
+            "apiVersion: dekopon.dev/secret-map/v1alpha1
+mapRevision: test
+secrets:
+  - drn: drn:secret:github/app
+    destinations: [api.example.test]
+    source: {{ kind: githubApp, appId: 1, installationId: 2, privateKey: {}{limits} }}
+    bindings:
+      - id: app
+        capabilities: [http-probe.fetch]
+        sink: httpBearer
+        allowedHosts: [api.example.test]
+        allowedMethods: [GET]
+        allowedPaths: [{{ match: exact, path: /v1/thing }}]
+",
+            key.display()
+        );
+        write(&map, document.as_bytes()).await;
+        let resolver = load_with_bytes(&map, uid())
+            .await
+            .expect("GitHub App map")
+            .scheduled
+            .resolver
+            .expect("map resolver");
+        let mut resolver = Arc::into_inner(resolver).expect("sole resolver");
+        let (_, entry) = resolver.entries.pop_first().expect("map entry");
+        let source = entry.minted.expect("minted source");
+        match Arc::into_inner(source).expect("sole source") {
+            super::Minted::GithubApp(app) => *app,
+            super::Minted::Chatgpt(_) | super::Minted::SignedJwt(_) => {
+                panic!("expected GitHub App")
+            }
+        }
+    }
 }
