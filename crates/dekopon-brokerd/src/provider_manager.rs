@@ -14,12 +14,11 @@ use std::{
 pub use dekopon_broker_host::HARD_MAX_PROVIDER_COMPONENT_BYTES;
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry,
-    CompiledCacheMode, LoadedProviderMetadata, LockedProviderSource,
+    CompiledCacheMode, LockedProviderSource,
 };
-use dekopon_capability::EffectKind;
 use dekopon_concurrency::{FileLock, FileLockError, FileLockGuard, offload};
 use dekopon_core::{
-    AncestorOwners, AncestorPolicy, CapabilityId, FileHygieneError, FileTier, ProviderId,
+    AncestorOwners, AncestorPolicy, FileHygieneError, FileTier, ProviderId,
     check_trusted_ancestors, check_trusted_metadata, hex as hex_digest,
     private_file::{
         TemporarySweep, replace_private_file, replace_private_file_noclobber,
@@ -84,7 +83,7 @@ pub struct DesiredProvider {
     pub source: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ProviderLock {
     pub api_version: ProviderLockApiVersion,
@@ -97,7 +96,7 @@ pub enum ProviderLockApiVersion {
     V1Alpha1,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct LockedProvider {
     pub source: String,
@@ -107,29 +106,8 @@ pub struct LockedProvider {
     pub component_digest: String,
     pub component_bytes: u64,
     pub provider_id: ProviderId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    access: Option<ProviderAccess>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ProviderAccess {
-    imports: BTreeSet<String>,
-    effects: BTreeMap<CapabilityId, EffectKind>,
-}
-
-impl From<LoadedProviderMetadata> for ProviderAccess {
-    fn from(loaded: LoadedProviderMetadata) -> Self {
-        Self {
-            imports: loaded.imports,
-            effects: loaded
-                .manifest
-                .capabilities
-                .into_iter()
-                .map(|capability| (capability.id, capability.effect))
-                .collect(),
-        }
-    }
+    #[serde(default, rename = "access", skip_serializing)]
+    legacy_access: serde::de::IgnoredAny,
 }
 
 impl ProviderLock {
@@ -176,21 +154,6 @@ pub struct ProviderSyncReport {
     pub removed_files: u64,
     pub removed_bytes: u64,
     pub removal_failures: u64,
-    #[serde(skip)]
-    pub access: AccessComparison,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AccessComparison {
-    NoPreviousLock,
-    Failed {
-        cause: String,
-    },
-    Unchanged,
-    Changed {
-        changes: Vec<String>,
-        approval: String,
-    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -232,9 +195,9 @@ pub struct ProviderManager {
     registry: RegistryClient,
 }
 
-enum SyncTarget<'a> {
+enum SyncTarget {
     Check,
-    Installation { accepted: Option<&'a str> },
+    Installation,
 }
 
 impl ProviderManager {
@@ -248,26 +211,8 @@ impl ProviderManager {
     }
 
     pub async fn sync(&self) -> Result<ProviderSyncReport, ProviderManagerError> {
-        self.sync_inner(
-            NonZeroUsize::MIN,
-            None,
-            SyncTarget::Installation { accepted: None },
-        )
-        .await
-    }
-
-    pub async fn sync_accepting(
-        &self,
-        approval: &str,
-    ) -> Result<ProviderSyncReport, ProviderManagerError> {
-        self.sync_inner(
-            NonZeroUsize::MIN,
-            None,
-            SyncTarget::Installation {
-                accepted: Some(approval),
-            },
-        )
-        .await
+        self.sync_inner(NonZeroUsize::MIN, None, SyncTarget::Installation)
+            .await
     }
 
     pub(crate) async fn sync_for_check(
@@ -283,7 +228,7 @@ impl ProviderManager {
         &self,
         concurrency: NonZeroUsize,
         mut timings: Option<&mut CheckTimings>,
-        target: SyncTarget<'_>,
+        target: SyncTarget,
     ) -> Result<ProviderSyncReport, ProviderManagerError> {
         let uid = socket::current_uid();
         let _activation_operation = lock_activation(&self.paths.lock_file, uid)?;
@@ -297,11 +242,16 @@ impl ProviderManager {
         let store = ProviderStore::open(&self.paths.store, uid, true)?;
         let _store_operation = store.lock()?;
         let old_lock = load_optional_lock(&self.paths.lock_file, uid).await?;
-        let old_by_source = old_lock
-            .iter()
-            .flat_map(|lock| &lock.providers)
-            .map(|provider| (provider.source.as_str(), provider))
-            .collect::<BTreeMap<_, _>>();
+        let mut old_by_source = BTreeMap::new();
+        for provider in old_lock.iter().flat_map(|lock| &lock.providers) {
+            let reuse = match target {
+                SyncTarget::Installation => true,
+                SyncTarget::Check => OciReference::parse(&provider.source)?.digest().is_some(),
+            };
+            if reuse {
+                old_by_source.insert(provider.source.as_str(), provider);
+            }
+        }
 
         let provider_count = desired.providers.len();
         let started = std::time::Instant::now();
@@ -370,27 +320,8 @@ impl ProviderManager {
         }
         let (lock, _) = validated?;
         let lock_changed = old_lock.as_ref() != Some(&lock);
-        let mut access = AccessComparison::Unchanged;
         if lock_changed {
-            let encoded = encode_lock(&lock)?;
-            let compared = match old_lock {
-                Some(previous) => compare_access(previous, &lock, &encoded, &store).await,
-                None => Ok(AccessComparison::NoPreviousLock),
-            };
-            access = match (target, compared) {
-                (
-                    SyncTarget::Installation { accepted },
-                    Ok(AccessComparison::Changed { changes, approval }),
-                ) if accepted != Some(&approval) => {
-                    return Err(ProviderManagerError::AccessChanged { changes, approval });
-                }
-                (SyncTarget::Installation { .. }, Err(error)) => return Err(error),
-                (SyncTarget::Check, Err(error)) => AccessComparison::Failed {
-                    cause: dekopon_core::error_chain(&error),
-                },
-                (SyncTarget::Check | SyncTarget::Installation { .. }, Ok(access)) => access,
-            };
-            atomic_write(&self.paths.lock_file, &encoded, uid)?;
+            atomic_write(&self.paths.lock_file, &encode_lock(&lock)?, uid)?;
         }
         let mut report = ProviderSyncReport {
             providers: lock.providers.len(),
@@ -400,7 +331,6 @@ impl ProviderManager {
             removed_files: 0,
             removed_bytes: 0,
             removal_failures: 0,
-            access,
         };
         store.remove_unreferenced(&lock, &mut report);
         Ok(report)
@@ -426,7 +356,7 @@ impl ProviderManager {
                 fetched += 1;
             }
         }
-        validate_lock(&lock, &store, store.cache_options()).await?;
+        validate_lock(&lock, &store).await?;
         let mut report = ProviderSyncReport {
             providers: lock.providers.len(),
             fetched,
@@ -435,7 +365,6 @@ impl ProviderManager {
             removed_files: 0,
             removed_bytes: 0,
             removal_failures: 0,
-            access: AccessComparison::Unchanged,
         };
         store.remove_unreferenced(&lock, &mut report);
         Ok(report)
@@ -814,8 +743,8 @@ async fn validate_candidates(
             manifest_digest: candidate.manifest_digest,
             component_digest: candidate.component_digest,
             component_bytes: candidate.component_bytes,
-            provider_id: loaded.manifest.id.clone(),
-            access: Some(loaded.into()),
+            provider_id: loaded.manifest.id,
+            legacy_access: serde::de::IgnoredAny,
         });
     }
     providers.sort_by(|left, right| left.source.cmp(&right.source));
@@ -827,104 +756,24 @@ async fn validate_candidates(
     Ok((lock, registry.compiled_cache_counts()))
 }
 
-async fn compare_access(
-    previous: ProviderLock,
-    next: &ProviderLock,
-    encoded: &[u8],
-    store: &ProviderStore,
-) -> Result<AccessComparison, ProviderManagerError> {
-    let before = encode_lock(&previous)?;
-    let changes = access_changes(previous, next, store).await?;
-    if changes.is_empty() {
-        return Ok(AccessComparison::Unchanged);
-    }
-    let digest = Sha256::new()
-        .chain_update(Sha256::digest(before))
-        .chain_update(encoded)
-        .finalize();
-    Ok(AccessComparison::Changed {
-        changes,
-        approval: format!("sha256:{}", hex_digest(&digest)),
-    })
-}
-
-async fn access_changes(
-    mut previous: ProviderLock,
-    next: &ProviderLock,
-    store: &ProviderStore,
-) -> Result<Vec<String>, ProviderManagerError> {
-    let mut baseline = BTreeMap::new();
-    let mut repositories = BTreeMap::new();
-    for provider in &mut previous.providers {
-        repositories.insert(
-            ParsedSource::parse(&provider.source)?.repository_key(),
-            provider.provider_id.clone(),
-        );
-        if let Some(access) = provider.access.take() {
-            baseline.insert(provider.provider_id.clone(), access);
-        }
-    }
-    // Older locks pin the evidence in the installed component alone.
-    previous
-        .providers
-        .retain(|provider| !baseline.contains_key(&provider.provider_id));
-    if !previous.providers.is_empty() {
-        for loaded in validate_lock(&previous, store, store.cache_options()).await? {
-            baseline.insert(loaded.manifest.id.clone(), loaded.into());
-        }
-    }
-    let effects = baseline
-        .values()
-        .flat_map(|access| &access.effects)
-        .map(|(id, effect)| (id, *effect))
-        .collect::<BTreeMap<_, _>>();
-    let mut changes = Vec::new();
-    for provider in &next.providers {
-        let id = &provider.provider_id;
-        let access = provider.access.as_ref().ok_or_else(|| {
-            ProviderManagerError::lock("validated provider lacks access metadata")
-        })?;
-        let repository = ParsedSource::parse(&provider.source)?.repository_key();
-        if let Some(old) = baseline.get(id).or_else(|| {
-            repositories
-                .get(&repository)
-                .and_then(|prior| baseline.get(prior))
-        }) {
-            for name in access.imports.difference(&old.imports) {
-                changes.push(format!("{id} adds host import {name}"));
-            }
-        }
-        for (capability, effect) in &access.effects {
-            if *effect == EffectKind::ReadOnly
-                && let Some(old) = effects.get(capability)
-                && *old != EffectKind::ReadOnly
-            {
-                changes.push(format!("{id} changes {capability} from {old} to read-only"));
-            }
-        }
-    }
-    Ok(changes)
-}
-
 async fn validate_lock(
     lock: &ProviderLock,
     store: &ProviderStore,
-    options: BrokerHostOptions,
-) -> Result<Vec<LoadedProviderMetadata>, ProviderManagerError> {
+) -> Result<(), ProviderManagerError> {
     let uid = socket::current_uid();
     for provider in &lock.providers {
         let path = store.blob_path(&provider.component_digest)?;
         verify_blob(&path, provider, uid).await?;
     }
-    let registry = BrokerProviderRegistry::load_locked_with_options(
+    BrokerProviderRegistry::load_locked_with_options(
         lock.sources(store)?,
         BrokerHostLimits::default(),
         None,
-        &options,
+        &store.cache_options(),
     )
     .await
     .map_err(ProviderManagerError::Host)?;
-    Ok(registry.loaded_provider_metadata().collect())
+    Ok(())
 }
 
 fn require_desired_lock_match(
@@ -2812,14 +2661,6 @@ pub enum RegistryCaBundleCause {
 
 #[derive(Debug, Error)]
 pub enum ProviderManagerError {
-    #[error(
-        "provider update refused: {}. To accept this update, rerun provider sync with --accept-access-change {approval}",
-        changes.join("; ")
-    )]
-    AccessChanged {
-        changes: Vec<String>,
-        approval: String,
-    },
     #[error("provider sync failed: {}", render_provider_failures(.failures))]
     SyncFailed { failures: Vec<(String, Self)> },
     #[error("relaxed verification failed: {}", render_provider_failures(.failures))]
@@ -3004,7 +2845,6 @@ impl ProviderManagerError {
             | Self::DuplicateSkill { .. }
             | Self::Configuration { .. }
             | Self::Expansion { .. }
-            | Self::AccessChanged { .. }
             | Self::StateConflicts { .. }
             | Self::FileSecurity { .. }
             | Self::Registry { .. }
@@ -3186,5 +3026,3 @@ mod skill_export_tests;
 mod sync_tests;
 #[cfg(test)]
 mod test_support;
-#[cfg(test)]
-mod update_approval_tests;

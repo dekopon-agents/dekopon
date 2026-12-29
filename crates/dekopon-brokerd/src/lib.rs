@@ -65,7 +65,7 @@ pub use config::{
 };
 pub use dekopon_broker::MAX_SECRET_BINDINGS as HARD_MAX_SECRET_BINDINGS;
 pub use provider_manager::{
-    AccessComparison, HARD_MAX_PROVIDER_COMPONENT_BYTES, HARD_MAX_PROVIDER_MANIFEST_BYTES,
+    HARD_MAX_PROVIDER_COMPONENT_BYTES, HARD_MAX_PROVIDER_MANIFEST_BYTES,
     HARD_MAX_PROVIDER_STATE_BYTES, HARD_MAX_PROVIDER_STORE_BLOBS, HARD_MAX_PROVIDER_STORE_BYTES,
     PROVIDER_ARTIFACT_TYPE, PROVIDER_LAYER_MEDIA_TYPE, ProviderLock, ProviderLockApiVersion,
     ProviderManager, ProviderManagerError, ProviderManagerOptions, ProviderManagerPaths,
@@ -271,7 +271,6 @@ pub struct CheckReport {
     pub warnings: Vec<StartupWarning>,
     pub policy_digest: Option<String>,
     pub identity_digest: Option<String>,
-    pub access: Option<AccessComparison>,
     pub credential_access: Option<CredentialAccess>,
     private_sources: Vec<PathBuf>,
     materialized: bool,
@@ -1494,26 +1493,10 @@ async fn resolve_provider_set(
     })
     .await
     .map_err(BrokerdError::ProviderSet)?;
-    let synced = manager
+    manager
         .sync_for_check(providers.download_concurrency, report.timings.as_mut())
         .await
         .map_err(BrokerdError::ProviderSet)?;
-    match &synced.access {
-        AccessComparison::NoPreviousLock => {
-            report
-                .warnings
-                .push(StartupWarning::AccessWithoutPreviousLock);
-        }
-        AccessComparison::Failed { cause } => {
-            report
-                .warnings
-                .push(StartupWarning::AccessComparisonFailed {
-                    cause: cause.clone(),
-                });
-        }
-        AccessComparison::Unchanged | AccessComparison::Changed { .. } => {}
-    }
-    report.access = Some(synced.access);
     let started = Instant::now();
     let precompiled = manager.precompile().await;
     if let Some(timings) = &mut report.timings {
@@ -2114,10 +2097,6 @@ pub enum StartupWarning {
     RelaxedVerification { stage: Stage },
     #[error("attestor scope {scope} covers the kinds {}", kinds.join(", "))]
     ScopeKinds { scope: String, kinds: Vec<String> },
-    #[error("provider access not compared: the store held no previous provider lock")]
-    AccessWithoutPreviousLock,
-    #[error("provider access not compared: {cause}")]
-    AccessComparisonFailed { cause: String },
 }
 
 impl StartupWarning {
@@ -2167,13 +2146,6 @@ impl StartupWarning {
                 { audit.event = "config.startup.warning", reason = "wildcard-kind-scope" },
                 "{self}"
             ),
-            Self::AccessWithoutPreviousLock | Self::AccessComparisonFailed { .. } => {
-                dekopon_core::warn_event!(
-                    target: "dekopon_brokerd::audit",
-                    { audit.event = "config.startup.warning", reason = "access-not-compared" },
-                    "{self}"
-                )
-            }
             Self::CredentialsUnchecked | Self::SecretRequired { .. } | Self::IdentitiesRequired => {
                 dekopon_core::warn_event!(
                     target: "dekopon_brokerd::audit",
