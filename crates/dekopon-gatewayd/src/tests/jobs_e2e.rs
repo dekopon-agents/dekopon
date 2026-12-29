@@ -2678,6 +2678,76 @@ async fn wait_prints_finished_jobs_on_both_sides_of_an_interrupted_job() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_wait_example_saves_the_report_after_the_script_times_out() {
+    use dekopon_broker_protocol::{Arg, Streams};
+    use dekopon_test_support::BrokerFixture;
+    use std::io::Read as _;
+
+    let directory = temporary();
+    let report = directory.path().join("report.md");
+    let path = report.clone();
+    let broker = BrokerFixture::scripted(directory.path(), move |request, mut fds| {
+        if let BrokerRequest::Capabilities { .. } = &request.request {
+            return Some(plain_response(ResponseEnvelope::capabilities(
+                vec![capability("fs.write")],
+                vec!["fs".into()],
+                BTreeMap::new(),
+            )));
+        }
+        let BrokerRequest::Run {
+            word,
+            argv,
+            streams,
+            ..
+        } = &request.request
+        else {
+            panic!("expected fs put, got {:?}", request.request)
+        };
+        assert_eq!(word, "fs");
+        assert_eq!(*argv, ["put", "report.md"].map(|arg| Arg::Text(arg.into())));
+        let streams = Streams::split_from(&mut fds, *streams).unwrap();
+        tokio::task::block_in_place(|| {
+            let input = fs::File::from(streams.stdin.unwrap());
+            let bytes = std::io::read_to_string(input.take(6)).unwrap();
+            fs::write(&path, bytes).unwrap();
+        });
+        Some(plain_response(invoked(
+            "fs.write",
+            json!({"path":"report.md"}),
+        )))
+    });
+    let help = dekopon_shell::builtin_pages()
+        .find(|page| page.name == "wait")
+        .unwrap();
+    let script = help
+        .text
+        .split('`')
+        .find(|part| part.contains("fs put"))
+        .unwrap();
+    let models = ModelScript::new([script_call(script), answer("started")]);
+    let endpoint = ResolvedBroker {
+        socket_path: broker.socket().to_owned(),
+        server_uid: crate::current_uid(),
+        frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
+    };
+    let runner = runner_with_jobs(endpoint, Arc::clone(&models), 1, 1);
+    let inbound = message("report");
+    let owner = JobOwner::of(&inbound);
+    let route = job_route(Duration::from_secs(1), Duration::from_secs(10));
+    let output = tool_output_of(&runner, &models, route, inbound).await;
+    assert!(output.ends_with("[exit code: 124]"), "{output}");
+    assert!(running(&runner.jobs.list(&owner)));
+    assert!(!report.exists());
+    let rows = settled(&runner.jobs, &owner, Duration::from_secs(10)).await;
+    assert_eq!(
+        finished(&rows[0]),
+        (JobOutcome::Succeeded, ExitCode::SUCCESS)
+    );
+    assert_eq!(tokio::fs::read_to_string(report).await.unwrap(), "done\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_wait_shows_a_finished_job_and_then_its_deadline() {
     let directory = temporary();
     let (broker, _) = host_stub_broker(directory.path(), Vec::new()).await;

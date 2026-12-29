@@ -279,10 +279,12 @@ In a pipeline, a stage waits for the jobs that write into its pipe, so
 `for u in a b; do fetch $u & done | sort` sorts all of it.
 Worth it for commands that take many seconds and don't need each other: a clone, a subagent, a long
 python run. Together they take as long as the slowest.
-Little gained on quick reads. Putting `a; b` in one script saves more than running them side by side,
-because each extra step costs more than a read.
-Costs: jobs share this turn's capability calls, and all chats share the slots. With no slot free the
-job runs in the foreground: same output, no time saved. It ends with the script and sends no notice.
+Independent reads over the network gain too: `gh pr view 12 -R o/r & gh pr diff 12 -R o/r & wait`
+takes about as long as the slowest, with slots free. Files in the workspace are read in milliseconds,
+so `a; b` is as good.
+Costs: jobs share this turn's capability calls, and all chats share the slots.
+With no free slot, this job runs in the foreground. When it finishes, the script tries for a slot again at the next `&`.
+A foreground job ends with the script and sends no notice.
 Each job has 256 MiB of its own. One that needs more, is killed or runs out of time ends alone, and
 --result still shows what it printed.
 In chat, a background job you don't wait for keeps running after your reply, with the same permissions
@@ -294,8 +296,10 @@ In a watch script or a digest, jobs can run the commands policy allows for probe
 With numbers, the exit status is the last one's. With none it is 0, as in bash: `wait $!` gives one job's. Files a job wrote with `> NAME` can be read after its wait.
 In a pipeline, a stage waits for the jobs that write into its pipe, so
 `for u in a b; do fetch $u & done | sort` sorts all of it.
-In chat, a background job can outlast the script and report back later. As a subagent, wait before
-answering. Your answer stops unfinished jobs.";
+In chat, a background job can outlast the script and report back later.
+With a free slot and a workspace you can write to,
+`{ sleep 2; echo done; } | fs put report.md & wait` keeps the file even if this script's time runs out first.
+As a subagent, wait before answering. Your answer stops unfinished jobs.";
     Kill => "kill", "use `jobs` to find IDs. `kill s7` stops one subagent and its work. Its command fails and the script can continue. `kill 4` stops the whole job and its descendants. Work already done stays done.";
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
