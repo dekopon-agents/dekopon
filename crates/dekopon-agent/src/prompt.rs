@@ -2380,6 +2380,7 @@ const NOT_DISPATCHED: &str = "not-dispatched";
 fn tool_span(turn: u32, call: &ModelToolCall) -> tracing::Span {
     tracing::info_span!(
         "tool.call",
+        gen_ai.operation.name = "execute_tool",
         model.turn = turn,
         gen_ai.tool.name = dekopon_core::bounded_attribute(&call.function.name).as_ref(),
         gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),

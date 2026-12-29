@@ -515,6 +515,18 @@ pub enum Backend {
     OpenAiCompatible,
 }
 
+impl Backend {
+    pub(crate) fn trace_names(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Anthropic => ("anthropic", "anthropic"),
+            Self::Bedrock => ("bedrock", "aws.bedrock"),
+            Self::Codex => ("chatgpt-subscription", "openai"),
+            Self::OpenRouter => ("openrouter", "openrouter"),
+            Self::OpenAiCompatible => ("openai-compatible", "openai-compatible"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct UpstreamModel(String);

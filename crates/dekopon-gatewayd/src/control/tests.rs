@@ -1192,7 +1192,9 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
     });
     let charges = capture.events_where("meter", &[("message", "model call charged")]);
     for efforts in [
-        spans.map(|r| r.field("model.effort")).collect::<Vec<_>>(),
+        spans
+            .map(|r| r.field("gen_ai.request.reasoning.level"))
+            .collect::<Vec<_>>(),
         charges.iter().map(|r| r.field("model.effort")).collect(),
     ] {
         assert_eq!(efforts, expected.map(Some));

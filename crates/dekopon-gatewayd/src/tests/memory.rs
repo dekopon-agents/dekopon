@@ -1606,7 +1606,6 @@ async fn openrouter_calls_export_known_cache_counts_and_one_count_per_thread() {
         return;
     }
 
-    use opentelemetry::{Value as SpanValue, logs::AnyValue};
     use opentelemetry_sdk::logs::SdkLoggerProvider;
 
     let (provider, exported) = exporting_provider();
@@ -1702,46 +1701,66 @@ async fn openrouter_calls_export_known_cache_counts_and_one_count_per_thread() {
     assert_eq!(completions.len(), 3);
     assert_eq!(logs.len(), 3);
     for (index, (span, log)) in completions.iter().zip(logs.iter()).enumerate() {
-        let span_field = |name| {
-            span.attributes
-                .iter()
-                .find(|attribute| attribute.key.as_str() == name)
-                .map(|attribute| &attribute.value)
-        };
-        let log_field = |name| {
-            log.attributes_iter()
-                .find(|(key, _)| key.as_str() == name)
-                .map(|(_, value)| value)
-        };
-        let expected_cache = cases.get(index).map(|&(_, cached, _)| cached);
-        for (name, expected) in [
-            ("usage.cached_input_tokens", expected_cache),
-            ("usage.cache_write_tokens", expected_cache.map(|_| 0)),
-            ("usage.reasoning_output_tokens", expected_cache.map(|_| 0)),
-        ] {
-            assert_eq!(
-                span_field(name),
-                expected
-                    .map(|count| SpanValue::String(count.to_string().into()))
-                    .as_ref(),
-            );
-            assert_eq!(log_field(name), expected.map(AnyValue::Int).as_ref());
-        }
-        if let Some(&(thread, _, _)) = cases.get(index) {
-            for (key, value) in [
-                ("gen_ai.agent.name", "reviewer"),
-                ("conversation.kind", "channel"),
-                ("conversation.container", "T0123ABCD"),
-                ("conversation.id", "C0123ABCD"),
-                ("conversation.thread", thread),
-            ] {
-                assert_eq!(span_field(key), Some(&SpanValue::String(value.into())));
-            }
-        }
+        let reported = cases
+            .get(index)
+            .map(|&(thread, cached, _)| (thread, cached));
+        assert_completion_fields(span, log, reported);
     }
 
     for (thread, _, completion) in cases {
         assert_thread_counted_once(&spans, &completions, thread, (100, completion));
+    }
+}
+
+fn assert_completion_fields(
+    span: &opentelemetry_sdk::trace::SpanData,
+    log: &opentelemetry_sdk::logs::SdkLogRecord,
+    reported: Option<(&'static str, i64)>,
+) {
+    use opentelemetry::{Value as SpanValue, logs::AnyValue};
+
+    let span_field = |name| {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == name)
+            .map(|attribute| &attribute.value)
+    };
+    let log_field = |name| {
+        log.attributes_iter()
+            .find(|(key, _)| key.as_str() == name)
+            .map(|(_, value)| value)
+    };
+    let expected_cache = reported.map(|(_, cached)| cached);
+    for (span_key, log_key, expected) in [
+        (
+            "gen_ai.usage.cache_read.input_tokens",
+            "usage.cached_input_tokens",
+            expected_cache,
+        ),
+        (
+            "gen_ai.usage.cache_write.input_tokens",
+            "usage.cache_write_tokens",
+            expected_cache.map(|_| 0),
+        ),
+        (
+            "gen_ai.usage.reasoning.output_tokens",
+            "usage.reasoning_output_tokens",
+            expected_cache.map(|_| 0),
+        ),
+    ] {
+        assert_eq!(span_field(span_key), expected.map(SpanValue::I64).as_ref());
+        assert_eq!(log_field(log_key), expected.map(AnyValue::Int).as_ref());
+    }
+    if let Some((thread, _)) = reported {
+        for (key, value) in [
+            ("gen_ai.agent.name", "reviewer"),
+            ("conversation.kind", "channel"),
+            ("conversation.container", "T0123ABCD"),
+            ("conversation.id", "C0123ABCD"),
+            ("conversation.thread", thread),
+        ] {
+            assert_eq!(span_field(key), Some(&SpanValue::String(value.into())));
+        }
     }
 }
 
@@ -1756,11 +1775,10 @@ fn assert_thread_counted_once(
             .iter()
             .find(|attribute| attribute.key.as_str() == name)
             .map_or(0, |attribute| {
-                attribute
-                    .value
-                    .as_str()
-                    .parse::<u64>()
-                    .expect("token count")
+                let opentelemetry::Value::I64(count) = attribute.value else {
+                    panic!("{name} must be an integer");
+                };
+                u64::try_from(count).expect("nonnegative token count")
             })
     };
     let provider_total = input + output;
@@ -1796,7 +1814,10 @@ fn assert_thread_counted_once(
         let repeated = wrapper
             .attributes
             .iter()
-            .filter(|attribute| attribute.key.as_str().starts_with("usage."))
+            .filter(|attribute| {
+                let key = attribute.key.as_str();
+                key.starts_with("usage.") || key.starts_with("gen_ai.usage.")
+            })
             .map(|attribute| attribute.key.as_str())
             .collect::<Vec<_>>();
         assert!(
@@ -1805,8 +1826,8 @@ fn assert_thread_counted_once(
         );
     }
     for (name, provider) in [
-        ("usage.input_tokens", input),
-        ("usage.output_tokens", output),
+        ("gen_ai.usage.input_tokens", input),
+        ("gen_ai.usage.output_tokens", output),
         ("usage.total_tokens", provider_total),
     ] {
         let summed: u64 = turn.iter().map(|span| tokens(span, name)).sum();

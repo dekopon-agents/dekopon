@@ -285,8 +285,8 @@ async fn a_summary_span_exports_the_reported_input_and_cached_counts() {
         .find(|span| span.name == "memory.summarize")
         .expect("summary span exported");
     for (key, tokens) in [
-        ("usage.input_tokens", 120),
-        ("usage.cached_input_tokens", 90),
+        ("gen_ai.usage.input_tokens", 120),
+        ("gen_ai.usage.cache_read.input_tokens", 90),
     ] {
         assert_eq!(
             summary
