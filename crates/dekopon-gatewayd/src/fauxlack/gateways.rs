@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use tokio::net::UnixStream;
+use tokio::{fs, net::UnixStream};
 
 use crate::current_uid;
 
@@ -16,9 +16,22 @@ fn prefix() -> String {
     format!("dekopon-gatewayd-{}-", current_uid())
 }
 
-pub(crate) fn announce(socket: Option<&Path>) -> Option<tempfile::TempDir> {
-    let socket = socket?;
-    let opened = directory().and_then(|directory| {
+pub(crate) async fn announce(socket: Option<&Path>) -> Option<tempfile::TempDir> {
+    announce_in(Path::new(GATEWAYS), socket?).await
+}
+
+async fn announce_in(root: &Path, socket: &Path) -> Option<tempfile::TempDir> {
+    match running(root).await {
+        Ok(gateways) => {
+            for gateway in gateways {
+                if let Err(error) = remove_if_stale(&gateway).await {
+                    tracing::debug!(%error, "gateway.fauxlack.cleanup_failed");
+                }
+            }
+        }
+        Err(error) => tracing::debug!(%error, "gateway.fauxlack.scan_failed"),
+    }
+    let opened = directory(root).and_then(|directory| {
         link(directory.path(), socket)?;
         Ok(directory)
     });
@@ -37,11 +50,11 @@ pub(crate) fn announce(socket: Option<&Path>) -> Option<tempfile::TempDir> {
 }
 
 // Commands run by the same user find this process here, so the directory lives as long as it does.
-fn directory() -> io::Result<tempfile::TempDir> {
+fn directory(root: &Path) -> io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
         .prefix(&format!("{}{}-", prefix(), std::process::id()))
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(GATEWAYS)
+        .tempdir_in(root)
 }
 
 fn link(directory: &Path, socket: &Path) -> io::Result<()> {
@@ -49,7 +62,7 @@ fn link(directory: &Path, socket: &Path) -> io::Result<()> {
 }
 
 async fn running(directory: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut entries = tokio::fs::read_dir(directory).await?;
+    let mut entries = fs::read_dir(directory).await?;
     let prefix = prefix();
     let mut found = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
@@ -60,7 +73,13 @@ async fn running(directory: &Path) -> io::Result<Vec<PathBuf>> {
         {
             continue;
         }
-        let metadata = entry.metadata().await?;
+        let metadata = match entry.metadata().await {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                tracing::debug!(%error, "gateway.fauxlack.directory_gone");
+                continue;
+            }
+            result => result?,
+        };
         if metadata.is_dir() && metadata.uid() == current_uid() {
             found.push(entry.path());
         }
@@ -68,9 +87,22 @@ async fn running(directory: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-async fn reach(socket: &Path, owner: u32) -> io::Result<Option<UnixStream>> {
-    let stream = match UnixStream::connect(socket).await {
-        Ok(stream) => stream,
+async fn remove_if_stale(gateway: &Path) -> io::Result<()> {
+    let link = gateway.join(LINK);
+    if fs::symlink_metadata(&link).await?.is_symlink()
+        && tokio::time::timeout(std::time::Duration::from_secs(1), connect(&link))
+            .await??
+            .is_none()
+    {
+        fs::remove_file(link).await?;
+        fs::remove_dir(gateway).await?;
+    }
+    Ok(())
+}
+
+async fn connect(socket: &Path) -> io::Result<Option<UnixStream>> {
+    match UnixStream::connect(socket).await {
+        Ok(stream) => Ok(Some(stream)),
         Err(error)
             if matches!(
                 error.kind(),
@@ -78,9 +110,15 @@ async fn reach(socket: &Path, owner: u32) -> io::Result<Option<UnixStream>> {
             ) =>
         {
             tracing::debug!(%error, "gateway.fauxlack.stale_socket");
-            return Ok(None);
+            Ok(None)
         }
-        Err(error) => return Err(error),
+        Err(error) => Err(error),
+    }
+}
+
+async fn reach(socket: &Path, owner: u32) -> io::Result<Option<UnixStream>> {
+    let Some(stream) = connect(socket).await? else {
+        return Ok(None);
     };
     match stream.peer_cred() {
         Ok(peer) if peer.uid() == owner => Ok(Some(stream)),
@@ -100,7 +138,7 @@ pub(super) async fn fauxlacks(directory: &Path) -> io::Result<BTreeMap<PathBuf, 
     for gateway in running(directory).await? {
         let link = gateway.join(LINK);
         if let Some(stream) = reach(&link, current_uid()).await? {
-            found.insert(tokio::fs::read_link(link).await?, stream);
+            found.insert(fs::read_link(link).await?, stream);
         }
     }
     Ok(found)
@@ -140,6 +178,46 @@ mod tests {
         }
         let found = fauxlacks(directory.path()).await.unwrap();
         assert_eq!(found.into_keys().collect::<Vec<_>>(), [live]);
+    }
+
+    #[tokio::test]
+    async fn announcing_removes_only_dead_gateway_links_and_their_empty_directories() {
+        let directory = crate::tests::temporary();
+        let root = directory.path();
+        let [live, new, missing, refused] =
+            ["live", "new", "missing", "refused"].map(|name| root.join(name));
+        let _listeners = [&live, &new].map(|path| UnixListener::bind(path).unwrap());
+        drop(UnixListener::bind(&refused).unwrap());
+        let [running, gone, closed, pending, occupied, ordinary] = [1, 2, 3, 4, 5, 6].map(|pid| {
+            let path = root.join(format!("{}{pid}-", prefix()));
+            std::fs::create_dir(&path).unwrap();
+            path
+        });
+        let other = root.join(format!(
+            "dekopon-gatewayd-{}-1-",
+            current_uid().wrapping_add(1)
+        ));
+        std::fs::create_dir(&other).unwrap();
+        link(&running, &live).unwrap();
+        link(&closed, &refused).unwrap();
+        for gateway in [&gone, &other, &occupied] {
+            link(gateway, &missing).unwrap();
+        }
+        std::fs::write(ordinary.join(LINK), "keep").unwrap();
+        std::fs::write(occupied.join("extra"), "keep").unwrap();
+
+        let announced = announce_in(root, &new).await.unwrap();
+        assert!(!gone.exists() && !closed.exists());
+        assert_eq!(std::fs::read_link(running.join(LINK)).unwrap(), live);
+        assert_eq!(
+            std::fs::read_link(announced.path().join(LINK)).unwrap(),
+            new
+        );
+        assert!(pending.is_dir() && refused.exists());
+        assert_eq!(std::fs::read_link(other.join(LINK)).unwrap(), missing);
+        assert!(ordinary.join(LINK).is_file());
+        assert!(occupied.join("extra").is_file());
+        assert!(!occupied.join(LINK).is_symlink());
     }
 
     #[tokio::test]

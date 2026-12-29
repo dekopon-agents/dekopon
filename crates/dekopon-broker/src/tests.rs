@@ -7,8 +7,7 @@ use dekopon_capability::{
     StorageConstraints, StorageInterface, StorageScope,
 };
 use dekopon_core::{
-    Actor, CapabilityId, InvocationId, MAX_FAILURE_MESSAGE_BYTES, PrincipalId,
-    ProviderFailureDetail, ProviderId,
+    Actor, CapabilityId, InvocationId, PrincipalId, ProviderFailureDetail, ProviderId,
 };
 
 use super::{
@@ -441,39 +440,31 @@ fn a_constraint_set_naming_a_credential_does_not_decode() {
     }
 }
 
-#[test]
-fn a_provider_exit_keeps_its_classification_and_carries_its_status_and_stderr() {
-    let message = "the image route refused the request with HTTP 400 (moderation_blocked: the \
-                   request was rejected)";
-    for (message, expected) in [
-        (message.to_owned(), message.to_owned()),
-        (
-            "m".repeat(MAX_FAILURE_MESSAGE_BYTES + 1),
-            format!(
-                "{}\u{2026}[truncated]",
-                "m".repeat(MAX_FAILURE_MESSAGE_BYTES)
-            ),
-        ),
+#[tokio::test]
+async fn a_provider_exit_keeps_its_classification_and_carries_its_status_and_stderr() {
+    use dekopon_capability::InvocationOutcome;
+
+    for (offset, status, outcome, code) in [
+        (16, 0, InvocationOutcome::Succeeded, "provider-stderr"),
+        (18, 3, InvocationOutcome::Failed, "provider-exit"),
     ] {
-        let failure = BrokerHostError::ProviderFailure {
-            provider: "gpt-image".parse::<ProviderId>().expect("valid provider"),
-            capability: "gpt-image.edit"
-                .parse::<CapabilityId>()
-                .expect("valid capability"),
-            status: 1,
-            stderr: message,
-        };
-        assert_eq!(public_host_error(&failure), "provider-failure");
+        let invoke = format!("i32.const 8192 i32.const 5000 call $stderr i32.const {offset}");
+        let result = invoke_stdio_probe(&invoke, BrokerHostLimits::default()).await;
+        assert_eq!(result.outcome, outcome);
         assert_eq!(
-            provider_exit_status(&failure, &[]).map(std::num::NonZeroU8::get),
-            Some(1)
+            result.error.as_deref(),
+            (status != 0).then_some("provider-failure")
         );
+        assert_eq!(result.exit_status, std::num::NonZeroU8::new(status));
+        let detail = result.detail.unwrap();
+        assert_eq!(detail.code, code);
         assert_eq!(
-            provider_failure_detail(&failure, &[]),
-            Some(ProviderFailureDetail {
-                code: "provider-exit".to_owned(),
-                message: expected,
-            })
+            detail.message,
+            format!(
+                "first line\n{}…[truncated]{}the reason",
+                "m".repeat(501),
+                "m".repeat(502)
+            )
         );
     }
 }
@@ -575,8 +566,9 @@ fn inline_provider_declaring(manifest: &str, invoke: &str) -> tempfile::NamedTem
             (data (i32.const 64) "{manifest}")
             (func $init i32.const 3000 i32.const 1 i32.store)
             (start $init)
-            (data (i32.const 2048) "warn\0a")
-            (data (i32.const 16) "\00\00")
+            (data (i32.const 2048) "warn\0astep 2 of 5")
+            (data (i32.const 8192) "first line\0a{padding}the reason")
+            (data (i32.const 16) "\00\00\01\03")
             (func (export "describe") (result i32) i32.const 0)
             (func (export "command") (param i32 i32 i32) (result i32) i32.const 0)
             (func (export "invoke") (param i32 i32 i32 i32) (result i32)
@@ -591,6 +583,7 @@ fn inline_provider_declaring(manifest: &str, invoke: &str) -> tempfile::NamedTem
             (canon lift (core func $provider "command") (memory $mem) (realloc (core func $memory "realloc")))))"#,
         descriptor = manifest_descriptor(64, manifest.len()),
         manifest = hex(manifest.as_bytes()),
+        padding = "m".repeat(4979),
     );
     let mut provider = tempfile::NamedTempFile::new().unwrap();
     std::io::Write::write_all(
@@ -753,6 +746,23 @@ fn a_call_the_broker_ended_names_the_pending_write_only_on_timeout() {
         "The DELETE to files.example.com:8443 got no answer in time, so it may have gone through. \
          Check before trying again. {two}"
     );
+    let stderr = format!("{}the reason", "m".repeat(4990));
+    let detail = provider_failure_detail(&timeout, &[post(None)], &stderr).unwrap();
+    assert_eq!(
+        detail.message,
+        format!(
+            "{pending}\n{}…[truncated]{}the reason",
+            "m".repeat(511 - pending.len()),
+            "m".repeat(502)
+        )
+    );
+    assert_eq!(
+        provider_failure_detail(&memory, &[], "step 2 of 5"),
+        Some(ProviderFailureDetail::new(
+            "host-memory-budget",
+            "The broker ran out of memory for this call. This command sent no request itself.\nstep 2 of 5"
+        ))
+    );
     let read = "The command ran out of time. Its own web requests only read.";
     let mixed = format!("{pending} {one}");
     assert!(super::host_error_is_fault(&timeout));
@@ -800,7 +810,7 @@ fn a_call_the_broker_ended_names_the_pending_write_only_on_timeout() {
                 Some(status)
             );
             assert_eq!(
-                provider_failure_detail(error, &calls),
+                provider_failure_detail(error, &calls, ""),
                 Some(ProviderFailureDetail::new(code, message))
             );
         }
@@ -855,7 +865,7 @@ fn each_storage_limit_names_the_remedy_and_keeps_prior_writes() {
                 status
             );
             assert_eq!(
-                provider_failure_detail(&error, &[]),
+                provider_failure_detail(&error, &[], "guest explanation"),
                 Some(ProviderFailureDetail::new("storage-quota", expected))
             );
         }
@@ -870,7 +880,7 @@ fn a_host_failure_no_provider_reported_carries_no_detail() {
         },
         BrokerHostError::StorageDisabled,
     ] {
-        assert_eq!(provider_failure_detail(&failure, &[]), None);
+        assert_eq!(provider_failure_detail(&failure, &[], ""), None);
         assert_eq!(provider_exit_status(&failure, &[]), None);
     }
 }
@@ -1309,7 +1319,7 @@ fn a_host_redirect_refusal_records_no_provider_exit_code() {
         Some(&failure),
         0,
         Some(public_host_error(&failure).to_owned()),
-        provider_failure_detail(&failure, &[]),
+        provider_failure_detail(&failure, &[], ""),
         Vec::new(),
         None,
         None,
@@ -1340,7 +1350,7 @@ fn a_refused_workspace_queue_names_the_path_and_condition() {
             source: StorageHostError::QueueRefused(WorkspaceError::at(path, failure)),
         };
         assert_eq!(
-            provider_failure_detail(&error, &[]),
+            provider_failure_detail(&error, &[], ""),
             Some(ProviderFailureDetail::new(code, path))
         );
     }
@@ -1351,7 +1361,7 @@ fn asset_storage_exhaustion_and_oversized_inputs_have_distinct_remedies() {
     let disk = BrokerHostError::AssetOverBudget;
     assert_eq!(public_host_error(&disk), "over-budget");
     assert_eq!(
-        provider_failure_detail(&disk, &[]),
+        provider_failure_detail(&disk, &[], ""),
         Some(ProviderFailureDetail::new(
             "asset-storage",
             "The broker ran out of asset storage or byte budget. Try a smaller output or ask the operator to free space."
@@ -1364,7 +1374,7 @@ fn asset_storage_exhaustion_and_oversized_inputs_have_distinct_remedies() {
     };
     assert_eq!(public_host_error(&input), "invalid-input");
     assert_eq!(
-        provider_failure_detail(&input, &[]),
+        provider_failure_detail(&input, &[], ""),
         Some(ProviderFailureDetail::new(
             "asset-input",
             &format!(
@@ -1405,7 +1415,7 @@ fn terminal_redirect_refusal_keeps_its_safe_label_detail_and_exit_three() {
         Some(3)
     );
     assert_eq!(
-        provider_failure_detail(&failure, &[]),
+        provider_failure_detail(&failure, &[], "guest explanation"),
         Some(ProviderFailureDetail::new(
             "redirect-refused",
             "signed download redirect refused"
@@ -1642,13 +1652,15 @@ fn each_storage_rejection_maps_to_its_public_category() {
         (StorageRejection::Disabled, "storage-io"),
         (StorageRejection::Interface, "storage-io"),
     ] {
+        let error = BrokerHostError::StorageCallRejected {
+            provider: "storage-probe".parse().expect("provider"),
+            capability: "storage-probe.run".parse().expect("capability"),
+            reason,
+        };
+        assert_eq!(public_host_error(&error), expected);
         assert_eq!(
-            public_host_error(&BrokerHostError::StorageCallRejected {
-                provider: "storage-probe".parse().expect("provider"),
-                capability: "storage-probe.run".parse().expect("capability"),
-                reason,
-            }),
-            expected
+            provider_failure_detail(&error, &[], "guest explanation"),
+            None
         );
     }
 }
@@ -3425,7 +3437,10 @@ async fn invoke_stdio_probe(invoke: &str, limits: BrokerHostLimits) -> super::In
                 provider: provider_id,
                 effect: EffectKind::ReadOnly,
                 risk: RiskLevel::Low,
-                constraints: ExecutionConstraints::default(),
+                constraints: ExecutionConstraints {
+                    timeout_ms: 100,
+                    ..ExecutionConstraints::default()
+                },
             },
         )])
         .unwrap(),
@@ -3453,6 +3468,44 @@ async fn invoke_stdio_probe(invoke: &str, limits: BrokerHostLimits) -> super::In
         .await
         .unwrap()
         .result
+}
+
+#[tokio::test]
+async fn interrupted_providers_keep_their_last_progress_below_the_public_error() {
+    let spin = "(loop br 0) unreachable";
+    for (end, fuel, code, status, message) in [
+        ("unreachable", 100_000, "provider-trap", 1, ""),
+        (spin, 100_000, "provider-fuel-exhausted", 1, ""),
+        (
+            spin,
+            dekopon_broker_host::DEFAULT_FUEL,
+            "provider-timeout",
+            124,
+            "The command ran out of time. Its own web requests only read.",
+        ),
+    ] {
+        let invoke = format!("i32.const 2053 i32.const 11 call $stderr {end}");
+        let result = invoke_stdio_probe(
+            &invoke,
+            BrokerHostLimits {
+                fuel,
+                ..BrokerHostLimits::default()
+            },
+        )
+        .await;
+        assert_eq!(result.error.as_deref(), Some(code));
+        assert_eq!(
+            result.exit_status.map_or(1, std::num::NonZeroU8::get),
+            status
+        );
+        assert_eq!(
+            result.detail,
+            Some(ProviderFailureDetail::new(
+                code,
+                &format!("{message}\nstep 2 of 5")
+            ))
+        );
+    }
 }
 
 #[tokio::test]

@@ -460,7 +460,7 @@ async fn run_with_service(
     fauxlack::socket::listen(config, &mut owned_tasks)
         .await
         .map_err(GatewaydError::Fauxlack)?;
-    let _discovery = fauxlack::gateways::announce(config.fauxlack_socket.as_deref());
+    let _discovery = fauxlack::gateways::announce(config.fauxlack_socket.as_deref()).await;
     let gateway = gateway::Gateway::serving(
         runner,
         generation.clone(),

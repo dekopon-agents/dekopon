@@ -3237,6 +3237,44 @@ mod tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn a_child_script_sees_both_ends_of_long_stderr_and_the_exit_status() {
+                let directory = private_broker_directory();
+                let (listener, socket) = listen(directory.path());
+                let leg = probe_leg(&socket, None);
+                let broker = async {
+                    let mut parent = accept(&listener).await;
+                    let stderr = format!("first line\n{}the reason", "m".repeat(4979));
+                    for (status, outcome, code) in [
+                        (0, InvocationOutcome::Succeeded, "provider-stderr"),
+                        (3, InvocationOutcome::Failed, "provider-exit"),
+                    ] {
+                        for script in ["probe", "echo x | probe", "probe & wait 1"] {
+                            let stdout = parent.upcall(script, None).await;
+                            let answer = InvocationResult {
+                                exit_status: std::num::NonZeroU8::new(status),
+                                detail: Some(dekopon_core::ProviderFailureDetail::new(
+                                    code, &stderr,
+                                )),
+                                ..result(outcome, (status != 0).then_some("provider-failure"))
+                            };
+                            accept(&listener)
+                                .await
+                                .answer_result(CAPABILITY, json!({}), answer, "")
+                                .await;
+                            let (text, exit) = parent.child_exit(stdout).await;
+                            assert_eq!(exit, status, "{script}: {text}");
+                            assert!(text.contains("first line\n"), "{script}: {text}");
+                            assert_eq!(text.matches("…[truncated]").count(), 1);
+                            assert!(text.trim_end().ends_with("the reason"), "{script}: {text}");
+                        }
+                    }
+                    parent.answer(InvocationOutcome::Succeeded, "").await;
+                };
+                let (result, ()) = tokio::join!(invoke_in(leg), broker);
+                assert_eq!(result, CapabilityCallResult::Succeeded);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn child_stdout_keeps_long_lines_and_reports_only_dropped_bytes_on_stderr() {
                 let directory = private_broker_directory();
                 let (listener, socket) = listen(directory.path());

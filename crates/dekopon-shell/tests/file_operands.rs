@@ -106,7 +106,7 @@ struct Workspace {
     word: bool,
     grants: &'static [&'static str],
     rg: bool,
-    busy: Mutex<Option<CapabilityCallResult>>,
+    first_run: Mutex<Option<RunResult>>,
     proposals: Mutex<Vec<Value>>,
 }
 
@@ -116,7 +116,7 @@ impl Default for Workspace {
             word: true,
             grants: &["fs.read"],
             rg: false,
-            busy: Mutex::default(),
+            first_run: Mutex::default(),
             proposals: Mutex::default(),
         }
     }
@@ -255,8 +255,8 @@ impl CapabilityInvoker for Workspace {
 
     fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
         assert_eq!(call.word, "fs");
-        if let Some(result) = self.busy.lock().take() {
-            return RunResult::NotRun(result);
+        if let Some(result) = self.first_run.lock().take() {
+            return result;
         }
         let argv = call
             .argv
@@ -1159,9 +1159,11 @@ fn an_append_with_no_file_to_start_from_starts_empty_and_says_nothing() {
 #[test]
 fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
     let long = long_name();
+    let whole = format!("fs cat: '{long}': name-too-long\n");
     let long_refusal = format!(
-        "{}\u{2026}[truncated]",
-        &format!("fs cat: '{long}")[..dekopon_core::MAX_FAILURE_MESSAGE_BYTES]
+        "{}…[truncated]{}",
+        &whole[..512],
+        &whole[whole.len() - 512..]
     );
     for (path, cause, status) in [
         (
@@ -1205,6 +1207,26 @@ fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
         let (outcome, _) = run(&format!("true >> \"{path}\"; cat \"{path}\""));
         assert_ne!(outcome.exit_code.get(), 0, "{path}: {outcome:?}");
     }
+
+    let whole = format!("fs cat: '{}': not-found", "x".repeat(1100));
+    let cut = dekopon_core::ProviderFailureDetail::new("provider-exit", &whole).message;
+    assert!(cut.ends_with("': not-found"));
+    let workspace = Workspace {
+        first_run: Mutex::new(Some(RunResult::Invoked {
+            capability: "fs.read".to_owned(),
+            input: json!({"path": "two.rs"}),
+            secret_use: None,
+            result: failed(&cut),
+        })),
+        ..Workspace::default()
+    };
+    let outcome = run_in(&workspace, "echo new >> two.rs; echo $?; cat two.rs");
+    assert_eq!(
+        outcome.output,
+        format!(
+            "`>> two.rs` did not run: {cut}; a name that isn't in the workspace starts empty\n1\nhit b\nq"
+        )
+    );
 }
 
 #[test]
@@ -1229,7 +1251,7 @@ fn an_append_whose_read_never_ran_stops_the_command_and_a_retry_finds_the_file()
             "{ echo new >&2; } 2>> two.rs",
         ] {
             let workspace = Workspace {
-                busy: Mutex::new(Some(result.clone())),
+                first_run: Mutex::new(Some(RunResult::NotRun(result.clone()))),
                 ..Workspace::default()
             };
             let outcome = run_in(
