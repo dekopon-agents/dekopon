@@ -57,6 +57,8 @@ pub(crate) struct Owner {
     tasks: Mutex<JoinSet<Permit>>,
     slots: Semaphore<Refuse>,
     pub(crate) maximum: u32,
+    #[cfg(test)]
+    pub(crate) spawn_error: Option<io::ErrorKind>,
 }
 
 impl Owner {
@@ -65,6 +67,8 @@ impl Owner {
             tasks: Mutex::new("threads.tasks", JoinSet::new()),
             slots: Semaphore::refusing("shell.owner_threads", maximum as usize),
             maximum,
+            #[cfg(test)]
+            spawn_error: None,
         })
     }
 
@@ -163,6 +167,10 @@ impl Ticket {
             permit,
             slot,
         } = self;
+        #[cfg(test)]
+        if let Some(kind) = owner.spawn_error {
+            return Err(kind.into());
+        }
         let subscriber = tracing::dispatcher::get_default(Clone::clone);
         let join = permit.spawn_owned(ThreadName::new(work.name()), move || {
             tracing::dispatcher::with_default(&subscriber, run)

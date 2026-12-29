@@ -903,6 +903,20 @@ impl Subagents {
             .clone()
     }
 
+    fn spawn_request(
+        &self,
+        scope: Scope,
+        model: &str,
+        body: &[u8],
+        signed: &[u8],
+    ) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}{SUBAGENTS_PATH}/{model}", self.origin))
+            .bearer_auth(self.token(SPAWN_OPERATION, scope, signed))
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec())
+    }
+
     pub(crate) async fn post(
         &self,
         scope: Scope,
@@ -911,11 +925,7 @@ impl Subagents {
         signed: &[u8],
     ) -> (u16, String) {
         let response = self
-            .client
-            .post(format!("{}{SUBAGENTS_PATH}/{model}", self.origin))
-            .bearer_auth(self.token(SPAWN_OPERATION, scope, signed))
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(body.to_vec())
+            .spawn_request(scope, model, body, signed)
             .send()
             .await
             .unwrap();
@@ -2870,6 +2880,70 @@ async fn signed_log_reads_require_the_current_grant_and_direct_parent() {
     for body in [list, read] {
         assert_eq!(listener.read(scope, body).await.0, 403);
     }
+}
+
+#[test]
+fn a_helpers_trace_keeps_its_original_task_head_on_pickup() {
+    use crate::tests::{Messages, attribute, traced};
+
+    let caller = dekopon_broker_protocol::TraceParent::new([1; 16], [2; 8], 1).unwrap();
+    let task = format!("  [fail] {}tail", "界".repeat(80));
+    let messages = Messages::of(traced(async {
+        let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
+        fixture.broker.messaging.store(true, Ordering::Release);
+        let listener = Subagents::serve(&fixture).await;
+        let tree = fixture.tree(Duration::from_secs(60));
+        let parent = fixture.register(&local_claim("writer"), &tree);
+        let body = serde_json::to_vec(&json!({"task": task, "input": ""})).unwrap();
+        let response = listener
+            .spawn_request(parent.scope.clone(), "local-qwen", &body, &body)
+            .header("traceparent", caller.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 502);
+        let line = response.text().await.unwrap();
+        fixture.drain().await;
+        let id = helper_failure(&line).0;
+        assert_eq!(
+            listener
+                .traced_message(&parent.scope, id, "finish the review")
+                .await,
+            (200, "child answer".into())
+        );
+        fixture.drain().await;
+    }));
+    let runs = messages.named("gateway.subagent");
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs[0].span_context.trace_id().to_bytes(),
+        caller.trace_id()
+    );
+    assert_eq!(runs[0].parent_span_id.to_bytes(), caller.parent_id());
+    let head = crate::gateway::stop::task_head(&task);
+    for span in &runs {
+        assert_eq!(
+            attribute(span, "gen_ai.agent.name").as_deref(),
+            Some("writer")
+        );
+        assert_eq!(
+            attribute(span, "gen_ai.operation.name").as_deref(),
+            Some("invoke_agent")
+        );
+        assert_eq!(
+            attribute(span, "subagent.task").as_deref(),
+            Some(head.as_ref())
+        );
+    }
+    let sends = messages.sends();
+    let [send] = sends.as_slice() else {
+        panic!("one pickup")
+    };
+    assert_eq!(runs[1].parent_span_id, send.span_context.span_id());
+    assert_eq!(
+        runs[1].span_context.trace_id(),
+        send.span_context.trace_id()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
