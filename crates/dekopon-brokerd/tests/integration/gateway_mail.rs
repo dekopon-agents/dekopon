@@ -2,8 +2,7 @@
 
 use dekopon_broker::{PolicyEngine, PolicyWorld};
 use dekopon_broker_protocol::ConversationKind;
-use dekopon_capability::EffectKind;
-use dekopon_core::{RiskLevel, SecretSinkKind};
+use dekopon_core::SecretSinkKind;
 use dekopon_policy::{
     HttpRequestFacts, PolicyContext, PolicyConversation, PolicyRequest, PolicyTarget, RequestBody,
     SecretSelection,
@@ -58,8 +57,6 @@ fn capability(name: &str) -> PolicyTarget {
     PolicyTarget::Capability {
         capability: name.parse().unwrap(),
         provider: "mail".parse().unwrap(),
-        effect: EffectKind::ExternalWrite,
-        risk: RiskLevel::Medium,
     }
 }
 

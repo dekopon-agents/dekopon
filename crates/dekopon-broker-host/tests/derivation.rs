@@ -35,15 +35,11 @@ fn component() -> tempfile::NamedTempFile {
         "capabilities": [{
             "id": "stand-in.convert",
             "description": "Attaches converted pixels",
-            "effect": "local-write",
-            "risk": "Low",
             "inputSchema": {"type": "object"},
             "reuse": "derived"
         }, {
             "id": "stand-in.copy",
             "description": "Attaches the same pixels without declaring reuse",
-            "effect": "local-write",
-            "risk": "Low",
             "inputSchema": {"type": "object"}
         }]
     })

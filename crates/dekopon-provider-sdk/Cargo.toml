@@ -17,8 +17,6 @@ include = ["src/**", "wit/**", "README.md", "Cargo.toml"]
 native-test = []
 
 [dependencies]
-# Only re-exported here (EffectKind, CapabilityId, ProviderId, RiskLevel).
-dekopon-capability.workspace = true
 dekopon-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

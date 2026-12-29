@@ -258,11 +258,9 @@ impl Workspace {
         if pools_root.is_dir() {
             discover(&pools_root, &mut Vec::new(), &mut found).map_err(io_error(&pools_root))?;
         }
-        let mut counted = Vec::with_capacity(found.len());
-        let mut total = 0_u64;
+        let mut trees = Vec::with_capacity(found.len());
         let mut stale = 0_u64;
-        let mut entries = 0_u64;
-        for (identity, dir) in found {
+        let prepared = found.iter().try_for_each(|(_, dir)| {
             let stage = dir.join("stage");
             private_dir(&stage).map_err(io_error(&stage))?;
             for file in fs::read_dir(&stage).map_err(io_error(&stage))? {
@@ -280,11 +278,50 @@ impl Workspace {
             }
             let tree = dir.join("tree");
             private_dir(&tree).map_err(io_error(&tree))?;
-            let (bytes, files) = recount(&tree, fs::Metadata::len).map_err(io_error(&tree))?;
+            trees.push((tree, Ok((0, 0))));
+            Ok::<_, StorageHostError>(())
+        });
+        let workers = trees.len().min(8);
+        let pending = Mutex::new("workspace.recount", trees.iter_mut());
+        let next = || pending.lock().next();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: workspace boot; bound: at most eight workers joined by the scope"
+        )]
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let started = (0..workers).try_for_each(|_| {
+                std::thread::Builder::new()
+                    .name("workspace-count".into())
+                    .spawn_scoped(scope, || {
+                        while let Some((tree, count)) = next() {
+                            *count = recount(tree, fs::Metadata::len);
+                            if count.is_err() {
+                                *pending.lock() = Default::default();
+                                break;
+                            }
+                        }
+                    })
+                    .map(|handle| handles.push(handle))
+            });
+            for handle in handles {
+                if let Err(panic) = handle.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+            started.map_err(io_error(&pools_root))
+        })?;
+        let mut counted = Vec::with_capacity(trees.len());
+        let mut total = 0_u64;
+        let mut entries = 0_u64;
+        for ((identity, dir), (tree, count)) in found.into_iter().zip(trees) {
+            let (bytes, files) =
+                count.map_err(|source| StorageHostError::RootIo { path: tree, source })?;
             total = total.saturating_add(bytes);
             entries = entries.saturating_add(files);
             counted.push((identity, dir, bytes, files));
         }
+        prepared?;
         let shared = Arc::new(Shared {
             _writer_lock: writer_lock,
             ledger: BrokerLedger::new(&config, root.to_owned(), total),
@@ -596,7 +633,7 @@ fn recount(dir: &Path, size: fn(&fs::Metadata) -> u64) -> io::Result<(u64, u64)>
     let mut entries = 0_u64;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let meta = fs::symlink_metadata(entry.path())?;
+        let meta = entry.metadata()?;
         entries += 1;
         if meta.is_dir() {
             let (sub_bytes, sub_entries) = recount(&entry.path(), size)?;
@@ -2183,6 +2220,80 @@ mod tests {
                 .try_acquire(tempfile::tempfile().unwrap(), None)
                 .unwrap(),
         )
+    }
+
+    #[test]
+    fn boot_matches_serial_counts_for_uneven_workspaces() {
+        use dekopon_test_support::CaptureLayer;
+        use tracing_subscriber::prelude::*;
+
+        let root = tempfile::tempdir().unwrap();
+        let pools = root.path().join("pools");
+        let mut expected = HashMap::new();
+        for i in 0..24 {
+            let identity = channel_identity(&i.to_string());
+            let tree = pools.join(identity.key_path()).join("tree");
+            let nested = tree.join("nested");
+            private_dir(&nested).unwrap();
+            let files = if i == 7 { 1024 } else { i };
+            let contents = vec![0; i + 1];
+            for file in 0..files {
+                fs::write(nested.join(file.to_string()), &contents).unwrap();
+            }
+            expected.insert(identity, recount(&tree, fs::Metadata::len).unwrap());
+        }
+        let capture = CaptureLayer::new();
+        let _subscriber = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        let workspace =
+            Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();
+        let bytes = expected.values().map(|(bytes, _)| bytes).sum::<u64>();
+        let entries = expected.values().map(|(_, files)| files).sum::<u64>();
+        assert_eq!(workspace.used_bytes(), bytes);
+        let boot = capture.events_where("dekopon_storage_host", &[("event", "storage_fs_boot")]);
+        assert_eq!(
+            boot[0].field("storage.fs.entries").unwrap(),
+            entries.to_string()
+        );
+        let pools = workspace.pools.lock();
+        assert_eq!(pools.len(), expected.len());
+        for (identity, count) in expected {
+            let ledger = &pools[&identity].ledger;
+            assert_eq!((ledger.used(), ledger.files()), count);
+        }
+    }
+
+    #[test]
+    fn boot_reports_the_first_unreadable_tree_in_discovery_order() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let pools = root.path().join("pools");
+        for i in 0..12 {
+            let dir = pools.join(channel_identity(&i.to_string()).key_path());
+            private_dir(&dir.join("tree")).unwrap();
+        }
+        let mut found = Vec::new();
+        discover(&pools, &mut Vec::new(), &mut found).unwrap();
+        let first = found[2].1.join("tree");
+        let blocked = [first.join("nested"), found[5].1.join("tree")];
+        private_dir(&blocked[0]).unwrap();
+        for path in &blocked {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let stage = found[9].1.join("stage");
+        fs::write(&stage, []).unwrap();
+        let boot = || Workspace::boot(root.path(), &StorageLimits::default(), writer_lock());
+        assert!(
+            matches!(boot(), Err(StorageHostError::RootIo { path, source })
+            if path == first && source.kind() == io::ErrorKind::PermissionDenied)
+        );
+        for path in blocked {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_file(stage).unwrap();
+        assert_eq!(boot().unwrap().pools.lock().len(), found.len());
     }
 
     fn writer() -> (tempfile::TempDir, WorkspaceSession) {

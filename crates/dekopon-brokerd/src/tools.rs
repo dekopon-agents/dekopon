@@ -41,7 +41,9 @@ pub enum ToolProblem {
     UnknownSet { path: String, name: ToolSetName },
     #[error("rooms.{room}.use names unknown principal {person}")]
     UnknownPerson { room: RoomName, person: PrincipalId },
-    #[error("toolSets.{set}.actions names unknown provider action {action:?}")]
+    #[error(
+        "toolSets.{set}.actions names unknown provider action {action:?}. Define command groups in actionGroups"
+    )]
     UnknownAction { set: ToolSetName, action: String },
     #[error("toolSets.{set}.login names unknown secret {login}")]
     UnknownLogin { set: ToolSetName, login: SecretDrn },

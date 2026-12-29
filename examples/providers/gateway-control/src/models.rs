@@ -6,8 +6,6 @@ impl Capability for Models {
     type Provider = Control;
     const NAME: &'static str = "agent.models";
     const DESCRIPTION: &'static str = "List models available for subagents";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Input;
     type Needs = (Http, Settings<Endpoint>);
     type Error = ControlError;

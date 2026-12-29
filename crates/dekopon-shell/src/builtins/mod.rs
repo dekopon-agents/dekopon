@@ -287,7 +287,7 @@ Each job has 256 MiB of its own. One that needs more, is killed or runs out of t
 --result still shows what it printed.
 A background job you don't wait for keeps running after your reply, with the same permissions and only the calls
 that are left. Its output starts another turn for you.
-In a watch's script or a digest, jobs can only read, and any still running when it ends are stopped.";
+In a watch script or a digest, jobs can run the commands policy allows for probes. They stop when the run ends.";
     Wait => "wait", "wait for every job this script started, or only the numbers given, and print what each wrote.
 With numbers, the exit status is the last one's. With none it is 0, as in bash: `wait $!` gives one job's. Files a job wrote with `> NAME` can be read after its wait.
 In a pipeline, a stage waits for the jobs that write into its pipe, so

@@ -24,10 +24,9 @@ use dekopon_broker_protocol::{
     FrameLimits, TraceParent,
 };
 use dekopon_brokerd::{BrokerServer, MappedPeer, ServerLimits, current_uid};
-use dekopon_capability::{EffectKind, ExecutionConstraints, InvocationOutcome};
+use dekopon_capability::{ExecutionConstraints, InvocationOutcome};
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, RiskLevel, Subject,
-    TransportId,
+    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, Subject, TransportId,
 };
 use dekopon_test_support::{provider_fixture, shutdown_on};
 use opentelemetry::trace::TraceContextExt as _;
@@ -337,19 +336,9 @@ async fn broker(fixture: Fixture<'_>) -> Arc<Broker> {
         Fixture::Http(host) => (provider_fixture("http-probe-provider.wasm"), Some(host)),
         Fixture::Command(path) => (path.to_owned(), None),
     };
-    let (provider, action, effect, risk) = match authority {
-        None => (
-            "cli-probe",
-            "cli-probe.upper",
-            EffectKind::ReadOnly,
-            RiskLevel::Low,
-        ),
-        Some(_) => (
-            "http-probe",
-            "http-probe.conditional-write",
-            EffectKind::ExternalWrite,
-            RiskLevel::High,
-        ),
+    let (provider, action) = match authority {
+        None => ("cli-probe", "cli-probe.upper"),
+        Some(_) => ("http-probe", "http-probe.conditional-write"),
     };
     let constraints = ExecutionConstraints {
         http: authority.map(|host| dekopon_capability::HttpConstraints {
@@ -389,8 +378,6 @@ async fn broker(fixture: Fixture<'_>) -> Arc<Broker> {
                 ConstraintSet {
                     egress_profile: None,
                     provider: provider.parse::<ProviderId>().expect("provider"),
-                    effect,
-                    risk,
                     constraints,
                 },
             )])

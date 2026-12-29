@@ -393,9 +393,9 @@ spec:
           readinessProbe:
             tcpSocket:
               port: webhook
-            periodSeconds: 10
+            periodSeconds: 1
             timeoutSeconds: 2
-            failureThreshold: 3
+            failureThreshold: 30
 {{- else }}
           # Without an inbound Service, dekopon-gatewayd has no generic health endpoint. It probes the
           # broker once at startup and exits non-zero when the broker does not answer.

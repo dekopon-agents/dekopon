@@ -1128,7 +1128,7 @@ async fn failed_pr_checks_resume_the_dm_with_the_request_and_promised_follow_up(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_watch_carries_prev_between_read_only_ticks_and_fires_once() {
+async fn a_watch_carries_prev_between_probe_ticks_and_fires_once() {
     let directory = temporary();
     let listing = || {
         ResponseEnvelope::capabilities(

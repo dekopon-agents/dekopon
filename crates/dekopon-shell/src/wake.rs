@@ -52,7 +52,7 @@ Use --asked with wake every or wake on only when this person asked for it in thi
 \"I keep forgetting to stretch\" is a hint. Leave --asked off so the gateway uses their choice or asks with buttons, ending this turn.
 After Never or Not for 30 days, even --asked needs a button press. Each reminder or batch of GitHub events can cost one turn.
 
-WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:00-05:00. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts are read-only. For timers, $PREV holds the previous output.
+WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:00-05:00. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts can run the commands policy allows for probes. For timers, $PREV holds the previous output.
 
 The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm. A repeat keeps its time in UTC, so it moves an hour when the person's clocks change. Times missed while the gateway was down come once, late, and then it's back on time.
 
@@ -66,7 +66,7 @@ The gateway's time is UTC. If you don't know the person's zone, ask once, and na
 
 Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. /discussions/42 wakes on a chosen answer and ends on close. With --comments, each registered writer's new comment on a discussion, issue or pull request can cost a separate turn as that writer. Unregistered writers and bots cost no watch turn. Their comments wait as information for the next authorized turn, which can use its own grants. Everyone in the watching chat or thread can read the reply. Inline reviews stay quiet. Omit --comments on renewal to stop taking comments. To change only the note, give the same links and repeat any --comments, --where branch, --where conclusion and --script options you used. Omitted filters return to their defaults. Omit --script to remove it.
 
-With --script, each matching run (including passes unless --where conclusion narrows it) triggers a read-only check without a model. $PREV is empty. Exit 1 gets one more look a minute later, then the batch is forgotten. Runs arriving meanwhile share the next check. Each exit 0 costs a turn with the events and output, even for identical results from separate late runs. Closing and expiry wake you directly.
+With --script, each matching run (including passes unless --where conclusion narrows it) runs a check without a model under the probe policy. $PREV is empty. Exit 1 gets one more look a minute later, then the batch is forgotten. Runs arriving meanwhile share the next check. Each exit 0 costs a turn with the events and output, even for identical results from separate late runs. Closing and expiry wake you directly.
 
 Start watching as soon as the pull request opens. This waits for the first check and for all pending checks to finish, even if one has failed:
 

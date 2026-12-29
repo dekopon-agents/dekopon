@@ -17,12 +17,11 @@ use dekopon_broker_host::{
 };
 use dekopon_broker_protocol::{AskedRequest, SendQuestion};
 use dekopon_capability::{
-    EffectKind, HttpPathRule,
+    HttpPathRule,
     InvocationOutcome::{Denied, Succeeded},
 };
 use dekopon_core::{
-    AttestedSubject, CapabilityId, InvocationId, RiskLevel, SecretDrn, SecretSinkKind,
-    SecretUseProposal,
+    AttestedSubject, CapabilityId, InvocationId, SecretDrn, SecretSinkKind, SecretUseProposal,
 };
 use dekopon_test_support::{LoopbackServer, provider_fixture};
 use serde_json::{Value, json};
@@ -32,7 +31,6 @@ use super::{
     broker::{
         caller_subject, callers, catalog, credentials, direct_peer, invoke_printing,
         loopback_constraints, principal, request, secret_binding, service_context, session, set,
-        set_with_metadata,
     },
 };
 
@@ -182,18 +180,7 @@ impl Setup {
         };
         self.over(
             registry,
-            [
-                (FETCH, fetch),
-                (
-                    PURGE,
-                    set_with_metadata(
-                        "http-probe",
-                        EffectKind::ExternalWrite,
-                        RiskLevel::High,
-                        purge,
-                    ),
-                ),
-            ],
+            [(FETCH, fetch), (PURGE, set("http-probe", purge))],
         )
     }
 
@@ -370,11 +357,6 @@ async fn only_the_agent_listing_the_credential_reads_through_the_released_gh_com
     )
     .await
     .expect("the released gh component loads");
-    let (effect, risk) = registry
-        .capabilities()
-        .find(|(_, capability)| capability.id.as_str() == READ)
-        .map(|(_, capability)| (capability.effect, capability.risk))
-        .expect("the released component declares the read");
     let mut setup = Setup::new(&authority, json!({ "archivist": { "gh": [APP_A] } }));
     setup.bindings = vec![SecretUseBinding {
         capabilities: [READ.parse().expect("capability")].into(),
@@ -383,10 +365,7 @@ async fn only_the_agent_listing_the_credential_reads_through_the_released_gh_com
     let broker = setup
         .over(
             registry,
-            [(
-                READ,
-                set_with_metadata("gh", effect, risk, loopback_constraints(&authority)),
-            )],
+            [(READ, set("gh", loopback_constraints(&authority)))],
         )
         .expect("broker");
 
@@ -1388,6 +1367,25 @@ async fn a_login_is_one_entry_that_merges_methods_and_stops_after_three_paths() 
         ),
     ];
     let broker = setup.build(authority).await.expect("broker");
+    let access = broker.credential_access();
+    let row = access
+        .credentials
+        .iter()
+        .find(|row| row.secret == drn(SUPPORT))
+        .expect("support login");
+    let methods = |id| {
+        &row.capabilities
+            .iter()
+            .find(|bound| bound.capability.as_str() == id)
+            .expect("binding for this capability")
+            .methods
+    };
+    assert_eq!(methods(FETCH), &["GET"]);
+    assert_eq!(methods(PURGE), &["DELETE"]);
+    assert!(
+        row.to_string()
+            .contains(&format!("capability\t{PURGE}\tDELETE\t"))
+    );
 
     let page = help(&broker, "caller", "reader").await;
 
@@ -1905,23 +1903,17 @@ async fn a_help_request_a_provider_reads_as_work_starts_none() {
     )
     .await
     .expect("HTTP fixture loads");
-    let (provider, effect, risk) = registry
+    let provider = registry
         .capabilities()
         .find(|(_, capability)| capability.id.as_str() == FETCH)
-        .map(|(provider, capability)| (provider.to_string(), capability.effect, capability.risk))
+        .map(|(provider, _)| provider.to_string())
         .expect("the component declares the fetch");
     let word = registry.command_words()[0].clone();
     let mut setup = Setup::new("127.0.0.1:9", json!({}));
     setup.bindings = Vec::new();
     let constraints = dekopon_capability::ExecutionConstraints::default();
     let broker = setup
-        .over(
-            registry,
-            [(
-                FETCH,
-                set_with_metadata(&provider, effect, risk, constraints),
-            )],
-        )
+        .over(registry, [(FETCH, set(&provider, constraints))])
         .expect("broker");
     let run = async |argv: &[&str]| {
         let argv = argv.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();

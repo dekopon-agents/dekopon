@@ -1833,8 +1833,6 @@ fn post_return_component(cleanup: &str) -> tempfile::NamedTempFile {
         "capabilities": [{
             "id": "cleanup-probe.noop",
             "description": "No-op probe",
-            "effect": dekopon_capability::EffectKind::ReadOnly,
-            "risk": dekopon_core::RiskLevel::Low,
             "inputSchema": {"type": "object"}
         }]
     }))

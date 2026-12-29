@@ -1445,11 +1445,7 @@ async fn a_reminder_that_reached_neither_model_nor_chat_is_answered_once_both_ar
 #[tokio::test(flavor = "multi_thread")]
 async fn a_channel_reminder_whose_work_went_unreported_says_so_under_its_note() {
     let directory = temporary();
-    let responses = vec![
-        writing_probe_listing(),
-        upper_proposal("maybe"),
-        ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
-    ];
+    let responses = vec![probe_listing(), ResponseEnvelope::error("internal", "lost")];
     let (broker, _requests) =
         host_action_responses(directory.path(), responses, FIXTURE_WAKE_ACTIONS).await;
     let models = ModelScript::new([script_call("probe upper --text maybe"), decline_reply()]);

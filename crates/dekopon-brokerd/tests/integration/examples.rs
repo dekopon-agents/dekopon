@@ -9,8 +9,8 @@ use dekopon_broker_protocol::{
     Arg, Attestation, BrokerClient, FrameLimits, RunOutcome, RunRequest,
 };
 use dekopon_brokerd::{BrokerdConfig, ShutdownDeadline, capabilities};
-use dekopon_capability::{EffectKind, InvocationOutcome};
-use dekopon_core::{AgentId, CapabilityId, PrincipalId, ProviderId, RiskLevel};
+use dekopon_capability::InvocationOutcome;
+use dekopon_core::{AgentId, CapabilityId, PrincipalId, ProviderId};
 use dekopon_policy::{PolicyContext, PolicyRequest, PolicyTarget};
 use dekopon_test_support::{LoopbackServer, provider_fixture, shutdown_on};
 use serde::Deserialize;
@@ -78,11 +78,7 @@ fn constraint_sets(
         let declared = registry
             .capabilities()
             .filter(|(owner, _)| *owner == provider)
-            .map(|(_, capability)| capabilities::ManifestCapability {
-                id: &capability.id,
-                effect: capability.effect,
-                risk: capability.risk,
-            })
+            .map(|(_, capability)| &capability.id)
             .collect::<Vec<_>>();
         (!declared.is_empty()).then_some(declared)
     });
@@ -121,8 +117,6 @@ fn capability_request(
         target: PolicyTarget::Capability {
             capability: id,
             provider: set.provider.clone(),
-            effect: set.effect,
-            risk: set.risk,
         },
         context,
     }
@@ -241,8 +235,6 @@ async fn the_sender_may_write_through_the_gateway_and_nothing_else_may() {
             target: PolicyTarget::Capability {
                 capability: id,
                 provider: "http-probe".parse::<ProviderId>().expect("valid provider"),
-                effect: EffectKind::ExternalWrite,
-                risk: RiskLevel::High,
             },
             context: attested(Some(GATEWAY), Some(AGENT)),
         });
@@ -256,7 +248,7 @@ async fn every_example_constraint_set_matches_the_manifest_it_will_be_checked_ag
     let registry = probe_registry().await;
     let manifest = registry
         .capabilities()
-        .map(|(provider, capability)| (capability.id.clone(), (provider.clone(), capability)))
+        .map(|(provider, capability)| (capability.id.clone(), provider))
         .collect::<BTreeMap<_, _>>();
 
     let sets = constraint_sets(&config, &registry);
@@ -275,11 +267,9 @@ async fn every_example_constraint_set_matches_the_manifest_it_will_be_checked_ag
     );
 
     for (id, set) in &sets {
-        let (provider, capability) = manifest
+        let &provider = manifest
             .get(id)
             .unwrap_or_else(|| panic!("{id} exists in the loaded http-probe manifest"));
-        assert_eq!(set.effect, capability.effect, "{id} effect");
-        assert_eq!(set.risk, capability.risk, "{id} risk");
         assert_eq!(&set.provider, provider, "{id} provider route");
 
         let http = set
@@ -296,7 +286,7 @@ async fn every_example_constraint_set_matches_the_manifest_it_will_be_checked_ag
             !http.allow_plaintext_loopback,
             "{id} talks to the upstream API only"
         );
-        let (methods, requests) = if capability.effect == EffectKind::ExternalWrite {
+        let (methods, requests) = if id.as_str() == "http-probe.conditional-write" {
             (vec!["GET".to_owned(), "POST".to_owned()], 2)
         } else {
             (vec!["GET".to_owned()], 1)
@@ -1140,7 +1130,7 @@ fn broker_diff_checks_action_names_offline_and_defers_provider_membership() {
     let mut document: Value = serde_json::from_str(&read_file(&proposed)).unwrap();
     document["actionGroups"] = json!({"ops:read": ["other.fetch"]});
     document["toolSets"] = json!({
-        "read": {"agents": [AGENT], "actions": ["other.fetch", "other:*", "other:read-only", "ops:read"]}
+        "read": {"agents": [AGENT], "actions": ["other.fetch", "other:*", "ops:read"]}
     });
     write_broker_fixture(&proposed, &document.to_string());
     let valid = broker_diff(&proposed, &previous, &["--output", "json"]);
@@ -1154,7 +1144,13 @@ fn broker_diff_checks_action_names_offline_and_defers_provider_membership() {
         })
     );
 
-    let invalid = ["http-probe:read", "bad..id:*", "agent.prompt", "secret.use"];
+    let invalid = [
+        "http-probe:read-only",
+        "http-probe:read",
+        "bad..id:*",
+        "agent.prompt",
+        "secret.use",
+    ];
     document["toolSets"]["read"]["actions"] = json!(invalid);
     write_broker_fixture(&proposed, &document.to_string());
     let output = broker_diff(&proposed, &previous, &["--output", "json"]);

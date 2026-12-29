@@ -3,7 +3,6 @@
 use std::{fmt, io::Write as _, path::PathBuf};
 
 use dekopon_provider_sdk::{
-    EffectKind, RiskLevel,
     clap::Parser,
     provider::{Capability, Code, Failure, Http, Proposal, Provider, Response, Stdout, Usage},
     signed_download as signed,
@@ -65,8 +64,6 @@ impl Capability for Fetch {
     type Provider = Probe;
     const NAME: &'static str = "fetch";
     const DESCRIPTION: &'static str = "download a signed log window";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Input;
     type Needs = Http;
     type Error = Failed;
@@ -293,8 +290,6 @@ impl Capability for Logs {
     type Provider = Consumer;
     const NAME: &'static str = "read";
     const DESCRIPTION: &'static str = "read run metadata, then the job log tail";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = LogsInput;
     type Needs = Http;
     type Error = Failed;

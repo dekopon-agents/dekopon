@@ -14,7 +14,7 @@ pub(super) async fn host_stub_broker(
 }
 
 use super::*;
-use crate::jobs::{JobContext, JobOwner, Jobs, ReadOnlyRun};
+use crate::jobs::{JobContext, JobOwner, Jobs, ProbeRun};
 use dekopon_broker_protocol::Trigger;
 use dekopon_process::{ExitCode, JobId, JobOutcome, JobState, JobSummary};
 use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, JobRead, JobWait};
@@ -1746,7 +1746,7 @@ async fn running_results_keep_the_window_the_notice_and_the_full_wait() {
 }
 
 fn checking(
-    run: &ReadOnlyRun,
+    run: &ProbeRun,
     anchor: crate::wake::Anchor,
     broker: ResolvedBroker,
     limits: dekopon_process::Limits,
@@ -1764,7 +1764,7 @@ async fn a_job_a_probe_starts_attests_as_a_probe() {
     let inbound = message("watch");
     let route = route(model_config());
     let anchor = crate::wake::Anchor::for_job(&inbound, &route).expect("an anchor");
-    let run = ReadOnlyRun::begin(Arc::clone(&jobs));
+    let run = ProbeRun::begin(Arc::clone(&jobs));
     let context = checking(&run, anchor, broker, dekopon_process::Limits::default());
     let outcome = tokio::task::spawn_blocking(move || {
         dekopon_shell::Interpreter::new(
@@ -2206,7 +2206,7 @@ fn serve_shutdown_cancels_a_sleeping_job_whose_thread_exits_within_two_seconds()
 
 fn denied_probe_write() -> ResponseEnvelope {
     ResponseEnvelope::invocation(
-        record_result(InvocationOutcome::Denied, Some("probe-write")),
+        record_result(InvocationOutcome::Denied, Some("policy-denied")),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -2296,7 +2296,8 @@ async fn tick_once(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_jobs_a_watch_starts_in_baseline_and_tick_attest_as_probes_and_cannot_write() {
+async fn the_jobs_a_watch_starts_in_baseline_and_tick_attest_as_probes_and_observe_policy_denials()
+{
     let directory = temporary();
     let routes = job_routes(directory.path(), Some(60_000)).await;
     let (broker, mut observed) = host_stub_broker(
@@ -2368,8 +2369,8 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
     let receipt = tool_output_of(&runner, &models, route, inbound).await;
     let check = |printed: &str| {
         for row in [
-            r#"CUT,"bytes":40986,"lines":42,"kept":{"nowhere":"checks and digests are read-only"},"truncated":true"#,
-            r#"CUT,"bytes":40960,"lines":40,"kept":{"nowhere":"checks and digests are read-only"},"truncated":true"#,
+            r#"CUT,"bytes":40986,"lines":42,"kept":{"nowhere":"checks and digests don't keep full output"},"truncated":true"#,
+            r#"CUT,"bytes":40960,"lines":40,"kept":{"nowhere":"checks and digests don't keep full output"},"truncated":true"#,
         ] {
             assert!(printed.contains(row), "{printed}");
         }
@@ -2532,7 +2533,7 @@ async fn a_run_that_ended_starts_no_job_and_keeps_no_result() {
     let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
     let jobs = Arc::new(Jobs::new(2, crate::threads::Owner::new(16)));
     let anchor = crate::wake::Anchor::for_job(&message("watch"), &journal_route()).unwrap();
-    let run = ReadOnlyRun::begin(Arc::clone(&jobs));
+    let run = ProbeRun::begin(Arc::clone(&jobs));
     let limits = dekopon_process::Limits::default();
     let invoker = ProbeInvoker(checking(&run, anchor, broker, limits));
     let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
@@ -2553,7 +2554,7 @@ async fn the_persons_stop_ends_a_job_a_scheduled_check_is_waiting_for() {
     let jobs = Arc::new(Jobs::new(2, crate::threads::Owner::new(16)));
     let inbound = message("stop");
     let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
-    let run = ReadOnlyRun::begin(Arc::clone(&jobs));
+    let run = ProbeRun::begin(Arc::clone(&jobs));
     let limits = dekopon_process::Limits::default();
     let context = checking(&run, anchor, broker, limits);
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -2895,7 +2896,7 @@ async fn a_job_started_after_shutdown_runs_in_the_turn_or_probe() {
 
     let inbound = message("late");
     let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
-    let run = ReadOnlyRun::begin(Arc::clone(&runner.jobs));
+    let run = ProbeRun::begin(Arc::clone(&runner.jobs));
     let probe = checking(&run, anchor, broker, dekopon_process::Limits::default());
     let probed = tokio::task::spawn_blocking(move || {
         dekopon_shell::Interpreter::new(
@@ -3003,7 +3004,7 @@ async fn a_job_records_the_remaining_deadline_of_the_tree_it_runs_on() {
         timeout: Duration::from_secs(seconds),
         ..dekopon_process::Limits::default()
     };
-    let run = ReadOnlyRun::begin(Arc::clone(&jobs));
+    let run = ProbeRun::begin(Arc::clone(&jobs));
     let probe = checking(&run, anchor(), broker.clone(), limits(3600));
     let turn = JobContext::for_turn(Arc::clone(&jobs), &inbound, anchor(), broker, limits(3));
     tokio::task::spawn_blocking(move || {
@@ -3650,8 +3651,8 @@ async fn a_turn_stopped_while_it_opens_leaves_the_stopped_job_for_the_next_turn_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
-    for read_only in [false, true] {
+async fn a_stopped_job_of_a_probe_run_is_never_told_to_the_agent() {
+    for probe in [false, true] {
         let directory = temporary();
         let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
         let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(16)));
@@ -3663,7 +3664,7 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
             inbound.subject.name(),
         );
         let access = crate::asset::AssetAccess::one_shot(key.clone(), String::new());
-        let run = read_only.then(|| ReadOnlyRun::begin(Arc::clone(&jobs)));
+        let run = probe.then(|| ProbeRun::begin(Arc::clone(&jobs)));
         let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
         let limits = dekopon_process::Limits::default();
         let context = JobContext::for_turn(Arc::clone(&jobs), &inbound, anchor, broker, limits)
@@ -3681,7 +3682,7 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
         let (stopped, untold) = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
         assert_eq!(stopped.len(), 1);
         jobs.keep_untold_stops(untold);
-        assert_eq!(jobs.take_untold_stops(&key, "").is_none(), read_only);
+        assert_eq!(jobs.take_untold_stops(&key, "").is_none(), probe);
     }
 }
 

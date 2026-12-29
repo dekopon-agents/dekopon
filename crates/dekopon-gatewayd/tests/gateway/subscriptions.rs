@@ -3080,7 +3080,7 @@ async fn delivery_rechecks_every_match_in_a_saved_batch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn event_scripts_refuse_ready_broken_and_writing_probes_at_registration() {
+async fn event_scripts_refuse_ready_broken_and_denied_probes_at_registration() {
     let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let attempt = |id, script: &str| {
@@ -3118,7 +3118,10 @@ async fn event_scripts_refuse_ready_broken_and_writing_probes_at_registration() 
             "broken",
             "the probe script exited 7 on its first run, so it was not stored:\noffline",
         ),
-        ("write", "nothing in httpprobe is granted in this chat"),
+        (
+            "write",
+            "http-probe.purge: denied: DELETE /items: this invocation has no HTTP authorization",
+        ),
     ] {
         let reply = fixture.tool_result(id);
         assert!(reply.contains(refusal), "{reply}");

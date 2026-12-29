@@ -1,322 +1,339 @@
-use std::time::Duration;
-
-use tokio::{sync::watch, time::Instant};
-
-use super::{policy::CALL_DEADLINE, text::ProgressText};
+use super::{
+    Chat, ProgressText,
+    adapter::Notes,
+    chat::{CallFailure, Pace, due},
+};
 use crate::transport::{
-    LivenessTarget, MessageRef, PostFate, ProgressMessage, ReplyTarget, TransportError,
-    deadline::within,
+    MessageRef, ProgressMessage as _,
     slack::{
-        SlackReplier, WorkingCard,
-        card::{Card, Phase, Steps},
+        WorkingCard,
+        card::{Phase, Steps},
+        plan::Plan,
     },
 };
+use std::time::Duration;
+use tokio::{sync::watch, time::Instant};
 
 const CLOCK_EVERY: Duration = Duration::from_secs(15);
-const MAX_REFUSED_POSTS: u8 = 2;
-// Slack's own waits are honored up to 60 seconds, so one that begins at the end still fits.
-const LONGEST_HOLD: Duration = Duration::from_secs(90);
+const LAST_POSTS: Duration = Duration::from_secs(90);
 
-struct Posted {
-    message: MessageRef,
-    shown: Card,
-    not_before: Instant,
+enum List {
+    Hidden,
+    Checklist(watch::Receiver<Option<Plan>>),
+    Cards(watch::Receiver<Steps>),
 }
 
-#[derive(Clone, Copy)]
-enum Posting {
-    Open { refused: u8, not_before: Instant },
-    // A post that may have landed is never sent again, so a job cannot show the same card twice.
-    Over,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Surface<'a> {
-    pub slack: &'a SlackReplier,
-    pub target: &'a LivenessTarget,
-    pub reply: &'a ReplyTarget,
-}
-
-pub(super) struct Cards {
-    steps: watch::Receiver<Steps>,
-    started: Instant,
-    ended: Option<Instant>,
-    retrying: Option<Instant>,
+pub(super) struct Posted {
+    list: List,
+    messages: Vec<(MessageRef, ProgressText)>,
     working: Option<WorkingCard>,
-    posted: Vec<Posted>,
-    last: Instant,
-    posting: Posting,
-    next: Option<(usize, Instant)>,
-    draws: u32,
+    pace: Pace,
+    retry: Option<Instant>,
+    held: Option<Instant>,
+    dirty: bool,
+    pub(super) draws: u32,
 }
-
-impl Cards {
-    pub(super) fn new(steps: watch::Receiver<Steps>) -> Self {
-        let now = Instant::now();
+impl Posted {
+    pub fn new(notes: &Notes) -> Self {
+        let (list, primitive) = match notes {
+            Notes::Card(steps) => (List::Cards(steps.subscribe()), "card"),
+            Notes::Plan(plan) => (List::Checklist(plan.subscribe()), "progress"),
+            Notes::Hidden | Notes::Line => (List::Hidden, "progress"),
+        };
         Self {
-            steps,
-            started: now,
-            ended: None,
-            retrying: None,
+            list,
+            messages: Vec::new(),
             working: None,
-            posted: Vec::new(),
-            last: now,
-            posting: Posting::Open {
-                refused: 0,
-                not_before: now,
-            },
-            next: None,
+            pace: Pace::new(primitive),
+            retry: None,
+            held: None,
+            dirty: true,
             draws: 0,
         }
     }
-
-    pub(super) fn retrying(&mut self, until: Option<Instant>) {
-        self.retrying = until;
-        self.schedule();
+    pub fn checklist(&self) -> bool {
+        matches!(self.list, List::Checklist(_))
     }
-
-    pub(super) fn is_showing(&self) -> bool {
-        !self.posted.is_empty()
+    pub fn visible(&self) -> bool {
+        !self.messages.is_empty()
     }
-
-    pub(super) fn owes_a_post(&self) -> bool {
-        match self.posting {
-            Posting::Open { .. } => self.posted.len() < self.steps.borrow().cards(),
-            Posting::Over => false,
+    pub fn showing_card(&self) -> bool {
+        self.working.is_some() && self.visible()
+    }
+    pub fn pending(&self) -> bool {
+        if self.pace.given_up() {
+            return false;
+        }
+        match &self.list {
+            List::Cards(steps) => steps.borrow().cards() > self.messages.len(),
+            List::Checklist(plan) => {
+                self.messages.is_empty()
+                    && plan.borrow().is_some()
+                    && (self.dirty || self.held.is_some())
+            }
+            List::Hidden => false,
         }
     }
-
-    pub(super) fn hold(&mut self) {
-        self.next = None;
+    pub fn retrying(&mut self, until: Option<Instant>) {
+        self.dirty |= self.retry != until && matches!(self.list, List::Cards(_));
+        self.retry = until;
     }
-
-    pub(super) async fn due(&mut self) {
+    fn next(&self, chat: &Chat) -> Option<Instant> {
+        if self.pace.given_up() || chat.inputs.target.is_none() {
+            return None;
+        }
+        if let Some(at) = self.held {
+            return Some(at);
+        }
+        let every = match &self.list {
+            List::Hidden => return None,
+            List::Checklist(plan) => {
+                if !self.dirty || plan.borrow().is_none() {
+                    return None;
+                }
+                chat.inputs.driver.progress()?.limits().min_edit_interval
+            }
+            List::Cards(steps) => {
+                let steps = steps.borrow();
+                if steps.cards() == 0 {
+                    return None;
+                }
+                let every = self
+                    .working
+                    .as_ref()
+                    .map_or(Duration::ZERO, WorkingCard::pace);
+                if self.messages.is_empty() {
+                    return Some(Instant::now());
+                }
+                if self.dirty {
+                    every
+                } else {
+                    CLOCK_EVERY.max(every)
+                }
+            }
+        };
+        Some(self.pace.next(every))
+    }
+    pub async fn ready(&mut self, chat: &Chat) {
         loop {
-            let next = self.next;
+            let next = self.next(chat);
             tokio::select! {
                 biased;
-                changed = self.steps.changed() => match changed {
-                    Ok(()) => self.schedule(),
+                () = due(next) => return,
+                changed = async {
+                    match &mut self.list {
+                        List::Hidden => std::future::pending().await,
+                        List::Checklist(plan) => plan.changed().await,
+                        List::Cards(steps) => steps.changed().await,
+                    }
+                } => match changed {
+                    Ok(()) => self.dirty = true,
                     Err(_closed) => return std::future::pending().await,
                 },
-                () = async {
-                    match next {
-                        Some((_, at)) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
+            }
+        }
+    }
+    fn text(&self, index: usize, phase: Phase, elapsed: Duration) -> Option<ProgressText> {
+        match &self.list {
+            List::Hidden => None,
+            List::Checklist(plan) if index == 0 => {
+                let mut plan = plan.borrow().clone()?;
+                match phase {
+                    Phase::Finished => {
+                        plan.answered();
+                        plan.stop();
                     }
-                } => return,
+                    Phase::Stopped => plan.stop(),
+                    Phase::Working | Phase::Retrying(_) => {}
+                }
+                Some(plan.into())
             }
-        }
-    }
-
-    fn phase(&self) -> Phase {
-        self.retrying.map_or(Phase::Working, Phase::Retrying)
-    }
-
-    fn schedule(&mut self) {
-        let pace = self
-            .working
-            .as_ref()
-            .map_or(Duration::ZERO, WorkingCard::pace);
-        let steps = self.steps.borrow();
-        let cards = steps.cards();
-        let edits = self
-            .posted
-            .iter()
-            .enumerate()
-            .filter_map(|(index, posted)| {
-                let changed = steps.card(index, self.phase()) != posted.shown;
-                let wait = if changed {
-                    pace
-                } else if index + 1 == cards {
-                    pace.max(CLOCK_EVERY)
-                } else {
+            List::Checklist(_) => None,
+            List::Cards(steps) => {
+                let steps = steps.borrow();
+                if index >= steps.cards() {
                     return None;
-                };
-                Some((index, (self.last + wait).max(posted.not_before)))
-            });
-        // A full card closes before the next opens, so a job never ends owing edits to two of them.
-        let closing = self.posted.last().is_some_and(|posted| {
-            posted.not_before <= self.last
-                && steps.card(self.posted.len() - 1, self.phase()) != posted.shown
-        });
-        let post = match self.posting {
-            Posting::Open { not_before, .. } if self.posted.len() < cards && !closing => {
-                Some((self.posted.len(), not_before))
+                }
+                let card = steps.card(index, phase);
+                Some(ProgressText::Card {
+                    title: card.title(elapsed),
+                    card,
+                })
             }
-            Posting::Open { .. } | Posting::Over => None,
-        };
-        self.next = edits.chain(post).min_by_key(|(_, at)| *at);
+        }
     }
-
-    pub(super) async fn draw(&mut self, surface: Surface<'_>) {
-        // Another chat's card may have slowed this one since the timer was set.
-        self.schedule();
-        let Some((index, _)) = self.next.filter(|(_, at)| *at <= Instant::now()) else {
+    async fn write(&mut self, chat: &Chat, index: usize, text: ProgressText, phase: Phase) {
+        let i = &chat.inputs;
+        let (Some(slack), Some(target)) = (i.driver.slack(), &i.target) else {
             return;
         };
-        let card = self.steps.borrow().card(index, self.phase());
-        if index == self.posted.len() {
-            self.post(surface, card).await;
+        let creating = index == self.messages.len();
+        let card = matches!(self.list, List::Cards(_));
+        if card {
+            self.working.get_or_insert_with(|| slack.working_card());
+            self.draws += 1;
+        }
+        let call = async {
+            if let Some((message, _)) = self.messages.get(index) {
+                match phase {
+                    Phase::Working | Phase::Retrying(_) => slack.edit(message, &text).await?,
+                    Phase::Stopped | Phase::Finished => slack.settle(message, &text).await?,
+                }
+                Ok(None)
+            } else {
+                match &text {
+                    ProgressText::Card { .. } => slack.post_card(target, &i.reply, &text).await,
+                    ProgressText::Plan { .. } => {
+                        let thread = target
+                            .slack_thread()
+                            .ok_or(crate::transport::TransportError::Misaddressed)?;
+                        slack.post_card(target, &thread, &text).await
+                    }
+                    ProgressText::Line(_) => slack.post(target, &text).await,
+                }
+                .map(Some)
+            }
+        };
+        let result = chat.calls.show(self.pace.primitive, None, call).await;
+        let method = if creating {
+            "chat.postMessage"
         } else {
-            self.edit(surface, index, card).await;
+            "chat.update"
+        };
+        self.held = None;
+        if let Err(failure) = &result
+            && !failure.may_have_landed()
+        {
+            self.held = slack.paused_until(method);
         }
-        self.schedule();
-    }
-
-    fn drawn(&mut self, card: &Card) -> ProgressText {
-        self.draws += 1;
-        let until = self.ended.unwrap_or_else(Instant::now);
-        ProgressText::Card {
-            title: card.title(until.duration_since(self.started)),
-            card: card.clone(),
+        if self.held.is_none() {
+            self.pace.observe(&chat.calls, creating, &result)
         }
-    }
-
-    async fn post(&mut self, surface: Surface<'_>, card: Card) {
-        let text = self.drawn(&card);
-        self.working
-            .get_or_insert_with(|| surface.slack.working_card());
-        let result = within(
-            CALL_DEADLINE,
-            surface
-                .slack
-                .post_card(surface.target, surface.reply, &text),
-        )
-        .await;
-        let now = Instant::now();
-        self.last = now;
-        let failure = match result {
-            Ok(Ok(message)) => {
-                rendered("ok", None);
-                self.posted.push(Posted {
-                    message,
-                    shown: card,
-                    not_before: now,
-                });
-                return;
+        if !card && !matches!(result, Err(CallFailure::Skipped)) {
+            self.draws += 1
+        }
+        match result {
+            Ok(Some(message)) => self.messages.push((message, text)),
+            Ok(None) => {
+                if let Some((_, shown)) = self.messages.get_mut(index) {
+                    *shown = text;
+                }
             }
-            Ok(Err(error)) => Some(error),
-            Err(_elapsed) => None,
-        };
-        rendered(
-            "error",
-            Some(
-                failure
-                    .as_ref()
-                    .map_or("deadline", TransportError::category),
-            ),
-        );
-        let may_have_landed = failure
-            .as_ref()
-            .is_none_or(|error| error.fate() == PostFate::Unconfirmed);
-        self.posting = match self.posting {
-            _ if may_have_landed => Posting::Over,
-            Posting::Over => Posting::Over,
-            Posting::Open { refused, .. } => match surface.slack.paused_until("chat.postMessage") {
-                Some(not_before) => Posting::Open {
-                    refused,
-                    not_before,
-                },
-                None if refused + 1 >= MAX_REFUSED_POSTS => Posting::Over,
-                None => Posting::Open {
-                    refused: refused + 1,
-                    not_before: now + CLOCK_EVERY,
-                },
-            },
-        };
+            Err(_reported) if card && self.held.is_none() => {
+                self.held = Some(Instant::now() + CLOCK_EVERY)
+            }
+            Err(_reported) => {}
+        }
     }
-
-    async fn edit(&mut self, surface: Surface<'_>, index: usize, card: Card) {
-        let text = self.drawn(&card);
-        let Some(posted) = self.posted.get_mut(index) else {
+    pub async fn show(&mut self, chat: &Chat, elapsed: Duration) {
+        self.dirty = false;
+        self.held = None;
+        let phase = self.retry.map_or(Phase::Working, Phase::Retrying);
+        let last = self.messages.len().saturating_sub(1);
+        for index in last..=self.messages.len() {
+            let Some(text) = self.text(index, phase, elapsed) else {
+                break;
+            };
+            if self
+                .messages
+                .get(index)
+                .is_some_and(|(_, shown)| shown == &text)
+            {
+                self.pace.written_now();
+                continue;
+            }
+            self.write(chat, index, text, phase).await;
+            if self.held.is_some() || self.pace.given_up() {
+                break;
+            }
+        }
+        self.dirty = self.pending();
+    }
+    pub async fn finish(&mut self, chat: &Chat, ending: Option<Phase>, elapsed: Duration) {
+        let Some(slack) = chat.inputs.driver.slack() else {
             return;
         };
-        let result = within(CALL_DEADLINE, surface.slack.edit(&posted.message, &text)).await;
-        self.last = Instant::now();
-        let category = match result {
-            Ok(Ok(())) => {
-                posted.shown = card;
-                rendered("ok", None);
+        if chat.inputs.target.is_none() {
+            return;
+        }
+        let count = match &self.list {
+            List::Hidden => return,
+            List::Checklist(_)
+                if !self.visible()
+                    && self.held.is_some()
+                    && matches!(ending, Some(Phase::Finished)) =>
+            {
+                1
+            }
+            List::Checklist(_) => {
+                let Some((message, _)) = self.messages.first() else {
+                    return;
+                };
+                let Some(text) = self.text(0, ending.unwrap_or(Phase::Stopped), elapsed) else {
+                    return;
+                };
+                if matches!(&text, ProgressText::Plan { plan, .. } if plan.is_complete()) {
+                    drop(
+                        chat.calls
+                            .show("plan-finish", None, slack.settle(message, &text))
+                            .await,
+                    );
+                } else if chat
+                    .calls
+                    .show("plan-finish", None, slack.edit(message, &text))
+                    .await
+                    .is_err()
+                {
+                    drop(chat.calls.show("delete", None, slack.delete(message)).await);
+                }
                 return;
             }
-            Ok(Err(error)) => error.category(),
-            Err(_elapsed) => "deadline",
+            List::Cards(steps) => steps.borrow().cards(),
         };
-        rendered("error", Some(category));
-        posted.not_before = surface
-            .slack
-            .paused_until("chat.update")
-            .unwrap_or(self.last + CLOCK_EVERY);
-    }
-
-    pub(super) async fn remove(self, slack: &SlackReplier) {
-        for posted in &self.posted {
-            match within(CALL_DEADLINE, slack.delete(&posted.message)).await {
-                Ok(Ok(())) => rendered("removed", None),
-                Ok(Err(error)) => rendered("error", Some(error.category())),
-                Err(_elapsed) => rendered("error", Some("deadline")),
+        let Some(phase) = ending else {
+            for (message, _) in &self.messages {
+                let result = super::chat::bounded(slack.delete(message)).await;
+                let category = result.as_ref().err().map(CallFailure::category);
+                super::trace::rendered(None, "card", None, "removed", category);
             }
-        }
-    }
-
-    pub(super) async fn finish(mut self, surface: Surface<'_>, ending: Phase) -> u32 {
-        let cards = self.steps.borrow_and_update().cards();
-        let now = Instant::now();
-        self.ended = Some(now);
-        let give_up = now + LONGEST_HOLD;
-        for index in 0..cards {
-            let card = self.steps.borrow().card(index, ending);
-            let Some(posted) = self.posted.get(index) else {
-                self.post_last(surface, index, &card, give_up).await;
-                continue;
-            };
-            if index + 1 < cards && posted.shown == card {
-                continue;
-            }
-            let message = posted.message.clone();
-            let text = self.drawn(&card);
-            match within(CALL_DEADLINE, surface.slack.settle(&message, &text)).await {
-                Ok(Ok(())) => rendered("ok", None),
-                Ok(Err(error)) => rendered("error", Some(error.category())),
-                Err(_elapsed) => rendered("error", Some("deadline")),
-            }
-        }
-        self.draws
-    }
-
-    // The answer goes out after this returns, so a card Slack is still refusing lands above it.
-    async fn post_last(
-        &mut self,
-        surface: Surface<'_>,
-        index: usize,
-        card: &Card,
-        give_up: Instant,
-    ) {
-        while self.posted.len() == index {
-            match self.posting {
-                Posting::Open { .. } => {}
-                Posting::Over => return,
-            }
-            if let Some(until) = surface.slack.paused_until("chat.postMessage") {
-                if until > give_up {
-                    self.posting = Posting::Over;
-                    rendered("error", Some("held-too-long"));
+            return;
+        };
+        let until = Instant::now() + LAST_POSTS;
+        for index in self.messages.len().saturating_sub(1)..count {
+            loop {
+                let Some(text) = self.text(index, phase, elapsed) else {
+                    return;
+                };
+                if let Some((_, shown)) = self.messages.get(index) {
+                    if index + 1 == count || *shown != text {
+                        self.write(chat, index, text, phase).await
+                    }
+                    break;
+                }
+                if self.pace.given_up() || Instant::now() > until {
                     return;
                 }
-                tokio::time::sleep_until(until).await;
+                if let Some(at) = slack.paused_until("chat.postMessage") {
+                    if at > until {
+                        super::trace::rendered(
+                            None,
+                            self.pace.primitive,
+                            None,
+                            "ok",
+                            Some("held-too-long"),
+                        );
+                        return;
+                    }
+                    due(Some(at)).await;
+                }
+                self.write(chat, index, text, phase).await;
+                if self.messages.len() > index {
+                    break;
+                }
+                if !self.pace.failed() && slack.paused_until("chat.postMessage").is_none() {
+                    return;
+                }
             }
-            self.post(surface, card.clone()).await;
         }
     }
-}
-
-fn rendered(outcome: &'static str, category: Option<&'static str>) {
-    tracing::debug!(
-        event = "gateway_progress_rendered",
-        primitive = "card",
-        outcome,
-        category,
-        "gateway.progress.rendered"
-    );
 }

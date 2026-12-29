@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Stage the build context for the Dekopon container image from a published release: verify its Linux
-# archives, then copy in their executables, the provider components, the Dockerfile and the licences.
+# archives and pair their executables with the provider components from the same tag.
 #
-# Requires: gh (authenticated), tar, and either sha256sum or shasum.
+# Requires: gh (authenticated), curl, tar, and either sha256sum or shasum.
 #
 #   work=$(mktemp -d)
 #   ci/stage-image-context.sh v0.3.0 "$work"
@@ -107,12 +107,10 @@ for archive in "$archives"/"$prefix"-*-unknown-linux-gnu.tar.gz; do
 done
 
 for provider in $providers; do
-  component="$source_dir/examples/providers/$provider-provider.wasm"
-  if [ ! -f "$component" ]; then
-    echo "error: $component is missing" >&2
-    exit 1
-  fi
-  cp "$component" "$context/providers/"
+  component="$provider-provider.wasm"
+  curl --fail --silent --show-error --location \
+    "https://raw.githubusercontent.com/$repository/$tag/examples/providers/$component" \
+    > "$context/providers/$component"
 done
 # Normalised rather than inherited: the Dockerfile deliberately copies the components without
 # --chmod, so whatever mode they have here is the mode dekopon-brokerd will check in the image.
