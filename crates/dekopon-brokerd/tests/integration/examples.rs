@@ -74,14 +74,8 @@ fn constraint_sets(
     config: &BrokerdConfig,
     registry: &BrokerProviderRegistry,
 ) -> BTreeMap<CapabilityId, ConstraintSet> {
-    let (sets, problems) = capabilities::constraint_sets(&config.capabilities, |provider| {
-        let declared = registry
-            .capabilities()
-            .filter(|(owner, _)| *owner == provider)
-            .map(|(_, capability)| &capability.id)
-            .collect::<Vec<_>>();
-        (!declared.is_empty()).then_some(declared)
-    });
+    let (sets, problems) =
+        capabilities::constraint_sets(&config.capabilities, registry.manifests());
     assert_eq!(
         problems,
         [],

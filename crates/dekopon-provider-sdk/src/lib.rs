@@ -178,6 +178,13 @@ impl ProviderManifest {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CapabilityNeed {
+    Http,
+    Storage(dekopon_core::StorageInterface),
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", from = "ManifestCapability")]
 pub struct ProviderCapability {
@@ -186,6 +193,8 @@ pub struct ProviderCapability {
     pub input_schema: Value,
     #[serde(default, skip_serializing_if = "Reuse::is_never")]
     pub reuse: Reuse,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<CapabilityNeed>,
 }
 
 #[derive(Deserialize)]
@@ -196,6 +205,8 @@ struct ManifestCapability {
     input_schema: Value,
     #[serde(default)]
     reuse: Reuse,
+    #[serde(default)]
+    needs: Vec<CapabilityNeed>,
     #[serde(default, rename = "effect")]
     _effect: serde::de::IgnoredAny,
     #[serde(default, rename = "risk")]
@@ -209,6 +220,7 @@ impl From<ManifestCapability> for ProviderCapability {
             description: manifest.description,
             input_schema: manifest.input_schema,
             reuse: manifest.reuse,
+            needs: manifest.needs,
         }
     }
 }

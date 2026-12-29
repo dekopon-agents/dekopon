@@ -967,6 +967,9 @@ pub async fn load_in(
         &file,
         &yaml::from_slice(&bytes).map_err(|error| ConfigError::refused(&file, error, None))?,
     );
+    for (provider, block) in &mut resolved.capabilities {
+        block.locate_invalid(provider, &file, &bytes);
+    }
     resolved.snapshot = snapshot;
     resolved.files.push(ConfigFile::at_root(&file, &bytes));
     if let Some(policies_path) = resolved.policies_path.clone() {
@@ -1058,6 +1061,7 @@ async fn load_directory(
     let mut parsed = Vec::with_capacity(fragments.len());
     let mut sources = Vec::with_capacity(fragments.len());
     let mut credential_files = CredentialFiles::default();
+    let mut capability_files = BTreeMap::new();
     let mut retired = Vec::new();
     for path in fragments {
         let bytes = read_owner_only(&path, owner, HARD_MAX_CONFIG_BYTES).await?;
@@ -1068,6 +1072,9 @@ async fn load_directory(
             .file_name()
             .map_or_else(|| path.clone(), |name| directory.join(name));
         credential_files.record(&file, &mapping);
+        if mapping.contains_key("capabilities") {
+            capability_files.insert(file.clone(), bytes);
+        }
         retired.extend(retired_keys(&file, &mapping));
         sources.push((path.clone(), serde_yaml::Value::Mapping(mapping.clone())));
         parsed.push((path, mapping));
@@ -1100,6 +1107,15 @@ async fn load_directory(
         Ok(resolved) => resolved,
         Err(error) => return Err(later(error, refusal)),
     };
+    for (provider, block) in &mut resolved.capabilities {
+        if let Some(file) = credential_files
+            .0
+            .get(&("capabilities", provider.to_string()))
+            && let Some(bytes) = capability_files.get(file)
+        {
+            block.locate_invalid(provider, file, bytes);
+        }
+    }
     resolved.credential_files = credential_files;
     resolved.snapshot = snapshot;
     let mut policies = String::new();

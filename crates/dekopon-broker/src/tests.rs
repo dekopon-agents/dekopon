@@ -305,6 +305,7 @@ fn authenticated_human_identity_must_match_transport_principal() {
 
 #[test]
 fn policy_http_scope_values_are_bounded() {
+    let id = "cli-probe.upper".parse().expect("fixture capability");
     fn constrain(http: dekopon_capability::HttpConstraints) -> ConstraintSet {
         ConstraintSet {
             egress_profile: None,
@@ -327,7 +328,7 @@ fn policy_http_scope_values_are_bounded() {
         request_templates: Vec::new(),
         signed_download: None,
     };
-    assert!(super::validate_set_constraints(&constrain(valid.clone())).is_ok());
+    assert!(super::validate_set_constraints(&id, &constrain(valid.clone())).is_ok());
 
     let rejected_hosts = [
         String::new(),
@@ -348,7 +349,7 @@ fn policy_http_scope_values_are_bounded() {
             ..valid.clone()
         });
         assert!(
-            super::validate_set_constraints(&set).is_err(),
+            super::validate_set_constraints(&id, &set).is_err(),
             "host {host:?} must not start this broker"
         );
     }
@@ -366,7 +367,7 @@ fn policy_http_scope_values_are_bounded() {
             ..valid.clone()
         });
         assert!(
-            super::validate_set_constraints(&set).is_err(),
+            super::validate_set_constraints(&id, &set).is_err(),
             "method {method:?} must not start this broker"
         );
     }
@@ -384,7 +385,7 @@ fn policy_http_scope_values_are_bounded() {
         let mut http = valid.clone();
         mutate(&mut http);
         assert!(
-            super::validate_set_constraints(&constrain(http.clone())).is_err(),
+            super::validate_set_constraints(&id, &constrain(http.clone())).is_err(),
             "{http:?} must not start this broker"
         );
     }
@@ -2014,7 +2015,8 @@ fn validate_set_constraints_refuses_each_inconsistent_constraint_set() {
     use super::{BrokerBuildError, validate_set_constraints};
     use dekopon_capability::{AssetConstraints, SecretUseGrant};
 
-    let valid = |set: &ConstraintSet| validate_set_constraints(set);
+    let id = "cli-probe.upper".parse().expect("fixture capability");
+    let valid = |set: &ConstraintSet| validate_set_constraints(&id, set);
     let with = |constraints: ExecutionConstraints| ConstraintSet {
         egress_profile: None,
         constraints,
@@ -2063,26 +2065,26 @@ fn validate_set_constraints_refuses_each_inconsistent_constraint_set() {
         ..http_probe_set().constraints
     };
     valid(&with(storage_and_http)).expect("http beside storage is valid");
-    let rows: Vec<(&str, ConstraintSet)> = vec![
+    let rows = [
         (
-            "a zero timeout",
+            super::PolicyConstraintProblem::ZeroTimeout,
             with(ExecutionConstraints {
                 timeout_ms: 0,
                 ..ExecutionConstraints::default()
             }),
         ),
         (
-            "a resolved secret use",
+            super::PolicyConstraintProblem::SecretUse,
             with(ExecutionConstraints {
                 secret_use: Some(secret_use),
                 ..ExecutionConstraints::default()
             }),
         ),
     ];
-    for (name, set) in rows {
+    for (expected, set) in rows {
         assert!(
-            matches!(valid(&set), Err(BrokerBuildError::InvalidPolicyConstraints)),
-            "{name}"
+            matches!(valid(&set), Err(BrokerBuildError::InvalidPolicyConstraints { capability, problem })
+            if capability == id && problem == expected)
         );
     }
 }

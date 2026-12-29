@@ -32,7 +32,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroU8;
 
 use clap::{CommandFactory, FromArgMatches};
-use dekopon_core::IdentifierError;
+use dekopon_core::{IdentifierError, StorageInterface};
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde::Serialize;
@@ -40,7 +40,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    CapabilityId, CommandAlias, CommandRunOutcome, ComponentFailure, MemoryName,
+    CapabilityId, CapabilityNeed, CommandAlias, CommandRunOutcome, ComponentFailure, MemoryName,
     ProviderApiVersion, ProviderCapability, ProviderId, ProviderManifest, Reuse, SecretUseProposal,
 };
 
@@ -80,6 +80,20 @@ pub trait Capability: Sized + 'static {
 /// ```
 pub trait Needs: sealed::Needs {
     const IMPORTS: ImportSet;
+    const REQUIRED: ImportSet = Self::IMPORTS;
+}
+
+pub struct Optional<T>(pub T);
+
+impl<T: Needs> sealed::Needs for Optional<T> {
+    fn grant() -> Result<Self, SdkFailure> {
+        T::grant().map(Self)
+    }
+}
+
+impl<T: Needs> Needs for Optional<T> {
+    const IMPORTS: ImportSet = T::IMPORTS;
+    const REQUIRED: ImportSet = ImportSet::EMPTY;
 }
 
 impl Needs for () {
@@ -121,6 +135,7 @@ macro_rules! need_tuple {
         }
         impl<$($need: Needs),+> Needs for ($($need,)+) {
             const IMPORTS: ImportSet = ImportSet::EMPTY$(.union($need::IMPORTS))+;
+            const REQUIRED: ImportSet = ImportSet::EMPTY$(.union($need::REQUIRED))+;
         }
     };
 }
@@ -385,6 +400,20 @@ fn describe<C: Capability>(provider: &str) -> Result<ProviderCapability, Manifes
         description: C::DESCRIPTION.to_owned(),
         input_schema,
         reuse: C::REUSE,
+        needs: [
+            (ImportSet::HTTP, CapabilityNeed::Http),
+            (
+                ImportSet::WORKSPACE,
+                CapabilityNeed::Storage(StorageInterface::Workspace),
+            ),
+            (
+                ImportSet::DURABLE_FILES,
+                CapabilityNeed::Storage(StorageInterface::DurableFiles),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(bit, need)| C::Needs::REQUIRED.contains(bit).then_some(need))
+        .collect(),
     })
 }
 

@@ -458,6 +458,22 @@ impl fmt::Debug for SecretBytes {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageInterface {
+    DurableFiles,
+    Workspace,
+}
+
+impl fmt::Display for StorageInterface {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::DurableFiles => "durable-files",
+            Self::Workspace => "workspace",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SecretSinkKind {
     HttpBearer,

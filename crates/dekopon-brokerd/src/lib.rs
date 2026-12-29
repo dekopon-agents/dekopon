@@ -1769,14 +1769,7 @@ async fn prepare(
         .map_err(BrokerdError::Broker),
     );
     let (constraint_sets, capability_problems) =
-        capabilities::constraint_sets(&config.capabilities, |provider| {
-            let declared = registry
-                .capabilities()
-                .filter(|(owner, _)| *owner == provider)
-                .map(|(_, capability)| &capability.id)
-                .collect::<Vec<_>>();
-            (!declared.is_empty()).then_some(declared)
-        });
+        capabilities::constraint_sets(&config.capabilities, registry.manifests());
     let world = keep(
         &mut problems,
         policy_world(

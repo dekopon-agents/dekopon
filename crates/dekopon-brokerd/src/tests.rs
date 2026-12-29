@@ -4263,8 +4263,8 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
             .expect("private store directory");
     }
-    let component = fs::read(example_path("examples/providers/cli-probe-provider.wasm"))
-        .expect("checked cli-probe component");
+    let component = fs::read(example_path("examples/providers/http-probe-provider.wasm"))
+        .expect("checked http-probe component");
     let digest = Sha256::digest(&component)
         .iter()
         .fold(String::new(), |mut text, byte| {
@@ -4274,11 +4274,11 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
         });
     write_owner_only(&blobs.join(format!("{digest}.wasm")), &component);
     let manifest = format!("sha256:{}", "1".repeat(64));
-    let source = format!("ghcr.io/example/cli-probe@{manifest}");
+    let source = format!("ghcr.io/example/http-probe@{manifest}");
     write_owner_only(
         &store.join("providers.lock.yaml"),
         format!(
-            "apiVersion: dekopon.dev/provider-lock/v1alpha1\nproviders:\n  - source: {source}\n    manifestDigest: {manifest}\n    componentDigest: sha256:{digest}\n    componentBytes: {}\n    providerId: cli-probe\n",
+            "apiVersion: dekopon.dev/provider-lock/v1alpha1\nproviders:\n  - source: {source}\n    manifestDigest: {manifest}\n    componentDigest: sha256:{digest}\n    componentBytes: {}\n    providerId: http-probe\n",
             component.len()
         ).as_bytes(),
     );
@@ -4296,9 +4296,27 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
         .expect("config object")
         .remove("providers");
     document["providerSet"] = json!({"lockPath": "providers.lock.yaml", "storePath": "store"});
+    document["capabilities"] = json!({"http-probe": {
+        "constraints": {"timeoutMs": 30000},
+        "capabilities": {"http-probe.fetch": {}}
+    }});
     let config = root.path().join("broker.yaml");
     write_config(&config, &document);
-    write_owner_only(&root.path().join("policies.cedar"), POLICIES.as_bytes());
+    write_owner_only(
+        &root.path().join("policies.cedar"),
+        WORKFLOW_POLICIES.as_bytes(),
+    );
+    let assert_missing_http = |report: &super::CheckReport| {
+        assert!(
+            matches!(report.problems.as_slice(),
+                [super::BrokerdError::Capabilities { problems }] if matches!(problems.as_slice(),
+                    [super::capabilities::CapabilityProblem::MissingHttp { capability }]
+                        if capability.as_str() == "http-probe.fetch"
+                )
+            ),
+            "{report:?}"
+        );
+    };
     let check = || {
         super::check(
             &config,
@@ -4312,7 +4330,7 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
         )
     };
     let report = check().await;
-    assert!(report.problems.is_empty(), "{report:?}");
+    assert_missing_http(&report);
     #[cfg(target_os = "linux")]
     assert!(report.peak_rss_bytes.expect("process peak RSS") > 0);
     let timings = report.timings.expect("check timings");
@@ -4340,7 +4358,7 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
     let unreferenced = objects.join("unreferenced.cwasm");
     write_owner_only(&unreferenced, b"unreferenced");
     let report = check().await;
-    assert!(report.problems.is_empty(), "{report:?}");
+    assert_missing_http(&report);
     let validate = report
         .timings
         .expect("check timings")
@@ -4353,6 +4371,84 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
     assert!(!old_generation.exists());
     assert!(!unreferenced.exists());
     assert!(current_object.is_file());
+
+    document["capabilities"]["http-probe"]["constraints"]["http"] = json!({
+        "allowedHosts": ["example.test"], "allowedMethods": ["GET"],
+        "maxRequests": 1, "maxRequestBytes": 1024, "maxResponseBytes": 1024
+    });
+    write_config(&config, &document);
+    let report = check().await;
+    assert!(report.problems.is_empty(), "{report:?}");
+}
+
+#[tokio::test]
+async fn check_names_the_command_and_the_original_constraint_line_in_files_and_fragments() {
+    use super::{BrokerdError, capabilities::CapabilityProblem};
+    use dekopon_broker::PolicyConstraintProblem;
+
+    let fixture = WorkflowFixture::new();
+    let root = fixture._root.path();
+    let settings = r#"capabilities:
+  cli-probe:
+    constraints:
+      timeoutMs: 0
+    capabilities:
+      cli-probe.reverse: {constraints: {timeoutMs: 500}}
+      cli-probe.upper:
+        constraints:
+          secretUse:
+            secret: drn:secret:example/login
+            sink: httpBearer
+            allowedHosts: []
+            allowedMethods: []
+            allowedPaths: []
+            maxInjections: 1
+            bindingId: login
+"#;
+    let mut host = attested_document(current_uid());
+    host.as_object_mut()
+        .expect("fixture config")
+        .remove("capabilities");
+    let single = format!(
+        "{settings}{}",
+        serde_yaml::to_string(&host).expect("fixture config")
+    );
+    write_owner_only(&fixture.config, single.as_bytes());
+    write_owner_only(&root.join("policies.cedar"), POLICIES.as_bytes());
+    let dir = root.join("broker.d");
+    fs::create_dir(&dir).expect("private fixture directory");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .expect("private fixture directory");
+    host.as_object_mut()
+        .expect("fixture config")
+        .remove("policiesPath");
+    host["providers"] = json!(["../cli-probe.wasm"]);
+    write_config(&dir.join("host.yaml"), &host);
+    let fragment = dir.join("limits.yaml");
+    write_owner_only(&fragment, format!("# limits\n{settings}").as_bytes());
+    write_owner_only(&dir.join("policy.cedar"), POLICIES.as_bytes());
+
+    for (path, source, offset) in [(&fixture.config, &fixture.config, 0), (&dir, &fragment, 1)] {
+        let report = super::check(path, None, None).await;
+        let [BrokerdError::Capabilities { problems }] = report.problems.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            *problems,
+            [
+                (PolicyConstraintProblem::ZeroTimeout, 4),
+                (PolicyConstraintProblem::SecretUse, 9),
+            ]
+            .map(
+                |(problem, line)| CapabilityProblem::InvalidPolicyConstraints {
+                    capability: "cli-probe.upper".parse().expect("fixture capability"),
+                    problem,
+                    file: source.clone(),
+                    line: Some(line + offset)
+                }
+            )
+        );
+    }
 }
 
 #[tokio::test]
@@ -4657,6 +4753,56 @@ fn serve_notes(root: &Path, document: &mut serde_json::Value) {
             "storage-probe.write-note": {"constraints": storage("read-write")}
         }
     }});
+}
+
+#[tokio::test]
+async fn check_requires_the_listed_commands_storage_interface_after_overrides() {
+    use super::{BrokerdError, capabilities::CapabilityProblem};
+    use dekopon_capability::StorageInterface;
+
+    let fixture = WorkflowFixture::new();
+    let root = fixture._root.path();
+    let mut document = attested_document(current_uid());
+    serve_notes(root, &mut document);
+    let mut storage = serde_json::to_value(dekopon_storage_host::StorageLimits::default())
+        .expect("fixture config");
+    storage["rootPath"] = json!("provider-storage");
+    document["storage"] = storage;
+    write_owner_only(
+        &root.join("policies.cedar"),
+        br#"@id("notes") permit(principal, action, resource);"#,
+    );
+    document["capabilities"]["storage-probe"]["capabilities"] = json!({"storage-probe.run": {}});
+    let grant = |interface| json!({"interface": interface, "access": "read-only", "scope": "shared-conversation"});
+    for configured in [
+        None,
+        Some(StorageInterface::Workspace),
+        Some(StorageInterface::DurableFiles),
+    ] {
+        if let Some(interface) = configured {
+            document["capabilities"]["storage-probe"]["constraints"]["storage"] =
+                grant(StorageInterface::DurableFiles);
+            document["capabilities"]["storage-probe"]["capabilities"]["storage-probe.run"] =
+                json!({"constraints": {"storage": grant(interface)}});
+        }
+        write_config(&fixture.config, &document);
+        let report = super::check(&fixture.config, None, None).await;
+        if configured == Some(StorageInterface::DurableFiles) {
+            assert!(report.problems.is_empty(), "{report:?}");
+        } else {
+            let [BrokerdError::Capabilities { problems }] = report.problems.as_slice() else {
+                panic!("{report:?}");
+            };
+            assert_eq!(
+                *problems,
+                [CapabilityProblem::MissingStorage {
+                    capability: "storage-probe.run".parse().expect("fixture capability"),
+                    required: StorageInterface::DurableFiles,
+                    configured
+                }]
+            );
+        }
+    }
 }
 
 #[tokio::test]
