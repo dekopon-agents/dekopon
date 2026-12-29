@@ -314,8 +314,8 @@ def test_broker_check_projects_only_the_selected_configmap_ca():
     select = ("--set", "configCheck.broker.caSourceVolume=api")
     check = ("--set", "configCheck.enabled=true", "--set", "configCheck.broker.configMap=candidate")
     gateway = ("--set", "configCheck.gateway.configMap=gateway", "--set", "configCheck.gateway.catalogConfigMap=agents")
-    for extra, filename in (((), "ca.crt"), (gateway, "trust/cluster.pem")):
-        item["path"] = filename
+
+    def assert_projection(extra, expected):
         args = ("-f", str(DIRECTORY), *check, *extra)
         original, deployment, *_ = render(*args, *runtime())
         assert job(original) == job(render(*args)[0])
@@ -326,17 +326,47 @@ def test_broker_check_projects_only_the_selected_configmap_ca():
         actual = job(docs)
         spec = actual["spec"]["template"]["spec"]
         assert spec["automountServiceAccountToken"] is False
-        spec["volumes"].remove({"name": "broker-ca", "configMap": {"name": ca["name"], "items": [item]}})
+        assert any(c["name"] == "check-gateway" for c in spec["containers"]) == bool(extra)
+        spec["volumes"].remove({"name": "broker-ca", **expected})
         check_broker = next(c for c in spec["containers"] if c["name"] == "check-broker")
         check_broker["volumeMounts"].remove({"name": "broker-ca", "mountPath": path, "readOnly": True})
         assert actual == job(original)
+
+    for extra, filename in (((), "ca.crt"), (gateway, "trust/cluster.pem")):
+        item["path"] = filename
+        assert_projection(extra, {"configMap": {"name": ca["name"], "items": [item]}})
 
     for name in ("other", "missing"):
         assert "configCheck.broker.caSourceVolume" in render_error(
             *check, *runtime(), "--set", f"configCheck.broker.caSourceVolume={name}",
         )
-    sources.append({"configMap": {"name": "second"}})
-    assert "only one ConfigMap ca.crt" in render_error(*check, *runtime(), *select)
+    second = {"name": "second"}
+    sources.extend([{"secret": {"name": "private"}}, {"configMap": second}])
+    assert_projection(gateway, {"projected": {"sources": [
+        {"configMap": {"name": "second", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+        {"configMap": {"name": ca["name"], "items": [item]}},
+    ]}})
+    item["path"] = "ca.crt"
+    other = {"key": "ca.crt", "path": "other.crt"}
+    second["items"] = [other]
+    for extra in ((), gateway):
+        assert_projection(extra, {"projected": {"sources": [
+            {"configMap": {"name": ca["name"], "items": [item]}},
+            {"configMap": second},
+        ]}})
+
+    assert "requires configCheck.broker.configMap" in render_error(*CHECK, *runtime(), *select)
+    assert "must be a volume name" in render_error(*check, *runtime(), "--set", "configCheck.broker.caSourceVolume=true")
+    volumes[0]["mountPath"] = "/check/certs"
+    assert "must not overlap /check" in render_error(*check, *runtime(), *select)
+    volumes[0]["mountPath"] = path
+    other["path"] = item["path"] = "trust/cluster.pem"
+    assert 'duplicate ca.crt path "trust/cluster.pem"' in render_error(*check, *runtime(), *select)
+    for invalid in ({"items": [other]}, {"name": "second", "items": [{"key": "ca.crt"}]}):
+        sources[-1] = {"configMap": invalid}
+        assert "requires a ConfigMap name and a path" in render_error(*check, *runtime(), *select)
+    sources[:] = [{"configMap": {"name": "second", "items": [{"key": "other", "path": "other"}]}}]
+    assert "projecting a ConfigMap ca.crt key" in render_error(*check, *runtime(), *select)
 
 
 def test_retired_source_names_and_paths_are_not_reserved():
