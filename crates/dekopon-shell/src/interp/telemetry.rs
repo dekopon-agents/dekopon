@@ -298,7 +298,7 @@ pub(crate) fn outcome_label(status: ExitCode) -> &'static str {
         ExitCode::TIMEOUT => "timed-out",
         ExitCode::DENIED => "denied",
         ExitCode::NOT_FOUND => "not-found",
-        _ => "failed",
+        ExitCode::XargsStopped | ExitCode::Code(_) => "failed",
     }
 }
 

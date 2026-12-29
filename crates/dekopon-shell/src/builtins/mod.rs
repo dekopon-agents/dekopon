@@ -14,8 +14,15 @@ pub(crate) mod misc;
 pub(crate) mod text;
 pub(crate) mod xargs;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Lookup {
+    Found,
+    Missing,
+}
+
 #[derive(Debug)]
 pub(crate) struct CommandResult {
+    pub lookup: Lookup,
     pub job: Option<jobs::Display>,
     pub value: Value,
     pub status: ExitCode,
@@ -27,10 +34,7 @@ impl CommandResult {
     pub(crate) fn value(value: Value) -> Self {
         Self {
             value,
-            status: ExitCode::SUCCESS,
-            suppress_newline: false,
-            job: None,
-            merged: Default::default(),
+            ..Self::status(ExitCode::SUCCESS)
         }
     }
 
@@ -39,8 +43,16 @@ impl CommandResult {
             value: Value::Null,
             status,
             suppress_newline: false,
+            lookup: Lookup::Found,
             job: None,
             merged: Default::default(),
+        }
+    }
+
+    pub(crate) fn missing() -> Self {
+        Self {
+            lookup: Lookup::Missing,
+            ..Self::status(ExitCode::NOT_FOUND)
         }
     }
 
@@ -277,7 +289,7 @@ A background job you don't wait for keeps running after your reply, with the sam
 that are left. Its output starts another turn for you.
 In a watch's script or a digest, jobs can only read, and any still running when it ends are stopped.";
     Wait => "wait", "wait for every job this script started, or only the numbers given, and print what each wrote.
-The exit status is the last one's. Files a job wrote with `> NAME` can be read after its wait.
+With numbers, the exit status is the last one's. With none it is 0, as in bash: `wait $!` gives one job's. Files a job wrote with `> NAME` can be read after its wait.
 In a pipeline, a stage waits for the jobs that write into its pipe, so
 `for u in a b; do fetch $u & done | sort` sorts all of it.
 If the script's time runs out first, a background job keeps going and reports back later.";
@@ -759,7 +771,7 @@ mod tests {
         assert_eq!(run("progress --help").output, "progress: --eta");
         assert_eq!(
             run("xargs --help").output,
-            "xargs: -I R -n 1\nMakes one call at a time, one for each word of the input: `echo a b | xargs echo` prints two lines. Bash without -n joins the words into one call; this never does, so a provider command spends one capability call a word.\nWords end at blanks and newlines; quotes and backslashes are read as in GNU xargs.\nWith -I each line is one call, and R in the command becomes the line as it is, quotes included: `echo \"it's here\" | xargs -I {} echo '<{}>'`"
+            "xargs: -I R -n 1\nMakes one call at a time, one for each word of the input: `echo a b | xargs echo` prints two lines. Bash without -n joins the words into one call; this never does, so a provider command spends one capability call a word. Empty input makes no call.\nExits 0 if every call worked and 123 if any failed, after trying them all. A call that exits 255 stops it with 124. 127: no such command.\nWords end at blanks and newlines; quotes and backslashes are read as in GNU xargs.\nWith -I each line is one call, and R in the command becomes the line as it is, quotes included: `echo \"it's here\" | xargs -I {} echo '<{}>'`"
         );
         assert_eq!(
             run("[ --help").output,

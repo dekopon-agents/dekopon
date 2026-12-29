@@ -2167,7 +2167,10 @@ mod tests {
                     Limits::default(),
                     dekopon_test_support::shell_threads(),
                 )
-                .run("command -v probe | nl; command probe", &leg)
+                .run(
+                    "command -v probe | nl; echo a b | xargs command probe",
+                    &leg,
+                )
             })
             .await
             .unwrap();
@@ -2177,6 +2180,7 @@ mod tests {
                 observed.try_recv().unwrap().request,
                 BrokerRequest::Run { .. }
             ));
+            assert!(observed.try_recv().is_err());
             assert_eq!(
                 outcome.output,
                 "     1\tprobe\ndekopon-shell: probe: command not found"

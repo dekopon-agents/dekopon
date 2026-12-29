@@ -553,24 +553,24 @@ fn a_check_past_its_time_limit_leaves_nothing_running_and_closes_its_spans() {
 
 #[test]
 fn a_stop_ends_the_check_and_names_the_command_it_cut_off() {
-    let (stop, signal) = CancelSignal::pair();
-    let provider = Provider {
-        cancelled: vec![signal],
-        ..Provider::default()
-    };
-    let outcome = std::thread::scope(|scope| {
-        let check = scope.spawn(|| check_with("echo said; hold", Limits::default(), &provider));
-        while provider.sizes.lock().is_empty() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        stop.cancel();
-        check.join().unwrap()
-    });
-    assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
-    assert_eq!(
-        outcome.output,
-        "said\nprobe.upper: stopped while running; it may have completed\ndekopon-shell: script cancelled"
-    );
+    for script in ["echo said; hold", "echo said; x=$(hold); echo no"] {
+        let (stop, signal) = CancelSignal::pair();
+        let provider = Provider {
+            cancelled: vec![signal],
+            ..Provider::default()
+        };
+        let outcome = std::thread::scope(|scope| {
+            let check = scope.spawn(|| check_with(script, Limits::default(), &provider));
+            within(|| !provider.sizes.lock().is_empty());
+            stop.cancel();
+            check.join().unwrap()
+        });
+        assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
+        assert_eq!(
+            outcome.output,
+            "said\nprobe.upper: stopped while running; it may have completed\ndekopon-shell: script cancelled"
+        );
+    }
 }
 
 #[test]
@@ -1294,6 +1294,43 @@ fn a_script_that_ends_as_it_is_killed_says_so_once() {
 }
 
 #[test]
+fn xargs_continues_after_provider_failures_and_preserves_their_diagnostics() {
+    for (script, output) in [
+        ("echo 127 ok | xargs gh", "error\nwarning"),
+        (
+            "echo denied ok | xargs gh",
+            "probe.upper: denied: policy\nwarning",
+        ),
+        ("echo busy.md notes.md | xargs fs", "old\nout of memory"),
+    ] {
+        let provider = Provider::default();
+        let outcome = check_with(script, Limits::default(), &provider);
+        assert_eq!(outcome.exit_code.get(), 123, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, output, "{script}");
+        assert_eq!(provider.sizes.lock().len(), 2, "{script}");
+    }
+}
+
+#[test]
+fn xargs_stopping_on_255_is_a_failure_in_the_command_group_and_script() {
+    let (outcome, spans) = traced(|| check("echo 255 ok | { xargs gh; }"));
+    assert_eq!(outcome.exit_code, ExitCode::XargsStopped);
+    assert_eq!(outcome.output, "error");
+    assert_eq!(outcome.capability_calls, 1);
+    for name in [
+        "shell.command:xargs",
+        "shell.command:{ ...; }",
+        "shell.script:",
+    ] {
+        let (_, fields) = spans
+            .iter()
+            .find(|(path, _)| path.last().is_some_and(|last| last == name))
+            .unwrap_or_else(|| panic!("no {name} in {spans:?}"));
+        assert_eq!(fields["outcome"], "failed", "{name}");
+    }
+}
+
+#[test]
 fn only_noisy_provider_failures_neither_tested_nor_returned_are_named() {
     let gh = Some("[failed, script continued: gh exit 3]");
     for (script, exit, output, line) in [
@@ -1462,7 +1499,9 @@ fn wait_names_only_the_job_exits_the_script_did_not_test_or_return() {
         ("gh X & wait $! || echo failed", 0, None),
         ("gh X & wait 1 1", 3, None),
         ("gh X & wait 1; wait 1 || true", 0, None),
-        ("gh X & git 4 & wait", 4, Some("job 1 exit 3")),
+        ("gh X & git 4 & wait 1 2", 4, Some("job 1 exit 3")),
+        ("gh X & git 4 & wait", 0, Some("job 1 exit 3, job 2 exit 4")),
+        ("false & wait && echo done", 0, Some("job 1 exit 1")),
         (
             "gh X & git 4 & wait; echo",
             0,
@@ -1480,7 +1519,7 @@ fn wait_names_only_the_job_exits_the_script_did_not_test_or_return() {
         (
             "{ gh X; exit 4; } & wait || true",
             0,
-            Some("job 1: gh exit 3"),
+            Some("job 1: gh exit 3, job 1 exit 4"),
         ),
         (
             "{ gh X; exit 4; } & wait; true",
