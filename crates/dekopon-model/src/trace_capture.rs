@@ -105,6 +105,28 @@ impl opentelemetry_sdk::trace::SpanExporter for Exported {
     }
 }
 
+pub(crate) fn exported(span: &opentelemetry_sdk::trace::SpanData, key: &str) -> Vec<String> {
+    span.attributes
+        .iter()
+        .filter(|attribute| attribute.key.as_str() == key)
+        .map(|attribute| attribute.value.to_string())
+        .collect()
+}
+
+#[track_caller]
+pub(crate) fn assert_http_outcome(
+    span: &opentelemetry_sdk::trace::SpanData,
+    http_status: u16,
+    outcome: &str,
+    status: opentelemetry::trace::Status,
+) {
+    let mut codes = exported(span, "http.response.status_code");
+    codes.dedup();
+    assert_eq!(codes, [http_status.to_string()]);
+    assert_eq!(exported(span, "outcome"), [outcome]);
+    assert_eq!(span.status, status);
+}
+
 pub(crate) async fn exported_model_span<F: std::future::Future>(
     operation: F,
 ) -> (F::Output, opentelemetry_sdk::trace::SpanData) {

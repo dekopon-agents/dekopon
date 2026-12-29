@@ -208,9 +208,11 @@ impl InferenceHttp {
             }
             Err(error) => {
                 let context = error.provider_failure();
-                let status = context.and_then(|failure| failure.status);
+                let status = context.and_then(ProviderFailure::effective_status);
                 let outcome = match error {
-                    _ if error.class() == Some(crate::error::FailureClass::OutOfCredit) => {
+                    _ if error.class() == Some(crate::error::FailureClass::OutOfCredit)
+                        || context.is_some_and(ProviderFailure::rate_limited) =>
+                    {
                         SpanOutcome::OverLimit
                     }
                     InferenceError::RateLimited(_) | InferenceError::OverBudget(_) => {

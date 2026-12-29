@@ -490,9 +490,11 @@ fn crossing_photo_is_named_but_prior_images_stay_in_the_model_request() {
     use dekopon_test_support::CaptureLayer;
     use tracing_subscriber::prelude::*;
 
+    let spans = dekopon_test_support::ExportedSpans::default();
     let capture = CaptureLayer::workspace();
     let _guard = tracing_subscriber::registry()
         .with(capture.clone())
+        .with(spans.layer())
         .set_default();
     let photos = (1..=9)
         .map(|id| FetchedAsset {
@@ -521,6 +523,10 @@ fn crossing_photo_is_named_but_prior_images_stay_in_the_model_request() {
     )
     .0
     .unwrap();
+    let span = spans
+        .find("tool.call", &[("asset.id", "9"), ("outcome", "over_limit")])
+        .unwrap();
+    assert_eq!(span.status, opentelemetry::trace::Status::Unset);
     let requests = model.observed_messages.lock();
     let last = requests.last().unwrap();
     let images: Vec<_> = last

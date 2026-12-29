@@ -38,8 +38,9 @@ impl BufferedBody {
                 .min(self.maximum.saturating_sub(capacity))
                 .max(short);
             if let Some(reserve) = &self.reserve {
-                reserve(growth).map_err(|BodyRefused| {
-                    http_error(
+                reserve(growth).map_err(|refused| HttpError {
+                    body_refused: Some(refused),
+                    ..http_error(
                         ErrorCode::Internal,
                         "response body does not fit the host memory budget",
                     )

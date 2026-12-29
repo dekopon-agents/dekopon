@@ -627,12 +627,20 @@ async fn command_parsing_and_the_grant_check_stay_in_the_invocations_trace() {
     probe.ended.lock().clear();
     probe.entered.lock().clear();
     let mut outcomes = Vec::new();
-    for (invocation, argv) in [
-        ("run-traced", &["--help"][..]),
-        ("run-granted", &["upper", "--text", "hi"][..]),
-        ("run-invalid", &["unknown-option"][..]),
+    for (invocation, argv, word) in [
+        ("run-traced", &["--help"][..], "succeeded"),
+        ("run-granted", &["upper", "--text", "hi"][..], "succeeded"),
+        ("run-invalid", &["unknown-option"][..], "exited_nonzero"),
     ] {
+        probe.exported.clear();
         outcomes.push(served.run(invocation, argv).await);
+        for name in [
+            "broker.command_run",
+            "provider.run_command",
+            "broker.invocation",
+        ] {
+            probe.exported.assert_outcome(name, word);
+        }
     }
     served.stop().await;
     assert!(
@@ -664,14 +672,6 @@ async fn command_parsing_and_the_grant_check_stay_in_the_invocations_trace() {
     assert_eq!(invocation.parent_span_id, "00f067aa0ba902b7");
     let parsed = probe.parents_ended("broker.command_run");
     assert_eq!(parsed.len(), 3);
-    for name in [
-        "broker.command_run",
-        "provider.run_command",
-        "broker.invocation",
-    ] {
-        probe.exported.assert_outcome(name, "succeeded");
-        probe.exported.assert_outcome(name, "exited_nonzero");
-    }
     let granted = probe.parents_ended("broker.command_grant");
     assert_eq!(granted.len(), 1, "only the proposal checks its grant");
     assert_eq!(
@@ -688,9 +688,58 @@ async fn command_parsing_and_the_grant_check_stay_in_the_invocations_trace() {
     );
 }
 
+async fn run_http_probe(authority: &str, scheme: &str) {
+    let served = serve(Fixture::Http(authority)).await;
+    let leg = dekopon_agent::BrokerLeg::connect(served.client.clone(), Some(session()))
+        .await
+        .unwrap();
+    let script = format!(
+        "httpprobe conditional-write --uri {scheme}://{authority}/reply --expected-etag missing"
+    );
+    let result = tokio::task::spawn_blocking(move || {
+        dekopon_shell::Interpreter::new(
+            dekopon_process::Limits::default(),
+            dekopon_test_support::shell_threads(),
+        )
+        .run(&script, &leg)
+    })
+    .await
+    .unwrap();
+    served.stop().await;
+    assert_eq!(
+        result.exit_code,
+        dekopon_process::ExitCode::FAILURE,
+        "{}",
+        result.output
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unresolved_destination_explains_a_provider_exit_without_a_sent_request() {
+    let _guard = SEQUENTIAL.lock().await;
+    let spans = install().exported;
+    spans.clear();
+    let host = format!("{}.invalid", "a".repeat(64));
+    run_http_probe(&host, "https").await;
+    assert!(
+        spans
+            .find("http.request", &[("error.code", "Dns")])
+            .is_some()
+    );
+    for name in [
+        "http.request",
+        "provider.invoke",
+        "broker.execute",
+        "broker.invocation",
+    ] {
+        spans.assert_outcome(name, "failed");
+    }
+    spans.assert_outcome("shell.command", "exited_nonzero");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ordinary_provider_exit_reports_the_last_http_answer() {
-    use dekopon_test_support::{LoopbackServer, shell_threads};
+    use dekopon_test_support::LoopbackServer;
     let _guard = SEQUENTIAL.lock().await;
     let spans = install().exported;
     for (status, word) in [
@@ -705,27 +754,7 @@ async fn an_ordinary_provider_exit_reports_the_last_http_answer() {
             format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .as_bytes(),
         );
-        let served = serve(Fixture::Http(server.authority())).await;
-        let leg = dekopon_agent::BrokerLeg::connect(served.client.clone(), Some(session()))
-            .await
-            .unwrap();
-        let script = format!(
-            "httpprobe conditional-write --uri http://{}/reply --expected-etag missing",
-            server.authority()
-        );
-        let result = tokio::task::spawn_blocking(move || {
-            dekopon_shell::Interpreter::new(dekopon_process::Limits::default(), shell_threads())
-                .run(&script, &leg)
-        })
-        .await
-        .unwrap();
-        served.stop().await;
-        assert_eq!(
-            result.exit_code,
-            dekopon_process::ExitCode::FAILURE,
-            "{}",
-            result.output
-        );
+        run_http_probe(server.authority(), "http").await;
         let sent = server.request_text().to_ascii_lowercase();
         assert!(server.recorded().is_empty());
         assert!(sent.starts_with("get /reply http/1.1\r\n"));

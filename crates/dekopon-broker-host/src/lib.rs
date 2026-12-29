@@ -433,7 +433,7 @@ pub fn invocation_outcome(
 ) -> SpanOutcome {
     match result {
         Ok(_) => SpanOutcome::Succeeded,
-        Err(failure) => failure.error.span_outcome(&failure.http_calls),
+        Err(failure) => failure.error.span_outcome(),
     }
 }
 
@@ -1532,6 +1532,7 @@ impl BrokerWasmProvider {
                 provider: self.manifest.id.clone(),
                 capability: capability.clone(),
                 status,
+                last_http: store.data().http.client.last_outcome(),
                 stderr: std::mem::take(&mut stderr),
             }),
             Err(error) => Err(error),
@@ -2896,6 +2897,7 @@ pub enum BrokerHostError {
         provider: ProviderId,
         capability: CapabilityId,
         status: u8,
+        last_http: Option<SpanOutcome>,
         stderr: String,
     },
     #[error("broker could not admit an invocation stream")]
@@ -2919,24 +2921,24 @@ pub fn command_outcome(result: &Result<CommandRunOutcome, BrokerHostError>) -> S
         Ok(CommandRunOutcome::Proposed { .. }) => SpanOutcome::Succeeded,
         Ok(CommandRunOutcome::Rendered { status, .. }) => SpanOutcome::from_exit(*status),
         Ok(CommandRunOutcome::Failed { .. }) => SpanOutcome::ExitedNonzero,
-        Err(error) => error.span_outcome(&[]),
+        Err(error) => error.span_outcome(),
     }
 }
 
 impl BrokerHostError {
     #[must_use]
-    pub fn span_outcome(&self, calls: &[HttpCallEvidence]) -> SpanOutcome {
+    pub fn span_outcome(&self) -> SpanOutcome {
         use dekopon_storage_host::StorageHostError;
         match self {
-            Self::ProviderFailure { status, .. } => {
+            Self::ProviderFailure {
+                status, last_http, ..
+            } => {
                 let exit = SpanOutcome::from_exit(*status);
                 if exit == SpanOutcome::ExitedNonzero
-                    && let Some(last) = calls.last()
+                    && let Some(last) = last_http
+                    && *last != SpanOutcome::Succeeded
                 {
-                    return match last.status {
-                        Some(status) => SpanOutcome::http_error(status).unwrap_or(exit),
-                        None => SpanOutcome::Failed,
-                    };
+                    return *last;
                 }
                 exit
             }

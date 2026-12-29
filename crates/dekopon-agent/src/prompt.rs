@@ -2068,6 +2068,7 @@ where
             before_dispatch(messages)?;
             let name = call.function.name.as_str();
             let arguments = call.function.arguments.as_str();
+            let mut refusal = SpanOutcome::RefusedByPolicy;
             let result = if name == AGENT_CONFIG_TOOL_NAME
                 && let Some(config) = agent_config
             {
@@ -2095,6 +2096,7 @@ where
                     })
                     .map_err(ToolRejection::from)
             } else if name == IMPROVEMENT_TOOL_NAME {
+                refusal = SpanOutcome::OverLimit;
                 improvement::suggest_improvement_into(messages, &mut suggestions, call, model_turns)
             } else if name == ASSET_TOOL_NAME
                 && let Some(source) = assets
@@ -2115,6 +2117,10 @@ where
                         return Ok(());
                     }
                     Ok(AssetResult::Text(outcome)) => Ok(outcome),
+                    Ok(AssetResult::OverLimit) => {
+                        refusal = SpanOutcome::OverLimit;
+                        Ok(RecordedOutcome::Refused)
+                    }
                     Err(error) => Err(error.into()),
                 }
             } else if name == LISTEN_TOOL_NAME
@@ -2307,7 +2313,7 @@ where
                     rejections.accept(record);
                     match outcome {
                         RecordedOutcome::Exit(_) => SpanOutcome::Succeeded,
-                        RecordedOutcome::Refused => SpanOutcome::RefusedByPolicy,
+                        RecordedOutcome::Refused => refusal,
                         RecordedOutcome::Failed => SpanOutcome::Failed,
                     }
                     .record(&span);
@@ -3009,6 +3015,7 @@ pub fn model_asset_limit_note(id: u64, bytes: usize, remaining: usize) -> String
 }
 
 enum AssetResult {
+    OverLimit,
     Text(RecordedOutcome),
     Media { id: u64, message: Box<ModelMessage> },
 }
@@ -3075,7 +3082,7 @@ fn fetch_asset_into(
         let reason = model_asset_limit_note(id, bytes, remaining);
         asset_refused(span, id, &reason);
         messages.push(ModelMessage::tool(call.id.clone(), reason));
-        return Ok(AssetResult::Text(RecordedOutcome::Refused));
+        return Ok(AssetResult::OverLimit);
     }
     asset_bytes.total += bytes;
     if text.is_some() {

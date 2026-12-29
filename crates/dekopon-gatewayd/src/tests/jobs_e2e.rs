@@ -640,10 +640,28 @@ fn a_failed_thread_start_finishes_in_the_announced_job_trace() {
     assert_job_trace(starter, job, "failed");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_outcome() {
+#[test]
+fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_outcome() {
+    use tracing_subscriber::prelude::*;
+    let spans = dekopon_test_support::ExportedSpans::default();
+    let capture = dekopon_test_support::CaptureLayer::workspace();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::registry()
+            .with(capture.clone())
+            .with(spans.layer()),
+    );
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    super::message_traces::dispatched_runtime(&dispatch).block_on(kill_and_stop_jobs(&capture));
+    for id in ["1", "2"] {
+        let job = spans
+            .find("gateway.job", &[("job.id", id), ("outcome", "cancelled")])
+            .unwrap();
+        assert_eq!(job.status, opentelemetry::trace::Status::Unset);
+    }
+}
+
+async fn kill_and_stop_jobs(capture: &dekopon_test_support::CaptureLayer) {
     use tracing::instrument::WithSubscriber as _;
-    let (capture, _guard) = capture_spans();
     let directory = temporary();
     let routes = job_routes(directory.path(), Some(3_600_000)).await;
     let (broker, _observed) =
@@ -734,6 +752,7 @@ async fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_out
     );
     stop.send(()).unwrap();
     service.await.unwrap();
+    runner.thread_owner.drain().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -457,8 +457,6 @@ impl BufferedHttpClient {
         request: StreamedRequest,
         directory: &AssetDirectory,
     ) -> Result<StreamedResponse, HttpError> {
-        self.attempted = true;
-        self.asset_spool_failed = false;
         let index = self.evidence.len();
         let mut head = Request {
             method: request.method,
@@ -866,26 +864,33 @@ impl BufferedHttpClient {
     }
 
     pub(super) fn asset_error(&mut self, error: AssetIoError) -> HttpError {
-        self.asset_spool_failed = true;
-        if matches!(error, AssetIoError::OverBudget) {
-            self.asset_over_budget = true;
-        }
-        match error {
-            AssetIoError::OverBudget => http_error(
-                ErrorCode::Internal,
-                "over-budget: broker asset disk capacity exhausted",
-            ),
-            failure @ AssetIoError::TooManySpools { .. } => {
-                http_error(ErrorCode::Internal, failure.to_string())
+        use dekopon_core::SpanOutcome;
+        let internal = |message: &str| http_error(ErrorCode::Internal, message);
+        let (outcome, failure) = match error {
+            AssetIoError::OverBudget => {
+                self.asset_over_budget = true;
+                (
+                    SpanOutcome::OverLimit,
+                    internal("over-budget: broker asset disk capacity exhausted"),
+                )
+            }
+            AssetIoError::TooManySpools { .. } => {
+                (SpanOutcome::OverLimit, internal(&error.to_string()))
             }
             AssetIoError::Io { kind } => {
                 dekopon_core::error_event!(event: "http_spool_failed", class: kind);
-                http_error(ErrorCode::Internal, "broker asset spool I/O failed")
+                (
+                    SpanOutcome::Failed,
+                    internal("broker asset spool I/O failed"),
+                )
             }
-            AssetIoError::Worker => {
-                http_error(ErrorCode::Internal, "broker asset spool worker failed")
-            }
-        }
+            AssetIoError::Worker => (
+                SpanOutcome::Failed,
+                internal("broker asset spool worker failed"),
+            ),
+        };
+        self.spool_failure = Some(outcome);
+        failure
     }
 }
 
@@ -1212,6 +1217,7 @@ mod tests {
     #[tokio::test]
     async fn encoded_responses_and_exhausted_spool_budgets_fail_without_leaving_files() {
         for encoding in [false, true] {
+            let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
             let root = tempfile::tempdir().unwrap();
             let response = if encoding {
                 b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice()
@@ -1235,6 +1241,10 @@ mod tests {
                 } else {
                     ErrorCode::Internal
                 }
+            );
+            spans.assert_outcome(
+                "http.request",
+                if encoding { "failed" } else { "over_limit" },
             );
             assert_eq!(client.asset_over_budget(), !encoding);
             assert_eq!(client.asset_spool_failed(), !encoding);

@@ -1101,6 +1101,34 @@ async fn only_an_error_blamed_on_a_provider_moves_on_and_never_retries_the_same_
     }
 }
 
+#[tokio::test]
+async fn a_stream_error_reports_its_own_status_and_keeps_the_opening_http_status() {
+    use crate::trace_capture::exported;
+    use opentelemetry::trace::Status;
+    for (code, word, status) in [
+        (429, "over_limit", Status::Unset),
+        (404, "not_found", Status::Unset),
+        (403, "refused_by_service", Status::Unset),
+        (502, "failed", Status::error("")),
+    ] {
+        let wire = if code == 404 {
+            json!("404")
+        } else {
+            json!(code)
+        };
+        let chunk = json!({"error":{"code":wire,"message":"refused","metadata":{"error_type":"rate_limit_exceeded"}}});
+        let server = MockServer::start(vec![MockResponse::sse(&format!("data: {chunk}\n\n"))]);
+        let (result, span) = crate::trace_capture::exported_model_span(generate(
+            &client(&server, Settings::default()),
+            &[],
+        ))
+        .await;
+        assert!(matches!(result, Err(InferenceError::Provider(_))));
+        crate::trace_capture::assert_http_outcome(&span, 200, word, status);
+        assert_eq!(exported(&span, "error.type"), [code.to_string()]);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stream_error_takes_the_provider_from_its_own_chunk() {
     for (code, moves) in [

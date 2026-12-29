@@ -2121,7 +2121,6 @@ mod tests {
     async fn an_empty_plan_or_a_full_context_is_classed_by_code_or_type_and_a_plan_reset_is_a_wait()
     {
         use crate::error::FailureClass::{ContextTooLong, OutOfCredit};
-        use tracing::instrument::WithSubscriber as _;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2190,16 +2189,25 @@ mod tests {
             ),
         ] {
             let failed = serde_json::json!({"type":"response.failed","response":{"error":error}});
-            for response in [
-                MockResponse::failure(status, serde_json::json!({"error":error})),
-                MockResponse::sse(&format!("data: {failed}\n\n")),
+            for (http_status, response) in [
+                (
+                    status,
+                    MockResponse::failure(status, serde_json::json!({"error":error})),
+                ),
+                (200, MockResponse::sse(&format!("data: {failed}\n\n"))),
             ] {
                 let (_directory, _server, client) = fixture(vec![response]);
                 let trace = crate::trace_capture::TraceCapture::default();
-                let failure = generate(&client, &control())
-                    .with_subscriber(trace.subscriber())
-                    .await
-                    .unwrap_err();
+                let (result, span) = trace.export(generate(&client, &control())).await;
+                let failure = result.unwrap_err();
+                if status == 429 {
+                    crate::trace_capture::assert_http_outcome(
+                        &span,
+                        http_status,
+                        "over_limit",
+                        opentelemetry::trace::Status::Unset,
+                    );
+                }
                 assert_eq!(failure.class(), class, "{error}");
                 assert_eq!(
                     trace.field("error.class"),

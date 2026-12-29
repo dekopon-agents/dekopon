@@ -336,14 +336,17 @@ fn runaway_suggestions_in_one_execution_are_refused_without_recording_more_notes
     assert_eq!(events.len(), 10);
     assert_eq!(events.last().unwrap().field("suggestion.index"), Some("10"));
     for id in ["s-11", "s-12"] {
-        assert!(
-            spans
-                .find(
-                    "tool.call",
-                    &[("gen_ai.tool.call.id", id), ("error.type", "session-limit")]
-                )
-                .is_some()
-        );
+        let span = spans
+            .find(
+                "tool.call",
+                &[
+                    ("gen_ai.tool.call.id", id),
+                    ("error.type", "session-limit"),
+                    ("outcome", "over_limit"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(span.status, opentelemetry::trace::Status::Unset);
     }
     let refused = capture.events_where(
         "dekopon_agent::audit",

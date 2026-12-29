@@ -74,7 +74,7 @@ impl HttpState {
     }
 
     pub(crate) fn attempted(&self) -> bool {
-        self.client.attempted()
+        self.client.last_outcome().is_some()
     }
 
     pub(crate) fn into_evidence(self) -> Vec<HttpCallEvidence> {

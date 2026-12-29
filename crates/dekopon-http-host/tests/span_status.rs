@@ -127,3 +127,59 @@ async fn requests_distinguish_an_answer_a_transport_failure_a_timeout_and_an_aba
         spans.assert_outcome("http.request", word);
     }
 }
+
+#[tokio::test]
+async fn a_buffered_response_past_the_memory_budget_reports_the_limit() {
+    use dekopon_http_host::{BodyRefused, ErrorCode};
+    let (spans, _guard) = ExportedSpans::install();
+    let server = LoopbackServer::once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    let mut client = client(&[server.authority()], 1);
+    client.set_body_reserve(std::sync::Arc::new(|_| Err(BodyRefused)));
+    let error = client
+        .send(get(server.authority()))
+        .await
+        .expect_err("the body reserve refused the response");
+    assert_eq!(error.code, ErrorCode::Internal);
+    spans.assert_outcome("http.request", "over_limit");
+    spans.clear();
+    assert_eq!(
+        client
+            .send(get(server.authority()))
+            .await
+            .expect_err("the first request used the only call")
+            .code,
+        ErrorCode::HostCallLimit
+    );
+    spans.assert_outcome("http.request", "over_limit");
+    server.join();
+}
+
+#[tokio::test]
+async fn an_unusable_login_is_a_fault_with_its_own_reason() {
+    use dekopon_http_host::{ErrorCode, HostLogins, LoginRefusal, UnusableLogin};
+    let (spans, _guard) = ExportedSpans::install();
+    let (logins, mut requests) = HostLogins::queue(vec![]);
+    let mut client = client(&["example.test"], 1).with_host_logins(logins);
+    let mut request = get("example.test");
+    request.uri = "https://example.test/".to_owned();
+    let (result, ()) = tokio::join!(client.send(request), async {
+        requests
+            .recv()
+            .await
+            .expect("the request asks for a login")
+            .answer(Err(LoginRefusal::Failed(UnusableLogin {
+                code: "login-failed",
+                detail: None,
+            })));
+    });
+    assert_eq!(
+        result.expect_err("login unavailable").code,
+        ErrorCode::Internal
+    );
+    spans.assert_outcome("http.request", "failed");
+    assert!(
+        spans
+            .find("http.request", &[("error.type", "login-failed")])
+            .is_some()
+    );
+}

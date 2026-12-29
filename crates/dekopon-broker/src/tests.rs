@@ -708,23 +708,25 @@ fn sent(
 
 #[test]
 fn only_the_last_request_explains_an_ordinary_provider_exit() {
-    let get = |status| sent("GET", "example.internal", status);
-    let error = |status| BrokerHostError::ProviderFailure {
+    let error = |status, last_http| BrokerHostError::ProviderFailure {
         provider: "probe".parse().unwrap(),
         capability: "probe.fetch".parse().unwrap(),
         status,
+        last_http,
         stderr: String::new(),
     };
     for (code, last, expected) in [
-        (1, Some(200), SpanOutcome::ExitedNonzero),
-        (1, Some(404), SpanOutcome::NotFound),
-        (1, None, SpanOutcome::Failed),
-        (124, Some(403), SpanOutcome::TimedOut),
+        (1, None, SpanOutcome::ExitedNonzero),
+        (1, Some(SpanOutcome::Succeeded), SpanOutcome::ExitedNonzero),
+        (1, Some(SpanOutcome::NotFound), SpanOutcome::NotFound),
+        (1, Some(SpanOutcome::Failed), SpanOutcome::Failed),
+        (
+            124,
+            Some(SpanOutcome::RefusedByService),
+            SpanOutcome::TimedOut,
+        ),
     ] {
-        assert_eq!(
-            error(code).span_outcome(&[get(Some(502)), get(last)]),
-            expected
-        );
+        assert_eq!(error(code, last).span_outcome(), expected);
     }
 }
 
@@ -773,10 +775,7 @@ fn a_call_the_broker_ended_names_the_pending_write_only_on_timeout() {
     );
     let read = "The command ran out of time. Its own web requests only read.";
     let mixed = format!("{pending} {one}");
-    assert_eq!(
-        timeout.span_outcome(&[]),
-        dekopon_core::SpanOutcome::TimedOut
-    );
+    assert_eq!(timeout.span_outcome(), dekopon_core::SpanOutcome::TimedOut);
     assert_eq!(super::provider_execution_exit_status(&timeout), None);
     for (calls, timed_out, writes, timeout_code, memory_code) in [
         (vec![], read, None, 124, 75),
