@@ -14,7 +14,8 @@
 {{- if and $check.broker.workflowsConfigMap (not $store) }}
 {{- fail "configCheck.broker.workflowsConfigMap requires configCheck.broker.providerSetConfigMap; the workflow check runs against the resolved provider set" }}
 {{- end }}
-{{- $ca := dict -}}
+{{- $caMountPath := "" -}}
+{{- $caByPath := dict -}}
 {{- if and (ne $check.broker.caSourceVolume nil) (not (kindIs "string" $check.broker.caSourceVolume)) -}}
 {{- fail "configCheck.broker.caSourceVolume must be a volume name" -}}
 {{- end -}}
@@ -27,6 +28,7 @@
 {{- if or (eq $volume.mountPath "/check") (hasPrefix "/check/" $volume.mountPath) -}}
 {{- fail "configCheck.broker.caSourceVolume must not overlap /check" -}}
 {{- end -}}
+{{- $caMountPath = $volume.mountPath -}}
 {{- range ($volume.volume.projected | default dict).sources -}}
 {{- if not .configMap }}{{ continue }}{{ end -}}
 {{- $map := .configMap -}}
@@ -35,14 +37,14 @@
 {{- if or (not $map.name) (not .path) -}}
 {{- fail "configCheck.broker.caSourceVolume requires a ConfigMap name and a path for ca.crt" -}}
 {{- end -}}
-{{- if $ca -}}
-{{- fail "configCheck.broker.caSourceVolume must project only one ConfigMap ca.crt key" -}}
+{{- if hasKey $caByPath .path -}}
+{{- fail (printf "configCheck.broker.caSourceVolume has duplicate ca.crt path %q" .path) -}}
 {{- end -}}
-{{- $ca = dict "mountPath" $volume.mountPath "name" $map.name "path" .path -}}
+{{- $_ := set $caByPath .path $map.name -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- if not $ca -}}
+{{- if not $caByPath -}}
 {{- fail "configCheck.broker.caSourceVolume must name a broker.secretSourceVolumes entry projecting a ConfigMap ca.crt key" -}}
 {{- end -}}
 {{- end -}}
@@ -200,9 +202,9 @@ spec:
             - name: broker-source
               mountPath: /check/broker.d
               readOnly: true
-{{- with $ca }}
+{{- with $caMountPath }}
             - name: broker-ca
-              mountPath: {{ .mountPath | quote }}
+              mountPath: {{ . | quote }}
               readOnly: true
 {{- end }}
             - name: tmp
@@ -291,13 +293,27 @@ spec:
 {{- if $check.broker.configMap }}
         - name: broker-source
           {{- include "dekopon.brokerDirectoryVolume" (dict "source" $check.broker.configMap "peers" $peers "name" (printf "%s-check-peers" (include "dekopon.fullname" .))) | nindent 10 }}
-{{- with $ca }}
+{{- with $caByPath }}
         - name: broker-ca
+{{- if eq (len .) 1 }}
+{{- range $path, $name := . }}
           configMap:
-            name: {{ .name | quote }}
+            name: {{ $name | quote }}
             items:
               - key: ca.crt
-                path: {{ .path | quote }}
+                path: {{ $path | quote }}
+{{- end }}
+{{- else }}
+          projected:
+            sources:
+{{- range $path, $name := . }}
+              - configMap:
+                  name: {{ $name | quote }}
+                  items:
+                    - key: ca.crt
+                      path: {{ $path | quote }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if $store }}

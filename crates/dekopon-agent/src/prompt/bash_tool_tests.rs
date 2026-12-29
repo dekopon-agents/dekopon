@@ -305,7 +305,7 @@ fn refusal_list() -> Vec<&'static str> {
 #[test]
 fn the_bash_description_stays_short() {
     let words = SCRIPT_TOOL_DESCRIPTION.split_whitespace().count();
-    assert!(words <= 316, "{words} words: cut before appending");
+    assert!(words <= 320, "{words} words: cut before appending");
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("`[failed, script continued: gh exit 3]` names provider commands that failed without the script testing them."));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));

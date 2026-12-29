@@ -15,6 +15,7 @@ use failures::{Completion, Failures};
 mod file_operand;
 pub(crate) use file_operand::reads_workspace;
 mod live;
+mod lookup;
 use live::Live;
 mod nesting;
 mod place;
@@ -122,6 +123,7 @@ enum BuiltinMode {
 enum ParsedStream<'a> {
     Cat(&'a [String]),
     Base64(&'a [String]),
+    Tr(builtins::text::tr::Translation),
     Lines(builtins::text::lines::Selection),
     Headed(
         builtins::text::lines::Selection,
@@ -140,7 +142,7 @@ enum ParsedStream<'a> {
     ),
     Jq(builtins::jq::Options),
     Awk(builtins::awk::Options),
-    Number(&'a mut builtins::misc::LineNumbers),
+    Number(&'a mut builtins::text::nl::LineNumbers),
 }
 
 impl ParsedStream<'_> {
@@ -157,6 +159,7 @@ impl ParsedStream<'_> {
             }
             Self::Cat(_)
             | Self::Base64(_)
+            | Self::Tr(_)
             | Self::Lines(_)
             | Self::Headed(..)
             | Self::Text(_)
@@ -192,6 +195,9 @@ impl ParsedStream<'_> {
             Self::Jq(options) => {
                 builtins::jq::stream(options, &mut reader, budget, emit).map(|()| ExitCode::SUCCESS)
             }
+            Self::Tr(translation) => translation
+                .run(&mut reader, budget, emit)
+                .map(|()| ExitCode::SUCCESS),
             Self::Base64(arguments) => {
                 builtins::encode::stream(arguments, &mut reader, budget, emit)
                     .map(|()| ExitCode::SUCCESS)
@@ -218,6 +224,7 @@ impl ParsedStream<'_> {
             Self::TextIn(operation, _) => operation.failure_status(),
             Self::Cat(_)
             | Self::Base64(_)
+            | Self::Tr(_)
             | Self::Lines(_)
             | Self::Headed(..)
             | Self::Extra(_)
@@ -253,6 +260,7 @@ impl ParsedStream<'_> {
             )
             | Self::Cat(_)
             | Self::Base64(_)
+            | Self::Tr(_)
             | Self::Text(_)
             | Self::TextIn(..)
             | Self::Extra(_)
@@ -289,6 +297,8 @@ impl Builtin {
             BuiltinMode::Run => {}
         };
         let parsed = match self {
+            Self::Command => return evaluator.command_query(arguments),
+            Self::Type => return evaluator.type_query(arguments),
             Self::Echo => {
                 return evaluator.run_simple_builtin(builtins::misc::echo, arguments, input);
             }
@@ -386,12 +396,27 @@ impl Builtin {
             Self::Awk => builtins::awk::parse(arguments, &evaluator.budget)
                 .map(|(options, operand)| Reading::One(ParsedStream::Awk(options), operand))
                 .map_err(CommandFailure::from),
+            Self::Tr => builtins::text::tr::parse(arguments)
+                .map(|translation| Reading::One(ParsedStream::Tr(translation), None)),
+            Self::Nl => match builtins::text::nl::parse(arguments) {
+                Ok((numbers, files)) => {
+                    let names = files.iter().map(String::as_str).collect::<Vec<_>>();
+                    return evaluator.numbered(self.name(), numbers, &names, input, stdout_sink);
+                }
+                Err(failure) => Err(failure),
+            },
             Self::Cat => match builtins::misc::cat_mode(arguments) {
                 Ok(builtins::misc::CatMode::Copy) => {
                     Ok(Reading::One(ParsedStream::Cat(arguments), None))
                 }
                 Ok(builtins::misc::CatMode::Number(names)) => {
-                    return evaluator.cat_numbered(&names, input, stdout_sink);
+                    return evaluator.numbered(
+                        self.name(),
+                        builtins::text::nl::LineNumbers::cat(),
+                        &names,
+                        input,
+                        stdout_sink,
+                    );
                 }
                 Err(failure) => Err(failure),
             },
@@ -2903,10 +2928,10 @@ impl<'a> Evaluator<'a> {
         };
 
         // `--help` wins only when the script wrote it as the command's one bare, unquoted word.
-        let literal_help = argv.len() == 2
+        let literal_help = argv.len() == command.words.len()
             && matches!(
                 command.words.as_slice(),
-                [_, Word { parts }] if matches!(parts.as_slice(), [WordPart::Literal(only)] if only == "--help")
+                [.., Word { parts }] if matches!(parts.as_slice(), [WordPart::Literal(only)] if only == "--help")
             );
 
         let transient = !argv.is_empty();
@@ -3109,16 +3134,37 @@ impl<'a> Evaluator<'a> {
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
         self.failures.current = None;
-        let command = argv[0].to_string();
-        let command = command.as_str();
-        let typed_arguments = &mut argv[1..];
-
-        let (kind, resolution) = if ControlWord::lookup(command).is_some() {
-            (CommandKind::Control, None)
-        } else {
-            let resolution = builtins::resolve(command, &self.function_names, self.invoker);
-            (CommandKind::of(&resolution), Some(resolution))
+        let mut words = argv;
+        let mut functions = &self.function_names;
+        let no_functions = BTreeSet::new();
+        let (command, resolution, typed_arguments) = loop {
+            let Some((word, rest)) = words.split_first_mut() else {
+                return Ok(Executed::Result(CommandResult::status(ExitCode::SUCCESS)));
+            };
+            let command = word.to_string();
+            if ControlWord::lookup(&command).is_some() {
+                break (command, None, rest);
+            }
+            let resolution = builtins::resolve(&command, functions, self.invoker);
+            if let Resolution::Builtin(Builtin::Command) = resolution {
+                words = match rest.first() {
+                    None => break (command, Some(resolution), rest),
+                    Some(crate::Arg::Text(end)) if end == "--" => &mut rest[1..],
+                    Some(crate::Arg::Text(flag)) if flag.starts_with('-') && flag != "-" => {
+                        break (command, Some(resolution), rest);
+                    }
+                    _ => rest,
+                };
+                functions = &no_functions;
+                continue;
+            }
+            break (command, Some(resolution), rest);
         };
+        let command = command.as_str();
+        let kind = resolution
+            .as_ref()
+            .map_or(CommandKind::Control, CommandKind::of);
+        let literal_help = literal_help && typed_arguments.len() == 1;
         let mut arguments: Vec<_> = match resolution {
             Some(Resolution::Builtin(_)) => typed_arguments
                 .iter_mut()
@@ -3210,7 +3256,8 @@ impl<'a> Evaluator<'a> {
             ParsedStream::Cat(_) => OutputMode::Named,
             ParsedStream::Base64(_) => OutputMode::Base64,
             ParsedStream::Awk(_) => OutputMode::Awk,
-            ParsedStream::Lines(_)
+            ParsedStream::Tr(_)
+            | ParsedStream::Lines(_)
             | ParsedStream::Headed(..)
             | ParsedStream::Text(_)
             | ParsedStream::TextIn(..)
@@ -3237,7 +3284,8 @@ impl<'a> Evaluator<'a> {
                 })
                 .map(|()| status_of(failed))
             }
-            parsed @ (ParsedStream::Base64(_)
+            parsed @ (ParsedStream::Tr(_)
+            | ParsedStream::Base64(_)
             | ParsedStream::Lines(_)
             | ParsedStream::Headed(..)
             | ParsedStream::Text(_)
@@ -3253,19 +3301,20 @@ impl<'a> Evaluator<'a> {
         self.finish_stream(outcome, output)
     }
 
-    fn cat_numbered(
+    fn numbered(
         &mut self,
+        command: &str,
+        mut numbers: builtins::text::nl::LineNumbers,
         names: &[&str],
         input: StageInput,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
         let mut output = StageOut::new(self, stdout_sink, OutputMode::Lines);
-        let mut numbers = builtins::misc::LineNumbers::default();
         let names = if names.is_empty() { &["-"] } else { names };
         let outcome = self
-            .each_file("cat", names, input, |evaluator, file, input| {
+            .each_file(command, names, input, |evaluator, file, input| {
                 let parsed = ParsedStream::Number(&mut numbers);
-                evaluator.run_one_of("cat", file, parsed, input, &mut output)?;
+                evaluator.run_one_of(command, file, parsed, input, &mut output)?;
                 Ok(std::ops::ControlFlow::Continue(()))
             })
             .map(status_of);

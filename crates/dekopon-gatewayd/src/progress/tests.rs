@@ -1383,12 +1383,17 @@ async fn a_note_record_has_each_payload_field_exactly_once() {
 
 #[tokio::test]
 async fn the_twenty_fifth_note_is_neither_recorded_nor_queued() {
-    let note = note_event("working", None).await;
+    let note = dekopon_agent::ProgressNote::working("helper");
     let (capture, _guard) = capture();
     let (adapter, mut events, counters) = note_adapter();
-    for _ in 0..25 {
-        adapter.emit(note.clone());
+    adapter.child_started("helper");
+    for _ in 1..24 {
+        adapter.note(note.clone(), None);
     }
+    assert_eq!(
+        adapter.note(note.clone(), None).as_deref(),
+        Some("not shown: this turn has already shown 24 notes")
+    );
     let mut queued = 0;
     while events.try_recv().is_ok() {
         queued += 1;
@@ -1400,7 +1405,7 @@ async fn the_twenty_fifth_note_is_neither_recorded_nor_queued() {
 
     let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
     for _ in 0..25 {
-        harness.sink.emit(note.clone());
+        harness.sink.note(note.clone(), None);
     }
     assert!(!harness.policy.terminal(Terminal::Silent).await.accepted());
     let terminals = events_named(&capture, "gateway.progress")

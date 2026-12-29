@@ -685,9 +685,8 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
     ("an_unquoted_expansion_inside_double_brackets_is_one_word", &[
         prints("v=\"one two\"\n[[ -n $v ]] && echo held", "held"),
     ]),
-    ("an_unknown_nl_names_cat_n_and_a_function_of_that_name_runs", &[
-        prints("nl notes.txt; echo $?", "dekopon-shell: nl: command not found; `cat -n FILE` numbers lines\n127"),
-        prints("nl() { echo mine; }; nl notes.txt", "mine"),
+    ("a_function_shadows_nl_until_command_skips_it", &[
+        prints("nl() { echo mine; }; nl notes.txt; echo hi | command nl", "mine\n     1\thi"),
     ]),
     ("a_compound_command_can_be_a_pipeline_stage", &[
         prints(r#"probe object --a 1 | while [ -n "$(cat | jq -r .a)" ]; do echo saw; break; done"#, "saw"),
@@ -5508,4 +5507,188 @@ printf '[%s]\n' "${a[@]}""#,
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "[1]\n[first result]\n[old]\n[parent]");
     assert_eq!(invoker.jobs.output(), "[first result]\n[oldchild]\n[]");
+}
+
+#[test]
+fn command_runs_the_target_with_its_own_input_help_and_status() {
+    for (script, expected, status, calls) in [
+        ("echo() { printf mine; }; command echo hi", "hi", 0, 0),
+        ("command command false", "", 1, 0),
+        ("command -- echo ok", "ok", 0, 0),
+        ("command", "", 0, 0),
+        (
+            "command nosuch",
+            "dekopon-shell: nosuch: command not found",
+            127,
+            0,
+        ),
+        ("command echo --help", "echo: -n -e -E", 0, 0),
+        ("command echo '--help'", "--help", 0, 0),
+        (
+            "probe() { :; }; command probe --help",
+            PROBE_HELP.trim_end(),
+            0,
+            0,
+        ),
+        (
+            "printf hi | command probe upper -",
+            r#"{"text":"HI"}"#,
+            0,
+            1,
+        ),
+        (
+            "if command -v probe >/dev/null 2>&1; then echo yes; else echo no; fi",
+            "yes",
+            0,
+            0,
+        ),
+        ("command -v probe && type -t probe", "probe\nfile", 0, 0),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.output, expected, "{script}");
+        assert_eq!(outcome.exit_code.get(), status, "{script}");
+        assert_eq!(outcome.capability_calls, calls, "{script}");
+    }
+}
+
+#[test]
+fn numbering_a_log_fits_the_default_pipeline_budget() {
+    let log = "x\n".repeat(30_000);
+    let excerpt = (40..=60)
+        .map(|n| format!("{n:>6}\tx"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (pipeline, expected) in [
+        ("cat -n f | wc -l", "30000"),
+        ("nl f | wc -l", "30000"),
+        ("nl f | sed -n '40,60p'", excerpt.as_str()),
+    ] {
+        let result = run(&format!("printf '{log}' > f; {pipeline}"));
+        assert_eq!(
+            result.exit_code,
+            ExitCode::SUCCESS,
+            "{pipeline}: {result:?}"
+        );
+        assert_eq!(result.output, expected, "{pipeline}");
+    }
+}
+
+#[test]
+fn nl_and_tr_transform_piped_characters() {
+    for (script, expected) in [
+        (r"printf 'a\n\nb\n' | nl", "     1\ta\n       \n     2\tb"),
+        (
+            r"printf 'a\n\nb\n' | nl -ba -w2 -s': '",
+            " 1: a\n 2: \n 3: b",
+        ),
+        (
+            r"printf 'a\n\nb\n' | nl -v10 -i5 -nrz -w4",
+            "0010\ta\n     \n0015\tb",
+        ),
+        (
+            r"printf 'a\n \nb' | nl -b t -n ln -w 2 -s '>' -i -1 | sed -n '2,3p'",
+            "0 > \n-1>b",
+        ),
+        (
+            r"printf 'a\n\n' | nl -bn -w1 -s'::' | tr ' ' _",
+            "___a\n___",
+        ),
+        (r"printf 'a\nb' | nl -nrn -w3 -s '' -v -1", " -1a\n  0b"),
+        ("printf hello | tr a-z A-Z", "HELLO"),
+        ("printf '+/8=' | tr '+/' '-_'", "-_8="),
+        ("printf ab | tr ab '-d'", "-d"),
+        ("printf ab | tr ab '--'", "--"),
+        ("printf hello | tr -d l", "heo"),
+        (r"printf 'a   b' | tr -s ' ' '\n'", "a\nb"),
+        (r"printf 'x12\n3a' | tr -cd '0-9\n'", "12\n3"),
+        ("printf abcd | tr abc x", "xxxd"),
+        ("printf abcd | tr -t abc x", "xbcd"),
+        ("printf ab | tr -t aba xy", "xy"),
+        ("printf ab | tr aba xyz", "zy"),
+        ("printf 'aBz1' | tr '[:lower:]' '[:upper:]'", "ABZ1"),
+        ("printf café | tr é e", "cafe"),
+        (r"printf 'a,b' | tr ',' '\n'", "a\nb"),
+        (r"printf 'a\t\r\\' | tr '\141\t\r\\' 1234", "1234"),
+        ("printf 'aaxxaa' | tr -ds x a", "a"),
+        ("printf aaabb | tr -s a", "abb"),
+        ("printf aaabb | tr -Cs a", "aaab"),
+        ("printf abca | tr -C a x", "axxa"),
+        (r"printf abc | tr -ct '\000-\141' x", "axc"),
+        (r"printf 'a \t b' | tr -d '[:space:]'", "ab"),
+        ("printf abc | tr a b | wc -c", "3"),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.output, expected, "{script}");
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{script}");
+        assert_eq!(outcome.capability_calls, 0, "{script}");
+    }
+}
+
+#[test]
+fn tr_names_the_invalid_set_or_extra_operand() {
+    for (script, expected) in [
+        ("tr z-a x", "tr: backwards range z-a in SET1, use a-z"),
+        ("tr a z-a", "tr: backwards range z-a in SET2, use a-z"),
+        ("tr", "tr: missing SET1, try `tr a b`"),
+        (
+            "tr a",
+            "tr: missing SET2, try `tr a b`, `tr -d a` or `tr -s a`",
+        ),
+        ("tr a ''", "tr: empty SET2, use `tr -d SET1` to delete"),
+        (
+            "tr a b notes.txt",
+            "tr: extra operand notes.txt: tr reads its input from a pipe, as in `cat notes.txt | tr a b`",
+        ),
+        (
+            "tr a b -s",
+            "tr: extra operand -s: tr reads its input from a pipe, as in `cat notes.txt | tr a b`",
+        ),
+        (
+            "tr '[=c=]' x",
+            "tr: unsupported [=c=] in SET1, list the characters explicitly",
+        ),
+        (
+            r"tr a '[\n*2]'",
+            r"tr: unsupported [\n*2] in SET2, list the characters explicitly",
+        ),
+        (
+            "tr a '[x*2]'",
+            "tr: unsupported [x*2] in SET2, list the characters explicitly",
+        ),
+        (
+            "tr '[:bogus:]' a",
+            "tr: unknown class [:bogus:] in SET1, try [:alpha:]",
+        ),
+        (
+            "tr a '[:upper:]'",
+            "tr: in SET2 use literal characters or align [:lower:] and [:upper:] with SET1",
+        ),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
+        assert_eq!(outcome.output, expected, "{script}");
+        assert_eq!(outcome.capability_calls, 0);
+    }
+}
+
+#[test]
+fn unsupported_numbering_translation_and_lookup_flags_fail_before_any_call() {
+    for (script, cause) in [
+        ("nl -b pabc", "pabc"),
+        ("nl -l 2", "-l"),
+        ("nl -h a", "-h"),
+        ("nl -f a", "-f"),
+        ("nl -d xx", "-d"),
+        ("nl -w0", "-w"),
+        ("nl -n bad", "bad"),
+        ("tr -x a b", "-x"),
+        ("type -a probe", "-a"),
+        ("command -V probe", "-V"),
+        ("command -p probe", "-p"),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}: {outcome:?}");
+        assert!(outcome.output.contains(cause), "{script}: {outcome:?}");
+        assert_eq!(outcome.capability_calls, 0);
+    }
 }

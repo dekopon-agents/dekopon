@@ -489,7 +489,7 @@ async fn the_checklist_is_explained_once_on_its_commands_own_page() {
     for said in [
         "chat-progress 'plan: Read | Compare | Write'",
         "chat-progress 'plan: done'",
-        "Where notes can show but checklists cannot, a plan appears as a plain note. If this turn shows no progress, chat-progress says so on stderr and exits 0.",
+        "Where notes can show but checklists cannot, a plan appears as a plain note. A note that isn't shown says why on stderr and still exits 0. A script can show 8 plain notes and a turn 24. Checklists don't count.",
     ] {
         assert_eq!(shell.description.matches(said).count(), 1, "{said}");
         let prompt = model.prompt(0);
@@ -512,6 +512,56 @@ pub(super) fn progress_responses(notes: &[&str]) -> Vec<ResponseEnvelope> {
             .map(|note| invoked("gateway-actions.progress", json!({"text": note}))),
     );
     responses
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_progress_reports_each_drop_and_resets_only_the_script_limit() {
+    let directory = temporary();
+    let mut notes = vec!["<@>", START];
+    notes.extend(["reading"; 26]);
+    notes.push("plan: 2");
+    let (broker, _requests) = host_action_responses(
+        directory.path(),
+        progress_responses(&notes),
+        &[crate::wake::DELIVER_WAKE_CAPABILITY],
+    )
+    .await;
+    let eight = "chat-progress reading >/dev/null; ".repeat(8);
+    let model = ModelScript::new([
+        script_call(&format!(
+            "set -e; chat-progress '<@>' >/dev/null; chat-progress '{START}'; {eight}chat-progress reading >/dev/null; echo done"
+        )),
+        script_call(&format!("set -e; {eight}echo done")),
+        script_call(&format!("set -e; {eight}echo done")),
+        script_call("set -e; chat-progress reading >/dev/null; chat-progress 'plan: 2'; echo done"),
+        answer(ANSWER),
+    ]);
+    let http = spawn_http_mock(|_, _| json!({"ok":true,"channel":"c0123abc","ts":POST}));
+    let mut route = route(model_config());
+    route.limits.max_capability_calls = 32;
+    route.limits.max_steps = 6;
+    route.progress_detail = ProgressDetail::Plain;
+    run_session(
+        runner(broker, Arc::clone(&model), 4),
+        route,
+        inbound(),
+        slack(&http.base).driver(),
+    )
+    .await;
+    for (index, feedback) in [
+        (
+            1,
+            "not shown: the note is empty\nnot shown: this script has already shown 8 notes\n",
+        ),
+        (2, ""),
+        (3, ""),
+        (4, "not shown: this turn has already shown 24 notes\n"),
+    ] {
+        assert_eq!(
+            tool_message(&model, index),
+            format!("{feedback}done\n[exit code: 0]")
+        );
+    }
 }
 
 async fn told_after_each_note(

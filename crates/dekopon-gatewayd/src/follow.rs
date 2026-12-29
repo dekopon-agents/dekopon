@@ -25,8 +25,8 @@ use crate::{
 
 const LAPSE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TICKETS: usize = 1024;
-pub(crate) const LEAVE: &str = "dekopon-provider-follow.leave";
-pub(crate) const STAY: &str = "dekopon-provider-follow.stay";
+pub(crate) const LEAVE: &str = dekopon_agent::BrokerLeg::LEAVE;
+pub(crate) const STAY: &str = dekopon_agent::BrokerLeg::STAY;
 
 pub(crate) struct Overheard<'a>(pub &'a InboundMessage);
 
@@ -148,6 +148,32 @@ pub(crate) enum FollowError {
 }
 
 impl FollowError {
+    fn refusal(self) -> CapabilityCallResult {
+        let error = match self {
+            Self::Leaving => {
+                return CapabilityCallResult::Exited {
+                    status: std::num::NonZeroU8::MIN.saturating_add(74),
+                    stderr: "a leave from this chat is still being saved. It takes a moment."
+                        .to_owned(),
+                };
+            }
+            Self::Absent => {
+                "this follow has ended. A message that mentions you can start it again."
+            }
+            Self::Full => "this gateway already follows as many chats as it can.",
+            Self::Store | Self::Clock => "the follow could not be saved.",
+            Self::Stopped => {
+                "not following this chat: after this request somebody here said stop \
+                             or mute, or gave a thumbs-down. The next message that mentions you \
+                             can start a follow again."
+            }
+        };
+        CapabilityCallResult::Failed {
+            error: error.to_owned(),
+            detail: None,
+        }
+    }
+
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Store => "store",
@@ -476,8 +502,11 @@ impl FollowTable {
             Inviter::Answer { .. } => None,
         };
         let leaving = self.leaving.lock();
-        if leaving.contains_key(key) {
-            return Err(FollowError::Leaving);
+        if let Some(entry) = leaving.get(key) {
+            return Err(match entry.save {
+                Save::Running(_) => FollowError::Leaving,
+                Save::Failed => FollowError::Store,
+            });
         }
         let mut resident = self.resident.lock();
         if let Some(expected) = expected
@@ -907,17 +936,16 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
         secret_use: Option<&dekopon_core::SecretUseProposal>,
         result: CapabilityCallResult,
     ) -> CapabilityCallResult {
-        let stay = capability == STAY
-            && secret_use.is_none()
-            && input.as_object().is_some_and(serde_json::Map::is_empty);
-        let leave = capability == LEAVE
-            && secret_use.is_none()
-            && input.as_object().is_some_and(serde_json::Map::is_empty);
-        if leave
-            && matches!(
+        if secret_use.is_some()
+            || !input.as_object().is_some_and(serde_json::Map::is_empty)
+            || !matches!(
                 result,
                 CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
             )
+        {
+            return result;
+        }
+        if capability == LEAVE
             && let Some((_, key, _, _)) = &self.ticket
         {
             *self.leave.lock() = Some(target);
@@ -925,22 +953,25 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
                 file.leaves(key);
             }
         }
-        if stay
-            && matches!(
-                result,
-                CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
-            )
-            && let Some((table, key, home, route)) = &self.ticket
-        {
+        if capability == STAY {
+            let turn = match &self.role {
+                FollowRole::Asker(turn) => turn,
+                FollowRole::Joined => return CapabilityCallResult::Exited {
+                    status: std::num::NonZeroU8::MIN.saturating_add(125),
+                    stderr: "follow: only the person who started this turn can ask for a follow. Nothing changed.".to_owned(),
+                },
+            };
+            let Some((table, key, home, route)) = &self.ticket else {
+                return result;
+            };
             let expected = target.invitation().or(self.admission);
             let invite = |asked_at| {
                 let by = Inviter::Agent { expected, asked_at };
                 table.invite(key, home.clone(), *route, by)
             };
-            let invited = match &self.role {
-                FollowRole::Asker(Some(turn)) => turn.stay(*route, invite),
-                FollowRole::Asker(None) => invite(None),
-                FollowRole::Joined => return result,
+            let invited = match turn {
+                Some(turn) => turn.stay(*route, invite),
+                None => invite(None),
             };
             match invited {
                 Ok(pending) => {
@@ -949,24 +980,7 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
                         file.follows(key);
                     }
                 }
-                Err(error) => {
-                    let error = match error {
-                        FollowError::Stopped => {
-                            "not following this chat: after this request somebody here said stop \
-                             or mute, or gave a thumbs-down. The next message that mentions you \
-                             can start a follow again."
-                        }
-                        FollowError::Store
-                        | FollowError::Full
-                        | FollowError::Leaving
-                        | FollowError::Absent
-                        | FollowError::Clock => "follow marker was not persisted",
-                    };
-                    return CapabilityCallResult::Failed {
-                        error: error.to_owned(),
-                        detail: None,
-                    };
-                }
+                Err(error) => return error.refusal(),
             }
         }
         result
@@ -1384,18 +1398,19 @@ mod tests {
             ResultLeg(CapabilityCallResult::Succeeded),
             ticket(&table, &key),
         );
-        assert!(matches!(
-            call(
-                &success.for_joined(ResultLeg(CapabilityCallResult::Succeeded)),
-                STAY,
-                json!({})
-            ),
+        let joined = success.for_joined(ResultLeg(CapabilityCallResult::Succeeded));
+        assert_eq!(
+            call(&joined, STAY, json!({})),
+            CapabilityCallResult::Exited {
+                status: 126.try_into().unwrap(),
+                stderr: "follow: only the person who started this turn can ask for a follow. Nothing changed.".into(),
+            }
+        );
+        assert_eq!(
+            call(&joined, LEAVE, json!({})),
             CapabilityCallResult::Succeeded
-        ));
-        assert!(matches!(
-            call(&success, "dekopon-provider-follow.leave", json!({})),
-            CapabilityCallResult::Succeeded
-        ));
+        );
+        assert!(success.leave_request().lock().is_some());
         assert!(matches!(
             call(
                 &success,
@@ -1419,7 +1434,7 @@ mod tests {
         for pending in std::mem::take(&mut *success.pending_follows().lock()) {
             pending.write();
         }
-        drop((denied, success));
+        drop((denied, joined, success));
         assert!(matches!(
             reloaded(dir.path(), store, table, &key, SystemTime::now()),
             FollowTicket::Active { .. }
@@ -1481,6 +1496,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_stay_says_why_and_only_a_pending_leave_invites_a_retry() {
+        for (cause, message) in [
+            (
+                FollowError::Absent,
+                "this follow has ended. A message that mentions you can start it again.",
+            ),
+            (
+                FollowError::Full,
+                "this gateway already follows as many chats as it can.",
+            ),
+            (FollowError::Store, "the follow could not be saved."),
+            (FollowError::Clock, "the follow could not be saved."),
+        ] {
+            assert_eq!(
+                cause.refusal(),
+                CapabilityCallResult::Failed {
+                    error: message.to_owned(),
+                    detail: None
+                }
+            );
+        }
+    }
+
+    #[test]
     fn a_banished_ticket_cannot_be_reinvited_before_marker_removal() {
         let (_dir, _store, table) = follow_table();
         let now = SystemTime::now();
@@ -1492,6 +1531,17 @@ mod tests {
             table.stay_and_write(&key, home(), now),
             Err(FollowError::Leaving)
         ));
+        let invoker = FollowInvoker::new(
+            ResultLeg(CapabilityCallResult::Succeeded),
+            ticket(&table, &key),
+        );
+        assert_eq!(
+            call(&invoker, STAY, json!({})),
+            CapabilityCallResult::Exited {
+                status: 75.try_into().unwrap(),
+                stderr: "a leave from this chat is still being saved. It takes a moment.".into(),
+            }
+        );
         table.leave(&key).unwrap();
         assert!(table.stay_and_write(&key, home(), now).is_ok());
     }
@@ -1520,7 +1570,7 @@ mod tests {
             .expect("nothing waits for a save that has failed");
         assert!(matches!(
             table.stay_and_write(&key, home(), now),
-            Err(FollowError::Leaving)
+            Err(FollowError::Store)
         ));
     }
 

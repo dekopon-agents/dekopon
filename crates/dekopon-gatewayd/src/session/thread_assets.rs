@@ -168,7 +168,16 @@ impl ThreadAssetImport for ThreadAssets {
                     class: error.category(),
                     error: &error
                 );
-                return failure("Slack attachment lookup failed");
+                const REFUSED: &str = "Slack refused to look the file up";
+                if let TransportError::Service { code } = &error
+                    && let Some(code) = code.code().filter(|code| *code != "unknown")
+                {
+                    return failure(&format!("{REFUSED}: {code}"));
+                }
+                if let TransportError::Request(_) | TransportError::ConnectTimeout = error {
+                    return failure("could not reach Slack to look the file up");
+                }
+                return failure(REFUSED);
             }
             Some(Err(_)) => return failure("Slack attachment lookup timed out"),
             None => return failure("Slack attachment import was cancelled"),
@@ -220,6 +229,10 @@ mod tests {
                 }]
             }]})
         });
+        lookup(&mock.base).await
+    }
+
+    async fn lookup(base: &str) -> (CapabilityCallResult, Vec<String>) {
         let access = AssetAccess::persistent(
             ConversationKey::private(
                 &"reviewer".parse().unwrap(),
@@ -230,7 +243,7 @@ mod tests {
             1,
             Arc::new(AssetFence::new()),
         );
-        let transport = slack(&mock.base);
+        let transport = slack(base);
         let assets = Arc::new(SessionAssets::new(
             retention_tests::store(1 << 30),
             access,
@@ -262,6 +275,48 @@ mod tests {
         .await
         .unwrap();
         (result, assets.list(TextReader::Absent).collect())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lookup_refusal_only_repeats_a_known_slack_code_or_http_status() {
+        const REFUSED: &str = "Slack refused to look the file up";
+        for (status, body, expected) in [
+            (
+                200,
+                json!({"ok":false,"error":"missing_scope"}),
+                "Slack refused to look the file up: missing_scope",
+            ),
+            (
+                403,
+                json!({}),
+                "Slack refused to look the file up: http-403",
+            ),
+            (200, json!({"ok":false,"error":"new_code"}), REFUSED),
+            (
+                200,
+                json!({"ok":false,"error":"missing_scope\nmade-up-token"}),
+                REFUSED,
+            ),
+            (200, json!({"ok":false}), REFUSED),
+            (200, json!({}), REFUSED),
+        ] {
+            let mock = crate::tests::spawn_raw_http_mock(move |_| {
+                (status, "application/json", body.to_string().into_bytes())
+            });
+            assert_eq!(lookup(&mock.base).await, (failure(expected), vec![]));
+            let calls = mock.calls();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].0.starts_with("/api/conversations.replies?"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unanswered_lookup_says_slack_could_not_be_reached() {
+        let base = crate::tests::serve_http(|_, _, _| vec![]);
+        assert_eq!(
+            lookup(&base).await,
+            (failure("could not reach Slack to look the file up"), vec![])
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
