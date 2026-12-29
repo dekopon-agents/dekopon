@@ -16,6 +16,9 @@ principals:
   alice:
     subjects: [drn:slack:user:t0123abcd:u0123abcd]
 
+actionGroups:
+  thread:reads: [http-probe.fetch]
+
 capabilities:
   http-probe:
     capabilities:

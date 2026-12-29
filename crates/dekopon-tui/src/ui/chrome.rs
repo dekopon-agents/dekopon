@@ -66,7 +66,7 @@ pub fn draw_tabs(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if app.busy {
         spans.push(Span::styled(
             "· running",
-            Style::default().fg(Theme::LOCAL_WRITE),
+            Style::default().fg(Theme::PENDING),
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);

@@ -1,5 +1,4 @@
 use super::*;
-use dekopon_broker_protocol::EffectKind;
 
 fn read_skill(name: &str) -> AssistantTurn {
     tool_call(
@@ -163,20 +162,11 @@ async fn a_routes_script_deadline_is_what_the_shell_runs_under() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_final_turn_decline_after_capability_work_warns_against_blind_retry() {
+async fn a_final_turn_decline_after_an_unanswered_call_warns_against_blind_retry() {
     let directory = temporary();
     let (broker, mut observed) = stub_broker(
         directory.path(),
-        vec![
-            writing_probe_listing(),
-            upper_proposal("maybe"),
-            ResponseEnvelope::invocation(
-                record_result(InvocationOutcome::Succeeded, None),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ),
-        ],
+        vec![probe_listing(), ResponseEnvelope::error("internal", "lost")],
     )
     .await;
     let models = ModelScript::new([script_call("probe upper --text maybe"), decline_reply()]);
@@ -228,15 +218,10 @@ async fn a_step_stop_that_ends_in_a_decline_after_work_is_told_to_the_next_turn(
         (decline_reply(), 1, UNREPORTED_WORK_REPLY),
     ] {
         let directory = temporary();
-        let run = || {
-            [
-                upper_proposal("maybe"),
-                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
-            ]
-        };
-        let responses = std::iter::once(writing_probe_listing())
-            .chain(std::iter::repeat_with(run).take(runs).flatten())
-            .chain([writing_probe_listing()])
+        let run = || ResponseEnvelope::error("internal", "lost");
+        let responses = std::iter::once(probe_listing())
+            .chain(std::iter::repeat_with(run).take(runs))
+            .chain([probe_listing()])
             .collect();
         let (broker, _observed) = stub_broker(directory.path(), responses).await;
         let models = ModelScript::new([work(), last_step, decline_reply(), answer("carried on")]);
@@ -265,7 +250,7 @@ async fn a_step_stop_that_ends_in_a_decline_after_work_is_told_to_the_next_turn(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_untagged_line_ends_in_silence_after_reads_and_in_a_report_after_anything_else() {
+async fn an_untagged_line_ends_in_silence_after_finished_calls_but_reports_unknown_outcomes() {
     const REPORT: &str = "Here is what happened.";
     let read = || invoked("cli-probe.upper", json!({}));
     let write = || invoked("cli-probe.store", json!({}));
@@ -275,7 +260,13 @@ async fn an_untagged_line_ends_in_silence_after_reads_and_in_a_report_after_anyt
     };
     let (once, twice) = ("probe one", "probe one; probe two");
     for (case, script, max_steps, runs, silent) in [
-        ("a read", once, 4, vec![read()], true),
+        (
+            "a participant lookup",
+            "probe lookup u8other",
+            4,
+            vec![invoked("cli-probe.lookup", json!({"user": "u8other"}))],
+            true,
+        ),
         ("a read before the last reply", once, 1, vec![read()], true),
         (
             "a denied read",
@@ -291,33 +282,40 @@ async fn an_untagged_line_ends_in_silence_after_reads_and_in_a_report_after_anyt
             vec![read(), ended(InvocationOutcome::Failed)],
             true,
         ),
-        ("a write", once, 4, vec![write()], false),
+        ("a write", once, 4, vec![write()], true),
         (
             "a denied write",
             once,
             4,
             vec![write(), ended(InvocationOutcome::Denied)],
-            false,
+            true,
         ),
         (
             "a read, then a write",
             twice,
             4,
             vec![read(), write()],
-            false,
+            true,
         ),
         (
             "a write, then a read",
             twice,
             4,
             vec![write(), read()],
-            false,
+            true,
         ),
         (
             "a capability the session never listed",
             once,
             4,
             vec![invoked("cli-probe.unlisted", json!({}))],
+            true,
+        ),
+        (
+            "an unknown outcome followed by a finished call",
+            twice,
+            4,
+            vec![ResponseEnvelope::error("internal", "lost"), read()],
             false,
         ),
         (
@@ -330,8 +328,9 @@ async fn an_untagged_line_ends_in_silence_after_reads_and_in_a_report_after_anyt
     ] {
         let directory = temporary();
         let listing = probe_listing_of(vec![
+            capability("cli-probe.lookup"),
             capability("cli-probe.upper"),
-            capability_with("cli-probe.store", EffectKind::LocalWrite),
+            capability("cli-probe.store"),
         ]);
         let calls = script.matches("probe").count();
         let responses = std::iter::once(listing).chain(runs).collect();

@@ -421,8 +421,6 @@ pub fn engine(config: Config) -> Result<Engine, EngineError> {
 
 #[cfg(test)]
 mod tests {
-    use dekopon_capability::EffectKind;
-    use dekopon_core::RiskLevel;
     use serde_json::json;
 
     use super::{
@@ -435,7 +433,7 @@ mod tests {
         CommandAlias, ProviderApiVersion, ProviderCapability, ProviderManifest,
     };
 
-    fn manifest(id: &str, capability: &str, effect: EffectKind) -> ProviderManifest {
+    fn manifest(id: &str, capability: &str) -> ProviderManifest {
         ProviderManifest {
             api_version: ProviderApiVersion::V1Alpha1,
             id: id.parse().expect("valid provider fixture"),
@@ -445,8 +443,6 @@ mod tests {
             capabilities: vec![ProviderCapability {
                 id: capability.parse().expect("valid capability fixture"),
                 description: "Runs a fixture".to_owned(),
-                effect,
-                risk: RiskLevel::Low,
                 input_schema: json!({"type": "object"}),
                 reuse: dekopon_provider_sdk::Reuse::Never,
             }],
@@ -454,15 +450,8 @@ mod tests {
     }
 
     #[test]
-    fn a_declared_external_write_is_loadable() {
-        let writer = manifest("writer", "writer.write", EffectKind::ExternalWrite);
-
-        validate_manifest(&writer).expect("the broker authorizes effects per invocation");
-    }
-
-    #[test]
     fn a_non_object_input_schema_is_refused() {
-        let mut fixture = manifest("fixture", "fixture.run", EffectKind::ReadOnly);
+        let mut fixture = manifest("fixture", "fixture.run");
         fixture.capabilities[0].input_schema = json!({"type": "string"});
 
         let error = validate_manifest(&fixture).expect_err("prompt tools require object arguments");
@@ -474,7 +463,7 @@ mod tests {
     }
 
     fn worded(id: &str, capability: &str, word: &str) -> ProviderManifest {
-        let mut fixture = manifest(id, capability, EffectKind::ReadOnly);
+        let mut fixture = manifest(id, capability);
         fixture.command_words = vec![word.to_owned()];
         fixture
     }
@@ -500,8 +489,8 @@ mod tests {
     #[test]
     fn every_wordless_provider_is_named_in_the_one_conflict_report() {
         let mut scan = ConflictScan::new();
-        scan.record(&manifest("first", "first.run", EffectKind::ReadOnly), 0);
-        scan.record(&manifest("second", "second.run", EffectKind::ReadOnly), 1);
+        scan.record(&manifest("first", "first.run"), 0);
+        scan.record(&manifest("second", "second.run"), 1);
         scan.record(&worded("third", "third.run", "jq"), 2);
 
         let report = scan
@@ -648,7 +637,7 @@ mod tests {
 
     #[test]
     fn the_command_gate_accepts_the_callable_export() {
-        let mut fixture = manifest("fixture", "fixture.run", EffectKind::ReadOnly);
+        let mut fixture = manifest("fixture", "fixture.run");
         fixture.command_words = vec!["fixture".to_owned()];
 
         check_command_export(&fixture, &CommandExport::Present)
@@ -657,7 +646,7 @@ mod tests {
 
     #[test]
     fn the_command_gate_names_what_is_missing_or_mistyped() {
-        let mut fixture = manifest("fixture", "fixture.run", EffectKind::ReadOnly);
+        let mut fixture = manifest("fixture", "fixture.run");
         fixture.command_words = vec!["fixture".to_owned()];
 
         let problem = check_command_export(&fixture, &CommandExport::Absent)
@@ -680,7 +669,7 @@ mod tests {
 
     #[test]
     fn a_manifest_without_words_passes_the_command_gate_whatever_is_exported() {
-        let fixture = manifest("fixture", "fixture.run", EffectKind::ReadOnly);
+        let fixture = manifest("fixture", "fixture.run");
 
         for export in [CommandExport::Present, CommandExport::Absent, mismatched()] {
             check_command_export(&fixture, &export).expect("no word will ever reach the export");

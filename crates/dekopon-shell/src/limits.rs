@@ -150,7 +150,7 @@ impl Budget {
     ) -> Result<crate::RunResult, LimitExceeded> {
         match &self.gateway {
             Some(gateway) => gateway.run(call, streams, &self.tree),
-            None => Ok(invoker.run(call, streams, &self.tree)),
+            None => Ok(crate::run_charged(invoker, call, streams, &self.tree)),
         }
     }
 

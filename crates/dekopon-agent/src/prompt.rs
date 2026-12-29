@@ -1545,6 +1545,8 @@ where
             .saturating_sub(to_report_before)
             .saturating_add(removals)
     };
+    let has_queued_files =
+        || reply_assets.is_some_and(crate::attachment::ReplyAttachments::has_queued);
     let closing_options = options.clone().with_spending(Spending::PastLimit);
     let mut closing: Option<Closing> = None;
     let mut reached: Option<Closing> = None;
@@ -1960,6 +1962,12 @@ where
                         ReplyDisposition::Send,
                         SessionOutcome::Answered,
                     ),
+                    None if has_queued_files() => (
+                        String::new(),
+                        None,
+                        ReplyDisposition::Send,
+                        SessionOutcome::Answered,
+                    ),
                     None => {
                         record_decline(model_turns);
                         (
@@ -2303,7 +2311,7 @@ where
             Some(
                 "[gateway: ask refused. Your earlier reply is still waiting to be sent. Write the question in your reply.]",
             )
-        } else if reply_assets.is_some_and(crate::attachment::ReplyAttachments::has_queued) {
+        } else if has_queued_files() {
             Some("[gateway: ask refused. Send the queued attachments in a regular reply.]")
         } else {
             None
@@ -2342,11 +2350,7 @@ where
                 Ending::Reply(text) => lease.unsent.with_last(Some(text)),
                 Ending::Empty => lease.unsent.with_last(None),
             }
-            .or_else(|| {
-                reply_assets
-                    .filter(|assets| assets.has_queued())
-                    .map(|_| String::new())
-            });
+            .or_else(|| has_queued_files().then(String::new));
             let (answer, disposition, outcome) = match answer {
                 Some(answer) => (answer, ReplyDisposition::Send, SessionOutcome::Answered),
                 None if closing.is_none() && reply_mode.answers_a_subagent() => {

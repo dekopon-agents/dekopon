@@ -29,8 +29,6 @@ impl bindings::Guest for RawClock {
             "capabilities": [{
                 "id": "clock.now",
                 "description": "Reads the broker host's wall clock in UTC",
-                "effect": "read-only",
-                "risk": "Low",
                 "inputSchema": {"type":"object","additionalProperties":false}
             }]
         })

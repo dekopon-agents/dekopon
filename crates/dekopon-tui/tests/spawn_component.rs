@@ -35,14 +35,10 @@ pub fn component_for(script: &str) -> tempfile::NamedTempFile {
         "capabilities": [{
             "id": "cli-probe.upper",
             "description": "Runs a child script",
-            "effect": "read-only",
-            "risk": "Low",
             "inputSchema": {"type": "object"}
         }, {
             "id": "cli-probe.write",
             "description": "Tests denial of a nested write",
-            "effect": "external-write",
-            "risk": "High",
             "inputSchema": {"type": "object"}
         }]
     })

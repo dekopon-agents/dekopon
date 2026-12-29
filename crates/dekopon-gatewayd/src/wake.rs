@@ -949,7 +949,7 @@ impl SessionWakes {
         let run = self
             .job_control
             .as_ref()
-            .map(|(jobs, limits)| (crate::jobs::ReadOnlyRun::begin(Arc::clone(jobs)), limits));
+            .map(|(jobs, limits)| (crate::jobs::ProbeRun::begin(Arc::clone(jobs)), limits));
         if let Some((run, limits)) = &run {
             leg = leg.with_job_control(Arc::new(
                 crate::jobs::JobContext::from_probe(

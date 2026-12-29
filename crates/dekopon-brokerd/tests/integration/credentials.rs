@@ -144,15 +144,15 @@ secrets:
 const TABLE: &str = "\
 Who may hold each credential. Cedar decides which people and places.
 credential|drn:secret:example/app-a
-  capability|http-probe.fetch|httpBearer on api.example.com
-  capability|http-probe.purge|write|httpBearer on api.example.com
+  capability|http-probe.fetch|GET, DELETE|httpBearer on api.example.com
+  capability|http-probe.purge|GET, DELETE|httpBearer on api.example.com
   agent|reader|http-probe default
   permit|any-pick-or-push|any secret, tests selection
   permit|app-a-in-chat|names principal, tests transport
   permit|dekopon-broker-default-secret-use|any secret, tests selection
   forbids|1|no-app-a-for-guests
 credential|drn:secret:example/login
-  capability|http-probe.fetch|vmPrecondition on api.example.com
+  capability|http-probe.fetch|POST|vmPrecondition on api.example.com
   agent|reader|http-probe pick
   permit|any-pick-or-push|any secret, tests selection
   forbids|0
@@ -161,22 +161,22 @@ credential|drn:secret:example/not-yet
   permit|any-pick-or-push|any secret, tests selection
   forbids|0
 credential|drn:secret:example/runner
-  capability|http-probe.fetch|httpBearer on api.example.com
+  capability|http-probe.fetch|GET, POST|httpBearer on api.example.com
   agent|reader|http-probe pick
   permit|any-pick-or-push|any secret, tests selection
   forbids|0
 credential|drn:secret:example/spare|UNLISTED
-  capability|http-probe.purge|write|httpBearer on api.example.com
+  capability|http-probe.purge|DELETE|httpBearer on api.example.com
   permit|any-pick-or-push|any secret, tests selection
   forbids|0
 credential|drn:secret:example/subscription
-  capability|http-probe.fetch|httpBearer on api.example.com
+  capability|http-probe.fetch|POST|httpBearer on api.example.com
   egress profile|http-probe.purge
   agent|archivist|http-probe egress
   permit|any-pick-or-push|any secret, tests selection
   forbids|0
 credential|drn:secret:example/vm-login
-  capability|http-probe.fetch|vmEgressProfile on login.example.com
+  capability|http-probe.fetch|POST|vmEgressProfile on login.example.com
   egress profile|http-probe.fetch
   agent|archivist|http-probe egress
   permit|any-pick-or-push|any secret, tests selection

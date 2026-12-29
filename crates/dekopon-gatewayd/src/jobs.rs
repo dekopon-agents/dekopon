@@ -2010,12 +2010,12 @@ impl Drop for JobRun {
 }
 
 #[must_use = "dropping it stops the jobs its run started"]
-pub(crate) struct ReadOnlyRun {
+pub(crate) struct ProbeRun {
     jobs: Arc<Jobs>,
     id: RunId,
 }
 
-impl ReadOnlyRun {
+impl ProbeRun {
     pub(crate) fn begin(jobs: Arc<Jobs>) -> Self {
         let mut table = jobs.table.lock();
         let id = RunId(table.next_run);
@@ -2033,7 +2033,7 @@ impl ReadOnlyRun {
     }
 }
 
-impl Drop for ReadOnlyRun {
+impl Drop for ProbeRun {
     fn drop(&mut self) {
         let mut table = self.jobs.table.lock();
         table.runs.remove(&self.id);
@@ -2172,7 +2172,7 @@ impl JobContext {
         self
     }
 
-    pub(crate) fn within(mut self, run: Option<&ReadOnlyRun>) -> Self {
+    pub(crate) fn within(mut self, run: Option<&ProbeRun>) -> Self {
         if let Some(run) = run {
             self.owner.keeper = Keeper::Run(run.id);
             self.anchor = self.anchor.unstored();
@@ -2183,7 +2183,7 @@ impl JobContext {
     }
 
     pub(crate) fn from_probe(
-        run: &ReadOnlyRun,
+        run: &ProbeRun,
         anchor: Anchor,
         broker: ResolvedBroker,
         runtime: tokio::runtime::Handle,
@@ -2480,7 +2480,7 @@ impl JobControl for JobContext {
     ) -> dekopon_shell::Kept {
         match self.trigger() {
             Trigger::Probe => dekopon_shell::Kept::Failed {
-                reason: "checks and digests are read-only".into(),
+                reason: "checks and digests don't keep full output".into(),
             },
             Trigger::Message | Trigger::Wake | Trigger::Job => {
                 crate::spools::Live::default().keep(invoker, whole)

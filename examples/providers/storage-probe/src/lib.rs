@@ -1,9 +1,9 @@
+use dekopon_provider_sdk::MemoryName;
 use dekopon_provider_sdk::clap::{self, Parser, Subcommand};
 use dekopon_provider_sdk::provider::{
     Capability, Code, DurableFiles, Failure, Proposal, Provider, Stdout, Storage, Usage,
     durable_files::{Durability, OpenOptions, StorageError},
 };
-use dekopon_provider_sdk::{EffectKind, MemoryName, RiskLevel};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -125,8 +125,6 @@ impl Capability for ReadNote {
     type Provider = StorageProbe;
     const NAME: &'static str = "read-note";
     const DESCRIPTION: &'static str = "Reads the note its storage holds";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = NoInput;
     type Needs = Storage<DurableFiles>;
     type Error = ProbeError;
@@ -143,8 +141,6 @@ impl Capability for WriteNote {
     type Provider = StorageProbe;
     const NAME: &'static str = "write-note";
     const DESCRIPTION: &'static str = "Replaces the note its storage holds";
-    const EFFECT: EffectKind = EffectKind::LocalWrite;
-    const RISK: RiskLevel = RiskLevel::Medium;
     type Input = Note;
     type Needs = Storage<DurableFiles>;
     type Error = ProbeError;
@@ -162,8 +158,6 @@ impl Capability for Run {
     type Provider = StorageProbe;
     const NAME: &'static str = "run";
     const DESCRIPTION: &'static str = "Runs the durable-file conformance sequence";
-    const EFFECT: EffectKind = EffectKind::LocalWrite;
-    const RISK: RiskLevel = RiskLevel::Medium;
     type Input = Input;
     type Needs = Storage<DurableFiles>;
     type Error = ProbeError;

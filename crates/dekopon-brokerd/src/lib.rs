@@ -52,7 +52,6 @@ use dekopon_broker::{
 pub use dekopon_broker_host::enable_test_component_memoization;
 use dekopon_broker_host::{BrokerProviderRegistry, CompiledCacheCounts};
 use dekopon_broker_protocol::{Generation, GenerationOutcome, gateway_control::ConfigFile};
-use dekopon_capability::EffectKind;
 use dekopon_concurrency::offload;
 use dekopon_core::{AgentId, PrincipalId, PrincipalKind, SecretDrn, bounded_problems, error_chain};
 use thiserror::Error;
@@ -1774,11 +1773,7 @@ async fn prepare(
             let declared = registry
                 .capabilities()
                 .filter(|(owner, _)| *owner == provider)
-                .map(|(_, capability)| capabilities::ManifestCapability {
-                    id: &capability.id,
-                    effect: capability.effect,
-                    risk: capability.risk,
-                })
+                .map(|(_, capability)| &capability.id)
                 .collect::<Vec<_>>();
             (!declared.is_empty()).then_some(declared)
         });
@@ -2039,11 +2034,6 @@ fn policy_world(
             .iter()
             .map(|group| (principal.clone(), group.clone()))
     }))
-    .with_read_only(
-        capabilities()
-            .filter(|(_, capability)| capability.effect == EffectKind::ReadOnly)
-            .map(|(_, capability)| capability.id.clone()),
-    )
     .with_listed_secrets(listed_secrets(agents).cloned());
     Ok(match secrets {
         Secrets::Loaded(catalog, _) | Secrets::Shapes(catalog) => {

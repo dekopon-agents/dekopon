@@ -15,7 +15,6 @@ include = ["src/**", "README.md", "Cargo.toml"]
 
 [dependencies]
 cedar-policy.workspace = true
-dekopon-capability.workspace = true
 dekopon-core.workspace = true
 miette = { version = "7.6.0", default-features = false }
 percent-encoding.workspace = true

@@ -20,10 +20,8 @@ use dekopon_broker::{
     SecretResolver as _,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
-use dekopon_capability::{
-    EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
-};
-use dekopon_core::{Actor, AgentId, PrincipalId, RiskLevel, SecretDrn};
+use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
+use dekopon_core::{Actor, AgentId, PrincipalId, SecretDrn};
 use dekopon_test_support::{
     CaptureLayer, LoopbackServer, Record, content_length, provider_fixture,
 };
@@ -773,8 +771,6 @@ async fn two_invocations_of_one_record_share_one_refresh() {
         ConstraintSet {
             egress_profile: None,
             provider: "http-probe".parse().unwrap(),
-            effect: EffectKind::ReadOnly,
-            risk: RiskLevel::Low,
             constraints: ExecutionConstraints {
                 asset: None,
                 timeout_ms: 5_000,

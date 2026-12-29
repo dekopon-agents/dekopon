@@ -15,12 +15,10 @@ use dekopon_broker::{
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{AskedRequest, SendQuestion};
-use dekopon_capability::{
-    EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
-};
+use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, RiskLevel, SecretDrn,
-    SecretSinkKind, Subject,
+    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, SecretDrn, SecretSinkKind,
+    Subject,
 };
 use dekopon_test_support::{CaptureLayer, LoopbackServer, Record, provider_fixture};
 use sha2::{Digest, Sha256};
@@ -285,8 +283,6 @@ fn assert_loaded_execution(captured: &CaptureLayer, expected_digest: &str) {
     for (name, value) in [
         ("invocation.id", "invoke-audited"),
         ("outcome", "Succeeded"),
-        ("effect", "ReadOnly"),
-        ("risk", "Low"),
         ("secret", SECRET_DRN),
     ] {
         assert_eq!(execution.field(name), Some(value), "{name}: {execution:?}");
@@ -341,8 +337,6 @@ async fn each_decision_emits_one_audit_record_inside_its_own_span() {
             ConstraintSet {
                 egress_profile: None,
                 provider: "http-probe".parse::<ProviderId>().expect("provider"),
-                effect: EffectKind::ReadOnly,
-                risk: RiskLevel::Low,
                 constraints: loopback_constraints(&authority),
             },
         )])

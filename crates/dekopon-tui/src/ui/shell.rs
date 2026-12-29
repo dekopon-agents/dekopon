@@ -16,7 +16,7 @@ fn lines(app: &App) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for entry in &app.shell_history {
         lines.push(Line::from(vec![
-            Span::styled("> ", Style::default().fg(Theme::READ_ONLY)),
+            Span::styled("> ", Style::default().fg(Theme::SUCCESS)),
             Span::raw(sanitize_line(&entry.input)),
         ]));
         if !entry.output.is_empty() {
@@ -28,7 +28,7 @@ fn lines(app: &App) -> Vec<Line<'static>> {
             lines.push(Line::styled(
                 format!("[exit code: {exit}]"),
                 Style::default().fg(if exit == 0 {
-                    Theme::READ_ONLY
+                    Theme::SUCCESS
                 } else {
                     Theme::DENIED
                 }),
@@ -36,12 +36,12 @@ fn lines(app: &App) -> Vec<Line<'static>> {
         } else {
             lines.push(Line::styled(
                 "[running · Esc requests stop]",
-                Style::default().fg(Theme::LOCAL_WRITE),
+                Style::default().fg(Theme::PENDING),
             ));
         }
     }
     lines.push(Line::from(vec![
-        Span::styled("> ", Style::default().fg(Theme::READ_ONLY)),
+        Span::styled("> ", Style::default().fg(Theme::SUCCESS)),
         Span::raw(sanitize_line(&app.composer)),
     ]));
     lines

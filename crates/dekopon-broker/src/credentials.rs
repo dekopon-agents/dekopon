@@ -3,7 +3,7 @@ use std::{
     fmt,
 };
 
-use dekopon_capability::{EffectKind, is_destination_scope};
+use dekopon_capability::is_destination_scope;
 use dekopon_core::{
     Actor, AgentId, CapabilityId, ProviderId, SecretDrn, SecretSinkKind, SecretUse, SecretUseForm,
 };
@@ -278,7 +278,7 @@ pub struct CredentialRow {
 #[serde(rename_all = "camelCase")]
 pub struct BoundCapability {
     pub capability: CapabilityId,
-    pub effect: EffectKind,
+    pub methods: Vec<String>,
     pub sink: SecretSinkKind,
     pub hosts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,12 +325,7 @@ impl CredentialRow {
     fn details(&self, formatter: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
         for bound in &self.capabilities {
             write!(formatter, "\n{indent}capability\t{}", bound.capability)?;
-            match bound.effect {
-                EffectKind::ReadOnly => {}
-                EffectKind::LocalWrite | EffectKind::ExternalWrite => {
-                    formatter.write_str("\twrite")?;
-                }
-            }
+            write!(formatter, "\t{}", bound.methods.join(", "))?;
             write!(formatter, "\t{}", bound.sink)?;
             if let Some(header) = &bound.header {
                 write!(formatter, " {header}")?;
@@ -973,21 +968,22 @@ impl Broker {
                         capability,
                         binding.sink,
                         &binding.allowed_hosts,
+                        &binding.allowed_methods,
                         binding.header.as_ref(),
                     )
                 })
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter_map(|(capability, sink, hosts, header)| {
-                Some(BoundCapability {
+            .map(
+                |(capability, sink, hosts, methods, header)| BoundCapability {
                     capability: capability.clone(),
-                    effect: self.constraints.get(capability)?.effect,
+                    methods: methods.clone(),
                     sink,
                     hosts: hosts.clone(),
                     header: header.cloned(),
-                })
-            })
+                },
+            )
             .collect();
         let egress_profiles = self
             .constraints

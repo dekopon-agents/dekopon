@@ -24,10 +24,9 @@ use dekopon_broker_protocol::{
     FrameLimits, TraceParent,
 };
 use dekopon_brokerd::{BrokerServer, MappedPeer, ServerLimits, current_uid};
-use dekopon_capability::{EffectKind, ExecutionConstraints, InvocationOutcome};
+use dekopon_capability::{ExecutionConstraints, InvocationOutcome};
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, RiskLevel, Subject,
-    TransportId,
+    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, Subject, TransportId,
 };
 use dekopon_test_support::{provider_fixture, shutdown_on};
 use opentelemetry::trace::TraceContextExt as _;
@@ -345,8 +344,6 @@ async fn broker() -> Arc<Broker> {
                 ConstraintSet {
                     egress_profile: None,
                     provider: "cli-probe".parse::<ProviderId>().expect("provider"),
-                    effect: EffectKind::ReadOnly,
-                    risk: RiskLevel::Low,
                     constraints: ExecutionConstraints::default(),
                 },
             )])

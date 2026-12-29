@@ -40,9 +40,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    CapabilityId, CommandAlias, CommandRunOutcome, ComponentFailure, EffectKind, MemoryName,
-    ProviderApiVersion, ProviderCapability, ProviderId, ProviderManifest, Reuse, RiskLevel,
-    SecretUseProposal,
+    CapabilityId, CommandAlias, CommandRunOutcome, ComponentFailure, MemoryName,
+    ProviderApiVersion, ProviderCapability, ProviderId, ProviderManifest, Reuse, SecretUseProposal,
 };
 
 pub trait Provider: Sized + 'static {
@@ -67,8 +66,6 @@ pub trait Capability: Sized + 'static {
     type Provider: Provider;
     const NAME: &'static str;
     const DESCRIPTION: &'static str;
-    const EFFECT: EffectKind;
-    const RISK: RiskLevel;
     const REUSE: Reuse = Reuse::Never;
     type Input: DeserializeOwned + Serialize + JsonSchema;
     type Needs: Needs;
@@ -386,8 +383,6 @@ fn describe<C: Capability>(provider: &str) -> Result<ProviderCapability, Manifes
     Ok(ProviderCapability {
         id: capability_id(provider, C::NAME).map_err(ManifestError::Identifier)?,
         description: C::DESCRIPTION.to_owned(),
-        effect: C::EFFECT,
-        risk: C::RISK,
         input_schema,
         reuse: C::REUSE,
     })

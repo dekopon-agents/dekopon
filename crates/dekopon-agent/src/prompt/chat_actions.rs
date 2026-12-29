@@ -19,6 +19,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Chat {
     pending: Mutex<Option<WakeSummary>>,
+    unanswered: bool,
     pub(super) questions: Questions,
     invoked: Mutex<Vec<String>>,
 }
@@ -51,7 +52,13 @@ impl CapabilityInvoker for Chat {
     ) -> CapabilityCallResult {
         assert_eq!(proposal.input, json!({}));
         self.invoked.lock().push(proposal.capability);
-        CapabilityCallResult::Succeeded
+        if self.unanswered {
+            CapabilityCallResult::Unanswered {
+                reason: "lost reply".into(),
+            }
+        } else {
+            CapabilityCallResult::Succeeded
+        }
     }
 }
 
@@ -177,27 +184,29 @@ fn calls_spent_before_the_session_leave_a_first_turn_decline_available() {
 }
 
 #[test]
-fn a_wake_authorized_as_a_host_action_cannot_be_followed_by_a_silent_decline() {
-    for spent in 0..=1 {
-        let runtime = runtime();
-        for _ in 0..spent {
-            runtime.calls.charge().unwrap();
-        }
+fn only_an_unanswered_wake_call_forces_a_reply() {
+    for (unanswered, disposition) in [
+        (false, ReplyDisposition::Suppress),
+        (true, ReplyDisposition::Send),
+    ] {
+        let mut runtime = runtime();
+        runtime.invoker.unanswered = unanswered;
         let model = ScriptedModel::new([
             script_call("reminder", "wake at 120s 'probe ping'"),
             decline(json!({})),
-            answer("Scheduled a reminder."),
+            answer("I lost the reply."),
         ]);
         let inputs = SessionInputs::new("maybe remind me", limits(4, 4)).with_optional_reply();
         let outcome = run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
-        assert_eq!(outcome.disposition, ReplyDisposition::Send);
-        assert_eq!(outcome.capability_invocations, spent + 1);
-        assert!(runtime.invoker.pending.lock().is_some());
-        assert!(
+        assert_eq!(outcome.disposition, disposition);
+        assert_eq!(outcome.capability_invocations, 1);
+        assert_eq!(runtime.invoker.pending.lock().is_none(), unanswered);
+        assert_eq!(
             model
                 .tool_messages()
                 .iter()
-                .any(|message| message == DECLINE_AFTER_WORK_RESULT)
+                .any(|message| message == DECLINE_AFTER_WORK_RESULT),
+            unanswered
         );
     }
 }

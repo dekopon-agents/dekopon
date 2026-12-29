@@ -7,8 +7,8 @@ use dekopon_broker::{
     DeliveryIdentity, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, Trigger,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
-use dekopon_capability::{EffectKind, ExecutionConstraints};
-use dekopon_core::{Actor, PrincipalId, RiskLevel};
+use dekopon_capability::ExecutionConstraints;
+use dekopon_core::{Actor, PrincipalId};
 use dekopon_test_support::{CaptureLayer, Record, provider_fixture};
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
@@ -70,8 +70,6 @@ async fn broker_fixture(broker: &str) -> Broker {
             ConstraintSet {
                 egress_profile: None,
                 provider: "cli-probe".parse().expect("provider"),
-                effect: EffectKind::ReadOnly,
-                risk: RiskLevel::Low,
                 constraints: ExecutionConstraints::default(),
             },
         )])

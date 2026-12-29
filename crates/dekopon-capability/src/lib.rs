@@ -42,7 +42,7 @@
 )]
 mod template;
 
-use std::{collections::BTreeSet, fmt, num::NonZeroU8};
+use std::{collections::BTreeSet, num::NonZeroU8};
 
 use dekopon_core::{
     Actor, CallUsage, CapabilityId, InvocationId, ProviderFailureDetail, ProviderId, SecretDrn,
@@ -56,25 +56,6 @@ pub use template::{
     ChatSlot, ChatSlotValues, MAX_TEMPLATE_PATH_BYTES, MAX_TEMPLATE_QUERY_KEY_BYTES, PathSegment,
     PathTemplate, PathTemplateError, QueryTemplate, RequestTemplate,
 };
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum EffectKind {
-    ReadOnly,
-    LocalWrite,
-    ExternalWrite,
-}
-
-impl fmt::Display for EffectKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let value = match self {
-            Self::ReadOnly => "read-only",
-            Self::LocalWrite => "local-write",
-            Self::ExternalWrite => "external-write",
-        };
-        formatter.write_str(value)
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -963,9 +944,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AuthorizationError, EffectKind, ExecutionConstraints, HttpConstraints,
-        HttpConstraintsError, HttpPathRule, MAX_HTTP_SCOPE_ENTRIES, ProposedInvocation,
-        SecretUseGrant, SecretUseGrantError, broker,
+        AuthorizationError, ExecutionConstraints, HttpConstraints, HttpConstraintsError,
+        HttpPathRule, MAX_HTTP_SCOPE_ENTRIES, ProposedInvocation, SecretUseGrant,
+        SecretUseGrantError, broker,
     };
 
     fn proposal() -> ProposedInvocation {
@@ -982,20 +963,6 @@ mod tests {
                 .expect("valid fixture"),
             json!({"body": "Looks good"}),
         )
-    }
-
-    #[test]
-    fn display_matches_the_serde_rendering_for_every_variant() {
-        for effect in [
-            EffectKind::ReadOnly,
-            EffectKind::LocalWrite,
-            EffectKind::ExternalWrite,
-        ] {
-            assert_eq!(
-                serde_json::to_value(effect).expect("effect serializes"),
-                json!(effect.to_string()),
-            );
-        }
     }
 
     #[test]

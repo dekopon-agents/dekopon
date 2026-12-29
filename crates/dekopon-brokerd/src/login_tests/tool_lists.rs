@@ -15,7 +15,7 @@ fn deployment() -> Deployment {
         "bob": {"subjects":[BOB], "use":["basic"]}
     });
     deployment.document["toolSets"] = json!({
-        "read": {"agents":["reader"],"actions":["http-probe:read-only"],"login":LOGIN_A},
+        "read": {"agents":["reader"],"actions":[FETCH],"login":LOGIN_A},
         "basic": {"agents":["reader"],"actions":[FETCH]},
         "write": {"agents":["reader"],"actions":[PURGE,COUNT]}
     });
@@ -329,7 +329,7 @@ async fn check_reports_bad_references_empty_lists_and_duplicate_rooms_together()
     deployment.document["rooms"]["other"] =
         json!({"transport":"work","id":"cteam","use":{"alcie":["missing"]}});
     deployment.document["toolSets"]["empty"] = json!({"agents":[]});
-    deployment.document["toolSets"]["unused"] = json!({"actions":["http-probe.ftech","secret.use","agent.prompt","absent:*"],"login":MISSPELLED});
+    deployment.document["toolSets"]["unused"] = json!({"actions":["http-probe.ftech","secret.use","agent.prompt","absent:*","http-probe:read-only"],"login":MISSPELLED});
     deployment.write();
     let report = crate::check(deployment.config(), None, None).await;
     let [
@@ -347,7 +347,13 @@ async fn check_reports_bad_references_empty_lists_and_duplicate_rooms_together()
             |issue| matches!(issue,ToolProblem::UnknownSet {name: bad,..} if bad.as_str()==name)
         ));
     }
-    for action in ["http-probe.ftech", "secret.use", "agent.prompt", "absent:*"] {
+    for action in [
+        "http-probe.ftech",
+        "secret.use",
+        "agent.prompt",
+        "absent:*",
+        "http-probe:read-only",
+    ] {
         assert!(problems.iter().any(
             |issue| matches!(issue,ToolProblem::UnknownAction {action: bad,..} if bad==action)
         ));
@@ -504,7 +510,7 @@ async fn a_request_records_the_generated_tool_and_login_ids() {
     deployment.login(LOGIN_A, "service-a", &[FETCH], &service.authority);
     deployment.list("http-probe", json!({"pick":[LOGIN_A]}));
     deployment.document["toolSets"] =
-        json!({"read":{"agents":["reader"],"actions":["http-probe:read-only"],"login":LOGIN_A}});
+        json!({"read":{"agents":["reader"],"actions":[FETCH],"login":LOGIN_A}});
     deployment.document["principals"]["alice"]["use"] = json!(["read"]);
     deployment
         .policies

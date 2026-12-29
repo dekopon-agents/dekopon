@@ -111,8 +111,6 @@ impl Capability for Spawn {
     type Provider = Control;
     const NAME: &'static str = "agent.spawn";
     const DESCRIPTION: &'static str = "Run a task on a named model with optional piped input";
-    const EFFECT: EffectKind = EffectKind::ExternalWrite;
-    const RISK: RiskLevel = RiskLevel::Medium;
     type Input = SpawnInput;
     type Needs = (Http, Settings<Endpoint>);
     type Error = ControlError;
