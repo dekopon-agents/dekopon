@@ -22,11 +22,7 @@ use super::{
     webhook::{self, VerifyFailure},
     whatsapp::WhatsappTransport,
 };
-use crate::{
-    config::{GithubEvent, GithubRunsWithoutPullRequest},
-    gateway::CurrentGeneration,
-    pr_subscription::PullRequestReport,
-};
+use crate::{config::GithubEvent, gateway::CurrentGeneration, pr_subscription::PullRequestReport};
 
 pub(crate) const CALLBACK: &str = "/webhooks/github";
 const RECENT_DELIVERIES: usize = 1024;
@@ -34,7 +30,7 @@ const QUEUE: usize = 64;
 
 mod facts;
 use dekopon_core::github::{
-    GithubBatch, GithubEvent as TypedGithubEvent, GithubThread, GithubWord, RepoFullName, Target,
+    GithubBatch, GithubEvent as TypedGithubEvent, GithubThread, GithubWord, RepoFullName,
 };
 use facts::parse;
 pub(crate) use facts::{Author, VerifiedComment};
@@ -80,7 +76,6 @@ enum Ignored {
     NotListed,
     Closed,
     Filtered,
-    Passed,
 }
 
 impl Ignored {
@@ -89,7 +84,6 @@ impl Ignored {
             Self::NotListed => "not-listed",
             Self::Closed => "pull-request-closed",
             Self::Filtered => "action-filtered",
-            Self::Passed => "passed-without-pull-request",
         }
     }
 }
@@ -285,20 +279,18 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
     else {
         return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST);
     };
-    let lists = |event| {
-        state
-            .generation
-            .admits_github(&state.name, &conversation, subject.name(), event)
-    };
     let comment = facts::verified_comment(&root, &entry);
     let report = facts::report(&root, &entry).map(Box::new);
-    let refused = match lists(event_kind) {
-        None => Some(Ignored::NotListed),
-        Some(_) if !starts_a_turn(&entry) => Some(without_a_turn(&entry)),
-        Some(GithubRunsWithoutPullRequest::Failed) if passed_without_pull_request(&entry) => {
-            Some(Ignored::Passed)
-        }
-        Some(GithubRunsWithoutPullRequest::All | GithubRunsWithoutPullRequest::Failed) => None,
+    let listed =
+        state
+            .generation
+            .admits_github(&state.name, &conversation, subject.name(), event_kind);
+    let refused = if !listed {
+        Some(Ignored::NotListed)
+    } else if !starts_a_turn(&entry) {
+        Some(without_a_turn(&entry))
+    } else {
+        None
     };
     if let (None, None, Some(reason)) = (&report, &comment, refused) {
         ignored(state, &delivery, reason.reason());
@@ -528,24 +520,6 @@ fn without_a_turn(entry: &TypedGithubEvent) -> Ignored {
     } else {
         Ignored::Filtered
     }
-}
-
-fn passed_without_pull_request(entry: &TypedGithubEvent) -> bool {
-    let Target::Run { run } = &entry.target else {
-        return false;
-    };
-    // GitHub sends an empty `pull_requests` for a pull request from a fork, so the trigger decides too.
-    let of_pull_request = run
-        .pull_requests
-        .as_ref()
-        .is_some_and(|numbers| !numbers.as_slice().is_empty())
-        || matches!(
-            run.trigger.as_ref().map(GithubWord::as_str),
-            Some("pull_request" | "pull_request_target")
-        );
-    entry.event == GithubEvent::WorkflowRun
-        && entry.author_set.conclusion.as_ref().map(GithubWord::as_str) != Some("failure")
-        && !of_pull_request
 }
 
 pub(crate) struct GithubTransport {
