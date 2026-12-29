@@ -17,6 +17,8 @@ use serde::Deserialize;
 
 use crate::server::{TRACE_PARENT, stdio, wait_for_socket};
 
+mod github_app;
+
 const GRANTED: [&str; 2] = ["http-probe.conditional-write", "http-probe.fetch"];
 const UNGRANTED: [&str; 1] = ["http-probe.purge"];
 const PRINCIPAL: &str = "alice";
@@ -615,6 +617,15 @@ fn chart_values(name: &str) -> serde_json::Value {
     .expect("chart values")
 }
 
+fn copy_component(root: &std::path::Path, name: &str) -> PathBuf {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    let path = root.join(name);
+    fs::copy(provider_fixture(name), &path).expect("copy component");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private component");
+    path
+}
+
 fn write_chart_sample_broker(
     root: &std::path::Path,
     sample: &serde_json::Value,
@@ -637,7 +648,7 @@ fn write_chart_sample_broker(
         .as_object_mut()
         .expect("the sample is a mapping")
         .remove("providerSet");
-    config["providers"] = serde_json::json!([provider_fixture("gh-provider.wasm")]);
+    config["providers"] = serde_json::json!([copy_component(root, "gh-provider.wasm")]);
     adjust(&mut config);
     write_broker_fixture(&root.join("policies.cedar"), inline("policies"));
     let path = root.join("broker.yaml");
@@ -673,7 +684,7 @@ fn the_chart_sample_broker_passes_check_and_reads_the_set_its_hook_writes() {
         assert_eq!(sample["broker"][hook]["enabled"], true, "{hook}");
     }
 
-    let temporary = tempfile::tempdir().expect("fixture root");
+    let temporary = crate::env_file::private_directory();
     let path = write_chart_sample_broker(temporary.path(), &sample, |_| {});
     assert_broker_check_passes(
         "charts/dekopon/values-pr-summarizer-linter.yaml",

@@ -1,0 +1,167 @@
+# Read a private README through the gh provider. This broker overlay assumes a Slack
+# gateway routed to reader and manual-reader. Substitute your workspace, users, owners
+# and repositories.
+#
+# In GitHub developer settings register one GitHub App. For two organizations choose
+# Any account, disable webhooks and grant only Contents (read-only) plus GitHub's
+# required Metadata read. Replace 1000001 with the numeric App ID and generate one PEM.
+# Install with Only select repositories in each organization. Take each installation
+# ID from its Configure URL (/settings/installations/ID).
+#
+#   Installation   Selected repositories              Token request
+#   2000001        acme/widgets, acme/tools            widgets, contents read
+#   2000002        example-org/manual                  manual, contents read
+#
+# Installation permissions and selected repositories set GitHub's ceiling. The
+# broker requests only widgets from the first installation. Cedar grants the read
+# to both users and the manual pick to Alice. Injected text can steer those reads.
+# Leave arbitrary GraphQL off. If a token inherits installation write permissions,
+# a fence on POST /graphql admits mutations as well as queries.
+#
+# Render the broker overlay from the repository root.
+#   helm template dekopon charts/dekopon -f examples/github-app/values.yaml
+#
+# For Kubernetes, provision the dekopon-state claim and copy the gh providers.yaml
+# snippet from ../../charts/dekopon/values-pr-summarizer-linter.yaml. Before install run
+#   kubectl create configmap dekopon-providers --from-file=providers.yaml
+#   kubectl create secret generic reader-app --from-file=app.pem=/path/to/download.pem
+#
+# Locally, save broker.yaml, policies.cedar and secret-map.yaml from the rendered
+# dekopon-config Secret's stringData under /etc/dekopon. Put the PEM at
+# /etc/dekopon/private/app.pem. Use broker ownership, directories 0700 and files 0600.
+# Set the gateway UID and socket path for your host. Fetch the pinned component with
+#   ci/fetch-external-provider-components.sh examples/providers gh
+# Install examples/providers/gh-provider.wasm as the broker's file. In broker.yaml
+# replace the providerSet block with
+#   providers: [/opt/dekopon/providers/gh-provider.wasm]
+# Check as the broker before starting it.
+#   dekopon-brokerd check /etc/dekopon/broker.yaml --materialized
+#
+# In the agent shell, Alice and Bob can read via reader.
+#   gh repo read-file README.md -R acme/widgets --ref main
+# The pinned gh command takes no --secret. Route Alice to manual-reader for the
+# second read. The check warns that manual-reader has no default. This lets the
+# broker select Alice's sole permitted pick and refuse Bob. Changing -R alone
+# never switches reader's default.
+#   gh repo read-file README.md -R example-org/manual --ref main
+# On reader, a broker client acting for Alice can explicitly pick the second
+# installation for the manual read. Include this field in the gh.content.read request.
+#   secretUse: {kind: httpBearer, secret: drn:secret:github/manual}
+# For Git over HTTPS see git-fetch.yaml. For a local PAT instead see pat-source.yaml.
+
+state:
+  existingClaim: dekopon-state
+broker:
+  providerSet:
+    enabled: true
+  providerSync:
+    enabled: true
+    configMap: dekopon-providers
+  privateFiles:
+    - file: app.pem
+      existingSecret: reader-app
+      existingSecretKey: app.pem
+  secretMap:
+    inline: |
+      apiVersion: dekopon.dev/secret-map/v1alpha1
+      mapRevision: github-reader
+      secrets:
+        - drn: drn:secret:github/widgets
+          source:
+            kind: githubApp
+            appId: 1000001
+            installationId: 2000001
+            privateKey: /etc/dekopon/private/app.pem
+            repositories: [widgets]
+            permissions: {contents: read}
+          destinations: [api.github.com]
+          bindings:
+            - id: widgets-rest
+              capabilities: [gh.content.read]
+              sink: httpBearer
+              allowedHosts: [api.github.com]
+              allowedMethods: [GET]
+              allowedPaths: [{match: segmentPrefix, path: /repos/acme/widgets/contents}]
+              allowQuery: true
+        - drn: drn:secret:github/manual
+          source:
+            kind: githubApp
+            appId: 1000001
+            installationId: 2000002
+            privateKey: /etc/dekopon/private/app.pem
+            repositories: [manual]
+            permissions: {contents: read}
+          destinations: [api.github.com]
+          bindings:
+            - id: manual-rest
+              capabilities: [gh.content.read]
+              sink: httpBearer
+              allowedHosts: [api.github.com]
+              allowedMethods: [GET]
+              allowedPaths: [{match: segmentPrefix, path: /repos/example-org/manual/contents}]
+              allowQuery: true
+  config:
+    inline: |
+      apiVersion: dekopon.dev/brokerd/v1alpha1
+      socketPath: /run/dekopon/broker.sock
+      providerSet:
+        lockPath: /var/lib/dekopon/providers/providers.lock.yaml
+        storePath: /var/lib/dekopon/providers/store
+      secretMapPath: /etc/dekopon/secret-map.yaml
+      policiesPath: /etc/dekopon/policies.cedar
+      strict: true
+      identities:
+        - uid: 65533
+          principal: dekopon-gatewayd
+          actor: {type: service, principal: dekopon-gatewayd}
+          attestor: {namespaces: ["drn:slack:user:t0123abcd:*"]}
+        - uid: 65532
+          principal: dekopon-probe
+          actor: {type: service, principal: dekopon-probe}
+      principals:
+        alice: {subjects: [drn:slack:user:t0123abcd:ualice]}
+        bob: {subjects: [drn:slack:user:t0123abcd:ubob]}
+      agents:
+        reader:
+          credentials:
+            gh:
+              default: [drn:secret:github/widgets]
+              pick: [drn:secret:github/manual]
+        manual-reader:
+          credentials:
+            gh:
+              pick: [drn:secret:github/manual]
+      capabilities:
+        gh:
+          constraints:
+            timeoutMs: 10000
+            http:
+              allowedHosts: [api.github.com]
+              allowedMethods: [GET]
+              maxRequests: 1
+              maxRequestBytes: 16384
+              maxResponseBytes: 2097152
+          capabilities:
+            gh.content.read: {}
+  policies:
+    inline: |
+      @id("prompt-reader")
+      permit(principal, action == Dekopon::Action::"agent.prompt",
+             resource)
+      when { context.via == "dekopon-gatewayd"
+          && [Dekopon::Agent::"reader", Dekopon::Agent::"manual-reader"].contains(resource)
+          && [Dekopon::Principal::"alice", Dekopon::Principal::"bob"].contains(principal) };
+
+      @id("read-contents")
+      permit(principal, action == Dekopon::Action::"gh.content.read",
+             resource == Dekopon::Provider::"gh")
+      when { context.via == "dekopon-gatewayd" && ["reader", "manual-reader"].contains(context.agent)
+          && [Dekopon::Principal::"alice", Dekopon::Principal::"bob"].contains(principal) };
+
+      @id("alice-picks-manual")
+      permit(principal == Dekopon::Principal::"alice",
+             action == Dekopon::Action::"secret.use",
+             resource == Dekopon::Secret::"drn:secret:github/manual")
+      when { context.via == "dekopon-gatewayd" && ["reader", "manual-reader"].contains(context.agent)
+          && context.provider == "gh" && context.capability == "gh.content.read"
+          && context.sink == "httpBearer" && context.selection == "proposed" };

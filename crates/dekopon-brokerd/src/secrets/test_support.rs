@@ -104,28 +104,18 @@ pub(super) fn minted_map(entry: &str) -> String {
 }
 
 impl super::GithubAppCredential {
-    pub(crate) async fn from_test_map(pem: &[u8], limits: &str) -> Self {
+    pub(crate) async fn from_test_map(pem: &[u8], mut entry: serde_json::Value) -> Self {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let key = directory.path().join("github-app.pem");
+        let key = directory.path().join("app.pem");
         write(&key, pem).await;
         let map = directory.path().join("map.yaml");
-        let document = format!(
-            "apiVersion: dekopon.dev/secret-map/v1alpha1
-mapRevision: test
-secrets:
-  - drn: drn:secret:github/app
-    destinations: [api.example.test]
-    source: {{ kind: githubApp, appId: 1, installationId: 2, privateKey: {}{limits} }}
-    bindings:
-      - id: app
-        capabilities: [http-probe.fetch]
-        sink: httpBearer
-        allowedHosts: [api.example.test]
-        allowedMethods: [GET]
-        allowedPaths: [{{ match: exact, path: /v1/thing }}]
-",
-            key.display()
-        );
+        entry["source"]["privateKey"] = serde_json::json!(key);
+        let document = serde_json::json!({
+            "apiVersion": super::SECRET_MAP_API_VERSION,
+            "mapRevision": "test",
+            "secrets": [entry],
+        })
+        .to_string();
         write(&map, document.as_bytes()).await;
         let resolver = load_with_bytes(&map, uid())
             .await

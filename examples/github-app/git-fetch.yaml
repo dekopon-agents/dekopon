@@ -1,0 +1,40 @@
+# Optional, with the git provider installed. For Helm set providerStorage.enabled to true.
+# Locally, use a private broker-owned storage directory outside the config directory.
+# Merge the first document into broker.yaml and append git-fetch.cedar to policies.cedar.
+# The command writes to the conversation workspace. GitHub only needs Contents read.
+storage:
+  rootPath: /var/lib/dekopon-provider-storage
+  maxRootBytes: 2147483648
+  maxNamespaceBytes: 67108864
+  maxFileBytes: 16777216
+  maxOpenHandles: 256
+agents:
+  reader:
+    credentials:
+      git: [drn:secret:github/widgets]
+capabilities:
+  git:
+    constraints:
+      timeoutMs: 30000
+      storage: {interface: workspace, access: read-write, scope: shared-conversation}
+      http:
+        allowedHosts: [github.com]
+        allowedMethods: [GET, POST]
+        maxRequests: 4
+        maxRequestBytes: 1048576
+        maxResponseBytes: 4194304
+    capabilities:
+      git.fetch: {}
+---
+# Add github.com to the widgets destinations and append this binding beside widgets-rest.
+- id: widgets-fetch
+  capabilities: [git.fetch]
+  sink: httpBasic
+  basicUsername: x-access-token
+  allowedHosts: [github.com]
+  allowedMethods: [GET, POST]
+  allowedPaths:
+    - {match: exact, path: /acme/widgets.git/info/refs}
+    - {match: exact, path: /acme/widgets.git/git-upload-pack}
+  allowQuery: true
+  maxInjections: 4
