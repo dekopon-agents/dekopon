@@ -1280,7 +1280,7 @@ fn contains_bytes(bytes: &[u8], value: &[u8]) -> bool {
     !value.is_empty() && bytes.windows(value.len()).any(|window| window == value)
 }
 
-fn secret_raw_path_is_ambiguous(uri: &str, sink: SecretSinkKind) -> bool {
+fn secret_raw_path_is_ambiguous(uri: &str, assertion: Option<&AssertionScope>) -> bool {
     let Some((_, authority_and_path)) = uri.split_once("://") else {
         return true;
     };
@@ -1292,10 +1292,11 @@ fn secret_raw_path_is_ambiguous(uri: &str, sink: SecretSinkKind) -> bool {
         .map_or("/", |index| &authority_and_path[index..]);
     let raw_path = raw_path.split_once('?').map_or(raw_path, |(path, _)| path);
     let raw_path = raw_path.split_once('#').map_or(raw_path, |(path, _)| path);
+    let aws = assertion.is_some_and(|scope| scope.aws.is_some());
     raw_path
         .split('%')
         .skip(1)
-        .any(|rest| sink != SecretSinkKind::AwsSigV4 || !rest.starts_with("20"))
+        .any(|rest| !aws || !rest.starts_with("20"))
         || raw_path.contains("//")
         || raw_path
             .split('/')
@@ -2152,10 +2153,7 @@ impl RequestRules<'_> {
         asked_url: &mut Option<String>,
     ) -> Result<PreparedRequest, HttpError> {
         let grant = self.grant;
-        if self
-            .secret
-            .is_some_and(|grant| secret_raw_path_is_ambiguous(&request.uri, grant.sink))
-        {
+        if self.secret.is_some() && secret_raw_path_is_ambiguous(&request.uri, self.assertion) {
             return Err(login::ambiguous_path());
         }
         #[allow(

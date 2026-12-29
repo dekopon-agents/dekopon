@@ -293,14 +293,10 @@ impl BufferedHttpClient {
                     .map(|identity| identity.grant.clone());
                 // Installed before any refusal, so the refused address is checked against this key.
                 self.credential = Some(*credential);
-                if self
-                    .secret_grant
-                    .as_ref()
-                    .is_some_and(|grant| secret_raw_path_is_ambiguous(raw_uri, grant.sink))
-                {
+                let assertion = self.assertion_scope();
+                if secret_raw_path_is_ambiguous(raw_uri, assertion) {
                     return Err(ambiguous_path());
                 }
-                let assertion = self.assertion_scope();
                 check_attested_body(
                     assertion,
                     &prepared.method,
