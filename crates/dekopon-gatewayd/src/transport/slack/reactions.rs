@@ -265,6 +265,7 @@ impl SlackTransport {
                 slack_room_text: turn.room.then_some(SlackRoomText::Authored(gesture)),
                 slack_private_follow: false,
                 text,
+                comment: None,
                 control_text: Some(String::new()),
                 request_name: None,
                 trigger_instructions: Some(SlackTrigger::ThumbsUp(turn.agent.clone())),

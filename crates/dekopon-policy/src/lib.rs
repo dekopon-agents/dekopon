@@ -398,6 +398,17 @@ impl PolicyWorld {
             }),
         );
         routing_attributes.insert("github".to_owned(), github::schema());
+        routing_attributes.insert(
+            "comment".to_owned(),
+            json!({
+                "type": "Record", "required": false,
+                "attributes": {
+                    "owner": { "type": "String" },
+                    "repo": { "type": "String" },
+                    "number": { "type": "Long" }
+                }
+            }),
+        );
         // Fields added here must be schema-required only if the broker always stamps them on the
         // request, or Cedar evaluation can fail.
         let context = |required: &[&str]| {
@@ -587,6 +598,7 @@ pub struct PolicyContext {
     pub conversation: Option<PolicyConversation>,
     pub github: Option<serde_json::Value>,
     pub event: Option<dekopon_core::github::WakeEvent>,
+    pub comment: Option<dekopon_core::github::PullRequestRef>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -927,7 +939,7 @@ impl PolicyEngine {
     }
 
     pub fn could_follow(&self, request: PolicyRequest) -> Result<bool, RequestError> {
-        let numbered_only = matches!(&request.target, PolicyTarget::Capability { capability, .. } if capability.as_str() == dekopon_core::github::SUBSCRIBE_CAPABILITY);
+        let numbered_only = matches!(&request.target, PolicyTarget::Capability { capability, .. } if matches!(capability.as_str(), dekopon_core::github::SUBSCRIBE_CAPABILITY | dekopon_core::github::FOLLOW_COMMENTS_CAPABILITY));
         let targets = std::iter::once(WatchTarget::Numbered)
             .chain((!numbered_only).then_some(WatchTarget::Run));
         for target in targets {
@@ -1148,6 +1160,17 @@ impl PolicyEngine {
                 fields.insert("thread".to_owned(), json!(thread));
             }
             attributes.insert("conversation".to_owned(), fields.into());
+        }
+        if let Some(comment) = context.comment {
+            let (owner, repo) = comment.repository.as_str().split_once('/').ok_or_else(|| {
+                RequestError::Context {
+                    message: "expected a GitHub owner and repository".to_owned(),
+                }
+            })?;
+            attributes.insert(
+                "comment".to_owned(),
+                json!({"owner":owner, "repo":repo, "number":comment.number}),
+            );
         }
         if let Some(event) = context.event {
             let (owner, repo) = event.repository().as_str().split_once('/').ok_or_else(|| {

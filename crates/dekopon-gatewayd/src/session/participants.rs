@@ -663,7 +663,7 @@ fn with_jobs(
         )
         .with_history(
             crate::jobs::History {
-                key: inputs.conversation.of_speaker(message.subject.name()),
+                key: inputs.conversation.of_speaker(message.state_owner()),
                 access: inputs.assets.access().clone(),
             },
             Arc::clone(&inputs.turn),

@@ -6,8 +6,10 @@ use dekopon_core::github::{
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap as _};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const REMEMBERED_RUNS: usize = 256;
+const REMEMBERED_EVENTS: usize = 256;
 const WAITING_NEWS: usize = 32;
+pub(crate) const SETTER_NOTE: &str = " Watch setter's note:]\n";
+pub(crate) const NEWS_NOTE: &str = " Your note from then:]\n";
 pub(crate) const NEWS: &str = "[gateway: there is news of ";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -29,15 +31,55 @@ pub(crate) struct FinishedRun {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum News {
+    Comment(Box<Comment>),
     RunFinished(FinishedRun),
     Closed { merged: bool },
     IssueClosed,
     Expired,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct CommentKey {
+    pub(crate) repository_id: GithubId,
+    pub(crate) comment_id: GithubId,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+enum Remembered {
+    Run(RunAttempt),
+    Comment(CommentKey),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Writer {
+    pub(crate) subject: dekopon_core::AttestedSubject,
+    pub(crate) principal: dekopon_core::PrincipalId,
+    pub(crate) target: PullRequestRef,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Comment {
+    pub(crate) key: CommentKey,
+    pub(crate) writer: Writer,
+    pub(crate) body: String,
+}
+
 impl News {
+    fn remembered(&self) -> Option<Remembered> {
+        match self {
+            Self::Comment(comment) => Some(Remembered::Comment(comment.key)),
+            Self::RunFinished(run) => Some(Remembered::Run(run.run)),
+            Self::Closed { .. } | Self::IssueClosed | Self::Expired => None,
+        }
+    }
+
     fn line(&self) -> String {
         match self {
+            Self::Comment(_) => "A registered writer commented.".to_owned(),
             Self::RunFinished(FinishedRun {
                 run: RunAttempt { id, attempt },
                 workflow,
@@ -174,6 +216,7 @@ enum WatchStatus {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Batch {
+    admitted_writer: Option<Box<Writer>>,
     events: Vec<Waiting>,
     earlier: usize,
     status: WatchStatus,
@@ -182,6 +225,16 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    pub(crate) fn writer(&self) -> Option<&Writer> {
+        match self.events.first().map(|event| &event.news) {
+            Some(News::Comment(comment)) => Some(&comment.writer),
+            Some(
+                News::RunFinished(_) | News::Closed { .. } | News::IssueClosed | News::Expired,
+            ) => None,
+            None => self.admitted_writer.as_deref(),
+        }
+    }
+
     pub(crate) fn admitted_links(&self) -> Vec<GithubLink> {
         distinct(self.events.iter().flat_map(|event| &event.links))
     }
@@ -256,6 +309,18 @@ impl Batch {
     }
 
     pub(crate) fn text(&self, id: WakeId, note: &str) -> String {
+        if let Some(Waiting {
+            news: News::Comment(comment),
+            ..
+        }) = self.events.first()
+        {
+            return format!(
+                "{NEWS}GitHub subscription {id}.{SETTER_NOTE}{note}\n[gateway: GitHub comment from @{} on {}. Answer in this chat. Writer's request:]\n{}",
+                comment.writer.subject.name().id(),
+                comment.writer.target,
+                comment.body
+            );
+        }
         let after = match self.status {
             WatchStatus::Following => {
                 "The watch continues. Use wake subscriptions to see the remaining links."
@@ -266,7 +331,7 @@ impl Batch {
             WatchStatus::Ended => "This watch has ended. Nothing more about it will wake you here.",
         };
         format!(
-            "{NEWS}GitHub subscription {id}. Your note from then:]\n{note}\n[gateway: what GitHub reported:]{}\n[gateway: {after}]",
+            "{NEWS}GitHub subscription {id}.{NEWS_NOTE}{note}\n[gateway: what GitHub reported:]{}\n[gateway: {after}]",
             self.lines()
         )
     }
@@ -360,6 +425,10 @@ impl Serialize for Targets {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Subscription {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) comments: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admitted_writer: Option<Box<Writer>>,
     #[serde(flatten)]
     targets: Targets,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -375,7 +444,7 @@ pub(crate) struct Subscription {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_heard_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    heard: Vec<RunAttempt>,
+    heard: Vec<Remembered>,
     #[serde(default, skip_serializing_if = "zero")]
     omitted: usize,
     #[serde(default, skip_serializing_if = "zero")]
@@ -398,6 +467,8 @@ impl Subscription {
         script: Option<String>,
     ) -> Self {
         Self {
+            comments: false,
+            admitted_writer: None,
             targets: Targets {
                 links,
                 news: Vec::new(),
@@ -567,7 +638,7 @@ impl Subscription {
             match last.news {
                 News::Closed { .. } | News::IssueClosed => Some(Ending::Closed),
                 News::Expired => Some(Ending::Expired),
-                News::RunFinished(_) => None,
+                News::RunFinished(_) | News::Comment(_) => None,
             }
         })
     }
@@ -577,8 +648,15 @@ impl Subscription {
             News::RunFinished(run) => {
                 self.conclusions.is_empty() || self.conclusions.contains(&run.conclusion)
             }
-            News::Closed { .. } | News::IssueClosed | News::Expired => false,
+            News::Comment(_) | News::Closed { .. } | News::IssueClosed | News::Expired => false,
         }
+    }
+
+    pub(crate) fn watches_comments(&self, target: &PullRequestRef) -> bool {
+        self.comments
+            && self.links().iter().any(
+                |link| matches!(link, GithubLink::Pull(pr) | GithubLink::Issue(pr) if pr == target),
+            )
     }
 
     fn matches(&self, link: &GithubLink, report: &PullRequestReport) -> bool {
@@ -611,12 +689,14 @@ impl Subscription {
                         News::RunFinished(_) => accepted_run,
                         News::Closed { .. } => true,
                         News::IssueClosed | News::Expired => false,
+                        News::Comment(_) => self.comments,
                     }
             }
             GithubLink::Issue(target) => {
                 target.repository == report.repository
                     && report.numbers.contains(&target.number)
-                    && matches!(report.news, News::Closed { .. } | News::IssueClosed)
+                    && (matches!(report.news, News::Closed { .. } | News::IssueClosed)
+                        || self.comments && matches!(report.news, News::Comment(_)))
             }
             GithubLink::Run {
                 repository,
@@ -629,7 +709,7 @@ impl Subscription {
                         && attempt
                             .is_none_or(|n| u64::try_from(run.run.attempt) == Ok(u64::from(n)))
                 }
-                News::Closed { .. } | News::IssueClosed | News::Expired => false,
+                News::Comment(_) | News::Closed { .. } | News::IssueClosed | News::Expired => false,
             },
             GithubLink::Discussion(_) => false,
         }
@@ -637,7 +717,10 @@ impl Subscription {
 
     pub(crate) fn hears(&self, report: &PullRequestReport) -> bool {
         self.end().is_none()
-            && !matches!(&report.news, News::RunFinished(finished) if self.heard.contains(&finished.run))
+            && !report
+                .news
+                .remembered()
+                .is_some_and(|key| self.heard.contains(&key))
             && self.links().iter().any(|link| self.matches(link, report))
     }
 
@@ -648,9 +731,9 @@ impl Subscription {
             .filter(|link| self.matches(link, report))
             .cloned()
             .collect::<Vec<_>>();
-        if let News::RunFinished(finished) = &report.news {
-            self.heard.push(finished.run);
-            let forgotten = self.heard.len().saturating_sub(REMEMBERED_RUNS);
+        if let Some(key) = report.news.remembered() {
+            self.heard.push(key);
+            let forgotten = self.heard.len().saturating_sub(REMEMBERED_EVENTS);
             self.heard.drain(..forgotten);
         }
         self.last_heard_ms = Some(now_ms);
@@ -659,11 +742,15 @@ impl Subscription {
             .iter()
             .filter(|link| {
                 !links.contains(link)
+                    || matches!(report.news, News::Comment(_))
                     || match link {
                         GithubLink::Workflow { .. } | GithubLink::Branch { .. } => true,
                         GithubLink::Pull(_) => match report.news {
                             News::RunFinished(_) => true,
-                            News::Closed { .. } | News::IssueClosed | News::Expired => false,
+                            News::Comment(_)
+                            | News::Closed { .. }
+                            | News::IssueClosed
+                            | News::Expired => false,
                         },
                         GithubLink::Run { .. }
                         | GithubLink::Issue(_)
@@ -688,7 +775,7 @@ impl Subscription {
                 check.retain_links(|link, _| !links.contains(link));
                 self.targets.news.push(event);
             }
-            (None, _) => self.targets.news.push(event),
+            (Some(_), News::Comment(_)) | (None, _) => self.targets.news.push(event),
         }
         self.bound();
         links
@@ -780,6 +867,7 @@ impl Subscription {
             let keep = remaining == 0
                 || Some(index) == ready
                 || match event.news {
+                    News::Comment(_) => index < told,
                     News::RunFinished(_) => false,
                     News::Closed { .. } | News::IssueClosed | News::Expired => true,
                 };
@@ -831,9 +919,21 @@ impl Subscription {
             .saturating_add(std::mem::take(&mut self.later_omitted));
     }
 
-    pub(crate) fn told_all(&mut self) {
+    fn leading(&self) -> &[Waiting] {
+        let news = &self.targets.news;
+        match news
+            .iter()
+            .position(|event| matches!(event.news, News::Comment(_)))
+        {
+            Some(0) => &news[..1],
+            Some(index) => &news[..index],
+            None => news,
+        }
+    }
+
+    pub(crate) fn told_leading(&mut self) {
         self.collect_omissions();
-        self.told = self.omitted.saturating_add(self.targets.news.len());
+        self.told = self.omitted.saturating_add(self.leading().len());
     }
 
     fn retained_told(&self) -> usize {
@@ -852,12 +952,28 @@ impl Subscription {
             .filter(|link| self.includes(link))
             .cloned()
             .collect();
+        let writer = self
+            .targets
+            .news
+            .first()
+            .and_then(|event| match &event.news {
+                News::Comment(comment) if self.retained_told() > 0 => {
+                    Some(Box::new(comment.writer.clone()))
+                }
+                News::Comment(_)
+                | News::RunFinished(_)
+                | News::Closed { .. }
+                | News::IssueClosed
+                | News::Expired => None,
+            });
         self.settle_told();
+        self.admitted_writer = writer;
         self.targets.admitted = admitted;
     }
 
     pub(crate) fn clear_admitted(&mut self) {
         self.targets.admitted.clear();
+        self.admitted_writer = None;
     }
 
     pub(crate) fn settle_told(&mut self) {
@@ -888,6 +1004,7 @@ impl Subscription {
             Vec::new()
         };
         Box::new(Batch {
+            admitted_writer: self.admitted_writer.clone(),
             events,
             earlier,
             status: match self.end() {
@@ -907,9 +1024,9 @@ impl Subscription {
         )
     }
 
-    pub(crate) fn all(&self) -> Box<Batch> {
+    pub(crate) fn leading_batch(&self) -> Box<Batch> {
         self.batch(
-            &self.targets.news,
+            self.leading(),
             self.omitted.saturating_add(self.later_omitted),
         )
     }

@@ -144,6 +144,12 @@ host_action!(
     LocalWrite
 );
 host_action!(
+    FollowComments,
+    "follow-comments",
+    "Let registered GitHub commenters start turns in this conversation",
+    LocalWrite
+);
+host_action!(
     ListSubscriptions,
     "list-subscriptions",
     "List GitHub watches in the caller's scope",
@@ -186,6 +192,7 @@ impl Provider for GatewayActions {
         CancelWake,
         Subscribe,
         Follow,
+        FollowComments,
         ListSubscriptions,
         CancelSubscription,
         CheckWatch,

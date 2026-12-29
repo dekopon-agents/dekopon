@@ -864,7 +864,10 @@ impl Gateway {
                     && cut.wakes.contains(&id)
                     && let Some(store) = self.runner.offers().cloned()
                 {
-                    let jobs = matching(fired.anchor()).map(|notice| notice.ticket);
+                    let jobs = fired
+                        .job_anchor()
+                        .and_then(&mut matching)
+                        .map(|notice| notice.ticket);
                     record_wake(move || store.pair_cut_wake(id, jobs)).await;
                 }
                 self.start_wake(&mut sessions, delivery);
@@ -1772,6 +1775,12 @@ impl Gateway {
     ) {
         let generation = self.active.load();
         let report = ticket.report.take();
+        let comment = ticket.comment.take().filter(|comment| {
+            self.runner
+                .wakes
+                .as_ref()
+                .is_some_and(|store| store.watches_comments(&comment.target, SystemTime::now()))
+        });
         let refused = ticket.refused().or_else(|| match &message.message_id {
             MessageId::Github(batch)
                 if message.addressed != Some(false)
@@ -1798,13 +1807,17 @@ impl Gateway {
             | MessageId::Job { .. }
             | MessageId::Resumed(_) => Some("not-listed"),
         });
-        if let (Some(store), Some(report)) = (&self.runner.wakes, report)
-            && store.follows(&report, SystemTime::now())
+        if let Some(store) = &self.runner.wakes
+            && (comment.is_some()
+                || report
+                    .as_ref()
+                    .is_some_and(|report| store.follows(report, SystemTime::now())))
         {
             let store = Arc::clone(store);
             let span = message.receive_span.clone();
+            let runner = Arc::clone(&self.runner);
             // The turn has its own task, since the serve loop looks for the saved wake when the save's task ends.
-            let turn = refused.is_none().then(|| {
+            let turn = (comment.is_none() && refused.is_none()).then(|| {
                 let (go, ready) = tokio::sync::oneshot::channel();
                 let runner = Arc::clone(&self.runner);
                 let active = Arc::clone(&self.active);
@@ -1823,6 +1836,34 @@ impl Gateway {
             });
             sessions.spawn(
                 async move {
+                    use dekopon_broker_protocol::WriterResolution;
+                    let report = if let Some(report) = report {
+                        report
+                    } else if let Some(comment) = comment {
+                        let resolution = async {
+                            runner.broker.leg_client()?.resolve_writer(
+                                comment.subject.clone(),
+                                dekopon_agent::current_trace_parent(),
+                            ).await
+                        }.await;
+                        let principal = match resolution {
+                            Ok(WriterResolution::Mapped { principal }) => principal,
+                            Ok(WriterResolution::Unmapped | WriterResolution::Refused) => {
+                                session::record_admission(&message, "ignored", 0, Some("unregistered-writer"));
+                                ticket.answer(transport::github::Acked::Ignored);
+                                return;
+                            }
+                            Err(error) => {
+                                dekopon_core::error_event!(event: "gateway_writer_lookup_failed", class: "broker", error: &error);
+                                ticket.answer(transport::github::Acked::Busy);
+                                return;
+                            }
+                        };
+                        Box::new(comment.report(principal))
+                    } else {
+                        ticket.answer(transport::github::Acked::Ignored);
+                        return;
+                    };
                     let store_span = tracing::Span::current();
                     // GitHub sends an event once, so it is saved before anything that can be busy.
                     let heard = offload(move || {

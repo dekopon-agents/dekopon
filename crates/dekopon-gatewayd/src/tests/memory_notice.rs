@@ -75,7 +75,7 @@ impl Fixture {
             &route.agent,
             &route.transport,
             &inbound.conversation,
-            Some(inbound.subject.name()),
+            Some(inbound.state_owner()),
         )
         .journal_stem();
         Self {
@@ -224,7 +224,7 @@ async fn a_revived_thread_records_the_granted_reader_on_both_turns() {
             &fixture.route.agent,
             &fixture.route.transport,
             &fixture.inbound.conversation,
-            Some(fixture.inbound.subject.name()),
+            Some(fixture.inbound.state_owner()),
         )
         .journal_stem();
         let records = journal_records(&fixture.journal_dir.path().join(format!("{stem}.jsonl")));

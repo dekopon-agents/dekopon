@@ -962,6 +962,7 @@ impl SlackTransport {
             subject,
             conversation,
             message_id: MessageId::Native(ts.to_owned()),
+            comment: None,
             control_text: Some(projection.control),
             request_name: None,
             slack_private_follow: false,
@@ -1061,6 +1062,7 @@ impl SlackTransport {
             conversation: late.conversation,
             message_id: MessageId::Native(ts.to_owned()),
             text: bound_inbound(text.trim_start_matches('\n')),
+            comment: None,
             control_text: Some(bound_inbound(control.trim_start_matches('\n'))),
             request_name: None,
             slack_private_follow: false,
@@ -9551,7 +9553,7 @@ mod driver_tests {
                     &"reviewer".parse().expect("agent id"),
                     &ingress.transport,
                     &ingress.conversation,
-                    Some(ingress.subject.name()),
+                    Some(ingress.state_owner()),
                 );
                 let registered =
                     store.assets_for(&key, ingress.assets.clone(), std::time::Instant::now());

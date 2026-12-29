@@ -366,6 +366,7 @@ pub(crate) async fn run(
     let mut refusals = Vec::new();
     for file in files {
         let claim = Attestation {
+            comment: None,
             subjects: AttestedSubject::configured(file.subject.clone()),
             agent: file.agent.clone(),
             scope: Some(ChatScopeClaim {

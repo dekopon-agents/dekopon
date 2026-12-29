@@ -921,6 +921,7 @@ pub(crate) mod tests {
                     | BrokerRequest::ObserveGeneration
                     | BrokerRequest::CarryWorkspace { .. }
                     | BrokerRequest::ManageSpools { .. }
+                    | BrokerRequest::ResolveWriter { .. }
                     | BrokerRequest::WouldPass { .. }
                     | BrokerRequest::SpoolOutput { .. } => None,
                 })
@@ -2128,6 +2129,7 @@ pub(crate) mod tests {
         let fixture = Fixture::new(false, Vec::new(), 2).await;
         let jobs = Arc::new(crate::jobs::Jobs::new(1, Arc::clone(&fixture.owner)));
         let anchor = crate::wake::Anchor::restored(crate::store::AnchorRow {
+            comment: None,
             transport: "dev".parse().unwrap(),
             kind: ChatTransportKind::Slack,
             subject: SUBJECT.parse().unwrap(),

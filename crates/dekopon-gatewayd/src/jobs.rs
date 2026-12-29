@@ -31,7 +31,7 @@ use crate::{
     calls::{Caller, TurnCalls},
     children::{HelperId, HelperTurn, Refused, Subagent},
     config::ResolvedBroker,
-    conversation::ConversationKey,
+    conversation::{ConversationKey, StateOwner},
     gateway::{
         quiet::Activity,
         stop::{StoppedChildren, prefix},
@@ -53,7 +53,7 @@ const WAIT_SLICE: Duration = Duration::from_millis(250);
 pub(crate) struct JobOwner {
     transport: String,
     conversation: String,
-    pub(crate) subject: String,
+    pub(crate) subject: StateOwner,
     keeper: Keeper,
 }
 
@@ -91,20 +91,23 @@ impl JobOwner {
         Some(Self {
             transport: scope.transport.to_string(),
             conversation: scope.conversation.key(),
-            subject: claim.subjects.name().canonical(),
+            subject: StateOwner::new(
+                crate::wake::state_subject(&claim.subjects),
+                claim.comment.as_ref().map(|origin| &origin.principal),
+            ),
             keeper: Keeper::Conversation,
         })
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.transport.len() + self.conversation.len() + self.subject.len()
+        self.transport.len() + self.conversation.len() + self.subject.bytes()
     }
 
     pub(crate) fn of(message: &InboundMessage) -> Self {
         Self {
             transport: message.transport.clone(),
             conversation: message.conversation.key(),
-            subject: message.subject.name().canonical(),
+            subject: message.state_owner(),
             keeper: Keeper::Conversation,
         }
     }
@@ -277,7 +280,7 @@ struct Row {
 impl Row {
     fn is_stopped_by(&self, request: &CancelRequest) -> bool {
         self.owner.transport == request.transport
-            && self.owner.subject == request.subject
+            && self.owner.subject.drn() == request.subject
             && request.place.is(self.anchor.conversation())
     }
 
@@ -1112,7 +1115,7 @@ impl Jobs {
             };
             match caught {
                 Caught::Running => {
-                    tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
+                    tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject.drn(), invitation, job.id = %row.id, "gateway.follow");
                 }
                 Caught::Unreported => {}
             }
@@ -1841,7 +1844,7 @@ impl Notice {
             job.notice.delivery = delivery,
             agent = %self.agent,
             conversation.id = %self.owner.conversation,
-            subject = %self.owner.subject,
+            subject = %self.owner.subject.drn(),
         }, "job.notice");
     }
 }
@@ -2118,7 +2121,7 @@ impl JobContext {
         let owner = JobOwner {
             transport: anchor.transport().to_string(),
             conversation: anchor.conversation().key(),
-            subject: anchor.subject().canonical(),
+            subject: anchor.state_owner(),
             keeper: Keeper::Run(run.id),
         };
         Self {
@@ -2633,6 +2636,7 @@ pub(crate) mod tests {
 
     pub(crate) fn asked(subject: &str) -> (Anchor, InboundMessage) {
         let anchor = Anchor::restored(crate::store::AnchorRow {
+            comment: None,
             transport: "dev".parse().unwrap(),
             kind: ChatTransportKind::Slack,
             subject: subject.parse().unwrap(),
@@ -2942,7 +2946,7 @@ pub(crate) mod tests {
         }
         for other in [
             JobOwner {
-                subject: "another".into(),
+                subject: StateOwner::Subject("another".into()),
                 ..job.owner.clone()
             },
             JobOwner {

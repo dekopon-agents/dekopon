@@ -870,6 +870,7 @@ fn broker_back(
                 | BrokerRequest::Invoke { .. }
                 | BrokerRequest::CarryWorkspace { .. }
                 | BrokerRequest::UpcallResult { .. }
+                | BrokerRequest::ResolveWriter { .. }
                 | BrokerRequest::WouldPass { .. }
                 | BrokerRequest::ObserveGeneration
                 | BrokerRequest::ManageSpools { .. } => {

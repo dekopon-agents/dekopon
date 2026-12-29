@@ -2456,6 +2456,7 @@ async fn pickup_after_settled_calls<const N: usize>(failures: [Vec<u8>; N]) -> S
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::ObserveGeneration
+            | BrokerRequest::ResolveWriter { .. }
             | BrokerRequest::ManageSpools { .. } => panic!("unexpected broker request"),
         }
     }

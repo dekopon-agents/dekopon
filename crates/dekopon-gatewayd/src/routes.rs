@@ -481,7 +481,10 @@ impl RoutingTable {
         self.find(
             &message.transport,
             &message.conversation,
-            message.subject.name(),
+            message.comment.as_ref().map_or_else(
+                || message.subject.name(),
+                |origin| origin.destination.name(),
+            ),
         )
         .filter(|(_, route)| {
             message
@@ -499,7 +502,10 @@ impl RoutingTable {
         self.find(
             anchor.transport().as_str(),
             anchor.conversation(),
-            anchor.subject(),
+            anchor
+                .comment
+                .as_ref()
+                .map_or_else(|| anchor.subject(), |origin| origin.destination.name()),
         )
         .map(|(_, route)| route)
     }

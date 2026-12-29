@@ -294,6 +294,7 @@ impl World {
                 | BrokerRequest::CarryWorkspace { .. }
                 | BrokerRequest::SpoolOutput { .. }
                 | BrokerRequest::UpcallResult { .. }
+                | BrokerRequest::ResolveWriter { .. }
                 | BrokerRequest::WouldPass { .. }
                 | BrokerRequest::ManageSpools { .. } => ResponseEnvelope::error(
                     dekopon_broker_protocol::ERROR_STORAGE_ABSENT,

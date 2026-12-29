@@ -353,6 +353,7 @@ fn sixteen_link_watch(note: &str) -> String {
             "https://github.com/acme/widget/pull/{id}: runs on the current commit ending in failure, timed_out, startup_failure, and closing, which ends this link. Passing runs stay quiet. To hear passes too, add success to --where conclusion. Check now: gh pr checks {id} -R acme/widget\n"
         ));
     }
+    watch.push_str("Comments stay quiet.\n");
     watch.push_str(note);
     watch.push_str("\n\nYes also lets me set future repeating reminders and GitHub watches for you across chats. Just this once allows only this one. The other choices skip this and stop suggestions for 30 days or forever.");
     watch

@@ -140,6 +140,7 @@ impl ChatTransport for FauxlackTransport {
                 record_conversation(&received, &conversation);
                 let asked = event.id.clone();
                 return Ok(TransportEvent::Message(Box::new(InboundMessage {
+                    comment: None,
                     control_text: None,
                     request_name: None,
                     slack_private_follow: false,

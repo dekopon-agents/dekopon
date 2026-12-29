@@ -320,7 +320,7 @@ fn cause(route: &BoundRoute, message: &InboundMessage) -> Cause {
 
 pub(super) fn runs_as(route: &BoundRoute, message: &InboundMessage) -> RunsAs {
     RunsAs {
-        person: message.subject.name().clone(),
+        person: message.state_subject().clone(),
         agent: route.agent.clone(),
         cause: cause(route, message),
     }
@@ -353,6 +353,9 @@ impl Plan {
                 ..
             } => {
                 who.agent = agent.clone();
+                if message.comment.is_some() {
+                    return Self::of(Separate { who, text }, &mut message.text);
+                }
                 match (origin, owed) {
                     (JobOrigin::Live { .. }, Owed::Turn) => {
                         Self::of(JobFinished { who, text }, &mut message.text)

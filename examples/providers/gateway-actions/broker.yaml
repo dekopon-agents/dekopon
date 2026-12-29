@@ -16,5 +16,6 @@ capabilities:
       gateway-actions.cancel-wake: {} # cancel a pending wake in scope
       gateway-actions.subscribe: {} # wake when a pull request's workflow run finishes
       gateway-actions.follow: {}
+      gateway-actions.follow-comments: {}
       gateway-actions.list-subscriptions: {}
       gateway-actions.cancel-subscription: {}

@@ -388,15 +388,39 @@ where
     deserializer.deserialize_string(Visitor::<MAXIMUM>)
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub enum WriterResolution {
+    Mapped { principal: PrincipalId },
+    Unmapped,
+    Refused,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct CommentOrigin {
+    pub destination: AttestedSubject,
+    pub target: dekopon_core::github::PullRequestRef,
+    pub principal: PrincipalId,
+}
+
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Attestation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<Box<CommentOrigin>>,
     pub subjects: AttestedSubject,
     pub agent: AgentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<ChatScopeClaim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation: Option<InvocationId>,
+}
+
+impl fmt::Debug for CommentOrigin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CommentOrigin([REDACTED])")
+    }
 }
 
 impl fmt::Debug for Attestation {
@@ -409,6 +433,7 @@ impl Attestation {
     #[must_use]
     pub const fn for_subject(subjects: AttestedSubject, agent: AgentId) -> Self {
         Self {
+            comment: None,
             subjects,
             agent,
             scope: None,
@@ -423,6 +448,7 @@ impl Attestation {
         scope: ChatScopeClaim,
     ) -> Self {
         Self {
+            comment: None,
             subjects,
             agent,
             scope: Some(scope),
@@ -582,6 +608,11 @@ impl RequestEnvelope {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "operation", deny_unknown_fields, rename_all = "camelCase")]
 pub enum BrokerRequest {
+    ResolveWriter {
+        writer: AttestedSubject,
+        #[serde(rename = "traceParent")]
+        trace_parent: Option<TraceParent>,
+    },
     Capabilities {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attestation: Option<Attestation>,
@@ -734,6 +765,7 @@ impl BrokerRequest {
             | Self::ManageSpools { .. }
             | Self::SpoolOutput { .. }
             | Self::UpcallResult { .. }
+            | Self::ResolveWriter { .. }
             | Self::WouldPass { .. }
             | Self::ObserveGeneration => Ok(()),
         }
@@ -1165,6 +1197,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1180,6 +1213,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1195,6 +1229,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1212,6 +1247,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1227,6 +1263,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1359,6 +1396,9 @@ impl ResponseEnvelope {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", deny_unknown_fields, rename_all = "camelCase")]
 pub enum BrokerResponse {
+    Writer {
+        resolution: WriterResolution,
+    },
     Spools {
         entries: Vec<dekopon_core::spool::SpoolInfo>,
     },
@@ -1918,6 +1958,7 @@ impl BrokerClient {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }?;
@@ -1987,6 +2028,7 @@ impl BrokerClient {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -2050,6 +2092,7 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -2084,6 +2127,7 @@ impl BrokerClient {
                 | BrokerResponse::Invocation { .. }
                 | BrokerResponse::Error { .. }
                 | BrokerResponse::Spools { .. }
+                | BrokerResponse::Writer { .. }
                 | BrokerResponse::WouldPass { .. }
                 | BrokerResponse::Generation(_)) => return Ok((response, descriptors)),
             };
@@ -2137,6 +2181,7 @@ impl BrokerClient {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -2183,6 +2228,7 @@ impl BrokerClient {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -2201,11 +2247,39 @@ impl BrokerClient {
         {
             BrokerResponse::Spools { entries } => Ok(entries),
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            BrokerResponse::Writer { .. }
+            | BrokerResponse::WouldPass { .. }
+            | BrokerResponse::Ran { .. }
+            | BrokerResponse::Capabilities { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn resolve_writer(
+        &self,
+        writer: AttestedSubject,
+        trace_parent: Option<TraceParent>,
+    ) -> Result<WriterResolution, ClientError> {
+        match self
+            .exchange(RequestEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                request: BrokerRequest::ResolveWriter {
+                    writer,
+                    trace_parent,
+                },
+            })
+            .await?
+        {
+            BrokerResponse::Writer { resolution } => Ok(resolution),
+            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
             BrokerResponse::WouldPass { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2232,7 +2306,8 @@ impl BrokerClient {
         {
             BrokerResponse::WouldPass { passes } if passes.len() == asked => Ok(passes),
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::WouldPass { .. }
+            BrokerResponse::Writer { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
@@ -2257,6 +2332,7 @@ impl BrokerClient {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
             | BrokerResponse::WouldPass { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2447,6 +2523,7 @@ fn validate_response_descriptors(
             outcome: RunOutcome::Rendered { .. } | RunOutcome::Refused { .. } | RunOutcome::NotFound,
         }
         | BrokerResponse::Spools { .. }
+        | BrokerResponse::Writer { .. }
         | BrokerResponse::WouldPass { .. }
         | BrokerResponse::Error { .. }
         | BrokerResponse::Generation { .. } => 0,

@@ -68,6 +68,77 @@ fn pull_requests(root: &Value, repository: GithubId) -> Option<BoundedVec<Github
     }
     BoundedVec::new(numbers).ok()
 }
+
+pub(crate) struct VerifiedComment {
+    pub(crate) subject: dekopon_core::AttestedSubject,
+    pub(crate) target: PullRequestRef,
+    key: crate::pr_subscription::CommentKey,
+    body: String,
+}
+
+impl VerifiedComment {
+    pub(crate) fn report(self, principal: dekopon_core::PrincipalId) -> PullRequestReport {
+        use crate::pr_subscription::{Comment, Writer};
+        PullRequestReport {
+            local: None,
+            repository: self.target.repository.clone(),
+            numbers: vec![self.target.number],
+            news: News::Comment(Box::new(Comment {
+                key: self.key,
+                body: self.body,
+                writer: Writer {
+                    subject: self.subject,
+                    principal,
+                    target: self.target,
+                },
+            })),
+        }
+    }
+}
+
+pub(super) fn verified_comment(
+    root: &Value,
+    event: &github::GithubEvent,
+) -> Option<Box<VerifiedComment>> {
+    let (E::IssueComment, "created", Target::IssueComment { comment, .. }) =
+        (event.event, event.action.as_ref()?.as_str(), &event.target)
+    else {
+        return None;
+    };
+    let user = root.pointer("/comment/user")?;
+    let login = user.get("login")?.as_str()?;
+    if user.get("type")? != "User" || login.eq_ignore_ascii_case("ghost") {
+        return None;
+    }
+    let subject = match dekopon_core::AttestedSubject::github_user(login, id(user, "/id")?.into()) {
+        Ok(subject) => subject,
+        Err(dekopon_core::SubjectError::InvalidField { field, .. }) => {
+            tracing::info!(
+                event = "gateway_github_invalid_author",
+                ?field,
+                "gateway.github.invalid_author"
+            );
+            return None;
+        }
+        Err(error) => {
+            dekopon_core::warn_event!(event: "gateway_github_invalid_author", class: "invalid-subject", error: &error);
+            return None;
+        }
+    };
+    Some(Box::new(VerifiedComment {
+        subject,
+        target: PullRequestRef {
+            repository: event.repository.full_name.clone(),
+            number: event.number?,
+        },
+        key: crate::pr_subscription::CommentKey {
+            repository_id: event.repository.id,
+            comment_id: comment.id,
+        },
+        body: crate::transport::bound_inbound(root.pointer("/comment/body")?.as_str()?),
+    }))
+}
+
 pub(super) fn report(root: &Value, event: &github::GithubEvent) -> Option<PullRequestReport> {
     let mut local = None;
     let (numbers, news) = match (event.event, event.action.as_ref()?.as_str(), &event.target) {

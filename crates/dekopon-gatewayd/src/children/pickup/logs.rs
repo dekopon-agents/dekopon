@@ -272,8 +272,8 @@ impl Histories {
             .get(&id)
             .filter(|r| r.fresh(now) && viewer.sees(r))
             .ok_or(LogError::Missing(id))?;
-        let visible = |subject: &str, grant: &GrantDigest| {
-            subject == viewer.owner.subject
+        let visible = |subject: &StateOwner, grant: &GrantDigest| {
+            subject == &viewer.owner.subject
                 && required.as_ref().is_none_or(|wanted| wanted == grant)
         };
         let current = visible(&record.identity.owner.subject, &record.identity.grant);

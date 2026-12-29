@@ -239,6 +239,7 @@ const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
 
 const BRANCH_PATH: &AsciiSet = &SEGMENT.remove(b'/');
 
+pub const FOLLOW_COMMENTS_CAPABILITY: &str = "gateway-actions.follow-comments";
 pub const FOLLOW_CAPABILITY: &str = "gateway-actions.follow";
 pub const SUBSCRIBE_CAPABILITY: &str = "gateway-actions.subscribe";
 pub const DELIVER_WAKE_CAPABILITY: &str = "gateway-actions.deliver-wake";
@@ -330,6 +331,16 @@ impl<'de> Deserialize<'de> for GithubLink {
 }
 
 impl GithubLink {
+    pub const fn accepts_comments(&self) -> bool {
+        match self {
+            Self::Issue(_) | Self::Pull(_) => true,
+            Self::Run { .. }
+            | Self::Branch { .. }
+            | Self::Workflow { .. }
+            | Self::Discussion(_) => false,
+        }
+    }
+
     pub fn event(&self) -> WakeEvent {
         match self {
             Self::Pull(target) | Self::Issue(target) | Self::Discussion(target) => {

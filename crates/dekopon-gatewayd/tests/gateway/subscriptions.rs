@@ -24,6 +24,7 @@ pub(super) struct Settings {
     pub(super) follow: &'static str,
     pub(super) subscribe: &'static str,
     pub(super) deliver: &'static str,
+    pub(super) writer: &'static str,
     pub(super) policy: &'static str,
 }
 
@@ -45,6 +46,7 @@ impl Settings {
             follow: "true",
             subscribe: "true",
             deliver: "true",
+            writer: "bob",
             policy: "",
         }
     }
@@ -136,6 +138,595 @@ pub(super) fn stored(directory: &Path) -> Vec<Value> {
 
 pub(super) fn meta(id: &str, name: &str, arguments: Value) -> Value {
     json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}}]})
+}
+
+fn comment_body() -> Value {
+    let mut body = closed_issue("widget", 780);
+    body["action"] = json!("created");
+    body["sender"] = json!({"login":"alice","id":123,"type":"User"});
+    body["issue"]["user"] = json!({"login":"alice","id":321});
+    body["comment"] = json!({"id":501,"author_association":"OWNER",
+        "user":{"login":"renamed","type":"User","id":42424242},
+        "performed_via_github_app":{"id":987},
+        "body":format!("retained-words {} omitted-tail", "花".repeat(6000))});
+    body["unrelated"] = json!("unused-marker");
+    body
+}
+
+async fn refuse_invalid_comments(address: SocketAddr) {
+    for (name, user) in [
+        ("missing", Value::Null),
+        ("bot", json!({"login":"renamed","type":"Bot","id":42424242})),
+        (
+            "ghost",
+            json!({"login":"ghost","type":"User","id":42424242}),
+        ),
+        (
+            "split",
+            json!({"login":"alice","type":"User","id":42424242}),
+        ),
+        ("reused", json!({"login":"oldname","type":"User","id":999})),
+        ("unknown", json!({"login":"unknown","type":"User","id":999})),
+    ] {
+        let mut body = comment_body();
+        body["comment"]["user"] = user;
+        body["comment"]["body"] = json!("forbidden-author");
+        deliver(address, "issue_comment", body, name).await;
+    }
+    for action in ["edited", "deleted"] {
+        let mut body = comment_body();
+        body["action"] = json!(action);
+        body["comment"]["body"] = json!("forbidden-edit");
+        deliver(address, "issue_comment", body, action).await;
+    }
+    let mut refused = comment_body();
+    refused["comment"]["body"] = json!("bad-signature-marker");
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/webhooks/github"))
+        .header("x-github-event", "issue_comment")
+        .header("x-github-delivery", "bad-signature")
+        .header("x-hub-signature-256", format!("sha256={}", "0".repeat(64)))
+        .body(refused.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let mut inline = merged();
+    inline["action"] = json!("created");
+    inline["comment"] = comment_body()["comment"].clone();
+    inline["comment"]["body"] = json!("forbidden-edit");
+    deliver(address, "issue_comment", inline, "inline").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_watched_comment_uses_the_numeric_writer_and_the_following_thread() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(Vec::new());
+    settings.receives = Some(comment_sources());
+    settings.deliver = r#"principal == Dekopon::Principal::"team""#;
+    settings.policy = r#"
+@id("only-watched-comments")
+forbid(principal == Dekopon::Principal::"bob", action, resource)
+unless { context has comment && context.comment.owner == "acme" && context.comment.repo == "widget" && context.comment.number == 780 };
+"#;
+    let address = settings.address;
+    let responses = vec![
+        bash_tool_call(
+            "follow",
+            "wake on https://github.com/acme/widget/issues/780 --comments 'report the fix' --asked",
+        ),
+        bash_tool_call("list", "wake subscriptions"),
+        final_answer("Watching."),
+        bash_tool_call("read", "probe upper --text reading"),
+        final_answer("Answered here."),
+    ];
+    let fixture =
+        boot_subscriptions(&chat, temporary(), responses, settings, Timing::default()).await;
+    let asked = chat
+        .server("acme")
+        .user("ualice")
+        .post("cteam", "<@udekopon> Follow the issue including comments.")
+        .await
+        .unwrap();
+    let thread = asked.thread();
+    assert_eq!(thread.next_from("udekopon", WAIT).await.text, "Watching.");
+    for call in ["follow", "list"] {
+        let reply = fixture.tool_result(call);
+        assert!(
+            reply.contains("registered writers") && reply.contains("watching chat"),
+            "{reply}"
+        );
+    }
+    refuse_invalid_comments(address).await;
+    deliver(address, "workflow_run", comment_body(), "renamed").await;
+    deliver(address, "issue_comment", comment_body(), "redelivery").await;
+    assert_eq!(
+        thread.next_from("udekopon", WAIT).await.text,
+        "Answered here."
+    );
+    assert!(fixture.tool_result("read").contains("READING"));
+    let request = text_of(&fixture, 3);
+    for marker in [
+        "Watch setter's note:]\nreport the fix",
+        "@renamed",
+        "Writer's request:]\nretained-words",
+        "[message truncated",
+    ] {
+        assert!(request.contains(marker), "{marker}");
+    }
+    assert!(!request.contains("42424242"));
+    let records = audit.capture.records();
+    let mut messages = Vec::new();
+    let mut segment = String::new();
+    let mut index = 0;
+    let mut seen = 0;
+    for record in &records {
+        let line = format!("{record:?}");
+        for absent in [
+            "forbidden-author",
+            "forbidden-edit",
+            "omitted-tail",
+            "unused-marker",
+            "bad-signature-marker",
+        ] {
+            assert!(!line.contains(absent), "{absent}");
+        }
+        let event = record.field("audit.event");
+        if event == Some("gateway.message.received") && line.contains("retained-words") {
+            seen += 1;
+        }
+        if event == Some("agent.model.prompt") {
+            segment.push_str(record.field("messages").unwrap());
+            if record.field("transcript.segment") == record.field("transcript.segments") {
+                if record.field("transcript.scope") == Some("full") {
+                    messages.clear();
+                }
+                messages.extend(serde_json::from_str::<Vec<Value>>(&segment).unwrap());
+                segment.clear();
+                assert_eq!(
+                    json!(messages),
+                    fixture.model_prompts.lock()[index]["messages"]
+                );
+                index += 1;
+            }
+        }
+        if record
+            .field("event")
+            .is_some_and(|e| e.starts_with("gateway_wake") || e.starts_with("gateway_github"))
+        {
+            assert!(!line.contains("retained-words"));
+        }
+    }
+    assert_eq!(seen, 1);
+    assert_eq!(index, 5);
+    for (action, principal) in [
+        ("gateway-actions.deliver-wake", "team"),
+        ("cli-probe.upper", "bob"),
+    ] {
+        let decisions = audit.capture.events_where(
+            "dekopon_broker",
+            &[
+                ("audit.event", "broker.decision"),
+                ("capability.id", action),
+                ("decision.point", "invocation"),
+            ],
+        );
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].field("principal"), Some(principal));
+    }
+    let directory = fixture.shutdown().await;
+    assert!(
+        !json!(stored(directory.path()))
+            .to_string()
+            .contains("retained-words")
+    );
+}
+
+fn commenting(root: &str, number: u64) -> Value {
+    let mut row = subscription(root, number);
+    row["kind"]["comments"] = json!(true);
+    row
+}
+
+fn comment_sources() -> Value {
+    json!({"acme":["issues","issue_comment","workflow_run","pull_request"]})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_watch_answers_two_writers_then_the_run_and_close_in_order() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let root = anchored(&chat).await;
+    let mut settings = Settings::new(vec![commenting(root.id(), 781)]);
+    settings.receives = Some(comment_sources());
+    let address = settings.address;
+    let hold = ModelHold::new();
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            final_answer("Busy."),
+            bash_tool_call("first", "probe upper --text first"),
+            final_answer("First."),
+            bash_tool_call("second", "probe upper --text second"),
+            final_answer("Second."),
+            final_answer("Closed."),
+        ],
+        settings,
+        Timing {
+            model_hold: Some(hold.clone()),
+            ..Timing::default()
+        },
+    )
+    .await;
+    deliver(address, "workflow_run", finished(1, 781, "failure"), "busy").await;
+    hold.wait_until_entered().await;
+    let mut body = comment_body();
+    body["issue"]["number"] = json!(781);
+    body["comment"]["body"] = json!("first-writer");
+    deliver(address, "issue_comment", body.clone(), "first").await;
+    body["comment"]["user"] = json!({"login":"alice","id":12121212,"type":"User"});
+    body["comment"]["id"] = json!(502);
+    body["comment"]["body"] = json!("second-writer");
+    body["comment"]["author_association"] = json!("NONE");
+    deliver(address, "issue_comment", body.clone(), "second").await;
+    deliver(address, "workflow_run", finished(2, 781, "failure"), "run").await;
+    deliver(address, "pull_request", merged(), "end").await;
+    body["comment"]["id"] = json!(503);
+    body["comment"]["body"] = json!("after-end");
+    deliver(address, "issue_comment", body, "late").await;
+    hold.release();
+    for answer in ["Busy.", "First.", "Second.", "Closed."] {
+        assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, answer);
+    }
+    let first = text_of(&fixture, 1);
+    assert!(first.contains("first-writer") && !first.contains("second-writer"));
+    let second = text_of(&fixture, 3);
+    assert!(second.contains("second-writer") && !second.contains("#2 finished"));
+    let closing = text_of(&fixture, 5);
+    assert!(
+        closing.contains("#2 finished")
+            && closing.contains("merged")
+            && !closing.contains("after-end")
+    );
+    let reads = audit.capture.events_where(
+        "dekopon_broker",
+        &[
+            ("audit.event", "broker.decision"),
+            ("capability.id", "cli-probe.upper"),
+            ("decision.point", "invocation"),
+        ],
+    );
+    assert_eq!(
+        reads
+            .iter()
+            .filter_map(|record| record.field("principal"))
+            .collect::<Vec<_>>(),
+        ["bob", "alice"]
+    );
+    assert!(stored(fixture.shutdown().await.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn comment_setup_checks_every_eligible_link_and_its_space_before_saving_any() {
+    let _audit = Audit::unread().await;
+    for denied in [true, false] {
+        let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+        let mut settings = Settings::new(vec![]);
+        settings.receives = Some(if denied {
+            comment_sources()
+        } else {
+            sent_events()
+        });
+        if denied {
+            settings.policy = r#"@id("only-one-link")
+forbid(principal == Dekopon::Principal::"team", action == Dekopon::Action::"gateway-actions.follow-comments", resource)
+when { context has event && context.event has number && context.event.number == 42 };"#;
+        }
+        let fixture = boot_subscriptions(
+            &chat,
+            temporary(),
+            vec![
+                bash_tool_call(
+                    "mixed",
+                    &format!("wake on {PR} {RUN} {ISSUE} --comments note --asked"),
+                ),
+                bash_tool_call(
+                    "ineligible",
+                    &format!("wake on {RUN} --comments note --asked"),
+                ),
+                final_answer("Refused."),
+            ],
+            settings,
+            Timing::default(),
+        )
+        .await;
+        ask_watch(&chat, "Refused.").await;
+        let reply = fixture.tool_result("mixed");
+        if denied {
+            assert!(
+                reply.contains(ISSUE) && reply.contains("gateway-actions.follow-comments"),
+                "{reply}"
+            );
+        } else {
+            assert!(
+                reply.contains(PR) && reply.contains("issue comments"),
+                "{reply}"
+            );
+        }
+        assert!(
+            fixture
+                .tool_result("ineligible")
+                .contains("--comments needs an issue or pull request")
+        );
+        assert!(stored(fixture.shutdown().await.path()).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn personal_watches_use_the_writers_private_state_in_a_dm_and_an_unmapped_channel() {
+    for channel in ["dalice", "crandom"] {
+        let audit = Audit::exclusive().await;
+        let chat = Fauxlack::from_manifest(&include_str!("team.yaml").replace(
+            "members: [ualice, ubob]",
+            "members: [ualice, ubob, udekopon]",
+        ))
+        .unwrap();
+        let mut settings = Settings::new(vec![]);
+        settings.receives = Some(comment_sources());
+        settings.deliver = r#"principal == Dekopon::Principal::"alice""#;
+        let address = settings.address;
+        let fixture = boot_subscriptions(
+            &chat,
+            temporary(),
+            vec![
+                bash_tool_call(
+                    "watch",
+                    "wake on https://github.com/acme/widget/pull/780 --comments note --asked",
+                ),
+                final_answer("Watching."),
+                bash_tool_call("read", "probe upper --text understood"),
+                final_answer("Answered."),
+            ],
+            settings,
+            Timing::default(),
+        )
+        .await;
+        let asked = chat
+            .server("acme")
+            .user("ualice")
+            .post(channel, "<@udekopon> subscriber-private-words")
+            .await
+            .unwrap();
+        assert_eq!(
+            asked.thread().next_from("udekopon", WAIT).await.text,
+            "Watching."
+        );
+        assert!(fixture.tool_result("watch").contains("registered writers"));
+        deliver(address, "issue_comment", comment_body(), "comment").await;
+        assert_eq!(
+            asked.thread().next_from("udekopon", WAIT).await.text,
+            "Answered."
+        );
+        let request = text_of(&fixture, 2);
+        assert!(
+            request.contains("retained-words") && !request.contains("subscriber-private-words"),
+            "{channel}"
+        );
+        assert_eq!(
+            audit
+                .capture
+                .events_where(
+                    "dekopon_broker",
+                    &[
+                        ("audit.event", "broker.decision"),
+                        ("capability.id", "cli-probe.upper"),
+                        ("principal", "bob"),
+                        ("decision.point", "invocation")
+                    ]
+                )
+                .len(),
+            1
+        );
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebound_comment_account_cannot_read_the_previous_writers_jobs_or_dm_history() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.receives = Some(comment_sources());
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "watch",
+                "wake on https://github.com/acme/widget/issues/780 --comments note --asked",
+            ),
+            final_answer("Watching."),
+            bash_tool_call("start", "{ echo private-job; sleep 60; } &"),
+            final_answer("Started."),
+            bash_tool_call("renamed", "jobs -p"),
+            final_answer("Still running."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let asked = chat
+        .server("acme")
+        .user("ualice")
+        .post("dalice", "Follow this issue including comments.")
+        .await
+        .unwrap();
+    assert_eq!(
+        asked.thread().next_from("udekopon", WAIT).await.text,
+        "Watching."
+    );
+    let mut body = comment_body();
+    body["comment"]["user"]["login"] = json!("oldname");
+    body["comment"]["body"] = json!("private-request");
+    deliver(address, "issue_comment", body.clone(), "original").await;
+    assert_eq!(
+        asked.thread().next_from("udekopon", WAIT).await.text,
+        "Started."
+    );
+    body["comment"]["id"] = json!(502);
+    body["comment"]["user"]["login"] = json!("renamed");
+    body["comment"]["body"] = json!("Check my jobs.");
+    deliver(address, "issue_comment", body.clone(), "rename").await;
+    assert_eq!(
+        asked.thread().next_from("udekopon", WAIT).await.text,
+        "Still running."
+    );
+    assert!(text_of(&fixture, 4).contains("private-request"));
+    assert_eq!(fixture.tool_result("renamed").lines().next(), Some("1"));
+    let directory = fixture.shutdown().await;
+    assert!(directory.path().join("state/running/job-1.jsonl").is_file());
+
+    audit.capture.clear();
+    let mut settings = Settings::resumed();
+    settings.receives = Some(comment_sources());
+    settings.writer = "alice";
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        directory,
+        vec![
+            bash_tool_call("rebound", "jobs -p; jobs --result 1"),
+            final_answer("Checked."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    assert!(
+        audit
+            .wait_for_gateway_event("gateway_session_rejected")
+            .await
+    );
+    body["comment"]["id"] = json!(503);
+    body["comment"]["body"] = json!("Show me the result.");
+    deliver(address, "issue_comment", body, "rebound").await;
+    assert_eq!(
+        asked.thread().next_from("udekopon", WAIT).await.text,
+        "Checked."
+    );
+    let request = text_of(&fixture, 0);
+    let result = fixture.tool_result("rebound");
+    fixture.shutdown().await;
+    assert!(request.contains("Show me the result."));
+    assert!(!request.contains("private-request"));
+    assert!(!result.lines().any(|line| line == "1"), "{result}");
+    assert!(!result.contains("private-job"), "{result}");
+    assert!(result.contains("no job 1 of yours"), "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_comment_survives_an_outage_but_loses_delivery_on_revocation_or_rebinding() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let root = anchored(&chat).await;
+    let settings = Settings::new(vec![commenting(root.id(), 780)]);
+    let address = settings.address;
+    let hold = ModelHold::new();
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![final_answer("Busy.")],
+        settings,
+        Timing {
+            model_hold: Some(hold.clone()),
+            ..Timing::default()
+        },
+    )
+    .await;
+    deliver(address, "workflow_run", finished(1, 780, "failure"), "run").await;
+    hold.wait_until_entered().await;
+    deliver(address, "issue_comment", comment_body(), "queued").await;
+    fixture.stop_broker.send(()).unwrap();
+    fixture.broker.await.unwrap().unwrap();
+    hold.release();
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Busy."
+    );
+    assert!(audit.wait_for_gateway_event("gateway_session_failed").await);
+    fixture.stop_gateway.send(()).unwrap();
+    fixture.gateway.await.unwrap().unwrap();
+    let rows = stored(fixture.directory.path());
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["pending"].is_object());
+    assert!(rows[0].to_string().contains("retained-words"));
+    for (delivery, writer, policy) in [
+        ("false", "bob", ""),
+        ("true", "alice", ""),
+        (
+            "true",
+            "bob",
+            r#"@id("lost-space") forbid(principal == Dekopon::Principal::"team", action == Dekopon::Action::"agent.prompt", resource);"#,
+        ),
+        (
+            "true",
+            "bob",
+            r#"@id("lost-prompt") forbid(principal == Dekopon::Principal::"bob", action == Dekopon::Action::"agent.prompt", resource);"#,
+        ),
+    ] {
+        audit.capture.clear();
+        let mut settings = Settings::new(rows.clone());
+        settings.writer = writer;
+        settings.deliver = delivery;
+        settings.policy = policy;
+        let fixture = boot_subscriptions(
+            &chat,
+            temporary(),
+            vec![final_answer("Wrong actor.")],
+            settings,
+            Timing::default(),
+        )
+        .await;
+        assert!(
+            audit
+                .wait_for_gateway_event("gateway_session_rejected")
+                .await
+        );
+        let requests = Arc::clone(&fixture.model_requests);
+        let directory = fixture.shutdown().await;
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert!(
+            !stored(directory.path())[0]
+                .to_string()
+                .contains("retained-words")
+        );
+    }
+    let settings = Settings::new(rows);
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![final_answer("Recovered."), final_answer("Next.")],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Recovered."
+    );
+    assert!(text_of(&fixture, 0).contains("retained-words"));
+    deliver(address, "issue_comment", comment_body(), "duplicate").await;
+    deliver(address, "workflow_run", finished(2, 780, "failure"), "next").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Next."
+    );
+    assert!(text_of(&fixture, 1).contains("#2 finished"));
+    fixture.shutdown().await;
 }
 
 fn finished(run: u64, number: u64, conclusion: &str) -> Value {

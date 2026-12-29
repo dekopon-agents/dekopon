@@ -52,6 +52,7 @@ pub(crate) struct InboundMessage {
     pub transport: String,
     pub transport_kind: ChatTransportKind,
     pub subject: AttestedSubject,
+    pub comment: Option<Box<dekopon_broker_protocol::CommentOrigin>>,
     pub conversation: Conversation,
     pub message_id: MessageId,
     pub text: String,
@@ -110,6 +111,23 @@ impl SlackRoomText {
 }
 
 impl InboundMessage {
+    pub(crate) fn state_subject(&self) -> &Subject {
+        crate::wake::state_subject(
+            self.message_id
+                .writer()
+                .map_or(&self.subject, |writer| &writer.subject),
+        )
+    }
+
+    pub(crate) fn state_owner(&self) -> crate::conversation::StateOwner {
+        let principal = self
+            .message_id
+            .writer()
+            .map(|writer| &writer.principal)
+            .or_else(|| self.comment.as_ref().map(|origin| &origin.principal));
+        crate::conversation::StateOwner::new(self.state_subject(), principal)
+    }
+
     pub(crate) fn reaction_agent(&self) -> Option<&dekopon_core::AgentId> {
         match &self.trigger_instructions {
             Some(slack::SlackTrigger::ThumbsUp(agent)) => Some(agent),
@@ -549,6 +567,12 @@ impl MessageId {
             | Self::Job { .. }
             | Self::Resumed(_) => None,
         }
+    }
+
+    pub(crate) fn writer(&self) -> Option<&crate::pr_subscription::Writer> {
+        self.wake_origin()
+            .and_then(WakeOrigin::batch)
+            .and_then(crate::pr_subscription::Batch::writer)
     }
 
     pub(crate) const fn wake_origin(&self) -> Option<&WakeOrigin> {

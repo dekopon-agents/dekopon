@@ -9,7 +9,7 @@ use std::{
 
 use dekopon_agent::prompt::{ConversationTurn, History};
 use dekopon_broker_protocol::{ContinuityPolicy, RetiredWorkspace};
-use dekopon_core::{AgentId, Subject};
+use dekopon_core::{AgentId, PrincipalId, Subject};
 use sha2::{Digest, Sha256, digest::Update};
 
 use crate::{
@@ -27,12 +27,57 @@ use crate::{
 // Older gateways remove unrecognized records from files named with a bare digest at startup.
 pub(crate) const ROOM_JOURNAL_PREFIX: &str = "room-";
 
+#[derive(
+    Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum StateOwner {
+    Subject(String),
+    Comment {
+        subject: String,
+        principal: PrincipalId,
+    },
+}
+
+impl StateOwner {
+    pub(crate) fn new(subject: &Subject, principal: Option<&PrincipalId>) -> Self {
+        let subject = subject.canonical();
+        match principal {
+            Some(principal) => Self::Comment {
+                subject,
+                principal: principal.clone(),
+            },
+            None => Self::Subject(subject),
+        }
+    }
+
+    pub(crate) fn drn(&self) -> &str {
+        match self {
+            Self::Subject(subject) | Self::Comment { subject, .. } => subject,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Self::Subject(subject) => subject.len(),
+            Self::Comment { subject, principal } => subject.len() + principal.as_str().len(),
+        }
+    }
+
+    fn absorb(&self, digest: &mut impl Update) {
+        cache_key::absorb(digest, self.drn().as_bytes());
+        if let Self::Comment { principal, .. } = self {
+            cache_key::absorb(digest, principal.as_str().as_bytes());
+        }
+    }
+}
+
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum ConversationAudience {
-    Private(Subject),
+    Private(StateOwner),
     Shared,
     SlackRoom,
-    SlackRoomParticipant(Subject),
+    SlackRoomParticipant(StateOwner),
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -47,7 +92,7 @@ impl ConversationKey {
         agent: &AgentId,
         transport: &str,
         conversation: &dekopon_broker_protocol::Conversation,
-        subject: Option<&Subject>,
+        owner: Option<StateOwner>,
     ) -> Self {
         Self {
             space: dekopon_core::SpaceKey {
@@ -57,8 +102,8 @@ impl ConversationKey {
                 channel: conversation.id.clone().into(),
             },
             thread: conversation.thread.clone(),
-            audience: match subject {
-                Some(subject) => ConversationAudience::Private(subject.clone()),
+            audience: match owner {
+                Some(owner) => ConversationAudience::Private(owner),
                 None => ConversationAudience::Shared,
             },
         }
@@ -74,7 +119,7 @@ impl ConversationKey {
                 channel: channel.to_owned().into(),
             },
             thread: None,
-            audience: ConversationAudience::Private(subject.clone()),
+            audience: ConversationAudience::Private(StateOwner::new(subject, None)),
         }
     }
 
@@ -107,18 +152,18 @@ impl ConversationKey {
         }
     }
 
-    pub(crate) fn slack_room_participant(mut self, subject: &Subject) -> Self {
-        self.audience = ConversationAudience::SlackRoomParticipant(subject.clone());
+    pub(crate) fn slack_room_participant(mut self, owner: StateOwner) -> Self {
+        self.audience = ConversationAudience::SlackRoomParticipant(owner);
         self
     }
 
-    pub(crate) fn of_speaker(&self, subject: &Subject) -> Self {
+    pub(crate) fn of_speaker(&self, owner: StateOwner) -> Self {
         let audience = match &self.audience {
             ConversationAudience::Shared => ConversationAudience::Shared,
             ConversationAudience::SlackRoom => ConversationAudience::SlackRoom,
-            ConversationAudience::Private(_) => ConversationAudience::Private(subject.clone()),
+            ConversationAudience::Private(_) => ConversationAudience::Private(owner),
             ConversationAudience::SlackRoomParticipant(_) => {
-                ConversationAudience::SlackRoomParticipant(subject.clone())
+                ConversationAudience::SlackRoomParticipant(owner)
             }
         };
         Self {
@@ -162,13 +207,13 @@ impl ConversationKey {
         match &self.audience {
             ConversationAudience::Private(subject) => {
                 digest.update(&[1]);
-                cache_key::absorb(digest, subject.canonical().as_bytes());
+                subject.absorb(digest);
             }
             ConversationAudience::Shared => digest.update(&[0]),
             ConversationAudience::SlackRoom => digest.update(&[2]),
             ConversationAudience::SlackRoomParticipant(subject) => {
                 digest.update(&[3]);
-                cache_key::absorb(digest, subject.canonical().as_bytes());
+                subject.absorb(digest);
             }
         }
     }
@@ -784,7 +829,7 @@ mod space_tests {
         let first = thread("one");
         let participant = |base: &ConversationKey, name: &str, id: &str| {
             base.slack_room(Some(name))
-                .slack_room_participant(&user(id))
+                .slack_room_participant(StateOwner::new(&user(id), None))
         };
         let u1 = begin(&participant(&first, "one", "u1"));
         let u2 = begin(&participant(&first, "one", "u2"));
@@ -800,7 +845,7 @@ mod space_tests {
         assert_eq!(shared.cache_key, secret.for_conversation(&first));
         assert_ne!(shared.cache_key, u1.cache_key);
         let private = ConversationKey {
-            audience: ConversationAudience::Private(user("u1")),
+            audience: ConversationAudience::Private(StateOwner::new(&user("u1"), None)),
             ..first.clone()
         };
         let private_seed = begin(&private);

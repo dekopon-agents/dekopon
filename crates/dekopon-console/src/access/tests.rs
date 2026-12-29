@@ -135,6 +135,7 @@ when { context has conversation && context.conversation.id == "coding" };
             for kind in [ConversationKind::Channel, ConversationKind::Thread] {
                 let subject = Subject::slack_user("team", user).expect("user");
                 let claim = Attestation {
+                    comment: None,
                     subjects: AttestedSubject::one(subject.clone()).expect("Slack subject"),
                     agent: "reviewer".parse().expect("agent"),
                     scope: Some(ChatScopeClaim {

@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use dekopon_core::github::{
-    FOLLOW_CAPABILITY, GitRefName, GithubLink, GithubWord, PullRequestRef, RepoFullName,
-    SUBSCRIBE_CAPABILITY,
+    FOLLOW_CAPABILITY, FOLLOW_COMMENTS_CAPABILITY, GitRefName, GithubLink, GithubWord,
+    PullRequestRef, RepoFullName, SUBSCRIBE_CAPABILITY,
 };
 use dekopon_process::{ExitCode, LimitExceeded, TreeContext};
 use serde_json::Value;
@@ -38,7 +38,7 @@ fn checks_watch_for(pull_request: &PullRequestRef) -> String {
 
 pub(crate) const HELP: &str = concat!("wake COMMAND
   at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
-  on URL... [--where branch=NAME] [--where conclusion=VALUE[,VALUE]] [--script SCRIPT] NOTE [--asked]  Set one watch for 1 to 16 GitHub links.
+  on URL... [--comments] [--where branch=NAME] [--where conclusion=VALUE[,VALUE]] [--script SCRIPT] NOTE [--asked]  Set one watch for 1 to 16 GitHub links.
   when SCRIPT --every T --for T [--post] NOTE  Watch until ready or time runs out.
   list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
   cancel ID                           Cancel a pending wake. A turn that has already started goes on.
@@ -56,13 +56,14 @@ WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:0
 
 The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm. A repeat keeps its time in UTC, so it moves an hour when the person's clocks change. Times missed while the gateway was down come once, late, and then it's back on time.
 
+    wake on https://github.com/owner/repo/issues/42 --comments 'Answer questions here.' --asked
     wake on https://github.com/owner/repo/tree/main 'Tell me here when the build on main breaks.'
     wake on https://github.com/owner/repo/pull/42 'Fix what failed.'
     wake on https://github.com/acme/widget/issues/42 https://github.com/acme/widget/issues/43 'Report which issue closed.' --asked
 
 /tree/main or /commits/main follows every workflow on exactly that branch, including any slashes in the name. /actions/workflows/ci.yml follows that file on the default branch. Use --where branch=release/1.2 to replace the workflow branch. Both links ignore forks and keep watching until cancellation or expiry.
 
-Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Discussions can't be followed yet. Comments stay quiet. To change only the note, give the same links and repeat any --where branch, --where conclusion and --script options you used. Omitted filters return to their defaults. Omit --script to remove it.
+Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Discussions can't be followed yet. With --comments each new conversation comment on an issue or pull request can cost a separate turn as its registered writer. Everyone in the watching chat or thread can read the reply. Inline reviews stay quiet. Omit --comments on renewal to stop taking comments. To change only the note, give the same links and repeat any --comments, --where branch, --where conclusion and --script options you used. Omitted filters return to their defaults. Omit --script to remove it.
 
 With --script, each matching run (including passes unless --where conclusion narrows it) triggers a read-only check without a model. $PREV is empty. Exit 1 gets one more look a minute later, then the batch is forgotten. Runs arriving meanwhile share the next check. Each exit 0 costs a turn with the events and output, even for identical results from separate late runs. Closing and expiry wake you directly.
 
@@ -103,6 +104,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     CANCEL_CAPABILITY,
     SUBSCRIBE_CAPABILITY,
     FOLLOW_CAPABILITY,
+    FOLLOW_COMMENTS_CAPABILITY,
     LIST_SUBSCRIPTIONS_CAPABILITY,
     CANCEL_SUBSCRIPTION_CAPABILITY,
 ];
@@ -192,6 +194,7 @@ pub struct SubscriptionSummary {
     pub links: Vec<GithubLink>,
     pub conclusions: Vec<GithubWord>,
     pub branches: Vec<GitRefName>,
+    pub comments: bool,
     pub has_script: bool,
     pub last_heard: Option<SystemTime>,
     pub note: String,
@@ -203,6 +206,7 @@ struct WatchDetails<'a> {
     conclusions: &'a [GithubWord],
     branches: &'a [GitRefName],
     has_script: bool,
+    comments: bool,
 }
 
 impl SubscriptionSummary {
@@ -212,6 +216,7 @@ impl SubscriptionSummary {
             conclusions: &self.conclusions,
             branches: &self.branches,
             has_script: self.has_script,
+            comments: self.comments,
         }
     }
 }
@@ -264,6 +269,13 @@ impl fmt::Display for SubscriptionSummary {
             write!(f, "\n{}", details.script_status())?;
             if self.has_script {
                 f.write_str(" Closing and expiry wake directly.")?;
+            }
+            if self.links.iter().any(GithubLink::accepts_comments) {
+                write!(
+                    f,
+                    "\nClosing ends each issue or pull request link. {}",
+                    details.comment_status()
+                )?;
             }
         }
         if !self.queued.is_empty() {
@@ -542,6 +554,8 @@ enum WakeCall {
     #[command(flatten)]
     Other(BasicCall),
     On {
+        #[arg(long)]
+        comments: bool,
         values: Vec<String>,
         #[arg(long = "where")]
         filter: Vec<String>,
@@ -567,6 +581,7 @@ enum BasicCall {
 }
 
 pub struct SubscriptionRequest {
+    pub comments: bool,
     pub links: Vec<GithubLink>,
     pub conclusions: Vec<GithubWord>,
     pub branches: Vec<GitRefName>,
@@ -718,6 +733,7 @@ impl SubscriptionRequest {
             }
         }
         Ok(Self {
+            comments: false,
             links,
             conclusions,
             branches,
@@ -737,6 +753,7 @@ impl SubscriptionRequest {
             conclusions: &self.conclusions,
             branches: &self.branches,
             has_script: self.script.is_some(),
+            comments: self.comments,
         };
         let mut description = details.description();
         if let Some(script) = &self.script {
@@ -770,6 +787,14 @@ impl WatchDetails<'_> {
                 .map(GitRefName::as_str)
                 .collect::<Vec<_>>()
                 .join(", ")
+        }
+    }
+
+    fn comment_status(&self) -> &'static str {
+        if self.comments {
+            "New issue and pull request conversation comments wake separately as their registered writers. Everyone in the watching chat or thread can read replies. Inline reviews stay quiet."
+        } else {
+            "Comments stay quiet."
         }
     }
 
@@ -845,6 +870,9 @@ impl WatchDetails<'_> {
         if self.has_script {
             lines.push("Check finished runs without a model. Exit 1 waits for one more check a minute later. Each ready result or error can cost a turn. Closing and expiry wake directly.".to_owned());
         }
+        if self.links.iter().any(GithubLink::accepts_comments) {
+            lines.push(self.comment_status().to_owned());
+        }
         lines.join("\n")
     }
 }
@@ -867,7 +895,7 @@ fn following(
         GithubLink::Issue(_) | GithubLink::Run { .. } | GithubLink::Workflow { .. } | GithubLink::Branch { .. } | GithubLink::Discussion(_) => None,
     }).unwrap_or_default();
     Ok(format!(
-        "Following {description}\n{}\nSubscription {} ends in {} or with the last link. Comments stay quiet. Already finished events won't wake you. Use wake subscriptions to list or wake subscriptions cancel {} to stop.{before}{fallback}",
+        "Following {description}\n{}\nSubscription {} ends in {} or with the last link. Already finished events won't wake you. Use wake subscriptions to list or wake subscriptions cancel {} to stop.{before}{fallback}",
         details.script_status(),
         summary.id,
         length(summary.expires_in),
@@ -1049,12 +1077,19 @@ pub(crate) fn wake(
             (Action::Basic(call), capability, recurrence)
         }
         WakeCall::On {
+            comments,
             values,
             filter,
             script,
             asked,
         } => {
             let mut request = SubscriptionRequest::read(values, &filter, script, asked)?;
+            if comments && !request.links.iter().any(GithubLink::accepts_comments) {
+                return Err(CommandFailure::usage(
+                    "--comments needs an issue or pull request. Add an /issues/42 or /pull/42 link or leave --comments off.",
+                ));
+            }
+            request.comments = comments;
             if !asked && context.invoker.questions().is_none() {
                 request.consent = WatchConsent::NoButtons;
             }
@@ -1084,14 +1119,20 @@ pub(crate) fn wake(
                 if matches!(link, GithubLink::Discussion(_)) {
                     continue;
                 }
-                let input = serde_json::json!(link.event());
-                authorize(context, link.capability(), input).map_err(|mut failure| {
-                    if let CommandFailure::Status { message, .. } = &mut failure {
-                        let hint = "In a mapped channel both you and the channel need permission.";
-                        *message = format!("{link}: {message} {hint}");
-                    }
-                    failure
-                })?;
+                let extra = (request.comments && link.accepts_comments())
+                    .then_some(FOLLOW_COMMENTS_CAPABILITY);
+                for capability in std::iter::once(link.capability()).chain(extra) {
+                    authorize(context, capability, serde_json::json!(link.event())).map_err(
+                        |mut failure| {
+                            if let CommandFailure::Status { message, .. } = &mut failure {
+                                let hint =
+                                    "In a mapped channel both you and the channel need permission.";
+                                *message = format!("{link}: {message} {hint}");
+                            }
+                            failure
+                        },
+                    )?;
+                }
             }
         }
         Action::Basic(_) => authorize(context, capability, serde_json::json!({}))?,
@@ -1254,7 +1295,9 @@ mod tests {
 
     #[test]
     fn help_explains_how_to_renew_only_the_note() {
-        assert!(super::HELP.contains("give the same links and repeat any --where branch, --where conclusion and --script options you used"));
+        assert!(super::HELP.contains("Omit --comments on renewal to stop taking comments."));
+        assert!(super::HELP.contains("--comments 'Answer questions here.' --asked"));
+        assert!(super::HELP.contains("give the same links and repeat any --comments, --where branch, --where conclusion and --script options you used"));
     }
 
     #[test]
@@ -1382,7 +1425,13 @@ mod tests {
 
     #[test]
     fn every_wake_command_acts_under_a_capability_that_offers_the_page() {
-        let forms: [&[&str]; 10] = [
+        let forms: [&[&str]; 11] = [
+            &[
+                "on",
+                "https://github.com/owner/repo/issues/42",
+                "--comments",
+                "note",
+            ],
             &["at", "1h", "note"],
             &["on", "https://github.com/owner/repo/pull/42", "note"],
             &["on", "https://github.com/owner/repo/issues/42", "note"],
@@ -1407,7 +1456,9 @@ mod tests {
                 .iter()
                 .map(|form| match WakeCall::try_parse_from(*form).unwrap() {
                     WakeCall::Other(call) => call.requirements().0,
+                    WakeCall::On { comments: true, .. } => super::FOLLOW_COMMENTS_CAPABILITY,
                     WakeCall::On {
+                        comments: false,
                         values,
                         filter,
                         script,

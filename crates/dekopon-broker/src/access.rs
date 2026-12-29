@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dekopon_core::{
     CapabilityId, PrincipalId, SecretDrn, SecretSinkKind, Subject,
-    github::{DELIVER_WAKE_CAPABILITY, FOLLOW_CAPABILITY, SUBSCRIBE_CAPABILITY},
+    github::{
+        DELIVER_WAKE_CAPABILITY, FOLLOW_CAPABILITY, FOLLOW_COMMENTS_CAPABILITY,
+        SUBSCRIBE_CAPABILITY,
+    },
 };
 use dekopon_policy::{
     Access, ChatPartition, PolicyRequest, PolicyTarget, RequestError, SecretSelection, Unknown,
@@ -145,7 +148,7 @@ impl Broker {
                 ))
             };
             let access = match id.as_str() {
-                SUBSCRIBE_CAPABILITY => watch(WatchTarget::Numbered)?,
+                SUBSCRIBE_CAPABILITY | FOLLOW_COMMENTS_CAPABILITY => watch(WatchTarget::Numbered)?,
                 FOLLOW_CAPABILITY => follow()?,
                 DELIVER_WAKE_CAPABILITY => watch_access(follow()?, reach(unknown, None)?),
                 _ => reach(unknown, None)?,

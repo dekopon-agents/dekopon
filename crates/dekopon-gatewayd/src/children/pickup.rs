@@ -28,6 +28,7 @@ use super::{
 };
 use crate::{
     calls::Caller,
+    conversation::StateOwner,
     jobs::{JobOwner, Jobs, MayAsk},
     memory::record::GrantDigest,
     metering::measure,
@@ -179,7 +180,7 @@ struct Identity {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Run {
-    subject: String,
+    subject: StateOwner,
     grant: GrantDigest,
     end: usize,
 }
@@ -206,7 +207,7 @@ impl Identity {
             + self
                 .earlier
                 .iter()
-                .map(|run| size_of::<Run>() + run.subject.len())
+                .map(|run| size_of::<Run>() + run.subject.bytes())
                 .sum::<usize>()
             + self.agent.as_str().len()
             + self.memory.len()
@@ -765,7 +766,7 @@ impl Histories {
         if !record.accepts(leg) {
             return Err(Undelivered::AccessChanged);
         }
-        if record.identity.owner.subject != message.who.person.canonical() {
+        if record.identity.owner.subject != StateOwner::new(&message.who.person, None) {
             return Err(Undelivered::RunningForOther(spawn.id));
         }
         match &record.phase {

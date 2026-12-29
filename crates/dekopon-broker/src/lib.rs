@@ -93,7 +93,8 @@ use dekopon_capability::{
 };
 use dekopon_concurrency::{Mutex, offload};
 use dekopon_core::github::{
-    DELIVER_WAKE_CAPABILITY, FOLLOW_CAPABILITY, SUBSCRIBE_CAPABILITY, WakeEvent,
+    DELIVER_WAKE_CAPABILITY, FOLLOW_CAPABILITY, FOLLOW_COMMENTS_CAPABILITY, SUBSCRIBE_CAPABILITY,
+    WakeEvent,
 };
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, MemoryName, PrincipalId,
@@ -144,6 +145,8 @@ pub struct AuthenticatedContext {
     chat_scope: Option<ChatScopeClaim>,
     #[serde(skip_serializing_if = "Option::is_none")]
     space: Option<PrincipalId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment: Option<dekopon_core::github::PullRequestRef>,
 }
 
 impl AuthenticatedContext {
@@ -208,6 +211,7 @@ impl AuthenticatedContext {
             via,
             attested_subject,
             chat_scope,
+            comment: None,
             space: None,
         })
     }
@@ -220,6 +224,7 @@ impl AuthenticatedContext {
             via: None,
             attested_subject: Some(subject),
             chat_scope: None,
+            comment: None,
             space: None,
         }
     }
@@ -1147,19 +1152,25 @@ fn take_wake_event(
 ) -> Result<Option<WakeEvent>, Refusal> {
     if !matches!(
         capability.as_str(),
-        SUBSCRIBE_CAPABILITY | FOLLOW_CAPABILITY | DELIVER_WAKE_CAPABILITY
+        SUBSCRIBE_CAPABILITY
+            | FOLLOW_COMMENTS_CAPABILITY
+            | FOLLOW_CAPABILITY
+            | DELIVER_WAKE_CAPABILITY
     ) {
         return Ok(None);
     }
     let Some(fields) = input.as_object() else {
         return Err(unevaluated_refusal("invalid-wake-target"));
     };
-    if fields.is_empty() {
+    if fields.is_empty() && capability.as_str() != FOLLOW_COMMENTS_CAPABILITY {
         return Ok(None);
     }
     // The target belongs to the broker's decision. The gateway-actions component takes no input.
     let target = std::mem::replace(input, serde_json::json!({}));
-    let event = if capability.as_str() == SUBSCRIBE_CAPABILITY {
+    let event = if matches!(
+        capability.as_str(),
+        SUBSCRIBE_CAPABILITY | FOLLOW_COMMENTS_CAPABILITY
+    ) {
         serde_json::from_value(target).map(WakeEvent::Numbered)
     } else {
         serde_json::from_value(target)
@@ -1187,6 +1198,7 @@ fn policy_context(context: &AuthenticatedContext) -> PolicyContext {
             .chat_scope()
             .map(|scope| scope.trigger.as_str().to_owned()),
         github: None,
+        comment: context.comment.clone(),
         event: None,
         conversation: context.chat_scope().map(|scope| PolicyConversation {
             kind: scope.conversation.kind.as_str().to_owned(),
@@ -2075,7 +2087,9 @@ impl Broker {
                 .targets(context, capability, set)
                 .into_iter()
                 .any(|target| match capability.as_str() {
-                    SUBSCRIBE_CAPABILITY | FOLLOW_CAPABILITY => self.could_follow(context, &target),
+                    SUBSCRIBE_CAPABILITY | FOLLOW_COMMENTS_CAPABILITY | FOLLOW_CAPABILITY => {
+                        self.could_follow(context, &target)
+                    }
                     DELIVER_WAKE_CAPABILITY if self.could_follow(context, &target) => true,
                     _ => self.authorize_capability(context, target, None).allowed,
                 })
@@ -2385,6 +2399,41 @@ impl Broker {
             .collect::<Vec<_>>();
         capabilities.sort_by(|left, right| left.capability.id.cmp(&right.capability.id));
         capabilities
+    }
+
+    #[must_use]
+    pub fn resolve_writer(
+        &self,
+        grant: Option<&AttestorGrant>,
+        writer: &AttestedSubject,
+    ) -> dekopon_broker_protocol::WriterResolution {
+        use dekopon_broker_protocol::WriterResolution;
+        if writer.name().kind() != SubjectKind::GithubUser
+            || writer.name().id() == "ghost"
+            || !grant.is_some_and(|grant| grant.permits(writer))
+        {
+            return WriterResolution::Refused;
+        }
+        match self.identities.resolve_attested(writer) {
+            Err(split) => {
+                dekopon_core::warn_event!(
+                    event: "broker_subject_split", class: "split-identity",
+                    subject = %writer, principal = %split.name_principal,
+                    id_principal = %split.id_principal
+                );
+                WriterResolution::Refused
+            }
+            Ok(Some(principal))
+                if writer.id_form().and_then(|id| self.identities.resolve(id))
+                    == Some(principal)
+                    && self.identities.principal_kind(principal) == PrincipalKind::Person =>
+            {
+                WriterResolution::Mapped {
+                    principal: principal.clone(),
+                }
+            }
+            Ok(_) => WriterResolution::Unmapped,
+        }
     }
 
     #[must_use]
@@ -2792,6 +2841,26 @@ impl Broker {
         if self.console_real_scope_refused(peer, claim) {
             return (refused(), Some(console_real_scope_refusal()));
         }
+        let destination = if let Some(comment) = &claim.comment {
+            if !claim.scope.as_ref().is_some_and(|scope| {
+                matches!(scope.trigger, Trigger::Wake | Trigger::Job)
+                    && scope.kind != ChatTransportKind::Github
+                    && (comment.destination.name().principal_kind() != PrincipalKind::Space
+                        || space_subject(scope).as_ref() == Some(comment.destination.name()))
+                    && scope.github.is_none()
+                    && scope.delivery.is_none()
+                    && scope.participant.is_none()
+                    && scope.transport.as_str() != CONSOLE_SMOKE_TRANSPORT
+            }) || !grant.permits(&comment.destination)
+                || !matches!(self.resolve_writer(Some(grant), &claim.subjects),
+                    dekopon_broker_protocol::WriterResolution::Mapped { principal } if principal == comment.principal)
+            {
+                return (refused(), Some(unevaluated_refusal("attestation-denied")));
+            }
+            comment.destination.name()
+        } else {
+            claim.subjects.name()
+        };
         let resolved = match self.identities.resolve_attested(&claim.subjects) {
             Ok(resolved) => resolved,
             Err(split) => {
@@ -2859,10 +2928,7 @@ impl Broker {
         };
         let derived = match scope {
             Some(scope) => {
-                if !scope
-                    .conversation
-                    .is_canonical_for(scope.kind, claim.subjects.name())
-                {
+                if !scope.conversation.is_canonical_for(scope.kind, destination) {
                     return (refused(), Some(unevaluated_refusal("attestation-denied")));
                 }
                 if let Some(batch) = &scope.github {
@@ -2902,6 +2968,7 @@ impl Broker {
         let Ok(mut context) = derived else {
             return (refused(), Some(unevaluated_refusal("attestation-denied")));
         };
+        context.comment = claim.comment.as_ref().map(|origin| origin.target.clone());
         context.space = context
             .chat_scope()
             .and_then(space_subject)

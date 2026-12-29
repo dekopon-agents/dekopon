@@ -611,7 +611,6 @@ impl SlackReplier {
             text.push_str("\nOriginal request:\n");
             text.push_str(&task.request);
         }
-        let text = bound_inbound(&text);
         let request_name = task
             .request_name
             .clone()
@@ -636,7 +635,8 @@ impl SlackReplier {
             message_id: MessageId::question_answer(press.action_ts.clone(), decision.repeat_once),
             slack_room_text: room.then_some(crate::transport::SlackRoomText::Authored(answer)),
             slack_private_follow: private_follow,
-            text,
+            text: bound_inbound(&text),
+            comment: None,
             control_text: None,
             request_name: Some(request_name),
             trigger_instructions: None,

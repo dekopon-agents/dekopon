@@ -45,6 +45,7 @@ pub(super) fn request(
     note: String,
 ) -> dekopon_agent::wake::SubscriptionRequest {
     dekopon_agent::wake::SubscriptionRequest {
+        comments: false,
         links: vec![dekopon_core::github::GithubLink::Pull(target)],
         conclusions: vec![],
         branches: vec![],
@@ -391,6 +392,257 @@ fn a_repeated_run_is_heard_once_and_a_new_attempt_again_even_after_a_restart() {
     let store = wakes::restored_wakes(directory.path(), bounds);
     assert!(!store.follows(&finished(1, 1), now));
     assert!(store.follows(&finished(1, 2), now));
+}
+
+pub(super) fn comment(id: u64, login: &str) -> PullRequestReport {
+    use crate::pr_subscription::{Comment, CommentKey, Writer};
+    report(News::Comment(Box::new(Comment {
+        key: CommentKey {
+            repository_id: 123_u64.try_into().unwrap(),
+            comment_id: id.try_into().unwrap(),
+        },
+        writer: Writer {
+            subject: dekopon_core::AttestedSubject::github_user(login, id).unwrap(),
+            principal: login.parse().unwrap(),
+            target: subscription_target("acme/widget", 17),
+        },
+        body: format!("question-{id}"),
+    })))
+}
+
+#[test]
+fn the_watch_remembers_comment_ids_per_repository_in_the_run_window() {
+    use crate::pr_subscription::Subscription;
+    let watch = request(subscription_target("acme/widget", 17), "watch".into());
+    let mut subscription = Subscription::new(watch.links, vec![], vec![], None);
+    subscription.comments = true;
+    subscription.hear(&comment(1, "alice"), 0);
+    subscription.hear(&comment(2, "bob"), 0);
+    for id in 1..=255 {
+        subscription.hear(&finished(id, 1), id);
+    }
+    let saved = serde_json::to_string(&subscription).unwrap();
+    let restored: Subscription = serde_json::from_str(&saved).unwrap();
+    assert!(restored.hears(&comment(1, "alice")));
+    assert!(!restored.hears(&comment(2, "renamed")));
+    let mut moved = comment(2, "bob");
+    if let News::Comment(comment) = &mut moved.news {
+        comment.key.repository_id = 456_u64.try_into().unwrap();
+    }
+    assert!(restored.hears(&moved));
+}
+
+#[test]
+fn comment_turns_settle_only_the_admitted_prefix_across_kills_and_a_retried_post() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let anchor = subscription_anchor();
+    let mut watch = request(subscription_target("acme/widget", 17), "watch note".into());
+    watch.comments = true;
+    store
+        .subscribe(anchor.clone(), watch, now, FOLLOWED)
+        .unwrap();
+    store.hear(&comment(42, "alice"), now).unwrap();
+    let delivery = only(store.take_due(now).unwrap());
+    store.hear(&comment(43, "bob"), now).unwrap();
+    store.hear(&finished(44, 1), now).unwrap();
+    let message = delivery.fired.into_inbound();
+    let (id, turn) = message.message_id.subscription_turn().unwrap();
+    let words = store.start_news(id, turn).unwrap();
+    assert_eq!(words.batch.writer().unwrap().principal.as_str(), "alice");
+    assert!(words.text.contains("question-42"));
+    assert!(!words.text.contains("question-43") && !words.text.contains("#44"));
+    let killed = temporary();
+    copy_wakes(directory.path(), killed.path());
+    let before = wakes::restored_wakes(killed.path(), store.bounds());
+    assert!(!before.follows(&comment(42, "renamed"), now));
+    assert!(!before.follows(&comment(43, "bob"), now));
+    let (text, _) = begun(
+        &before,
+        only(before.take_due(before.next_at().unwrap()).unwrap()),
+    );
+    assert_eq!(text, words.text);
+    store
+        .hear(&report(News::Closed { merged: true }), now)
+        .unwrap();
+    assert!(!store.follows(&comment(45, "carol"), now));
+    crate::wake::store::NewsAdmission::for_message(&store, &message)
+        .unwrap()
+        .admit()
+        .unwrap();
+    let killed = temporary();
+    copy_wakes(directory.path(), killed.path());
+    let after = wakes::restored_wakes(killed.path(), store.bounds());
+    let (text, ticket) = begun(
+        &after,
+        only(after.take_due(after.next_at().unwrap()).unwrap()),
+    );
+    assert!(text.contains("question-43") && !text.contains("question-42"));
+    ticket.settle(HANDLED).unwrap();
+    let (text, ticket) = begun(
+        &after,
+        only(after.take_due(after.next_at().unwrap()).unwrap()),
+    );
+    assert!(
+        text.contains("#44 finished") && text.contains("merged") && !text.contains("question-")
+    );
+    ticket.settle(HANDLED).unwrap();
+    assert!(after.next_at().is_none());
+    delivery
+        .ticket
+        .settle(crate::wake::DeliveryDisposition::Unposted("reply".into()))
+        .unwrap();
+    let killed = temporary();
+    copy_wakes(directory.path(), killed.path());
+    let retry = wakes::restored_wakes(killed.path(), store.bounds());
+    let post = only(retry.take_due(retry.next_at().unwrap()).unwrap());
+    let message = post.fired.into_inbound();
+    assert_eq!(
+        message
+            .message_id
+            .wake_origin()
+            .unwrap()
+            .batch()
+            .unwrap()
+            .writer()
+            .unwrap()
+            .principal
+            .as_str(),
+        "alice"
+    );
+    assert!(
+        matches!(message.message_id.owed(),Some(crate::wake::Owed::Post(text)) if text=="reply")
+    );
+    post.ticket.settle(HANDLED).unwrap();
+    let (text, _) = begun(
+        &retry,
+        only(retry.take_due(retry.next_at().unwrap()).unwrap()),
+    );
+    assert!(text.contains("question-43"));
+}
+
+#[test]
+fn a_full_comment_queue_preserves_the_active_writer_and_renewal_stops_only_future_comments() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let anchor = subscription_anchor();
+    let watch = || request(subscription_target("acme/widget", 17), "watch note".into());
+    store
+        .subscribe(anchor.clone(), watch(), now, FOLLOWED)
+        .unwrap();
+    assert!(!store.follows(&comment(1, "alice"), now));
+    let mut enabled = watch();
+    enabled.comments = true;
+    store
+        .subscribe(anchor.clone(), enabled, now, FOLLOWED)
+        .unwrap();
+    store.hear(&comment(1, "alice"), now).unwrap();
+    let (_, ticket) = begun(&store, only(store.take_due(now).unwrap()));
+    for id in 2..=34 {
+        store.hear(&comment(id, "bob"), now).unwrap();
+    }
+    store.subscribe(anchor, watch(), now, FOLLOWED).unwrap();
+    assert!(!store.follows(&comment(35, "bob"), now));
+    ticket.settle(HANDLED).unwrap();
+    for id in 4..=34 {
+        let (text, ticket) = begun(&store, only(store.take_due(now).unwrap()));
+        assert!(text.ends_with(&format!("question-{id}")), "{text}");
+        ticket.settle(HANDLED).unwrap();
+    }
+    assert!(store.take_due(now).unwrap().fired.is_empty());
+}
+
+#[test]
+fn restored_jobs_keep_the_comment_destination_and_numeric_owner_across_renames() {
+    use dekopon_broker_protocol::{CommentOrigin, Trigger};
+    use dekopon_core::AttestedSubject;
+    let mut message = owned_slack_message("request", false);
+    let origin = CommentOrigin {
+        destination: message.subject.clone(),
+        principal: "writer".parse().unwrap(),
+        target: subscription_target("acme/widget", 17),
+    };
+    message.comment = Some(Box::new(origin.clone()));
+    message.subject = AttestedSubject::github_user("old", 42).unwrap();
+    let owner = crate::jobs::JobOwner::of(&message);
+    let anchor = Anchor::for_job(&message, &journal_route()).unwrap();
+    let saved = serde_json::to_string(&anchor.row()).unwrap();
+    let restored = Anchor::restored(serde_json::from_str(&saved).unwrap()).unwrap();
+    let claim = restored.claim(Trigger::Job);
+    assert_eq!(claim.subjects, message.subject);
+    assert_eq!(claim.comment.as_deref(), Some(&origin));
+    assert_eq!(
+        crate::jobs::JobOwner::from_claim(&claim),
+        Some(owner.clone())
+    );
+    let mut job = restored.job_inbound(dekopon_process::JobId::new(1), "done".into(), None);
+    assert_eq!(job.comment, message.comment);
+    assert_eq!(job.reply, message.reply);
+    job.subject = AttestedSubject::github_user("new", 42).unwrap();
+    assert_eq!(crate::jobs::JobOwner::of(&job), owner);
+    assert!(restored.same_thread(&Anchor::for_job(&job, &journal_route()).unwrap()));
+    job.subject = AttestedSubject::github_user("old", 43).unwrap();
+    assert_ne!(crate::jobs::JobOwner::of(&job), owner);
+    job.subject = message.subject;
+    job.comment.as_mut().unwrap().principal = "other".parse().unwrap();
+    let rebound = Anchor::for_job(&job, &journal_route()).unwrap();
+    assert!(!restored.same_thread(&rebound));
+    let saved_owner = serde_json::to_string(&owner).unwrap();
+    let helper = serde_json::from_str::<crate::jobs::JobOwner>(&saved_owner).unwrap();
+    assert_eq!(helper, owner);
+    assert_ne!(crate::jobs::JobOwner::of(&job), helper);
+    assert_eq!(
+        crate::jobs::JobOwner::from_claim(&rebound.claim(Trigger::Job)),
+        Some(crate::jobs::JobOwner::of(&job))
+    );
+}
+
+#[test]
+fn removing_the_leading_comments_link_leaves_only_the_other_links_run_for_the_script() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let anchor = subscription_anchor();
+    let now = SystemTime::now();
+    let mut watch = request(subscription_target("acme/widget", 17), "note".into());
+    watch
+        .links
+        .push("https://github.com/acme/widget/issues/18".parse().unwrap());
+    watch.comments = true;
+    watch.script = Some("echo only-runs".into());
+    let Subscribed::New(summary) = store
+        .subscribe(anchor.clone(), watch, now, FOLLOWED)
+        .unwrap()
+    else {
+        panic!("new watch")
+    };
+    let mut question = comment(42, "alice");
+    let other = subscription_target("acme/widget", 18);
+    question.numbers = vec![other.number];
+    if let News::Comment(comment) = &mut question.news {
+        comment.writer.target = other;
+    }
+    store.hear(&question, now).unwrap();
+    let mut due = store.take_due(now).unwrap();
+    assert!(due.ticks.is_empty());
+    let waiting = due.fired.pop().unwrap();
+    store
+        .cancel_subscription(&anchor, Some(&anchor), summary.id, Some(&summary.links[1]))
+        .unwrap();
+    assert!(!store.follows(&question, now));
+    waiting.ticket.settle(HANDLED).unwrap();
+    store.hear(&finished(44, 1), now).unwrap();
+    let crate::wake::Resolved::Fired(delivery) = run_check(one_check(&store, now), &store, now)
+    else {
+        panic!("ready")
+    };
+    let (text, _) = begun(&store, *delivery);
+    assert!(
+        text.contains("only-runs")
+            && text.contains("#44 finished")
+            && !text.contains("question-42")
+    );
 }
 
 fn copy_wakes(directory: &Path, killed: &Path) {
@@ -892,10 +1144,14 @@ async fn session_wakes(
     message: &InboundMessage,
     events: Value,
     ids: Value,
+    receives: Option<Value>,
 ) -> crate::wake::SessionWakes {
     let mut document = document(directory);
     document["transports"][0] =
         json!({"kind":"githubWebhook","name":"github","bind":"127.0.0.1:9080","secretEnv":"PATH"});
+    if let Some(receives) = receives {
+        document["transports"][0]["receives"] = receives;
+    }
     document["routes"][0]["transport"] = json!("github");
     document["routes"][0]["memory"] = json!({"mode":"oneShot"});
     document["routes"][0]["conversation"] =
@@ -932,13 +1188,43 @@ async fn asks_to_follow(
     events: Value,
     ids: Value,
 ) -> Result<Subscribed, WakeRefusal> {
-    session_wakes(temporary().path(), message, events, ids)
+    session_wakes(temporary().path(), message, events, ids, None)
         .await
         .with_speaker(message, None)
         .subscribe(
             request(subscription_target("acme/widget", 17), "note".into()),
             &wakes::probe_tree(),
         )
+}
+
+#[tokio::test]
+async fn consent_for_a_watch_without_comments_does_not_cover_comment_turns() {
+    let directory = temporary();
+    let message = wakes::slack_message("follow");
+    let wakes = session_wakes(
+        directory.path(),
+        &message,
+        json!(["workflow_run"]),
+        json!(["acme.widget"]),
+        Some(json!({"acme":["workflow_run","pull_request","issue_comment"]})),
+    )
+    .await
+    .with_speaker(&message, Some(&"alice".parse().unwrap()));
+    let offer = |comments| {
+        let mut watch = request(subscription_target("acme/widget", 42), "review".into());
+        watch.comments = comments;
+        watch.consent = dekopon_agent::wake::WatchConsent::Suggested;
+        let Err(WakeRefusal::Offer(question)) = wakes.subscribe(watch, &wakes::probe_tree()) else {
+            panic!("expected confirmation")
+        };
+        assert_eq!(question.question.contains("registered writers"), comments);
+        let dekopon_shell::QuestionKind::ConfirmRepeat(key) = question.kind else {
+            panic!("expected a repeating watch proposal")
+        };
+        key
+    };
+    assert_ne!(offer(false), offer(true));
+    assert!(wakes.list_subscriptions().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -972,6 +1258,7 @@ async fn only_a_personal_watch_owner_can_join_and_only_for_an_explicit_request()
             message,
             json!(["workflow_run"]),
             json!(["acme.widget"]),
+            None,
         )
         .await
         .with_speaker(message, Some(&owner));
@@ -1035,6 +1322,7 @@ async fn workflow_and_branch_links_need_workflow_run_before_consent() {
         &message,
         json!(["pull_request"]),
         json!(["acme.widget"]),
+        None,
     )
     .await
     .with_speaker(&message, None);
@@ -1116,7 +1404,7 @@ pub(super) fn subscription_wake() -> InboundMessage {
                 Vec::new(),
                 None,
             )
-            .all(),
+            .leading_batch(),
         ),
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
