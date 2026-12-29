@@ -131,7 +131,12 @@ struct Observation {
     catchup: Option<SystemTime>,
 }
 
+#[cfg(test)]
+pub(crate) const DELIVERY_PROBE: &str = r#"{"type":"test_probe"}"#;
+
 struct Socket {
+    #[cfg(test)]
+    probe: Option<tokio::sync::oneshot::Receiver<super::PendingDelivery>>,
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
     first_envelope: Option<UnixMillis>,
 }
@@ -296,6 +301,15 @@ impl SlackTransport {
     async fn pump(&mut self) -> Result<(), TransportError> {
         let deadline = self.deadline;
         let socket = self.socket.as_mut().ok_or(TransportError::Closed)?;
+        #[cfg(test)]
+        if let Some(probe) = socket.probe.take() {
+            let pending = timeout(deadline, probe).await.unwrap().unwrap();
+            socket
+                .stream
+                .send(Message::binary(serde_json::to_vec(&pending).unwrap()))
+                .await
+                .unwrap();
+        }
         let frame = tokio::select! {
             biased;
             released = async {
@@ -335,6 +349,13 @@ impl SlackTransport {
                 return Err(TransportError::Closed);
             }
         };
+        #[cfg(test)]
+        if frame.as_str() == DELIVERY_PROBE {
+            let (reply, probe) = tokio::sync::oneshot::channel();
+            socket.probe = Some(probe);
+            self.pending.push_back(TransportEvent::Probe(reply));
+            return Ok(());
+        }
         let read_at = UnixMillis::now();
         let frame =
             serde_json::from_str::<Value>(&frame).map_err(TransportError::MalformedResponse)?;
@@ -1365,6 +1386,8 @@ async fn open_socket(url: &str) -> Result<Socket, TransportError> {
         }
     }
     Ok(Socket {
+        #[cfg(test)]
+        probe: None,
         stream: socket,
         first_envelope: None,
     })

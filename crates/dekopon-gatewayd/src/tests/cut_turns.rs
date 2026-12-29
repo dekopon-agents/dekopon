@@ -54,7 +54,7 @@ impl World {
             world.asked().len() == asked && world.written().contains("sleep 60")
         })
         .await;
-        self.settled().await;
+        self.observation_window().await;
     }
 
     async fn cut_in(&self, how: End, message: &Value) {
@@ -160,8 +160,9 @@ async fn a_cut_turn_goes_on_once_with_its_finished_steps_and_no_command_runs_aga
         }
         world.logs.clear();
         let second = world.start().await;
-        world.caught_up(1).await;
+        world.wait_for_catchup_reports(1).await;
         world.answers(2).await;
+        assert_eq!(world.scripts_here(), 0, "a command ran again after {how:?}");
         assert_eq!(world.posted(), [GOES_ON, "answer 3"]);
         assert_eq!(world.asked().len(), 3, "{:#?}", world.asked());
         let shown = world.shown();
@@ -190,7 +191,6 @@ async fn a_cut_turn_goes_on_once_with_its_finished_steps_and_no_command_runs_aga
         assert!(!shown.contains("third-44"), "{shown}");
         assert_eq!(shown.matches(NOTE).count(), 1);
         assert_eq!(shown.matches("file the release notes").count(), 1);
-        assert_eq!(world.scripts_here(), 0);
         assert!(world.running().is_empty());
         second.stop().await;
     }
@@ -213,7 +213,7 @@ async fn a_turn_that_went_on_and_is_cut_again_waits_for_the_person() {
                 world.asked().len() == 3 && world.written().contains("sleep 50")
             })
             .await;
-        world.settled().await;
+        world.observation_window().await;
         second.end().await;
         let third = world.start().await;
         world.answers(2).await;
@@ -259,7 +259,7 @@ async fn a_kill_on_either_side_of_the_mark_gets_one_answer() {
                 world.set_marks(before);
             }
             let second = world.start().await;
-            world.caught_up(2).await;
+            world.wait_for_catchup_reports(2).await;
             world.answers(3).await;
             assert_eq!(world.posted()[1..], [GOES_ON, "answer 4"], "{channel}");
             assert_eq!(world.shown().matches("file the notes").count(), 1);
@@ -491,7 +491,7 @@ async fn only_a_late_preview_taken_by_the_model_marks_its_post_after_a_cut() {
             "ts": ago(0), "message": post});
         world.deliver(&late);
         world.acknowledged(&late).await;
-        world.settled().await;
+        world.observation_window().await;
         assert!(!world.shown().contains(TITLE));
         world.see(|chats| {
             chats.parked.clear();
@@ -626,7 +626,7 @@ async fn a_line_written_while_dekopon_was_down_joins_the_turn_that_goes_on() {
     world.post(&said(DIRECT, Some(ts(&request)), ASKER, "and tag it 1.2"));
     world.see(|chats| chats.parked.insert(("model", "")));
     let second = world.start().await;
-    world.caught_up(1).await;
+    world.dispatched_while_parked(1).await;
     world
         .until("the turn that goes on is at work", |world| {
             world.asked().len() == 3
@@ -664,7 +664,7 @@ async fn a_follow_the_cut_turn_asked_for_holds() {
                 world.asked().len() == 2 && world.written().contains("sleep 60")
             })
             .await;
-        world.settled().await;
+        world.observation_window().await;
         first.end().await;
         if channel == PRIVATE {
             assert!(world.shown().contains(TITLE));
@@ -747,7 +747,7 @@ async fn a_request_nothing_kept_is_asked_for_again() {
         world
             .until("the model is asked", |world| world.asked().len() == 1)
             .await;
-        world.settled().await;
+        world.observation_window().await;
         assert!(!world.written().contains("file the release notes"));
         first.stop().await;
         world.see(|chats| chats.parked.clear());
@@ -937,7 +937,7 @@ async fn a_persons_stop_ends_the_turn_that_went_on_for_good() {
                 world.asked().len() == asked && world.written().contains("sleep 50")
             })
             .await;
-        world.settled().await;
+        world.observation_window().await;
         world.say(&said(
             DIRECT,
             (!main_box).then(|| ts(&request)),
@@ -1539,7 +1539,7 @@ async fn a_failed_resumption_keeps_the_message_and_file_that_joined_its_job_repo
             world.written().contains("Printed")
         })
         .await;
-    world.settled().await;
+    world.observation_window().await;
     first.end().await;
     let mut added = said(DIRECT, Some(ts(&request)), ASKER, "and tag it 1.2");
     added["files"] = json!([{"id":"F0123", "name":"tags.txt", "mimetype":"text/plain", "size":9,
@@ -1550,7 +1550,7 @@ async fn a_failed_resumption_keeps_the_message_and_file_that_joined_its_job_repo
         chats.refused.insert(("model", ""), Refusal::Once("login"));
     });
     let second = world.start().await;
-    world.caught_up(1).await;
+    world.dispatched_while_parked(1).await;
     world
         .until("the resumed request reached the model", |world| {
             world.asked().len() == 2
@@ -1727,7 +1727,7 @@ async fn a_repeat_choice_survives_a_full_queue_and_a_killed_gateway() {
     let waiting = said(ROOM, None, ASKER, "<@U0BOTBOT> waiting");
     world.say(&waiting);
     world.acknowledged(&waiting).await;
-    world.settled().await;
+    world.observation_window().await;
     world.press_never();
     world
         .until("the press cannot start a turn", |w| {
@@ -1772,14 +1772,14 @@ async fn a_main_box_stop_after_a_choice_names_the_original_request() {
                     })
                 })
                 .await;
-            world.settled().await;
+            world.observation_window().await;
         } else {
             world
                 .until("the choice is running", |w| w.asked().len() == 2)
                 .await;
         }
         world.say(&said(DIRECT, None, ASKER, "stop"));
-        world.answers(3).await;
+        world.answers_during_work(3).await;
         gateway.terminate().unwrap();
         assert_eq!(world.asked().len(), 2);
         let posted = world.posted();
