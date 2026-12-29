@@ -76,18 +76,17 @@ The model proposes; a separate broker authorizes and executes provider effects.
 
 ## Committed direction
 
-Decided by the owner. Design new work against these; a change that moves away from one stops for
-a human decision.
+The owner has decided these. Design new work to fit them, and stop for a human decision before
+moving away from one.
 
-- **No call-site rules.** Anything that can run, runs from any depth: a model's script, a
-  provider, a nested provider, a job. Bounds are memory, time, output and the turn's call budget,
-  shared by the whole tree. Authority is not a call site: the broker authorizes every invocation
+- **No rules based on where a call is made.** Anything that can run may be called at any depth: from
+  a model's script, a provider, a nested provider or a job. The limits are memory, time, output and
+  the turn's call budget, shared by the whole tree of calls. The broker authorizes every invocation
   for the person and agent, including probes.
-- **Streams only.** A provider's output is its stdout. No contract offers a returned value beside
-  a stream, a buffered call beside a streaming one, or a shim for the previous epoch.
-- **Serving beats recording.** Telemetry is best effort: a full queue drops and counts, and
-  nothing in a serving path waits on an exporter. One complete trace per message is the aim,
-  never a reason to stall a reply.
+- **Provider output is streamed.** A provider's output is its stdout. No contract offers a returned
+  value beside a stream, a buffered call beside a streaming one, or a shim for the previous epoch.
+- **Replies come before telemetry.** Traces should be complete, but a full queue drops records and
+  counts them, and nothing in a serving path waits on an exporter.
 
 ## Proportionate remedies
 
@@ -101,27 +100,28 @@ Audits and plans default to over-building, and the owner reels them back. Before
   registries, negative-fixture suites or per-boundary inventory docs. The exceptions are the
   dependency-boundary gates and the documentation word budget ([Documentation](#documentation)).
   A report-only workflow that never fails a PR is not a checker script.
-- **Fail fast, one rich trace record, a reset path.** No quarantine, integrity MACs or detection
-  that cannot fix anything ([non-goals](docs/design.md#non-goals)).
+- **Fail fast, with one detailed trace record and a reset path.** No quarantine, integrity MACs or
+  detection that cannot fix anything ([non-goals](docs/design.md#non-goals)).
 - **Calibrate severity to the reference deployment:** the maintainer's Raspberry Pi, a small ARM64
   box for integration, development and everyday utility, used by a few trusted people. Owner-only
   and dev-only paths are P3; a process-killing input is P1 whatever the path.
 - **Compatibility is a constraint only when the owner set it.** Everything is pre-1.0; breakage in
-  core and providers is expected. Before designing around a break, ask what breaking it would delete.
+  core and providers is expected. Before designing around a break, ask what the break would delete.
 - **Fix it where it runs first.** A defect found in the chart is fixed in the deployment's values
-  first; the chart fix rides the next release.
+  first; the chart fix goes into the next release.
 - **Recommend; don't enumerate.** Bring one proposal plus the few decisions only the owner can make.
 
 ## Designing contracts
 
-How the owner shapes names, config keys, grammars and policy. Bring a design already shaped this way.
+The owner designs names, config keys, grammars and policy as follows. Bring a design that already
+fits.
 
-- **Familiar over clever.** Prefer a shape engineers already know (colon-delimited, ARN-style
-  names; `*` as a whole-field wildcard) over a private grammar that needs escapes.
+- **Use familiar formats.** Prefer one engineers already know (colon-delimited, ARN-style names; `*`
+  as a whole-field wildcard) over a private grammar that needs escapes.
 - **Humans first.** What people type and paste must work: accept mixed case and normalize, keep a
   service's own ids verbatim, default to readable names, and make stable numeric ids an opt-in.
-- **Every field earns its place.** Ask what checks a field. A field or label nothing checks is
-  noise; delete it.
+- **Keep only fields that something checks.** A field or label that nothing checks is clutter;
+  delete it.
 - **Say it once, where it belongs.** Each fact lives in the one file that owns it: constraint sets
   and the secret map say how, Cedar says who. A design that restates config in policy, or repeats a
   key on every capability, is not done.
@@ -134,8 +134,8 @@ How the owner shapes names, config keys, grammars and policy. Bring a design alr
   naming a secret.
 - **Decide now what would force a rewrite; ignore what would not.** Name the foreseeable changes
   that would break a format and settle them up front; cut speculative gates and checks.
-- **Fail forward in one move.** Prefer a reset over a permanent second spelling, a one-shot
-  cutover over a dual-read window, and one release over several.
+- **Fail forward in one move.** Prefer a reset over supporting two spellings forever, a single
+  cutover over a period of reading both formats, and one release over several.
 - **Explain the mechanism before asking.** Show real config before and after and what each field
   does; the owner decides from examples, not abstractions.
 
@@ -189,7 +189,7 @@ How the owner shapes names, config keys, grammars and policy. Bring a design alr
 
 ## Documentation
 
-Docs are for humans: what a principal engineer cannot derive from the code. Agents read the code,
+Docs tell humans what a principal engineer cannot derive from the code. Agents read the code,
 `check`, `--help` and this file. These rules are hard; a change that breaks one is not merged.
 
 **When to document.** Write a doc, a README section or a comment only for:
@@ -203,7 +203,7 @@ Docs are for humans: what a principal engineer cannot derive from the code. Agen
 - a security limit: what Dekopon deliberately does not protect;
 - a step a human performs outside the repository.
 
-Everything else is the code, `check` and `--help`. Errors are loud and name the key.
+Errors are loud and name the key.
 
 1. **Budget.** Tracked Markdown, except the files the `docs` CI job excludes (`CHANGELOG.md`, this
    file, agent skills and fixtures), stays within the word budget that job enforces, with at most seven Markdown
@@ -233,8 +233,8 @@ Everything else is the code, `check` and `--help`. Errors are loud and name the 
 
 ## Rust guidelines
 
-The tone of dekopon's Rust, for any agent that writes it. Where a rule and the surrounding code
-disagree, match the code and say so in the PR. Each rule: one sentence of why, then the pair to
+These rules set the style for any agent that writes Dekopon's Rust. Where a rule and the surrounding
+code disagree, match the code and say so in the PR. Each rule: one sentence of why, then the pair to
 mirror.
 
 ### Authority
@@ -303,7 +303,7 @@ Two `u64`s that mean different things must not be swappable.
 
 ### Panics
 
-The broker holds the credentials; one bad frame must not take it down.
+The broker holds the credentials, so one bad frame must not crash it.
 
 - Yes: `let file = guard.as_mut().ok_or(BlobError::Reclaimed)?;`
 - No: `guard.as_mut().expect("owner holds a file")`, `frame[0..4]` on peer bytes, `.unwrap()` on a socket.
@@ -337,7 +337,7 @@ Every task, thread, queue and lock has an owner, a bound and a shutdown path. Be
 apply [Delete before adding](#proportionate-remedies).
 [`clippy.toml`](clippy.toml) bans the raw forms below through `disallowed-methods` and
 `disallowed-types`, beside the workspace `await_holding_*` lints. A production use needs a site
-`#[expect(clippy::disallowed_methods, reason = "owner: …; bound: …")]`: the reason is the registry,
+`#[expect(clippy::disallowed_methods, reason = "owner: …; bound: …")]`: the reason is the record,
 and rustc fails an expectation that stops firing. Raw Tokio blocking spawns are confined to
 `dekopon_concurrency::offload`. Tests are exempt at each crate root.
 With telemetry, every take is counted by call site. Waits and holds of 1 ms or more emit

@@ -5,38 +5,38 @@ and [security limits](security-model.md).
 
 ## Constitution
 
-Three goals, in priority order. A change is judged by which one it serves; a subsystem that serves
-none is a deletion candidate, however well built.
+Dekopon has three goals, in priority order. A change is judged by which goal it serves. A subsystem
+that serves none is a candidate for deletion, however well built.
 
-1. **Credentials the agent never holds.** A model can name a secret; it can't read one. Secret bytes
+1. **Credentials the agent never holds.** A model can name a secret but can't read it. Secret values
    stay in the broker, out of the model, shell, gateway, wire protocol, provider memory and
-   telemetry. The broker's native HTTP engine injects a credential after the provider has built its
+   telemetry. The broker's own HTTP engine adds a credential after the provider has built its
    request. The endpoint you authorize receives it, so you're trusting that endpoint.
 2. **One trace per message.** From the telemetry store an operator can reconstruct a run: the
    message and its sender, prompts and answers, the script, each command and its output, every
    decision, provider input and output, and HTTP egress, all under the message's W3C trace id. Only
-   secret bytes and the daemons' own credentials are left out. The trace is the aim, never a reason
-   to stall a reply.
-3. **Extensible through Wasm providers.** A capability arrives as an out-of-tree component with a
-   manifest and command words, run under the owner's constraints. Nothing in this tree grows to add
-   one.
+   secret values and the daemons' own credentials are left out. Recording is best effort: a reply
+   never waits for it.
+3. **Extensible through Wasm providers.** Capabilities come from components outside this
+   repository, each with a manifest and command words, run under the owner's constraints. Nothing in
+   this tree grows to add one.
 
 ### Non-goals
 
-An argument to keep or add code on any of these grounds is rejected.
+These are never reasons to keep or add code.
 
 - **Idempotency, exactly-once, duplicate-effect defense, automatic command retries.** A failed command
   goes back to the model, which decides whether to try again. The client may retry a model call
   whose output nobody saw. A turn cut by a stop or a crash leaves its record. The agent is told and
   decides; the gateway repeats nothing.
-- **Reconciliation, quarantine, tamper detection.** A failure fails fast, leaves
-  one trace record and has a reset path. Detection that can't fix anything isn't built.
-- **An authorized endpoint that transforms what it received.** The broker refuses a response that
-  carries the raw credential. An endpoint that re-encodes it is trusted by your choice of endpoint.
-- **End-user privacy from the operator.** Telemetry has no metadata-only mode. A person talking to a
-  Dekopon agent is talking to its operator.
-- **A compromised host, root, or a hostile process under the broker's UID.**
-- **Production-sandbox claims for Wasmtime.**
+- **Reconciliation, quarantine, tamper detection.** A failing operation stops at once, leaves one
+  trace record and has a reset path. Detection that can't fix anything isn't built.
+- **Protection from an authorized endpoint that transforms what it received.** The broker refuses a
+  response that carries the raw credential, but you must trust the endpoint not to re-encode it.
+- **End-user privacy from the operator.** The operator can read what people tell an agent; telemetry
+  has no metadata-only mode.
+- **Protection from a compromised host, root, or a hostile process under the broker's UID.**
+- **Claiming Wasmtime is a production sandbox.**
 
 ## Authority flow
 
