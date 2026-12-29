@@ -575,12 +575,15 @@ impl<'a> Answer<'a> {
             .show("stream-discard", None, stream.discard(message))
             .await
         {
-            Err(CallFailure::Skipped) => Some(Instant::now() + stream.limits().min_interval),
+            Err(CallFailure::Skipped) => {}
+            Err(CallFailure::Refused(TransportError::Service { code }))
+                if matches!(code.as_str(), "http-429" | "retry-after") => {}
             Ok(()) | Err(CallFailure::Late | CallFailure::Refused(_)) => {
                 self.message = None;
-                None
+                return None;
             }
         }
+        Some(Instant::now() + stream.limits().min_interval)
     }
 
     async fn discard_before_post(&mut self) {

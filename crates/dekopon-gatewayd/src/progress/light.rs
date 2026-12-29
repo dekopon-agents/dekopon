@@ -5,7 +5,10 @@ use crate::{
     routes::BoundRoute,
     transport::{ChatDriver, InboundMessage, LivenessTarget, Status},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 use tokio::{
     sync::{oneshot, watch},
     time::Instant,
@@ -110,6 +113,9 @@ impl Light {
             && let Ok(mut old) = dekopon_concurrency::wait("progress.sign", rx).await
         {
             if old.target == self.target && old.settings == self.settings {
+                if old.status_active {
+                    calls.visible.store(true, Ordering::Relaxed);
+                }
                 *self = old;
                 return;
             }

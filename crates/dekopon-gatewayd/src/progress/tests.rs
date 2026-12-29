@@ -81,6 +81,7 @@ struct Recorder {
     refuse_typing: AtomicU32,
     refuse_status_text: AtomicU32,
     refuse_reaction: AtomicU32,
+    discard_error: Mutex<Option<TransportError>>,
     hold_discard: AtomicU32,
     hold_progress: AtomicU32,
     hold_status: AtomicU32,
@@ -364,7 +365,11 @@ impl TextStream for Surfaces {
         }))
     }
 
-    async fn discard(&self, _message: &MessageRef) -> Result<(), TransportError> {
+    async fn discard(&self, message: &MessageRef) -> Result<(), TransportError> {
+        assert_eq!(message.id, "s0");
+        if let Some(error) = self.recorder.discard_error.lock().take() {
+            return Err(error);
+        }
         self.recorder.held(&self.recorder.hold_discard)?;
         self.recorder.push(Call::StreamDiscard);
         Ok(())
@@ -3762,55 +3767,131 @@ fn long_delta() -> ProgressEvent {
 #[tokio::test(start_paused = true)]
 async fn a_steered_stream_waits_for_discard_before_replacement_even_at_the_end() {
     for (redraw, skips) in [(false, 2), (true, 2), (false, u32::MAX)] {
-        let mut h = start(
-            Offers(&[Surface::Stream]),
-            ProgressDetail::Plain,
-            liveness(true),
-        );
-        let text = recorded_delta();
-        let delta = ProgressEvent::TextDelta {
-            turn: 1,
-            cumulative_chars: text.as_str().chars().count(),
-            text: text.clone(),
-        };
-        h.sink.emit(started());
-        h.sink.emit(delta.clone());
-        settle().await;
-        h.recorder.hold_discard.store(skips, Ordering::Relaxed);
-        h.sink.emit(ProgressEvent::Steered { turn: 1 });
+        check_stream_discard(redraw, skips, None).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_delete_precedes_stream_redraw() {
+    for code in ["http-429", "retry-after"] {
+        check_stream_discard(true, 1, Some(code)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_delete_precedes_final_delivery() {
+    for code in ["http-429", "retry-after"] {
+        check_stream_discard(false, 1, Some(code)).await;
+    }
+}
+
+async fn check_stream_discard(redraw: bool, skips: u32, refusal: Option<&'static str>) {
+    let mut h = start(
+        Offers(&[Surface::Stream]),
+        ProgressDetail::Plain,
+        liveness(true),
+    );
+    let text = recorded_delta();
+    let delta = ProgressEvent::TextDelta {
+        turn: 1,
+        cumulative_chars: text.as_str().chars().count(),
+        text: text.clone(),
+    };
+    h.sink.emit(started());
+    h.sink.emit(delta.clone());
+    settle().await;
+    *h.recorder.discard_error.lock() =
+        refusal.map(|code| TransportError::Service { code: code.into() });
+    h.recorder.hold_discard.store(skips, Ordering::Relaxed);
+    h.sink.emit(ProgressEvent::Steered { turn: 1 });
+    if redraw || refusal.is_none() {
         h.sink.emit(delta);
         advance(Duration::from_secs(2)).await;
-        let first = Call::Stream(text.as_str().into());
-        assert_eq!(h.recorder.calls(), std::slice::from_ref(&first));
-        if redraw {
-            advance(Duration::from_secs(2)).await;
-            advance(Duration::from_secs(2)).await;
-        }
-        let answer = format!("{} and more", text.as_str());
-        let delivery = h
-            .policy
-            .terminal(Terminal::Answered(OutboundReply::text(&answer)))
-            .await;
-        if skips == u32::MAX {
-            assert_eq!(
-                delivery.failure(),
-                Some(TransportError::ProgressCooldown.category())
-            );
-            assert_eq!(
-                h.recorder.calls(),
-                [first, Call::Reply("I couldn't deliver my answer.".into())]
-            );
-            continue;
-        }
-        assert!(delivery.accepted());
-        let mut expected = vec![first.clone(), Call::StreamDiscard];
-        if redraw {
-            expected.extend([first, Call::StreamFinalize(answer)]);
-        } else {
-            expected.push(Call::Reply(answer));
-        }
-        assert_eq!(h.recorder.calls(), expected);
     }
+    let first = Call::Stream(text.as_str().into());
+    assert_eq!(h.recorder.calls(), std::slice::from_ref(&first));
+    if redraw {
+        advance(Duration::from_secs(2)).await;
+        advance(Duration::from_secs(2)).await;
+    }
+    let answer = format!("{} and more", text.as_str());
+    let delivery = h
+        .policy
+        .terminal(Terminal::Answered(OutboundReply::text(&answer)))
+        .await;
+    if skips == u32::MAX {
+        assert_eq!(
+            delivery.failure(),
+            Some(TransportError::ProgressCooldown.category())
+        );
+        assert_eq!(
+            h.recorder.calls(),
+            [first, Call::Reply("I couldn't deliver my answer.".into())]
+        );
+        return;
+    }
+    assert!(delivery.accepted());
+    let mut expected = vec![first.clone(), Call::StreamDiscard];
+    if redraw {
+        expected.extend([first, Call::StreamFinalize(answer)]);
+    } else {
+        expected.push(Call::Reply(answer));
+    }
+    assert_eq!(h.recorder.calls(), expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_inheriting_a_visible_waiting_light_posts_the_native_stop_once() {
+    use crate::tests::{model_config, owned_slack_message, route};
+
+    let mut route = route(model_config());
+    route.indicators.clear();
+    let mut message = owned_slack_message("One more thing", true);
+    message.liveness = Some(slack_target());
+    let sign = super::SignInputs::of(&route, &message).unwrap();
+    let (waiting, shown) = super::WaitingSign::raise(Box::new(sign));
+    let (recorder, driver) = test_driver(
+        Offers(&[Surface::Status, Surface::StatusText, Surface::Slack]),
+        Duration::ZERO,
+    );
+    let cancel = SessionCancellation::new();
+    let mut input = inputs(
+        Arc::clone(&driver),
+        ProgressDetail::Plain,
+        Arc::default(),
+        cancel.clone(),
+        None,
+    );
+    input.target = message.liveness;
+    input.reply = ReplyTarget::Slack {
+        channel: SLACK_CHANNEL.into(),
+        thread_ts: Some(SLACK_THREAD.into()),
+    };
+    input.visibility = super::Visibility::FollowWork;
+    input.sign = Some(waiting);
+    let (mut policy, sink) = ProgressPolicy::start(input);
+    sink.emit(started());
+    sink.work_started();
+    shown.show(driver).await;
+    settle().await;
+    assert_eq!(recorder.calls(), [Call::Status(Status::Working)]);
+    assert!(cancel.cancel(CancelSource::User {
+        via: CancelVia::NativeStop
+    }));
+    settle().await;
+    policy.terminal(Terminal::Silent).await;
+    assert_eq!(
+        recorder.calls(),
+        [
+            Call::Status(Status::Working),
+            Call::SlackReply(Sent {
+                text: STOPPED_REPLY.into(),
+                thread_ts: Some(SLACK_THREAD.into()),
+                ..Sent::default()
+            }),
+            Call::Status(Status::Idle),
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]
