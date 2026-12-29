@@ -335,18 +335,18 @@ broker:
   # The startup probe is also the ordering primitive: Kubernetes does not start dekopon-gatewayd until the
   # broker sidecar's startup probe succeeds.
   startupProbe:
-    periodSeconds: 5
+    periodSeconds: 1
     timeoutSeconds: 10
     # 5 minutes. Component compilation on a Raspberry Pi 5 is seconds, not minutes; the margin is
     # there because a startup probe that gives up restarts the container, and a restart loop
     # can interrupt work mid-invocation.
-    failureThreshold: 60
+    failureThreshold: 300
   readinessProbe:
     periodSeconds: 30
     timeoutSeconds: 10
     failureThreshold: 3
-  # No liveness probe, on purpose. Nothing routes traffic to this pod, so a restart fixes nothing
-  # a human would not fix better, and it would kill a broker mid-invocation.
+  # No liveness probe, on purpose. A restart fixes nothing a human would not fix better, and it
+  # would kill a broker mid-invocation.
 
 # ---------------------------------------------------------------------------------------------
 # Gateway
