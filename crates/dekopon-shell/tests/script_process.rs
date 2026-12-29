@@ -18,6 +18,7 @@ use dekopon_shell::{
     JobControl, JobRefusal, JobSeed, JobWait, ProbeRun, RunCall, RunResult, ScriptOutcome,
     StartedSeed, Streams,
 };
+use dekopon_test_support::ExportedSpans;
 use parking_lot::Mutex;
 use tracing::{field::Visit, span};
 use tracing_subscriber::{
@@ -367,6 +368,91 @@ fn a_script_its_commands_and_a_providers_own_script_are_one_trace() {
             "check: > shell.script: > shell.command:{ ...; } > shell.command:false 1",
         ]
     );
+}
+
+fn assert_command_times(spans: &ExportedSpans, outcome: &str, commands: &[(&str, Option<&str>)]) {
+    let script = spans.find("shell.script", &[]).unwrap();
+    let command = |name: &str| {
+        spans
+            .find(
+                "shell.command",
+                &[("shell.command.name", name), ("outcome", outcome)],
+            )
+            .unwrap_or_else(|| panic!("missing {outcome} command {name}"))
+    };
+    for &(name, parent) in commands {
+        let child = command(name);
+        let enclosing = parent.map(command);
+        let enclosing = enclosing.as_ref().unwrap_or(&script);
+        assert_eq!(
+            child.parent_span_id,
+            enclosing.span_context.span_id(),
+            "{name}"
+        );
+        assert!(enclosing.start_time <= child.start_time, "{name}");
+        assert!(
+            child.end_time <= enclosing.end_time,
+            "{name} outlasted {}",
+            parent.unwrap_or("shell.script")
+        );
+    }
+}
+
+#[test]
+fn a_script_span_lasts_for_its_sleep_command() {
+    let (spans, _guard) = ExportedSpans::install();
+    assert_eq!(check("sleep 2").exit_code, ExitCode::SUCCESS);
+    let script = spans.find("shell.script", &[]).unwrap();
+    let duration = script.end_time.duration_since(script.start_time).unwrap();
+    assert!(duration >= Duration::from_secs(2), "{duration:?}");
+    assert_command_times(&spans, "succeeded", &[("sleep", None)]);
+}
+
+#[test]
+fn a_function_span_lasts_through_its_child() {
+    let (spans, _guard) = ExportedSpans::install();
+    assert_eq!(check("f() { sleep 1; }; f").exit_code, ExitCode::SUCCESS);
+    assert_command_times(&spans, "succeeded", &[("sleep", Some("f")), ("f", None)]);
+}
+
+#[test]
+fn a_loop_span_lasts_through_its_child() {
+    let (spans, _guard) = ExportedSpans::install();
+    assert_eq!(
+        check("for x in 1; do sleep 1; done | cat").exit_code,
+        ExitCode::SUCCESS
+    );
+    assert_command_times(
+        &spans,
+        "succeeded",
+        &[
+            ("sleep", Some("{ ...; }")),
+            ("{ ...; }", None),
+            ("cat", None),
+        ],
+    );
+}
+
+#[test]
+fn a_deadline_closes_command_spans_before_their_parents() {
+    let (spans, _guard) = ExportedSpans::install();
+    let limits = Limits {
+        timeout: Duration::from_millis(700),
+        ..Limits::default()
+    };
+    let outcome = check_with(
+        "echo ready; f() { jq -n 'def f: f; f'; }; f",
+        limits,
+        &Provider::default(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::TIMEOUT, "{outcome:?}");
+    assert!(
+        spans
+            .find("shell.script", &[("outcome", "timed-out")])
+            .is_some()
+    );
+    assert_command_times(&spans, "succeeded", &[("echo", None)]);
+    assert_command_times(&spans, "timed-out", &[("jq", Some("f")), ("f", None)]);
 }
 
 #[test]
