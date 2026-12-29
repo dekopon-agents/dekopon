@@ -98,8 +98,8 @@ steer how the agent uses members' grants. Tool-step reasoning requires matching 
 Private threads stay separate. Group DMs share by thread unless `memory.level: channel` pools them.
 Only the current file list identifies usable files.
 
-Anyone sharing history can continue a finished subagent with what it read for the first speaker.
-Under `paranoid`, grants must match even in Slack rooms.
+Anyone sharing history can [resume finished subagents](authorization.md#message-and-mail-agents).
+`paranoid` requires matching grants even in Slack rooms.
 
 ## Big script results
 
@@ -107,8 +107,3 @@ Under `paranoid`, grants must match even in Slack rooms.
 the hidden bytes. Text attachments use the stored asset. Workspace readers share spooled files.
 Capture can drop the receipt. Removing the last stored marker releases the file. Trimming replay
 leaves it alone. Pool limits can evict it sooner. Sweeps spare live turns.
-
-## Memory never grants authority
-
-History, summaries, descriptions and pins never reach the broker as policy input; each later
-capability call is a fresh proposal authorized for the person asking now.
