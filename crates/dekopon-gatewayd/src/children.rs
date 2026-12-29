@@ -228,6 +228,7 @@ impl Children {
             .await
             .map_err(failed)?
             .with_identifiers(origin.identifiers.clone())
+            .with_role(dekopon_agent::AgentRole::Subagent)
             .with_cancel_signal(running.signal.clone());
         if let Some(assets) = &origin.assets {
             invoker =

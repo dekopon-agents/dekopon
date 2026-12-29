@@ -16,7 +16,8 @@ mod tree;
 mod usage;
 pub use threads::{ShellThreads, ThreadName, ThreadPermit};
 pub use tree::{
-    AssetChange, CallBudget, JobArtifacts, Lender, ProcessLink, Shortfall, StopNotice, TreeContext,
+    AssetChange, CallBudget, JobArtifacts, Lender, ProcessLink, ScriptOrigin, Shortfall,
+    StopNotice, TreeContext,
 };
 pub use usage::{UsageMeter, UsageTotal};
 
