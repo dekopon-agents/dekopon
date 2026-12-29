@@ -672,6 +672,7 @@ pub enum Handling {
 
 pub struct PolicyEngine {
     policies: PolicySet,
+    actions: ActionIndex,
     schema: Schema,
     entities: Entities,
     entity_types: EntityTypes,
@@ -681,6 +682,59 @@ pub struct PolicyEngine {
     secret_use: secret_use::SecretUseIndex,
     policy_count: usize,
     digest: String,
+}
+
+struct ActionIndex {
+    named: BTreeMap<String, PolicySet>,
+    any: PolicySet,
+}
+
+impl ActionIndex {
+    fn new(
+        policies: &PolicySet,
+        schema: &Schema,
+        entities: &Entities,
+    ) -> Result<Self, PolicyBuildError> {
+        let scopes = policies
+            .policies()
+            .map(|policy| (policy, policy.action_constraint()))
+            .collect::<Vec<_>>();
+        let select = |action: Option<&EntityUid>| {
+            scopes
+                .iter()
+                .filter(|(_, scope)| match scope {
+                    ActionConstraint::Any => true,
+                    ActionConstraint::Eq(uid) => action == Some(uid),
+                    ActionConstraint::In(uids) => action.is_some_and(|action| {
+                        uids.iter()
+                            .any(|uid| uid == action || entities.is_ancestor_of(uid, action))
+                    }),
+                })
+                .map(|(policy, _)| *policy)
+                .collect::<Vec<_>>()
+        };
+        let subset = |selected: Vec<&cedar_policy::Policy>| {
+            PolicySet::from_policies(selected.into_iter().cloned()).map_err(|source| {
+                PolicyBuildError::Parse {
+                    messages: vec![source.to_string()],
+                    offsets: Vec::new(),
+                }
+            })
+        };
+        let any = subset(select(None))?;
+        let mut named = BTreeMap::new();
+        for action in schema.actions() {
+            let selected = select(Some(action));
+            if selected.len() > any.num_of_policies() {
+                named.insert(action.id().unescaped().to_owned(), subset(selected)?);
+            }
+        }
+        Ok(Self { named, any })
+    }
+
+    fn for_action(&self, action: &str) -> &PolicySet {
+        self.named.get(action).unwrap_or(&self.any)
+    }
 }
 
 enum PermitReach {
@@ -841,22 +895,24 @@ impl PolicyEngine {
 
         let entities = build_entities(&effective, &schema, &secret_use)?;
         let digest = policy_digest(&policies, world, &unresolved)?;
+        let actions = ActionIndex::new(&policies, &schema, &entities)?;
 
-        Ok((
-            Self {
-                policy_count,
-                policies,
-                schema,
-                entities,
-                entity_types: EntityTypes::parse()?,
-                authorizer: Authorizer::new(),
-                referenced_capabilities,
-                permit_reach,
-                secret_use,
-                digest,
-            },
-            unresolved,
-        ))
+        let engine = Self {
+            policy_count,
+            policies,
+            actions,
+            schema,
+            entities,
+            entity_types: EntityTypes::parse()?,
+            authorizer: Authorizer::new(),
+            referenced_capabilities,
+            permit_reach,
+            secret_use,
+            digest,
+        };
+        #[cfg(test)]
+        tests::assert_action_decisions(&engine, &effective);
+        Ok((engine, unresolved))
     }
 
     #[must_use]
@@ -898,6 +954,7 @@ impl PolicyEngine {
         facts: Option<HttpRequestFacts>,
     ) -> PolicyDecision {
         let facts = facts.map_or(RequestFacts::Absent, RequestFacts::Known);
+        let policies = self.actions.for_action(request.target.action());
         let entities = match self.request_entities(&request.target) {
             Ok(entities) => entities,
             Err(error) => return PolicyDecision::refused(&error),
@@ -908,7 +965,13 @@ impl PolicyEngine {
         };
         let response = self
             .authorizer
-            .is_authorized(&cedar_request, &self.policies, &entities);
+            .is_authorized(&cedar_request, policies, &entities);
+        #[cfg(test)]
+        assert_eq!(
+            response,
+            self.authorizer
+                .is_authorized(&cedar_request, &self.policies, &entities)
+        );
         let mut erroring_policy_ids = response
             .diagnostics()
             .errors()
