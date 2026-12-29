@@ -941,6 +941,8 @@ async fn run_child(
 ) -> Result<String, (StatusCode, String)> {
     let span = tracing::info_span!(
         "gateway.subagent",
+        prompt.max_steps = tracing::field::Empty,
+        prompt.max_capability_calls = tracing::field::Empty,
         gen_ai.agent.name = %parent.origin.route.agent,
         gen_ai.operation.name = "invoke_agent",
         subagent.task = %crate::gateway::stop::task_head(task.original_task()),

@@ -3469,6 +3469,8 @@ async fn run_admitted(
     questions.read(&message);
     let session_span = tracing::info_span!(
         "gateway.session",
+        prompt.max_steps = tracing::field::Empty,
+        prompt.max_capability_calls = tracing::field::Empty,
         generation.digest = serving.digest,
         agent = %route.agent,
         gen_ai.agent.name = %route.agent,

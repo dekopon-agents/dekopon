@@ -1079,3 +1079,69 @@ async fn a_bad_request_or_a_moderation_refusal_still_stops_at_the_first_model() 
         assert!(!text.contains(ECHOED_PROMPT), "{text}");
     }
 }
+
+#[test]
+fn the_turn_contains_the_completion_then_the_tool_and_its_script() {
+    let spans = Messages::of(traced(async {
+        let first = Mutex::new(Some(script_call("false")));
+        let base = serve_http(move |path, _, _| {
+            assert_eq!(path, "/v1/chat/completions");
+            match first.lock().take() {
+                Some(call) => response(
+                    200,
+                    json!({"choices":[{
+                        "message":call,"finish_reason":"tool_calls"
+                    }]}),
+                ),
+                None => done(),
+            }
+        });
+        let directory = temporary();
+        let (broker, _requests) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
+        let mut route = chain(settings(&base));
+        route.limits.max_steps = 3;
+        route.limits.max_capability_calls = 7;
+        let driver = Arc::new(RecordingDriver::default());
+        run_settled(
+            runner,
+            route,
+            message("say hello"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(driver.replies(), ["done"]);
+    }));
+    let sessions = spans.named("gateway.session");
+    let turns = spans.named("prompt.model_turn");
+    let completions = spans.named("model.complete");
+    let tools = spans.named("tool.call");
+    let scripts = spans.named("shell.script");
+    let ([session], [first, second], [request, answer], [tool], [script]) = (
+        sessions.as_slice(),
+        turns.as_slice(),
+        completions.as_slice(),
+        tools.as_slice(),
+        scripts.as_slice(),
+    ) else {
+        panic!("expected two model calls and one script");
+    };
+    assert_eq!(attribute(session, "prompt.max_steps").as_deref(), Some("3"));
+    assert_eq!(
+        attribute(session, "prompt.max_capability_calls").as_deref(),
+        Some("7")
+    );
+    for (turn, model) in [(first, request), (second, answer)] {
+        assert_eq!(turn.parent_span_id, session.span_context.span_id());
+        assert_eq!(model.parent_span_id, turn.span_context.span_id());
+    }
+    assert_eq!(tool.parent_span_id, first.span_context.span_id());
+    assert_eq!(script.parent_span_id, tool.span_context.span_id());
+    assert_eq!(attribute(tool, "tool_call.exit_code").as_deref(), Some("1"));
+    assert!(request.end_time <= tool.start_time);
+    assert!(script.end_time <= tool.end_time);
+    assert!(tool.end_time <= first.end_time);
+    assert!(first.end_time <= second.start_time);
+    assert!(spans.named("prompt.session").is_empty());
+    assert!(spans.named("prompt.script").is_empty());
+}
