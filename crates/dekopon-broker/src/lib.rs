@@ -1518,6 +1518,18 @@ fn ungranted_word(word: &str) -> String {
     )
 }
 
+fn listed_names(names: &mut [&str]) -> Option<String> {
+    const LISTED_NAMES_BYTES: usize = 1_536;
+    const SEPARATOR: &str = ", ";
+
+    let separators = names.len().saturating_sub(1) * SEPARATOR.len();
+    if separators + names.iter().map(|name| name.len()).sum::<usize>() > LISTED_NAMES_BYTES {
+        return None;
+    }
+    names.sort_unstable();
+    Some(names.join(SEPARATOR))
+}
+
 fn missing_grant_line(
     manifest: &ProviderManifest,
     granted: &BTreeSet<&CapabilityId>,
@@ -1531,11 +1543,14 @@ fn missing_grant_line(
     if missing.is_empty() {
         return None;
     }
-    missing.sort_unstable();
-    Some(format!(
-        "In this plugin but not granted in this chat: {}.\n",
-        missing.join(", ")
-    ))
+    Some(match listed_names(&mut missing) {
+        Some(names) => format!("In this plugin but not granted in this chat: {names}.\n"),
+        None => format!(
+            "{} of this plugin's {} actions aren't granted in this chat. `cap --list` shows what is.\n",
+            missing.len(),
+            manifest.capabilities.len()
+        ),
+    })
 }
 
 fn granted_help(page: &mut String, owner: &ProviderManifest, granted: &BTreeSet<&CapabilityId>) {
@@ -2534,10 +2549,15 @@ impl Broker {
         {
             return None;
         }
-        alternatives.sort_unstable();
+        let others = match listed_names(&mut alternatives) {
+            Some(names) => format!("Granted here: {names}."),
+            None => format!(
+                "{} other actions are: `cap --list` shows them.",
+                alternatives.len()
+            ),
+        };
         let reason = format!(
-            "dekopon-shell: {word}: {capability} isn't granted in this chat. Granted here: {}. `{word} --help` shows command syntax.",
-            alternatives.join(", ")
+            "dekopon-shell: {word}: {capability} isn't granted in this chat. {others} `{word} --help` shows command syntax."
         );
         Some(
             dekopon_broker_protocol::pre_execution_denial(capability.as_str(), reason, |id| {
