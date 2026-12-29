@@ -44,6 +44,14 @@ pub(crate) use template::{
 };
 pub(crate) use text::{ProgressDetail, ProgressText, Templates, retry_line};
 
+pub(crate) fn step_count(steps: usize) -> Option<String> {
+    match steps {
+        0 => None,
+        1 => Some("1 step".to_owned()),
+        steps => Some(format!("{steps} steps")),
+    }
+}
+
 pub(crate) fn switch(to: &str, from: &str) -> String {
     format!("{to} (switched from {from})")
 }

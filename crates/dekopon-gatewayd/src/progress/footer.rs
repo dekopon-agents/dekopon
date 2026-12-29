@@ -11,8 +11,8 @@ pub(crate) enum Footer {
 pub(super) const DISCORD_MARK: char = '\u{2063}';
 
 impl Footer {
-    pub(crate) fn new(models: &[String], turns: u32, elapsed: Duration) -> Self {
-        Self::Standard(super::FooterFields::standard(models, turns, elapsed))
+    pub(crate) fn new(models: &[String], steps: usize, elapsed: Duration) -> Self {
+        Self::Standard(super::FooterFields::standard(models, steps, elapsed))
     }
 
     pub(crate) fn line(&self) -> &str {

@@ -1144,7 +1144,7 @@ async fn a_classic_direct_message_gets_its_card_beside_its_answer() {
         BTreeMap::new(),
     );
     let (broker, _requests) = stub_broker(directory.path(), vec![listing]).await;
-    let model = ModelScript::new([script_call("printf found"), answer(ANSWER)]);
+    let model = ModelScript::new([super::footer::three_scripts(), answer(ANSWER)]);
     let slack = taken();
     let mut route = route(model_config());
     for liveness in route.indicators.values_mut() {
@@ -1162,7 +1162,15 @@ async fn a_classic_direct_message_gets_its_card_beside_its_answer() {
     assert!(shell.parameters["properties"]["doing"].is_object());
     let posts = slack.of("chat.postMessage");
     assert_eq!(posts.len(), 2, "{posts:?}");
-    assert_eq!(rows(&posts[0]).len(), 1);
+    assert_eq!(model.requests(), 2);
+    let edits = slack.of("chat.update");
+    let card = edits.last().unwrap_or(&posts[0]);
+    assert_eq!(rows(card).len(), 3);
+    assert!(title(card).starts_with("3 steps · "), "{card}");
+    let footer = posts[1]["blocks"][1]["elements"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(footer.starts_with("› portable · 3 steps · "), "{footer}");
     assert_eq!(posts[1]["text"], ANSWER);
     for post in posts {
         assert!(post.get("thread_ts").is_none(), "{post}");

@@ -149,11 +149,11 @@ fn assert_footers(slack_http: &HttpMock) {
         .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(posts.len(), 3);
-    for (post, prefix) in posts.iter().zip([
-        "second (switched from first) · 2 steps",
-        "second · 1 step",
-        "first · 1 step",
-    ]) {
+    for (post, prefix) in
+        posts
+            .iter()
+            .zip(["second (switched from first) · 1 step", "second", "first"])
+    {
         assert_eq!(post["text"], "done");
         assert!(
             post["blocks"][1]["elements"][0]["text"]

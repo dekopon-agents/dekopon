@@ -1,11 +1,30 @@
 use super::*;
 use dekopon_broker_protocol::ChatTransportKind;
 
+pub(super) fn three_scripts() -> AssistantTurn {
+    let mut batch = script_call("printf one; printf two");
+    for id in ["second", "third"] {
+        batch
+            .tool_calls
+            .extend(tool_call(id, "bash", json!({"command": "printf done"})).tool_calls);
+    }
+    batch
+}
+
+const REPLIES: [(&str, &str); 2] = [
+    ("First answer.", "portable"),
+    ("Second answer.", "portable · 3 steps"),
+];
+
 async fn exchange(driver: Arc<dyn ChatDriver>, target: ReplyTarget) {
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([answer("First answer."), answer("Second answer.")]);
+    let models = ModelScript::new([
+        answer("First answer."),
+        three_scripts(),
+        answer("Second answer."),
+    ]);
     let runner = runner(broker, Arc::clone(&models), 4);
     let route = persistent_route(model_config(), window());
     for (index, text) in ["first question", "second question"]
@@ -23,6 +42,7 @@ async fn exchange(driver: Arc<dyn ChatDriver>, target: ReplyTarget) {
         )
         .await;
     }
+    assert_eq!(models.requests(), 3);
     let prompt = models.prompt(1);
     assert_eq!(
         prompt
@@ -35,15 +55,15 @@ async fn exchange(driver: Arc<dyn ChatDriver>, target: ReplyTarget) {
     assert!(prompt.iter().all(|(_, text)| !text.contains(" · ")));
 }
 
-fn assert_footer(line: &str) {
+fn assert_footer(line: &str, prefix: &str) {
     let seconds = line
-        .strip_prefix("portable · 1 step · ")
+        .strip_prefix(&format!("{prefix} · "))
         .unwrap()
         .strip_suffix(" s")
         .unwrap()
         .parse::<u64>()
         .unwrap();
-    assert_eq!(line, format!("portable · 1 step · {seconds} s"));
+    assert_eq!(line, format!("{prefix} · {seconds} s"));
 }
 
 fn assert_slack_footer_block(block: &Value, line: &str) {
@@ -82,7 +102,7 @@ async fn slack_posts_the_exact_footer_and_the_next_prompt_has_none() {
         .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(posts.len(), 2);
-    for (post, answer) in posts.iter().zip(["First answer.", "Second answer."]) {
+    for (post, (answer, prefix)) in posts.iter().zip(REPLIES) {
         assert_eq!(post["text"], answer);
         assert_eq!(post["blocks"][0]["text"], answer);
         assert_eq!(post["blocks"].as_array().unwrap().len(), 2);
@@ -91,7 +111,7 @@ async fn slack_posts_the_exact_footer_and_the_next_prompt_has_none() {
             .unwrap()
             .strip_prefix("\u{203a} ")
             .unwrap();
-        assert_footer(line);
+        assert_footer(line, prefix);
         assert_slack_footer_block(&post["blocks"][1], line);
     }
 }
@@ -116,11 +136,11 @@ async fn telegram_posts_the_exact_italic_footer_and_the_next_prompt_has_none() {
         .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(posts.len(), 2);
-    for (post, answer) in posts.iter().zip(["First answer.", "Second answer."]) {
+    for (post, (answer, prefix)) in posts.iter().zip(REPLIES) {
         let content = post["text"].as_str().unwrap();
         let (body, line) = content.rsplit_once("\n\n").unwrap();
         assert_eq!(body, answer);
-        assert_footer(line);
+        assert_footer(line, prefix);
         assert_eq!(content, format!("{answer}\n\n{line}"));
         assert_eq!(
             post["entities"],
@@ -154,12 +174,12 @@ async fn whatsapp_posts_the_exact_italic_footer_and_the_next_prompt_has_none() {
         .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(posts.len(), 2);
-    for (post, answer) in posts.iter().zip(["First answer.", "Second answer."]) {
+    for (post, (answer, prefix)) in posts.iter().zip(REPLIES) {
         let content = post["text"]["body"].as_str().unwrap();
         let (body, line) = content.rsplit_once("\n\n_").unwrap();
         let line = line.strip_suffix('_').unwrap();
         assert_eq!(body, answer);
-        assert_footer(line);
+        assert_footer(line, prefix);
         assert_eq!(content, format!("{answer}\n\n_{line}_"));
     }
 }
@@ -704,7 +724,7 @@ async fn steering_a_pending_call_does_not_count_as_a_failed_model_attempt() {
     assert_eq!(posts[0]["text"], "final");
     assert_eq!(
         posts[0]["blocks"][1]["elements"][0]["text"],
-        "› retries 0 · failed 0 · ? · ? tokens · 1 step"
+        "› retries 0 · failed 0 · ? · ? tokens"
     );
 }
 
@@ -889,13 +909,13 @@ async fn slack_and_discord_show_admission_wait_work_and_the_retried_model_reques
                     .unwrap()
                     .starts_with("dekopon-footer:v2:")
             );
-            assert_slack_footer_block(&posts[2]["blocks"][1], "fixture · 1 step · 0 s");
+            assert_slack_footer_block(&posts[2]["blocks"][1], "fixture · 0 s");
         } else {
             assert_eq!(
                 posts[1]["content"],
                 format!("answer\n\n-# \u{2063}{line}\u{2063}")
             );
-            assert_eq!(posts[2]["content"], "reset\n\n-# fixture · 1 step · 0 s");
+            assert_eq!(posts[2]["content"], "reset\n\n-# fixture · 0 s");
         }
     }
 }

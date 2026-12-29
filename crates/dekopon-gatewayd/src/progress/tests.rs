@@ -1428,6 +1428,13 @@ fn answered_with_tool(turn: u32) -> ProgressEvent {
     }
 }
 
+fn step_started() -> ProgressEvent {
+    ProgressEvent::StepStarted {
+        doing: None,
+        command: None,
+    }
+}
+
 fn finished() -> ProgressEvent {
     ProgressEvent::Finished {
         models: vec!["model-a".to_owned()],
@@ -3327,7 +3334,7 @@ fn a_switch_names_the_answering_model_and_children_and_keeps_the_attempted_model
     adapter.emit(finished());
     assert_eq!(
         adapter.take_footer().unwrap().line(),
-        "model-b (switched from model-a) + child · 1 step · 1 s"
+        "model-b (switched from model-a) + child · 1 s"
     );
     let ProgressEvent::Finished { models, .. } = events.try_recv().unwrap().event else {
         panic!("expected the completed turn")
@@ -3367,7 +3374,7 @@ async fn a_child_names_its_model_once_and_joins_the_parents_footer() {
     adapter.emit(finished());
     assert_eq!(
         adapter.take_footer().unwrap().line(),
-        "model-a + child-upstream · 1 step · 1 s"
+        "model-a + child-upstream · 1 s"
     );
 }
 
@@ -3377,6 +3384,7 @@ fn a_finished_footer_survives_a_full_progress_queue() {
     for _ in 0..EVENT_QUEUE {
         adapter.emit(started());
     }
+    adapter.emit(step_started());
     adapter.emit(finished());
     assert_eq!(counters.dropped.load(Ordering::Relaxed), 1);
     assert_eq!(
@@ -3404,6 +3412,7 @@ fn cancelled_failed_and_declined_turns_have_no_footer() {
         },
     ] {
         let (adapter, _events, _) = note_adapter();
+        adapter.emit(step_started());
         adapter.emit(event);
         assert!(adapter.take_footer().is_none());
     }
@@ -4280,6 +4289,7 @@ fn a_template_wins_over_a_saved_list_which_returns_when_it_fails_or_is_cleared()
             fields: listed(r#"["steps"]"#).fields,
             ..footer
         });
+        adapter.emit(step_started());
         adapter.emit(finished());
         assert_eq!(adapter.take_footer().unwrap().line(), line, "{source}");
         let failures: Vec<_> = capture
@@ -4392,7 +4402,7 @@ fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries(
         assert_eq!(
             adapter.take_footer().unwrap().line(),
             format!(
-                "{expected} (retry ☃️) · 88 tokens · model-a · effort high · 1 step · failed 2 · retries 2 · retry wait 7 s"
+                "{expected} (retry ☃️) · 88 tokens · model-a · effort high · failed 2 · retries 2 · retry wait 7 s"
             )
         );
     }
@@ -4519,6 +4529,7 @@ fn failed_attempts_count_their_price_and_a_paid_call_without_one_makes_a_floor()
         ] {
             let (adapter, _events, _) = note_adapter();
             adapter.custom_footer(footer);
+            adapter.emit(step_started());
             for (outcome, timing) in &calls {
                 adapter.attempt(*outcome, *timing, None, None);
             }
@@ -4606,7 +4617,7 @@ fn a_listening_models_price_joins_the_cost_and_not_the_helpers() {
         None,
     );
     adapter.emit(finished());
-    assert_eq!(adapter.take_footer().unwrap().line(), "1 step · $0.03");
+    assert_eq!(adapter.take_footer().unwrap().line(), "$0.03");
 }
 
 #[tokio::test]

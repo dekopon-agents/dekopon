@@ -159,7 +159,7 @@ pub(super) struct Stats {
 
 pub(super) struct Reading<'a> {
     pub(super) model: &'a str,
-    pub(super) steps: u32,
+    pub(super) steps: usize,
     pub(super) work: Duration,
     pub(super) queue: Duration,
     pub(super) stats: &'a Stats,
@@ -296,7 +296,12 @@ impl Meter {
         }
     }
 
-    pub(super) fn finish(self, models: &[String], turns: u32, elapsed: Duration) -> Option<Footer> {
+    pub(super) fn finish(
+        self,
+        models: &[String],
+        steps: usize,
+        elapsed: Duration,
+    ) -> Option<Footer> {
         let Self {
             footer:
                 CustomFooter {
@@ -312,7 +317,7 @@ impl Meter {
         let names = names.trim();
         let reading = |model| Reading {
             model,
-            steps: turns,
+            steps,
             work: timing.started.elapsed(),
             queue: timing.queue,
             stats: &stats,
@@ -339,7 +344,7 @@ impl Meter {
             }
         }
         let Some(fields) = fields else {
-            return Some(Footer::new(models, turns, elapsed));
+            return Some(Footer::new(models, steps, elapsed));
         };
         let line = fields.render(&reading(names));
         let line = if names.is_empty()
@@ -373,11 +378,7 @@ impl FooterFields {
                 Some(match field {
                     Field::Model => line.model.to_owned(),
                     Field::Effort => format!("effort {}", stats.effort.map_or("?", Effort::label)),
-                    Field::Steps => format!(
-                        "{} {}",
-                        line.steps,
-                        if line.steps == 1 { "step" } else { "steps" }
-                    ),
+                    Field::Steps => return super::step_count(line.steps),
                     Field::Tokens => format!(
                         "{} tokens",
                         stats
@@ -397,10 +398,10 @@ impl FooterFields {
             .join(" · ")
     }
 
-    pub(super) fn standard(models: &[String], turns: u32, elapsed: Duration) -> String {
+    pub(super) fn standard(models: &[String], steps: usize, elapsed: Duration) -> String {
         Self::default().render(&Reading {
             model: &models.join(" + "),
-            steps: turns,
+            steps,
             work: elapsed,
             queue: Duration::ZERO,
             stats: &Stats::default(),
