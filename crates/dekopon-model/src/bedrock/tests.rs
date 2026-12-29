@@ -237,19 +237,7 @@ async fn a_broken_bedrock_stream_never_replays_visible_output_or_accepts_a_parti
 
 #[tokio::test]
 async fn cancelling_a_stalled_bedrock_stream_stops_the_read() {
-    let (response, ready, release) = MockResponse::event_stream(text("late")).stalled();
-    let server = MockServer::start(vec![response]);
-    let (cancel, watch) = tokio::sync::watch::channel(false);
-    let control = TurnControl::new(watch, Duration::from_secs(10)).unwrap();
-    let client = client(&server);
-    let mut call = ModelCall::default();
-    let (result, ()) = tokio::join!(call.generate(&client, &control), async {
-        ready.await.unwrap();
-        cancel.send(true).unwrap();
-    });
-    drop(release);
-    assert!(matches!(result, Err(InferenceError::Cancelled)));
-    assert!(call.text.is_empty());
+    crate::mock::assert_stream_cancelled(MockResponse::event_stream(text("late")), client).await;
 }
 
 #[tokio::test]

@@ -213,19 +213,7 @@ async fn anthropic_retries_a_silent_disconnect_but_never_replays_visible_text() 
 
 #[tokio::test]
 async fn cancelling_an_anthropic_stream_stops_the_read() {
-    let (response, ready, release) = MockResponse::sse(START).stalled();
-    let server = MockServer::start(vec![response]);
-    let (cancel, watch) = tokio::sync::watch::channel(false);
-    let control = TurnControl::new(watch, Duration::from_secs(10)).unwrap();
-    let client = client(&server);
-    let mut call = ModelCall::default();
-    let (result, ()) = tokio::join!(call.generate(&client, &control), async {
-        ready.await.unwrap();
-        cancel.send(true).unwrap();
-    });
-    drop(release);
-    assert!(matches!(result, Err(InferenceError::Cancelled)));
-    assert!(call.text.is_empty());
+    crate::mock::assert_stream_cancelled(MockResponse::sse(START), client).await;
 }
 
 #[tokio::test]
