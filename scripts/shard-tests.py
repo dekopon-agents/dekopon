@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build once and run complete Cargo libtest executables on separate workers."""
+"""Build and reconcile workspace tests, keeping one libtest invocation per assigned subset."""
 import argparse
 from collections import Counter
 from contextlib import contextmanager
@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import selectors
+import shlex
 import shutil
 import stat
 import subprocess
@@ -31,7 +32,9 @@ def load_profiler():
 
 profile = load_profiler()
 Error = profile.ProfileError
-VERSION = 2
+VERSION = 3
+INTEGRATIONS = ("integration-0", "integration-1")
+GATEWAY_LIB = "dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs"
 GATEWAY = "dekopon-gatewayd:test:gateway:crates/dekopon-gatewayd/tests/gateway.rs"
 IDENTITY_VARS = ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")
 BUFFER = 1024 * 1024
@@ -159,7 +162,7 @@ def partition(binaries, count, weights):
         raise Error(f"cannot assign {len(binaries)} test executables to {count} shards")
     if any(type(value) not in {int, float} or not math.isfinite(value) or value < 0
            for value in weights.values()):
-        raise Error("binary weights must be finite, nonnegative seconds")
+        raise Error("weights must be finite and nonnegative")
     fallback = 1.0
     groups = [[] for _ in range(count)]
     loads = [0.0] * count
@@ -241,8 +244,10 @@ def cargo_runtime(root, metadata, messages, binaries):
             raise Error(f"Cargo produced a test executable outside its target directory: {path}")
         binary["executable"] = relative(path, root)
         parent = path.parent
-        # Cargo runs tests from deps and examples, with the profile directory on the loader path.
-        profile_dir = parent.parent if parent.name in {"deps", "examples"} else parent
+        if parent.name == "out" and parent.parents[2].name == "build":
+            profile_dir = parent.parents[3]
+        else:
+            profile_dir = parent.parent if parent.name in {"deps", "examples"} else parent
         binary["profile_dir"] = relative(profile_dir, root)
     return target_name, helpers, sorted(loader_dirs), dynamic, environments
 
@@ -343,21 +348,74 @@ def run_native(root, binary, fixtures):
     return native_result(root, binary, artifacts, output)
 
 
-def build(root, args):
-    if in_actions() and args.messages:
-        raise Error("workflows must build their own Cargo test executables")
-    if args.binary and not args.messages:
-        raise Error("--binary requires --messages for a local prebuilt reproduction")
-    output = profile.prepare_output(args.output)
+def workspace(root):
     metadata = json.loads(profile.command_output(
         ("cargo", "metadata", "--format-version", "1", "--no-deps", "--all-features", "--locked"), root))
     if Path(metadata["workspace_root"]).resolve() != root:
         raise Error(f"run from the Cargo workspace root: {metadata['workspace_root']}")
-    source = args.messages
+    return metadata
+
+
+def group_plan(root, metadata):
+    weights = profile.load_json(Path(__file__).with_name("shard-weights.json"))
+    groups = {name: {} for name in ("libraries", "gateway", *INTEGRATIONS, "docs")}
+    selectors = {}
+    for package in metadata["packages"]:
+        if package["id"] not in metadata["workspace_members"]:
+            continue
+        for target in package["targets"]:
+            key, kind, _ = profile.target_identity(root, package, target)
+            name = target["name"]
+            if target["doctest"]:
+                groups["docs"][key] = name
+            if kind in {"lib", "bin"}:
+                groups["libraries"][key] = name
+            elif target["test"]:
+                # Cargo's --test NAME selects every package with that integration target.
+                selectors.setdefault(("--" + kind, name), []).append(key)
+    for selector, keys in list(selectors.items()):
+        if GATEWAY in keys:
+            groups["gateway"].update(dict.fromkeys(selectors.pop(selector), selector))
+    costs = {selector: sum(weights.get(key, 1) for key in keys) for selector, keys in selectors.items()}
+    for group, batch in zip(INTEGRATIONS, partition(selectors, len(INTEGRATIONS), costs)):
+        for selector in batch:
+            groups[group].update(dict.fromkeys(selectors[selector], selector))
+    if any(not members for members in groups.values()) or GATEWAY_LIB not in groups["libraries"]:
+        raise Error("missing gateway library or empty Cargo group")
+    return groups
+
+
+def build_flags(groups, group):
+    flags = ["--lib", "--bins"] if group == "libraries" else []
+    selected = set() if flags else set(groups[group].values())
+    # Cargo builds the real broker alongside its integration tests, not its bin test harness.
+    broker = {selector for name in ("gateway", *INTEGRATIONS) for key, selector in groups[name].items()
+              if key.startswith("dekopon-brokerd:test:")}
+    if not broker:
+        raise Error("missing integration target to build the broker fixture")
+    if not selected & broker:
+        selected.add(min(broker))
+    return [*flags, *(arg for selector in sorted(selected) for arg in selector)]
+
+
+def gateway_batches(binary, count):
+    weights = profile.load_json(Path(__file__).with_name("gateway-case-ms.json"))
+    return partition([case["name"] for case in binary["cases"]], count, weights)
+
+
+def compile_group(root, output, metadata, group, source=None, requested=None):
+    expected = None
+    if group:
+        groups = group_plan(root, metadata)
+        expected = groups[group]
+        command = ("cargo", "test", "--workspace", "--all-features", "--locked",
+                   *build_flags(groups, group))
+    else:
+        command = profile.TEST_COMMAND
     if source is None:
         source = output / "cargo-artifacts.jsonl"
         with source.open("xb") as stream:
-            command = (*profile.TEST_COMMAND, "--no-run", "--message-format=json-render-diagnostics")
+            command = (*command, "--no-run", "--message-format=json-render-diagnostics")
             print(" ".join(command), flush=True)
             subprocess.run(command, cwd=root, stdout=stream, check=True)
     with source.open(encoding="utf-8") as stream:
@@ -365,41 +423,66 @@ def build(root, args):
     if [event.get("success") for event in messages if event.get("reason") == "build-finished"] != [True]:
         raise Error("Cargo messages must contain one successful build-finished event")
     entries, broker = profile.workspace_artifacts(metadata, messages, root,
-                                                  require_examples=not args.binary)
+                                                  require_examples=not group and not requested)
     binaries = {item["id"]: item for item in entries}
-    if args.binary:
-        if len(args.binary) != len(set(args.binary)) or not set(args.binary) <= binaries.keys():
+    if expected is not None:
+        missing = expected.keys() - binaries.keys()
+        if missing:
+            raise Error(f"Cargo omitted targets in {group}: {sorted(missing)}")
+        binaries = {key: binaries[key] for key in sorted(expected)}
+    if requested:
+        if len(requested) != len(set(requested)) or not set(requested) <= binaries.keys():
             raise Error("duplicate or missing requested binary in the Cargo inventory")
-        binaries = {key: binaries[key] for key in args.binary}
+        binaries = {key: binaries[key] for key in requested}
     target_dir, helpers, loader_dirs, dynamic, package_env = cargo_runtime(root, metadata, messages,
                                                                         binaries.values())
-    fixture_env, fixtures = fixture_paths(root, broker, bool(args.binary))
+    fixture_env, fixtures = fixture_paths(root, broker, bool(requested))
     fixtures.update(files_from_git(root, "examples/providers/*.wasm"), profile.BUILT_FIXTURES)
     missing = sorted(name for name in profile.BUILT_FIXTURES if not (root / name).is_file())
     if missing:
         raise Error(f"missing {', '.join(missing)}; run {profile.FETCH_COMMAND}")
     manifest = {"version": VERSION, "identity": identity(root), "checkout": str(root),
-                "venue": venue(root), "selection": list(profile.SELECTION), "partial": bool(args.binary),
+                "venue": venue(root), "selection": list(profile.SELECTION), "partial": bool(requested),
                 "target_dir": target_dir, "rust_lib": rustc_output(root, "--print", "target-libdir"),
                 "package_env": package_env, "fixture_env": fixture_env, "loader_dirs": loader_dirs,
                 "binaries": binaries, "shards": [], "files": {}}
     for binary in binaries.values():
         binary["cases"] = list_binary(root, manifest, binary)
 
+    return manifest, fixtures | loader_files(root, loader_dirs) | dynamic, helpers
+
+
+def build(root, args):
+    if (in_actions() or args.libraries) and args.messages:
+        raise Error("workflows must build their own Cargo test executables")
+    if args.binary and not args.messages:
+        raise Error("--binary requires --messages for a local prebuilt reproduction")
+    output = profile.prepare_output(args.output)
+    manifest, shared, helpers = compile_group(root, output, workspace(root),
+                                              "libraries" if args.libraries else None,
+                                              args.messages, args.binary)
+    binaries = manifest["binaries"]
     weights = profile.load_json(Path(__file__).with_name("shard-weights.json"))
-    assigned_to_builder = set()
-    if not manifest["partial"]:
+    reserved = set()
+    if args.libraries:
+        batches = gateway_batches(binaries[GATEWAY_LIB], args.count)
+        reserved.add(GATEWAY_LIB)
+    elif not manifest["partial"]:
         if GATEWAY not in binaries:
             raise Error("missing native gateway test target in the Cargo inventory")
         gateway = binaries[GATEWAY]
         path = gateway["executable"]
         manifest["files"][path] = record(workspace_path(root, path))
-        manifest["builder"] = run_native(root, gateway, fixture_env)
+        if sum(item["kind"] == "test" and item["target"] == "gateway" for item in binaries.values()) > 1:
+            manifest["builder"] = run_binary(root, manifest, gateway, output, 0)
+        else:
+            manifest["builder"] = run_native(root, gateway, manifest["fixture_env"])
         file_matches(workspace_path(root, path), manifest["files"][path])
-        assigned_to_builder.add(GATEWAY)
-    groups = partition(binaries.keys() - assigned_to_builder, args.count, weights)
-    shared = fixtures | loader_files(root, loader_dirs) | dynamic
+        reserved.add(GATEWAY)
+    groups = partition(binaries.keys() - reserved, args.count, weights)
     for index, assigned in enumerate(groups):
+        if args.libraries:
+            assigned.insert(0, GATEWAY_LIB)
         paths = {binaries[key]["executable"] for key in assigned}
         packages = {binaries[key]["package"] for key in assigned}
         sidecars = {path for path, package in helpers.items() if package in packages}
@@ -411,6 +494,8 @@ def build(root, args):
         write_archive(root, path, {name: manifest["files"][name] for name in files})
         manifest["shards"].append({"binaries": assigned, "files": sorted(files),
                                    "sha256": profile.sha256(path)})
+        if args.libraries:
+            manifest["shards"][-1]["gateway"] = batches[index]
         print(f"{path.name}: {len(assigned)} test binaries, {path.stat().st_size:,} bytes, "
               f"{time.monotonic() - started:.1f}s", flush=True)
     check_manifest(root, manifest)
@@ -430,7 +515,15 @@ def check_manifest(root, manifest):
         raise Error("manifest contains an empty shard partition")
     assigned = Counter(key for shard in shards for key in shard["binaries"])
     inventory = {name for shard in shards for name in shard["files"]}
-    if manifest["partial"]:
+    if any("gateway" in shard for shard in shards):
+        if manifest["partial"] or "builder" in manifest or GATEWAY_LIB not in binaries:
+            raise Error("invalid library partition")
+        batches = gateway_batches(binaries[GATEWAY_LIB], len(shards))
+        for shard, expected in zip(shards, batches):
+            if shard["binaries"].count(GATEWAY_LIB) != 1 or shard.get("gateway") != expected:
+                raise Error("gateway subsets do not match the complete case partition")
+        assigned[GATEWAY_LIB] -= len(shards) - 1
+    elif manifest["partial"]:
         if "builder" in manifest:
             raise Error("a local subset cannot supply builder results")
     else:
@@ -459,11 +552,7 @@ def check_manifest(root, manifest):
     for key, binary in binaries.items():
         if key != binary["id"] or not files[binary["executable"]]["executable"]:
             raise Error(f"invalid executable record for {key}")
-        if len({case["name"] for case in binary["cases"]}) != len(binary["cases"]):
-            raise Error(f"duplicate libtest case in {key}")
-        if any(case["kind"] not in {"test", "benchmark"} or type(case["ignored"]) is not bool
-               for case in binary["cases"]):
-            raise Error(f"invalid libtest case in {key}")
+        check_cases(key, binary)
     fixtures = set(manifest["fixture_env"].values())
     if not manifest["partial"] and manifest["fixture_env"].keys() != profile.FIXTURE_ENV.keys():
         raise Error("manifest omits required test fixtures")
@@ -503,13 +592,24 @@ def install_inputs(root, staging, records, target_dir):
             destination.chmod(0o755 if records[name]["executable"] else 0o644)
 
 
-def checked_results(binary, result):
+def check_cases(key, binary):
+    if len({case["name"] for case in binary["cases"]}) != len(binary["cases"]):
+        raise Error(f"duplicate libtest case in {key}")
+    if any(case["kind"] not in {"test", "benchmark"} or type(case["ignored"]) is not bool
+           for case in binary["cases"]):
+        raise Error(f"invalid libtest case in {key}")
+
+
+def checked_results(binary, result, subset=None):
     if result["id"] != binary["id"] or result["exit_code"] != 0:
         raise Error(f"unsuccessful or mismatched execution for {binary['id']}")
-    cases = {case["name"]: case for case in binary["cases"]}
+    if subset is not None:
+        subset = set(subset)
+    cases = {case["name"]: case for case in binary["cases"] if subset is None or case["name"] in subset}
+    filtered = len(binary["cases"]) - len(cases)
     outer = result["outer"]
     observed = [case["name"] for case in outer["cases"]]
-    if Counter(observed) != Counter(cases.keys()) or outer["filtered"] != 0:
+    if Counter(observed) != Counter(cases.keys()) or outer["filtered"] != filtered:
         raise Error(f"execution does not match the complete libtest roster for {binary['id']}")
     totals = Counter(case["status"] for case in outer["cases"])
     if (outer["status"] != "ok" or outer["failed"] != 0 or outer["running"] != len(cases)
@@ -541,12 +641,16 @@ def stream_binary(command, cwd, env, stdout_file, stderr_file):
             return process.wait()
 
 
-def run_binary(root, manifest, binary, logs, slot, show_output):
+def run_binary(root, manifest, binary, logs, slot, show_output=False, subset=None):
     stdout = logs / f"{slot:03}.stdout.log"
     stderr = logs / f"{slot:03}.stderr.log"
     executable = workspace_path(root, binary["executable"])
     cwd, env = test_environment(root, manifest, binary)
     command = (executable,)
+    if subset is not None:
+        if not subset:
+            raise Error("cannot run an empty exact subset")
+        command += ("--exact", *subset)
     if show_output:
         command += ("--show-output",)
     print(f"Running {binary['id']} ({len(binary['cases'])} listed cases)", flush=True)
@@ -555,9 +659,9 @@ def run_binary(root, manifest, binary, logs, slot, show_output):
         if exit_code < 0:
             raise Error(f"{binary['id']} terminated by signal {-exit_code}; see {logs}")
         raise Error(f"{binary['id']} exited {exit_code}; see {logs}")
-    outer = profile.parse_harness(stdout.read_bytes(), binary["cases"])
+    outer = profile.parse_harness(stdout.read_bytes(), binary["cases"], subset=subset)
     result = {"id": binary["id"], "exit_code": exit_code, "outer": outer}
-    checked_results(binary, result)
+    checked_results(binary, result, subset)
     return result
 
 
@@ -595,10 +699,96 @@ def run(root, args):
         install_inputs(root, staging, records, manifest["target_dir"])
     logs = output / f"shard-{args.index}-logs"
     logs.mkdir()
-    results = [run_binary(root, manifest, item, logs, slot, args.show_output)
+    results = [run_binary(root, manifest, item, logs, slot, args.show_output,
+                          shard.get("gateway") if item["id"] == GATEWAY_LIB else None)
                for slot, item in enumerate(binaries)]
     profile.write_json(receipt, {"manifest_sha256": digest, "identity": manifest["identity"],
                                  "index": args.index, "results": results})
+
+
+def doc_results(output, expected):
+    targets = {}
+    for key, name in expected.items():
+        targets.setdefault(name, []).append(key)
+    sections = re.split(r"(?m)^ +Doc-tests (\S+)\s*$", output)
+    if Counter(sections[1::2]) != Counter(expected.values()):
+        raise Error("doctest targets differ from the workspace inventory")
+    results = {}
+    for name, body in zip(sections[1::2], sections[2::2]):
+        keys = targets[name]
+        if len(keys) > 1:
+            invocation = re.search(r"(?m)^ +Running `(.+)`$", body)
+            args = shlex.split(invocation[1]) if invocation else []
+            sources = [value for flag, value in zip(args, args[1:]) if flag == "--test"]
+            keys = [key for key in keys if sources == [key.split(":", 3)[-1]]]
+        if len(keys) != 1 or keys[0] in results:
+            raise Error(f"ambiguous or duplicate doctest target: {name}")
+        lines = body.splitlines()
+        summaries = [match for line in lines if (match := profile.RESULT.fullmatch(line))]
+        cases = {}
+        for line in lines:
+            if match := profile.CASE_RESULT.fullmatch(line):
+                if match[1] in cases:
+                    raise Error(f"duplicate doctest in {name}: {match[1]}")
+                cases[match[1]] = match[2].split(",")[0]
+        if (not summaries or any(m[1] != "ok" or m[3] != "0" or m[5] != "0" or m[6] != "0" for m in summaries)
+                or Counter(cases.values()) != Counter(ok=sum(int(m[2]) for m in summaries),
+                                                     ignored=sum(int(m[4]) for m in summaries))):
+            raise Error(f"incomplete doctest results for {name}")
+        results[keys[0]] = cases
+    if not any(results.values()):
+        raise Error("empty doctest group")
+    return results
+
+
+def run_group(root, args):
+    output = profile.prepare_output(args.output)
+    metadata = workspace(root)
+    receipt = {"identity": identity(root), "group": args.group}
+    if args.group == "docs":
+        targets = group_plan(root, metadata)["docs"]
+        command = ("cargo", "test", "--workspace", "--all-features", "--locked", "--doc", "--color", "never")
+        if len(set(targets.values())) != len(targets):
+            command += ("--verbose",)
+        process = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        print(process.stdout, flush=True)
+        process.check_returncode()
+        receipt["docs"] = doc_results(process.stdout, targets)
+    else:
+        manifest, _, _ = compile_group(root, output, metadata, args.group)
+        binaries = manifest["binaries"]
+        receipt["cases"] = {key: binary["cases"] for key, binary in binaries.items()}
+        receipt["results"] = [run_binary(root, manifest, binary, output, slot)
+                              for slot, binary in enumerate(binaries.values())]
+    profile.write_json(output / f"group-{args.group}.json", receipt)
+
+
+def verify_groups(directory, current, groups, counts):
+    expected = {directory / f"group-{name}.json" for name in groups}
+    if set(directory.glob("group-*.json")) != expected:
+        raise Error("receipt set differs from the selected Cargo groups")
+    for group, targets in groups.items():
+        receipt = profile.load_json(directory / f"group-{group}.json")
+        if receipt["group"] != group or not same_run(receipt["identity"], current):
+            raise Error(f"wrong run or group in receipt for {group}")
+        if group == "docs":
+            docs = receipt["docs"]
+            if docs.keys() != targets.keys() or not any(docs.values()):
+                raise Error("empty or incomplete doctest receipt")
+            for cases in docs.values():
+                for status in cases.values():
+                    counts[{"ok": "passed", "ignored": "ignored"}[status]] += 1
+            continue
+        cases = receipt["cases"]
+        if (cases.keys() != targets.keys() or not any(cases.values())
+                or [r["id"] for r in receipt["results"]] != sorted(targets)):
+            raise Error(f"empty, missing, duplicate or unassigned test program in {group}")
+        for result in receipt["results"]:
+            key = result["id"]
+            binary = {"id": key, "cases": cases[key]}
+            check_cases(key, binary)
+            checked_results(binary, result)
+            counts.update({field: result["outer"][field] for field in profile.COUNTS})
 
 
 def verify(root, args):
@@ -607,7 +797,18 @@ def verify(root, args):
     if set(args.input.glob("receipt-*.json")) != expected:
         raise Error("receipt set differs from the manifest shard partition")
     counts = Counter()
-    results = [manifest["builder"]] if "builder" in manifest else []
+    total = len(manifest["binaries"])
+    if args.groups:
+        groups = group_plan(root, workspace(root))
+        if (manifest["binaries"].keys() != groups.pop("libraries").keys()
+                or "gateway" not in manifest["shards"][0]):
+            raise Error("library manifest differs from the workspace inventory")
+        verify_groups(args.input, identity(root), groups, counts)
+        total += sum(len(group) for group in groups.values())
+    elif "gateway" in manifest["shards"][0]:
+        raise Error("library shards require the other Cargo groups")
+    if "builder" in manifest:
+        counts.update({key: manifest["builder"]["outer"][key] for key in profile.COUNTS})
     for index, shard in enumerate(manifest["shards"]):
         receipt = profile.load_json(args.input / f"receipt-{index}.json")
         if (receipt["identity"] != manifest["identity"] or receipt["manifest_sha256"] != digest
@@ -615,11 +816,12 @@ def verify(root, args):
             raise Error(f"receipt does not match this manifest and shard: {index}")
         if [item["id"] for item in receipt["results"]] != shard["binaries"]:
             raise Error(f"receipt has a missing, extra or unassigned binary: {index}")
-        results.extend(receipt["results"])
-    for result in results:
-        checked_results(manifest["binaries"][result["id"]], result)
-        counts.update({key: result["outer"][key] for key in profile.COUNTS})
-    print(f"Verified {len(manifest['binaries'])} binaries across {len(manifest['shards'])} shards, "
+        for result in receipt["results"]:
+            key = result["id"]
+            subset = shard.get("gateway") if key == GATEWAY_LIB else None
+            checked_results(manifest["binaries"][key], result, subset)
+            counts.update({field: result["outer"][field] for field in profile.COUNTS})
+    print(f"Verified {total} targets including {len(manifest['shards'])} shards, "
           f"{counts['passed']} passed, {counts['ignored']} ignored, {counts['measured']} measured.")
 
 
@@ -630,6 +832,7 @@ def main():
     build_args.set_defaults(handler=build)
     build_args.add_argument("--count", type=profile.positive, required=True)
     build_args.add_argument("--output", type=Path, required=True)
+    build_args.add_argument("--libraries", action="store_true")
     build_args.add_argument("--messages", type=Path, help="read a completed local Cargo JSONL build")
     build_args.add_argument("--binary", action="append", help="select a whole binary from --messages by ID")
     run_args = phases.add_parser("run")
@@ -638,7 +841,12 @@ def main():
     run_args.add_argument("--index", type=int, required=True)
     run_args.add_argument("--output", type=Path, required=True)
     run_args.add_argument("--show-output", action="store_true", help="show captured libtest output locally")
+    group_args = phases.add_parser("group")
+    group_args.set_defaults(handler=run_group)
+    group_args.add_argument("--group", required=True, choices=["gateway", *INTEGRATIONS, "docs"])
+    group_args.add_argument("--output", type=Path, required=True)
     verify_args = phases.add_parser("verify")
+    verify_args.add_argument("--groups", action="store_true")
     verify_args.set_defaults(handler=verify)
     verify_args.add_argument("--input", type=Path, required=True)
     args = parser.parse_args()
