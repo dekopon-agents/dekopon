@@ -312,6 +312,8 @@ const fn ends(script: &'static str, output: &'static str, code: u8) -> Row {
     (script, Wanted::Both { output, code })
 }
 
+const NUMERIC_TEST_STATUSES: &str = "0\n0\n1\n1\n0\n1\n1\n0\n1\n0\n1\n0\n0\n1\n0\n0\n1\n1";
+
 #[rustfmt::skip]
 const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
     ("assigns_and_expands_variables", &[
@@ -353,6 +355,11 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
     ("while_and_until_loops_terminate_on_their_condition", &[
         prints("i=0\nwhile [ $i -lt 3 ]; do echo $i; i=$(( i + 1 )); done", "0\n1\n2"),
         prints("i=0\nuntil [ $i -ge 2 ]; do echo $i; i=$(( i + 1 )); done", "0\n1"),
+    ]),
+    ("continue_targets_the_requested_loop_from_a_while_condition_or_body", &[
+        prints("for a in 1 2; do while continue 2; do :; done; echo no; done; echo end", "end"),
+        prints("for a in 1 2; do while :; do echo $a; continue 2; done; echo no; done; echo end", "1\n2\nend"),
+        prints("for a in 1 2; do n=0; while [ $n -lt 2 ]; do n=$((n+1)); echo $a$n; continue 1; done; done", "11\n12\n21\n22"),
     ]),
     ("functions_take_positional_parameters_and_return_status", &[
         prints("greet() { echo \"hi $1 and $2\"; }\ngreet ann bob", "hi ann and bob"),
@@ -457,6 +464,25 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
         prints("[[ 9007199254740993 -gt 9007199254740992 ]] && echo gt || echo le", "gt"),
         prints("[ 1.5 -lt 2 ] && echo lt; [ 2.0 -eq 2 ] && echo eq", "lt\neq"),
     ]),
+    ("bracket_tests_report_status_for_less_equal_and_greater_operands", &[
+        prints(
+            "for n in 2 3 4; do [ $n -ne 3 ]; echo $?; [ $n -le 3 ]; echo $?; [ $n -gt 3 ]; echo $?; \
+             [ $n -ge 3 ]; echo $?; [ $n -lt 3 ]; echo $?; [ $n -eq 3 ]; echo $?; done",
+            NUMERIC_TEST_STATUSES,
+        ),
+        prints(
+            "for n in 1.5 2.5 3.5; do [ $n -ne 2.5 ]; echo $?; [ $n -le 2.5 ]; echo $?; [ $n -gt 2.5 ]; echo $?; \
+             [ $n -ge 2.5 ]; echo $?; [ $n -lt 2.5 ]; echo $?; [ $n -eq 2.5 ]; echo $?; done",
+            NUMERIC_TEST_STATUSES,
+        ),
+        prints(
+            "for n in a b c; do [ $n '<' b ]; echo $?; [ $n '>' b ]; echo $?; [ $n = b ]; echo $?; [ $n != b ]; echo $?; done",
+            "0\n1\n1\n0\n1\n1\n0\n1\n1\n0\n1\n0",
+        ),
+    ]),
+    ("bracket_tests_distinguish_missing_empty_and_nonempty_words", &[
+        prints(r#"[ ]; echo $?; [ "" ]; echo $?; [ x ]; echo $?; [ ! x ]; echo $?"#, "1\n1\n0\n1"),
+    ]),
     ("shift_consumes_positional_parameters", &[
         prints(r#"f() { shift; echo "$1"; }; f a b"#, "b"),
         prints(r#"f() { shift 2; echo "$1 $#"; }; f a b c"#, "c 1"),
@@ -521,6 +547,7 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
         prints("echo $(( 7 / 2 ))", "3"),
         prints("echo $(( 7 % 2 ))", "1"),
         prints("echo $(( 7.0 / 2 ))", "3.5"),
+        prints("echo $((1.5-1)) $((1.5*3)) $((5.5%2)) $((-1.5))", "0.5 4.5 1.5 -1.5"),
         prints("echo $(( 2 < 3 ))", "1"),
         prints("echo $(( 2 >= 3 ))", "0"),
         prints("echo $(( 1 == 1 ))", "1"),
@@ -529,6 +556,10 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
         prints("echo $(( 1 || 0 ))", "1"),
         prints("n=5; echo $(( n * 2 ))", "10"),
         prints("n=5; echo $(( $n - 1 ))", "4"),
+    ]),
+    ("echo_decodes_control_and_hex_escapes", &[
+        prints(r"echo -e '\a\b\e\f\v\r'", "\x07\x08\x1b\x0c\x0b\r"),
+        prints(r"echo -e '\x4\x41'", "\x04A"),
     ]),
     ("a_capture_honors_the_newline_a_command_suppressed", &[
         prints(r#"v=$(printf '%s' a; printf '%s' b); echo "$v""#, "ab"),
