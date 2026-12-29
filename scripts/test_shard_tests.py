@@ -162,6 +162,27 @@ class GroupTests(unittest.TestCase):
             with self.assertRaisesRegex(shard.Error, "doctest target"):
                 shard.doc_results(bad, targets)
 
+    def test_timed_cargo_keeps_the_optimized_dependency_patch(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            manifest = root / "Cargo.toml"
+            manifest.write_text('[workspace]\n[package]\nname="probe"\nversion="0.1.0"\nedition="2024"\n'
+                                '[dev-dependencies]\ntiming-probe-dep="1"\n')
+            (root / "src").mkdir()
+            (root / "src/lib.rs").write_text("#[test] fn configured() { timing_probe_dep::probe() }")
+            dep = root / "dep"
+            dep.mkdir()
+            (dep / "Cargo.toml").write_text('[package]\nname="timing-probe-dep"\nversion="1.0.0"\n'
+                                           '[lib]\npath="lib.rs"\n')
+            (dep / "lib.rs").write_text("pub fn probe() {}")
+            config = root / "optimized.toml"
+            config.write_text(f'[patch.crates-io]\ntiming-probe-dep={{path={json.dumps(str(dep))}}}\n')
+            cargo = ("cargo", "--config", str(config))
+            flags = ("--offline", "--manifest-path", str(manifest))
+            subprocess.run([*cargo, "generate-lockfile", *flags], check=True)
+            output = shard.profile.timed_cargo((*cargo, "test", "--locked", *flags), root / "test.log")
+            self.assertGreaterEqual(shard.cargo_cases(output)["probe:src/lib.rs"]["configured"], 0)
+
     def test_cargo_timings_disambiguate_common_sources_and_require_each_started_suite(self):
         first = "     Running unittests src/lib.rs (target/debug/deps/first-12a)\n"
         second = "     Running unittests src/lib.rs (target/debug/deps/second-123)\n"

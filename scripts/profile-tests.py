@@ -198,8 +198,9 @@ def timed_cargo(command, log, names=()):
     flags = ("--exact", *names) if names else ()
     rustdoc = str(Path(__file__).with_name("timed-rustdoc.sh").resolve())
     with log.open("xb") as stream:
-        process = bounded_output((*command, *CARGO_RUNNER, "--color", "never", "--", *TIMING_FLAGS, *flags),
-                                 Path.cwd(), dict(os.environ, RUSTDOC=rustdoc), stream)
+        # Cargo drops pre-subcommand configuration when another --config follows the subcommand.
+        invocation = (command[0], *CARGO_RUNNER, *command[1:], "--color", "never", "--", *TIMING_FLAGS, *flags)
+        process = bounded_output(invocation, Path.cwd(), dict(os.environ, RUSTDOC=rustdoc), stream)
     process.check_returncode()
     return process.stdout.decode(errors="replace")
 

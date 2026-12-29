@@ -282,15 +282,19 @@ def api(route):
     return json.loads(subprocess.check_output(command, timeout=30))
 
 
-def jobs_for(run):
+def jobs_for(run, snapshot=None):
     jobs = {}
     latest = run["run_attempt"]
     for attempt in range(latest, max(latest - 4, 0), -1):
-        result = api(f"runs/{run['id']}/attempts/{attempt}/jobs?per_page=100")
+        result = (read(snapshot / f"jobs-{attempt}.json") if snapshot else
+                  api(f"runs/{run['id']}/attempts/{attempt}/jobs?per_page=100"))
         if result["total_count"] != len(result["jobs"]) or result["total_count"] > 100:
             raise ValueError("more than 100 jobs or incomplete job response")
         rows = unique((r["name"], r) for r in result["jobs"] if r["conclusion"] != "skipped")
         for key, row in rows.items():
+            # Actions copies reused jobs into a new attempt with their original start time and a new creation time.
+            if row["started_at"] and stamp(row["started_at"]) < stamp(row["created_at"]):
+                continue
             jobs.setdefault(key, row)
     return list(jobs.values())
 
@@ -327,18 +331,19 @@ def main():
     event = os.environ["GITHUB_EVENT_NAME"]
     base = os.environ["SOURCE_BASE"]
     bootstrap = sys.argv[1] == "bootstrap"
-    run = read(Path(os.environ["RUNNER_TEMP"], "run.json")) if bootstrap else api("runs/" + os.environ["GITHUB_RUN_ID"])
+    snapshot = Path(os.environ["RUNNER_TEMP"]) if bootstrap else None
+    run = read(snapshot / "run.json") if snapshot else api("runs/" + os.environ["GITHUB_RUN_ID"])
     if (run["event"] != event or str(run["id"]) != os.environ["GITHUB_RUN_ID"]
             or str(run["run_attempt"]) != os.environ["GITHUB_RUN_ATTEMPT"]
             or run["head_sha"] != os.environ["SOURCE_HEAD"]):
         raise ValueError("wrong workflow revision or attempt")
     limits = policy(Path(__file__).with_name("test-budget.json") if bootstrap else Path(BUDGET))
-    records = read(Path(os.environ["RUNNER_TEMP"], "jobs.json"))["jobs"] if bootstrap else jobs_for(run)
+    records = jobs_for(run, snapshot)
     jobs = graph(event, json.loads(os.environ["FLAGS"]))
     limit = limits["workflow_seconds"]
     if bootstrap:
         summary("No trusted base policy yet. Proposed limits are shown for review only.")
-    elif event == "merge_group" or "test" in jobs:
+    if event == "merge_group" or "test" in jobs:
         limit = limits["execution"].get(event, limit)
     summary(f"### {event} · tested {os.environ['GITHUB_SHA']} · base {base}")
     summary(service(run, records, datetime.now(timezone.utc).timestamp(), limits["workflow_seconds"]))

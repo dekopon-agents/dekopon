@@ -1,7 +1,7 @@
 name: CI
 
 # Pull requests and each push to main run the full set of checks selected by changed paths.
-# To keep merges moving, the queue repeats only formatting, Clippy and the release CLI check.
+# To keep merges moving, even a timing confirmation on the queue repeats only formatting, Clippy and the release CLI check.
 # The main run catches interactions between changes after they land.
 on:
   pull_request:
@@ -1172,7 +1172,9 @@ jobs:
             python3 -I scripts/ci_timing.py report
           else
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >"$RUNNER_TEMP/run.json"
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" >"$RUNNER_TEMP/jobs.json"
+            for ((i=GITHUB_RUN_ATTEMPT; i>0 && i>GITHUB_RUN_ATTEMPT-4; i--)); do
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$i/jobs?per_page=100" >"$RUNNER_TEMP/jobs-$i.json"
+            done
             unset GH_TOKEN
             python3 -I candidate/scripts/ci_timing.py bootstrap
           fi

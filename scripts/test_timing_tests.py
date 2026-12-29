@@ -23,7 +23,7 @@ def stamp(seconds):
 
 def jobs(run, durations, flags=FULL, prefix="", dispatch=4):
     return [dict(name=prefix + timing.NAMES[key], run_id=run["id"], run_attempt=run["run_attempt"],
-                 head_sha=run["head_sha"], conclusion="success", started_at=stamp(dispatch),
+                 head_sha=run["head_sha"], conclusion="success", created_at=stamp(0), started_at=stamp(dispatch),
                  completed_at=stamp(dispatch + durations.get(key, 1)),
                  labels=["ubuntu-24.04-arm" if key in (*timing.ARM, "arm") else "ubuntu-24.04"])
             for key in timing.graph(run["event"], flags)]
@@ -68,7 +68,8 @@ class ReplayTests(unittest.TestCase):
         self.summary.write_text("")
         self.out.write_text("")
         with patch.object(timing, "api", return_value=self.run_data), \
-                patch.object(timing, "jobs_for", return_value=records), \
+                patch.object(timing, "jobs_for", side_effect=timing.jobs_for if mode == "bootstrap" else None,
+                             return_value=records), \
                 patch.object(timing, "history", return_value=previous,
                              side_effect=ValueError("not captured") if previous is None else None), \
                 patch.object(timing, "policy", return_value=self.limits), \
@@ -168,11 +169,27 @@ class ReplayTests(unittest.TestCase):
         self.record("gateway", {"new": 15})
         os.environ["RUNNER_TEMP"] = str(self.root)
         (self.root / "run.json").write_text(json.dumps(self.run_data))
-        (self.root / "jobs.json").write_text(json.dumps({"jobs": jobs(self.run_data, self.durations)}))
+        rows = jobs(self.run_data, {"lint": 480})
+        (self.root / "jobs-1.json").write_text(json.dumps(dict(jobs=rows, total_count=len(rows))))
         report = self.report(mode="bootstrap")
         self.assertIn("No trusted base policy", report)
+        self.assertIn("480s / 450s", report)
         self.assertIn("10s default: 1.", report)
         self.assertEqual(self.out.read_text(), "replay=false\n")
+
+    def test_queue_confirms_its_own_wall_overrun_without_test_jobs(self):
+        self.run_data["event"] = "merge_group"
+        os.environ["GITHUB_EVENT_NAME"] = "merge_group"
+        self.groups = {}
+        rows = jobs(self.run_data, {"lint": 322})
+        self.assertIn("322s / 300s", self.report(rows))
+        self.assertEqual(self.out.read_text(), "replay=true\n")
+        os.environ["REPLAY"] = "true"
+        rows += jobs(self.run_data, {"lint": 280}, prefix="Confirm base / ")
+        rows += jobs(self.run_data, {"lint": 318}, prefix="Confirm head / ")
+        result = self.report(rows, mode="finish", expected_exit=1)
+        self.assertIn("Fresh selected execution 318s, matched base 280s (+38s)", result)
+        self.assertIn("confirmed execution excess +18s at scripts/test-budget.json#workflow_seconds", result)
 
     def test_stale_partial_or_incompatible_measurement_is_refused(self):
         self.run_data["run_attempt"] = 2
@@ -203,6 +220,23 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(len(actual), len(older))
         self.assertEqual(actual[0]["run_attempt"], 12)
         self.assertEqual(api.call_count, 4)
+
+    def test_partial_rerun_copies_keep_the_original_measurement_and_dispatch(self):
+        first = jobs(self.run_data, self.durations)
+        self.run_data.update(run_attempt=2, run_started_at=stamp(509))
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        second = [dict(row, run_attempt=2, created_at=stamp(510)) for row in first]
+        for row in second:
+            if row["name"] == timing.NAMES["shard-2"]:
+                row.update(started_at=stamp(516), completed_at=stamp(673))
+        with patch.object(timing, "api", side_effect=[dict(jobs=rows, total_count=len(rows))
+                                                     for rows in (second, first)]):
+            records = timing.jobs_for(self.run_data)
+        self.groups["shard-2"]["identity"]["run_attempt"] = "2"
+        self.assertIn("dispatch wait 7s", self.report(records))
+        self.groups["shard-2"]["identity"]["run_attempt"] = "1"
+        with self.assertRaisesRegex(ValueError, "attempt for shard-2"):
+            self.report(records)
 
     def test_base_artifacts_match_inputs_across_different_main_and_pr_layouts(self):
         main = dict(self.run_data, id=7, event="push", head_sha="parent")
