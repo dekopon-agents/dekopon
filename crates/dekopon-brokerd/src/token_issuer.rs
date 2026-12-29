@@ -13,7 +13,8 @@ use dekopon_broker_protocol::gateway_control::{
     jwks::{FetchError, Location, PublishedKeys, valid_issuer},
 };
 use dekopon_core::{
-    AgentId, FileHygieneError, FileTier, PrincipalId, SecretBytes, SecretDrn, read_trusted_file,
+    AgentId, FileHygieneError, FileTier, PrincipalId, SecretBytes, SecretDrn, SecretSinkKind,
+    read_trusted_file,
 };
 use dekopon_http_host::TokenExchange;
 use dekopon_telemetry::egress::{Timeout, client_builder};
@@ -62,7 +63,7 @@ pub(crate) struct ControlConfig {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ExchangeConfig {
+struct BearerExchange {
     token_endpoint: String,
     client_id: String,
     scope: String,
@@ -70,17 +71,62 @@ struct ExchangeConfig {
     parameters: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RoleExchange {
+    token_endpoint: String,
+    role_arn: String,
+}
+
+#[derive(Clone, Debug)]
+enum ExchangeConfig {
+    Bearer(BearerExchange),
+    Role(RoleExchange),
+}
+
+impl<'de> Deserialize<'de> for ExchangeConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        let fields = serde_yaml::Value::deserialize(input)?;
+        if fields.get("roleArn").is_some() {
+            RoleExchange::deserialize(fields).map(Self::Role)
+        } else {
+            BearerExchange::deserialize(fields).map(Self::Bearer)
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+impl ControlConfig {
+    pub(crate) fn sink(&self) -> SecretSinkKind {
+        match self.exchange {
+            Some(ExchangeConfig::Role(_)) => SecretSinkKind::AwsSigV4,
+            Some(ExchangeConfig::Bearer(_)) | None => SecretSinkKind::HttpBearer,
+        }
+    }
+}
+
 impl ExchangeConfig {
     fn validate(&self, errors: &mut Vec<SignedJwtConfigError>) -> Option<Url> {
-        for (field, value) in [("clientId", &self.client_id), ("scope", &self.scope)] {
-            if value.trim().is_empty() {
-                errors.push(SignedJwtConfigError::ExchangeField(field));
+        let endpoint = match self {
+            Self::Bearer(config) => {
+                for (field, value) in [("clientId", &config.client_id), ("scope", &config.scope)] {
+                    if value.trim().is_empty() {
+                        errors.push(SignedJwtConfigError::ExchangeField(field));
+                    }
+                }
+                for field in TokenExchange::reserved_parameters(&config.parameters) {
+                    errors.push(SignedJwtConfigError::ExchangeParameter(field));
+                }
+                &config.token_endpoint
             }
-        }
-        for field in TokenExchange::reserved_parameters(&self.parameters) {
-            errors.push(SignedJwtConfigError::ExchangeParameter(field));
-        }
-        match self.endpoint() {
+            Self::Role(config) => {
+                if config.role_arn.trim().is_empty() {
+                    errors.push(SignedJwtConfigError::ExchangeField("roleArn"));
+                }
+                &config.token_endpoint
+            }
+        };
+        match Self::endpoint(endpoint) {
             Ok(url) => Some(url),
             Err(error) => {
                 errors.push(error);
@@ -89,9 +135,8 @@ impl ExchangeConfig {
         }
     }
 
-    fn endpoint(&self) -> Result<Url, SignedJwtConfigError> {
+    fn endpoint(endpoint: &str) -> Result<Url, SignedJwtConfigError> {
         use SignedJwtConfigError::ExchangeEndpoint;
-        let endpoint = &self.token_endpoint;
         let url = crate::secrets::validate_endpoint(endpoint, false).map_err(|reason| {
             trace_source_cause("exchange.tokenEndpoint", &reason);
             ExchangeEndpoint("expected HTTPS without credentials, query or fragment")
@@ -168,12 +213,12 @@ impl HttpIssuer {
         }
         let exchange = config.exchange.and_then(|exchange| {
             let url = exchange.validate(&mut errors)?;
-            Some(Arc::new(TokenExchange::new(
-                url,
-                exchange.client_id,
-                exchange.scope,
-                exchange.parameters,
-            )))
+            Some(Arc::new(match exchange {
+                ExchangeConfig::Bearer(config) => {
+                    TokenExchange::new(url, config.client_id, config.scope, config.parameters)
+                }
+                ExchangeConfig::Role(config) => TokenExchange::assume_role(url, config.role_arn),
+            }))
         });
         let Signing { key, publication } = Signing::open(
             &config.private_key,

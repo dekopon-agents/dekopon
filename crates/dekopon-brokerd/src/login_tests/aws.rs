@@ -1,0 +1,436 @@
+use std::{collections::BTreeMap, time::Duration};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use dekopon_core::hex;
+use ring::{hmac, signature};
+use sha2::{Digest, Sha256};
+use tracing::instrument::WithSubscriber as _;
+
+use super::*;
+
+const ROLE: &str = "arn:aws:iam::123456789012:role/ReadReports";
+const ACCESS: &str = "example-access-id";
+const SECRET: &str = "example-signing-material";
+
+fn deployment(tls: &TestTls, service: &Service, endpoint: &str) -> Deployment {
+    let mut deployment = Deployment::new(tls, &[&service.authority]);
+    deployment.document["capabilities"]["http-probe"]["constraints"]["http"]["allowedMethods"] =
+        json!(["GET", "POST", "DELETE"]);
+    deployment.login(LOGIN_A, "service-a", &[FETCH, PURGE], &service.authority);
+    deployment.list("http-probe", json!([LOGIN_A]));
+    deployment.sign_first_login(endpoint);
+    deployment.secrets[0]["source"]["exchange"] = json!({
+        "tokenEndpoint": format!("{endpoint}/sts"), "roleArn": ROLE
+    });
+    let binding = &mut deployment.secrets[0]["bindings"][0];
+    binding["sink"] = json!("awsSigV4");
+    binding["allowedMethods"] = json!(["GET", "POST"]);
+    binding["allowedPaths"] = json!([{"match":"segmentPrefix","path":"/items"}]);
+    binding["allowQuery"] = json!(true);
+    deployment.policies.push_str(
+        r#"
+@id("only-signed")
+forbid(principal, action == Dekopon::Action::"secret.use", resource)
+unless { context.sink == "awsSigV4" };
+"#,
+    );
+    deployment
+}
+
+fn proposal(service: &str, region: &str) -> SecretUseProposal {
+    SecretUseProposal::AwsSigV4 {
+        secret: LOGIN_A.parse().unwrap(),
+        service: service.into(),
+        region: region.into(),
+    }
+}
+
+fn credentials(session: &str) -> String {
+    format!(
+        r#"<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+    <AssumeRoleWithWebIdentityResult><Credentials>
+    <AccessKeyId>{ACCESS}</AccessKeyId><SecretAccessKey>{SECRET}</SecretAccessKey>
+    <SessionToken>{session}</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration>
+    </Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"#
+    )
+}
+
+fn verify_trade(sts: &TokenApi) -> String {
+    let request = String::from_utf8(sts.requests.try_recv().unwrap()).unwrap();
+    let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("POST /sts HTTP/1.1\r\n"));
+    assert!(headers.contains("content-type: application/x-www-form-urlencoded"));
+    assert!(Heard::parse(headers).authorization.is_none());
+    let mut fields = url::form_urlencoded::parse(body.as_bytes())
+        .into_owned()
+        .collect::<BTreeMap<_, _>>();
+    let token = fields.remove("WebIdentityToken").unwrap();
+    assert_eq!(
+        json!(fields),
+        json!({
+            "Action":"AssumeRoleWithWebIdentity", "Version":"2011-06-15", "DurationSeconds":"900",
+            "RoleArn":ROLE, "RoleSessionName":"dekopon"
+        })
+    );
+    let (message, signed) = token.rsplit_once('.').unwrap();
+    let (header, claims) = message.split_once('.').unwrap();
+    let decode = |value: &str| URL_SAFE_NO_PAD.decode(value).unwrap();
+    let (kid, keys) = crate::secrets::signed_jwt_tests::published();
+    let key = &keys["keys"][0];
+    signature::RsaPublicKeyComponents {
+        n: decode(key["n"].as_str().unwrap()),
+        e: decode(key["e"].as_str().unwrap()),
+    }
+    .verify(
+        &signature::RSA_PKCS1_2048_8192_SHA256,
+        message.as_bytes(),
+        &decode(signed),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&decode(header)).unwrap(),
+        json!({"kid":kid,"alg":"RS256","typ":"JWT"})
+    );
+    let claims: Value = serde_json::from_slice(&decode(claims)).unwrap();
+    assert_eq!(claims["aud"], sts.endpoint);
+    assert_eq!(claims["iss"], "https://issuer.example");
+    assert_eq!(claims["operation"], "api.access");
+    assert_eq!(claims["sub"], "drn:principal:alice");
+    assert_eq!(claims["act"]["sub"], "drn:agent:reader");
+    token
+}
+
+impl Service {
+    fn verify_request(
+        &self,
+        session: &str,
+        subjects: &[String],
+        service: &str,
+        region: &str,
+    ) -> String {
+        let wire = String::from_utf8(self.api.requests.try_recv().unwrap()).unwrap();
+        assert!(!wire.contains(SECRET) && subjects.iter().all(|jwt| !wire.contains(jwt)));
+        let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+        let mut lines = head.lines();
+        assert_eq!(
+            lines.next(),
+            Some("POST /items/folder/a%20b?z=last&a=first HTTP/1.1")
+        );
+        assert_eq!(body, "Action=List&Limit=1");
+        let headers = lines
+            .map(|line| line.split_once(": ").unwrap())
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(headers["host"], self.authority);
+        assert!(headers["user-agent"].starts_with("probe dekopon/"));
+        assert_eq!(headers["x-amzn-trace-id"], "trace");
+        assert_eq!(headers["x-amz-target"], "example.List");
+        assert!(headers["x-amz-security-token"] == session);
+        let hash = |text: &str| hex(&Sha256::digest(text));
+        let payload = hash(body);
+        let (key, names) = if service == "s3" {
+            assert_eq!(headers["x-amz-content-sha256"], payload);
+            (
+                "a%20b",
+                "host;user-agent;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-target;x-amzn-trace-id",
+            )
+        } else {
+            (
+                "a%2520b",
+                "host;user-agent;x-amz-date;x-amz-security-token;x-amz-target;x-amzn-trace-id",
+            )
+        };
+        let canonical = names
+            .split(';')
+            .map(|name| format!("{name}:{}\n", headers[name]))
+            .collect::<String>();
+        let request =
+            format!("POST\n/items/folder/{key}\na=first&z=last\n{canonical}\n{names}\n{payload}");
+        let time = headers["x-amz-date"];
+        let date = &time[..8];
+        let scope = format!("{date}/{region}/{service}/aws4_request");
+        let string = format!("AWS4-HMAC-SHA256\n{time}\n{scope}\n{}", hash(&request));
+        let mut key = format!("AWS4{SECRET}").into_bytes();
+        for part in scope.split('/').chain([string.as_str()]) {
+            key = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), part.as_bytes())
+                .as_ref()
+                .to_vec();
+        }
+        let signature = hex(&key);
+        assert!(
+            headers["authorization"]
+                == format!(
+                    "AWS4-HMAC-SHA256 Credential={ACCESS}/{scope}, SignedHeaders={names}, Signature={signature}"
+                )
+        );
+        signature
+    }
+}
+
+#[tokio::test]
+async fn the_broker_signs_the_final_s3_request_and_renews_expired_credentials() {
+    let tls = TestTls::new();
+    let other = Service::ok(&tls, 1);
+    let redirect = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://{}/items\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        other.authority
+    );
+    let service = Service::answering(
+        &tls,
+        vec![
+            response("200 OK", "{}"),
+            response("200 OK", "{}"),
+            redirect.into_bytes(),
+            response("200 OK", TOKEN_B),
+        ],
+    );
+    let expiry =
+        humantime::format_rfc3339_seconds(std::time::SystemTime::now() + Duration::from_secs(120));
+    let sts = TokenApi::serving(
+        &tls,
+        vec![
+            response(
+                "200 OK",
+                &credentials(TOKEN_A).replace("2099-01-01T00:00:00Z", &expiry.to_string()),
+            ),
+            response("200 OK", &credentials(TOKEN_B)),
+        ],
+    );
+    let deployment = deployment(&tls, &service, &sts.endpoint);
+    let broker = deployment.serving().await;
+    let capture = CaptureLayer::new();
+    let mut subjects = Vec::new();
+    for (index, session) in [TOKEN_A, TOKEN_A, TOKEN_B, TOKEN_B].into_iter().enumerate() {
+        if index == 2 {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(121)).await;
+            tokio::time::resume();
+        }
+        let (name, region) = if index == 1 {
+            ("execute-api", "eu-west-1")
+        } else {
+            ("s3", "us-east-1")
+        };
+        let input = json!({"method":"POST","uri":format!("https://{}/items/folder/a%20b?z=last&a=first", service.authority),
+            "headers":[{"name":"User-Agent","value":"probe"},{"name":"x-amzn-trace-id","value":"trace"},{"name":"X-Amz-Target","value":"example.List"}],
+            "body":"Action=List&Limit=1"});
+        let (result, printed) = run_proposal(
+            &broker.active(),
+            FETCH,
+            input,
+            Some(proposal(name, region)),
+            chat_claim(),
+        )
+        .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+        .await;
+        assert_eq!(
+            result.result.outcome,
+            if index == 3 { Denied } else { Succeeded },
+            "{index} {:?} {:?}",
+            result.result.error,
+            result.result.detail
+        );
+        if index == 0 || index == 2 {
+            subjects.push(verify_trade(&sts));
+        }
+        assert!(sts.requests.try_recv().is_err());
+        let signature = service.verify_request(session, &subjects, name, region);
+        let visible = format!("{:?}{printed}{}", result.result, capture.text());
+        assert!(
+            [ACCESS, SECRET, TOKEN_A, TOKEN_B, &signature]
+                .into_iter()
+                .all(|value| !visible.contains(value))
+        );
+        assert!(subjects.iter().all(|jwt| !visible.contains(jwt)));
+        if index == 2 {
+            assert_eq!(
+                serde_json::from_str::<Value>(&printed).unwrap()["status"],
+                307
+            );
+        }
+    }
+    assert!(capture.text().contains("broker.credential.exchange"));
+    assert!(other.api.requests.try_recv().is_err());
+    assert!(service.api.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn the_login_and_every_request_boundary_are_checked_before_sts() {
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 1);
+    let other = Service::ok(&tls, 1);
+    let sts = TokenApi::serving(&tls, vec![response("200 OK", &credentials(TOKEN_A))]);
+    let mut deployment = deployment(&tls, &service, &sts.endpoint);
+    deployment.document["capabilities"]["http-probe"]["constraints"]["http"]["allowedHosts"] =
+        json!([service.authority, other.authority]);
+    deployment.document["agents"]["other"] = json!({"credentials":{}});
+    deployment.policies.push_str(r#"
+@id("other-prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"other");
+@id("other-command") permit(principal, action == Dekopon::Action::"http-probe.fetch", resource) when { context.agent == "other" };
+"#);
+    let broker = deployment.serving().await;
+    let uri = format!("https://{}/items", service.authority);
+    let unnamed = run(&broker.active(), FETCH, json!({"uri":uri}), None)
+        .await
+        .0;
+    assert_eq!(unnamed.result.outcome, Denied);
+    let other_agent = Attestation {
+        agent: "other".parse().unwrap(),
+        ..chat_claim()
+    };
+    let call = async |input, claim| {
+        run_proposal(
+            &broker.active(),
+            FETCH,
+            input,
+            Some(proposal("s3", "us-east-1")),
+            claim,
+        )
+        .await
+        .0
+        .result
+        .outcome
+    };
+    assert_eq!(call(json!({"uri":uri}), other_agent).await, Denied);
+    for input in [
+        json!({"uri":format!("https://{}/items",other.authority)}),
+        json!({"uri":format!("{uri}-outside")}),
+        json!({"uri":format!("{uri}/%2e%2e/items")}),
+        json!({"uri":uri,"method":"DELETE"}),
+    ] {
+        assert_eq!(call(input.clone(), chat_claim()).await, Denied, "{input}");
+    }
+    for name in [
+        "Authorization",
+        "X-AmZ-Date",
+        "X-Amz-Security-Token",
+        "X-Amz-Content-Sha256",
+        "X-Amz-Signature",
+    ] {
+        let input = json!({"uri":uri,"headers":[{"name":name,"value":"forged"}]});
+        assert_eq!(call(input, chat_claim()).await, Failed, "{name}");
+    }
+    for server in [&sts, &service.api, &other.api] {
+        assert!(server.requests.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn sts_refusals_and_incomplete_credentials_never_reach_the_service_or_leak() {
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 1);
+    let xml = credentials(TOKEN_A);
+    let mut responses = vec![response("403 Forbidden", &xml)];
+    let mut causes = vec!["the token endpoint returned HTTP 403 Forbidden".to_owned()];
+    for (field, value) in [
+        ("AccessKeyId", ACCESS),
+        ("SecretAccessKey", SECRET),
+        ("SessionToken", TOKEN_A),
+        ("Expiration", "2099-01-01T00:00:00Z"),
+    ] {
+        responses.push(response("200 OK", &xml.replace(value, "")));
+        causes.push(format!("STS returned no {field}"));
+    }
+    responses.push(response("200 OK", &xml.replace("2099-", "2000-")));
+    causes.push("STS returned expired credentials".into());
+    let sts = TokenApi::serving(&tls, responses);
+    let deployment = deployment(&tls, &service, &sts.endpoint);
+    let broker = deployment.serving().await;
+    let capture = CaptureLayer::new();
+    for cause in causes {
+        let (result, printed) = run_proposal(
+            &broker.active(),
+            FETCH,
+            json!({"uri":format!("https://{}/items",service.authority)}),
+            Some(proposal("s3", "us-east-1")),
+            chat_claim(),
+        )
+        .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+        .await;
+        let subject = verify_trade(&sts);
+        let visible = format!("{:?}{printed}{}", result.result, capture.text());
+        assert!(
+            [ACCESS, SECRET, TOKEN_A, &subject]
+                .into_iter()
+                .all(|value| !visible.contains(value))
+        );
+        assert_eq!(result.result.outcome, Failed);
+        assert_eq!(
+            result.result.detail.unwrap().message,
+            format!("{LOGIN_A}: {cause}. Ask the operator to check this login.")
+        );
+    }
+    assert!(service.api.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn an_sts_timeout_is_retryable_and_never_sends_the_service_request() {
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let deployment = deployment(
+        &tls,
+        &service,
+        &format!("https://{}", listener.local_addr().unwrap()),
+    );
+    let broker = deployment.serving().await;
+    let candidate = broker.active();
+    let call = run_proposal(
+        &candidate,
+        FETCH,
+        json!({"uri":format!("https://{}/items",service.authority)}),
+        Some(proposal("s3", "us-east-1")),
+        chat_claim(),
+    );
+    tokio::pin!(call);
+    let (_socket, _) = tokio::select! {
+        socket = listener.accept() => socket.unwrap(),
+        _ = &mut call => panic!("exchange never started"),
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    let result = call.await.0.result;
+    assert_eq!(result.outcome, Failed);
+    assert_eq!(
+        result.detail.unwrap().message,
+        format!("{LOGIN_A}: the token endpoint timed out. Try again in a few minutes.")
+    );
+    assert!(service.api.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn check_pairs_only_aws_signing_with_a_role_and_reports_both_invalid_fields() {
+    use crate::secrets::SecretMapError;
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 1);
+    let mut deployment = deployment(&tls, &service, "https://sts.example.com");
+    assert_eq!(deployment.checked().await, Checked::default());
+    let role = deployment.secrets[0]["source"]["exchange"].take();
+    let bearer =
+        json!({"tokenEndpoint":"https://sso.example.com","clientId":"probe","scope":"reports"});
+    for (exchange, sink) in [(role, "httpBearer"), (bearer, "awsSigV4")] {
+        deployment.secrets[0]["source"]["exchange"] = exchange;
+        deployment.secrets[0]["bindings"][0]["sink"] = json!(sink);
+        deployment.write();
+        let report = crate::check(deployment.config(), None, None).await;
+        assert!(report.problems.iter().any(|error| matches!(error,
+            BrokerdError::Secrets(SecretMapError::Validation { problems }) if problems.len() == 1
+        )), "{:?}",report.problems);
+    }
+    deployment.secrets[0]["source"]["exchange"] =
+        json!({"tokenEndpoint":"http://sts.example.com","roleArn":" "});
+    deployment.write();
+    let report = crate::check(deployment.config(), None, None).await;
+    assert!(report.problems.iter().any(|error| matches!(error,
+        BrokerdError::Secrets(SecretMapError::SignedJwtValidation { jwt_problems, .. }) if jwt_problems.len() == 2
+    )), "{:?}",report.problems);
+    deployment.secrets[0]["source"]["exchange"]["clientId"] = json!("unexpected");
+    deployment.write();
+    let report = crate::check(deployment.config(), None, None).await;
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|error| matches!(error, BrokerdError::Secrets(SecretMapError::Decode { .. })))
+    );
+}

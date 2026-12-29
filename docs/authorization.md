@@ -246,6 +246,37 @@ exchange:
   parameters: {connector_id: dekopon}
 ```
 
+For S3, publish OIDC discovery and the JWKS for the issuer above. Register it in IAM
+with audience `https://sts.us-east-1.amazonaws.com`. Let `ReadReports` trust that provider
+for `sts:AssumeRoleWithWebIdentity` only with that audience and subject `drn:principal:alice`.
+Grant it `s3:GetObject` on `arn:aws:s3:::example-bucket/reports/*`. Injected text can use
+whatever the role allows.
+
+For a provider proposing `awsSigV4` with service `s3` and region `us-east-1`, list this
+DRN under the agent’s credentials for that provider. Match its capability and HTTPS
+host in the broker grants. Add this entry under `secrets`:
+
+```yaml
+- drn: drn:secret:example/reports
+  source:
+    kind: signedJwt
+    privateKey: /run/keys/api.pem
+    iss: https://issuer.example.com
+    jwksUri: https://issuer.example.com/jwks.json
+    exchange:
+      tokenEndpoint: https://sts.us-east-1.amazonaws.com
+      roleArn: arn:aws:iam::123456789012:role/ReadReports
+  destinations: [example-bucket.s3.us-east-1.amazonaws.com]
+  bindings:
+    - id: reports
+      capabilities: [aws.get]
+      sink: awsSigV4
+      operation: reports.read
+      allowedHosts: [example-bucket.s3.us-east-1.amazonaws.com]
+      allowedMethods: [GET]
+      allowedPaths: [{match: segmentPrefix, path: /reports}]
+```
+
 ## `secret.use` and public DRNs
 
 Defaults have a built-in permit. Once an agent lists a login, unbound hosts are refused.

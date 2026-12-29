@@ -293,7 +293,11 @@ impl BufferedHttpClient {
                     .map(|identity| identity.grant.clone());
                 // Installed before any refusal, so the refused address is checked against this key.
                 self.credential = Some(*credential);
-                if secret_raw_path_is_ambiguous(raw_uri) {
+                if self
+                    .secret_grant
+                    .as_ref()
+                    .is_some_and(|grant| secret_raw_path_is_ambiguous(raw_uri, grant.sink))
+                {
                     return Err(ambiguous_path());
                 }
                 let assertion = self.assertion_scope();
@@ -320,7 +324,7 @@ pub(super) fn check_attested_body(
     content_type: Option<&str>,
     body: &[u8],
 ) -> Result<(), HttpError> {
-    if assertion.is_some()
+    if assertion.is_some_and(|scope| scope.aws.is_none())
         && (!body.is_empty() || matches!(*method, Method::POST | Method::PATCH))
         && (streamed
             || !content_type.is_some_and(dekopon_core::strict_json::is_json)

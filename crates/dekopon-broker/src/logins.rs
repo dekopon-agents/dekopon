@@ -328,7 +328,7 @@ impl Broker {
         let picks = self.secrets.sendable_picks(list, capability, kind);
         let no_default_open = !picks.is_empty()
             && match &listed {
-                CommandLogin::NeedsName { .. } => true,
+                CommandLogin::NeedsName { .. } => list.default.is_empty(),
                 CommandLogin::One { binding, .. } => closed(binding),
                 CommandLogin::ByHost { bindings, .. } => {
                     bindings.iter().all(|binding| closed(binding))

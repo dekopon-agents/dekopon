@@ -9,6 +9,7 @@
     )
 )]
 pub mod asset;
+mod aws;
 mod body;
 mod exchange;
 pub use exchange::{ExchangeLogin, TokenExchange};
@@ -712,6 +713,7 @@ struct HttpAssertion {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssertionScope {
+    aws: Option<aws::Scope>,
     may_write: bool,
 }
 
@@ -725,6 +727,7 @@ impl TryFrom<&SecretUseGrant> for AssertionScope {
             });
         }
         Ok(Self {
+            aws: None,
             may_write: grant
                 .allowed_methods
                 .iter()
@@ -841,19 +844,22 @@ impl BoundCredential {
         }
     }
 
-    async fn sign_assertion(
+    async fn authorize(
         &mut self,
-        request: &PreparedRequest,
+        request: &mut PreparedRequest,
         remaining: Duration,
         ceilings: &HttpHostCeilings,
     ) -> Result<(), HttpError> {
         let Some(assertion) = &mut self.assertion else {
+            let (name, value) = self.render()?;
+            request.headers.insert(name, value);
             return Ok(());
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
-        let body_sha256 = (!request.body.is_empty()).then(|| Sha256::digest(&request.body).into());
+        let body_sha256 = (assertion.scope.aws.is_none() && !request.body.is_empty())
+            .then(|| Sha256::digest(&request.body).into());
         let audience = assertion.exchange.as_ref().map_or_else(
             || request.url.origin().ascii_serialization(),
             ExchangeLogin::audience,
@@ -866,12 +872,30 @@ impl BoundCredential {
         .ok_or_else(|| http_error(ErrorCode::Denied, "could not issue an attested bearer"))?;
         let token = match &mut assertion.exchange {
             Some(exchange) => exchange.token(&token, request, ceilings, remaining).await?,
-            None => token,
+            None => exchange::Login::Bearer(token),
         };
-        self.header_value = Redacted::new(format!("Bearer {}", token.expose()));
-        self.echo_values
-            .push(SecretBytes::new(token.into_inner().into_bytes()));
-        Ok(())
+        match (&assertion.scope.aws, token) {
+            (Some(scope), exchange::Login::Role(credentials)) => scope.inject(
+                request,
+                credentials.into_inner(),
+                &mut self.echo_values,
+                SystemTime::now(),
+            ),
+            (None, exchange::Login::Bearer(token)) => {
+                self.header_value = Redacted::new(format!("Bearer {}", token.expose()));
+                self.echo_values
+                    .push(SecretBytes::new(token.into_inner().into_bytes()));
+                let (name, value) = self.render()?;
+                request.headers.insert(name, value);
+                Ok(())
+            }
+            (Some(_), exchange::Login::Bearer(_)) | (None, exchange::Login::Role(_)) => {
+                Err(http_error(
+                    ErrorCode::Denied,
+                    "credential exchange does not match the login sink",
+                ))
+            }
+        }
     }
 
     pub fn with_chatgpt_account(mut self, account_id: &str) -> Result<Self, ConfigurationError> {
@@ -1199,7 +1223,7 @@ fn contains_bytes(bytes: &[u8], value: &[u8]) -> bool {
     !value.is_empty() && bytes.windows(value.len()).any(|window| window == value)
 }
 
-fn secret_raw_path_is_ambiguous(uri: &str) -> bool {
+fn secret_raw_path_is_ambiguous(uri: &str, sink: SecretSinkKind) -> bool {
     let Some((_, authority_and_path)) = uri.split_once("://") else {
         return true;
     };
@@ -1211,7 +1235,10 @@ fn secret_raw_path_is_ambiguous(uri: &str) -> bool {
         .map_or("/", |index| &authority_and_path[index..]);
     let raw_path = raw_path.split_once('?').map_or(raw_path, |(path, _)| path);
     let raw_path = raw_path.split_once('#').map_or(raw_path, |(path, _)| path);
-    raw_path.contains('%')
+    raw_path
+        .split('%')
+        .skip(1)
+        .any(|rest| sink != SecretSinkKind::AwsSigV4 || !rest.starts_with("20"))
         || raw_path.contains("//")
         || raw_path
             .split('/')
@@ -1628,31 +1655,6 @@ impl BufferedHttpClient {
                 "the authorized secret injection limit is exhausted",
             ));
         }
-        if let Some(credential) = self.credential.as_mut() {
-            credential
-                .sign_assertion(
-                    &prepared,
-                    self.deadline.saturating_duration_since(Instant::now()),
-                    &self.ceilings,
-                )
-                .await?;
-        }
-
-        let credential_header = self.credential.as_ref().map(|credential| {
-            let port = prepared
-                .url
-                .port_or_known_default()
-                .unwrap_or(DEFAULT_HTTPS_PORT);
-            if credential.matches(&prepared.host, port, prepared.url.scheme()) {
-                credential.render()
-            } else {
-                Err(http_error(
-                    ErrorCode::Denied,
-                    "destination is outside this credential's binding",
-                ))
-            }
-        });
-
         // Evidence is pushed before the credential decision so a binding refusal still leaves an
         // accounted, status-less record rather than a silent gap.
         let evidence_index = self.evidence.len();
@@ -1667,41 +1669,6 @@ impl BufferedHttpClient {
             credential_injected: false,
             usage: None,
         });
-        if let Some(header) = credential_header {
-            let (name, value) = header?;
-            prepared.headers.insert(name, value);
-            // The companion header is inserted only after accounting, alongside the bearer token,
-            // so it never counts against the guest's byte grant.
-            if let Some(companion) = self
-                .credential
-                .as_ref()
-                .and_then(BoundCredential::render_companion)
-            {
-                let (name, value) = companion?;
-                prepared.headers.insert(name, value);
-            }
-            if let Some(push) = self
-                .credential
-                .as_ref()
-                .and_then(|credential| credential.render_egress_push(&prepared))
-            {
-                prepared
-                    .headers
-                    .insert(HeaderName::from_static(EGRESS_PUSH_HEADER), push?);
-            }
-            if let Some(credential) = self.credential.as_mut() {
-                credential.inject_preconditions(&mut prepared)?;
-            }
-            self.evidence[evidence_index].credential_injected = true;
-            if let Some(grant) = &self.secret_grant {
-                let spent = self
-                    .secret_injections
-                    .entry(grant.binding_id.clone())
-                    .or_default();
-                *spent = spent.saturating_add(1);
-            }
-        }
-
         if grant.propagate_trace
             && let Some(context) = dekopon_telemetry::current_trace_context()
         {
@@ -1715,6 +1682,44 @@ impl BufferedHttpClient {
                 http_error(ErrorCode::Internal, "trace context could not be rendered")
             })?;
             prepared.headers.insert("traceparent", header);
+        }
+
+        if let Some(credential) = self.credential.as_mut() {
+            let port = prepared
+                .url
+                .port_or_known_default()
+                .unwrap_or(DEFAULT_HTTPS_PORT);
+            if !credential.matches(&prepared.host, port, prepared.url.scheme()) {
+                return Err(http_error(
+                    ErrorCode::Denied,
+                    "destination is outside this credential's binding",
+                ));
+            }
+            if let Some(companion) = credential.render_companion() {
+                let (name, value) = companion?;
+                prepared.headers.insert(name, value);
+            }
+            if let Some(push) = credential.render_egress_push(&prepared) {
+                prepared
+                    .headers
+                    .insert(HeaderName::from_static(EGRESS_PUSH_HEADER), push?);
+            }
+            credential.inject_preconditions(&mut prepared)?;
+            credential
+                .authorize(
+                    &mut prepared,
+                    self.deadline.saturating_duration_since(Instant::now()),
+                    &self.ceilings,
+                )
+                .await?;
+            self.evidence[evidence_index].credential_injected = true;
+            if let Some(grant) = &self.secret_grant {
+                let spent = self
+                    .secret_injections
+                    .entry(grant.binding_id.clone())
+                    .or_default();
+                *spent = spent.saturating_add(1);
+            }
         }
 
         Ok((prepared, grant, evidence_index))
@@ -2090,7 +2095,10 @@ impl RequestRules<'_> {
         asked_url: &mut Option<String>,
     ) -> Result<PreparedRequest, HttpError> {
         let grant = self.grant;
-        if self.secret.is_some() && secret_raw_path_is_ambiguous(&request.uri) {
+        if self
+            .secret
+            .is_some_and(|grant| secret_raw_path_is_ambiguous(&request.uri, grant.sink))
+        {
             return Err(login::ambiguous_path());
         }
         #[allow(
@@ -2216,18 +2224,17 @@ impl RequestRules<'_> {
                 "request has too many headers",
             ));
         }
-        let login_header = self
-            .secret
-            .or_else(|| {
-                login::select(
-                    self.logins,
-                    |login| &login.allowed_hosts,
-                    &host,
-                    port,
-                    url.scheme(),
-                )
-            })
-            .and_then(|login| login.header.as_deref());
+        let login = self.secret.or_else(|| {
+            login::select(
+                self.logins,
+                |login| &login.allowed_hosts,
+                &host,
+                port,
+                url.scheme(),
+            )
+        });
+        let aws = login.is_some_and(|grant| grant.sink == SecretSinkKind::AwsSigV4);
+        let login_header = login.and_then(|login| login.header.as_deref());
         let mut headers = HeaderMap::new();
         let mut guest_headers = Vec::with_capacity(request.headers.len());
         let mut header_bytes = 0_u64;
@@ -2254,6 +2261,7 @@ impl RequestRules<'_> {
                 http_error(ErrorCode::InvalidHeader, "request header name is invalid")
             })?;
             if is_forbidden_request_header(&name)
+                || (aws && aws::signing_header(&name))
                 || login_header.is_some_and(|header| name == *header)
             {
                 return Err(http_error(
@@ -2275,7 +2283,15 @@ impl RequestRules<'_> {
         let agent = user_agent(&headers)?;
         headers
             .try_insert(USER_AGENT, agent)
-            .and_then(|_previous| headers.try_reserve(LATER_HEADERS))
+            .and_then(|_previous| {
+                // The signer sizes its canonical map by the number of values, including duplicates.
+                let extra = if aws {
+                    aws::EXTRA_HEADERS.len() + headers.len() - headers.keys_len()
+                } else {
+                    0
+                };
+                headers.try_reserve(LATER_HEADERS + extra)
+            })
             .map_err(|cause| {
                 http_error(
                     ErrorCode::RequestTooLarge,

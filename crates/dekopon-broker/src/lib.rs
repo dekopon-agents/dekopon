@@ -66,9 +66,9 @@ pub fn check_secret(
         }
         SecretSinkKind::HttpBasic => dekopon_broker_host::check_basic_secret(secret),
         SecretSinkKind::VmEgressProfile => egress::check_egress_token(secret).map(drop),
-        // Only a signed JWT source binds to the first, and it issues its own token; the second has
-        // no source.
-        SecretSinkKind::VmPrecondition | SecretSinkKind::Nothing => Ok(()),
+        SecretSinkKind::AwsSigV4 | SecretSinkKind::VmPrecondition | SecretSinkKind::Nothing => {
+            Ok(())
+        }
     }
 }
 
@@ -565,7 +565,8 @@ impl SecretUseBinding {
             },
             SecretSinkKind::HttpBot => SecretUseForm::HttpBot,
             SecretSinkKind::HttpHeader => SecretUseForm::HttpHeader,
-            SecretSinkKind::VmPrecondition
+            SecretSinkKind::AwsSigV4
+            | SecretSinkKind::VmPrecondition
             | SecretSinkKind::VmEgressProfile
             | SecretSinkKind::Nothing => return None,
         };
@@ -582,6 +583,7 @@ impl SecretUseBinding {
             | SecretSinkKind::HttpBasic
             | SecretSinkKind::HttpBot
             | SecretSinkKind::HttpHeader
+            | SecretSinkKind::AwsSigV4
             | SecretSinkKind::VmPrecondition
             | SecretSinkKind::VmEgressProfile => false,
         }
@@ -854,6 +856,7 @@ impl SecretCatalog {
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
                     | SecretSinkKind::HttpHeader
+                    | SecretSinkKind::AwsSigV4
                     | SecretSinkKind::VmPrecondition
                     | SecretSinkKind::Nothing => true,
                     // The runner sends these requests; the capability itself never reaches the host.
@@ -3354,7 +3357,13 @@ impl Broker {
             .map_err(|source| CredentialFailure::resolution(secret, source))?;
         let unusable = |source| CredentialFailure::material(secret, source);
         if let Some((key, login)) = signing {
-            let caller = self.attested_caller(context, invocation, capability, grant, &login)?;
+            let caller = self.attested_caller(
+                context,
+                invocation,
+                capability,
+                (grant, &secret_use.form),
+                &login,
+            )?;
             return Ok(Some(caller.credential(key, grant)));
         }
         let credential = match secret_use.sink() {
@@ -3363,6 +3372,7 @@ impl Broker {
             SecretSinkKind::HttpBot => BoundCredential::secret_bot(bytes, grant),
             SecretSinkKind::HttpHeader => BoundCredential::secret_header(bytes, grant),
             SecretSinkKind::Nothing
+            | SecretSinkKind::AwsSigV4
             | SecretSinkKind::VmPrecondition
             | SecretSinkKind::VmEgressProfile => {
                 return Err(CredentialFailure::Binding);

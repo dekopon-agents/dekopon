@@ -319,6 +319,11 @@ pub struct ConfirmedKey {
     publication: tokio::sync::watch::Receiver<Option<Arc<KeySet>>>,
 }
 
+enum Purpose {
+    Control(Option<[u8; 32]>),
+    WebIdentity,
+}
+
 impl ConfirmedKey {
     pub fn sign_http(
         &self,
@@ -328,6 +333,37 @@ impl ConfirmedKey {
         window: std::ops::Range<u64>,
         body_sha256: Option<[u8; 32]>,
     ) -> Result<Redacted<String>, AssertionError> {
+        self.sign(
+            audience,
+            operation,
+            scope,
+            window,
+            Purpose::Control(body_sha256),
+        )
+    }
+
+    pub fn sign_web_identity(
+        &self,
+        audience: &str,
+        operation: &str,
+        scope: &Scope,
+        window: std::ops::Range<u64>,
+    ) -> Result<Redacted<String>, AssertionError> {
+        self.sign(audience, operation, scope, window, Purpose::WebIdentity)
+    }
+
+    fn sign(
+        &self,
+        audience: &str,
+        operation: &str,
+        scope: &Scope,
+        window: std::ops::Range<u64>,
+        purpose: Purpose,
+    ) -> Result<Redacted<String>, AssertionError> {
+        let (typ, body_sha256) = match purpose {
+            Purpose::Control(digest) => (CONTROL_TYPE, digest),
+            Purpose::WebIdentity => ("JWT", None),
+        };
         let now = window.start;
         let expires = window
             .end
@@ -362,7 +398,7 @@ impl ConfirmedKey {
         };
         let header = Header {
             alg: "RS256".into(),
-            typ: CONTROL_TYPE.into(),
+            typ: typ.into(),
             kid: self.key.kid.clone(),
         };
         let mut message = format!("{}.{}", encode(&header)?, encode(&claims)?);
