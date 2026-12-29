@@ -162,6 +162,7 @@ pub(crate) async fn stub_with_host_actions(
 
 #[derive(Default)]
 pub(crate) struct HeldRun {
+    pub(crate) command: Option<(&'static str, Vec<dekopon_broker_protocol::Arg>)>,
     pub(crate) reached: tokio::sync::Notify,
     pub(crate) release: tokio::sync::Notify,
 }
@@ -194,8 +195,12 @@ pub(crate) async fn scripted_broker(
                     continue;
                 }
             };
-            if matches!(request.request, BrokerRequest::Run { .. })
-                && let Some(hold) = hold.take()
+            if let BrokerRequest::Run { word, argv, .. } = &request.request
+                && let Some(hold) = hold.take_if(|hold| {
+                    hold.command
+                        .as_ref()
+                        .is_none_or(|(name, args)| word == name && argv == args)
+                })
             {
                 hold.reached.notify_one();
                 hold.release.notified().await;
