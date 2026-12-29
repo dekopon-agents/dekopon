@@ -159,14 +159,21 @@ fn the_parents_own_cutoff_prevents_more_messages_to_a_helper() {
         result.unwrap().limit,
         Some(Limit::Time { allowed: ALLOWED })
     );
+    let requests = model.requests.lock();
+    let mut messages = requests[1]
+        .messages
+        .iter()
+        .rev()
+        .filter_map(ModelMessage::content);
+    let closing = messages.next().unwrap();
     assert!(
-        model.requests.lock()[1]
-            .messages
-            .iter()
-            .filter_map(ModelMessage::content)
-            .any(|text| text
-                .ends_with("[s7 timed out after 2 s · cannot continue: your time ran out]"))
+        closing.contains("your time limit of 265 seconds")
+            && closing.contains("no more commands will run"),
+        "{closing}"
     );
+    let result = messages.next().unwrap();
+    assert!(result.ends_with("[s7 timed out after 2 s]"), "{result}");
+    assert!(!result.contains("time limit"), "{result}");
 }
 
 #[test]

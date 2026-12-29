@@ -1830,9 +1830,13 @@ pub(crate) fn fit_notice(body: &mut String, result: &JobResult) -> usize {
 pub(crate) fn fit_notice_for(
     body: &mut String,
     result: &JobResult,
-    turn: Option<dekopon_process::SubagentTurn>,
+    notes: Option<&Mutex<dekopon_agent::prompt::ScriptNotes>>,
     limit: Option<dekopon_process::SubagentLimit>,
 ) -> usize {
+    let (turn, warning) = notes.map_or((None, ""), |notes| {
+        let mut notes = notes.lock();
+        (Some(notes.turn), notes.take_call_warning(limit))
+    });
     let mut reports = String::new();
     let mut omitted = false;
     for run in &result.subagents {
@@ -1853,9 +1857,10 @@ pub(crate) fn fit_notice_for(
         window.push('\n');
     }
     let header = body.lines().next().map_or(0, str::len);
-    let room = MAX_INBOUND_TEXT_BYTES.saturating_sub(header + 1 + window.len());
+    let room = MAX_INBOUND_TEXT_BYTES.saturating_sub(header + 1 + window.len() + warning.len());
     let output = match result.output.fit(|text| {
-        body.len() + window.len() + text.len() + reports.len() <= MAX_INBOUND_TEXT_BYTES
+        body.len() + window.len() + text.len() + warning.len() + reports.len()
+            <= MAX_INBOUND_TEXT_BYTES
     }) {
         Ok((text, _)) => text,
         Err(error) if error.minimum.len() <= room => error.minimum,
@@ -1866,6 +1871,7 @@ pub(crate) fn fit_notice_for(
         }
     };
     window.push_str(&output);
+    window.push_str(warning);
     let room = room.saturating_sub(output.len());
     if omitted || reports.len() > room {
         const HINT: &str =
@@ -2768,7 +2774,8 @@ pub(crate) mod tests {
             let (mut body, metadata) = notice_body(header, "gh search | jq .", &result);
             let first = body.clone();
             body.truncate(metadata);
-            fit_notice_for(&mut body, &result, Some(Default::default()), None);
+            let notes = Mutex::new("test.notes", Default::default());
+            fit_notice_for(&mut body, &result, Some(&notes), None);
             for text in [first, body] {
                 assert!(text.len() <= MAX_INBOUND_TEXT_BYTES);
                 assert!(text.starts_with("[gateway: job 3 finished, exit 0, after 12s]\n"));

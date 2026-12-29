@@ -2975,6 +2975,14 @@ async fn a_captured_helper_replays_once_and_preserves_later_reasoning() {
     }
 }
 
+const NO_CALLS: &str =
+    "[gateway: You have no capability calls left. You can't message helpers again this turn.]";
+const EMPTY_ANSWER: &str = "failed: model returned neither tool calls nor a final answer";
+
+fn call_warnings(text: &str) -> usize {
+    text.lines().filter(|line| *line == NO_CALLS).count()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
     let directory = temporary();
@@ -3029,13 +3037,11 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
     );
     assert_eq!(resumed.matches(&format!("[{id} completed · ")).count(), 2);
     assert!(
-        resumed.contains(&format!(
-            " s · 230 tokens · cannot continue: your capability calls ran out]\n[{id} completed · "
-        )),
+        resumed.contains(&format!(" s · 230 tokens]\n[{id} completed · ")),
         "{resumed}"
     );
     assert!(
-        resumed.ends_with(" s · 44 tokens · cannot continue: your capability calls ran out]"),
+        resumed.ends_with(&format!(" s · 44 tokens]\n{NO_CALLS}")),
         "{resumed}"
     );
     room.serving
@@ -3396,6 +3402,7 @@ async fn a_notice_joining_its_starting_turn_uses_that_turns_remaining_calls() {
                 wait_for("the result waits", || gate.has_waiting(&post));
                 script_call("true")
             })
+            .then(|_| script_call("wait 1"))
             .then(|_| answer("Done."));
         let parent = Arc::clone(&writer);
         reviewer.then(move |_| {
@@ -3420,22 +3427,40 @@ async fn a_notice_joining_its_starting_turn_uses_that_turns_remaining_calls() {
             .await;
         let text = writer.last(2);
         let id = run_id(&text);
-        let advice = if calls == 1 {
-            "cannot continue: your capability calls ran out]".to_owned()
-        } else {
-            format!(r#"dekopon agent message {id} "..." goes on from here]"#)
-        };
-        assert!(text.contains(&advice), "{text}");
+        let advice = format!(r#"dekopon agent message {id} "..." goes on from here]"#);
+        assert_eq!(call_warnings(&text), usize::from(calls == 1), "{text}");
+        let wait = writer.last(3);
+        assert!(!wait.contains(NO_CALLS), "{wait}");
+        for result in [&text, &wait] {
+            assert!(
+                result.contains(&format!("[{id} {EMPTY_ANSWER} · ")),
+                "{result}"
+            );
+            assert_eq!(result.contains(&advice), calls == 2, "{result}");
+            assert!(!result.contains("cannot continue"), "{result}");
+        }
     }
 }
 
 #[tokio::test]
 async fn pickup_checks_calls_after_the_whole_script() {
+    for calls in [2, 3] {
+        let output = two_helpers(calls).await;
+        assert!(output.contains(EMPTY_ANSWER), "{output}");
+        assert!(output.contains("Checked."), "{output}");
+        assert!(output.contains(" completed · local-qwen "), "{output}");
+        assert!(!output.contains("cannot continue"), "{output}");
+        assert_eq!(call_warnings(&output), usize::from(calls == 2), "{output}");
+        assert_eq!(output.contains("goes on from here"), calls == 3, "{output}");
+    }
+}
+
+async fn two_helpers(calls: u32) -> String {
     let directory = temporary();
     let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
     let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
     let mut bound = route(&room.routes, "writer");
-    bound.limits.max_capability_calls = 2;
+    bound.limits.max_capability_calls = calls;
     writer
         .then(|_| script_call(&format!("{SPAWN}; {SPAWN}")))
         .then(|_| answer("Done."));
@@ -3445,16 +3470,7 @@ async fn pickup_checks_calls_after_the_whole_script() {
     room.serving
         .finish(&[("POST", "/v1/subagents/local-qwen"); 2])
         .await;
-    let output = writer.last(1);
-    let first = output
-        .lines()
-        .find(|line| line.contains(" failed: "))
-        .unwrap();
-    assert!(
-        first.ends_with("cannot continue: your capability calls ran out]"),
-        "{output}"
-    );
-    assert!(!output.contains("goes on from here"), "{output}");
+    writer.last(1)
 }
 
 #[tokio::test]
@@ -3506,14 +3522,20 @@ async fn pickup_checks_calls_after_the_whole_tool_batch_in_results_and_history()
         assert!(results[1].starts_with("Checked.\n[exit code: 0]\n"));
         let history = writer.prompt(2);
         let mut lines = Vec::new();
-        for (result, ending) in results.iter().zip(["failed:", "completed"]) {
+        let batch = results.join("\n");
+        assert_eq!(call_warnings(&batch), 1, "{batch}");
+        for (result, ending) in results.iter().zip([EMPTY_ANSWER, "completed"]) {
             let id = run_id(result);
-            let line = result.lines().last().unwrap();
-            assert!(line.starts_with(&format!("[{id} {ending}")), "{result}");
+            let line = result
+                .lines()
+                .find(|line| line.starts_with(&format!("[{id} ")))
+                .unwrap();
             assert!(
-                line.ends_with("cannot continue: your capability calls ran out]"),
+                line.starts_with(&format!("[{id} {ending} · local-qwen ")),
                 "{result}"
             );
+            assert!(line.ends_with("tokens unknown]"), "{result}");
+            assert!(!result.contains("goes on from here"), "{result}");
             assert_eq!(result.matches(" · local-qwen ").count(), 1);
             lines.push(line);
         }

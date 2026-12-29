@@ -14,6 +14,7 @@ use dekopon_model::model::{
 };
 use dekopon_model::{ModelText, TurnEvent, transcript::TranscriptSegments};
 use dekopon_model_token_governor::ModelUsage;
+use dekopon_process::SubagentLimit;
 use dekopon_shell::{Kept, ScriptOutcome, WholeOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -680,6 +681,7 @@ pub struct ScriptNotes {
     pub failures: dekopon_shell::CommandCounts,
     pub turn: dekopon_process::SubagentTurn,
     pub runs: dekopon_process::SubagentNotes,
+    warned_about_calls: bool,
     history: String,
     history_limit: usize,
 }
@@ -696,10 +698,32 @@ impl ScriptNotes {
         }
     }
 
+    pub fn take_call_warning(&mut self, limit: Option<SubagentLimit>) -> &'static str {
+        match limit {
+            Some(SubagentLimit::Calls) if !self.warned_about_calls => {
+                self.warned_about_calls = true;
+                "\n[gateway: You have no capability calls left. You can't message helpers again this turn.]"
+            }
+            Some(SubagentLimit::Calls | SubagentLimit::Time) | None => "",
+        }
+    }
+
     fn finish_script(
         &mut self,
         runs: &[dekopon_process::SubagentSummary],
-        limit: Option<dekopon_process::SubagentLimit>,
+        limit: Option<SubagentLimit>,
+    ) -> String {
+        let mut suffix = self.helper_lines(runs, limit);
+        if !runs.is_empty() {
+            suffix.push_str(self.take_call_warning(limit));
+        }
+        suffix
+    }
+
+    fn helper_lines(
+        &mut self,
+        runs: &[dekopon_process::SubagentSummary],
+        limit: Option<SubagentLimit>,
     ) -> String {
         let mut suffix = String::new();
         for run in runs {
@@ -718,7 +742,7 @@ impl PromptLimits {
         self,
         cancellation: Option<&dyn CancellationProbe>,
         calls: u32,
-    ) -> Option<dekopon_process::SubagentLimit> {
+    ) -> Option<SubagentLimit> {
         if cancellation.is_some_and(|probe| match probe.cancel_source() {
             Some(CancelSource::Budget {
                 limit: crate::BudgetLimit::WallClock,
@@ -726,9 +750,9 @@ impl PromptLimits {
             Some(CancelSource::User { .. } | CancelSource::Operator | CancelSource::Restart)
             | None => probe.out_of_time().is_some(),
         }) {
-            Some(dekopon_process::SubagentLimit::Time)
+            Some(SubagentLimit::Time)
         } else if calls >= self.max_capability_calls {
-            Some(dekopon_process::SubagentLimit::Calls)
+            Some(SubagentLimit::Calls)
         } else {
             None
         }
@@ -750,7 +774,7 @@ impl ScriptReport {
     fn finish(
         self,
         notes: &dekopon_concurrency::Mutex<ScriptNotes>,
-        limit: Option<dekopon_process::SubagentLimit>,
+        limit: Option<SubagentLimit>,
         messages: &mut [ModelMessage],
         record: &mut RecordBuilder,
     ) {
@@ -2198,7 +2222,7 @@ where
                     let runs = std::mem::take(&mut notes.runs).snapshot();
                     if turn.tool_calls.len() > 1 && !runs.is_empty() {
                         // The restart log needs this script now, but later tools can spend the last call.
-                        suffix = notes.for_job().finish_script(&runs, limit);
+                        suffix = notes.for_job().helper_lines(&runs, limit);
                         pending = Some(runs);
                     } else {
                         suffix = notes.finish_script(&runs, limit);
