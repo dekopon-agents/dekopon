@@ -4320,6 +4320,7 @@ fn moved(
 struct LineageDriver {
     replies: RoomDriver,
     moves: Vec<Moved>,
+    pause_scan: Option<tokio::sync::Barrier>,
     scans: Mutex<Vec<Option<String>>>,
     resolved: Mutex<Vec<String>>,
     unanswered: std::sync::atomic::AtomicUsize,
@@ -4331,6 +4332,7 @@ impl LineageDriver {
         Arc::new(Self {
             replies: RoomDriver::default(),
             moves,
+            pause_scan: None,
             scans: Mutex::new(Vec::new()),
             resolved: Mutex::new(Vec::new()),
             unanswered: std::sync::atomic::AtomicUsize::new(0),
@@ -4369,6 +4371,9 @@ impl crate::transport::ChatHistory for LineageDriver {
     ) -> Result<crate::transport::MoveScan, TransportError> {
         assert_eq!(conversation.thread, None, "markers are read channel-wide");
         self.scans.lock().push(through.map(str::to_owned));
+        if let Some(pause) = &self.pause_scan {
+            pause.wait().await;
+        }
         Ok(crate::transport::MoveScan {
             markers: self
                 .moves
@@ -4575,6 +4580,54 @@ fn all_history(at: &str) -> Moved {
         crate::transport::MoveHistory::All,
         Some((SOURCE, vec![S1, S2, S3, S5], vec![S1, S3, S5])),
     )
+}
+
+#[tokio::test]
+async fn the_move_scan_overlaps_capabilities_but_a_refused_turn_carries_nothing() {
+    let (directory, journal) = (temporary(), temporary());
+    let (broker, reached, release) = parked_broker(
+        directory.path(),
+        vec![],
+        ResponseEnvelope::chat_capabilities(
+            vec![],
+            vec![],
+            BTreeMap::new(),
+            Some("alice".parse().unwrap()),
+        ),
+    )
+    .await;
+    let models = ModelScript::new([]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let mut driver = LineageDriver::new(vec![all_history(S1)]);
+    Arc::get_mut(&mut driver).unwrap().pause_scan = Some(tokio::sync::Barrier::new(2));
+    let inbound = room_message("u1", S2, S2, "hello");
+    let stem = room_stem(&room_route(), &inbound, None);
+    let turn = run_session(
+        Arc::clone(&runner),
+        room_route(),
+        inbound,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    );
+    tokio::join!(turn, async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            reached.notified().await;
+            driver.pause_scan.as_ref().unwrap().wait().await;
+        })
+        .await
+        .expect("both requests arrive before either answers");
+        release.notify_one();
+    });
+    assert!(driver.resolved.lock().is_empty());
+    assert_eq!(
+        runner
+            .journal
+            .as_ref()
+            .unwrap()
+            .moved_through(&stem)
+            .unwrap(),
+        None
+    );
+    assert_eq!(models.requests(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

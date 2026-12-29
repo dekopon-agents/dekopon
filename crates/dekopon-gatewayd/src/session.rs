@@ -2749,7 +2749,6 @@ struct Recall<'a> {
     runner: &'a SessionRunner,
     route: &'a BoundRoute,
     message: &'a InboundMessage,
-    driver: &'a dyn ChatDriver,
 }
 
 impl Recall<'_> {
@@ -4495,8 +4494,15 @@ async fn session_turn(
             reply_delivered(MessageOutcome::Failed);
         }
     };
-    let leg = match connect(runner, route, message).await {
-        Ok(leg) => leg,
+    let scan = async {
+        Ok(if shared_room && slack_group_dm {
+            slack_history::scan_moves(runner, route, message, driver.as_ref(), &room_key).await
+        } else {
+            None
+        })
+    };
+    let (leg, moves) = match tokio::try_join!(connect(runner, route, message), scan) {
+        Ok(opening) => opening,
         Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::SessionRefused(
             refusal,
         )))) => {
@@ -4991,10 +4997,9 @@ async fn session_turn(
         runner,
         route,
         message,
-        driver: driver.as_ref(),
     };
-    if let (true, Some(_), Some(window)) = (message.is_slack_group_dm(), &room_message, window) {
-        slack_history::carry_moves(&recall, window, &identifiers).await;
+    if let (Some(moves), Some(_), Some(window)) = (moves, &room_message, window) {
+        slack_history::carry_moves(&recall, window, &identifiers, moves).await;
     }
     let mut deferred = Deferred::default();
     let mut recalled_journal = None;
