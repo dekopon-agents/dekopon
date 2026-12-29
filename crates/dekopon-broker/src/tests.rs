@@ -763,46 +763,125 @@ fn a_call_the_broker_ended_names_the_pending_write_only_on_timeout() {
             "The broker ran out of memory for this call. This command sent no request itself.\nstep 2 of 5"
         ))
     );
-    for (calls, timed_out, writes) in [
-        (vec![get(ok), head(ok)], None, None),
-        (vec![post(None)], Some(pending), None),
-        (vec![get(None)], None, None),
-        (vec![post(None), head(None)], None, None),
-        (vec![get(ok), post(ok)], Some(one), Some(one)),
-        (vec![post(None), post(Some(502))], Some(one), Some(one)),
-        (vec![post(ok), get(ok), put()], Some(two), Some(two)),
+    let read = "The command ran out of time. Its own web requests only read.";
+    let mixed = format!("{pending} {one}");
+    assert!(super::host_error_is_fault(&timeout));
+    assert_eq!(super::provider_execution_exit_status(&timeout), None);
+    for (calls, timed_out, writes, timeout_code, memory_code) in [
+        (vec![], read, None, 124, 75),
+        (vec![get(ok), head(ok)], read, None, 124, 75),
+        (vec![post(None)], pending, None, 5, 5),
+        (vec![get(None)], read, None, 124, 75),
+        (vec![post(None), head(ok)], pending, None, 5, 5),
+        (vec![get(ok), post(ok)], one, Some(one), 5, 5),
+        (
+            vec![post(None), post(Some(502))],
+            mixed.as_str(),
+            Some(one),
+            5,
+            5,
+        ),
+        (vec![post(ok), get(ok), put()], two, Some(two), 5, 5),
         (
             vec![post(ok), put(), delete],
-            Some(both.as_str()),
+            both.as_str(),
             Some(two),
+            5,
+            5,
         ),
     ] {
-        assert_eq!(
-            provider_failure_detail(&timeout, &calls, ""),
-            timed_out.map(|message| ProviderFailureDetail::new("provider-timeout", message))
-        );
         let ran_out = "The broker ran out of memory for this call.";
-        assert_eq!(
-            provider_failure_detail(&memory, &calls, ""),
-            Some(ProviderFailureDetail::new(
+        let memory_message = if calls.is_empty() {
+            format!("{ran_out} This command sent no request itself.")
+        } else {
+            writes.map_or(ran_out.to_owned(), |writes| format!("{ran_out} {writes}"))
+        };
+        for (error, code, message, status) in [
+            (&timeout, "provider-timeout", timed_out, timeout_code),
+            (
+                &memory,
                 "host-memory-budget",
-                &writes.map_or(ran_out.to_owned(), |writes| format!("{ran_out} {writes}")),
-            ))
-        );
+                memory_message.as_str(),
+                memory_code,
+            ),
+        ] {
+            assert_eq!(
+                provider_exit_status(error, &calls).map(std::num::NonZeroU8::get),
+                Some(status)
+            );
+            assert_eq!(
+                provider_failure_detail(error, &calls, ""),
+                Some(ProviderFailureDetail::new(code, message))
+            );
+        }
+    }
+}
+
+#[test]
+fn each_storage_limit_names_the_remedy_and_keeps_prior_writes() {
+    use dekopon_broker_host::StorageRejection;
+    use dekopon_storage_host::{StorageHostError, StorageLimit};
+    let full = "This command's storage is full: its limit is 12 bytes. Remove what isn't needed, or ask the operator to raise the limit.";
+    for (limit, message, status) in [
+        (StorageLimit::FileBytes(12), full, 1),
+        (StorageLimit::NamespaceBytes(12), full, 1),
+        (
+            StorageLimit::RootBytes,
+            "The storage all commands share is full. An operator has to make room.",
+            1,
+        ),
+        (
+            StorageLimit::ReadBytes(4),
+            "This call tried to read more than 4 bytes in one storage operation. Smaller parts fit.",
+            1,
+        ),
+        (
+            StorageLimit::WriteBytes(6),
+            "This call tried to write more than 6 bytes in one storage operation. Smaller parts fit.",
+            1,
+        ),
+        (
+            StorageLimit::OpenFiles,
+            "Too many stored files are open right now. It may work in a moment.",
+            75,
+        ),
+    ] {
+        let direct = BrokerHostError::Storage {
+            source: StorageHostError::Limit(limit),
+        };
+        let rejected = |saved| BrokerHostError::StorageCallRejected {
+            provider: "storage-probe".parse().unwrap(),
+            capability: "storage-probe.run".parse().unwrap(),
+            reason: StorageRejection::Limit { limit, saved },
+        };
+        let saved = format!("{message} What it saved before this stays saved.");
+        for (error, expected) in [
+            (direct, message),
+            (rejected(false), message),
+            (rejected(true), saved.as_str()),
+        ] {
+            assert_eq!(
+                provider_exit_status(&error, &[]).map_or(1, std::num::NonZeroU8::get),
+                status
+            );
+            assert_eq!(
+                provider_failure_detail(&error, &[], "guest explanation"),
+                Some(ProviderFailureDetail::new("storage-quota", expected))
+            );
+        }
     }
 }
 
 #[test]
 fn a_host_failure_no_provider_reported_carries_no_detail() {
     for failure in [
-        BrokerHostError::Timeout {
-            operation: "invoke gpt-image.edit".to_owned(),
-            timeout_ms: 30_000,
+        BrokerHostError::Storage {
+            source: dekopon_storage_host::StorageHostError::QuotaExceeded,
         },
         BrokerHostError::StorageDisabled,
     ] {
         assert_eq!(provider_failure_detail(&failure, &[], ""), None);
-        assert_eq!(provider_exit_status(&failure), None);
+        assert_eq!(provider_exit_status(&failure, &[]), None);
     }
 }
 
@@ -1332,7 +1411,7 @@ fn terminal_redirect_refusal_keeps_its_safe_label_detail_and_exit_three() {
     };
     assert_eq!(public_host_error(&failure), "redirect-refused");
     assert_eq!(
-        provider_exit_status(&failure).map(std::num::NonZeroU8::get),
+        provider_exit_status(&failure, &[]).map(std::num::NonZeroU8::get),
         Some(3)
     );
     assert_eq!(
@@ -3394,10 +3473,16 @@ async fn invoke_stdio_probe(invoke: &str, limits: BrokerHostLimits) -> super::In
 #[tokio::test]
 async fn interrupted_providers_keep_their_last_progress_below_the_public_error() {
     let spin = "(loop br 0) unreachable";
-    for (end, fuel, code) in [
-        ("unreachable", 100_000, "provider-trap"),
-        (spin, 100_000, "provider-fuel-exhausted"),
-        (spin, dekopon_broker_host::DEFAULT_FUEL, "provider-timeout"),
+    for (end, fuel, code, status, message) in [
+        ("unreachable", 100_000, "provider-trap", 1, ""),
+        (spin, 100_000, "provider-fuel-exhausted", 1, ""),
+        (
+            spin,
+            dekopon_broker_host::DEFAULT_FUEL,
+            "provider-timeout",
+            124,
+            "The command ran out of time. Its own web requests only read.",
+        ),
     ] {
         let invoke = format!("i32.const 2053 i32.const 11 call $stderr {end}");
         let result = invoke_stdio_probe(
@@ -3410,8 +3495,15 @@ async fn interrupted_providers_keep_their_last_progress_below_the_public_error()
         .await;
         assert_eq!(result.error.as_deref(), Some(code));
         assert_eq!(
+            result.exit_status.map_or(1, std::num::NonZeroU8::get),
+            status
+        );
+        assert_eq!(
             result.detail,
-            Some(ProviderFailureDetail::new(code, "\nstep 2 of 5"))
+            Some(ProviderFailureDetail::new(
+                code,
+                &format!("{message}\nstep 2 of 5")
+            ))
         );
     }
 }

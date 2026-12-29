@@ -7,6 +7,8 @@ impl ExitCode {
     pub const SUCCESS: Self = Self(0);
     pub const FAILURE: Self = Self(1);
     pub const SYNTAX: Self = Self(2);
+    pub const UNCERTAIN: Self = Self(5);
+    pub const TEMPORARY: Self = Self(75);
     pub const TIMEOUT: Self = Self(124);
     pub const CANCELLED: Self = Self(130);
     pub const DENIED: Self = Self(126);

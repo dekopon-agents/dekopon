@@ -59,7 +59,7 @@ use crate::{
         Change, Collection, Definition, Files, FinishedFile, FinishedFiles, JobPart, JobRouting,
         LocalJobs, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Stored, Writer, WrittenFiles,
     },
-    limits::{Budget, OutputBuffer, OutputStream},
+    limits::{Audience, Budget, OutputBuffer, OutputStream},
     parser::{ParseError, Refusal, Script, arithmetic_integer, parse_subscript},
     value::display,
 };
@@ -829,27 +829,24 @@ pub(crate) fn run_with_tree(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn run_child(
-    script: &str,
+pub(crate) fn run_script(
+    text: &str,
+    prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
     invoker: &dyn CapabilityInvoker,
     budget: Budget,
-) -> crate::ChildOutcome {
-    match Script::parse(script) {
-        Ok(script) => {
-            let (output, exit_code) = execute(script, None, stdin, invoker, budget);
-            output.into_child(exit_code)
+) -> (OutputBuffer, ExitCode) {
+    match Script::parse(text) {
+        Ok(script) => execute(script, prev, stdin, invoker, budget),
+        Err(error) => {
+            let mut output = budget.output();
+            output.write(OutputStream::Stderr, syntax_error(error).as_bytes());
+            (output, ExitCode::SYNTAX)
         }
-        Err(error) => crate::ChildOutcome {
-            output: syntax_error(error).into_bytes(),
-            exit_code: ExitCode::SYNTAX,
-            dropped_bytes: 0,
-        },
     }
 }
 
-pub(crate) fn syntax_error(error: ParseError) -> String {
+fn syntax_error(error: ParseError) -> String {
     format!("dekopon-shell: syntax error: {error}")
 }
 
@@ -870,7 +867,7 @@ fn first_globals(prev: Option<&str>) -> Arc<BTreeMap<String, Binding>> {
     )
 }
 
-pub(crate) fn execute(
+fn execute(
     script: Script,
     prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
@@ -879,6 +876,10 @@ pub(crate) fn execute(
 ) -> (OutputBuffer, ExitCode) {
     let limits = budget.limits;
     let script = Arc::new(script);
+    let routing = match budget.audience {
+        Audience::Child => JobRouting::Separate,
+        Audience::Model | Audience::Internal => JobRouting::Combined,
+    };
     let mut evaluator = Evaluator {
         script: Arc::clone(&script),
         invoker,
@@ -908,7 +909,10 @@ pub(crate) fn execute(
         counters: telemetry::ScriptCounters::default(),
         last_status: ExitCode::SUCCESS,
         last_substitution_status: ExitCode::SUCCESS,
-        jobs: ScriptJobs::default(),
+        jobs: ScriptJobs {
+            routing,
+            ..Default::default()
+        },
         stopped_calls: Vec::new(),
     };
     let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
@@ -3446,16 +3450,10 @@ impl<'a> Evaluator<'a> {
                 },
                 stdout_sink,
             ),
-            Resolution::ProviderCommand => {
-                let call = crate::RunCall {
-                    word: command.to_owned(),
-                    argv: typed_arguments.to_vec(),
-                };
-                let outcome = self.run_provider(call, input, stdout_sink);
-                self.completed(outcome)
-            }
-            Resolution::NotFound => {
-                if let Some(path) = command.strip_prefix("./") {
+            Resolution::ProviderCommand | Resolution::NotFound => {
+                if let Resolution::NotFound = resolution
+                    && let Some(path) = command.strip_prefix("./")
+                {
                     return self.failed(CommandFailure::Status {
                         message: format!(
                             "dekopon-shell: {command}: a file isn't run by its path; run it as `bash {path}`"
@@ -3467,16 +3465,8 @@ impl<'a> Evaluator<'a> {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
                 };
-                match self.run_provider(call, input, stdout_sink) {
-                    Err(CommandFailure::Fatal(FatalError::Limit(
-                        error @ LimitExceeded::ShellThreads { .. },
-                    ))) => {
-                        tracing::debug!(?error, "shell.command.unresolved.thread_limit");
-                        self.write_line(&crate::command_not_found(command));
-                        Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)))
-                    }
-                    outcome => self.completed(outcome),
-                }
+                let outcome = self.run_provider(call, input, stdout_sink);
+                self.completed(outcome)
             }
         }
     }
@@ -3613,22 +3603,12 @@ impl<'a> Evaluator<'a> {
                     self.write_line(line);
                 }
             }
-            CapabilityCallResult::Denied { reason }
-            | CapabilityCallResult::Unanswered { reason } => {
+            CapabilityCallResult::Unanswered { .. }
+            | CapabilityCallResult::Denied { .. }
+            | CapabilityCallResult::Failed { .. }
+            | CapabilityCallResult::NotFound => {
                 return Err(CommandFailure::Status {
-                    message: denied(&capability, &reason),
-                    status,
-                });
-            }
-            CapabilityCallResult::Failed { error, detail } => {
-                return Err(CommandFailure::Status {
-                    message: call_failed(&capability, &error, detail.as_ref()),
-                    status,
-                });
-            }
-            CapabilityCallResult::NotFound => {
-                return Err(CommandFailure::Status {
-                    message: call_not_found(&capability),
+                    message: ended_call(&capability, &result),
                     status,
                 });
             }
@@ -5577,9 +5557,8 @@ fn ended_call(name: &str, result: &CapabilityCallResult) -> String {
         CapabilityCallResult::Exited { status, stderr } => {
             format!("{name}: exited {status}: {}", stderr.trim_end())
         }
-        CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason } => {
-            denied(name, reason)
-        }
+        CapabilityCallResult::Denied { reason } => denied(name, reason),
+        CapabilityCallResult::Unanswered { reason } => format!("{name}: {reason}"),
         CapabilityCallResult::Failed { error, detail } => call_failed(name, error, detail.as_ref()),
         CapabilityCallResult::NotFound => call_not_found(name),
     }

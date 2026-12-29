@@ -270,7 +270,7 @@ impl CapabilityInvoker for Workspace {
         let words = argv.iter().map(String::as_str).collect::<Vec<_>>();
         let mut input = match words.as_slice() {
             ["cat", "lost.txt"] => {
-                return RunResult::Uncertain(CapabilityCallResult::Denied {
+                return RunResult::Uncertain(CapabilityCallResult::Unanswered {
                     reason: "the broker went away".to_owned(),
                 });
             }
@@ -1182,8 +1182,8 @@ fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
             "fs cat: 'a': not-found: b': is-a-directory",
             1,
         ),
-        ("unanswered.txt", "fs.read: denied: nobody answered", 126),
-        ("lost.txt", "fs: denied: the broker went away", 126),
+        ("unanswered.txt", "fs.read: nobody answered", 5),
+        ("lost.txt", "fs: the broker went away", 5),
         (
             "stopped-early.txt",
             "stopped-early.txt: `fs cat` exited with status 141",
@@ -1235,15 +1235,18 @@ fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
 
 #[test]
 fn an_append_whose_read_never_ran_stops_the_command_and_a_retry_finds_the_file() {
-    let exited = |stderr: &str| CapabilityCallResult::Exited {
-        status: NonZeroU8::new(2).unwrap(),
+    let exited = |code, stderr: &str| CapabilityCallResult::Exited {
+        status: NonZeroU8::new(code).unwrap(),
         stderr: stderr.to_owned(),
     };
     let denied = CapabilityCallResult::Denied {
         reason: "its call thread could not start".to_owned(),
     };
     for (result, cause, status) in [
-        (exited("out of memory"), "out of memory", 2),
+        (exited(75, "out of memory"), "out of memory", 75),
+        (exited(126, "could not run"), "could not run", 126),
+        (exited(124, "time ran out"), "time ran out", 124),
+        (exited(5, "check first"), "check first", 5),
         (denied, "fs: denied: its call thread could not start", 126),
     ] {
         for append in [
