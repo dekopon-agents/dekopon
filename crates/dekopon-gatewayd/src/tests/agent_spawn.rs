@@ -3870,48 +3870,119 @@ async fn job_room(root: &Path, writer: &Arc<Steps>, reviewer: &Arc<Steps>) -> As
     AskingRoom::serve(mounted, runner, routes, calls, inbound)
 }
 
+async fn restarted_helper_room(
+    root: &Path,
+    writer: &Arc<Steps>,
+    outcome: dekopon_process::JobOutcome,
+) -> AskingRoom {
+    let interrupted = outcome == dekopon_process::JobOutcome::Interrupted;
+    let reviewer = Arc::new(Steps::default());
+    writer
+        .then(|_| script_call(&format!("{SPAWN} &")))
+        .then(|_| answer("Started."));
+    reviewer
+        .then(|_| {
+            script_call(&format!(
+                "dekopon agent spawn --model second-model test | cat & wait; {SPAWN}; echo step-$((3+4))"
+            ))
+        })
+        .then(|_| answer("Nested."))
+        .then(move |_| {
+            if interrupted {
+                script_call("sleep 60")
+            } else {
+                answer("Checked.")
+            }
+        });
+    {
+        let room = job_room(root, writer, &reviewer).await;
+        room.turn(&route(&room.routes, "writer"), room.inbound.clone())
+            .await;
+        if interrupted {
+            yield_until("second step", || reviewer.asked() == 3).await;
+            room.runner.jobs.seal();
+        }
+        room.runner.thread_owner.drain().await;
+        room.serving
+            .finish(&[("POST", "/v1/subagents/local-qwen"); 2])
+            .await;
+        let step = reviewer.last(2);
+        assert!(step.contains(" completed · "), "{step}");
+        assert!(
+            step.contains("[failed, script continued: job 1: dekopon exit 126]"),
+            "{step}"
+        );
+    }
+    job_room(root, writer, &reviewer).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovered_result_reports_the_helpers_failure_once_per_parent_script() {
+    let directory = temporary();
+    let writer = Arc::new(Steps::default());
+    let room = restarted_helper_room(
+        directory.path(),
+        &writer,
+        dekopon_process::JobOutcome::Succeeded,
+    )
+    .await;
+    writer
+        .then(|_| script_call("jobs --result 1"))
+        .then(|_| script_call("jobs --result 1 | jq -r .output; wait 1"))
+        .then(|_| answer("Done."));
+    let settled = room.settled();
+    room.serve_until(
+        Arc::clone(&room.driver) as Arc<dyn ChatDriver>,
+        None,
+        move || settled(1),
+    )
+    .await;
+    room.serving.finish(&[]).await;
+
+    let notice = writer.last(2);
+    assert!(
+        notice.contains("job 1, ended before that: `jobs --result 1`"),
+        "{notice}"
+    );
+    assert!(!notice.contains("[failed, script continued:"), "{notice}");
+    let result = writer.last(3);
+    let waited = writer.last(4);
+    let (json, report) = result.split_once("\n[exit code: 0]").unwrap();
+    let (output, after_wait) = waited.split_once("\n[exit code: 0]").unwrap();
+    let job: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(job["outcome"], "succeeded");
+    assert_eq!(job["exit"], 0);
+    let id = job["subagents"][0]["id"].as_str().unwrap();
+    assert!(job["subagents"][0].get("report").is_none());
+    let step = job["output"].as_str().unwrap();
+    assert!(step.contains("step-7"), "{step}");
+    assert_eq!(output, format!("{step}\n{step}"));
+    for (text, report) in [(json, report), (output, after_wait)] {
+        assert!(!text.contains("failed in its scripts:"), "{text}");
+        assert!(!text.contains("[failed, script continued:"), "{text}");
+        assert!(!text.contains(" completed · "), "{text}");
+        assert_eq!(
+            report
+                .matches("failed in its scripts: dekopon exit 126")
+                .count(),
+            1,
+            "{report}"
+        );
+        assert!(
+            report.starts_with(&format!("\n[{id} completed · ")),
+            "{report}"
+        );
+        assert_eq!(report.lines().count(), 2, "{report}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recovered_helper_steps_keep_reports_out_of_wait_and_result_output() {
-    for interrupted in [false, true] {
+    use dekopon_process::JobOutcome;
+    for expected in [JobOutcome::Succeeded, JobOutcome::Interrupted] {
         let directory = temporary();
-        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
-        writer
-            .then(|_| script_call(&format!("{SPAWN} &")))
-            .then(|_| answer("Started."));
-        reviewer
-            .then(|_| {
-                script_call(&format!(
-                    "dekopon agent spawn --model second-model test | cat & wait; {SPAWN}; echo step-$((3+4))"
-                ))
-            })
-            .then(|_| answer("Nested."))
-            .then(move |_| {
-                if interrupted {
-                    script_call("sleep 60")
-                } else {
-                    answer("Checked.")
-                }
-            });
-        {
-            let room = job_room(directory.path(), &writer, &reviewer).await;
-            room.turn(&route(&room.routes, "writer"), room.inbound.clone())
-                .await;
-            if interrupted {
-                yield_until("second step", || reviewer.asked() == 3).await;
-                room.runner.jobs.seal();
-            }
-            room.runner.thread_owner.drain().await;
-            room.serving
-                .finish(&[("POST", "/v1/subagents/local-qwen"); 2])
-                .await;
-            let step = reviewer.last(2);
-            assert!(step.contains(" completed · "), "{step}");
-            assert!(
-                step.contains("[failed, script continued: job 1: dekopon exit 126]"),
-                "{step}"
-            );
-        }
-        let room = job_room(directory.path(), &writer, &reviewer).await;
+        let writer = Arc::new(Steps::default());
+        let room = restarted_helper_room(directory.path(), &writer, expected).await;
         let notices = room
             .runner
             .jobs
@@ -3927,7 +3998,7 @@ async fn recovered_helper_steps_keep_reports_out_of_wait_and_result_output() {
             .jobs
             .list(&crate::jobs::JobOwner::of(&room.inbound));
         let (outcome, _) = super::jobs_e2e::finished(&jobs[0]);
-        if interrupted {
+        if expected == JobOutcome::Interrupted {
             assert_eq!(outcome, dekopon_process::JobOutcome::Interrupted);
         } else {
             assert_eq!(outcome, dekopon_process::JobOutcome::Succeeded);

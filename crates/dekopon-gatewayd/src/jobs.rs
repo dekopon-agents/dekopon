@@ -2506,7 +2506,13 @@ impl JobControl for JobContext {
     }
 
     fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
-        self.jobs.result(&self.owner, id, self.assets.as_deref())
+        let read = self.jobs.result(&self.owner, id, self.assets.as_deref())?;
+        if let JobRead::Recovered { result, .. } = &read
+            && let Some((calls, _)) = &self.calls
+        {
+            calls.notes.lock().runs.collect(&result.subagents);
+        }
+        Ok(read)
     }
 
     fn kill_subagent(&self, id: HelperId) -> Result<(), JobRefusal> {
