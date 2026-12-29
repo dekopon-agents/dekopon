@@ -601,7 +601,7 @@ async fn a_room_quotes_each_waiting_speaker_beside_the_members_request() {
     for place in [Place::Private, Place::Group] {
         let case = format!("{place:?}");
         let models = ModelScript::new(script(["Noted.", "Yes."]));
-        let mut post = place.says(1, "u0nemi", "09:20\n\"from Alice\"");
+        let mut post = place.says(1, "u0nemi", "Jetty\n\"from Alice\"");
         post["payload"]["event"]["files"] =
             json!([{"name":"log\"\nask.txt","mimetype":"text/plain"}]);
         let mut chat = Chat::followed(
@@ -636,13 +636,13 @@ async fn a_room_quotes_each_waiting_speaker_beside_the_members_request() {
             heard_once_in_order(
                 &prompt,
                 &[
-                    "[gateway: untagged room post from u0nemi, not registered here]\n\"09:20\\n\\\"from Alice\\\"\"\n[filename: \"log\\\"\\nask.txt\"]",
+                    "[gateway: untagged room post from u0nemi, not registered here]\n\"Jetty\\n\\\"from Alice\\\"\"\n[filename: \"log\\\"\\nask.txt\"]",
                     "[gateway: untagged room post from u0other, not registered here]\n\"Gate seven\"",
                     "when did the ferry leave?",
                 ],
                 &case,
             );
-            heard_once_in_order(&prompt, &["09:20", "log", "Gate seven"], &case);
+            heard_once_in_order(&prompt, &["Jetty", "log", "Gate seven"], &case);
             assert!(!says(&prompt, "chat-asset:1001"));
         }
     }
@@ -723,12 +723,12 @@ async fn a_short_capture_keeps_the_quote_whole_and_only_members_reach_the_summar
 
     let place = Place::Group;
     let models = ModelScript::new(script(["Noted.", "Next.", "Done."]));
-    let quote = "[gateway: untagged room post from u0nemi, not registered here]\n\"09:20\\n\\\"west\\\"\"\n[message truncated by the gateway]";
+    let quote = "[gateway: untagged room post from u0nemi, not registered here]\n\"Jetty\\n\\\"west\\\"\"\n[message truncated by the gateway]";
     let cap = quote.len() + 1;
     let mut chat = Chat::with_memory(
         place,
         [
-            place.says(1, "u0nemi", "09:20\n\"west\"🛳later entries from the rest of the day"),
+            place.says(1, "u0nemi", "Jetty\n\"west\"🛳later entries from the rest of the day"),
             place.says(2, ALICE, "<@u0botbot> ferry time?"),
             place.says(3, "u0other", "Gate seven"),
             place.says(4, ALICE, "<@u0botbot> remember it"),
@@ -751,7 +751,7 @@ async fn a_short_capture_keeps_the_quote_whole_and_only_members_reach_the_summar
     assert!(!says(&live, "[message truncated by the gateway]"));
     heard_once_in_order(
         &live,
-        &["09:20", "🛳later", "ferry time?", other, "remember it"],
+        &["Jetty", "🛳later", "ferry time?", other, "remember it"],
         "live",
     );
     let runner = &chat.runner;
@@ -812,7 +812,7 @@ async fn a_short_capture_keeps_the_quote_whole_and_only_members_reach_the_summar
     let input = summary.prompt(0);
     heard_once_in_order(&input, &["ferry time?", "remember it"], "summary input");
     for absent in [
-        "09:20",
+        "Jetty",
         "Gate seven",
         "u0nemi",
         "u0other",
@@ -831,7 +831,7 @@ async fn a_short_capture_keeps_the_quote_whole_and_only_members_reach_the_summar
     chat.hear_after_restart(&models).await;
     let older = models.prompt(4);
     assert!(says(&older, "Earlier ferry question"), "{older:?}");
-    assert!(!says(&older, "09:20") && !says(&older, "Gate seven"));
+    assert!(!says(&older, "Jetty") && !says(&older, "Gate seven"));
 }
 
 #[derive(Clone, Copy, Debug)]
