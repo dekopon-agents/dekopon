@@ -2188,6 +2188,7 @@ impl JobContext {
         Some(
             nested.bind(
                 leg.with_identifiers(identifiers)
+                    .with_role(dekopon_agent::AgentRole::Job)
                     .with_cancel_signal(signal)
                     .with_thread_asset_import(self.thread_asset_import.clone()),
             ),

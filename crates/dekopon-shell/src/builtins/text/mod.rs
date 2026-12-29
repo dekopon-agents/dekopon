@@ -14,9 +14,20 @@ pub(crate) mod extra;
 mod extra_tests;
 pub(crate) mod grep;
 pub(crate) mod lines;
+pub(crate) mod nl;
 pub(crate) mod sed;
 pub(crate) mod stream;
+pub(crate) mod tr;
 mod unicode;
+
+fn utf8_prefix(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    match std::str::from_utf8(bytes) {
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()])
+        }
+        result => result,
+    }
+}
 
 const EXTENDED_PATTERN_MAX_BYTES: usize = 1024;
 

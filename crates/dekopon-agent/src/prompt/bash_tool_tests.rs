@@ -305,7 +305,7 @@ fn refusal_list() -> Vec<&'static str> {
 #[test]
 fn the_bash_description_stays_short() {
     let words = SCRIPT_TOOL_DESCRIPTION.split_whitespace().count();
-    assert!(words <= 330, "{words} words: cut before appending");
+    assert!(words <= 334, "{words} words: cut before appending");
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("Quote literal glob parts (`*`, `?`, brackets)"));

@@ -29,6 +29,18 @@ pub(crate) const RESERVED_WORDS: &[&str] = &[
     "until", "select", "function", "[[", "]]",
 ];
 
+fn refused_keyword(word: &str) -> Option<Refusal> {
+    match word {
+        "select" => Some(Refusal::Select),
+        "function" => Some(Refusal::FunctionKeyword),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_keyword(word: &str) -> bool {
+    Position::Command.reserved(word).is_some() && refused_keyword(word).is_none()
+}
+
 #[cfg(test)]
 thread_local! {
     static SUBSTITUTION_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -434,20 +446,10 @@ impl<'a> Parser<'a> {
                 let line = self.line();
                 return Err(ParseError::refused(line, Refusal::UnmatchedEsac));
             }
-            Some("select") => {
-                let line = self.line();
-                return Err(ParseError::refused(line, Refusal::Select));
-            }
-            Some("function") => {
-                let line = self.line();
-                return Err(ParseError::refused(line, Refusal::FunctionKeyword));
-            }
             Some(other) => {
-                let line = self.line();
-                return Err(ParseError::refused(
-                    line,
-                    Refusal::UnexpectedReserved { other },
-                ));
+                let reason =
+                    refused_keyword(other).unwrap_or(Refusal::UnexpectedReserved { other });
+                return Err(ParseError::refused(self.line(), reason));
             }
             None => {}
         }

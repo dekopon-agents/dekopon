@@ -272,6 +272,7 @@ broker:
   #       secretName: api-secret
   # Projected tokens stay live (no init copy); use source.kind=kubernetesProjection and
   # declaredOrigin: serviceAccountToken with root equal to mountPath and key: token.
+  # For several CAs, repeat the configMap source with a distinct path for each ca.crt.
   # - name: api-token
   #   mountPath: /var/run/dekopon-secrets/api-token
   #   volume:
@@ -532,9 +533,9 @@ configCheck:
   broker:
     # Candidate broker.d uses the same keys as broker.configDirectory.
     configMap: ""
-    # For http.hostCABundles, name a broker.secretSourceVolumes projection with one ConfigMap
-    # ca.crt key (e.g. api-token above). The ConfigMap must exist before PreSync. check-broker
-    # mounts only that key read-only at its runtime path, leaving the token out of the Job.
+    # For http.hostCABundles, name one broker.secretSourceVolumes projection (e.g. api-token).
+    # Give each ConfigMap ca.crt its own path. Create all ConfigMaps before PreSync.
+    # Only check-broker mounts the CA files, read-only at their live paths, without tokens or Secrets.
     caSourceVolume: ""
     # ConfigMap whose providers.yaml key is the candidate provider set, required when broker.d names
     # a providerSet. The resolved store is kept under <paths.stateDir>/config-check between runs, so

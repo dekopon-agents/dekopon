@@ -248,3 +248,20 @@ fn a_render_failure_records_its_io_cause_once() {
     assert_eq!(events[0]["fields"]["error.type"], "broken pipe");
     assert_eq!(events[0]["fields"]["errno"], 32);
 }
+
+#[test]
+fn command_skips_the_function_and_keeps_provider_arguments_typed() {
+    let commands = Commands::default();
+    let outcome = Interpreter::new(Limits::default(), crate::test_threads()).run(
+        "asset() { echo mine; }; command asset chat-asset:3 'chat-asset:3'",
+        &commands,
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+    assert_eq!(
+        *commands.0.lock(),
+        [vec![
+            Arg::Asset(dekopon_core::AssetNumber::parse("chat-asset:3").unwrap()),
+            Arg::Text("chat-asset:3".to_owned()),
+        ]]
+    );
+}

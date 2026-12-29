@@ -1468,7 +1468,7 @@ async fn a_subagent_request_without_a_free_thread_is_busy_and_a_cancelled_parent
     };
     let (waiting, refused) = tokio::join!(waiting, refused);
 
-    assert_eq!(refused, (429, "busy".to_owned()));
+    assert_eq!(refused, (429, "the gateway has no room for another subagent right now, so this one didn't start. `jobs` shows your background work".to_owned()));
     assert_eq!(waiting, (502, "cancelled".to_owned()));
 }
 
@@ -2617,6 +2617,53 @@ async fn assert_pickup_after_token_refusal() {
     assert!(fixture.live.histories.retained.load(Ordering::Relaxed) > 0);
 }
 
+#[tokio::test]
+async fn a_failed_access_check_never_reports_a_missing_subagent() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
+    let listener = Subagents::serve(&fixture).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let tree = fixture.tree(Duration::from_secs(60));
+    let (cancel, signal) = dekopon_process::CancelSignal::pair();
+    let parent = fixture.register(
+        &local_claim("writer"),
+        &tree.clone().with_cancel(vec![signal]),
+    );
+    let (_, failure) = listener
+        .spawn(parent.scope.clone(), "local-qwen", "[fail]")
+        .await;
+    let id = helper_failure(&failure).0;
+    fixture.broker.requests.lock().clear();
+    let mut send = std::pin::pin!(listener.traced_message(&parent.scope, id, "Finish."));
+    let reply = std::future::poll_fn(|cx| {
+        if fixture.broker.requests.lock().iter().any(|r| {
+            matches!(
+                r.request,
+                dekopon_broker_protocol::BrokerRequest::WouldPass { .. }
+            )
+        }) {
+            cancel.cancel();
+        }
+        send.as_mut().poll(cx)
+    })
+    .await;
+    assert_eq!(
+        reply,
+        (408, "the turn ended before the message was sent".into())
+    );
+    assert_eq!(fixture.script.calls(), 1);
+    std::fs::remove_file(&fixture.broker.socket).unwrap();
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    assert_eq!(
+        listener
+            .traced_message(&parent.scope, "s7", "Finish.")
+            .await,
+        (
+            502,
+            "could not check access to subagent s7, so the message was not sent. Try again".into()
+        )
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
     let mut fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
@@ -3000,7 +3047,10 @@ async fn stopped_pickup(after: AfterStop) {
     };
     let (result, ()) = tokio::join!(send(&first), stop);
     assert_eq!(result, (502, "cancelled".into()));
-    assert_eq!(send(&second).await.0, 404);
+    assert_eq!(
+        send(&second).await,
+        (408, "the turn ended before the message was sent".into())
+    );
     assert_eq!(fixture.script.calls(), 3);
     let notes = Arc::clone(&fixture.call(&parent).origin.notes);
     drop(parent);

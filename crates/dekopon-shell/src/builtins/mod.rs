@@ -248,6 +248,11 @@ builtins! {
     Progress => "progress", "--eta";
     Sleep => "sleep", "";
     Cat => "cat", misc::CAT_HELP;
+    Command => "command", "-v NAME... lists available names without a capability call. A granted command can still be denied on use.
+`if command -v echo >/dev/null; then echo yes; fi`
+`command NAME ARGS` skips functions and pays the usual cost of NAME.";
+    Type => "type", "NAME... describes each name without a capability call. `type -t echo` prints builtin.
+-t prints function, builtin, keyword or file (a granted command).";
     Jobs => "jobs", "list the jobs you started in this chat, then the room left.
   -p          numbers only
   --result N  one job as JSON: exit, outcome, output (a window), truncated, bytes, lines,
@@ -282,6 +287,8 @@ If the script's time runs out first, a background job keeps going and reports ba
     Grep => "grep", "-v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N";
     Sed => "sed", "-n -e -E -r";
     Cut => "cut", "-d -f -c";
+    Nl => "nl", text::nl::HELP;
+    Tr => "tr", text::tr::HELP;
     Uniq => "uniq", "-c -d -u";
     Wc => "wc", "-l -w -c";
     Sort => "sort", "-r -n -u";
@@ -304,6 +311,7 @@ impl Builtin {
     pub(crate) const fn operand_help(self) -> Option<&'static str> {
         match self {
             Self::Cat => Some(operands!("cat a.txt b.txt")),
+            Self::Nl => Some(operands!("nl a.txt b.txt")),
             Self::Head => Some(operands!("head -n 5 a.txt b.txt")),
             Self::Tail => Some(operands!("tail -n 5 a.txt b.txt")),
             Self::Grep => Some(concat!(
@@ -332,7 +340,10 @@ impl Builtin {
                 one_operand!(),
                 " Reading it from the workspace costs one capability call each time it runs."
             )),
-            Self::Echo
+            Self::Tr
+            | Self::Command
+            | Self::Type
+            | Self::Echo
             | Self::Printf
             | Self::Test
             | Self::TestBracket
@@ -364,6 +375,10 @@ impl Builtin {
             | Self::Progress
             | Self::Sleep
             | Self::Cat
+            | Self::Nl
+            | Self::Tr
+            | Self::Command
+            | Self::Type
             | Self::Jobs
             | Self::Wait
             | Self::Kill
@@ -654,6 +669,7 @@ mod tests {
             "bash",
             "cap",
             "cat",
+            "command",
             "cut",
             "echo",
             "false",
@@ -662,6 +678,7 @@ mod tests {
             "jobs",
             "jq",
             "kill",
+            "nl",
             "printf",
             "progress",
             "sed",
@@ -671,7 +688,9 @@ mod tests {
             "source",
             "tail",
             "test",
+            "tr",
             "true",
+            "type",
             "uniq",
             "wait",
             "wake",
@@ -726,6 +745,14 @@ mod tests {
             run("cat --help").output,
             "cat: -n --number\nInput operands are read in order, as many as you name: `cat a.txt b.txt`. Each names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read` for one capability call."
         );
+        assert!(
+            run("tr --help")
+                .output
+                .contains("characters instead of bytes")
+        );
+        let command = run("command --help").output;
+        assert!(command.contains("without a capability call"));
+        assert!(command.contains("can still be denied on use"));
         assert_eq!(run("progress --help").output, "progress: --eta");
         assert_eq!(
             run("xargs --help").output,
@@ -740,8 +767,8 @@ mod tests {
     #[test]
     fn every_command_that_reads_an_operand_says_a_workspace_path_will_do() {
         for name in [
-            "awk", "bash", "cat", "cut", "grep", "head", "jq", "sed", "sort", "source", "tail",
-            "uniq", "wc",
+            "awk", "bash", "cat", "cut", "grep", "head", "jq", "nl", "sed", "sort", "source",
+            "tail", "uniq", "wc",
         ] {
             let outcome = Interpreter::new(Limits::default(), crate::test_threads())
                 .run(&format!("{name} --help"), &NoCapabilities);
@@ -982,6 +1009,10 @@ impl Builtin {
             | Self::Progress
             | Self::Sleep
             | Self::Cat
+            | Self::Nl
+            | Self::Tr
+            | Self::Command
+            | Self::Type
             | Self::Jobs
             | Self::Wait
             | Self::Kill
@@ -1006,12 +1037,19 @@ impl Builtin {
         arguments: &[String],
         reader: &mut dekopon_process::pipe::PipeReader<crate::interp::telemetry::StageObservation>,
         budget: &mut Budget,
-        emit: impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
+        mut emit: impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
     ) -> Result<dekopon_process::ExitCode, CommandFailure> {
         match self {
             Self::Grep | Self::Sed => {
                 text::stream::run_parsed(&self.parse_text(arguments)?, None, reader, budget, emit)
             }
+            Self::Nl => text::nl::parse(arguments)?
+                .0
+                .number(reader, budget, &mut emit)
+                .map(|()| ExitCode::SUCCESS),
+            Self::Tr => text::tr::parse(arguments)?
+                .run(reader, budget, &mut emit)
+                .map(|()| ExitCode::SUCCESS),
             Self::Cut => {
                 text::extra::run_parsed(text::extra::cut(arguments)?.0, reader, budget, emit)
             }
@@ -1038,6 +1076,8 @@ impl Builtin {
             | Self::Progress
             | Self::Sleep
             | Self::Cat
+            | Self::Command
+            | Self::Type
             | Self::Jobs
             | Self::Wait
             | Self::Kill

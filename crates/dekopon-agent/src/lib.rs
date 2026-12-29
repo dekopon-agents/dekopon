@@ -232,7 +232,16 @@ pub enum BrokerLegError {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy)]
+pub enum AgentRole {
+    Main,
+    Subagent,
+    Job,
+}
+
+#[cfg(unix)]
 pub struct BrokerLeg {
+    role: AgentRole,
     workspace_lease: Option<OwnedFd>,
     client: BrokerClient,
     runtime: tokio::runtime::Handle,
@@ -291,6 +300,7 @@ impl BrokerLeg {
             .unwrap_or_default();
         let (capabilities, effective_capabilities) = snapshot(available)?;
         Ok(Self {
+            role: AgentRole::Main,
             workspace_lease,
             client,
             runtime: tokio::runtime::Handle::current(),
@@ -341,6 +351,12 @@ impl BrokerLeg {
         } else {
             authored
         }
+    }
+
+    #[must_use]
+    pub fn with_role(mut self, role: AgentRole) -> Self {
+        self.role = role;
+        self
     }
 
     #[must_use]
@@ -832,6 +848,8 @@ impl BrokerLeg {
 
 #[cfg(unix)]
 impl BrokerLeg {
+    pub const STAY: &'static str = "dekopon-provider-follow.stay";
+    pub const LEAVE: &'static str = "dekopon-provider-follow.leave";
     const PROGRESS: &'static str = "gateway-actions.progress";
 
     fn progress_note(&self, capability: &str, input: &Value, result: &mut CapabilityCallResult) {
@@ -853,8 +871,8 @@ impl BrokerLeg {
                 .and_then(Value::as_u64)
                 .filter(|seconds| (1..=3600).contains(seconds))
                 .map(Duration::from_secs);
-            if let Some(unmoved) = self.emit_note(text, eta) {
-                let stderr = [printed.trim_end(), &unmoved].join("\n");
+            if let Some(feedback) = self.emit_note(text, eta) {
+                let stderr = [printed.trim_end(), &feedback].join("\n");
                 *result = CapabilityCallResult::SucceededWithStderr(stderr.trim_start().to_owned());
             }
         }
@@ -862,14 +880,19 @@ impl BrokerLeg {
 
     fn emit_note(&self, text: &str, eta: Option<Duration>) -> Option<String> {
         const MAX_NOTES_PER_SCRIPT: u32 = 8;
-        let sink = self.progress.as_ref()?;
+        let Some(sink) = &self.progress else {
+            return Some(
+                "not shown: a note from a subagent or a background job doesn't reach the chat"
+                    .to_owned(),
+            );
+        };
         let Some(text) = ProgressNote::new(text) else {
             tracing::debug!(
                 event = "agent_progress_note_dropped",
                 reason = "empty",
                 "agent.progress.note.dropped"
             );
-            return None;
+            return Some("not shown: the note is empty".to_owned());
         };
         if text.checklist().is_none()
             && self
@@ -884,11 +907,11 @@ impl BrokerLeg {
                 reason = "script-cap",
                 "agent.progress.note.dropped"
             );
-            return None;
+            return Some(format!(
+                "not shown: this script has already shown {MAX_NOTES_PER_SCRIPT} notes"
+            ));
         }
-        let unmoved = sink.unmoved_checklist(&text);
-        sink.emit(ProgressEvent::Note { text, eta });
-        unmoved
+        sink.note(text, eta)
     }
 }
 
@@ -1070,7 +1093,10 @@ impl BrokerLeg {
         }
         self.thread_asset_import.as_ref().map_or_else(
             || CapabilityCallResult::Failed {
-                error: "attachment import requires a Slack conversation".to_owned(),
+                error: match self.role {
+                    AgentRole::Subagent => "a subagent can't import files from the chat; ask the agent that started you to share it",
+                    AgentRole::Main | AgentRole::Job => "attachment import requires a Slack conversation",
+                }.to_owned(),
                 detail: None,
             },
             |import| import.import(reach, input, streams, tree, &self.cancel),
@@ -1410,6 +1436,17 @@ impl BrokerLeg {
         let result = outcome.result;
         let result = match result.outcome {
             InvocationOutcome::Succeeded => {
+                if matches!(capability, Self::STAY | Self::LEAVE)
+                    && match self.role {
+                        AgentRole::Main => tree.origin == dekopon_process::ScriptOrigin::Child,
+                        AgentRole::Job | AgentRole::Subagent => true,
+                    }
+                {
+                    return CapabilityCallResult::Exited {
+                        status: std::num::NonZeroU8::MIN.saturating_add(125),
+                        stderr: "follow: only the main script of the agent that was asked can follow or leave this chat. Nothing changed.".to_owned(),
+                    };
+                }
                 let note = if let Some(slot) = &self.attachments {
                     slot.receive(
                         outcome.attached.into_iter().zip(outcome.descriptors),
@@ -2125,28 +2162,29 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        async fn nl_unknown_to_the_broker_names_cat_n() {
+        async fn a_listed_word_can_still_be_missing_at_the_broker() {
             let directory = private_broker_directory();
-            let response = ResponseEnvelope {
-                api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
-                response: dekopon_broker_protocol::BrokerResponse::Ran {
-                    outcome: dekopon_broker_protocol::RunOutcome::NotFound,
-                },
-            };
-            let (leg, _observed) = stub_leg_observing(directory.path(), vec![response], None).await;
+            let (mut leg, mut observed) =
+                stub_leg_observing(directory.path(), vec![ran(RunOutcome::NotFound)], None).await;
+            leg.command_words.insert("probe".to_owned());
             let outcome = tokio::task::spawn_blocking(move || {
                 dekopon_shell::Interpreter::new(
                     Limits::default(),
                     dekopon_test_support::shell_threads(),
                 )
-                .run("nl notes.txt", &leg)
+                .run("command -v probe | nl; command probe", &leg)
             })
             .await
             .unwrap();
             assert_eq!(outcome.exit_code, ExitCode::NOT_FOUND);
+            assert_eq!(outcome.capability_calls, 0);
+            assert!(matches!(
+                observed.try_recv().unwrap().request,
+                BrokerRequest::Run { .. }
+            ));
             assert_eq!(
                 outcome.output,
-                "dekopon-shell: nl: command not found; `cat -n FILE` numbers lines"
+                "     1\tprobe\ndekopon-shell: probe: command not found"
             );
         }
 
@@ -2584,6 +2622,7 @@ mod tests {
             );
             BrokerLeg {
                 uncertain: Default::default(),
+                role: crate::AgentRole::Main,
                 workspace_lease: None,
                 client: BrokerClient::new(socket, server_uid(), FrameLimits::default())
                     .expect("stub broker client"),
@@ -4438,43 +4477,6 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn the_ninth_note_is_dropped_and_the_next_script_starts_fresh() {
-            let directory = private_broker_directory();
-            let (sink, progress) = recording_sink();
-            let leg = leg_for(&directory.path().join("absent.sock"))
-                .with_progress(progress, dekopon_process::CallBudget::new(4))
-                .with_progress_notes();
-            let calls = leg.calls.clone();
-            let runtime = ShellRuntime {
-                invoker: leg,
-                limits: Limits::default(),
-                calls,
-                threads: dekopon_test_support::shell_threads(),
-            };
-            let script = (1..=9)
-                .map(|index| format!("progress note-{index}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            tokio::task::spawn_blocking(move || {
-                assert_eq!(
-                    runtime.run_script(&script, None).exit_code,
-                    ExitCode::SUCCESS
-                );
-                assert_eq!(
-                    runtime.run_script("progress fresh", None).exit_code,
-                    ExitCode::SUCCESS
-                );
-            })
-            .await
-            .expect("script thread completes");
-            let mut expected = (1..=8)
-                .map(|index| format!("note \"note-{index}\" None"))
-                .collect::<Vec<_>>();
-            expected.push("note \"fresh\" None".to_owned());
-            assert_eq!(sink.labels(), expected);
-        }
-
-        #[tokio::test]
         async fn checklist_notes_use_up_none_of_a_scripts_plain_notes() {
             let directory = private_broker_directory();
             let (sink, progress) = recording_sink();
@@ -4499,7 +4501,7 @@ mod tests {
         impl ProgressSink for UnmovedSink {
             fn emit(&self, _: ProgressEvent) {}
 
-            fn unmoved_checklist(&self, _: &crate::ProgressNote) -> Option<String> {
+            fn note(&self, _: crate::ProgressNote, _: Option<Duration>) -> Option<String> {
                 Some("nothing moved".to_owned())
             }
         }

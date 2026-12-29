@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 const READ_LIMIT: usize = 16 * 1024 * 1024;
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 14] = [
     "cat",
     "head",
     "tail",
@@ -31,6 +31,7 @@ const COMMANDS: [&str; 13] = [
     "uniq -c",
     "awk 'END{print NR}'",
     "cat -n",
+    "nl",
     "tail -c 5",
     "grep -o -F e",
 ];
@@ -89,6 +90,9 @@ const SIPS: &[(&str, &[u8], &[u8], u8)] = &[
     ("cat -n", b"a\n\n", b"     1\ta\n     2\t\n", 0),
     ("cat -n", b"one\ntwo", b"     1\tone\n     2\ttwo", 0),
     ("cat -n", b"", b"", 0),
+    ("nl", b"a\n\nb\n", b"     1\ta\n       \n     2\tb\n", 0),
+    ("nl -ba -w2 -s': '", b"a\n\nb\n", b" 1: a\n 2: \n 3: b\n", 0),
+    ("nl -v10 -i5 -nrz -w4", b"a\n\nb", b"0010\ta\n     \n0015\tb\n", 0),
     ("jq '.output'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"\"done\"\n", 0),
     ("jq -r '.output'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"done\n", 0),
     ("jq -c '.n'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"[1,2]\n", 0),
@@ -1302,4 +1306,17 @@ fn two_jobs_that_append_to_one_name_never_see_each_others_line() {
         "{outcome:?}"
     );
     assert_eq!(proposals.len(), 2, "{proposals:?}");
+}
+
+#[test]
+fn nl_continues_across_buffers_and_reads_a_workspace_file_for_one_call() {
+    let (outcome, proposals) = run("printf first > a; echo second > b; nl a b");
+    assert_eq!(outcome.output, "     1\tfirst\n     2\tsecond");
+    assert_eq!(outcome.capability_calls, 0);
+    assert!(proposals.is_empty());
+    let (outcome, proposals) = run("nl unended.txt");
+    assert_eq!(outcome.output, "     1\ta\n     2\tb");
+    assert_eq!(outcome.exit_code.get(), 0);
+    assert_eq!(outcome.capability_calls, 1);
+    assert_eq!(proposals, [json!({"path": "unended.txt"})]);
 }
