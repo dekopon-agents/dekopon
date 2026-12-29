@@ -1893,6 +1893,34 @@ fn action_group_errors_identify_all_invalid_names_and_members() {
 }
 
 #[test]
+fn a_tolerated_action_group_references_only_its_loaded_members() {
+    let members = ["cli-probe.upper", "cli-probe.reverse", "other.missing"]
+        .map(|name| name.parse().unwrap())
+        .into();
+    let world = world().with_action_groups([("tools:chosen".into(), members)].into());
+    let (engine, unresolved) = PolicyEngine::new_lenient(
+        r#"@id("except") forbid(principal, action in Dekopon::Action::"tools:chosen", resource);"#,
+        &world,
+    )
+    .unwrap();
+    assert_eq!(
+        unresolved,
+        [super::UnresolvedName {
+            policy: "actionGroups.tools:chosen".into(),
+            name: "other.missing".into(),
+            kind: UnresolvedKind::Capability,
+        }]
+    );
+    assert_eq!(
+        engine
+            .referenced_capabilities()
+            .map(|capability| capability.as_str())
+            .collect::<Vec<_>>(),
+        ["cli-probe.reverse", "cli-probe.upper"]
+    );
+}
+
+#[test]
 fn configured_action_groups_limit_permits_and_forbid_exceptions() {
     let members = ["cli-probe.upper".parse().unwrap()].into();
     let world = world().with_action_groups([("tools:chosen".into(), members)].into());
