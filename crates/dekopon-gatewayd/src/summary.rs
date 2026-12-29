@@ -34,6 +34,7 @@ impl Message {
     }
 
     pub(crate) fn outcome(&self, outcome: MessageOutcome) {
+        self.span.record("outcome", outcome.label());
         self.tally
             .update(|activity| activity.outcome = Some(outcome));
     }
@@ -66,8 +67,11 @@ pub(crate) fn reply(answered: Option<String>, delivery: &Delivery) {
 impl Drop for Message {
     fn drop(&mut self) {
         let activity = self.tally.summary();
-        let outcome = activity.outcome.unwrap_or(MessageOutcome::Cancelled);
-        self.span.record("outcome", outcome.label());
+        let outcome = activity.outcome.unwrap_or_else(|| {
+            self.span
+                .record("outcome", MessageOutcome::Cancelled.label());
+            MessageOutcome::Cancelled
+        });
         self.span
             .in_scope(|| emit(&self.asked, Kind::Message(outcome), activity));
     }
