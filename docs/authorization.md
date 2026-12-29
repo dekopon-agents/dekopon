@@ -32,7 +32,8 @@ Pin the gateway (`context.via`) and agent (`context.agent`) so a second gateway 
 nothing. Every action requires both. A direct peer lacks `via` and fails Cedar's schema check.
 
 In channels mapped to a `space` principal, Cedar must allow both person and space.
-Wakes created there run as the space alone.
+Wakes created there run as the space alone, except for watched comments. Those require
+both the writer and the space.
 
 ## Tool lists
 
@@ -89,12 +90,55 @@ Reminders and script watches have no event.
 forbid(principal,
        action in [Dekopon::Action::"gateway-actions.subscribe",
                   Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.follow-comments",
                   Dekopon::Action::"gateway-actions.deliver-wake"],
        resource)
 when { context has event
     && !(context.event.source == "github" && context.event.owner == "acme"
       && ["widget", "tools"].contains(context.event.repo)) };
 ```
+
+Anyone who can read the watching conversation can read answers, even in a DM with someone
+other than the writer. The watch note and shared history can steer the writer's credentials.
+Delivery needs the saved watch owner's permission. Posting to GitHub needs a separate grant.
+
+Upgrade the broker, [gateway actions](../examples/providers/gateway-actions/broker.yaml) and
+gateway together. Include issue comments in the webhook and its `receives`. Allow the gateway
+to attest `drn:github:user::*` and `drn:github:user-id::*` alongside the destination. Map the
+writer by number so a reused login cannot inherit access.
+
+```yaml
+principals:
+  alice: {subjects: ["drn:github:user-id::42"]}
+```
+
+With ordinary watch and room permissions in place, allow comment intake only here.
+Grant the writer a prompt there. Apply the same conditions to any tools the writer needs.
+
+```cedar
+@id("widget-comments")
+permit(principal, action == Dekopon::Action::"gateway-actions.follow-comments",
+       resource == Dekopon::Provider::"gateway-actions")
+when { context.via == "gateway" && context.agent == "reviewer"
+    && context has transport && context.transport == "team-chat"
+    && context has conversation && context.conversation.id == "c0123abc"
+    && context has event && context.event.owner == "acme"
+    && context.event.repo == "widget" && context.event has number && context.event.number == 17 };
+
+@id("widget-writer")
+permit(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"agent.prompt",
+       resource == Dekopon::Agent::"reviewer")
+when { context.via == "gateway" && context.agent == "reviewer"
+    && context has transport && context.transport == "team-chat"
+    && context has conversation && context.conversation.id == "c0123abc"
+    && context has comment && context.comment.owner == "acme"
+    && context.comment.repo == "widget" && context.comment.number == 17 };
+```
+
+Saved watches stay quiet for comments until renewed with `--comments`. Before rollback,
+drain replies and jobs and cancel every watch that ever enabled comments. Older gateways cannot read
+queued comments or their remembered IDs. Remove the new grant and declaration and roll
+back all three together.
 
 ## Limit reads to the current thread
 

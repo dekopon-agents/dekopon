@@ -1000,6 +1000,21 @@ async fn handle(
             },
             Err(error) => ResponseEnvelope::error(ERROR_STORAGE_IO, error.to_string()),
         },
+        BrokerRequest::ResolveWriter {
+            writer,
+            trace_parent,
+        } => {
+            let span = tracing::info_span!("broker.resolve_writer", subject = %writer);
+            if let Some(parent) = trace_parent {
+                adopt_trace_parent(&span, parent);
+            }
+            let resolution =
+                span.in_scope(|| broker.resolve_writer(peer.attestor.as_ref(), &writer));
+            ResponseEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                response: dekopon_broker_protocol::BrokerResponse::Writer { resolution },
+            }
+        }
         BrokerRequest::ObserveGeneration => ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha3,
             response: dekopon_broker_protocol::BrokerResponse::Generation(match coordination {
@@ -1308,6 +1323,7 @@ impl Upcaller<'_> {
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
+            | BrokerRequest::ResolveWriter { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::ObserveGeneration => Err(UpcallError::UnexpectedRequest),
         }
@@ -1470,6 +1486,7 @@ impl ReceivedRequest {
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
+            | BrokerRequest::ResolveWriter { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::ObserveGeneration => {

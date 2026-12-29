@@ -697,6 +697,7 @@ fn parse_delivery(
                 receipt.record("whatsapp.message.declared_mime", declared_mime);
                 receipt.record("whatsapp.message.disposition_reason", reason);
                 accepted.push(InboundMessage {
+                    comment: None,
                     control_text: None,
                     request_name: None,
                     slack_private_follow: false,

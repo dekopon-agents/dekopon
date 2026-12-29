@@ -91,7 +91,7 @@ impl JobOwner {
         Some(Self {
             transport: scope.transport.to_string(),
             conversation: scope.conversation.key(),
-            subject: claim.subjects.name().canonical(),
+            subject: crate::wake::state_subject(&claim.subjects).canonical(),
             keeper: Keeper::Conversation,
         })
     }
@@ -104,7 +104,7 @@ impl JobOwner {
         Self {
             transport: message.transport.clone(),
             conversation: message.conversation.key(),
-            subject: message.subject.name().canonical(),
+            subject: message.state_subject().canonical(),
             keeper: Keeper::Conversation,
         }
     }
@@ -2633,6 +2633,7 @@ pub(crate) mod tests {
 
     pub(crate) fn asked(subject: &str) -> (Anchor, InboundMessage) {
         let anchor = Anchor::restored(crate::store::AnchorRow {
+            comment: None,
             transport: "dev".parse().unwrap(),
             kind: ChatTransportKind::Slack,
             subject: subject.parse().unwrap(),

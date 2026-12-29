@@ -1283,6 +1283,7 @@ impl DiscordTransport {
         let tracking = crate::message_status::Tracking::default();
         tracking.mark_line(self.driver.marks.discord_line(&conversation, id));
         let message = InboundMessage {
+            comment: None,
             control_text,
             request_name: None,
             slack_private_follow: false,

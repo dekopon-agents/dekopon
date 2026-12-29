@@ -304,6 +304,7 @@ impl Listing<'_> {
                             continue;
                         }
                         let claim = Attestation {
+                            comment: None,
                             subjects: subjects.clone(),
                             agent: route.agent.clone(),
                             scope: Some(ChatScopeClaim {

@@ -149,6 +149,8 @@ impl Snapshot {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AnchorRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) comment: Option<Box<dekopon_broker_protocol::CommentOrigin>>,
     pub(crate) transport: TransportId,
     pub(crate) kind: ChatTransportKind,
     pub(crate) subject: Subject,

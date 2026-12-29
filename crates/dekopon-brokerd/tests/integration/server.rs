@@ -975,6 +975,7 @@ async fn mismatched_attestation_binding_is_a_protocol_error() {
         .expect("connect to the fixture socket");
     let envelope = RequestEnvelope::invoke(
         Some(Attestation {
+            comment: None,
             subjects: dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
             agent: agent("chat-agent"),
             scope: None,

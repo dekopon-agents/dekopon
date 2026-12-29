@@ -69,6 +69,7 @@ pub(crate) struct AdmissionTicket {
     delivery: String,
     accepted: Option<Arc<Mutex<SeenIds>>>,
     reply: Option<oneshot::Sender<Acked>>,
+    pub(crate) comment: Option<Box<facts::VerifiedComment>>,
     pub(crate) report: Option<Box<PullRequestReport>>,
     refused: Option<Ignored>,
 }
@@ -288,6 +289,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
             .generation
             .admits_github(&state.name, &conversation, subject.name(), event)
     };
+    let comment = facts::verified_comment(&root, &entry);
     let report = facts::report(&root, &entry).map(Box::new);
     let refused = match lists(event_kind) {
         None => Some(Ignored::NotListed),
@@ -297,12 +299,13 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         }
         Some(GithubRunsWithoutPullRequest::All | GithubRunsWithoutPullRequest::Failed) => None,
     };
-    if let (None, Some(reason)) = (&report, refused) {
+    if let (None, None, Some(reason)) = (&report, &comment, refused) {
         ignored(state, &delivery, reason.reason());
         return webhook::content_free(StatusCode::OK);
     }
     let receipt = received.in_scope(|| receive_span(ChatTransportKind::Github));
     let message = InboundMessage {
+        comment: None,
         control_text: None,
         request_name: None,
         slack_private_follow: false,
@@ -346,6 +349,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
             accepted: Some(Arc::clone(&state.accepted)),
             reply: Some(reply),
             report,
+            comment,
             refused,
         };
         (permit, ticket, receiver)

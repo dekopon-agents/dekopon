@@ -31,6 +31,7 @@ fn only_wake_actions_consume_a_complete_pull_request_target() {
     assert_eq!(input, json!(target));
     for action in [
         "gateway-actions.subscribe",
+        "gateway-actions.follow-comments",
         "gateway-actions.follow",
         "gateway-actions.deliver-wake",
     ] {
@@ -41,9 +42,19 @@ fn only_wake_actions_consume_a_complete_pull_request_target() {
             Some(&target)
         );
         assert_eq!(input, json!({}));
-        assert_eq!(take(&capability, &mut input).unwrap(), None);
+        if action == "gateway-actions.follow-comments" {
+            assert_eq!(
+                take(&capability, &mut input).unwrap_err(),
+                "invalid-wake-target"
+            );
+        } else {
+            assert_eq!(take(&capability, &mut input).unwrap(), None);
+        }
         let mut run = json!({"repository":"acme/widget"});
-        if action == "gateway-actions.subscribe" {
+        if matches!(
+            action,
+            "gateway-actions.subscribe" | "gateway-actions.follow-comments"
+        ) {
             assert_eq!(
                 take(&capability, &mut run).unwrap_err(),
                 "invalid-wake-target"
@@ -2624,6 +2635,177 @@ fn session_claim(
         agent.parse().expect("agent"),
         scope,
     )
+}
+
+#[tokio::test]
+async fn comment_authority_requires_both_attestations_and_the_same_numeric_person_on_every_leg() {
+    use dekopon_broker_protocol::{CommentOrigin, ConversationKind, Trigger, WriterResolution};
+    use dekopon_core::AttestedSubject;
+    let root = tempfile::tempdir().unwrap();
+    let broker = session_broker(root.path())
+        .with_identities([
+            (SESSION_MEMBER, "maintainer"),
+            ("drn:slack:channel:t0123abc:c0123abc", "team-channel"),
+            ("drn:github:user-id::42", "maintainer"),
+            ("drn:github:user::oldname", "maintainer"),
+            ("drn:github:user::other", "reader"),
+            ("drn:github:user-id::43", "reader"),
+        ])
+        .build()
+        .await;
+    let grant = super::AttestorGrant { namespaces: None };
+    let gateway = gateway_peer();
+    let writer = |login, id| AttestedSubject::github_user(login, id).unwrap();
+    let resolve = |login, id| broker.resolve_writer(Some(&grant), &writer(login, id));
+    assert_eq!(resolve("oldname", 55), WriterResolution::Unmapped);
+    assert_eq!(resolve("other", 42), WriterResolution::Refused);
+    assert_eq!(resolve("ghost", 42), WriterResolution::Refused);
+    assert!(
+        matches!(resolve("renamed",42),WriterResolution::Mapped { principal } if principal.as_str() == "maintainer")
+    );
+    let mut claim = session_claim(ConversationKind::Thread, "reviewer");
+    claim.comment = Some(Box::new(CommentOrigin {
+        destination: std::mem::replace(&mut claim.subjects, writer("renamed", 42)),
+        target: "acme/widget#780".parse().unwrap(),
+        principal: "maintainer".parse().unwrap(),
+    }));
+    let accepted = |claim: &_, grant: &super::AttestorGrant| {
+        broker
+            .resolve_context(&gateway, Some(grant), claim)
+            .1
+            .is_none()
+    };
+    assert!(!accepted(&claim, &grant));
+    for trigger in [Trigger::Wake, Trigger::Job] {
+        claim.scope.as_mut().unwrap().trigger = trigger;
+        assert!(accepted(&claim, &grant));
+        let (context, _) = broker.resolve_context(&gateway, Some(&grant), &claim);
+        assert_eq!(context.principal().as_str(), "maintainer");
+        assert_eq!(context.space.as_ref().unwrap().as_str(), "team-channel");
+        assert_eq!(
+            super::policy_context(&context).comment.unwrap().number,
+            780_u64.try_into().unwrap()
+        );
+        for scopes in [
+            vec!["drn:github:user::*", "drn:github:user-id::*"],
+            vec!["drn:slack:*:*:*", "drn:github:user::*"],
+        ] {
+            let partial = super::AttestorGrant {
+                namespaces: Some(scopes.into_iter().map(|s| s.parse().unwrap()).collect()),
+            };
+            assert!(!accepted(&claim, &partial));
+        }
+    }
+    claim.subjects = writer("renamed", 43);
+    assert!(!accepted(&claim, &grant));
+    claim.subjects = writer("oldname", 55);
+    assert!(!accepted(&claim, &grant));
+    claim.subjects = writer("renamed", 42);
+    claim.comment = None;
+    assert!(!accepted(&claim, &grant));
+}
+
+#[tokio::test]
+async fn comment_invocations_intersect_the_writer_and_room_without_the_setters_write() {
+    use dekopon_broker_protocol::{CommentOrigin, ConversationKind, Trigger};
+    use dekopon_capability::{EffectKind, InvocationOutcome};
+    let root = tempfile::tempdir().unwrap();
+    let mut claim = session_claim(ConversationKind::Thread, "reviewer");
+    claim.scope.as_mut().unwrap().trigger = Trigger::Wake;
+    claim.comment = Some(Box::new(CommentOrigin {
+        destination: std::mem::replace(
+            &mut claim.subjects,
+            dekopon_core::AttestedSubject::github_user("writer", 42).unwrap(),
+        ),
+        target: "acme/widget#780".parse().unwrap(),
+        principal: "maintainer".parse().unwrap(),
+    }));
+    for shared_write in [false, true] {
+        let mut builder = SurfaceBroker::new(
+            root.path(),
+            &[
+                ("storage-probe.run", "storage-probe"),
+                ("cli-probe.upper", "cli-probe"),
+            ],
+        )
+        .with_identities([
+            (SESSION_MEMBER, "setter"),
+            ("drn:slack:channel:t0123abc:c0123abc", "room"),
+            ("drn:github:user-id::42", "maintainer"),
+        ])
+        .with_policy(&permit("maintainer", "agent.prompt", "Agent", "reviewer"))
+        .with_policy(&permit("room", "agent.prompt", "Agent", "reviewer"))
+        .with_policy(&permit("room", "cli-probe.upper", "Provider", "cli-probe"))
+        .with_policy(&permit(
+            "setter",
+            "http-probe.conditional-write",
+            "Provider",
+            "http-probe",
+        ))
+        .with_policy(&permit(
+            "room",
+            "http-probe.conditional-write",
+            "Provider",
+            "http-probe",
+        ));
+        if shared_write {
+            builder = builder.with_policy(&permit(
+                "room",
+                "storage-probe.run",
+                "Provider",
+                "storage-probe",
+            ));
+        }
+        builder.constraints.push((
+            "http-probe.conditional-write".parse().unwrap(),
+            ConstraintSet {
+                effect: EffectKind::ExternalWrite,
+                risk: dekopon_core::RiskLevel::High,
+                ..http_probe_set()
+            },
+        ));
+        let broker = builder.build().await;
+        for (capability, input, permitted) in [
+            ("cli-probe.upper", serde_json::json!({"text":"test"}), true),
+            (
+                "http-probe.conditional-write",
+                serde_json::json!({"uri":"http://127.0.0.1:1/api/v1/thing"}),
+                false,
+            ),
+            (
+                "storage-probe.run",
+                serde_json::json!({"mode":"success"}),
+                shared_write,
+            ),
+        ] {
+            let request = dekopon_broker_protocol::InvocationRequest {
+                input,
+                ..invocation_with_capability("comment-invocation", capability.parse().unwrap())
+            };
+            let (assets, stdout) = stdout_assets();
+            let invoked = broker
+                .invoke(
+                    &gateway_peer(),
+                    Some(&super::AttestorGrant { namespaces: None }),
+                    Some(&claim.bound_to(request.id.clone())),
+                    request,
+                    assets,
+                )
+                .await
+                .unwrap();
+            stdout.join().unwrap();
+            let expected = if permitted {
+                InvocationOutcome::Succeeded
+            } else {
+                InvocationOutcome::Denied
+            };
+            assert_eq!(
+                invoked.result.outcome, expected,
+                "{capability}: {:?}",
+                invoked.result.error
+            );
+        }
+    }
 }
 
 fn gateway_peer() -> AuthenticatedContext {

@@ -232,6 +232,7 @@ impl TelegramTransport {
         record_conversation(received, &conversation);
 
         Ok(Some(InboundMessage {
+            comment: None,
             control_text: None,
             request_name: None,
             slack_private_follow: false,

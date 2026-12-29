@@ -54,6 +54,13 @@ const MAX_PROBE_OUTPUT_BYTES: usize = 8 * 1024;
 const WHATSAPP_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 const LAST_TURN: Duration = Duration::from_secs(60 * 60);
 
+pub(crate) fn state_subject(subject: &AttestedSubject) -> &Subject {
+    match subject.id_form() {
+        Some(id) if id.kind() == SubjectKind::GithubUserId => id,
+        Some(_) | None => subject.name(),
+    }
+}
+
 pub(crate) fn space_wake(message: &InboundMessage) -> bool {
     message.subject.name().principal_kind() == PrincipalKind::Space
         && match message.message_id {
@@ -146,6 +153,7 @@ pub(crate) struct Anchor {
     transport: TransportId,
     kind: ChatTransportKind,
     subject: AttestedSubject,
+    pub(crate) comment: Option<Box<dekopon_broker_protocol::CommentOrigin>>,
     conversation: Conversation,
     reply: ReplyTarget,
     agent: AgentId,
@@ -219,6 +227,7 @@ impl Anchor {
         )
         .ok()?;
         let mut anchor = self.clone();
+        anchor.comment = None;
         anchor.subject = AttestedSubject::one(space).ok()?;
         Some(anchor)
     }
@@ -263,6 +272,7 @@ impl Anchor {
             transport: message.transport.parse().ok()?,
             kind: message.transport_kind,
             subject: message.subject.clone(),
+            comment: message.comment.clone(),
             conversation: message.conversation.clone(),
             reply: message.reply.clone(),
             agent: route.agent.clone(),
@@ -297,8 +307,8 @@ impl Anchor {
         self.durability
     }
 
-    pub(crate) const fn subject(&self) -> &Subject {
-        self.subject.name()
+    pub(crate) fn subject(&self) -> &Subject {
+        state_subject(&self.subject)
     }
 
     pub(crate) const fn agent(&self) -> &AgentId {
@@ -320,7 +330,7 @@ impl Anchor {
     }
 
     pub(crate) fn claim(&self, trigger: Trigger) -> Attestation {
-        Attestation::for_chat(
+        let mut claim = Attestation::for_chat(
             self.subject.clone(),
             self.agent.clone(),
             ChatScopeClaim {
@@ -333,7 +343,9 @@ impl Anchor {
                 delivery: None,
                 trigger,
             },
-        )
+        );
+        claim.comment = self.comment.clone();
+        claim
     }
 
     pub(crate) fn job_inbound(
@@ -461,6 +473,7 @@ impl Anchor {
             );
         }
         InboundMessage {
+            comment: self.comment.clone(),
             control_text: None,
             request_name: None,
             slack_private_follow: false,
@@ -975,7 +988,11 @@ impl SessionWakes {
 }
 
 impl SessionWakes {
-    fn check_link(&self, link: &dekopon_core::github::GithubLink) -> Result<(), WakeRefusal> {
+    fn check_link(
+        &self,
+        link: &dekopon_core::github::GithubLink,
+        comments: bool,
+    ) -> Result<(), WakeRefusal> {
         use crate::config::GithubEvent;
         use dekopon_core::github::GithubLink;
         let target = link.event();
@@ -996,6 +1013,9 @@ impl SessionWakes {
                 owner,
             })
         };
+        if comments && link.accepts_comments() {
+            needs(GithubEvent::IssueComment, "issue comments")?;
+        }
         match link {
             GithubLink::Pull(pr) => {
                 if !self.routes.hears(repo, GithubEvent::WorkflowRun) {
@@ -1029,7 +1049,7 @@ impl WakeRegistrar for SessionWakes {
         let anchor = self.scheduling_anchor()?;
         self.check(&request.note, Duration::ZERO)?;
         for link in &request.links {
-            self.check_link(link)?;
+            self.check_link(link, request.comments)?;
         }
         self.store.check_links(&anchor, &request.links)?;
         if matches!(request.consent, WatchConsent::NoButtons) {
@@ -1046,6 +1066,7 @@ impl WakeRegistrar for SessionWakes {
             },
             || {
                 (
+                    request.comments,
                     &request.links,
                     &request.conclusions,
                     &request.branches,
@@ -1439,25 +1460,29 @@ pub(crate) fn late_note(due: Option<CameDue>, now: SystemTime) -> String {
 }
 
 const ITS_NOTE: &str = " Your note from when it was scheduled:]\n";
-const NEWS_NOTE: &str = " Your note from then:]\n";
 
 // The first line of a reminder whose last run a restart cut, which the chat's history now holds.
 pub(crate) fn due_again(id: WakeId, text: &str) -> Option<String> {
+    use crate::pr_subscription::{NEWS, NEWS_NOTE, SETTER_NOTE};
     let opens = |kind: &str, note: &str| {
         let at = text.find(kind)?;
         let (first, rest) = text[at..].split_once(note)?;
         (!first.contains('\n')).then_some((&text[..at], first, rest))
     };
+    for note in [NEWS_NOTE, SETTER_NOTE] {
+        if let Some((late, first, rest)) = opens(NEWS, note) {
+            let first = first.trim_end_matches('.');
+            return Some(format!(
+                "{late}{first}. A restart cut the run above that this news had started. Check what that did before you repeat any of it.{note}{rest}"
+            ));
+        }
+    }
     if let Some((late, _, rest)) = opens(&format!("[gateway: wake {id} "), ITS_NOTE) {
         return Some(format!(
             "{late}[gateway: wake {id} is due again: a restart cut its run above. Check what that did before you repeat any of it.{ITS_NOTE}{rest}"
         ));
     }
-    let (late, first, rest) = opens(crate::pr_subscription::NEWS, NEWS_NOTE)?;
-    let first = first.trim_end_matches('.');
-    Some(format!(
-        "{late}{first}. A restart cut the run above that this news had started. Check what that did before you repeat any of it.{NEWS_NOTE}{rest}"
-    ))
+    None
 }
 
 pub(crate) fn fired_text(id: WakeId, note: &str, reason: &str, output: Option<&str>) -> String {

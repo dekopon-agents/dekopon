@@ -2535,6 +2535,7 @@ mod tests {
 
         fn attestation() -> Attestation {
             Attestation {
+                comment: None,
                 subjects: dekopon_core::AttestedSubject::one(
                     SUBJECT
                         .parse::<Subject>()
@@ -3160,6 +3161,7 @@ mod tests {
                     | BrokerRequest::CarryWorkspace { .. }
                     | BrokerRequest::ManageSpools { .. }
                     | BrokerRequest::SpoolOutput { .. }
+                    | BrokerRequest::ResolveWriter { .. }
                     | BrokerRequest::WouldPass { .. }
                     | BrokerRequest::UpcallResult { .. }
                     | BrokerRequest::ObserveGeneration) => {

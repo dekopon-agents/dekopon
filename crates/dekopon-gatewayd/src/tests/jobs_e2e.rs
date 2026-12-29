@@ -2045,6 +2045,7 @@ pub(super) fn attested(
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
+            | BrokerRequest::ResolveWriter { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::ObserveGeneration => {}

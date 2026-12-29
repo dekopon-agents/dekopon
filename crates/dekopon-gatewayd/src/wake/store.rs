@@ -233,7 +233,7 @@ impl Wake {
         if !subscription.has_news() || self.pending.as_ref().is_some_and(Pending::consumed) {
             return;
         }
-        let text = subscription.all().text(self.id, &self.note);
+        let text = subscription.leading_batch().text(self.id, &self.note);
         match &mut self.pending {
             None => {
                 self.pending = Some(Pending {
@@ -264,7 +264,7 @@ impl Wake {
                 pending.delivery.notice.clone_from(&self.note);
             }
         }
-        subscription.told_all();
+        subscription.told_leading();
     }
 
     fn offer_due(&mut self, now: SystemTime) -> bool {
@@ -690,7 +690,7 @@ impl WakeRow {
                 ended_subscription = Some(if subscription.has_admitted_links() {
                     subscription.batch_for_turn()
                 } else {
-                    let batch = subscription.all();
+                    let batch = subscription.leading_batch();
                     if subscription.has_news() {
                         news = Some(batch.notice(&self.note));
                     }
@@ -725,6 +725,7 @@ impl Anchor {
     pub(crate) fn restored(row: AnchorRow) -> Option<Self> {
         Some(Self {
             origin: crate::session::JobOrigin::Restored,
+            comment: row.comment,
             transport: row.transport,
             reply: match row.reply {
                 ReplyTarget::Check => return None,
@@ -753,6 +754,7 @@ impl Anchor {
 
     pub(crate) fn row(&self) -> AnchorRow {
         AnchorRow {
+            comment: self.comment.clone(),
             transport: self.transport.clone(),
             kind: self.kind,
             subject: self.subject.name().clone(),
@@ -1507,6 +1509,7 @@ impl WakeStore {
             |wakes, next_id| -> Result<_, WakeRefusal> {
                 let found = self.check_subscription(wakes, &anchor, &request.links, now)?;
                 let SubscriptionRequest {
+                    comments,
                     links,
                     conclusions,
                     branches,
@@ -1516,6 +1519,7 @@ impl WakeStore {
                 } = request;
                 if let Some(wake) = wakes.iter_mut().find(|wake| Some(wake.id) == found) {
                     if let WakeKind::Subscription(subscription) = &mut wake.kind {
+                        subscription.comments = comments;
                         subscription.renew(conclusions, branches, script);
                         wake.retry_at = None;
                     }
@@ -1535,7 +1539,8 @@ impl WakeStore {
                         previous_note,
                     });
                 }
-                let subscription = Subscription::new(links, conclusions, branches, script);
+                let mut subscription = Subscription::new(links, conclusions, branches, script);
+                subscription.comments = comments;
                 let wake = Wake {
                     id: next_id.take(),
                     anchor,
@@ -1589,6 +1594,17 @@ impl WakeStore {
                 .then(|| subscription_summary(wake, subscription, now))
             })
             .collect()
+    }
+
+    pub(crate) fn watches_comments(
+        &self,
+        target: &dekopon_core::github::PullRequestRef,
+        now: SystemTime,
+    ) -> bool {
+        self.state.lock().wakes.iter().any(|wake| {
+            wake.follows_on(now)
+                .is_some_and(|sub| sub.watches_comments(target))
+        })
     }
 
     pub(crate) fn follows(&self, report: &PullRequestReport, now: SystemTime) -> bool {
@@ -2436,6 +2452,7 @@ fn subscription_summary(
         queued,
         conclusions: subscription.conclusions.clone(),
         branches: subscription.branches.clone(),
+        comments: subscription.comments,
         has_script: subscription.has_script(),
         last_heard: subscription.last_heard_ms.map(at),
         note: wake.note.clone(),

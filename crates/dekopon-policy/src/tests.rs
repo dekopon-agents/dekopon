@@ -1370,6 +1370,14 @@ fn every_action_declares_exactly_these_context_attributes() {
         }
     });
     prompt_context["attributes"]["github"] = super::github::schema();
+    prompt_context["attributes"]["comment"] = json!({
+        "type": "Record", "required": false,
+        "attributes": {
+            "owner": { "type": "String" },
+            "repo": { "type": "String" },
+            "number": { "type": "Long" }
+        }
+    });
     let mut capability_context = prompt_context.clone();
     for name in ["effect", "risk"] {
         capability_context["attributes"][name] = json!({ "type": "String" });

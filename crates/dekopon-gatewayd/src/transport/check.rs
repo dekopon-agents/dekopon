@@ -224,6 +224,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         conversation,
         message_id: MessageId::Native(message_id),
         text: bound_inbound(&check.text),
+        comment: None,
         control_text: None,
         request_name: None,
         slack_private_follow: false,

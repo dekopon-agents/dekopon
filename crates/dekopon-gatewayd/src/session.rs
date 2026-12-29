@@ -1062,16 +1062,20 @@ impl Running {
         (admitted_at, place): (tokio::time::Instant, Permit),
     ) -> Option<Self> {
         let lead = plan.starts()?.clone();
-        let company = match plan.lands {
-            Lands::OwnTurn(_) => match message.message_id.subscription_turn() {
-                Some((_, turn)) => Company::Watch(turn.clone()),
-                None => Company::Alone,
-            },
-            Lands::Interrupt(_) | Lands::NextStep(_) | Lands::NextTurn(_) => match plan.voice {
-                Voice::Result => Company::Results,
-                Voice::Said(_) | Voice::Fact | Voice::Mail => Company::Open,
-            },
-            Lands::RidesWith(_) | Lands::Rides => return None,
+        let company = if message.comment.is_some() || message.message_id.writer().is_some() {
+            Company::Alone
+        } else {
+            match plan.lands {
+                Lands::OwnTurn(_) => match message.message_id.subscription_turn() {
+                    Some((_, turn)) => Company::Watch(turn.clone()),
+                    None => Company::Alone,
+                },
+                Lands::Interrupt(_) | Lands::NextStep(_) | Lands::NextTurn(_) => match plan.voice {
+                    Voice::Result => Company::Results,
+                    Voice::Said(_) | Voice::Fact | Voice::Mail => Company::Open,
+                },
+                Lands::RidesWith(_) | Lands::Rides => return None,
+            }
         };
         Some(Self {
             place: Some(place),
@@ -3349,7 +3353,9 @@ fn admit(
 
 impl Admitting {
     fn of(message: InboundMessage, admit: impl FnOnce(InboundMessage) -> Admit) -> Self {
-        crate::collection::record_received(&message);
+        if message.message_id.writer().is_none() {
+            crate::collection::record_received(&message);
+        }
         Self {
             // A job's message carries the sign of the one that started it, which was acknowledged then.
             liveness: message
@@ -4228,6 +4234,25 @@ async fn session(
             .as_ref()
             .and_then(|store| store.start_news(*id, turn))
     {
+        if batch.writer() != words.batch.writer()
+            && let Some(Holder::Session(mailbox)) =
+                runner.gate.in_flight.lock().holders.get_mut(&chat_key(
+                    &message.transport,
+                    message.transport_kind,
+                    &message.conversation,
+                ))
+            && let Some(running) = mailbox.turn(&start.cancellation)
+        {
+            running.lead.person = words.batch.writer().map_or_else(
+                || message.subject.name().clone(),
+                |writer| crate::wake::state_subject(&writer.subject).clone(),
+            );
+            running.company = if words.batch.writer().is_some() {
+                Company::Alone
+            } else {
+                Company::Watch(turn.clone())
+            };
+        }
         *batch = words.batch;
         *notice = words.notice;
         if let Some(room_text) = &mut message.slack_room_text {
@@ -4307,6 +4332,8 @@ async fn session_turn(
             return Ended::failed("time-reference");
         }
     };
+    let writer = message.message_id.writer().cloned();
+    let state_subject = message.state_subject();
     let shared_room = slack_history::enabled(route, message);
     let shared_state = route.memory.window().is_some()
         && message.conversation.kind != ConversationKind::DirectMessage
@@ -4315,17 +4342,17 @@ async fn session_turn(
         &route.agent,
         &route.transport,
         &message.conversation,
-        (!shared_state && !shared_room).then(|| message.subject.name()),
+        (!shared_state && !shared_room).then_some(state_subject),
     );
     if shared_room {
-        key = key.slack_room_participant(message.subject.name());
+        key = key.slack_room_participant(state_subject);
     }
     let room_key = key.slack_room(route.session_thread(&message.conversation));
     let is_follow = message.message_id.is_followed_line();
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
     let subagent_asked = matches!(message.message_id, MessageId::Subagent { .. });
-    let is_space_wake = crate::wake::space_wake(message);
+    let is_space_wake = writer.is_none() && crate::wake::space_wake(message);
     let repeating_check = match message.message_id.wake_origin() {
         Some(crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))) => true,
         Some(
@@ -4403,6 +4430,9 @@ async fn session_turn(
         Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::SessionRefused(
             refusal,
         )))) => {
+            if writer.is_some() || message.comment.is_some() {
+                return rejected_comment("comment-delivery-refused", Some(&refusal));
+            }
             revoke_thread_ownership(runner, message).await;
             let lost_access = match &refusal {
                 SessionRefusal::UnmappedSubject | SessionRefusal::AgentDenied { .. } => true,
@@ -4518,6 +4548,9 @@ async fn session_turn(
         Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::Remote {
             code, ..
         }))) if code == ERROR_UNAUTHENTICATED => {
+            if writer.is_some() || message.comment.is_some() {
+                return rejected_comment("comment-delivery-attestation-refused", None);
+            }
             revoke_thread_ownership(runner, message).await;
             tracing::info!(
                 event = "gateway_session_rejected",
@@ -4540,6 +4573,8 @@ async fn session_turn(
                 error: &error
             );
             if !is_follow
+                && writer.is_none()
+                && message.comment.is_none()
                 && !is_space_wake
                 && !message.message_id.is_reoffered()
                 && answer(driver, message, FAILURE_REPLY).await
@@ -4651,6 +4686,40 @@ async fn session_turn(
         leg
     };
 
+    let leg = if let Some(writer) = writer {
+        let destination = message
+            .comment
+            .take()
+            .map_or_else(|| message.subject.clone(), |origin| origin.destination);
+        message.comment = Some(Box::new(dekopon_broker_protocol::CommentOrigin {
+            destination,
+            target: writer.target,
+            principal: writer.principal,
+        }));
+        message.subject = writer.subject;
+        match connect(runner, route, message).await {
+            Ok(writer_leg) => writer_leg
+                .with_identifiers(identifiers.clone())
+                .with_cancel_signal(cancellation.signal()),
+            Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::SessionRefused(
+                refusal,
+            )))) => {
+                return rejected_comment("comment-writer-refused", Some(&refusal));
+            }
+            Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::Remote {
+                code,
+                ..
+            }))) if code == ERROR_UNAUTHENTICATED => {
+                return rejected_comment("comment-writer-attestation-refused", None);
+            }
+            Err(error) => {
+                dekopon_core::error_event!(event: "gateway_session_failed", class: error.category(), error: &error);
+                return Ended::failed(error.category());
+            }
+        }
+    } else {
+        leg
+    };
     if let Some(id) = message.message_id.wake_id()
         && let Some(wake) = cut_wake
     {
@@ -4694,6 +4763,9 @@ async fn session_turn(
         };
     }
     if granted.is_empty() {
+        if message.comment.is_some() {
+            return rejected_comment("comment-prompt-denied", None);
+        }
         if shared_room {
             slack_history::record_refusal(runner, route, &key, message, leg.participant()).await;
         }
@@ -4750,7 +4822,11 @@ async fn session_turn(
         }
         Some(Owed::Turn) | None => {}
     }
-    let mapped_participants = !shared_room
+    if message.message_id.writer().is_some() {
+        crate::collection::record_received(message);
+    }
+    let mapped_participants = message.comment.is_none()
+        && !shared_room
         && participants::Mapping::for_turn(message) == participants::Mapping::Pending
         && leg.space_grants().is_some()
         && !is_space_wake;
@@ -4767,7 +4843,7 @@ async fn session_turn(
     // A chat thread becomes a continuation surface only after this exact sender's fresh broker
     // grant succeeds; merely mentioning the bot or putting coordinates in model text cannot claim
     // one. An untagged line starts a turn only because the chat is followed, so it claims nothing.
-    if !is_follow {
+    if !is_follow && message.comment.is_none() {
         claim_thread_ownership(runner, route, message).await;
     }
     let participant = leg.participant().cloned();
@@ -7868,6 +7944,20 @@ fn chat_claim(route: &BoundRoute, message: &InboundMessage) -> Result<Attestatio
     chat_claim_for(route, message, message.subject.clone())
 }
 
+fn rejected_comment(reason: &'static str, refusal: Option<&SessionRefusal>) -> Ended {
+    tracing::info!(
+        audit.event = "gateway.session.rejected",
+        event = "gateway_session_rejected",
+        reason,
+        ?refusal,
+        "gateway.session.rejected"
+    );
+    Ended {
+        delivery: DeliveryDisposition::Handled,
+        ..MessageOutcome::Unauthorized.into()
+    }
+}
+
 fn chat_claim_for(
     route: &BoundRoute,
     message: &InboundMessage,
@@ -7877,7 +7967,7 @@ fn chat_claim_for(
         .transport
         .parse()
         .map_err(SessionError::TransportId)?;
-    Ok(Attestation::for_chat(
+    let mut claim = Attestation::for_chat(
         subject,
         route.agent.clone(),
         ChatScopeClaim {
@@ -7910,7 +8000,9 @@ fn chat_claim_for(
             },
             trigger: message.message_id.trigger(),
         },
-    ))
+    );
+    claim.comment = message.comment.clone();
+    Ok(claim)
 }
 
 pub(crate) enum OutsideReply {

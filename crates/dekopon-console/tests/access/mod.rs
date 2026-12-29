@@ -226,6 +226,7 @@ fn watch_access(rules: &str) -> String {
         "capabilities": {
             "gateway-actions.subscribe": {},
             "gateway-actions.follow": {},
+            "gateway-actions.follow-comments": {},
             "gateway-actions.deliver-wake": {}
         }
     });
@@ -319,12 +320,14 @@ fn a_repository_forbid_qualifies_subscribe_follow_and_delivery() {
 permit(principal,
        action in [Dekopon::Action::"gateway-actions.subscribe",
                   Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.follow-comments",
                   Dekopon::Action::"gateway-actions.deliver-wake"],
        resource);
 @id("watch-two-repositories")
 forbid(principal,
        action in [Dekopon::Action::"gateway-actions.subscribe",
                   Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.follow-comments",
                   Dekopon::Action::"gateway-actions.deliver-wake"],
        resource)
 when { context has event
@@ -334,7 +337,7 @@ when { context has event
     );
     assert_eq!(
         tools(&report, "channel */*", "ben"),
-        "cli-probe.upper, gateway-actions.deliver-wake (conditional on watch target), gateway-actions.follow (conditional on watch target), gateway-actions.subscribe (conditional on watch target), http-probe.purge"
+        "cli-probe.upper, gateway-actions.deliver-wake (conditional on watch target), gateway-actions.follow (conditional on watch target), gateway-actions.follow-comments (conditional on watch target), gateway-actions.subscribe (conditional on watch target), http-probe.purge"
     );
 }
 
@@ -346,12 +349,14 @@ fn each_link_kind_needs_a_grant_for_both_person_and_space() {
 permit(principal == Dekopon::Principal::"ana",
        action in [Dekopon::Action::"gateway-actions.subscribe",
                   Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.follow-comments",
                   Dekopon::Action::"gateway-actions.deliver-wake"], resource)
 when { context has event && !(context.event has number) };
 @id("numbered-only")
 permit(principal,
        action in [Dekopon::Action::"gateway-actions.subscribe",
                   Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.follow-comments",
                   Dekopon::Action::"gateway-actions.deliver-wake"], resource)
 when { [Dekopon::Principal::"ben", Dekopon::Principal::"projects"].contains(principal)
     && context has event && context.event has number };
@@ -379,7 +384,7 @@ when { context has conversation && context.conversation has thread && context.co
         (
             "channel */*",
             "ben",
-            "cli-probe.upper, gateway-actions.deliver-wake (conditional on watch target), gateway-actions.follow (conditional on watch target), gateway-actions.subscribe, http-probe.purge",
+            "cli-probe.upper, gateway-actions.deliver-wake (conditional on watch target), gateway-actions.follow (conditional on watch target), gateway-actions.follow-comments, gateway-actions.subscribe, http-probe.purge",
         ),
         (
             "channel */*",
@@ -481,6 +486,7 @@ fn a_live_call_gets_a_login(
 ) -> bool {
     let peer = &snapshot.peers[&501];
     let claim = Attestation {
+        comment: None,
         subjects: AttestedSubject::one(subject(transport)).expect("subject"),
         agent: "tracker-bot".parse().expect("agent"),
         scope: Some(ChatScopeClaim {

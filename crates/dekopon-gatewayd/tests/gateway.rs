@@ -863,6 +863,7 @@ fn configure_gateway_actions(broker: &mut Value, policies: &mut String, timing: 
             "cancel-wake",
             "subscribe",
             "follow",
+            "follow-comments",
             "list-subscriptions",
             "cancel-subscription",
             "check-watch",
@@ -897,6 +898,25 @@ when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" && ({
 "#).unwrap();
     }
     if let Some(settings) = &timing.subscriptions {
+        broker["identities"][0]["attestor"]["namespaces"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!("drn:github:user::*"), json!("drn:github:user-id::*")]);
+        broker["principals"][settings.writer]["subjects"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("drn:github:user-id::42424242"));
+        broker["principals"]["bob"]["subjects"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("drn:github:user::oldname"));
+        broker["principals"]["alice"]["subjects"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                json!("drn:github:user::alice"),
+                json!("drn:github:user-id::12121212"),
+            ]);
         policies.push_str(settings.policy);
         if let Some(api) = &settings.github_api {
             configure_gh(

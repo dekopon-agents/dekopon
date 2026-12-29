@@ -1534,6 +1534,7 @@ async fn waiting_room_lines_share_one_turn_after_a_long_tool_wait_and_a_failed_t
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
+            | BrokerRequest::ResolveWriter { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::ObserveGeneration => panic!("unexpected broker request {observed:?}"),

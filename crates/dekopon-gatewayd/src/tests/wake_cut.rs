@@ -226,78 +226,129 @@ async fn only_the_first_admission_consumes_the_frozen_news_and_only_a_cut_before
     use dekopon_model_token_governor::{
         Budget, Ledger, MeterSpec, Metering, RowId, Tokens, UnixMillis,
     };
-    let before = temporary();
-    let working = Working::on(
-        |room| {
-            watching(room);
-            let budget = Budget::new(
-                "reviewer".parse().unwrap(),
-                None,
-                &[MeterSpec::Rolling {
-                    limit: Tokens(200_000_000),
-                    period: DAY,
-                }],
-                UnixMillis::now(),
-            );
-            let source = room.directory.path().to_owned();
-            let killed = before.path().to_owned();
-            let store = Arc::clone(&room.store);
-            let calls = AtomicUsize::new(0);
-            let metering =
-                Metering::new(vec![budget], Metering::system_clock()).with_ledger(Ledger {
-                    admitted: Box::new(move |_| {
-                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                            copy(&source, &killed);
-                            store
-                                .hear(&subscriptions::finished(2, 1), SystemTime::now())
-                                .unwrap();
-                        }
-                        Ok(RowId(1))
-                    }),
-                    settled: Box::new(|_, _, _| {}),
-                });
-            Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
-        },
-        Vec::new(),
-    )
-    .await;
-    assert!(!text(&working.model.prompt(0)).contains("#2 finished"));
-    let now = SystemTime::now();
-    working
-        .room
-        .store
-        .hear(&subscriptions::finished(3, 1), now)
-        .unwrap();
-    assert!(working.room.store.take_due(now).unwrap().fired.is_empty());
-    let (after, _) = working.end(End::Kill).await;
-    for (directory, saved) in [(before, false), (after, true)] {
-        let models = ModelScript::new([answer("checked")]);
-        let mut room = open(directory, Arc::new(Arc::clone(&models)));
-        let serving = room.serve().await;
-        room.posted_once_and_settled(&["checked"]).await;
-        assert_eq!(models.requests(), 1);
-        let prompt = models.prompt(0);
-        let offered = &prompt.last().unwrap().1;
-        assert_eq!(
-            offered.contains("Check what that did before you repeat any of it."),
-            !saved,
-            "{offered}"
-        );
-        assert_eq!(offered.contains("#1 finished"), !saved);
-        for run in ["#2 finished", "#3 finished"] {
+    for (first, marker) in [
+        (subscriptions::finished(1, 1), "#1 finished"),
+        (subscriptions::comment(42, "alice"), "question-42"),
+    ] {
+        let before = temporary();
+        let working = Working::on(
+            |room| {
+                let now = SystemTime::now();
+                let mut watch = subscriptions::request(
+                    subscriptions::subscription_target("acme/widget", 17),
+                    "say how it went".into(),
+                );
+                watch.comments = true;
+                room.store
+                    .subscribe(anchor(), watch, now, subscriptions::FOLLOWED)
+                    .unwrap();
+                room.store.hear(&first, now).unwrap();
+                let budget = Budget::new(
+                    "reviewer".parse().unwrap(),
+                    None,
+                    &[MeterSpec::Rolling {
+                        limit: Tokens(200_000_000),
+                        period: DAY,
+                    }],
+                    UnixMillis::now(),
+                );
+                let source = room.directory.path().to_owned();
+                let killed = before.path().to_owned();
+                let store = Arc::clone(&room.store);
+                let calls = AtomicUsize::new(0);
+                let metering =
+                    Metering::new(vec![budget], Metering::system_clock()).with_ledger(Ledger {
+                        admitted: Box::new(move |_| {
+                            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                copy(&source, &killed);
+                                store
+                                    .hear(&subscriptions::finished(2, 1), SystemTime::now())
+                                    .unwrap();
+                            }
+                            Ok(RowId(1))
+                        }),
+                        settled: Box::new(|_, _, _| {}),
+                    });
+                Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
+            },
+            Vec::new(),
+        )
+        .await;
+        let prompt = text(&working.model.prompt(0));
+        assert!(prompt.contains(marker) && !prompt.contains("#2 finished"));
+        let now = SystemTime::now();
+        working
+            .room
+            .store
+            .hear(&subscriptions::finished(3, 1), now)
+            .unwrap();
+        assert!(working.room.store.take_due(now).unwrap().fired.is_empty());
+        let (after, _) = working.end(End::Kill).await;
+        for (directory, saved) in [(before, false), (after, true)] {
+            let models = ModelScript::new([answer("checked")]);
+            let mut room = open(directory, Arc::new(Arc::clone(&models)));
+            let serving = room.serve().await;
+            room.posted_once_and_settled(&["checked"]).await;
+            assert_eq!(models.requests(), 1);
+            let prompt = models.prompt(0);
+            let offered = &prompt.last().unwrap().1;
             assert_eq!(
-                offered.matches(run).count(),
-                usize::from(saved),
+                offered.contains("Check what that did before you repeat any of it."),
+                !saved,
                 "{offered}"
             );
+            assert_eq!(offered.contains(marker), !saved);
+            for run in ["#2 finished", "#3 finished"] {
+                assert_eq!(
+                    offered.matches(run).count(),
+                    usize::from(saved),
+                    "{offered}"
+                );
+            }
+            assert!(
+                wakes::stored_wakes(&room.store)[0]["kind"]
+                    .get("news")
+                    .is_none()
+            );
+            serving.stop().await;
         }
-        assert!(
-            wakes::stored_wakes(&room.store)[0]["kind"]
-                .get("news")
-                .is_none()
-        );
-        serving.stop().await;
     }
+}
+
+#[tokio::test]
+async fn a_subscriber_cannot_steer_a_writers_watch_turn() {
+    let model = InterruptibleModel::at_request(
+        [script_call(FILED), answer("Writer."), answer("Subscriber.")],
+        2,
+    );
+    let mut room = open(temporary(), Arc::new(Arc::clone(&model)));
+    room.document["routes"][0]["steering"] = json!("abort");
+    let now = SystemTime::now();
+    let mut watch = subscriptions::request(
+        subscriptions::subscription_target("acme/widget", 17),
+        "note".into(),
+    );
+    watch.comments = true;
+    room.store
+        .subscribe(anchor(), watch, now, subscriptions::FOLLOWED)
+        .unwrap();
+    room.store
+        .hear(&subscriptions::comment(42, "alice"), now)
+        .unwrap();
+    let serving = room.serve().await;
+    model.wait_until_entered().await;
+    let mut post = wakes::slack_message("subscriber-request");
+    post.message_id = MessageId::Native("a-line".into());
+    serving.send(post.clone()).await;
+    room.until(|| serving.gate.has_waiting(&post)).await;
+    model.release();
+    room.posted_once_and_settled(&["Writer.", "Subscriber."])
+        .await;
+    serving.stop().await;
+    assert_eq!(model.interrupted.load(Ordering::SeqCst), 0);
+    assert!(text(&model.prompt(0)).contains("question-42"));
+    assert!(!text(&model.prompt(1)).contains("subscriber-request"));
+    assert!(text(&model.prompt(2)).contains("subscriber-request"));
 }
 
 #[tokio::test]

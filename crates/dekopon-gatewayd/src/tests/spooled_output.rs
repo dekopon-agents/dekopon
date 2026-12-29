@@ -306,6 +306,7 @@ async fn recording_broker(
                 | BrokerRequest::Invoke { .. }
                 | BrokerRequest::CarryWorkspace { .. }
                 | BrokerRequest::UpcallResult { .. }
+                | BrokerRequest::ResolveWriter { .. }
                 | BrokerRequest::WouldPass { .. }
                 | BrokerRequest::ObserveGeneration) => {
                     panic!("unexpected broker request: {other:?}")
