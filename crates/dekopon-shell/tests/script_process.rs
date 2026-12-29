@@ -1170,6 +1170,19 @@ fn an_append_in_a_scripts_own_process_stops_when_its_read_never_ran() {
 }
 
 #[test]
+fn the_model_sees_both_streams_in_order_but_a_providers_pipe_reads_only_child_stdout() {
+    let script = "echo first; echo warning >&2; echo last";
+    let shell = interpreter(Limits::default());
+    let model = shell.run(script, &Provider::default());
+    assert_eq!(model.output, "first\nwarning\nlast");
+
+    let (provider, job, tree) = job_of(&format!("own-script '{script}' | cat"));
+    let outcome = job.run(&provider, &tree);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(outcome.output.render(), "first\nlast");
+}
+
+#[test]
 fn a_providers_own_script_gives_back_what_it_printed_and_counts_what_it_dropped() {
     let provider = Provider::default();
     let limits = Limits {

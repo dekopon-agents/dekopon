@@ -1683,11 +1683,11 @@ impl BrokerLeg {
         self.work_started();
         let started = Instant::now();
         let meter = tree.usage().child();
-        let exited = |status, stderr: &str| {
+        let exited = |status, stderr: String| {
             let total = meter.total();
             UpcallExit {
                 status,
-                stderr: stderr.to_owned(),
+                stderr,
                 usage: ChildUsage {
                     wall_micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
                     fuel: total.fuel,
@@ -1713,7 +1713,7 @@ impl BrokerLeg {
                 );
                 return exited(
                     ExitCode::FAILURE.get(),
-                    "dekopon-shell: the child script's stdin could not be opened",
+                    "dekopon-shell: the child script's stdin could not be opened".to_owned(),
                 );
             }
         };
@@ -1744,9 +1744,7 @@ impl BrokerLeg {
             Ok(permit) => permit,
             Err(limit) => {
                 let refused = ScriptOutcome::refused(limit);
-                let exit = exited(refused.exit_code.get(), "");
-                deliver_stdout(stdout, refused.output.as_bytes()).await;
-                return exit;
+                return exited(refused.exit_code.get(), refused.output);
             }
         };
         let spawned = permit.spawn(scope, UPCALL_THREAD, move || {
@@ -1774,7 +1772,7 @@ impl BrokerLeg {
             );
             return exited(
                 ExitCode::FAILURE.get(),
-                "dekopon-shell: the child script's thread could not start",
+                "dekopon-shell: the child script's thread could not start".to_owned(),
             );
         }
         let pumped = async {
@@ -1793,15 +1791,12 @@ impl BrokerLeg {
                 class: "panicked",
                 parent = %parent
             );
-            return exited(CHILD_PANICKED, "dekopon-shell: the child script panicked");
-        };
-        let mut exit = exited(outcome.exit_code.get(), "");
-        if outcome.dropped_bytes != 0 {
-            exit.stderr = format!(
-                "dekopon-shell: child output truncated, dropped {} bytes",
-                outcome.dropped_bytes
+            return exited(
+                CHILD_PANICKED,
+                "dekopon-shell: the child script panicked".to_owned(),
             );
-        }
+        };
+        let exit = exited(outcome.exit_code.get(), outcome.stderr);
         deliver_stdout(stdout, &outcome.output).await;
         exit
     }
@@ -3280,8 +3275,10 @@ mod tests {
                                 .await
                                 .answer_result(CAPABILITY, json!({}), answer, "")
                                 .await;
-                            let (text, exit) = parent.child_exit(stdout).await;
-                            assert_eq!(exit, status, "{script}: {text}");
+                            let (stdout, exit) = parent.child_result(stdout).await;
+                            assert!(stdout.is_empty(), "{script}: {stdout}");
+                            let text = exit.stderr;
+                            assert_eq!(exit.status, status, "{script}: {text}");
                             assert!(text.contains("first line\n"), "{script}: {text}");
                             assert_eq!(text.matches("…[truncated]").count(), 1);
                             assert!(text.trim_end().ends_with("the reason"), "{script}: {text}");
@@ -3294,20 +3291,22 @@ mod tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
-            async fn child_stdout_keeps_long_lines_and_reports_only_dropped_bytes_on_stderr() {
+            async fn child_stdout_and_stderr_have_independent_limits_and_preserve_the_drop_count() {
                 let directory = private_broker_directory();
                 let (listener, socket) = listen(directory.path());
                 let leg = probe_leg(&socket, None);
                 let broker = async {
                     let mut parent = accept(&listener).await;
-                    let script =
-                        r#"awk 'BEGIN { for(i=0;i<2304;i++) printf "%04096d",i }'; exit 17"#;
+                    let script = r#"awk 'BEGIN { for(i=0;i<25;i++) printf "%04096d",0 }' >&2;
+                           awk 'BEGIN { for(i=0;i<2304;i++) printf "%04096d",i }'; exit 17"#;
                     let stdout = parent.upcall(script, None).await;
                     let (text, exit) = parent.child_result(stdout).await;
                     assert_eq!(exit.status, 17);
+                    let suffix = "…[truncated]\ndekopon-shell: child output truncated, dropped 1048576 bytes";
+                    assert_eq!(exit.stderr.len(), 64 * 1024);
                     assert_eq!(
-                        exit.stderr,
-                        "dekopon-shell: child output truncated, dropped 1048576 bytes"
+                        exit.stderr.strip_suffix(suffix).unwrap(),
+                        "0".repeat(64 * 1024 - suffix.len())
                     );
                     let (chunks, rest) = text.as_bytes().as_chunks::<4096>();
                     assert_eq!(chunks.len(), 2048);
@@ -3316,21 +3315,29 @@ mod tests {
                         assert_eq!(chunk, format!("{i:04096}").as_bytes());
                     }
 
-                    for (script, expected) in [
+                    for (script, expected, stderr) in [
                         (
                             "awk 'BEGIN { for(i=1;i<=5000;i++) print i }'",
                             (1..=5000).map(|i| format!("{i}\n")).collect::<String>(),
+                            "",
                         ),
                         (
                             r#"awk 'BEGIN { for(i=0;i<300;i++) printf "%01000d",0 }'"#,
                             format!("{}\n", "0".repeat(300_000)),
+                            "",
                         ),
-                        ("echo warning >&2; echo done", "warning\ndone\n".into()),
+                        ("echo warning >&2; echo done", "done\n".into(), "warning\n"),
+                        ("echo out; echo err >&2", "out\n".into(), "err\n"),
+                        (
+                            "{ echo out; echo err >&2; echo last; } 2>&1",
+                            "out\nerr\nlast\n".into(),
+                            "",
+                        ),
                     ] {
                         let stdout = parent.upcall(script, None).await;
                         let (text, exit) = parent.child_result(stdout).await;
                         assert_eq!(exit.status, 0);
-                        assert!(exit.stderr.is_empty());
+                        assert_eq!(exit.stderr, stderr, "{script}");
                         assert_eq!(text.len(), expected.len());
                         assert!(text == expected);
                     }
@@ -3338,6 +3345,65 @@ mod tests {
                 };
                 let (result, ()) = tokio::join!(invoke_in(leg), broker);
                 assert_eq!(result, CapabilityCallResult::Succeeded);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn child_failures_return_the_status_and_diagnostic_without_stdout() {
+                let directory = private_broker_directory();
+                let (listener, socket) = listen(directory.path());
+                let leg = probe_leg(&socket, None);
+                let broker = async {
+                    let mut parent = accept(&listener).await;
+                    let stdout = parent.upcall("probe --uri http://child/", None).await;
+                    let failure = InvocationResult {
+                        exit_status: std::num::NonZeroU8::new(7),
+                        detail: Some(dekopon_core::ProviderFailureDetail::new(
+                            "provider-exit",
+                            "guest failed\n",
+                        )),
+                        ..result(InvocationOutcome::Failed, Some("provider-failure"))
+                    };
+                    accept(&listener)
+                        .await
+                        .answer_result(CAPABILITY, json!({"uri": "http://child/"}), failure, "")
+                        .await;
+                    let (text, exit) = parent.child_result(stdout).await;
+                    assert_eq!(exit.status, 7);
+                    assert_eq!(exit.stderr, "guest failed\n");
+                    assert!(text.is_empty());
+
+                    let stdout = parent.upcall("if", None).await;
+                    let (text, exit) = parent.child_result(stdout).await;
+                    assert_eq!(exit.status, ExitCode::SYNTAX.get());
+                    assert!(exit.stderr.starts_with("dekopon-shell: syntax error: "));
+                    assert!(text.is_empty());
+                    parent.answer(InvocationOutcome::Succeeded, "").await;
+                };
+                let (result, ()) = tokio::join!(invoke_in(leg), broker);
+                assert_eq!(result, CapabilityCallResult::Succeeded);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_refused_child_returns_the_shell_refusal_on_stderr() {
+                let directory = private_broker_directory();
+                let (listener, socket) = listen(directory.path());
+                let leg = probe_leg(&socket, None);
+                let threads =
+                    dekopon_process::ShellThreads::new(1, tokio::runtime::Handle::current());
+                let [_held] = threads.reserve().unwrap();
+                let shared = TreeContext::new(Limits::default(), CallBudget::new(1), threads);
+                let root = tokio::task::spawn_blocking(move || call(&leg, &shared));
+                let mut parent = accept(&listener).await;
+                let stdout = parent.upcall("echo unreachable", None).await;
+                let (text, exit) = parent.child_result(stdout).await;
+                let refused = dekopon_shell::ScriptOutcome::refused(
+                    dekopon_process::LimitExceeded::ShellThreads { maximum: 1 },
+                );
+                assert_eq!(exit.status, refused.exit_code.get());
+                assert_eq!(exit.stderr, refused.output);
+                assert!(text.is_empty());
+                parent.answer(InvocationOutcome::Succeeded, "").await;
+                assert_eq!(root.await.unwrap(), CapabilityCallResult::Succeeded);
             }
 
             #[tokio::test(flavor = "multi_thread")]
