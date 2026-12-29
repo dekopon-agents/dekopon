@@ -30,27 +30,15 @@ fn check_provider_set_refuses_an_unusable_registry_ca_bundle() {
 }
 
 #[path = "../../src/test_tls.rs"]
-pub mod test_tls;
+mod test_tls;
 
-#[test]
-fn materialized_relaxed_check_reports_skipped_stages_as_problems() {
-    use std::{fs, os::unix::fs::PermissionsExt as _, process::Command, time::Duration};
-
+fn write_check_config(config: &std::path::Path) {
     use dekopon_brokerd::CONFIG_API_VERSION;
-    use serde_json::{Value, json};
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt as _};
 
-    let tls = test_tls::TestTls::new();
-    let (registry, digest) = registry_for_relaxed_checks(&tls);
-
-    let root = tempfile::tempdir().expect("fixtures");
-    let config = root.path().join("broker.yaml");
-    let provider_set = root.path().join("providers.yaml");
-    let bundle = root.path().join("ca.pem");
-    let store = root.path().join("store");
-    let workflows = root.path().join("absent-workflows");
-    let authority = registry.endpoint.trim_start_matches("https://");
     fs::write(
-        &config,
+        config,
         json!({
             "apiVersion": CONFIG_API_VERSION,
             "socketPath": "broker.sock",
@@ -64,7 +52,105 @@ fn materialized_relaxed_check_reports_skipped_stages_as_problems() {
         .to_string(),
     )
     .expect("broker config");
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).expect("config permissions");
+    fs::set_permissions(config, fs::Permissions::from_mode(0o600)).expect("config permissions");
+}
+
+#[test]
+fn strict_check_resolves_a_moved_tag_equally_in_fresh_and_reused_stores() {
+    use serde_json::{Value, json};
+    use std::{fs, path::Path, process::Command};
+
+    let responses = |name| {
+        let bytes = fs::read(dekopon_test_support::provider_fixture(name)).expect("component");
+        let (manifest, _) = manifest_response(&bytes);
+        let mut blob = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        )
+        .into_bytes();
+        blob.extend_from_slice(&bytes);
+        (manifest, blob)
+    };
+    let (old, clock) = responses("clock-probe-provider.wasm");
+    let (current, cli) = responses("cli-probe-provider.wasm");
+    let tls = test_tls::TestTls::new();
+    let registry = test_tls::TokenApi::serving(
+        &tls,
+        vec![
+            old,
+            clock,
+            current.clone(),
+            cli.clone(),
+            current.clone(),
+            current,
+            cli,
+        ],
+    );
+    let authority = registry.endpoint.trim_start_matches("https://");
+    let root = tempfile::tempdir().expect("fixtures");
+    let config = root.path().join("broker.yaml");
+    write_check_config(&config);
+    let bundle = root.path().join("ca.pem");
+    fs::write(&bundle, tls.ca_pem).expect("CA bundle");
+    let set = root.path().join("providers.yaml");
+    let check = |store: &Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+            .arg("check")
+            .arg(&config)
+            .arg("--provider-set")
+            .arg(&set)
+            .arg("--store")
+            .arg(store)
+            .args(["--output=json", "--download-concurrency=1"])
+            .env("DEKOPON_REGISTRY_CA_BUNDLE", &bundle)
+            .output()
+            .expect("run check");
+        let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+        assert!(output.status.success(), "{report}");
+        report
+    };
+    let kept = root.path().join("kept");
+    let fresh = root.path().join("fresh");
+    let desired = format!(
+        "apiVersion: dekopon.dev/provider-set/v1alpha1\nproviders:\n  - source: {authority}/test/provider:1.0.0\n"
+    );
+    fs::write(
+        &set,
+        format!("{desired}  - source: {authority}/test/other:1.0.0\n"),
+    )
+    .expect("old set");
+    check(&kept);
+    fs::write(&set, desired).expect("new set");
+    let warm = check(&kept);
+    let cold = check(&fresh);
+    assert_eq!(cold["ok"], true);
+    assert_eq!(cold["problems"], json!([]));
+    for field in ["ok", "problems", "warnings"] {
+        assert_eq!(warm[field], cold[field], "{field}");
+    }
+    assert!(cold.get("accessChanges").is_none());
+    assert_eq!(warm["timings"]["validateLoad"]["compiledCacheHits"], 1);
+    let lock = |store: &Path| fs::read(store.join("providers.lock.yaml")).expect("lock");
+    assert_eq!(lock(&kept), lock(&fresh));
+}
+
+#[test]
+fn materialized_relaxed_check_reports_skipped_stages_as_problems() {
+    use std::{fs, process::Command, time::Duration};
+
+    use serde_json::{Value, json};
+
+    let tls = test_tls::TestTls::new();
+    let (registry, digest) = registry_for_relaxed_checks(&tls);
+
+    let root = tempfile::tempdir().expect("fixtures");
+    let config = root.path().join("broker.yaml");
+    let provider_set = root.path().join("providers.yaml");
+    let bundle = root.path().join("ca.pem");
+    let store = root.path().join("store");
+    let workflows = root.path().join("absent-workflows");
+    let authority = registry.endpoint.trim_start_matches("https://");
+    write_check_config(&config);
     fs::write(
         &provider_set,
         format!("apiVersion: dekopon.dev/provider-set/v1alpha1\nproviders:\n  - source: {authority}/test/provider:1.0.0\n"),
@@ -132,7 +218,7 @@ fn registry_for_relaxed_checks(tls: &test_tls::TestTls) -> (test_tls::TokenApi, 
     (registry, digest)
 }
 
-pub fn manifest_response(component: &[u8]) -> (Vec<u8>, String) {
+fn manifest_response(component: &[u8]) -> (Vec<u8>, String) {
     use dekopon_brokerd::{PROVIDER_ARTIFACT_TYPE, PROVIDER_LAYER_MEDIA_TYPE};
     use serde_json::json;
     use sha2::{Digest as _, Sha256};

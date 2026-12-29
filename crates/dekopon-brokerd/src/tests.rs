@@ -4273,17 +4273,22 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
             text
         });
     write_owner_only(&blobs.join(format!("{digest}.wasm")), &component);
+    let manifest = format!("sha256:{}", "1".repeat(64));
+    let source = format!("ghcr.io/example/cli-probe@{manifest}");
     write_owner_only(
         &store.join("providers.lock.yaml"),
         format!(
-            "apiVersion: dekopon.dev/provider-lock/v1alpha1\nproviders:\n  - source: ghcr.io/example/cli-probe:1.0.0\n    resolvedVersion: 1.0.0\n    manifestDigest: sha256:{}\n    componentDigest: sha256:{digest}\n    componentBytes: {}\n    providerId: cli-probe\n",
-            "1".repeat(64), component.len()
+            "apiVersion: dekopon.dev/provider-lock/v1alpha1\nproviders:\n  - source: {source}\n    manifestDigest: {manifest}\n    componentDigest: sha256:{digest}\n    componentBytes: {}\n    providerId: cli-probe\n",
+            component.len()
         ).as_bytes(),
     );
     let provider_set = root.path().join("providers.yaml");
     write_owner_only(
         &provider_set,
-        b"apiVersion: dekopon.dev/provider-set/v1alpha1\nproviders:\n  - source: ghcr.io/example/cli-probe:1.0.0\n",
+        format!(
+            "apiVersion: dekopon.dev/provider-set/v1alpha1\nproviders:\n  - source: {source}\n"
+        )
+        .as_bytes(),
     );
     let mut document = attested_document(current_uid());
     document

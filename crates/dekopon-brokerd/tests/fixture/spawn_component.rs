@@ -14,14 +14,6 @@ pub fn component() -> tempfile::NamedTempFile {
 }
 
 pub fn component_for(script: &str) -> tempfile::NamedTempFile {
-    component_with_effects(script, EffectKind::ReadOnly, EffectKind::ExternalWrite)
-}
-
-pub fn component_with_effects(
-    script: &str,
-    upper: EffectKind,
-    write: EffectKind,
-) -> tempfile::NamedTempFile {
     let proposal = json!({
         "outcome": "proposed",
         "capability": "cli-probe.write",
@@ -36,13 +28,13 @@ pub fn component_with_effects(
         "capabilities": [{
             "id": "cli-probe.upper",
             "description": "Runs a child script",
-            "effect": upper,
+            "effect": EffectKind::ReadOnly,
             "risk": "Low",
             "inputSchema": {"type": "object"}
         }, {
             "id": "cli-probe.write",
             "description": "Tests denial of a nested write",
-            "effect": write,
+            "effect": EffectKind::ExternalWrite,
             "risk": "High",
             "inputSchema": {"type": "object"}
         }]

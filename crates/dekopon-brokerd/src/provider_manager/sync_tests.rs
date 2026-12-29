@@ -5,8 +5,39 @@ use super::test_support::{
 };
 use super::*;
 
+#[path = "../../tests/fixture/spawn_component.rs"]
+mod spawn_component;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_accepts_a_new_host_import_over_a_lock_with_access() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, paths) = test_support::local_precompile_fixture(directory.path(), &["cli-probe"]).await;
+    let mut previous: serde_json::Value =
+        serde_yaml::from_slice(&fs::read(&paths.lock_file).unwrap()).unwrap();
+    previous["providers"][0]["access"] = serde_json::json!({
+        "imports": ["dekopon:stdio/streams@0.1.0"],
+        "effects": {"cli-probe.upper": "read-only"}
+    });
+    fs::write(&paths.lock_file, serde_yaml::to_string(&previous).unwrap()).unwrap();
+
+    let registry = TestRegistry::start(fs::read(spawn_component::component()).unwrap()).await;
+    let source = format!("{}/test/provider:2.0.0", registry.authority);
+    let (manager, _) = test_manager(directory.path(), &registry.authority, &[source]).await;
+    assert!(manager.sync().await.unwrap().lock_changed);
+    let updated: serde_json::Value =
+        serde_yaml::from_slice(&fs::read(&paths.lock_file).unwrap()).unwrap();
+    let row = &updated["providers"][0];
+    assert_eq!(
+        row["componentDigest"],
+        prefixed_sha256(&registry.state.component)
+    );
+    assert!(row.get("access").is_none());
+    assert!(!manager.sync_locked().await.unwrap().lock_changed);
+    registry.stop().await;
+}
+
 #[tokio::test]
-async fn sync_names_the_candidate_and_refused_spawn_version_before_activation() {
+async fn sync_and_check_name_the_candidate_and_refused_spawn_version_before_activation() {
     let import = "dekopon:spawn/run@0.1.0";
     let bytes = wat::parse_str(format!(
         r#"(component (import "{import}" (instance (export "status" (type (sub resource))))))"#
@@ -21,10 +52,17 @@ async fn sync_names_the_candidate_and_refused_spawn_version_before_activation() 
         std::slice::from_ref(&source),
     )
     .await;
-    let error = manager.sync().await.unwrap_err();
-    registry.stop().await;
-    test_support::assert_refused_import(&error, &source, import);
+    for error in [
+        manager.sync().await.unwrap_err(),
+        manager
+            .sync_for_check(crate::DEFAULT_DOWNLOAD_CONCURRENCY, None)
+            .await
+            .unwrap_err(),
+    ] {
+        test_support::assert_refused_import(&error, &source, import);
+    }
     assert!(!paths.lock_file.exists());
+    registry.stop().await;
 }
 
 #[tokio::test]

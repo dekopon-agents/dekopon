@@ -424,14 +424,15 @@ pub(super) async fn local_locked_fixture(
             let path = store.blob_path(&digest).expect("blob path");
             fs::write(&path, bytes).expect("install component");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure blob");
+            let manifest_digest = format!("sha256:{}", "a".repeat(64));
             LockedProvider {
-                source: format!("ghcr.io/example/{name}:1.0.0"),
-                resolved_version: Some(Version::new(1, 0, 0)),
-                manifest_digest: format!("sha256:{}", "a".repeat(64)),
+                source: format!("ghcr.io/example/{name}@{manifest_digest}"),
+                resolved_version: None,
+                manifest_digest,
                 component_digest: digest,
                 component_bytes: bytes.len() as u64,
                 provider_id: name.parse().expect("provider id"),
-                access: None,
+                legacy_access: serde::de::IgnoredAny,
             }
         })
         .collect();
