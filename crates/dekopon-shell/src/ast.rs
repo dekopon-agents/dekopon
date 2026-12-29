@@ -48,7 +48,7 @@ pub enum Command {
     Simple(SimpleCommand),
     Compound {
         statement: Box<Statement>,
-        redirects: Vec<Redirect>,
+        redirects: Redirects,
     },
 }
 
@@ -57,8 +57,19 @@ pub struct SimpleCommand {
     pub assignments: Vec<Assignment>,
     pub words: Vec<Word>,
     pub declared: Vec<Assignment>,
-    pub redirects: Vec<Redirect>,
-    pub here_doc: Option<HereDocument>,
+    pub redirects: Redirects,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Redirects {
+    pub input: Option<InputRedirect>,
+    pub output: Vec<Redirect>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InputRedirect {
+    File(Word),
+    HereDoc(HereDocument),
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

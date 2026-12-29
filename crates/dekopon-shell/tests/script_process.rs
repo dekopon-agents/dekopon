@@ -593,10 +593,12 @@ fn a_file_read_cut_off_while_running_is_traced_as_stopped_and_not_as_denied() {
     let whole = Limits::default().timeout;
     let read = |outcome: &str| (outcome.to_owned(), "126".to_owned());
 
-    assert_eq!(
-        traced_read("held.md", Duration::from_millis(700), &Provider::default()),
-        read("timed-out")
-    );
+    for operand in ["held.md", "< held.md"] {
+        assert_eq!(
+            traced_read(operand, Duration::from_millis(700), &Provider::default()),
+            read("timed-out")
+        );
+    }
     assert_eq!(
         traced_read("lost.md", whole, &Provider::default()),
         ("failed".to_owned(), "5".to_owned())
@@ -1490,6 +1492,17 @@ fn a_helpers_eight_entries_count_repeats_across_scripts_and_jobs_before_truncati
             "gh exit 9 ×2, gh exit 1 ×2, gh exit 2, gh exit 3, gh exit 4, gh exit 5, gh exit 6, gh exit 7, and 2 more"
         )
     );
+}
+
+#[test]
+fn a_started_job_reports_its_own_failures_without_importing_foreground_jobs() {
+    let (_, job, tree) = job_of("{ git 4 & wait; gh 3; true; }");
+    let mut outcome = job.run(&Provider::default(), &tree);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(tree.calls().used(), 2);
+    let mut counts = dekopon_shell::CommandCounts::default();
+    counts.collect(&mut outcome.failed_commands);
+    assert_eq!(counts.summary().as_deref(), Some("gh exit 3"));
 }
 
 #[test]

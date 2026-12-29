@@ -149,9 +149,7 @@ impl Launch<'_> {
             .lock()
             .runs
             .record(Arc::clone(&child.note));
-        if parent.origin.parent.is_none()
-            && let Some(job) = &parent.tree.job_artifacts
-        {
+        if let Some(job) = &parent.tree.job_artifacts {
             job.record_subagent(Arc::clone(&child.note));
         }
         answers

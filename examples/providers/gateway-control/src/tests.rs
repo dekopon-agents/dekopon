@@ -507,7 +507,7 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         ),
         (
             &["agent", "spawn", "--help"],
-            "\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Start it first and do your own part while it runs.\n  [if agent.message] Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n",
+            "\n\nTips:\n  A task can take minutes. In chat, use & to reply right away. Its answer starts your next turn.\n  Start it first and do your own part while it runs.\n  As a subagent, use a & b & wait to run independent work together. Use wait before answering. Your answer stops unfinished jobs and they never start a chat turn.\n  [if agent.message] In chat, once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n",
         ),
         (
             &["agent", "message", "--help"],

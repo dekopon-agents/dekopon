@@ -69,7 +69,6 @@ enum Keeper {
 }
 
 impl Keeper {
-    // A watch's check keeps its jobs under a run; the next start checks again, so a stop needn't wait.
     fn holds_a_stop(self) -> bool {
         match self {
             Self::Conversation => true,
@@ -77,10 +76,10 @@ impl Keeper {
         }
     }
 
-    fn has_ended(self, runs: &BTreeSet<RunId>) -> bool {
+    fn has_ended(self, runs: &BTreeMap<RunId, Option<HelperId>>) -> bool {
         match self {
             Self::Conversation => false,
-            Self::Run(run) => !runs.contains(&run),
+            Self::Run(run) => !runs.contains_key(&run),
         }
     }
 }
@@ -384,6 +383,9 @@ impl Row {
     }
 
     fn takes_questions(&self) -> Result<(), MessageRefusal> {
+        if let Keeper::Run(_) = self.owner.keeper {
+            return Err(MessageRefusal::ParentBusy);
+        }
         if self.invitation_ended() {
             return Err(MessageRefusal::InvitationEnded);
         }
@@ -450,7 +452,7 @@ impl Row {
 struct Table {
     rows: VecDeque<Row>,
     next: u64,
-    runs: BTreeSet<RunId>,
+    runs: BTreeMap<RunId, Option<HelperId>>,
     next_run: u64,
     sealed: bool,
     last_ended: Option<tokio::time::Instant>,
@@ -592,7 +594,7 @@ impl Jobs {
             table: parking_lot::Mutex::new(Table {
                 rows: VecDeque::with_capacity(maximum),
                 next: 1,
-                runs: BTreeSet::new(),
+                runs: BTreeMap::new(),
                 next_run: 0,
                 sealed: false,
                 last_ended: None,
@@ -1417,13 +1419,13 @@ impl Jobs {
         row.answers(may_ask)
     }
 
-    pub(crate) fn only_the_parent(&self, id: JobId, calls: &CallBudget) -> MessageRefusal {
-        let table = self.table.lock();
-        let row = table.rows.iter().find(|row| row.id == id);
-        match row.map(Row::takes_questions) {
-            Some(Ok(())) if !calls.is_spent() => MessageRefusal::ParentOnly,
-            Some(Ok(()) | Err(_)) | None => MessageRefusal::NoJobs,
-        }
+    #[cfg(test)]
+    pub(crate) fn waiting_for(&self, id: JobId) -> bool {
+        self.table
+            .lock()
+            .rows
+            .iter()
+            .any(|row| row.id == id && row.waiters > 0)
     }
 
     pub(crate) fn ask(
@@ -1465,14 +1467,27 @@ impl Jobs {
         Ok(answer)
     }
 
-    pub(crate) fn job_hint(&self, owner: &JobOwner, id: JobId) -> String {
-        let children = self
-            .table
-            .lock()
-            .rows
-            .iter()
-            .find(|row| row.id == id && row.owner == *owner)
-            .map(|row| row.subagents(Instant::now(), |entry| entry.id.is_some()));
+    pub(crate) fn job_hint(
+        &self,
+        mut owner: JobOwner,
+        parent: Option<HelperId>,
+        id: JobId,
+    ) -> String {
+        let children = {
+            let table = self.table.lock();
+            table.rows.iter().find(|row| row.id == id).and_then(|row| {
+                let helper = match row.owner.keeper {
+                    Keeper::Conversation => None,
+                    Keeper::Run(run) => Some((*table.runs.get(&run)?)?),
+                };
+                if helper != parent {
+                    return None;
+                }
+                owner.keeper = row.owner.keeper;
+                (row.owner == owner)
+                    .then(|| row.subagents(Instant::now(), |entry| entry.id.is_some()))
+            })
+        };
         let describe = |child: &dekopon_process::SubagentSummary| {
             format!("{} {:?}", child.details.id, child.details.task)
         };
@@ -1565,10 +1580,6 @@ pub(crate) enum MessageRefusal {
     NoParent,
     #[error("--steer reaches only a subagent; send this to parent without it")]
     SteeredParent,
-    #[error("a subagent has no jobs of its own; put this in your final answer")]
-    NoJobs,
-    #[error("a subagent has no jobs of its own; send this to parent, the agent that started you")]
-    ParentOnly,
     #[error(
         "the script that started you is waiting for you to finish; put this in your final answer"
     )]
@@ -1587,8 +1598,6 @@ impl MessageRefusal {
             Self::MissingText => "missing-text",
             Self::NoParent => "no-parent",
             Self::SteeredParent => "steered-parent",
-            Self::NoJobs => "no-jobs",
-            Self::ParentOnly => "parent-only",
             Self::ParentWaiting => "parent-waiting",
             Self::ParentBusy => "parent-busy",
             Self::InvitationEnded => "invitation-ended",
@@ -2010,17 +2019,21 @@ impl Drop for JobRun {
 }
 
 #[must_use = "dropping it stops the jobs its run started"]
-pub(crate) struct ProbeRun {
+pub(crate) struct ScopedRun {
     jobs: Arc<Jobs>,
     id: RunId,
 }
 
-impl ProbeRun {
+impl ScopedRun {
     pub(crate) fn begin(jobs: Arc<Jobs>) -> Self {
+        Self::new(jobs, None)
+    }
+
+    pub(crate) fn new(jobs: Arc<Jobs>, helper: Option<HelperId>) -> Self {
         let mut table = jobs.table.lock();
         let id = RunId(table.next_run);
         table.next_run += 1;
-        table.runs.insert(id);
+        table.runs.insert(id, helper);
         drop(table);
         Self { jobs, id }
     }
@@ -2033,7 +2046,7 @@ impl ProbeRun {
     }
 }
 
-impl Drop for ProbeRun {
+impl Drop for ScopedRun {
     fn drop(&mut self) {
         let mut table = self.jobs.table.lock();
         table.runs.remove(&self.id);
@@ -2059,6 +2072,12 @@ enum Recording {
     Job(Arc<JobFile>),
 }
 
+struct Helper {
+    claim: dekopon_broker_protocol::Attestation,
+    stop: CancelSignal,
+    notes: Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct JobContext {
     turn_received_at: Instant,
@@ -2072,6 +2091,7 @@ pub(crate) struct JobContext {
     runtime: tokio::runtime::Handle,
     limits: ShellLimits,
     origin: Origin,
+    helper: Option<Arc<Helper>>,
     participant: Option<String>,
     participant_delivery: Option<DeliveryIdentity>,
     assets: Option<Arc<SessionAssets>>,
@@ -2102,6 +2122,7 @@ impl JobContext {
             runtime: tokio::runtime::Handle::current(),
             limits,
             origin: Origin::Turn(Trigger::Job),
+            helper: None,
             participant: None,
             participant_delivery,
             assets: None,
@@ -2172,7 +2193,7 @@ impl JobContext {
         self
     }
 
-    pub(crate) fn within(mut self, run: Option<&ProbeRun>) -> Self {
+    pub(crate) fn within(mut self, run: Option<&ScopedRun>) -> Self {
         if let Some(run) = run {
             self.owner.keeper = Keeper::Run(run.id);
             self.anchor = self.anchor.unstored();
@@ -2183,7 +2204,7 @@ impl JobContext {
     }
 
     pub(crate) fn from_probe(
-        run: &ProbeRun,
+        run: &ScopedRun,
         anchor: Anchor,
         broker: ResolvedBroker,
         runtime: tokio::runtime::Handle,
@@ -2208,6 +2229,7 @@ impl JobContext {
             runtime,
             limits,
             origin: Origin::Tree(Trigger::Probe),
+            helper: None,
             participant: None,
             participant_delivery: None,
             assets: None,
@@ -2216,6 +2238,40 @@ impl JobContext {
             calls: None,
             required: None,
         }
+    }
+
+    pub(crate) fn for_helper(
+        run: &ScopedRun,
+        parent: &crate::calls::ParentCall,
+        broker: ResolvedBroker,
+        calls: TurnCalls,
+        stop: CancelSignal,
+    ) -> Option<Self> {
+        let route = &parent.origin.route;
+        let mut claim = parent.claim.clone()?;
+        let anchor = Anchor::for_helper(&claim)?;
+        let scope = claim.scope.as_mut()?;
+        let mut context = Self::from_probe(
+            run,
+            anchor,
+            broker,
+            tokio::runtime::Handle::current(),
+            route.job_limits(),
+            Instant::now(),
+        );
+        scope.trigger = match scope.trigger {
+            Trigger::Probe => Trigger::Probe,
+            Trigger::Message | Trigger::Wake | Trigger::Job => Trigger::Job,
+        };
+        context.origin = Origin::Turn(scope.trigger);
+        context.helper = Some(Arc::new(Helper {
+            claim,
+            stop,
+            notes: Arc::clone(&calls.notes),
+        }));
+        context.job = parent.origin.caller.job();
+        context.assets.clone_from(&calls.assets);
+        Some(context.with_calls(Some((calls, route.clone()))))
     }
 
     const fn trigger(&self) -> Trigger {
@@ -2236,13 +2292,19 @@ impl JobContext {
                 );
             })
             .ok()?;
-        let mut claim = self.anchor.claim(self.trigger());
-        if let Some(scope) = &mut claim.scope {
-            scope.participant = self.participant.clone();
-            if self.participant.is_some() {
-                scope.delivery = self.participant_delivery.clone();
+        let claim = match &self.helper {
+            Some(helper) => helper.claim.clone(),
+            None => {
+                let mut claim = self.anchor.claim(self.trigger());
+                if let Some(scope) = &mut claim.scope {
+                    scope.participant = self.participant.clone();
+                    if self.participant.is_some() {
+                        scope.delivery = self.participant_delivery.clone();
+                    }
+                }
+                claim
             }
-        }
+        };
         let leg = self
             .runtime
             .block_on(BrokerLeg::connect(client, Some(claim)))
@@ -2302,10 +2364,11 @@ impl JobContext {
         signal: CancelSignal,
         identifiers: IdSequence,
     ) -> Ended {
-        let tree = if self.trigger() == Trigger::Probe {
+        let tree = if self.trigger() == Trigger::Probe && self.helper.is_none() {
             tree.clone().with_parent_cancel(signal.clone())
         } else {
             let mut signals = vec![signal.clone()];
+            signals.extend(self.helper.iter().map(|helper| helper.stop.clone()));
             signals.extend(
                 self.invitation
                     .iter()
@@ -2329,10 +2392,17 @@ impl JobContext {
                 .with_provider_attachments(slot)
                 .with_chat_asset_inputs(ChatAssetInputs::new(Arc::<SessionAssets>::clone(assets)));
         }
-        let outcome = seed.run(&leg, &tree);
+        let mut outcome = seed.run(&leg, &tree);
+        if let Some(helper) = &self.helper {
+            helper
+                .notes
+                .lock()
+                .failures
+                .collect(&mut outcome.failed_commands);
+        }
         let expired = tree.expired();
         Ended {
-            failed_commands: outcome.failed_commands,
+            failed_commands: outcome.failed_commands.continued,
             subagents: self
                 .calls
                 .as_ref()
@@ -2509,6 +2579,7 @@ impl JobControl for JobContext {
             },
         );
         row.history.clone_from(&self.history);
+        row.starter = self.job;
         row.report = Report::Foreground;
         table.trim_results();
         drop(table);
@@ -2536,11 +2607,35 @@ impl JobControl for JobContext {
             }
             Origin::Turn(_) | Origin::Tree(_) => tree.remaining(),
         };
-        let helpers = self
+        let mut helpers = self
             .viewer()
             .filter(|(_, viewer)| viewer.turn.shared)
             .map(|(histories, viewer)| histories.summaries(&viewer, self.required.as_ref()))
             .unwrap_or_default();
+        let table = self.jobs.table.lock();
+        let mut visible = BTreeSet::new();
+        for row in &table.rows {
+            if row.owner == self.owner {
+                visible.insert(row.id);
+            } else if let Keeper::Run(run) = row.owner.keeper
+                && row.starter.is_some_and(|id| visible.contains(&id))
+                && let Some(Some(helper)) = table.runs.get(&run)
+            {
+                visible.insert(row.id);
+                if !helpers.is_empty() {
+                    helpers.push('\n');
+                }
+                helpers.push_str(&format!(
+                    "  {helper} · job {} · {} · {}",
+                    row.id,
+                    match &row.state {
+                        RowState::Running { .. } => "running",
+                        RowState::Finished { result, .. } => result.outcome.as_str(),
+                    },
+                    prefix(&row.text)
+                ));
+            }
+        }
         JobRoom {
             helpers,
             free,
@@ -2832,7 +2927,20 @@ pub(crate) mod tests {
 
     impl Job {
         pub(crate) async fn with_call() -> (Self, dekopon_broker_protocol::gateway_control::Scope) {
-            let job = Self::start(quiet(), |context| context).await;
+            Self::with_slots(8).await
+        }
+
+        pub(crate) async fn with_slots(
+            maximum: usize,
+        ) -> (Self, dekopon_broker_protocol::gateway_control::Scope) {
+            let job = Self::with_budget(
+                quiet(),
+                |context| context,
+                crate::session::Folder::new(None),
+                Vec::new(),
+                maximum,
+            )
+            .await;
             let (claim, invocation) = job.run();
             (job, scope_of(&claim, "alice", &invocation))
         }
@@ -2891,7 +2999,7 @@ pub(crate) mod tests {
             context: impl FnOnce(JobContext) -> JobContext,
             folder: Arc<crate::session::Folder>,
         ) -> Self {
-            Self::with_budget(dispatch, context, folder, Vec::new()).await
+            Self::with_budget(dispatch, context, folder, Vec::new(), 8).await
         }
 
         pub(crate) async fn budgeted(
@@ -2902,6 +3010,7 @@ pub(crate) mod tests {
                 |context| context,
                 crate::session::Folder::new(None),
                 vec![budget],
+                8,
             )
             .await;
             let (claim, invocation) = job.run();
@@ -2913,10 +3022,13 @@ pub(crate) mod tests {
             context: impl FnOnce(JobContext) -> JobContext,
             folder: Arc<crate::session::Folder>,
             budgets: Vec<dekopon_model_token_governor::Budget>,
+            maximum: usize,
         ) -> Self {
             let mut fixture = Fixture::new(false, budgets, 2).await;
             let children = Arc::get_mut(&mut fixture.children).unwrap();
-            Arc::get_mut(&mut children.jobs).unwrap().folder = folder;
+            children.jobs = Arc::new(
+                Jobs::new(maximum, crate::threads::Owner::new(8)).with_folder(folder, None),
+            );
             let directory = crate::tests::temporary();
             let broker = Broker::serve(directory.path(), true);
             let jobs = Arc::clone(&fixture.children.jobs);

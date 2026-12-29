@@ -157,6 +157,7 @@ fn cat(input: &Value, stdout: UnixStream) -> Result<(), CapabilityCallResult> {
     let path = input["path"].as_str().unwrap();
     let text = match path {
         "big.txt" => big_text(),
+        "notes" => "b\na\n".to_owned(),
         "unended.txt" => "a\nb".to_owned(),
         "empty.txt" => String::new(),
         "gaps.txt" => "a\n\n\nb\n\n".to_owned(),
@@ -321,6 +322,84 @@ fn run(script: &str) -> (ScriptOutcome, Vec<Value>) {
     let workspace = Workspace::default();
     let outcome = run_in(&workspace, script);
     (outcome, workspace.proposals.into_inner())
+}
+
+#[test]
+fn file_input_reads_the_workspace_once_unless_a_buffer_supplies_it() {
+    for (script, expected, path) in [
+        ("sort < notes", "a\nb", Some("notes")),
+        ("x=$(< notes); echo \"$x\"", "b\na", Some("notes")),
+        ("wc -l < notes", "2", Some("notes")),
+        ("cat < -n", "dashed", Some("./-n")),
+        (
+            "while read -r line; do echo \"[$line]\"; done < notes",
+            "[b]\n[a]",
+            Some("notes"),
+        ),
+        ("echo local > notes; cat < notes", "local", None),
+        ("cat < /dev/null", "", None),
+    ] {
+        let (outcome, calls) = run(script);
+        assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, expected, "{script}");
+        assert_eq!(
+            calls,
+            path.into_iter()
+                .map(|path| json!({"path": path}))
+                .collect::<Vec<_>>(),
+            "{script}"
+        );
+    }
+    let workspace = Workspace {
+        grants: &[],
+        ..Workspace::default()
+    };
+    let outcome = run_in(&workspace, "sort < notes");
+    assert_eq!(outcome.exit_code.get(), 1);
+    assert!(
+        outcome.output.contains("this agent has no `fs.read`"),
+        "{outcome:?}"
+    );
+    assert!(workspace.proposals.lock().is_empty());
+}
+
+#[test]
+fn failed_file_input_preserves_the_cause_and_skips_the_command_and_its_outputs() {
+    for (path, reason) in [
+        ("nope", "not-found: no such file or directory"),
+        ("denied.txt", "policy refused this path"),
+        ("cut-off.txt", "read failed at byte 8"),
+        ("src", "is a directory"),
+        ("lost.txt", "the broker went away"),
+    ] {
+        for command in ["fs cat notes", "{ echo ran; }", "[[ a < b ]]"] {
+            let (outcome, calls) = run(&format!(
+                "echo kept > out; {command} > out < {path}; echo $?; cat out"
+            ));
+            assert!(
+                outcome
+                    .output
+                    .starts_with(&format!("`< {path}` did not run")),
+                "{outcome:?}"
+            );
+            assert!(outcome.output.contains(reason), "{outcome:?}");
+            assert!(outcome.output.ends_with("\n1\nkept"), "{outcome:?}");
+            assert!(calls.iter().all(|call| call["path"] == path), "{calls:?}");
+            assert_eq!(outcome.capability_calls, 1, "{outcome:?}");
+        }
+    }
+}
+
+#[test]
+fn only_an_explicit_retry_reads_again_after_a_failed_input_redirect() {
+    let workspace = Workspace {
+        first_run: Mutex::new(Some(RunResult::NotRun(failed("busy")))),
+        ..Workspace::default()
+    };
+    let outcome = run_in(&workspace, "sort < notes; echo $?; sort < notes");
+    assert_eq!(outcome.output, "`< notes` did not run: cat: busy\n1\na\nb");
+    assert_eq!(outcome.capability_calls, 1);
+    assert_eq!(workspace.proposals.into_inner(), [json!({"path": "notes"})]);
 }
 
 #[test]

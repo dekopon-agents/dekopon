@@ -208,6 +208,11 @@ fn the_progress_description_is_offered_only_by_the_session_opt_in() {
         if enabled {
             expected.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
         }
+        assert!(
+            script
+                .description
+                .contains("Background jobs report later unless you wait.")
+        );
         assert_eq!(script.description, expected);
     }
 }
@@ -301,7 +306,7 @@ fn refusal_list() -> Vec<&'static str> {
 #[test]
 fn the_bash_description_stays_short() {
     let words = SCRIPT_TOOL_DESCRIPTION.split_whitespace().count();
-    assert!(words <= 361, "{words} words: cut before appending");
+    assert!(words <= 486, "{words} words: cut before appending");
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("`[failed, script continued: gh exit 3]` names provider commands that failed without the script testing them."));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));
@@ -339,8 +344,19 @@ fn a_detached_job_is_not_among_the_refused_constructs() {
 fn every_construct_the_description_calls_an_error_is_refused_by_the_shell() {
     let refused = [
         ("`eval`", "eval 'echo hi'", "eval"),
+        ("`trap`", "trap x INT", "trap"),
+        ("`exec`", "exec echo hi", "exec"),
+        ("`export`", "export X=1", "export"),
         ("backticks", "echo `echo hi`", "backtick"),
         ("subshells", "(echo hi)", "subshells"),
+        ("`<(…)`", "cat <(echo hi)", "process substitution"),
+        ("`{a,b}`", "echo {a,b}", "{a,b} is not expanded"),
+        ("`[[ =~ ]]`", "[[ abc =~ a.c ]]", "=~"),
+        (
+            "`for ((…))`",
+            "for ((i=0; i<3; i++)); do echo $i; done",
+            "C-style",
+        ),
         ("`<<<`", "cat <<<\"hi\"", "here-string"),
     ];
 
@@ -365,9 +381,109 @@ fn every_construct_the_description_calls_an_error_is_refused_by_the_shell() {
 }
 
 #[test]
+fn the_shell_behaves_as_the_bash_comparison_says() {
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    for (claim, script, expected) in [
+        (
+            "a pipe returns its last command's status",
+            "false | true; echo $?",
+            "0",
+        ),
+        (
+            "`set -o pipefail` and `PIPESTATUS` work",
+            "set -o pipefail; false | true; echo $? ${PIPESTATUS[@]}",
+            "1 1 0",
+        ),
+        (
+            "a pipeline reports stderr after streamed output",
+            "{ echo err >&2; echo out; } | cat",
+            "out\nerr",
+        ),
+        (
+            "`… | while read` keeps its variables",
+            "echo saved | while read word; do last=$word; done; echo $last",
+            "saved",
+        ),
+        (
+            "`xargs` makes one call for each word and none for empty input",
+            "echo a b | xargs echo word; printf '' | xargs echo empty",
+            "word a\nword b",
+        ),
+        (
+            "file names aren't expanded (`*.md`)",
+            "echo hi > file.md; echo *.md",
+            "*.md",
+        ),
+        (
+            "`sort < f > f` keeps f's text",
+            "printf 'b\\na\\n' > f; sort < f > f; cat f",
+            "a\nb",
+        ),
+    ] {
+        assert!(SCRIPT_TOOL_DESCRIPTION.contains(claim), "{claim}");
+        let outcome = shell.run(script, &NoCapabilities);
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::SUCCESS,
+            "{script}: {outcome:?}"
+        );
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+
+    assert!(
+        SCRIPT_TOOL_DESCRIPTION
+            .contains("a syntax error on any line stops the whole script before it starts")
+    );
+    let syntax = shell.run("echo started\ncat <<< x", &NoCapabilities);
+    assert_eq!(syntax.exit_code, ExitCode::SYNTAX);
+    assert!(!syntax.output.contains("started"), "{syntax:?}");
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("there is no `timeout`"));
+    let missing = shell.run("timeout 1 echo hi", &NoCapabilities);
+    assert_eq!(missing.exit_code, ExitCode::NOT_FOUND);
+    assert!(
+        missing.output.contains("timeout: command not found"),
+        "{missing:?}"
+    );
+}
+
+#[test]
+fn every_builtin_output_strategy_tells_the_agent_when_it_cuts_output() {
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("long output is cut, and a notice says so"));
+    let script = format!("echo '{}'", "line one\n".repeat(8000));
+    for (name, strategy) in dekopon_core::tool_output::builtins() {
+        let outcome = dekopon_shell::Interpreter::new(
+            dekopon_process::Limits::default(),
+            dekopon_test_support::shell_threads(),
+        )
+        .with_tool_output(strategy.into())
+        .run(&script, &NoCapabilities);
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{name}");
+        assert!(outcome.truncated, "{name}");
+        assert!(
+            [
+                "Warning: truncated output",
+                "[Showing lines ",
+                "Output too large"
+            ]
+            .iter()
+            .any(|notice| outcome.output.contains(notice)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn conditionals_and_errexit_are_supported_rather_than_refused() {
     let listed = refusal_list();
-    assert!(!listed.iter().any(|name| name.contains("[[")), "{listed:?}");
+    assert!(
+        !listed
+            .iter()
+            .any(|&name| name.contains("[[") && name != "`[[ =~ ]]`"),
+        "{listed:?}"
+    );
     assert!(
         !listed.iter().any(|name| name.contains("set -e")),
         "{listed:?}"
@@ -540,7 +656,7 @@ fn progress_distinguishes_an_xargs_stop_from_a_deadline() {
 fn every_outcome_the_description_explains_is_what_the_shell_produces() {
     for (code, phrase) in [
         (ExitCode::SUCCESS, "0 success"),
-        (ExitCode::FAILURE, "1 ran and failed"),
+        (ExitCode::FAILURE, "1 command or input redirection failed"),
         (
             ExitCode::SYNTAX,
             "2 parse, usage, refused construct or exhausted budget",

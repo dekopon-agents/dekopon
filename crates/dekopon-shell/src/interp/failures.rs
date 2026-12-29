@@ -120,7 +120,7 @@ impl Failures {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct ScriptFailures {
-    pub(crate) continued: FailedCommands,
+    pub continued: FailedCommands,
     pub(super) own: Vec<Entry>,
 }
 
