@@ -864,7 +864,9 @@ fn commands_and_scripts_report_their_own_exit_and_only_faults_turn_red() {
 fn a_dead_worker_closes_the_replayed_script_and_command_as_faults() {
     use super::relay::{Fields, Kind, Replay, TraceEvent};
     let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
-    let mut replay = Replay::default();
+    let commands =
+        dekopon_concurrency::Mutex::new("shell.commands", crate::CommandSummary::default());
+    let mut replay = Replay::new(&commands);
     for (id, parent, kind) in [(1, None, Kind::Script), (2, Some(1), Kind::Command)] {
         replay.apply(TraceEvent::Open {
             id,

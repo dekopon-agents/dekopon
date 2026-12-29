@@ -19,18 +19,7 @@ use dekopon_broker_protocol::Trigger;
 use dekopon_process::{ExitCode, JobId, JobOutcome, JobState, JobSummary};
 use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, JobRead, JobWait};
 
-// One fake broker conversation for a job or watch tick. The child Invoke is kept
-// unanswered so only the shared tree deadline can end it.
-async fn parked_nested_broker(
-    directory: &std::path::Path,
-) -> (
-    ResolvedBroker,
-    tokio::sync::oneshot::Receiver<()>,
-    tokio::task::JoinHandle<()>,
-) {
-    use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion, UpcallStdin};
-    use std::os::fd::{AsFd as _, OwnedFd};
-
+fn nested_broker(directory: &Path) -> (ResolvedBroker, UnixListener) {
     let socket = directory.join("broker.sock");
     let listener = UnixListener::bind(&socket).expect("bind fake broker");
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("secure socket");
@@ -38,32 +27,50 @@ async fn parked_nested_broker(
         io_timeout: Duration::from_secs(300),
         ..FrameLimits::default()
     };
-    let (parked, observed) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(async move {
+    (
+        ResolvedBroker {
+            socket_path: socket,
+            server_uid: crate::current_uid(),
+            frame,
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
+        },
+        listener,
+    )
+}
+
+struct NestedRun {
+    parent: DescriptorStream,
+    child: DescriptorStream,
+    stdout: std::os::unix::net::UnixStream,
+}
+
+impl NestedRun {
+    async fn start(listener: &UnixListener, frame: FrameLimits, script: &str) -> Self {
+        use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion, UpcallStdin};
+        use std::os::fd::AsFd as _;
+
         async fn next(
             listener: &UnixListener,
             frame: FrameLimits,
-        ) -> (DescriptorStream, RequestEnvelope, Vec<OwnedFd>) {
+        ) -> (DescriptorStream, BrokerRequest) {
             let (stream, _) = listener.accept().await.expect("broker accepts connection");
             let mut stream = DescriptorStream::new(stream);
             let (request, descriptors) = stream
                 .read_frame::<RequestEnvelope>(frame)
                 .await
                 .expect("request");
-            (stream, request, descriptors)
+            // Holding the passed descriptors open would keep stdout alive after cancellation.
+            drop(descriptors);
+            (stream, request.request)
         }
-        let (mut surface, request, _) = next(&listener, frame).await;
-        assert!(matches!(
-            request.request,
-            BrokerRequest::Capabilities { .. }
-        ));
+        let (mut surface, request) = next(listener, frame).await;
+        assert!(matches!(request, BrokerRequest::Capabilities { .. }));
         surface
             .write_frame(&probe_listing(), &[], frame)
             .await
             .expect("surface");
-        let (mut parent, request, descriptors) = next(&listener, frame).await;
-        assert!(matches!(request.request, BrokerRequest::Run { .. }));
-        drop(descriptors);
+        let (mut parent, request) = next(listener, frame).await;
+        assert!(matches!(request, BrokerRequest::Run { .. }));
         let (stdout, write) = std::os::unix::net::UnixStream::pair().expect("child stdout");
         parent
             .write_frame(
@@ -71,7 +78,7 @@ async fn parked_nested_broker(
                     api_version: ProtocolVersion::V1Alpha2,
                     response: BrokerResponse::Upcall {
                         parent: "invoke-parent".parse().expect("invocation id"),
-                        script: "probe upper".to_owned(),
+                        script: script.to_owned(),
                         trace_parent: None,
                         stdin: UpcallStdin::None,
                     },
@@ -82,9 +89,32 @@ async fn parked_nested_broker(
             .await
             .expect("upcall");
         drop(write);
-        let (mut child, request, mut descriptors) = next(&listener, frame).await;
-        assert!(matches!(request.request, BrokerRequest::Run { .. }));
-        descriptors.clear(); // Otherwise the fake broker holds stdout open after cancellation.
+        let (child, request) = next(listener, frame).await;
+        assert!(matches!(request, BrokerRequest::Run { .. }));
+        Self {
+            parent,
+            child,
+            stdout,
+        }
+    }
+}
+
+async fn parked_nested_broker(
+    directory: &Path,
+) -> (
+    ResolvedBroker,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (broker, listener) = nested_broker(directory);
+    let frame = broker.frame;
+    let (parked, observed) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let NestedRun {
+            mut parent,
+            mut child,
+            stdout,
+        } = NestedRun::start(&listener, frame, "probe upper").await;
         parked.send(()).expect("test awaits parked child");
         assert!(
             child.read_frame::<RequestEnvelope>(frame).await.is_err(),
@@ -94,16 +124,85 @@ async fn parked_nested_broker(
         // The upcall owner may answer after child cancellation, or close at the same deadline.
         drop(parent.read_frame::<RequestEnvelope>(frame).await);
     });
-    (
-        ResolvedBroker {
-            socket_path: socket,
-            server_uid: crate::current_uid(),
-            frame,
-            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
-        },
-        observed,
-        server,
-    )
+    (broker, observed, server)
+}
+
+#[test]
+fn provider_failures_belong_to_the_message_or_job_that_ran_the_script() {
+    use super::message_traces::{field, strings, summary};
+    let spans = traced(async {
+        let directory = temporary();
+        let (broker, listener) = nested_broker(directory.path());
+        let frame = broker.frame;
+        let server = async {
+            for arg in ["message", "job"] {
+                let script = format!("probe {arg} || true");
+                let mut run = NestedRun::start(&listener, frame, &script).await;
+                run.child
+                    .write_frame(&rendered("", arg, 3), &[], frame)
+                    .await
+                    .unwrap();
+                let (reply, _) = run
+                    .parent
+                    .read_frame::<RequestEnvelope>(frame)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    reply.request,
+                    BrokerRequest::UpcallResult { status: 0, .. }
+                ));
+                run.parent
+                    .write_frame(&rendered("", "", 0), &[], frame)
+                    .await
+                    .unwrap();
+            }
+        };
+        let models = ModelScript::new([
+            script_call("probe first; probe second & wait 1"),
+            answer("done"),
+        ]);
+        let turn = run_settled(
+            runner_with_jobs(broker, models, 1, 1),
+            job_route(Duration::from_secs(5), Duration::from_secs(10)),
+            message("run both"),
+            Arc::new(RecordingDriver::default()),
+        );
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(server, turn)
+        })
+        .await
+        .unwrap();
+    });
+    for (name, arg, outcome) in [
+        ("gateway.message", "message", "answered"),
+        ("gateway.job", "job", "succeeded"),
+    ] {
+        let root = spans.iter().find(|s| s.name == name).unwrap();
+        let row = summary(root);
+        assert_eq!(field(row, "summary.outcome"), Some(&outcome.into()));
+        assert_eq!(field(row, "summary.failed_tool_calls"), Some(&0_i64.into()));
+        assert_eq!(field(row, "summary.failed_commands"), Some(&1_i64.into()));
+        assert_eq!(
+            strings(row, "summary.failure.commands"),
+            [format!("probe {arg}")]
+        );
+        assert_eq!(
+            strings(row, "summary.failure.reasons"),
+            [format!("exit 3: {arg}")]
+        );
+        let command = spans
+            .iter()
+            .find(|s| {
+                s.name == "shell.command"
+                    && s.span_context.trace_id() == root.span_context.trace_id()
+                    && attribute(s, "shell.command.arguments") == Some(json!([arg]).to_string())
+            })
+            .unwrap();
+        assert_eq!(
+            strings(row, "summary.failure.spans"),
+            [command.span_context.span_id().to_string()]
+        );
+    }
 }
 
 pub(super) fn job_route(

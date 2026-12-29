@@ -1764,15 +1764,14 @@ impl BrokerLeg {
             }
         };
         let spawned = permit.spawn(scope, UPCALL_THREAD, move || {
-            let outcome =
-                tracing::dispatcher::with_default(&dispatcher, || {
-                    span.in_scope(|| {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            Interpreter::new(*tree.limits(), tree.shell_threads().clone())
-                                .run_child(&script, script_stdin, self, &tree)
-                        }))
-                    })
-                });
+            let outcome = tracing::dispatcher::with_default(&dispatcher, || {
+                // Close the upcall under its dispatcher so the parent command can close too.
+                let _upcall = span.entered();
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let shell = Interpreter::new(*tree.limits(), tree.shell_threads().clone());
+                    shell.run_child(&script, script_stdin, self, &tree)
+                }))
+            });
             #[allow(
                 clippy::let_underscore_must_use,
                 reason = "a closed receiver means the invocation was cancelled and nobody waits"
