@@ -296,11 +296,12 @@ async fn fake_http(State(slack): State<Arc<FakeSlack>>, request: Request) -> Res
     }
     let method = url.path().trim_start_matches("/api/").to_owned();
     let channel = query.get("channel").cloned().unwrap_or_default();
-    slack
-        .chats
-        .lock()
-        .calls
-        .push((method.clone(), query.clone()));
+    let args = if method == "reactions.remove" {
+        serde_json::from_str(&body).unwrap()
+    } else {
+        query.clone()
+    };
+    slack.chats.lock().calls.push((method.clone(), args));
     slack.unparked(&method, &channel).await;
     let refusal = slack
         .chats
