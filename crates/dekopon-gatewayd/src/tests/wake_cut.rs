@@ -221,59 +221,66 @@ async fn a_cut_watch_turn_stays_only_in_history_and_a_remembered_run_wakes_nobod
     }
 }
 
-#[tokio::test]
-async fn only_the_first_admission_consumes_the_frozen_news_and_only_a_cut_before_it_warns() {
+async fn cut_before_admission(
+    first: crate::pr_subscription::PullRequestReport,
+) -> (tempfile::TempDir, Working) {
     use dekopon_model_token_governor::{
         Budget, Ledger, MeterSpec, Metering, RowId, Tokens, UnixMillis,
     };
+    let before = temporary();
+    let working = Working::on(
+        |room| {
+            let now = SystemTime::now();
+            let mut watch = subscriptions::request(
+                subscriptions::subscription_target("acme/widget", 17),
+                "say how it went".into(),
+            );
+            watch.comments = true;
+            room.store
+                .subscribe(anchor(), watch, now, subscriptions::FOLLOWED)
+                .unwrap();
+            room.store.hear(&first, now).unwrap();
+            let budget = Budget::new(
+                "reviewer".parse().unwrap(),
+                None,
+                &[MeterSpec::Rolling {
+                    limit: Tokens(200_000_000),
+                    period: DAY,
+                }],
+                UnixMillis::now(),
+            );
+            let source = room.directory.path().to_owned();
+            let killed = before.path().to_owned();
+            let store = Arc::clone(&room.store);
+            let calls = AtomicUsize::new(0);
+            let metering =
+                Metering::new(vec![budget], Metering::system_clock()).with_ledger(Ledger {
+                    admitted: Box::new(move |_| {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            copy(&source, &killed);
+                            store
+                                .hear(&subscriptions::finished(2, 1), SystemTime::now())
+                                .unwrap();
+                        }
+                        Ok(RowId(1))
+                    }),
+                    settled: Box::new(|_, _, _| {}),
+                });
+            Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
+        },
+        Vec::new(),
+    )
+    .await;
+    (before, working)
+}
+
+#[tokio::test]
+async fn only_the_first_admission_consumes_the_frozen_news_and_only_a_cut_before_it_warns() {
     for (first, marker) in [
         (subscriptions::finished(1, 1), "#1 finished"),
         (subscriptions::comment(42, "alice"), "question-42"),
     ] {
-        let before = temporary();
-        let working = Working::on(
-            |room| {
-                let now = SystemTime::now();
-                let mut watch = subscriptions::request(
-                    subscriptions::subscription_target("acme/widget", 17),
-                    "say how it went".into(),
-                );
-                watch.comments = true;
-                room.store
-                    .subscribe(anchor(), watch, now, subscriptions::FOLLOWED)
-                    .unwrap();
-                room.store.hear(&first, now).unwrap();
-                let budget = Budget::new(
-                    "reviewer".parse().unwrap(),
-                    None,
-                    &[MeterSpec::Rolling {
-                        limit: Tokens(200_000_000),
-                        period: DAY,
-                    }],
-                    UnixMillis::now(),
-                );
-                let source = room.directory.path().to_owned();
-                let killed = before.path().to_owned();
-                let store = Arc::clone(&room.store);
-                let calls = AtomicUsize::new(0);
-                let metering =
-                    Metering::new(vec![budget], Metering::system_clock()).with_ledger(Ledger {
-                        admitted: Box::new(move |_| {
-                            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                                copy(&source, &killed);
-                                store
-                                    .hear(&subscriptions::finished(2, 1), SystemTime::now())
-                                    .unwrap();
-                            }
-                            Ok(RowId(1))
-                        }),
-                        settled: Box::new(|_, _, _| {}),
-                    });
-                Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
-            },
-            Vec::new(),
-        )
-        .await;
+        let (before, working) = cut_before_admission(first).await;
         let prompt = text(&working.model.prompt(0));
         assert!(prompt.contains(marker) && !prompt.contains("#2 finished"));
         let now = SystemTime::now();
@@ -312,6 +319,52 @@ async fn only_the_first_admission_consumes_the_frozen_news_and_only_a_cut_before
             );
             serving.stop().await;
         }
+    }
+}
+
+#[tokio::test]
+async fn a_cut_comment_leaves_the_subscribers_job_report_for_the_subscriber() {
+    let (before, working) = cut_before_admission(subscriptions::comment(42, "alice")).await;
+    working.end(End::Kill).await;
+    let build = cut_build(ReportIn::Alone, &format!("{BUILD} &")).await;
+    let job = "running/job-1.jsonl";
+    fs::copy(build.path().join(job), before.path().join(job)).unwrap();
+
+    let room = open(before, Arc::new(ModelScript::new([])));
+    let mut row = wakes::stored_wakes(&room.store).remove(0);
+    row["pending"]["cut"] = json!([1]);
+    let paired = open(build, Arc::new(ModelScript::new([])));
+    paired
+        .durable
+        .commit(vec![(
+            anchor().key(),
+            Change::PutWake(serde_json::from_value(row).unwrap()),
+        )])
+        .unwrap();
+
+    for directory in [room.into_directory(), paired.into_directory()] {
+        let models = ModelScript::new([
+            answer("Writer."),
+            script_call("jobs --result 1"),
+            answer("Subscriber."),
+        ]);
+        let mut room = open(directory, Arc::new(Arc::clone(&models)));
+        let serving = room.serve().await;
+        room.until(|| models.requests() > 0).await;
+        let writer = text(&models.prompt(0));
+        assert!(
+            writer.contains("question-42") && writer.contains("A restart cut the run"),
+            "{writer}"
+        );
+        assert!(!writer.contains("job 1, cut after"), "{writer}");
+        room.posted_once_and_settled(&["Writer.", "Subscriber."])
+            .await;
+        let subscriber = text(&models.prompt(1));
+        assert!(subscriber.contains("job 1, cut after"), "{subscriber}");
+        assert!(!subscriber.contains("question-42"), "{subscriber}");
+        assert!(tool_message(&models, 2).contains("built-23"));
+        room.until(|| room.owed_jobs() == 0).await;
+        serving.stop().await;
     }
 }
 
