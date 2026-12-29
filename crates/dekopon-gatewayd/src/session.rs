@@ -4431,6 +4431,16 @@ async fn session_turn(
         None
     };
     let reporting_jobs = job_reports(receipts, cut_wake).next().is_some();
+    let report_to_chat = !is_follow && writer.is_none() && !is_space_wake;
+    let report_failure = async |message: &InboundMessage| {
+        if report_to_chat
+            && message.comment.is_none()
+            && !message.message_id.is_reoffered()
+            && answer(driver, message, FAILURE_REPLY).await
+        {
+            reply_delivered(MessageOutcome::Failed);
+        }
+    };
     let leg = match connect(runner, route, message).await {
         Ok(leg) => leg,
         Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::SessionRefused(
@@ -4578,15 +4588,7 @@ async fn session_turn(
                 class: error.category(),
                 error: &error
             );
-            if !is_follow
-                && writer.is_none()
-                && message.comment.is_none()
-                && !is_space_wake
-                && !message.message_id.is_reoffered()
-                && answer(driver, message, FAILURE_REPLY).await
-            {
-                reply_delivered(MessageOutcome::Failed);
-            }
+            report_failure(message).await;
             return Ended::failed(error.category());
         }
     };
@@ -4923,10 +4925,14 @@ async fn session_turn(
     } else {
         quotes::Scope::Personal
     };
-    let mut offer = match quotes::prepare(runner, message, route, scope, &cancellation).await {
-        Ok(offer) => offer,
-        Err(ended) => return *ended,
-    };
+    let mut offer =
+        match quotes::prepare(runner, message, route, scope, &identifiers, &cancellation).await {
+            Ok(offer) => offer,
+            Err(ended) => {
+                report_failure(message).await;
+                return *ended;
+            }
+        };
     let recall = Recall {
         runner,
         route,
@@ -6052,19 +6058,11 @@ async fn session_turn(
         .resumed()
         .map(running::Resumed::carried)
         .unwrap_or_default();
-    let has_quotes = !offer.keys.is_empty()
-        || message
-            .message_id
-            .resumed()
-            .is_some_and(running::Resumed::has_quotes)
-        || recalled_journal.as_ref().is_some_and(|snapshot| {
-            snapshot.records.iter().any(|head| {
-                head.header.spans.iter().any(|span| {
-                    matches!(span.field, crate::memory::journal::records::Field::Quote(_))
-                })
-            })
-        })
-        || matches!(&seeded, Window::Owned(history) if history.turns().iter().any(ConversationTurn::has_quotes));
+    let mut has_quotes = message
+        .message_id
+        .resumed()
+        .is_some_and(running::Resumed::has_quotes);
+    let quote_reminder = Arc::clone(&offer.reminder);
     offer.file = Some(Arc::clone(&turn));
     let admission = runner
         .wakes
@@ -6163,6 +6161,11 @@ async fn session_turn(
                         }
                     }) {
                         Ok(projected) => {
+                            has_quotes |= snapshot.records.iter().zip(&projected.prior).any(
+                                |(head, prior)| {
+                                    prior.rung.is_some() && journal::tools::has_quotes(head)
+                                },
+                            );
                             if let Some(root) = &reply_to {
                                 remembers_root = projected.remembers_root(snapshot, root);
                             }
@@ -6261,6 +6264,7 @@ async fn session_turn(
                         .iter()
                         .any(ConversationTurn::includes_thread_root);
                     let replayed = if carried.is_empty() {
+                        has_quotes |= history.turns().iter().any(ConversationTurn::has_quotes);
                         history.replay()
                     } else {
                         carried
@@ -6342,10 +6346,8 @@ async fn session_turn(
                 text.push_str(&memories);
             }
             if has_quotes {
+                quote_reminder.get_or_init(|| quotes::Reminder::History);
                 prior.push(dekopon_model::model::ModelMessage::user(quotes::REMINDER));
-            }
-            if let Some(admission) = &admission {
-                admission.offer.project(&mut prior);
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_receipt(receipt)
@@ -6384,6 +6386,7 @@ async fn session_turn(
                         })),
                     },
                 )
+                .with_reminder(quote_reminder)
                 .kept_in(&session_steers.turn);
                 let tools = match forgetting {
                     dekopon_agent::memory_tools::Forgetting::Off => tools,
@@ -6480,10 +6483,10 @@ async fn session_turn(
                 .map_or(model.as_ref(), |model| model as &dyn ChatModel);
             let (outcome, mut captured) = run_prompt_session(client, &runtime, inputs, &prior);
             if let Some(admission) = &admission
-                && admission.admitted()
+                && let Some(keys) = admission.consumed()
                 && let Some(turn) = &mut captured
             {
-                admission.offer.capture(&mut turn.original);
+                admission.offer.capture(keys, &mut turn.original);
             }
             let step = failover.map_or(0, |model| model.current.into_inner().step);
             let outcome = outcome.map_err(SessionError::from);

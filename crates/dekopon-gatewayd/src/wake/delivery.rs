@@ -9,6 +9,7 @@ use super::{Anchor, Fired, WakeStore};
 use crate::{
     collection::Dispositions,
     jobs::{FinishedJob, Withdrawal},
+    pr_subscription::CommentKey,
     store::{CameDue, ConversationKey, JobRow, Owed, StoreFailed, WaitLine},
     transport::CancelRequest,
 };
@@ -31,7 +32,7 @@ pub(crate) struct WakeTurn(Arc<Turn>);
 
 struct Turn {
     place: Mutex<TurnState>,
-    admission: std::sync::OnceLock<Result<(), StoreFailed>>,
+    admission: std::sync::OnceLock<Result<Vec<CommentKey>, StoreFailed>>,
 }
 
 impl Default for WakeTurn {
@@ -63,13 +64,25 @@ impl Eq for WakeTurn {}
 impl WakeTurn {
     pub(super) fn admit(
         &self,
-        save: impl FnOnce() -> Result<(), StoreFailed>,
+        save: impl FnOnce() -> Result<Vec<CommentKey>, StoreFailed>,
     ) -> Result<(), StoreFailed> {
-        *self.0.admission.get_or_init(save)
+        self.0
+            .admission
+            .get_or_init(save)
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| *error)
+    }
+
+    pub(super) fn consumed(&self) -> Option<&[CommentKey]> {
+        match self.0.admission.get()? {
+            Ok(keys) => Some(keys),
+            Err(StoreFailed) => None,
+        }
     }
 
     pub(crate) fn admitted(&self) -> bool {
-        self.0.admission.get() == Some(&Ok(()))
+        self.consumed().is_some()
     }
 
     pub(super) fn state(&self) -> TurnState {

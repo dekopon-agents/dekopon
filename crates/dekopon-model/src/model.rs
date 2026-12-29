@@ -879,7 +879,7 @@ pub trait ChatModel: Send + Sync {
         &self,
         request: GenerateRequest<'_>,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
-        budget: CallBudget<'_>,
+        mut budget: CallBudget<'_>,
     ) -> Result<AssistantTurn, InferenceError> {
         let admission = budget.admit(request.options)?;
         let started = tokio::time::Instant::now();
@@ -906,6 +906,16 @@ pub trait ChatModel: Send + Sync {
         };
         settle(&budget, admission, None, timing, &result, None);
         result
+    }
+
+    fn complete_turn(
+        &self,
+        messages: &mut Vec<ModelMessage>,
+        tools: &[ModelTool],
+        options: &CompletionOptions,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> Result<AssistantTurn, InferenceError> {
+        self.complete(messages, tools, options, on_event)
     }
 
     fn complete(

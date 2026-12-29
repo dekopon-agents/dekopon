@@ -24,6 +24,7 @@ pub struct CallBudget<'a> {
     pub metering: &'a Arc<Metering>,
     pub call: &'a Call,
     pub estimate: Estimate,
+    pub first: Option<Admission>,
     pub admitted: &'a (dyn Fn() -> Result<(), InferenceError> + Sync),
     pub report: &'a (dyn Fn(AttemptOutcome, AttemptTiming, Option<Duration>) + Sync),
 }
@@ -43,7 +44,10 @@ pub enum AttemptOutcome {
 }
 
 impl CallBudget<'_> {
-    pub(crate) fn admit(&self, options: &CompletionOptions) -> Result<Admission, InferenceError> {
+    pub fn admit(&mut self, options: &CompletionOptions) -> Result<Admission, InferenceError> {
+        if let Some(admission) = self.first.take() {
+            return Ok(admission);
+        }
         let call = Call {
             effort: options.effort,
             ..self.call.clone()
@@ -316,7 +320,7 @@ impl ModelClient {
         request: GenerateRequest<'_>,
         observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         control: &TurnControl,
-        budget: Option<CallBudget<'_>>,
+        mut budget: Option<CallBudget<'_>>,
     ) -> Result<AssistantTurn, InferenceError> {
         let mut backoffs = [2, 5].into_iter().map(Duration::from_secs);
         let mut retry: Option<Retry> = None;
@@ -324,7 +328,7 @@ impl ModelClient {
         loop {
             let attempt_control = control.for_attempt(retry.as_ref().map(|retry| retry.deadline));
             let admission = budget
-                .as_ref()
+                .as_mut()
                 .map(|budget| budget.admit(options))
                 .transpose()?;
             let mut sent_chars = 0;

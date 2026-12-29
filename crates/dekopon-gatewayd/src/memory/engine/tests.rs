@@ -2174,7 +2174,9 @@ async fn passive_quotes_stay_out_of_generated_accounts_and_keep_their_source_on_
     assert!(
         matches!(read(end - 1), Err(MemoryRefusal::SplitQuote { start: 0, end: n }) if n == end)
     );
-    assert!(matches!(read(end), Ok(MemoryRead::Quoted(full)) if full == quote.render()));
+    assert!(
+        matches!(read(end), Ok(MemoryRead::Quoted(full)) if full == format!("{}\n{}",crate::session::quotes::REMINDER,quote.render()))
+    );
     let Ok(MemoryRead::Quoted(account)) = tools.read(target, "summary-1", Some((0, 3))) else {
         panic!("missing marked summary");
     };

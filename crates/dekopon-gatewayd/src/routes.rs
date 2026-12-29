@@ -59,6 +59,15 @@ pub(crate) struct BoundRoute {
     pub trigger: Option<crate::config::MessageTrigger>,
 }
 
+pub(crate) fn session_thread(
+    conversation: &Conversation,
+    level: Option<dekopon_broker_protocol::ConversationLevel>,
+) -> Option<&str> {
+    let pooled = conversation.kind == ConversationKind::GroupDirectMessage
+        && level == Some(dekopon_broker_protocol::ConversationLevel::Channel);
+    conversation.thread.as_deref().filter(|_| !pooled)
+}
+
 impl BoundRoute {
     pub(crate) fn job_limits(&self) -> dekopon_process::Limits {
         dekopon_process::Limits {
@@ -140,9 +149,7 @@ impl BoundRoute {
     }
 
     pub(crate) fn session_thread<'a>(&self, conversation: &'a Conversation) -> Option<&'a str> {
-        let pooled = conversation.kind == ConversationKind::GroupDirectMessage
-            && self.claim_level() == Some(dekopon_broker_protocol::ConversationLevel::Channel);
-        conversation.thread.as_deref().filter(|_| !pooled)
+        session_thread(conversation, self.claim_level())
     }
 
     pub(crate) fn session_key(&self, conversation: &Conversation) -> String {

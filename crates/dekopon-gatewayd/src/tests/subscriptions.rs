@@ -286,7 +286,7 @@ fn overflow_counts_only_waiting_runs_and_keeps_a_closing() {
         };
         assert!(turn.starts());
         if !close {
-            admission.admit().unwrap();
+            admission.admit(&[]).unwrap();
         }
         for id in 2..=41 {
             store.hear(&finished(id, 1), now).unwrap();
@@ -299,7 +299,7 @@ fn overflow_counts_only_waiting_runs_and_keeps_a_closing() {
                 .hear(&report(News::Closed { merged: true }), now)
                 .unwrap();
         }
-        admission.admit().unwrap();
+        admission.admit(&[]).unwrap();
         delivery.ticket.settle(HANDLED).unwrap();
         let next = only(store.take_due(SystemTime::now()).unwrap());
         assert!(wakes::stored_wakes(&store)[0].get("pending").is_some());
@@ -471,7 +471,7 @@ fn comment_turns_settle_only_the_admitted_prefix_across_kills_and_a_retried_post
     assert!(!store.follows(&comment(45, "carol"), now));
     crate::wake::store::NewsAdmission::for_message(&store, &message, Default::default())
         .unwrap()
-        .admit()
+        .admit(&[])
         .unwrap();
     let killed = temporary();
     copy_wakes(directory.path(), killed.path());
@@ -763,7 +763,7 @@ fn an_expired_watch_with_a_pending_post_can_be_found_and_cancelled_after_restart
         crate::wake::store::NewsAdmission::for_message(&store, &message, Default::default())
             .unwrap();
     assert!(message.message_id.starts_its_turn());
-    admission.admit().unwrap();
+    admission.admit(&[]).unwrap();
     delivery
         .ticket
         .settle(crate::wake::DeliveryDisposition::Unposted(
@@ -813,7 +813,7 @@ fn admit_two_pulls(
     );
     crate::wake::store::NewsAdmission::for_message(store, &message, Default::default())
         .unwrap()
-        .admit()
+        .admit(&[])
         .unwrap();
     delivery.ticket
 }
@@ -2350,13 +2350,14 @@ fn passive_quotes_survive_a_kill_until_one_admission_and_leave_later_arrivals() 
     };
     let (a, b) = (prepare(), prepare());
     store.quote(&visitor(2), now).unwrap();
+    let keys = [offers[0].quotes[0].key];
     std::thread::scope(|scope| {
-        let other = scope.spawn(|| b.admit());
-        let this = a.admit();
-        assert_ne!(this.is_ok(), other.join().unwrap().is_ok());
-        let (winner, stale) = if this.is_ok() { (&a, &b) } else { (&b, &a) };
-        winner.admit().unwrap();
-        assert!(stale.admit().is_err());
+        let other = scope.spawn(|| b.admit(&keys));
+        a.admit(&keys).unwrap();
+        other.join().unwrap().unwrap();
+        a.admit(&keys).unwrap();
+        b.admit(&keys).unwrap();
+        assert_eq!(a.consumed().unwrap().len() + b.consumed().unwrap().len(), 1);
     });
     let after = temporary();
     copy_wakes(before.path(), after.path());

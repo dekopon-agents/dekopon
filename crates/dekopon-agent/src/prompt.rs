@@ -1613,8 +1613,8 @@ where
         }
         let completion = {
             let mut on_event = |event| stream.observe(event);
-            model.complete(
-                &request_messages,
+            model.complete_turn(
+                &mut request_messages,
                 &model_tools,
                 if closing.is_some() {
                     &closing_options
@@ -1638,7 +1638,7 @@ where
         let definitions = (start == 0).then_some(tool_definitions.as_str());
         let transcript = ModelMessage::transcript_segments(&prepared[start..]);
         let segments = transcript.as_ref().map_or(1, TranscriptSegments::count);
-        let messages_len = messages.len();
+        let messages_len = request_messages.len();
         let mut prompt_segment = |segment: u64, text: &str| {
             tracing::info!(
                 target: "dekopon_agent::audit",
