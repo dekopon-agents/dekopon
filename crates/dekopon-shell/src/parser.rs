@@ -1518,7 +1518,7 @@ impl ArithParser<'_> {
             }
             Some(ArithToken::Value(name)) => {
                 self.position += 1;
-                Ok(ArithExpr::variable(name))
+                Ok(ArithExpr::expansion(name))
             }
             Some(ArithToken::Place(place)) => {
                 self.position += 1;

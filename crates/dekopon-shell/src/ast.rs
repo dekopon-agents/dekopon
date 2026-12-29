@@ -298,9 +298,10 @@ pub enum ReplaceMode {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArithExpr {
-    node: ArithNode,
+    pub(crate) node: ArithNode,
     height: Height,
     indexes: bool,
+    pub(crate) expands: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -315,6 +316,7 @@ impl ArithExpr {
             node: ArithNode::Integer(value),
             height: Height(0),
             indexes: false,
+            expands: false,
         }
     }
     pub(crate) fn float(value: f64) -> Self {
@@ -322,18 +324,21 @@ impl ArithExpr {
             node: ArithNode::Float(value),
             height: Height(0),
             indexes: false,
+            expands: false,
         }
     }
-    pub(crate) fn variable(value: String) -> Self {
+    pub(crate) fn expansion(value: String) -> Self {
         Self {
             node: ArithNode::Variable(value),
             height: Height(0),
             indexes: false,
+            expands: true,
         }
     }
     pub(crate) fn place(place: Place) -> Self {
         let indexes = place.subscript.is_some();
         Self {
+            expands: place.expands(),
             node: match place.subscript {
                 Some(subscript) => ArithNode::Item {
                     name: place.name,
@@ -354,6 +359,7 @@ impl ArithExpr {
         let height = value.height.next()?;
         let indexes = place.subscript.is_some() || value.indexes;
         Ok(Self {
+            expands: place.expands() || value.expands,
             node: ArithNode::Assign {
                 place,
                 operator,
@@ -368,6 +374,7 @@ impl ArithExpr {
         let height = operand.height.next()?;
         let indexes = operand.indexes;
         Ok(Self {
+            expands: operand.expands,
             node: ArithNode::Unary(op, Box::new(operand)),
             height,
             indexes,
@@ -377,6 +384,7 @@ impl ArithExpr {
         let height = Height(left.height.0.max(right.height.0)).next()?;
         let indexes = left.indexes || right.indexes;
         Ok(Self {
+            expands: left.expands || right.expands,
             node: ArithNode::Binary(op, Box::new(left), Box::new(right)),
             height,
             indexes,
@@ -424,6 +432,17 @@ impl Eq for ArithExpr {}
 pub(crate) struct Place {
     pub(crate) name: String,
     pub(crate) subscript: Option<Word>,
+}
+
+impl Place {
+    fn expands(&self) -> bool {
+        self.subscript.as_ref().is_some_and(|word| {
+            !matches!(
+                word.parts.as_slice(),
+                [WordPart::Literal(_) | WordPart::SingleQuoted(_)]
+            )
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
