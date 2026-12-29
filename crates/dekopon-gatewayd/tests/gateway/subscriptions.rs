@@ -18,6 +18,7 @@ const MERGED: &str = include_str!(
 
 pub(super) struct Settings {
     address: SocketAddr,
+    reservation: Option<tokio::net::TcpSocket>,
     rows: Option<Vec<Value>>,
     receives: Option<Value>,
     pub(super) route_events: Option<&'static [&'static str]>,
@@ -39,9 +40,13 @@ impl Settings {
     }
 
     fn resumed() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
         Self {
-            address: listener.local_addr().unwrap(),
+            address: socket.local_addr().unwrap(),
+            // Linux skips this bound port for automatic allocation but lets the gateway bind it explicitly.
+            reservation: cfg!(target_os = "linux").then_some(socket),
             rows: None,
             receives: None,
             route_events: None,
@@ -94,11 +99,12 @@ async fn boot_subscriptions(
     chat: &Fauxlack,
     directory: tempfile::TempDir,
     responses: Vec<Value>,
-    settings: Settings,
+    mut settings: Settings,
     timing: Timing,
 ) -> Fixture {
     let address = settings.address;
-    let fixture = boot_with(
+    let reservation = settings.reservation.take();
+    let mut fixture = boot_with(
         directory,
         responses,
         "plain",
@@ -111,6 +117,7 @@ async fn boot_subscriptions(
         },
     )
     .await;
+    fixture._webhook_port = reservation;
     tokio::time::timeout(WAIT, async {
         loop {
             match tokio::net::TcpStream::connect(address).await {
@@ -128,6 +135,36 @@ async fn boot_subscriptions(
     .await
     .expect("subscription webhook listener starts");
     fixture
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_webhook_port_stays_reserved_across_listener_restarts() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let settings = Settings::new(vec![]);
+    let address = settings.address;
+    let assert_reserved = || {
+        let other = tokio::net::TcpSocket::new_v4().unwrap();
+        assert_eq!(
+            other.bind(address).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+    };
+    assert_reserved();
+    for _ in 0..1024 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_ne!(listener.local_addr().unwrap(), address);
+    }
+    let fixture = boot_subscriptions(&chat, temporary(), vec![], settings, Timing::default()).await;
+    deliver(address, "workflow_run", finished(1, 780, "failure"), "run").await;
+    fixture.stop_gateway.send(()).unwrap();
+    fixture.gateway.await.unwrap().unwrap();
+    assert_reserved();
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    assert_eq!(listener.local_addr().unwrap(), address);
+    fixture.stop_broker.send(()).unwrap();
+    fixture.broker.await.unwrap().unwrap();
 }
 
 async fn anchored(chat: &Fauxlack) -> Posted {
