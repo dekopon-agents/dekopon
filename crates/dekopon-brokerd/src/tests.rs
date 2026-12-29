@@ -675,6 +675,59 @@ async fn rejected_ca_paths_are_identified_without_echoing_their_values() {
 }
 
 #[tokio::test]
+async fn ca_file_errors_name_ordinary_files_and_hide_url_like_paths() {
+    use config::LoadMode;
+
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("broker.d");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("broker.yaml");
+    let provider = root.path().join("cli-probe.wasm");
+    write_owner_only(&provider, b"fixture");
+    let mut document = provider_config(current_uid(), json!([provider]));
+    let query = "/ca.pem?signature=MARK";
+    let network = "//files.example/MARK.pem";
+    let missing = root.path().join("missing.pem");
+    document["http"] = json!({
+        "extraCABundles": [query, network, missing],
+        "hostCABundles": {"a.example": query, "b.example": network, "c.example": missing}
+    });
+    write_config(&path, &document);
+    let cause = std::io::Error::from_raw_os_error(libc::ENOENT);
+    let expected = |setting| {
+        format!(
+            "http.{setting} entry #1: {cause}; http.{setting} entry #2: {cause}; http.{setting} file {}: {cause}",
+            missing.display()
+        )
+    };
+    let host = expected("hostCABundles");
+    let both = format!("{}; {host}", expected("extraCABundles"));
+    let reload = LoadMode::Reload {
+        locked_providers: None,
+        provider_lock: None,
+    };
+    for source in [&path, &directory] {
+        for (mode, expected) in [
+            (LoadMode::Boot, &both),
+            (reload, &both),
+            (LoadMode::Check, &host),
+            (LoadMode::Diff, &host),
+        ] {
+            let error = config::load_in(source, current_uid(), mode)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), *expected);
+            assert!(!format!("{error:?}").contains("MARK"));
+            assert_eq!(
+                super::reload_entries(&super::BrokerdError::Config(error)),
+                [format!("broker configuration is invalid: {expected}")]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn host_ca_problems_are_named_together_at_check_and_boot() {
     use config::{CaFileError, CaProblem, ConfigError};
 
@@ -704,7 +757,7 @@ async fn host_ca_problems_are_named_together_at_check_and_boot() {
         assert!(
             matches!(problems.as_slice(), [
             CaProblem::Authority { .. },
-            CaProblem::Relative { setting: "hostCABundles", entry: 1 },
+            CaProblem::Entry { setting: "hostCABundles", entry: 1, source: CaFileError::Relative },
             CaProblem::File { path: first, source: CaFileError::Read(error), .. },
             CaProblem::Duplicate { authority },
             CaProblem::File { path: second, source: CaFileError::Certificate(_), .. },

@@ -1775,8 +1775,12 @@ pub enum CaProblem {
     },
     #[error("http.hostCABundles repeats {authority}")]
     Duplicate { authority: String },
-    #[error("http.{setting} entry #{entry}: use an absolute path")]
-    Relative { setting: &'static str, entry: usize },
+    #[error("http.{setting} entry #{entry}: {source}")]
+    Entry {
+        setting: &'static str,
+        entry: usize,
+        source: CaFileError,
+    },
     #[error("http.{setting} file {path}: {source}")]
     File {
         setting: &'static str,
@@ -1787,6 +1791,8 @@ pub enum CaProblem {
 
 #[derive(Debug, Error)]
 pub enum CaFileError {
+    #[error("use an absolute path")]
+    Relative,
     #[error("use a regular PEM file of 1 to 65536 bytes")]
     InvalidFile,
     #[error("no certificates in PEM file")]
@@ -1804,19 +1810,26 @@ async fn load_ca_bundle(
     index: usize,
     path: &Path,
 ) -> Result<Vec<u8>, CaProblem> {
+    let entry = |source| CaProblem::Entry {
+        setting,
+        entry: index + 1,
+        source,
+    };
     if !path.is_absolute() {
-        return Err(CaProblem::Relative {
-            setting,
-            entry: index + 1,
-        });
+        return Err(entry(CaFileError::Relative));
     }
-    read_ca_bundle(path)
-        .await
-        .map_err(|source| CaProblem::File {
-            setting,
-            path: path.to_owned(),
-            source,
-        })
+    read_ca_bundle(path).await.map_err(|source| {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.contains(&b'?') || bytes.starts_with(b"//") {
+            entry(source)
+        } else {
+            CaProblem::File {
+                setting,
+                path: path.to_owned(),
+                source,
+            }
+        }
+    })
 }
 
 async fn read_ca_bundle(path: &Path) -> Result<Vec<u8>, CaFileError> {
