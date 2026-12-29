@@ -201,7 +201,7 @@ impl HostLogins {
     }
 }
 
-fn refused(refusal: LoginRefusal, asked: AskedScope) -> HttpError {
+pub(super) fn refused(refusal: LoginRefusal, asked: AskedScope) -> HttpError {
     let error = match &refusal {
         LoginRefusal::Unbound { host } => {
             destination_denied(format!("{LOGIN_UNBOUND} for {host}"), LOGIN_UNBOUND)

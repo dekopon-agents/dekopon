@@ -44,6 +44,7 @@ async fn an_attested_body_must_be_a_strict_json_object_before_request_authorizat
                 minted.fetch_add(1, Ordering::Relaxed);
                 None
             }),
+            None,
         );
         for body in [
             br#"{"set":{"progressDetail":"off"},"set":{}}"#.as_slice(),
@@ -97,7 +98,7 @@ fn mixed_client(
         path: "/v1/subagents".to_owned(),
     }];
     let scope = super::AssertionScope::try_from(&secret).unwrap();
-    let credential = BoundCredential::attested_bearer(&secret, scope, issue);
+    let credential = BoundCredential::attested_bearer(&secret, scope, issue, None);
     BufferedHttpClient::authorized_with_secret_credential(
         HttpConstraints {
             allowed_hosts: vec![authority.to_owned(), "other.example.test".to_owned()],
@@ -185,6 +186,7 @@ async fn a_signed_token_a_later_answer_echoes_is_discarded_when_the_host_picks_t
                 let nth = signed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Some(Redacted::new(format!("fixture-signed-token-{nth}")))
             }),
+            None,
         );
         let (logins, mut asked) = crate::HostLogins::queue(vec![secret]);
         let mut client = BufferedHttpClient::authorized(

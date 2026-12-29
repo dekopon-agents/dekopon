@@ -249,6 +249,13 @@ async fn tool_turn(variable: Option<&str>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn bedrock_keeps_room_card_instructions_stable_across_follows_and_reactions() {
+    let server = LoopbackServer::serving(&answer_stream(), 4);
+    let (_, models) = configured(&server, Some("AWS_BEARER_TOKEN_BEDROCK"));
+    super::slack_room_journal::assert_room_card_instructions(server, models).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn bedrock_replays_journaled_tool_input_as_an_object_after_restart() {
     let directory = temporary();
     let journal = temporary();

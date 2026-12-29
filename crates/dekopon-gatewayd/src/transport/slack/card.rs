@@ -129,15 +129,15 @@ impl Steps {
     pub(crate) fn observe(&mut self, event: &ProgressEvent) -> bool {
         match event {
             ProgressEvent::StepStarted { doing, command } => {
-                let written = match self.detail {
-                    ProgressDetail::Detailed => command.clone(),
-                    ProgressDetail::Off | ProgressDetail::Plain => None,
+                let words = match self.detail {
+                    ProgressDetail::Detailed => {
+                        command.clone().map_or(Words::Script, Words::Written)
+                    }
+                    ProgressDetail::Plain => doing.as_ref().map_or(Words::Script, Words::said),
+                    ProgressDetail::Off => Words::Script,
                 };
                 self.taken.push(Step {
-                    words: written.map_or_else(
-                        || doing.as_ref().map_or(Words::Script, Words::said),
-                        Words::Written,
-                    ),
+                    words,
                     started: Instant::now(),
                     took: None,
                     state: State::Running,

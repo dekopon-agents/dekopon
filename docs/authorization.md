@@ -233,6 +233,19 @@ http:
   hostCABundles: {api.example.com: /run/keys/api-ca.pem}
 ```
 
+If the API accepts only its own service's tokens, register a public client for RFC 8693
+exchange. Configure the token service to trust the broker's issuer for audience
+`https://sso.example.com` and map the principal (`sub`), agent (`act.sub`) and `operation`
+to service roles. Add this under `source`. Leave the token endpoint out of the agent's grants.
+
+```yaml
+exchange:
+  tokenEndpoint: https://sso.example.com/token
+  clientId: example-cli
+  scope: openid groups
+  parameters: {connector_id: dekopon}
+```
+
 ## Grant a WebSocket
 
 Use a separate external-write capability for a command that can change remote state, even

@@ -15,6 +15,7 @@ use dekopon_broker_protocol::gateway_control::{
 use dekopon_core::{
     AgentId, FileHygieneError, FileTier, PrincipalId, SecretBytes, SecretDrn, read_trusted_file,
 };
+use dekopon_http_host::TokenExchange;
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use reqwest::Url;
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -53,8 +54,65 @@ pub(crate) struct ControlConfig {
     private_key: PathBuf,
     jwks_uri: String,
     iss: String,
+    #[serde(default, deserialize_with = "present")]
+    exchange: Option<ExchangeConfig>,
     #[serde(skip)]
     pub(crate) operations: BTreeMap<String, Arc<str>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ExchangeConfig {
+    token_endpoint: String,
+    client_id: String,
+    scope: String,
+    #[serde(default)]
+    parameters: BTreeMap<String, String>,
+}
+
+impl ExchangeConfig {
+    fn validate(&self, errors: &mut Vec<SignedJwtConfigError>) -> Option<Url> {
+        for (field, value) in [("clientId", &self.client_id), ("scope", &self.scope)] {
+            if value.trim().is_empty() {
+                errors.push(SignedJwtConfigError::ExchangeField(field));
+            }
+        }
+        for field in TokenExchange::reserved_parameters(&self.parameters) {
+            errors.push(SignedJwtConfigError::ExchangeParameter(field));
+        }
+        match self.endpoint() {
+            Ok(url) => Some(url),
+            Err(error) => {
+                errors.push(error);
+                None
+            }
+        }
+    }
+
+    fn endpoint(&self) -> Result<Url, SignedJwtConfigError> {
+        use SignedJwtConfigError::ExchangeEndpoint;
+        let endpoint = &self.token_endpoint;
+        let url = crate::secrets::validate_endpoint(endpoint, false).map_err(|reason| {
+            trace_source_cause("exchange.tokenEndpoint", &reason);
+            ExchangeEndpoint("expected HTTPS without credentials, query or fragment")
+        })?;
+        if endpoint.contains(['*', '\\'])
+            || endpoint
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(ExchangeEndpoint(
+                "wildcards, backslashes and whitespace are not allowed",
+            ));
+        }
+        let (_, rest) = endpoint
+            .split_once("://")
+            .ok_or(ExchangeEndpoint("expected https://"))?;
+        let authority = rest.split_once('/').map_or(rest, |(host, _)| host);
+        dekopon_http_host::https_authority(authority)
+            .map_err(SignedJwtConfigError::ExchangeAuthority)?;
+        Ok(url)
+    }
 }
 
 impl JwtSource {
@@ -108,6 +166,15 @@ impl HttpIssuer {
         if !valid_issuer(&config.iss) {
             errors.push(SignedJwtConfigError::Issuer);
         }
+        let exchange = config.exchange.and_then(|exchange| {
+            let url = exchange.validate(&mut errors)?;
+            Some(Arc::new(TokenExchange::new(
+                url,
+                exchange.client_id,
+                exchange.scope,
+                exchange.parameters,
+            )))
+        });
         let Signing { key, publication } = Signing::open(
             &config.private_key,
             Location::parse(&config.jwks_uri).ok_or(SignedJwtConfigError::JwksUri),
@@ -118,7 +185,10 @@ impl HttpIssuer {
         Ok(Self {
             key: Arc::new(ControlKey::new(key.into_key_pair(), config.iss)),
             publication: PublishedKeys::new(publication.location, publication.client),
-            login: SignedLogin(Arc::new(config.operations)),
+            login: SignedLogin {
+                operations: Arc::new(config.operations),
+                exchange,
+            },
         })
     }
 
@@ -223,6 +293,14 @@ pub enum SignedJwtConfigError {
         "replace httpAssertion with signedJwt (iss, privateKey, jwksUri) and put operation on each httpBearer binding"
     )]
     AssertionRemoved,
+    #[error("signedJwt exchange.tokenEndpoint must be an exact HTTPS URL: {0}")]
+    ExchangeEndpoint(&'static str),
+    #[error("signedJwt exchange.tokenEndpoint has an invalid authority")]
+    ExchangeAuthority(#[source] dekopon_http_host::ConfigurationError),
+    #[error("signedJwt exchange.{0} must be nonempty")]
+    ExchangeField(&'static str),
+    #[error("remove reserved signedJwt exchange parameter {0}")]
+    ExchangeParameter(&'static str),
     #[error("signedJwt ttl must be in 1..=300 seconds")]
     Ttl,
     #[error("signedJwt iss must be an absolute HTTPS URL")]
@@ -358,12 +436,19 @@ impl Publication {
 }
 
 impl JwtSource {
-    pub(crate) fn audience_problem(&self) -> Option<SignedJwtConfigError> {
+    pub(crate) fn shape_problems(&self) -> Vec<SignedJwtConfigError> {
         match self {
             Self::Persona(config) if !config.aud.contains("{{") => {
-                Audience::parse(&config.aud).err()
+                Audience::parse(&config.aud).err().into_iter().collect()
             }
-            Self::Persona(_) | Self::Control(_) => None,
+            Self::Control(config) => {
+                let mut errors = Vec::new();
+                if let Some(exchange) = &config.exchange {
+                    exchange.validate(&mut errors);
+                }
+                errors
+            }
+            Self::Persona(_) => Vec::new(),
         }
     }
 }

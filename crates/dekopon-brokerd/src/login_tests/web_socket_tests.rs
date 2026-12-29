@@ -153,9 +153,8 @@ impl Site {
         };
         let call = run_with_assets(
             &active,
-            EXCHANGE,
-            self.input(),
-            secret,
+            login_request(EXCHANGE, self.input(), secret),
+            chat_claim(),
             AssetInputs::default(),
             stdin.map(Into::into),
         );
@@ -299,7 +298,13 @@ async fn interrupt(kind: Interrupt) {
         call: allowance.begin(),
         ..Default::default()
     };
-    let call = run_with_assets(&active, EXCHANGE, site.input(), None, assets, None);
+    let call = run_with_assets(
+        &active,
+        login_request(EXCHANGE, site.input(), None),
+        chat_claim(),
+        assets,
+        None,
+    );
     tokio::pin!(call);
     let mut peer = tokio::select! {
         (result, _) = &mut call => panic!("call ended before cancellation: {:?}", result.result.error),

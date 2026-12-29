@@ -319,6 +319,18 @@ fn synthetic_auth(directory: &Path) -> PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn codex_keeps_room_card_instructions_stable_across_follows_and_reactions() {
+    let directory = temporary();
+    let server = LoopbackServer::serving(&Adapter::Chatgpt.response(), 4);
+    let client = Adapter::Chatgpt.client(&server.url(), &synthetic_auth(directory.path()));
+    super::slack_room_journal::assert_room_card_instructions(
+        server,
+        Arc::new(WireModels(Arc::new(client))),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn gateway_task_time_reaches_each_real_adapter_after_the_stable_prefix() {
     for adapter in [
         Adapter::Codex,

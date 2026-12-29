@@ -63,7 +63,10 @@ impl SecretResolver for SettingsSigner {
         };
         Ok(SecretMaterial::signed(
             self.0.clone(),
-            SignedLogin(Arc::new(BTreeMap::from([(id.into(), operation.into())]))),
+            SignedLogin {
+                operations: Arc::new(BTreeMap::from([(id.into(), operation.into())])),
+                exchange: None,
+            },
         ))
     }
 }

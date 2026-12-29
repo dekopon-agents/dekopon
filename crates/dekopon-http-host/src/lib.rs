@@ -10,6 +10,8 @@
 )]
 pub mod asset;
 mod body;
+mod exchange;
+pub use exchange::{ExchangeLogin, TokenExchange};
 mod login;
 mod signed_download;
 mod stream;
@@ -580,6 +582,30 @@ pub struct HttpHostCeilings {
     pub loopback_https_pin: Option<LoopbackHttpsPin>,
 }
 
+impl HttpHostCeilings {
+    fn with_roots(
+        &self,
+        mut builder: reqwest::ClientBuilder,
+        authority: &str,
+        pinned_ca: Option<&[u8]>,
+    ) -> Result<reqwest::ClientBuilder, HttpError> {
+        for pem in self
+            .extra_ca_bundles
+            .iter()
+            .chain(self.host_ca_bundles.get(authority))
+            .map(Vec::as_slice)
+            .chain(pinned_ca)
+        {
+            for cert in reqwest::Certificate::from_pem_bundle(pem)
+                .map_err(|_error| http_error(ErrorCode::Denied, "invalid configured CA bundle"))?
+            {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        Ok(builder)
+    }
+}
+
 impl Default for HttpHostCeilings {
     fn default() -> Self {
         Self {
@@ -682,6 +708,7 @@ pub type AssertionIssuer = Arc<
 struct HttpAssertion {
     scope: AssertionScope,
     issue: AssertionIssuer,
+    exchange: Option<ExchangeLogin>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -794,11 +821,16 @@ impl BoundCredential {
         grant: &SecretUseGrant,
         scope: AssertionScope,
         issue: AssertionIssuer,
+        exchange: Option<ExchangeLogin>,
     ) -> Self {
         Self {
             header_name: AUTHORIZATION,
             header_value: Redacted::new(String::new()),
-            assertion: Some(HttpAssertion { scope, issue }),
+            assertion: Some(HttpAssertion {
+                scope,
+                issue,
+                exchange,
+            }),
             companion_header: None,
             destinations: grant.allowed_hosts.clone(),
             secret_binding: Some(SecretBindingIdentity {
@@ -810,24 +842,33 @@ impl BoundCredential {
         }
     }
 
-    fn sign_assertion(
+    async fn sign_assertion(
         &mut self,
         request: &PreparedRequest,
         remaining: Duration,
+        ceilings: &HttpHostCeilings,
     ) -> Result<(), HttpError> {
-        let Some(assertion) = &self.assertion else {
+        let Some(assertion) = &mut self.assertion else {
             return Ok(());
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
         let body_sha256 = (!request.body.is_empty()).then(|| Sha256::digest(&request.body).into());
+        let audience = assertion.exchange.as_ref().map_or_else(
+            || request.url.origin().ascii_serialization(),
+            ExchangeLogin::audience,
+        );
         let token = (assertion.issue)(
-            &request.url.origin().ascii_serialization(),
+            &audience,
             now.as_secs()..now.saturating_add(remaining).as_secs(),
             body_sha256,
         )
         .ok_or_else(|| http_error(ErrorCode::Denied, "could not issue an attested bearer"))?;
+        let token = match &mut assertion.exchange {
+            Some(exchange) => exchange.token(&token, request, ceilings, remaining).await?,
+            None => token,
+        };
         self.header_value = Redacted::new(format!("Bearer {}", token.expose()));
         self.echo_values
             .push(SecretBytes::new(token.into_inner().into_bytes()));
@@ -1596,10 +1637,13 @@ impl BufferedHttpClient {
             ));
         }
         if let Some(credential) = self.credential.as_mut() {
-            credential.sign_assertion(
-                &prepared,
-                self.deadline.saturating_duration_since(Instant::now()),
-            )?;
+            credential
+                .sign_assertion(
+                    &prepared,
+                    self.deadline.saturating_duration_since(Instant::now()),
+                    &self.ceilings,
+                )
+                .await?;
         }
 
         let credential_header = self.credential.as_ref().map(|credential| {
@@ -2039,20 +2083,7 @@ impl BufferedHttpClient {
             .as_ref()
             .filter(|pin| pin.authority == *authority && addresses == [pin.address])
             .map(|pin| pin.ca_pem.as_slice());
-        for pem in self
-            .ceilings
-            .extra_ca_bundles
-            .iter()
-            .chain(self.ceilings.host_ca_bundles.get(authority))
-            .map(Vec::as_slice)
-            .chain(pinned_ca)
-        {
-            for cert in reqwest::Certificate::from_pem_bundle(pem)
-                .map_err(|_error| http_error(ErrorCode::Denied, "invalid configured CA bundle"))?
-            {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
+        let builder = self.ceilings.with_roots(builder, authority, pinned_ca)?;
         let client = builder.build().map_err(map_reqwest_error)?;
         self.pinned_client = Some(PinnedClient {
             authority: authority.clone(),
