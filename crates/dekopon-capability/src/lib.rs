@@ -42,7 +42,11 @@
 )]
 mod template;
 
-use std::{collections::BTreeSet, fmt, num::NonZeroU8};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    num::{NonZeroU8, NonZeroU64},
+};
 
 use dekopon_core::{
     Actor, CallUsage, CapabilityId, InvocationId, ProviderFailureDetail, ProviderId, SecretDrn,
@@ -130,6 +134,34 @@ pub struct HttpConstraints {
     pub request_templates: Vec<RequestTemplate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_download: Option<SignedDownload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_socket: Option<WebSocketLimits>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct WebSocketLimits {
+    pub max_open_ms: NonZeroU64,
+    pub max_silent_ms: NonZeroU64,
+    pub max_sent_bytes: NonZeroU64,
+    pub max_received_bytes: NonZeroU64,
+    pub max_message_bytes: NonZeroU64,
+}
+
+impl Default for WebSocketLimits {
+    fn default() -> Self {
+        const OPEN_MS: NonZeroU64 = NonZeroU64::new(5 * 60 * 1000).unwrap();
+        const SILENT_MS: NonZeroU64 = NonZeroU64::new(60 * 1000).unwrap();
+        const TOTAL_BYTES: NonZeroU64 = NonZeroU64::new(16 * 1024 * 1024).unwrap();
+        const MESSAGE_BYTES: NonZeroU64 = NonZeroU64::new(512 * 1024).unwrap();
+        Self {
+            max_open_ms: OPEN_MS,
+            max_silent_ms: SILENT_MS,
+            max_sent_bytes: TOTAL_BYTES,
+            max_received_bytes: TOTAL_BYTES,
+            max_message_bytes: MESSAGE_BYTES,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -176,6 +208,9 @@ impl HttpConstraints {
         }
         if self.max_requests == 0 || self.max_request_bytes == 0 || self.max_response_bytes == 0 {
             return Err(HttpConstraintsError::ZeroLimit);
+        }
+        if self.web_socket.is_some() && !self.allowed_methods.iter().any(|method| method == "GET") {
+            return Err(HttpConstraintsError::WebSocketNeedsGet);
         }
         self.validate_request_templates()
     }
@@ -305,7 +340,7 @@ pub fn is_destination_scope(value: &str) -> bool {
         && !value.contains(['/', '?', '#', '@', '*'])
 }
 
-fn is_http_token(value: &str) -> bool {
+pub fn is_http_token(value: &str) -> bool {
     !value.is_empty()
         && value.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()
@@ -331,6 +366,8 @@ fn is_http_token(value: &str) -> bool {
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum HttpConstraintsError {
+    #[error("http.webSocket opens with GET, which http.allowedMethods does not list")]
+    WebSocketNeedsGet,
     #[error("HTTP authorization requires at least one allowed host")]
     NoHosts,
     #[error("HTTP authorization requires at least one allowed method")]
@@ -1050,6 +1087,7 @@ mod tests {
                             allow_plaintext_loopback: false,
                             propagate_trace: false,
                             request_templates: Vec::new(),
+                            web_socket: None,
                             signed_download: None,
                         }),
                         secret_use: Some(grant),
@@ -1092,6 +1130,7 @@ mod tests {
             allow_plaintext_loopback: false,
             propagate_trace: false,
             request_templates: Vec::new(),
+            web_socket: None,
             signed_download: None,
         };
         let cases = [
@@ -1203,6 +1242,7 @@ mod tests {
             max_response_bytes: 1,
             allow_plaintext_loopback: false,
             propagate_trace: false,
+            web_socket: None,
             signed_download: None,
             request_templates: serde_json::from_value(templates).expect("template fixtures"),
         };
@@ -1264,6 +1304,7 @@ mod tests {
             allow_plaintext_loopback: true,
             propagate_trace: false,
             request_templates: Vec::new(),
+            web_socket: None,
             signed_download: None,
         };
 

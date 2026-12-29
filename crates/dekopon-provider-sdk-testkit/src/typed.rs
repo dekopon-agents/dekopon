@@ -32,7 +32,11 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::assets::{Fixtures, InputAsset};
+use crate::{
+    assets::{Fixtures, InputAsset},
+    web_socket::SocketScript,
+};
+use dekopon_provider_sdk::web_socket as ws;
 
 type RuntimeSlot = OnceLock<std::io::Result<tokio::runtime::Runtime>>;
 static RUNTIME: RuntimeSlot = OnceLock::new();
@@ -164,12 +168,14 @@ impl HttpFixture {
         Ok(match self {
             Self::Single(server) => {
                 imports.loopback_https_pin = Some(server.pin.clone());
-                Some(http_constraints(
+                let mut http = http_constraints(
                     server.authority.clone(),
                     vec![server.method.clone()],
                     1,
                     templates,
-                ))
+                );
+                http.web_socket = server.web_socket;
+                Some(http)
             }
             Self::Signed(signed) => {
                 signed.validate()?;
@@ -338,8 +344,21 @@ impl<P: Provider> Run<P> {
     }
 
     #[must_use]
+    pub fn web_socket(mut self, script: SocketScript) -> Self {
+        self.http = Some(Reply::opening(script.answer.open()).and_then(|reply| {
+            let mut server = serve_https(script.hostname, "GET".into(), reply)?;
+            server.web_socket = Some(Default::default());
+            Ok(HttpFixture::Single(server))
+        }));
+        self
+    }
+
+    #[must_use]
     pub fn http(mut self, script: HttpScript) -> Self {
-        self.http = Some(serve_https(script).map(HttpFixture::Single));
+        self.http = Some(
+            serve_https(script.hostname, script.method, Reply::Http(script.response))
+                .map(HttpFixture::Single),
+        );
         self
     }
 
@@ -728,7 +747,41 @@ impl Exchanges {
     }
 }
 
+enum Reply {
+    Http(Response),
+    Socket(ws::NativeSocket),
+}
+
+impl Reply {
+    fn opening(answer: Result<ws::NativeSocket, ws::OpenError>) -> Result<Self, HarnessError> {
+        Ok(match answer {
+            Ok(peer) => Self::Socket(peer),
+            Err(ws::OpenError::Refused(r)) => Self::Http(Response {
+                status: r.status,
+                headers: vec![],
+                body: r.body,
+            }),
+            Err(ws::OpenError::NotUpgraded(status)) => Self::Http(Response {
+                status,
+                headers: vec![],
+                body: vec![],
+            }),
+            Err(ws::OpenError::WrongSubprotocol(wrong)) => Self::Socket(ws::NativeSocket {
+                subprotocol: wrong.chosen,
+                steps: Default::default(),
+                heard: None,
+            }),
+            Err(ws::OpenError::Busy | ws::OpenError::Failed(_)) => {
+                return Err(HarnessError::Fixture(
+                    "a scripted peer can only return a handshake response",
+                ));
+            }
+        })
+    }
+}
+
 struct ScriptServer {
+    web_socket: Option<dekopon_capability::WebSocketLimits>,
     authority: String,
     origin: String,
     method: String,
@@ -768,6 +821,7 @@ fn http_constraints(
         max_response_bytes: HTTP_BYTES as u64,
         allow_plaintext_loopback: false,
         propagate_trace: false,
+        web_socket: None,
         signed_download: None,
         request_templates: templates,
     }
@@ -813,17 +867,22 @@ pub(crate) fn validate_response(response: &Response) -> Result<(), HarnessError>
     Ok(())
 }
 
-fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
-    validate_response(&script.response)?;
-    if script.hostname.is_empty()
-        || !script
-            .hostname
+fn serve_https(
+    hostname: String,
+    method: String,
+    reply: Reply,
+) -> Result<ScriptServer, HarnessError> {
+    if let Reply::Http(response) = &reply {
+        validate_response(response)?;
+    }
+    if hostname.is_empty()
+        || !hostname
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
     {
         return Err(HarnessError::Fixture("HTTPS hostname must be a DNS name"));
     }
-    let certified = rcgen::generate_simple_self_signed(vec![script.hostname.clone()])
+    let certified = rcgen::generate_simple_self_signed(vec![hostname.clone()])
         .map_err(|_error| HarnessError::Fixture("certificate generation"))?;
     let config = rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
         .with_safe_default_protocol_versions()?
@@ -835,11 +894,10 @@ fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
         )?;
     let listener = runtime()?.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let address: SocketAddr = listener.local_addr()?;
-    let authority = format!("{}:{}", script.hostname, address.port());
+    let authority = format!("{}:{}", hostname, address.port());
     let pin = LoopbackHttpsPin::new(&authority, address, certified.cert.pem().into_bytes())
         .map_err(HarnessError::Fixture)?;
     let origin = format!("https://{authority}");
-    let method = script.method.clone();
     let request = Arc::new(Mutex::new(None));
     let captured = Arc::clone(&request);
     let request_origin = origin.clone();
@@ -847,11 +905,17 @@ fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
         let (stream, _) = listener.accept().await?;
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let tls = acceptor.accept(stream).await?;
+        let response = match reply {
+            Reply::Http(response) => response,
+            Reply::Socket(answer) => {
+                return crate::web_socket::serve(tls, answer, &request_origin, &captured).await;
+            }
+        };
         let service =
             hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                 let captured = Arc::clone(&captured);
                 let origin = request_origin.clone();
-                let response = script.response.clone();
+                let response = response.clone();
                 async move {
                     let (head, body) = request.into_parts();
                     let body = axum::body::to_bytes(axum::body::Body::new(body), HTTP_BYTES)
@@ -888,6 +952,7 @@ fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
             .map_err(std::io::Error::other)
     });
     Ok(ScriptServer {
+        web_socket: None,
         authority,
         origin,
         method,
@@ -949,6 +1014,7 @@ pub struct Native<P: Provider> {
     monotonic: u64,
     entropy: Option<Vec<u8>>,
     http: Option<HttpScript>,
+    socket: Option<SocketScript>,
     signed: Option<crate::signed_download::Scenario>,
     stdin: Option<Vec<u8>>,
     requests: Arc<Mutex<Vec<Request>>>,
@@ -966,6 +1032,7 @@ impl<P: Provider> Default for Native<P> {
             monotonic: 0,
             entropy: None,
             http: None,
+            socket: None,
             signed: None,
             stdin: None,
             requests: Arc::new(Mutex::new(Vec::new())),
@@ -1005,6 +1072,12 @@ impl<P: Provider> Native<P> {
             storage,
             max_requests,
         ));
+        self
+    }
+
+    #[must_use]
+    pub fn web_socket(mut self, script: SocketScript) -> Self {
+        self.socket = Some(script);
         self
     }
 
@@ -1066,6 +1139,7 @@ impl<P: Provider> Native<P> {
             entropy: self.entropy.clone(),
             entropy_cursor: 0,
             http: self.http.clone(),
+            socket: self.socket.clone(),
             signed: self.signed.as_ref().map(|scenario| scenario.fresh()),
             download_client: None,
             download_assets: None,
@@ -1143,6 +1217,7 @@ struct FakePort {
     entropy: Option<Vec<u8>>,
     entropy_cursor: usize,
     http: Option<HttpScript>,
+    socket: Option<SocketScript>,
     signed: Option<crate::signed_download::Scenario>,
     requests: Arc<Mutex<Vec<Request>>>,
     scripts: Arc<Mutex<VecDeque<ChildScript>>>,
@@ -1292,6 +1367,46 @@ impl Port for FakePort {
     fn settings(&mut self) -> Option<String> {
         self.settings.clone()
     }
+    fn open_web_socket(
+        &mut self,
+        opening: &ws::Opening,
+    ) -> Result<ws::NativeSocket, ws::OpenError> {
+        let script = self
+            .socket
+            .take()
+            .filter(|s| opening.uri.starts_with(&format!("https://{}/", s.hostname)))
+            .ok_or_else(|| {
+                ws::OpenError::Failed(ws::HttpError {
+                    code: ws::ErrorCode::Denied,
+                    message: "script this WebSocket origin".into(),
+                })
+            })?;
+        self.requests.lock().push(Request {
+            method: "GET".into(),
+            uri: opening.uri.clone(),
+            headers: opening
+                .headers
+                .iter()
+                .map(|h| Header {
+                    name: h.name.clone(),
+                    value: h.value.clone(),
+                })
+                .collect(),
+            body: vec![],
+        });
+        let peer = script.answer.open()?;
+        if !match &peer.subprotocol {
+            Some(name) => opening.subprotocols.contains(name),
+            None => opening.subprotocols.is_empty(),
+        } {
+            return Err(ws::OpenError::WrongSubprotocol(ws::WrongSubprotocol {
+                status: 101,
+                chosen: peer.subprotocol,
+            }));
+        }
+        Ok(peer)
+    }
+
     fn send(&mut self, request: Request) -> Result<Response, HttpError> {
         self.requests.lock().push(request.clone());
         if self.signed.is_some() {

@@ -787,6 +787,7 @@ async fn two_invocations_of_one_record_share_one_refresh() {
                     max_response_bytes: 64 * 1024,
                     allow_plaintext_loopback: true,
                     request_templates: Vec::new(),
+                    web_socket: None,
                     signed_download: None,
                 }),
                 storage: None,

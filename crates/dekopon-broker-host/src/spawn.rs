@@ -127,14 +127,15 @@ impl StoreState {
             }
         }
     }
+}
 
+impl SpawnState {
     pub(crate) async fn read_child(
         &mut self,
         generation: u64,
         length: usize,
     ) -> wasmtime::Result<Vec<u8>> {
         let Some(child) = self
-            .spawn
             .child
             .as_mut()
             .filter(|child| child.generation == generation)
@@ -145,9 +146,7 @@ impl StoreState {
             return Ok(Vec::new());
         };
         let mut buffer = vec![0; length];
-        let parked = self.stdio.clock.park();
         let read = stream.read(&mut buffer).await;
-        drop(parked);
         match read {
             Ok(count) => {
                 buffer.truncate(count);
@@ -324,7 +323,13 @@ mod tests {
         ));
         store.data_mut().drop(first.status).await.unwrap();
         assert!(
-            store.data_mut().read_child(1, 8).await.unwrap().is_empty(),
+            store
+                .data_mut()
+                .spawn
+                .read_child(1, 8)
+                .await
+                .unwrap()
+                .is_empty(),
             "abandoned child reader is stale"
         );
         let mut stdout = std::os::unix::net::UnixStream::from(request.streams.stdout);

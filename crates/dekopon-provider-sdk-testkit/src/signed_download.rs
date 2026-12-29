@@ -86,6 +86,7 @@ impl Scenario {
             max_response_bytes: (HTTP_BYTES * 2) as u64,
             allow_plaintext_loopback: false,
             propagate_trace: false,
+            web_socket: None,
             signed_download: Some(SignedDownload::GithubActionsLogsV1),
             request_templates: templates,
         }

@@ -57,6 +57,7 @@ mod native_workspace;
 mod random;
 mod rss;
 mod signed_download;
+mod web_socket;
 pub use rss::peak_rss_bytes;
 mod settings;
 pub mod skills;
@@ -103,6 +104,7 @@ pub(crate) mod bindings {
             "dekopon:storage/workspace.staged-file": crate::storage::StagedFileResource,
             "dekopon:asset/asset.handle": crate::asset::HandleResource,
             "dekopon:asset/asset.writer": crate::asset::WriterResource,
+            "dekopon:http/websocket.socket": crate::web_socket::SocketResource,
             "dekopon:stdio/streams.reader": crate::stdio::ReaderResource,
             "dekopon:stdio/streams.writer": crate::stdio::WriterResource,
             "dekopon:spawn/run@0.2.0.status": crate::spawn::StatusResource,
@@ -575,6 +577,9 @@ impl Runtime {
         );
         if let Some(reserve) = limits.body_reserve() {
             http.client.set_body_reserve(reserve);
+        }
+        if let Some(reserve) = limits.socket_reserve() {
+            http.client.set_socket_reserve(reserve);
         }
         let mut store = Store::new(
             &self.engine,
@@ -1490,7 +1495,6 @@ impl BrokerWasmProvider {
             .await;
         executed = executed
             .map_err(|error| invocation_budget_failure(error, store.data().limits.refusal()));
-        store.data_mut().stdio.close();
         store.data_mut().spawn = spawn::SpawnState::default();
         let clock = store.data().stdio.clock.clone();
         if let Err(dekopon_http_host::asset::DrainTimeout) = store
@@ -1617,20 +1621,17 @@ impl BrokerWasmProvider {
                     source,
                 })
         };
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "`tokio::time::error::Elapsed` carries only \"deadline has elapsed\"; the \
-                      Timeout variant already names the operation and the budget it exceeded"
-        )]
         let operation_result = tokio::select! {
             biased;
-            result = clock.run(operation_timeout, operation) => result,
-            error = end.reached() => return Err(error),
-        }
-        .ok_or_else(|| BrokerHostError::Timeout {
-            operation: format!("invoke {capability}"),
-            timeout_ms: constraints.timeout_ms,
-        })?;
+            result = clock.run(operation_timeout, operation) => result.ok_or_else(|| BrokerHostError::Timeout {
+                operation: format!("invoke {capability}"),
+                timeout_ms: constraints.timeout_ms,
+            }),
+            error = end.reached() => Err(error),
+        };
+        store.data_mut().stdio.close();
+        store.data_mut().http.client.end_socket().await;
+        let operation_result = operation_result?;
         // Host policy violations win even if the guest catches the error or a failing destructor
         // turns it into a trap; check policy before trusting the guest's result.
         if let Some(reason) = store.data().clock.failure() {

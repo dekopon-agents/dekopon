@@ -3,7 +3,7 @@ pub mod endpoint;
 mod handles;
 mod input;
 #[cfg(not(target_arch = "wasm32"))]
-mod port;
+pub(crate) mod port;
 mod stdio;
 pub use crate::http::{
     BuildError as HttpBuildError, Header, HttpError, HttpErrorCode, Part, Request, Response,
@@ -11,6 +11,7 @@ pub use crate::http::{
 };
 pub use crate::spawn::{Child, ChildStdin, Exit, SpawnError};
 pub use crate::storage::{durable_files, workspace};
+pub use crate::web_socket::WebSocket;
 pub use bounded::{Bounded, TooLong, Truncated};
 pub use handles::{
     Assets, Clock, DurableFiles, Http, Monotonic, Random, Settings, Spawn, Storage, Workspace,
@@ -21,6 +22,8 @@ pub(crate) use port::signed_download as native_signed_download;
 pub(crate) use port::workspace as native_workspace;
 #[cfg(not(target_arch = "wasm32"))]
 pub use port::{NativeChild, NativeChildStdin, NativeWorkspace, Port, with_port};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use stdio::write_stderr;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stdio::{NativeExit, NativeStdio, invoke_native};
 pub use stdio::{Stdin, Stdout, stdin};
@@ -103,6 +106,7 @@ impl ImportSet {
     pub const RANDOM: Self = Self(128);
     pub const SPAWN: Self = Self(256);
     pub const WORKSPACE: Self = Self(512);
+    pub const WEB_SOCKET: Self = Self(1024);
 
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
@@ -307,7 +311,7 @@ pub trait Capabilities<P: Provider>: sealed::Capabilities<P> {
     const IMPORTS: ImportSet;
 }
 
-mod sealed {
+pub(crate) mod sealed {
     use super::{Capability, ManifestError, Provider, ProviderCapability, Stdout, stdio::Exit};
 
     pub trait Needs: Sized {

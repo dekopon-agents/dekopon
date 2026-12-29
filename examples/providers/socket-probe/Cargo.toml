@@ -1,0 +1,20 @@
+[package]
+name = "dekopon-socket-probe-provider"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata.cargo-machete]
+ignored = ["clap"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dekopon-provider-sdk = { path = "../../../crates/dekopon-provider-sdk" }
+clap = { version = "4.6.0", features = ["derive"] }
+schemars = { version = "1.2.2", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
+
+[lints]
+workspace = true

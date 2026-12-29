@@ -97,6 +97,7 @@ const ASSET_IMPORT: &str = "dekopon:asset/asset@0.1.0";
 fn declared_imports(set: ImportSet) -> BTreeSet<String> {
     [
         (ImportSet::HTTP, "dekopon:http/client@1.1.0"),
+        (ImportSet::WEB_SOCKET, "dekopon:http/websocket@1.1.0"),
         (ImportSet::CLOCK, "dekopon:clock/wall@1.1.0"),
         (ImportSet::MONOTONIC, "dekopon:clock/monotonic@1.1.0"),
         (ImportSet::RANDOM, "dekopon:random/source@0.1.0"),
@@ -227,6 +228,22 @@ pub fn conformance<P: Provider>(component: impl AsRef<Path>) -> Result<(), Confo
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn conformance_accepts_the_web_socket_import_only_when_declared() {
+        let set = ImportSet::HTTP.union(ImportSet::WEB_SOCKET);
+        let imports = declared_imports(set);
+        assert!(imports.contains("dekopon:http/websocket@1.1.0"));
+        assert!(check_imports(set, imports.clone()).is_ok());
+        assert!(matches!(
+            check_imports(ImportSet::HTTP, imports),
+            Err(ConformanceError::Imports { .. })
+        ));
+        assert!(matches!(
+            check_imports(set, declared_imports(ImportSet::HTTP)),
+            Err(ConformanceError::Imports { .. })
+        ));
+    }
 
     #[test]
     fn nested_object_in_a_schema_branch_must_be_closed() {

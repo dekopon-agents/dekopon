@@ -1197,6 +1197,7 @@ async fn a_request_the_deadline_abandons_is_marked_and_the_answered_one_is_not()
                         allow_plaintext_loopback: true,
                         propagate_trace: false,
                         request_templates: Vec::new(),
+                        web_socket: None,
                         signed_download: None,
                     }),
                     storage: None,

@@ -565,6 +565,7 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
             allow_plaintext_loopback: false,
             propagate_trace: false,
             request_templates: Vec::new(),
+            web_socket: None,
             signed_download: None,
         },
         grant,

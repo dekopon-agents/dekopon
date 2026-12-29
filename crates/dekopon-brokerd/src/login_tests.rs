@@ -339,6 +339,25 @@ async fn run(
     input: Value,
     secret: Option<&str>,
 ) -> (AssetInvocationResult, String) {
+    run_with_assets(
+        candidate,
+        capability,
+        input,
+        secret,
+        AssetInputs::default(),
+        None,
+    )
+    .await
+}
+
+async fn run_with_assets(
+    candidate: &Candidate,
+    capability: &str,
+    input: Value,
+    secret: Option<&str>,
+    mut assets: AssetInputs,
+    stdin: Option<std::os::fd::OwnedFd>,
+) -> (AssetInvocationResult, String) {
     let peer = &candidate.ready.identities[&crate::current_uid()];
     let mut request = generation_invocation("login-call", false);
     request.capability = capability.parse().expect("capability");
@@ -348,13 +367,10 @@ async fn run(
     });
     let claim = chat_claim().bound_to(request.id.clone());
     let (stdout, mut reader) = std::os::unix::net::UnixStream::pair().expect("stdout pair");
-    let assets = AssetInputs {
-        streams: Some(Streams {
-            stdin: None,
-            stdout: stdout.into(),
-        }),
-        ..Default::default()
-    };
+    assets.streams = Some(Streams {
+        stdin,
+        stdout: stdout.into(),
+    });
     let result = candidate
         .ready
         .broker
@@ -1218,3 +1234,5 @@ async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed()
 }
 
 mod tool_lists;
+
+mod web_socket_tests;

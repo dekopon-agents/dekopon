@@ -233,6 +233,19 @@ http:
   hostCABundles: {api.example.com: /run/keys/api-ca.pem}
 ```
 
+## Grant a WebSocket
+
+Use a separate external-write capability for a command that can change remote state, even
+though it opens with GET. Add `constraints: {http: {webSocket: {}}}` to that capability under
+the provider’s `capabilities`. Narrow the login to the endpoint. Cedar can distinguish the
+opening by `context.request.headers["upgrade"] == "websocket"`. Its decision covers the
+whole exchange. Injected text can steer commands sent after the opening.
+
+The [provider](../examples/providers/socket-probe/src/lib.rs) declares `WebSocket` in
+`Needs`, offers its subprotocols at the HTTPS URI and waits on the socket and piped input
+together. Budget for silence while the provider stops reading. Pings don’t extend that time.
+Cancellation can discard an accepted message before delivery.
+
 ## `secret.use` and public DRNs
 
 Defaults have a built-in permit. Once an agent lists a login, unbound hosts are refused.

@@ -14,7 +14,7 @@ use std::{
 
 pub(crate) struct TestTls {
     pub(crate) ca_pem: String,
-    config: Arc<rustls::ServerConfig>,
+    pub(crate) config: Arc<rustls::ServerConfig>,
 }
 
 impl TestTls {

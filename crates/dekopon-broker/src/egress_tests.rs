@@ -164,6 +164,7 @@ fn vm_set(authority: &str) -> ConstraintSet {
                 allow_plaintext_loopback: true,
                 propagate_trace: false,
                 request_templates: Vec::new(),
+                web_socket: None,
                 signed_download: None,
             }),
             storage: None,

@@ -103,6 +103,7 @@ impl Host {
                     allow_plaintext_loopback: true,
                     propagate_trace: false,
                     request_templates: Vec::new(),
+                    web_socket: None,
                     signed_download: None,
                 }),
                 ..ExecutionConstraints::default()
@@ -384,6 +385,7 @@ async fn a_signed_download_answer_that_does_not_fit_ends_the_call() {
                 allow_plaintext_loopback: false,
                 propagate_trace: false,
                 request_templates: Vec::new(),
+                web_socket: None,
                 signed_download: Some(SignedDownload::GithubActionsLogsV1),
             }),
             ..ExecutionConstraints::default()
@@ -413,4 +415,18 @@ async fn a_signed_download_answer_that_does_not_fit_ends_the_call() {
         assert_eq!(refused(&outcome), !fits, "{outcome:?}");
         assert_eq!(host.used(), 0);
     }
+}
+
+#[test]
+fn web_socket_buffers_stay_charged_across_host_calls_until_close() {
+    let budget = Arc::new(MemoryBudget::new(1024));
+    let limiter = super::MemoryLimiter::new(Default::default(), Some(Arc::clone(&budget)), "probe");
+    limiter.socket_reserve().unwrap()(768).unwrap();
+    let body = limiter.body_reserve().unwrap();
+    body(256).unwrap();
+    limiter.release_responses();
+    assert_eq!(budget.used.load(Ordering::Relaxed), 768);
+    assert!(body(512).is_err());
+    limiter.release_socket();
+    assert_eq!(budget.used.load(Ordering::Relaxed), 0);
 }

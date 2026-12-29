@@ -19,3 +19,4 @@ mod request_authorizer;
 mod request_templates;
 mod support;
 mod vm_sessions;
+mod web_socket;

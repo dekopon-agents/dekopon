@@ -17,6 +17,7 @@ mod stream;
 pub mod test_transport;
 mod usage;
 mod vm_preconditions;
+pub mod web_socket;
 pub use body::{BodyRefused, BodyReserve};
 pub use dekopon_core::HttpErrorCode as ErrorCode;
 pub use login::{
@@ -1147,6 +1148,8 @@ pub struct HttpCallEvidence {
     pub credential_injected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<HttpUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_socket: Option<web_socket::SocketEvidence>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1196,6 +1199,8 @@ pub struct BufferedHttpClient {
     grant: Option<HttpConstraints>,
     request_authorizer: Option<RequestAuthorizer>,
     body_reserve: Option<BodyReserve>,
+    socket_reserve: Option<BodyReserve>,
+    socket: Option<web_socket::Socket>,
     secret_grant: Option<SecretUseGrant>,
     credential: Option<BoundCredential>,
     logins: Option<HostLogins>,
@@ -1236,6 +1241,7 @@ impl std::fmt::Debug for BufferedHttpClient {
 struct PinnedClient {
     authority: String,
     addresses: Vec<SocketAddr>,
+    protocol: Protocol,
     client: reqwest::Client,
 }
 
@@ -1314,6 +1320,8 @@ impl BufferedHttpClient {
             grant,
             request_authorizer: None,
             body_reserve: None,
+            socket_reserve: None,
+            socket: None,
             secret_grant,
             credential,
             logins: None,
@@ -1542,7 +1550,7 @@ impl BufferedHttpClient {
     async fn authorize_request(
         &mut self,
         request: &mut Request,
-        streamed: Option<stream::RequestLengths>,
+        kind: RequestKind<'_>,
     ) -> Result<(PreparedRequest, HttpConstraints, usize), HttpError> {
         let Some(grant) = self.grant.clone() else {
             return Err(http_error(
@@ -1568,7 +1576,7 @@ impl BufferedHttpClient {
         self.forget_picked_login();
         #[cfg(feature = "native-test")]
         let guest = request.clone();
-        let mut prepared = self.prepare(request, &grant, streamed).await?;
+        let mut prepared = self.prepare(request, &grant, kind).await?;
         #[cfg(feature = "native-test")]
         if let Some(transport) = &self.test_transport {
             transport.guest(guest);
@@ -1622,9 +1630,17 @@ impl BufferedHttpClient {
             vm_session: None,
             credential_injected: false,
             usage: None,
+            web_socket: None,
         });
         if let Some(header) = credential_header {
             let (name, value) = header?;
+            if prepared.protocol == Protocol::Upgrade && name.as_str().starts_with("sec-websocket-")
+            {
+                return Err(http_error(
+                    ErrorCode::Denied,
+                    "use a login outside the WebSocket handshake headers",
+                ));
+            }
             prepared.headers.insert(name, value);
             // The companion header is inserted only after accounting, alongside the bearer token,
             // so it never counts against the guest's byte grant.
@@ -1649,6 +1665,9 @@ impl BufferedHttpClient {
                 credential.inject_preconditions(&mut prepared)?;
             }
             self.evidence[evidence_index].credential_injected = true;
+            if let Some(socket) = &self.socket {
+                socket.note_logins(self.sent_secrets());
+            }
             if let Some(grant) = &self.secret_grant {
                 let spent = self
                     .secret_injections
@@ -1681,7 +1700,9 @@ impl BufferedHttpClient {
         request: &mut Request,
         metadata: ResponseMetadata,
     ) -> Result<Response, HttpError> {
-        let (prepared, grant, evidence_index) = self.authorize_request(request, None).await?;
+        let (prepared, grant, evidence_index) = self
+            .authorize_request(request, RequestKind::Buffered)
+            .await?;
         match metadata {
             ResponseMetadata::SignedDownload if self.credential.is_none() => {
                 return Err(http_error(
@@ -1709,8 +1730,9 @@ impl BufferedHttpClient {
         &mut self,
         request: &mut Request,
         grant: &HttpConstraints,
-        streamed: Option<stream::RequestLengths>,
+        kind: RequestKind<'_>,
     ) -> Result<PreparedRequest, HttpError> {
+        let streamed = kind.lengths();
         let mut asked_url = self.asked_url.take();
         let prepared = RequestRules {
             grant,
@@ -1721,7 +1743,7 @@ impl BufferedHttpClient {
             ceilings: &self.ceilings,
             authorizer: self.request_authorizer.as_ref(),
         }
-        .prepare(request, streamed, &mut asked_url);
+        .prepare(request, kind, &mut asked_url);
         let settled = match prepared {
             Ok(prepared) => self
                 .settle_login(&request.uri, &prepared, streamed.is_some())
@@ -1872,12 +1894,24 @@ impl BufferedHttpClient {
             }
         };
 
+        self.buffer_response(&request.method, response, grant, evidence_index, metadata)
+            .await
+    }
+
+    async fn buffer_response(
+        &mut self,
+        method: &Method,
+        response: reqwest::Response,
+        grant: &HttpConstraints,
+        evidence_index: usize,
+        metadata: ResponseMetadata,
+    ) -> Result<Response, HttpError> {
         let stream::Head {
             status,
             mut headers,
             bytes: mut response_bytes,
             body: mut decoded,
-        } = self.accept_head(&request.method, response, grant, evidence_index, metadata)?;
+        } = self.accept_head(method, response, grant, evidence_index, metadata)?;
         let mut redactor = match metadata {
             ResponseMetadata::Ordinary => None,
             ResponseMetadata::SignedDownload if status != 302 => Some(
@@ -1981,6 +2015,7 @@ impl BufferedHttpClient {
         if let Some(pinned) = &self.pinned_client
             && pinned.authority == *authority
             && pinned.addresses == addresses
+            && pinned.protocol == request.protocol
         {
             return Ok(pinned.client.clone());
         }
@@ -1993,7 +2028,9 @@ impl BufferedHttpClient {
             )]))
             .connect_timeout(budget)
             .resolve_to_addrs(&request.host, addresses);
-        if self.assertion_scope().is_some_and(|scope| scope.may_write) {
+        if request.protocol == Protocol::Upgrade {
+            builder = builder.http1_only().retry(reqwest::retry::never());
+        } else if self.assertion_scope().is_some_and(|scope| scope.may_write) {
             builder = builder.retry(reqwest::retry::never());
         }
         let pinned_ca = self
@@ -2020,6 +2057,7 @@ impl BufferedHttpClient {
         self.pinned_client = Some(PinnedClient {
             authority: authority.clone(),
             addresses: addresses.to_vec(),
+            protocol: request.protocol,
             client: client.clone(),
         });
         Ok(client)
@@ -2045,7 +2083,8 @@ pub struct RequestRules<'a> {
 
 impl RequestRules<'_> {
     pub fn check(&self, mut request: Request) -> Result<(), HttpError> {
-        self.prepare(&mut request, None, &mut None).map(drop)
+        self.prepare(&mut request, RequestKind::Buffered, &mut None)
+            .map(drop)
     }
 
     #[expect(
@@ -2055,9 +2094,10 @@ impl RequestRules<'_> {
     fn prepare(
         &self,
         request: &mut Request,
-        streamed: Option<stream::RequestLengths>,
+        kind: RequestKind<'_>,
         asked_url: &mut Option<String>,
     ) -> Result<PreparedRequest, HttpError> {
+        let streamed = kind.lengths();
         let grant = self.grant;
         if self.secret.is_some() && secret_raw_path_is_ambiguous(&request.uri) {
             return Err(login::ambiguous_path());
@@ -2165,6 +2205,18 @@ impl RequestRules<'_> {
                 ));
             }
         }
+        let protocol = match kind {
+            RequestKind::Buffered | RequestKind::Streamed(_) => Protocol::Http,
+            RequestKind::WebSocket(_) => {
+                if grant.web_socket.is_none() || url.scheme() != "https" {
+                    return Err(http_error(
+                        ErrorCode::Denied,
+                        "use HTTPS and a capability granted http.webSocket",
+                    ));
+                }
+                Protocol::Upgrade
+            }
+        };
         apply_request_templates(grant, self.slots, &method, &mut url)?;
         if let Some(asked) = asked_url {
             url.as_str().clone_into(asked);
@@ -2238,8 +2290,23 @@ impl RequestRules<'_> {
             let value = HeaderValue::from_bytes(&header.value).map_err(|_| {
                 http_error(ErrorCode::InvalidHeader, "request header value is invalid")
             })?;
+            if protocol == Protocol::Upgrade
+                && (headers.contains_key(&name)
+                    || std::str::from_utf8(&header.value).is_err()
+                    || name.as_str().starts_with("sec-websocket-"))
+            {
+                return Err(http_error(
+                    ErrorCode::InvalidHeader,
+                    "use unique UTF-8 headers and leave WebSocket headers to the broker",
+                ));
+            }
             guest_headers.push((name.as_str().to_owned(), header.value));
             headers.append(name, value);
+        }
+        if let RequestKind::WebSocket(protocols) = kind {
+            header_bytes =
+                web_socket::offer(&mut headers, protocols, header_bytes, self.ceilings, grant)?;
+            guest_headers.push(("upgrade".into(), b"websocket".to_vec()));
         }
         let agent = user_agent(&headers)?;
         headers
@@ -2297,6 +2364,7 @@ impl RequestRules<'_> {
         }
 
         let prepared = PreparedRequest {
+            protocol,
             method,
             url,
             headers,
@@ -2433,7 +2501,30 @@ fn validate_configuration(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Protocol {
+    Http,
+    Upgrade,
+}
+
+#[derive(Clone, Copy)]
+enum RequestKind<'a> {
+    Buffered,
+    Streamed(stream::RequestLengths),
+    WebSocket(&'a [String]),
+}
+
+impl RequestKind<'_> {
+    fn lengths(self) -> Option<stream::RequestLengths> {
+        match self {
+            Self::Buffered | Self::WebSocket(_) => None,
+            Self::Streamed(lengths) => Some(lengths),
+        }
+    }
+}
+
 struct PreparedRequest {
+    protocol: Protocol,
     method: Method,
     url: Url,
     headers: HeaderMap,
@@ -2562,6 +2653,11 @@ const LATER_HEADERS: usize = [
     "transfer-encoding",
     "host",
     "entry spare",
+    "connection",
+    "upgrade",
+    "sec-websocket-version",
+    "sec-websocket-protocol",
+    "sec-websocket-key",
 ]
 .len();
 

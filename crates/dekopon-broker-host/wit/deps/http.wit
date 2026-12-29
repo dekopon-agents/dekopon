@@ -91,3 +91,117 @@ interface client {
     /// `send` stays in memory under `maxHttpResponseBytes`.
     %stream: func(request: streamed-request) -> result<streamed-response, http-error>;
 }
+
+/// One broker-mediated WebSocket at a time, opened as an authorized `GET` over TLS.
+interface websocket {
+    use client.{header, http-error};
+    use dekopon:stdio/streams@0.1.0.{reader};
+
+    record opening {
+        /// Absolute `https` URI. The grant, policy and login see a `GET` of it with no body.
+        uri: string,
+        /// The host owns `connection`, `upgrade` and every `sec-websocket-*` header.
+        headers: list<header>,
+        /// Offered in order of preference; the peer must choose one. When empty, the peer must
+        /// choose none.
+        subprotocols: list<string>,
+    }
+
+    /// An answer in the 300s, 400s or 500s. The body is bounded and checked as `client.send`'s is.
+    record refusal {
+        status: u16,
+        body: list<u8>,
+    }
+
+    record wrong-subprotocol {
+        status: u16,
+        chosen: option<string>,
+    }
+
+    variant open-error {
+        /// This invocation still holds a socket. No request was spent.
+        busy,
+        /// Refused by the broker, or failed before the peer answered.
+        failed(http-error),
+        refused(refusal),
+        /// The peer answered without upgrading, such as with 200.
+        not-upgraded(u16),
+        wrong-subprotocol(wrong-subprotocol),
+    }
+
+    variant message {
+        text(string),
+        binary(list<u8>),
+    }
+
+    record close-frame {
+        code: u16,
+        reason: string,
+    }
+
+    /// The grant's `webSocket` key that closed the socket.
+    enum limit {
+        max-open-ms,
+        max-silent-ms,
+        max-sent-bytes,
+        max-received-bytes,
+        max-message-bytes,
+    }
+
+    variant ended {
+        /// The peer closed. The frame is absent when it gave no code.
+        peer(option<close-frame>),
+        /// The connection went away without a close frame.
+        lost,
+        limit(limit),
+        /// The peer broke the WebSocket protocol.
+        protocol,
+        /// The peer sent back the login. The invocation fails.
+        login-echoed,
+    }
+
+    enum sent {
+        /// The host holds the message and writes it in order.
+        accepted,
+        /// Nothing was sent: the peer is behind and a message is waiting. Call `next`, then retry.
+        receive-first,
+    }
+
+    record input {
+        reader: borrow<reader>,
+        /// Most bytes to return. The host lowers it to its own per-call bound.
+        max: u32,
+    }
+
+    variant event {
+        message(message),
+        /// Bytes from the `input` passed to this call. The next `send` has room for one message.
+        input(list<u8>),
+        /// The input is finished. Pass none from now on.
+        input-ended,
+        /// Follows every message already received, and repeats on later calls.
+        ended(ended),
+    }
+
+    /// Waits in `send`, `next` and `close` do not count against the invocation's timeout. The
+    /// grant's limits bound them, and keep running between calls.
+    resource socket {
+        /// Waits until the host can hold the message or a received message is waiting.
+        send: func(message: message) -> result<sent, ended>;
+
+        /// Waits for whichever comes first: a message, input or the end.
+        next: func(input: option<input>) -> event;
+
+        /// Writes accepted messages, sends close code 1000, drops unread messages and waits
+        /// briefly for the peer. Dropping a socket closes it without waiting.
+        close: static func(this: socket) -> ended;
+    }
+
+    record opened {
+        socket: socket,
+        subprotocol: option<string>,
+    }
+
+    /// Counts as one HTTP request.
+    open: func(opening: opening) -> result<opened, open-error>;
+}

@@ -9,6 +9,8 @@ mod odd_texts;
 mod round_trip;
 mod signed_download;
 mod typed;
+pub mod web_socket;
+pub use web_socket::SocketScript;
 
 pub use dekopon_http_host::test_transport::ObservedRequest;
 

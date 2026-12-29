@@ -492,6 +492,7 @@ async fn broker(
                         allow_plaintext_loopback: false,
                         propagate_trace: false,
                         request_templates: Vec::new(),
+                        web_socket: None,
                         signed_download: None,
                     }),
                     storage: None,
