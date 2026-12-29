@@ -111,8 +111,8 @@ impl Failures {
 
     pub(super) fn finish_job(mut self) -> ScriptFailures {
         self.calls.retain(|_, failure| match failure {
-            Failure::Command(..) | Failure::Foreground(_) => true,
-            Failure::Read(..) | Failure::Exit(..) => false,
+            Failure::Command(..) => true,
+            Failure::Foreground(_) | Failure::Read(..) | Failure::Exit(..) => false,
         });
         self.finish()
     }
