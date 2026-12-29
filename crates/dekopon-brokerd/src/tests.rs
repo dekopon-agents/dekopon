@@ -728,6 +728,57 @@ async fn ca_file_errors_name_ordinary_files_and_hide_url_like_paths() {
 }
 
 #[tokio::test]
+async fn ca_pem_errors_report_the_cause_without_the_line_or_label() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("broker.yaml");
+    let ca = root.path().join("roots.pem");
+    write_owner_only(&root.path().join("cli-probe.wasm"), b"fixture");
+    let mut document = provider_config(current_uid(), json!(["cli-probe.wasm"]));
+    document["http"] = json!({
+        "extraCABundles": [ca],
+        "hostCABundles": {"api.example": ca}
+    });
+    write_config(&path, &document);
+    let certificate = crate::test_tls::TestTls::new().ca_pem;
+    let marker = "M".repeat(64);
+    for (block, cause) in [
+        (
+            format!("-----BEGIN PRIVATE KEY----- {marker} -----END PRIVATE KEY-----"),
+            "missing PEM section end",
+        ),
+        (
+            format!(r"-----BEGIN PRIVATE KEY-----\n{marker}\n-----END PRIVATE KEY-----\n"),
+            "invalid PEM section start",
+        ),
+        (
+            format!("-----BEGIN PRIVATE KEY-----\n{marker}!\n-----END PRIVATE KEY-----"),
+            "invalid PEM base64",
+        ),
+    ] {
+        write_owner_only(&ca, format!("{certificate}\n{block}").as_bytes());
+        let mode = config::LoadMode::Reload {
+            locked_providers: None,
+            provider_lock: None,
+        };
+        let error = config::load_in(&path, current_uid(), mode)
+            .await
+            .unwrap_err();
+        let expected = format!(
+            "http.extraCABundles file {ca}: {cause}; http.hostCABundles file {ca}: {cause}",
+            ca = ca.display(),
+        );
+        let debug = format!("{error:?}");
+        assert!(!debug.contains(&marker) && !debug.contains("77, 77, 77, 77"));
+        assert_eq!(error.to_string(), expected);
+        let entries = super::reload_entries(&super::BrokerdError::Config(error));
+        assert_eq!(
+            dekopon_core::bounded_problems(entries.into_iter()),
+            format!("broker configuration is invalid: {expected}")
+        );
+    }
+}
+
+#[tokio::test]
 async fn host_ca_problems_are_named_together_at_check_and_boot() {
     use config::{CaFileError, CaProblem, ConfigError};
 

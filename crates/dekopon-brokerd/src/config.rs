@@ -30,7 +30,10 @@ use dekopon_core::{
 };
 use dekopon_storage_host::{StorageBounds, StorageLimits};
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
-use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+use rustls::pki_types::{
+    CertificateDer,
+    pem::{self, PemObject as _},
+};
 use serde::Deserialize;
 
 use crate::{
@@ -1799,10 +1802,30 @@ pub enum CaFileError {
     Empty,
     #[error(transparent)]
     Read(#[from] io::Error),
-    #[error(transparent)]
-    Pem(#[from] rustls::pki_types::pem::Error),
+    #[error("missing PEM section end")]
+    MissingSectionEnd,
+    #[error("invalid PEM section start")]
+    InvalidSectionStart,
+    #[error("invalid PEM base64")]
+    InvalidBase64,
+    #[error("invalid PEM file")]
+    InvalidPem,
     #[error(transparent)]
     Certificate(#[from] rustls::Error),
+}
+
+impl From<pem::Error> for CaFileError {
+    fn from(error: pem::Error) -> Self {
+        match error {
+            pem::Error::MissingSectionEnd { .. } => Self::MissingSectionEnd,
+            pem::Error::IllegalSectionStart { .. } => Self::InvalidSectionStart,
+            pem::Error::Base64Decode(_) => Self::InvalidBase64,
+            pem::Error::Io(source) => Self::Read(source),
+            pem::Error::NoItemsFound => Self::Empty,
+            pem::Error::SectionTooLarge => Self::InvalidFile,
+            _ => Self::InvalidPem,
+        }
+    }
 }
 
 async fn load_ca_bundle(
