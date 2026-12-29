@@ -22,8 +22,7 @@ use dekopon_broker_protocol::{
 };
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
-    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, ProviderFailureDetail,
-    retryable_accept_error,
+    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, retryable_accept_error,
 };
 use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
 use dekopon_telemetry::TraceContextParts;
@@ -812,8 +811,11 @@ async fn handle(
                 }
                 Err(error @ BrokerHostError::BrokerStopping) => {
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
-                    let ProviderFailureDetail { code, message } = dekopon_broker::broker_stopping();
-                    let error = dekopon_broker_protocol::ComponentFailure { code, message };
+                    let error = dekopon_broker_protocol::ComponentFailure {
+                        code: dekopon_broker_protocol::ERROR_BROKER_STOPPING.to_owned(),
+                        message: "The broker is restarting. Nothing ran. Run it again in a moment."
+                            .to_owned(),
+                    };
                     return answer_run(&mut stream, limits, RunOutcome::Refused { error }).await;
                 }
                 Err(error @ BrokerHostError::UnknownCommandWord { .. }) => {
@@ -827,7 +829,7 @@ async fn handle(
                         limits,
                         RunOutcome::Refused {
                             error: dekopon_broker_protocol::ComponentFailure {
-                                code: "host-memory-budget".to_owned(),
+                                code: dekopon_broker_protocol::ERROR_HOST_MEMORY.to_owned(),
                                 // The agent is shown the message and never the code.
                                 message: "host-memory-budget: The broker is out of memory right now. Nothing ran. Try again in a moment.".to_owned(),
                             },
@@ -842,7 +844,7 @@ async fn handle(
                         limits,
                         RunOutcome::Refused {
                             error: dekopon_broker_protocol::ComponentFailure {
-                                code: "command-failed".to_owned(),
+                                code: dekopon_broker_protocol::ERROR_COMMAND_FAILED.to_owned(),
                                 message: "command word could not be run".to_owned(),
                             },
                         },

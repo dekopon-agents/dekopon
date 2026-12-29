@@ -103,6 +103,9 @@ pub const ERROR_STORAGE_ABSENT: &str = "storage-absent";
 pub const MAX_CARRIED_THREADS: usize = 8_000;
 
 pub const ERROR_CAPACITY_EXHAUSTED: &str = "capacity-exhausted";
+pub const ERROR_HOST_MEMORY: &str = "host-memory-budget";
+pub const ERROR_BROKER_STOPPING: &str = "broker-stopping";
+pub const ERROR_COMMAND_FAILED: &str = "command-failed";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ProtocolVersion {

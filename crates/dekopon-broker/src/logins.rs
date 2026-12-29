@@ -252,7 +252,10 @@ pub(crate) fn credential_failure(
             return source.failure.into();
         }
         CredentialFailure::Binding => ("secret-authorization", None),
-        CredentialFailure::Stopping => ("broker-stopping", Some(broker_stopping())),
+        CredentialFailure::Stopping => (
+            dekopon_broker_protocol::ERROR_BROKER_STOPPING,
+            Some(broker_stopping()),
+        ),
         CredentialFailure::Preconditions(detail) => ("vm-precondition-failed", Some(detail)),
         CredentialFailure::Material { secret, source } => {
             warn_unusable_secret(&secret, &source, invocation);

@@ -22,7 +22,7 @@ use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
 use dekopon_core::error_chain;
 use dekopon_storage_host::{
     Durability, OpenOptions, StorageBounds, StorageCopyError, StorageGrantRequest, StorageHost,
-    StorageHostError, StorageLimits, copy_agent_database,
+    StorageHostError, StorageLimit, StorageLimits, copy_agent_database,
 };
 use dekopon_test_support::{CaptureLayer, snapshot_tree};
 use tempfile::TempDir;
@@ -505,7 +505,7 @@ fn exact_file_quota_succeeds_and_one_byte_overflow_mutates_nothing() {
     let mut transaction = host.begin(grant).expect("transaction");
     assert!(matches!(
         save(&mut transaction, "shared.db", 11, b"0"),
-        Err(StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::FileBytes(11)))
     ));
     transaction.abort();
 
@@ -550,7 +550,10 @@ fn namespace_housekeeping_quota_denial_precedes_every_mutation() {
         "namespace-housekeeping-denied",
         StorageAccess::ReadOnly,
     ));
-    assert!(matches!(result, Err(StorageHostError::QuotaExceeded)));
+    assert!(matches!(
+        result,
+        Err(StorageHostError::Limit(StorageLimit::NamespaceBytes(_)))
+    ));
     assert_eq!(before, tree_snapshot(&root));
     assert_eq!(
         fs::read_dir(root.join("namespaces"))
@@ -1050,7 +1053,10 @@ fn concurrent_namespace_and_root_caps_are_atomic_and_denials_are_byte_identical(
     assert_eq!(
         results
             .iter()
-            .filter(|result| matches!(result, Err(StorageHostError::QuotaExceeded)))
+            .filter(|result| matches!(
+                result,
+                Err(StorageHostError::Limit(StorageLimit::RootBytes))
+            ))
             .count(),
         1
     );
@@ -1070,7 +1076,7 @@ fn concurrent_namespace_and_root_caps_are_atomic_and_denials_are_byte_identical(
             StorageAccess::ReadOnly,
             "c0123abc:1712345678.000300",
         )),
-        Err(StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::RootBytes))
     ));
     assert_eq!(tree_snapshot(&root), before);
     assert_eq!(logical_tree_usage(&root), exact);
@@ -1140,8 +1146,13 @@ fn two_folders_growing_at_once_never_pass_the_root_cap() {
         assert!(
             matches!(
                 pair,
-                (Ok(()), Err(StorageHostError::QuotaExceeded))
-                    | (Err(StorageHostError::QuotaExceeded), Ok(()))
+                (
+                    Ok(()),
+                    Err(StorageHostError::Limit(StorageLimit::RootBytes))
+                ) | (
+                    Err(StorageHostError::Limit(StorageLimit::RootBytes)),
+                    Ok(())
+                )
             ),
             "round {round}: {pair:?}"
         );
@@ -1191,7 +1202,7 @@ fn a_rename_fits_a_full_store_and_a_removal_makes_room() {
         .expect("a rename grows nothing");
     assert!(matches!(
         save(&mut moving, "extra.db", 0, b""),
-        Err(StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::RootBytes))
     ));
     moving
         .vfs_remove("new.db", Durability::Full)
@@ -1273,7 +1284,7 @@ fn open_files_share_one_ceiling_across_runs() {
     let before = tree_snapshot(&root);
     assert!(matches!(
         second.vfs_open("a.db", create),
-        Err(StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::OpenFiles))
     ));
     assert_eq!(tree_snapshot(&root), before);
     first.vfs_close(file).expect("close");
@@ -1376,9 +1387,10 @@ fn a_copy_that_does_not_fit_is_refused_before_it_makes_a_folder() {
 }
 
 #[test]
-fn write_budgets_refuse_before_any_byte_changes() {
+fn storage_operation_limits_refuse_before_any_byte_changes() {
     let (_temporary, root) = fixture();
     let bounds = StorageBounds {
+        read_bytes_per_call: 64,
         write_bytes_per_call: 4,
         ..StorageBounds::default()
     };
@@ -1391,10 +1403,24 @@ fn write_budgets_refuse_before_any_byte_changes() {
         )
         .expect("writer");
     save(&mut writer, "shared.db", 0, b"0123").expect("write at the call limit");
+    let file = writer
+        .vfs_open(
+            "shared.db",
+            OpenOptions {
+                read: true,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
     let before = tree_snapshot(&root);
     assert!(matches!(
+        writer.vfs_read_at(file, 0, 128),
+        Err(StorageHostError::Limit(StorageLimit::ReadBytes(64)))
+    ));
+    writer.vfs_close(file).unwrap();
+    assert!(matches!(
         save(&mut writer, "shared.db", 4, b"45678"),
-        Err(StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::WriteBytes(4)))
     ));
     assert_eq!(tree_snapshot(&root), before);
     save(&mut writer, "shared.db", 4, b"4567").expect("a second write at the call limit");
@@ -1894,7 +1920,7 @@ fn empty_positional_growth_matches_live_reads_stat_and_reopen() {
     let before = tree_snapshot(&root);
     assert!(matches!(
         writer.vfs_write_at(handle, 9, b""),
-        Err(StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::FileBytes(8)))
     ));
     assert_eq!(tree_snapshot(&root), before);
     writer.abort();

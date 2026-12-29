@@ -492,9 +492,8 @@ impl From<&CapabilityCallResult> for ExitCode {
             }
             CapabilityCallResult::Exited { status, .. } => Self::from(status.get()),
             CapabilityCallResult::Failed { .. } => Self::FAILURE,
-            CapabilityCallResult::Denied { .. } | CapabilityCallResult::Unanswered { .. } => {
-                Self::DENIED
-            }
+            CapabilityCallResult::Denied { .. } => Self::DENIED,
+            CapabilityCallResult::Unanswered { .. } => Self::UNCERTAIN,
             CapabilityCallResult::NotFound => Self::NOT_FOUND,
         }
     }
@@ -1685,6 +1684,8 @@ mod tests {
         assert_eq!(ExitCode::SUCCESS.get(), 0);
         assert_eq!(ExitCode::FAILURE.get(), 1);
         assert_eq!(ExitCode::SYNTAX.get(), 2);
+        assert_eq!(ExitCode::UNCERTAIN.get(), 5);
+        assert_eq!(ExitCode::TEMPORARY.get(), 75);
         assert_eq!(ExitCode::TIMEOUT.get(), 124);
         assert_eq!(ExitCode::DENIED.get(), 126);
         assert_eq!(ExitCode::NOT_FOUND.get(), 127);
@@ -1708,6 +1709,12 @@ mod tests {
                 reason: "policy".to_owned()
             }),
             ExitCode::DENIED
+        );
+        assert_eq!(
+            ExitCode::from(&CapabilityCallResult::Unanswered {
+                reason: "lost".to_owned()
+            }),
+            ExitCode::UNCERTAIN
         );
         assert_eq!(
             ExitCode::from(&CapabilityCallResult::NotFound),

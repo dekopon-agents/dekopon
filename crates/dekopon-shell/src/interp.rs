@@ -3450,16 +3450,10 @@ impl<'a> Evaluator<'a> {
                 },
                 stdout_sink,
             ),
-            Resolution::ProviderCommand => {
-                let call = crate::RunCall {
-                    word: command.to_owned(),
-                    argv: typed_arguments.to_vec(),
-                };
-                let outcome = self.run_provider(call, input, stdout_sink);
-                self.completed(outcome)
-            }
-            Resolution::NotFound => {
-                if let Some(path) = command.strip_prefix("./") {
+            Resolution::ProviderCommand | Resolution::NotFound => {
+                if let Resolution::NotFound = resolution
+                    && let Some(path) = command.strip_prefix("./")
+                {
                     return self.failed(CommandFailure::Status {
                         message: format!(
                             "dekopon-shell: {command}: a file isn't run by its path; run it as `bash {path}`"
@@ -3471,16 +3465,8 @@ impl<'a> Evaluator<'a> {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
                 };
-                match self.run_provider(call, input, stdout_sink) {
-                    Err(CommandFailure::Fatal(FatalError::Limit(
-                        error @ LimitExceeded::ShellThreads { .. },
-                    ))) => {
-                        tracing::debug!(?error, "shell.command.unresolved.thread_limit");
-                        self.write_line(&crate::command_not_found(command));
-                        Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)))
-                    }
-                    outcome => self.completed(outcome),
-                }
+                let outcome = self.run_provider(call, input, stdout_sink);
+                self.completed(outcome)
             }
         }
     }
@@ -3617,22 +3603,12 @@ impl<'a> Evaluator<'a> {
                     self.write_line(line);
                 }
             }
-            CapabilityCallResult::Denied { reason }
-            | CapabilityCallResult::Unanswered { reason } => {
+            CapabilityCallResult::Unanswered { .. }
+            | CapabilityCallResult::Denied { .. }
+            | CapabilityCallResult::Failed { .. }
+            | CapabilityCallResult::NotFound => {
                 return Err(CommandFailure::Status {
-                    message: denied(&capability, &reason),
-                    status,
-                });
-            }
-            CapabilityCallResult::Failed { error, detail } => {
-                return Err(CommandFailure::Status {
-                    message: call_failed(&capability, &error, detail.as_ref()),
-                    status,
-                });
-            }
-            CapabilityCallResult::NotFound => {
-                return Err(CommandFailure::Status {
-                    message: call_not_found(&capability),
+                    message: ended_call(&capability, &result),
                     status,
                 });
             }
@@ -5581,9 +5557,8 @@ fn ended_call(name: &str, result: &CapabilityCallResult) -> String {
         CapabilityCallResult::Exited { status, stderr } => {
             format!("{name}: exited {status}: {}", stderr.trim_end())
         }
-        CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason } => {
-            denied(name, reason)
-        }
+        CapabilityCallResult::Denied { reason } => denied(name, reason),
+        CapabilityCallResult::Unanswered { reason } => format!("{name}: {reason}"),
         CapabilityCallResult::Failed { error, detail } => call_failed(name, error, detail.as_ref()),
         CapabilityCallResult::NotFound => call_not_found(name),
     }

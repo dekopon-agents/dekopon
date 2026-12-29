@@ -18,7 +18,8 @@ mod common;
 use common::{save, size};
 use dekopon_capability::{StorageAccess, StorageInterface, StorageRetention, StorageScope};
 use dekopon_storage_host::{
-    RetentionPolicies, StorageGrantRequest, StorageHost, StorageHostError, StorageLimits,
+    RetentionPolicies, StorageGrantRequest, StorageHost, StorageHostError, StorageLimit,
+    StorageLimits,
 };
 use dekopon_test_support::{CaptureLayer, Record, snapshot_tree};
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -357,7 +358,7 @@ fn an_old_private_folder_is_kept_quietly_and_still_counts() {
     assert!(used > empty);
     assert!(matches!(
         new_folder(used),
-        Err(dekopon_storage_host::StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::RootBytes))
     ));
     assert!(matches!(new_folder(used + 32 * 1024), Ok(())));
 }
@@ -400,7 +401,7 @@ fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_r
     };
     assert!(matches!(
         second(),
-        Err(dekopon_storage_host::StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::RootBytes))
     ));
     old_marker(&base(&root, &token).join("last-used"));
     assert_eq!(host.sweep(&RetentionPolicies::new()).unwrap().deleted, 0);
@@ -724,7 +725,7 @@ fn partial_sweep_preserves_metadata_and_releases_quota() {
                 assert!(
                     matches!(
                         save(&mut before, "extra.db", 0, b"extra"),
-                        Err(dekopon_storage_host::StorageHostError::QuotaExceeded)
+                        Err(StorageHostError::Limit(StorageLimit::RootBytes))
                     ),
                     "{ceiling:?}"
                 );
