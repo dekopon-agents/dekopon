@@ -2944,6 +2944,7 @@ impl BrokerHostError {
                 exit
             }
             Self::UnknownCommandWord { .. } => SpanOutcome::ExitedNonzero,
+            Self::PeerDisconnected => SpanOutcome::Cancelled,
             Self::BrokerStopping => SpanOutcome::OutcomeUnknown,
             Self::HostCallRejected { reason, .. } => reason.span_outcome(),
             Self::Timeout { .. }
@@ -2992,7 +2993,6 @@ impl BrokerHostError {
                 ..
             }
             | Self::Storage { .. }
-            | Self::PeerDisconnected
             | Self::AssetInput { .. }
             | Self::NoProviders
             | Self::InvalidLimit { .. }

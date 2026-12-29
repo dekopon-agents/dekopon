@@ -15,7 +15,7 @@ use dekopon_broker_host::{
     STDERR_TRUNCATION_MARKER, StdioTrap, Streams, ZERO_FAILURE_STATUS_NOTE,
 };
 use dekopon_capability::{AuthorizedInvocation, ExecutionConstraints, broker::AuthorizationGate};
-use dekopon_core::{Actor, AgentId, InvocationId, TraceId};
+use dekopon_core::{Actor, AgentId, InvocationId, SpanOutcome, TraceId};
 use serde_json::json;
 
 const BUFFER: u32 = 4096;
@@ -237,7 +237,8 @@ async fn a_spinning_guest_yields_to_its_deadline_and_peer_cancellation() {
     let registry = BrokerProviderRegistry::load([component.path()], limits)
         .await
         .unwrap();
-    for cancel in [false, true] {
+    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+    for (cancel, outcome) in [(false, "timed_out"), (true, "cancelled")] {
         let (stdout, peer) = UnixStream::pair().unwrap();
         peer.set_nonblocking(true).unwrap();
         let mut peer = tokio::net::UnixStream::from_std(peer).unwrap();
@@ -268,6 +269,8 @@ async fn a_spinning_guest_yields_to_its_deadline_and_peer_cancellation() {
             (cancel, *failure.error),
             (true, BrokerHostError::PeerDisconnected) | (false, BrokerHostError::Timeout { .. })
         ));
+        spans.assert_outcome("provider.invoke", outcome);
+        spans.clear();
     }
 }
 
@@ -332,6 +335,7 @@ async fn a_disconnected_peer_cancels_a_parked_read_and_closes_stdout() {
         .expect("peer cancellation is prompt")
         .expect_err("cancelled guest is not a success");
     assert!(matches!(*failure.error, BrokerHostError::PeerDisconnected));
+    assert_eq!(failure.error.span_outcome(), SpanOutcome::Cancelled);
     assert!(capture.join().unwrap().is_empty());
 }
 
