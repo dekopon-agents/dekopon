@@ -219,6 +219,30 @@ async fn action_group_edits_swap_room_and_principal_tools_and_their_login_togeth
 }
 
 #[tokio::test]
+async fn reloading_an_unknown_group_member_warns_once_by_group_and_command() {
+    let mut deployment = deployment();
+    deployment.document["actionGroups"] = json!({"ops:web":[FETCH]});
+    deployment.document["toolSets"]["read"]["actions"] = json!(["ops:web"]);
+    let owner = deployment.serving().await;
+    let captured = CaptureLayer::new();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    deployment.document["actionGroups"]["ops:web"] = json!([FETCH, "http-probe.ftech"]);
+    deployment.reload(&owner).await;
+    assert_eq!(reloaded(&owner).await.1, Reload::Unchanged);
+    let warnings = captured.events_where(
+        "dekopon_brokerd::audit",
+        &[("audit.event", "policy.name.unresolved")],
+    );
+    let [warning] = warnings.as_slice() else {
+        panic!("{}", captured.events_text())
+    };
+    assert_eq!(warning.field("policy.id"), Some("actionGroups.ops:web"));
+    assert_eq!(warning.field("name.kind"), Some("capability"));
+    assert_eq!(warning.field("name"), Some("http-probe.ftech"));
+}
+
+#[tokio::test]
 async fn unknown_action_group_members_warn_by_group_and_grant_nothing_unless_declared() {
     let mut deployment = deployment();
     deployment.document["actionGroups"] =

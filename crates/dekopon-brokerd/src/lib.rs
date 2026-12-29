@@ -673,9 +673,7 @@ impl Coordination {
             Loaded::Candidate(next) => Arc::<Candidate>::from(next),
         };
         for warning in &report.warnings {
-            if let StartupWarning::SecretLint(_) = warning {
-                warning.log();
-            }
+            warning.log_on_reload();
         }
         next.ready
             .scheduled
@@ -2127,6 +2125,23 @@ pub enum StartupWarning {
 }
 
 impl StartupWarning {
+    fn log_on_reload(&self) {
+        match self {
+            Self::SecretLint(_) | Self::UnresolvedPolicyName { .. } => self.log(),
+            Self::UnloadedCapability(_)
+            | Self::Broker(_)
+            | Self::CredentialsUnchecked
+            | Self::SecretRequired { .. }
+            | Self::RefusedCommand(_)
+            | Self::IdentitiesRequired
+            | Self::Skipped { .. }
+            | Self::RelaxedVerification { .. }
+            | Self::ScopeKinds { .. }
+            | Self::AccessWithoutPreviousLock
+            | Self::AccessComparisonFailed { .. } => {}
+        }
+    }
+
     fn log(&self) {
         match self {
             Self::UnresolvedPolicyName { policy, kind, name } => dekopon_core::warn_event!(
