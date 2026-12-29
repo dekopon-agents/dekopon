@@ -63,7 +63,7 @@ use crate::{
     memory::{
         generation::{Deferred, PostReply},
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
-        record::{GrantDigest, RetirementTold, RoomMessage},
+        record::{GrantDigest, PriorFiles, RetirementTold, RoomMessage},
     },
     message_status::{Tracking, TurnEnd},
     metering::{ChatProviderGovernor, Reports},
@@ -2846,6 +2846,18 @@ struct PromptFrame<'a> {
 }
 
 impl PromptFrame<'_> {
+    fn notice_bytes(&self) -> usize {
+        self.delivery.map_or(0, |notice| notice.len() + 1)
+            + self.stop.map_or(0, |notice| notice.len() + 1)
+    }
+
+    fn post<'a>(&self, request: &'a str) -> &'a str {
+        request
+            .split_once('\n')
+            .and_then(|(_, body)| body.get(self.notice_bytes()..))
+            .unwrap_or("")
+    }
+
     fn inventory_prompt(
         &self,
         text: &str,
@@ -2853,7 +2865,7 @@ impl PromptFrame<'_> {
         native_inputs: asset::NativeInputs,
         reader: asset::TextReader,
         notice_bytes: usize,
-    ) -> String {
+    ) -> (String, std::ops::Range<usize>) {
         let original_text = text;
         let text = if text.trim().is_empty() { "" } else { text };
         let separator = if text.is_empty() { "" } else { "\n\n" };
@@ -2870,11 +2882,23 @@ impl PromptFrame<'_> {
         debug_assert!(note.bytes <= budget);
         if note.listed == 0 && !registered.arrived.is_empty() {
             let files = asset::arrival_markers(registered);
-            bound_inbound(&format!("{}{separator}{text}", files.trim_start()))
+            (
+                bound_inbound(&format!("{}{separator}{text}", files.trim_start())),
+                0..0,
+            )
         } else if note.text.is_empty() {
-            original_text.to_owned()
+            (original_text.to_owned(), 0..0)
         } else {
-            format!("{text}{separator}{}", note.text)
+            let at = text.len() + separator.len();
+            let start = if note.prior == (0..note.text.len()) {
+                text.len()
+            } else {
+                at + note.prior.start
+            };
+            (
+                format!("{text}{separator}{}", note.text),
+                start..at + note.prior.end,
+            )
         }
     }
 
@@ -2885,10 +2909,10 @@ impl PromptFrame<'_> {
         native_inputs: asset::NativeInputs,
         reader: asset::TextReader,
         path: InventoryPath,
-    ) -> String {
-        let reserved = self.delivery.map_or(0, |notice| notice.len() + 1)
-            + self.stop.map_or(0, |notice| notice.len() + 1);
-        let text = self.inventory_prompt(text, registered, native_inputs, reader, reserved);
+    ) -> (String, std::ops::Range<usize>) {
+        let reserved = self.notice_bytes();
+        let (text, prior) =
+            self.inventory_prompt(text, registered, native_inputs, reader, reserved);
         let text = match path {
             InventoryPath::Turn | InventoryPath::Follow => match self.stop {
                 Some(notice) => bound_inbound(&format!("{notice}\n{text}")),
@@ -2903,7 +2927,14 @@ impl PromptFrame<'_> {
             },
             InventoryPath::Steer => text,
         };
-        attributed_prompt(self.participant, &text)
+        let header = attribution_header(self.participant);
+        let prompt = bound_inbound(&format!("{header}{text}"));
+        let prefix = header.len()
+            + match path {
+                InventoryPath::Steer => 0,
+                InventoryPath::Turn | InventoryPath::Follow => reserved,
+            };
+        (prompt, prefix + prior.start..prefix + prior.end)
     }
 }
 
@@ -4090,7 +4121,7 @@ impl SessionSteers {
         let registered =
             self.store
                 .register_assets(&self.access, steer.assets, Instant::now(), self.listing);
-        let prompt = PromptFrame {
+        let (prompt, _) = PromptFrame {
             inventory: Some(&self.inventory),
             participant,
             delivery: self.delivery_notice.as_deref(),
@@ -5210,14 +5241,14 @@ async fn session_turn(
     let inbound = job.map_or(inbound, |job| {
         &inbound[..inbound.floor_char_boundary(job.metadata)]
     });
-    let render_request = |inventory, delivery: Option<&str>, stop: Option<&str>| {
-        let text = PromptFrame {
-            inventory,
-            participant: participant.as_ref(),
-            delivery,
-            stop,
-        }
-        .inventory(
+    let frame = PromptFrame {
+        inventory: Some(&inventory),
+        participant: participant.as_ref(),
+        delivery: delivery_notice.as_deref(),
+        stop: stop_notice.as_deref(),
+    };
+    let render_request = |frame: &PromptFrame<'_>| {
+        let (text, prior) = frame.inventory(
             inbound,
             &registered,
             native_inputs,
@@ -5228,18 +5259,31 @@ async fn session_turn(
                 InventoryPath::Turn
             },
         );
-        participants::with_handle(text, asker_handle)
+        (participants::with_handle(text, asker_handle), prior)
     };
-    let mut text = render_request(
-        Some(&inventory),
-        delivery_notice.as_deref(),
-        stop_notice.as_deref(),
-    );
+    let (mut text, mut prior) = render_request(&frame);
     let as_sent = journaled
-        && room_message.as_ref().is_none_or(|(_, post)| match post {
-            SlackRoomText::WithPreview(_) => true,
-            SlackRoomText::Authored(authored) => message.text == *authored,
-        });
+        && room_message
+            .as_ref()
+            .is_none_or(|(_, post)| post.room_visible(&message.text));
+    let time = companion(Opening::Time(time_reference));
+    let opens = slack_history::opening_post(
+        route,
+        message,
+        &frame,
+        journaled.then_some(text.as_str()),
+        time.as_deref(),
+    )
+    .map(|(message, text)| running::Opens {
+        stem: room_key.journal_stem(),
+        message,
+        text,
+    });
+    let job_metadata = job.map(|job| {
+        let metadata = crate::jobs::fit_notice(&mut text, &job.result);
+        prior.end = prior.end.min(metadata);
+        metadata
+    });
     let defer_on_refusal = |notice: &PendingNotice| !shared_room || notice.is_delivery();
     let mut refused_request = if as_sent
         && (delivery_notice.is_some()
@@ -5252,14 +5296,29 @@ async fn session_turn(
             .filter(|(_, notice)| !defer_on_refusal(notice))
             .filter_map(|(_, notice)| render_notice(notice))
             .reduce(join);
-        Some(render_request(None, None, stop.as_deref()))
+        if shared_room {
+            let post = frame.post(&text);
+            Some(match stop {
+                Some(stop) => attributed_prompt(frame.participant, &format!("{stop}\n{post}")),
+                None => attributed_prompt(frame.participant, post),
+            })
+        } else {
+            Some(
+                render_request(&PromptFrame {
+                    inventory: None,
+                    delivery: None,
+                    stop: stop.as_deref(),
+                    ..frame
+                })
+                .0,
+            )
+        }
     } else {
         None
     };
     // The file list and speaker can cut more of the output than the notice did; a room replays that cut.
-    let shown_notice = job.map(|job| {
-        let metadata = crate::jobs::fit_notice(&mut text, &job.result);
-        if let Some(clean) = &mut refused_request {
+    let shown_notice = job_metadata.map(|metadata| {
+        if !shared_room && let Some(clean) = &mut refused_request {
             crate::jobs::push_window(
                 clean,
                 &text[metadata..],
@@ -5285,7 +5344,7 @@ async fn session_turn(
             request_end = text.len();
         }
     }
-    if let Some(time) = companion(Opening::Time(time_reference)) {
+    if let Some(time) = time {
         text.push_str("\n\n");
         text.push_str(&time);
     }
@@ -5392,7 +5451,7 @@ async fn session_turn(
             overheard::Introduction::Registered(participant.clone()),
         );
     }
-    let mut opening_previews = if shared_room && as_sent {
+    let mut opening_previews = if as_sent && (shared_room || opens.is_some()) {
         slack_history::Previews::default()
     } else {
         slack_history::Previews::for_post(message, &text)
@@ -5406,6 +5465,16 @@ async fn session_turn(
         .into_iter()
         .map(|heard| (heard.text, heard.room))
         .unzip();
+    if as_sent
+        && !prior.is_empty()
+        && let Some((source, _)) = &mut room_message
+    {
+        source.prior_files = Some(PriorFiles {
+            post: before.iter().flatten().count(),
+            trailing: text.len() - prior.end,
+            bytes: prior.len(),
+        });
+    }
     let text = message.tracking.time_line(text);
     if let Some(missed) = missed {
         earlier.insert(0, missed.note());
@@ -5664,14 +5733,6 @@ async fn session_turn(
     let session_attachments = Arc::clone(&attachments);
     let progress_sink = Arc::clone(&sink) as Arc<dyn ProgressSink>;
     let calls = CallBudget::new(limits.max_capability_calls);
-    let opens =
-        slack_history::opening_post(route, message, participant.as_ref()).map(|(message, text)| {
-            running::Opens {
-                stem: room_key.journal_stem(),
-                message,
-                text,
-            }
-        });
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
         let mut helpers = cancellation.helper_turn(&memory_stem, Arc::downgrade(&turn));
@@ -6025,7 +6086,7 @@ async fn session_turn(
                 },
                 opening: opening.clone(),
             }),
-        opens,
+        opens: opens.clone(),
     });
     let may_follow = runner
         .gate
@@ -6723,8 +6784,11 @@ async fn session_turn(
                     }
                 });
                 if slack_history::opens_private_room(route, message, deferred)
-                    && let Some((source, text)) =
-                        slack_history::opening_post(route, message, participant.as_ref())
+                    && let Some(running::Opens {
+                        message: source,
+                        text,
+                        ..
+                    }) = opens
                 {
                     let mut turn = captured.clone();
                     // What preceded this post is a fact about its speaker's grants, not a post.
@@ -8553,7 +8617,7 @@ mod inventory_prompt_tests {
             }
             InventoryPath::Turn | InventoryPath::Follow => text,
         };
-        let prompt = PromptFrame {
+        let (prompt, _) = PromptFrame {
             inventory: None,
             participant: Some(&participant),
             delivery: Some(&delivery),
@@ -8608,7 +8672,7 @@ mod inventory_prompt_tests {
                 - 2
                 - expected_note.len(),
         );
-        let prompt = PromptFrame {
+        let (prompt, prior) = PromptFrame {
             inventory: None,
             participant: Some(&participant),
             delivery: None,
@@ -8628,6 +8692,10 @@ mod inventory_prompt_tests {
                 attribution_header(Some(&participant)),
                 text
             )
+        );
+        assert_eq!(
+            &prompt[prior],
+            expected_note.split_once("\n  chat-asset:200").unwrap().0
         );
         assert_eq!(bound_inbound(&prompt), prompt);
     }

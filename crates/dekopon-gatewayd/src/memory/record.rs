@@ -73,6 +73,17 @@ pub(crate) struct RoomMessage {
     pub native_root: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_files: Option<PriorFiles>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PriorFiles {
+    pub post: usize,
+    // Prefixes can change on refusal or when a late preview arrives.
+    pub trailing: usize,
+    pub bytes: usize,
 }
 
 impl RoomMessage {

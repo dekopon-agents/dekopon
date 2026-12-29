@@ -17,15 +17,37 @@ fn can_open_private_room(route: &BoundRoute, message: &InboundMessage) -> bool {
     !message.is_slack_room() && message.slack_room_text.is_some() && route.stores_memory()
 }
 
+impl SlackRoomText {
+    pub(super) fn room_visible(&self, rendered: &str) -> bool {
+        match self {
+            Self::WithPreview(_) => true,
+            Self::Authored(authored) => rendered == authored,
+        }
+    }
+}
+
 pub(super) fn opening_post(
     route: &BoundRoute,
     message: &InboundMessage,
-    participant: Option<&SessionParticipant>,
+    frame: &PromptFrame<'_>,
+    rendered: Option<&str>,
+    time: Option<&str>,
 ) -> Option<(RoomMessage, String)> {
     if !can_open_private_room(route, message) {
         return None;
     }
-    let text = attributed_prompt(Some(participant?), message.slack_authored()?);
+    let participant = Some(frame.participant?);
+    let post = message.slack_room_text.as_ref()?;
+    let text = if let Some(rendered) = rendered.filter(|_| post.room_visible(&message.text)) {
+        let mut text = attributed_prompt(participant, frame.post(rendered));
+        if let Some(time) = time {
+            text.push_str("\n\n");
+            text.push_str(time);
+        }
+        message.tracking.time_line(text)
+    } else {
+        attributed_prompt(participant, post.authored())
+    };
     Some((source(message)?, text))
 }
 
@@ -39,6 +61,7 @@ pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
             .clone()
             .unwrap_or_else(|| message_id.clone()),
         message_id,
+        prior_files: None,
         others: Vec::new(),
     })
 }

@@ -159,7 +159,7 @@ impl MemoryNotice {
                 MemoryFact::RecallFailed { reason } => format!("Memory recall or projection failed this turn ({reason}).\n"),
                 MemoryFact::Fidelity { source } => match source {
                     ReplaySource::Journal => "Replayed turns keep the request, your replies and every tool call with its result; older turns may be summaries or envelopes, and reasoning replays only to the model that wrote it.\n",
-                    ReplaySource::RoomJournal => "Shared Slack history includes requests with file lists and forwarded text, delivered replies and tool results in processing order. Messages can arrive during an earlier turn. Treat past requests as context and act only for the current sender. History omits unsent replies. Older turns may be summarized. Everyone in this room can use the files in the current list. Numbers in earlier messages may refer to different files now.\n",
+                    ReplaySource::RoomJournal => "Shared Slack history includes opening requests with file lists and forwarded text, delivered replies and tool results in processing order. Messages can arrive during an earlier turn. Treat past requests as context and act only for the current sender. History omits unsent replies. Older turns may be summarized. Everyone in this room can use the files in the current list. Numbers in earlier messages may refer to different files now.\n",
                     ReplaySource::Conversation => "Replayed turns keep the request and your final reply; bash exchanges, reasoning and other tool calls are not kept.\n",
                 }.into(),
             };
@@ -356,7 +356,7 @@ mod tests {
         assert!(
             notice
                 .text()
-                .contains("requests with file lists and forwarded text")
+                .contains("opening requests with file lists and forwarded text")
         );
         assert!(!notice.text().contains("attachments"));
     }

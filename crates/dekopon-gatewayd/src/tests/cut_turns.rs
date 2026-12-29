@@ -79,6 +79,23 @@ impl World {
         self.see(|chats| shown(chats.asked.last().unwrap()))
     }
 
+    fn forwarded_request(&self) -> Value {
+        self.see(|chats| {
+            chats
+                .asked
+                .last()
+                .unwrap()
+                .iter()
+                .find(|item| {
+                    item["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(TITLE))
+                })
+                .unwrap()
+                .clone()
+        })
+    }
+
     fn scripts_here(&self) -> usize {
         self.logs
             .events_where(
@@ -599,20 +616,7 @@ async fn a_cut_request_in_a_shared_chat_goes_on_in_the_same_history() {
             );
             add_preview(&mut request);
             world.asleep_in(&request).await;
-            let post = world.see(|chats| {
-                chats
-                    .asked
-                    .last()
-                    .unwrap()
-                    .iter()
-                    .find(|item| {
-                        item["content"]
-                            .as_str()
-                            .is_some_and(|text| text.contains(TITLE))
-                    })
-                    .unwrap()
-                    .clone()
-            });
+            let post = world.forwarded_request();
             first.end().await;
             world.append(&[json!({"helper": 7})]);
             let second = world.start().await;
@@ -672,6 +676,8 @@ async fn a_follow_the_cut_turn_asked_for_holds() {
         });
         let mut request = said(channel, None, ASKER, "<@U0BOTBOT> watch this release");
         if channel == PRIVATE {
+            request["files"] = json!([{"id":"F0123", "name":"orchard.pdf", "mimetype":"application/pdf", "size":8,
+                "url_private_download":"https://files.slack.com/files-pri/orchard.pdf"}]);
             add_preview(&mut request);
         }
         world.say(&request);
@@ -682,16 +688,7 @@ async fn a_follow_the_cut_turn_asked_for_holds() {
             .await;
         world.observation_window().await;
         first.end().await;
-        if channel == PRIVATE {
-            assert!(world.shown().contains(TITLE));
-            let previews: Vec<_> = world
-                .written()
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                .filter(|row| row.get("previewsSent").is_some())
-                .collect();
-            assert_eq!(previews, [json!({"previewsSent": [ts(&request)]})]);
-        }
+        let opening = (channel == PRIVATE).then(|| world.forwarded_request());
         let second = world.start().await;
         world.answers(2).await;
         second.stop().await;
@@ -707,10 +704,14 @@ async fn a_follow_the_cut_turn_asked_for_holds() {
             &world.shown(),
             &["watch this release", NOTE, "answer 3", "it is out now"],
         );
-        if channel == PRIVATE {
-            let shown = world.shown();
-            assert_eq!(shown.matches(MARKER).count(), 1, "{shown}");
-            assert!(!shown.contains(TITLE), "{shown}");
+        if let Some(opening) = opening {
+            assert!(opening["content"].as_str().unwrap().contains("orchard.pdf"));
+            assert!(
+                world.see(|chats| chats.asked.last().unwrap().contains(&opening)),
+                "{}",
+                world.shown()
+            );
+            assert!(!world.shown().contains(MARKER));
         }
         third.stop().await;
     }

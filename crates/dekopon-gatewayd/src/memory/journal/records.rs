@@ -874,6 +874,73 @@ fn order_room_rows(rows: &mut [(&Arc<File>, &Head)]) -> Result<u64, JournalError
     Ok(next_asset_id)
 }
 
+fn escaped_len(text: &str) -> Result<u64, JournalError> {
+    let mut count = Counted(0);
+    serde_json::to_writer(&mut count, text).map_err(corrupt)?;
+    Ok(count.0 - 2)
+}
+
+fn omit_prior_files(
+    body: &mut SliceReader<'_>,
+    header: &mut Header,
+    out: &mut impl Write,
+) -> Result<(), JournalError> {
+    let Some(prior) = header
+        .room_message
+        .as_mut()
+        .and_then(|room| room.prior_files.take())
+    else {
+        return Ok(());
+    };
+    let mut posts = header.spans.iter_mut().filter_map(|span| match span.field {
+        Field::User { original_bytes } | Field::Steer { original_bytes } => {
+            Some((span, original_bytes))
+        }
+        Field::Instruction { .. }
+        | Field::Assistant { .. }
+        | Field::Plain { .. }
+        | Field::Opaque { .. }
+        | Field::CallId
+        | Field::RejectedTool
+        | Field::Step
+        | Field::Arguments { .. }
+        | Field::Result { .. } => None,
+    });
+    let (span, original) = posts.nth(prior.post).ok_or(JournalError::DAMAGED)?;
+    let end = usize::try_from(original)
+        .map_err(|_invalid| JournalError::DAMAGED)?
+        .checked_sub(prior.trailing)
+        .filter(|end| *end <= BUFFER)
+        .ok_or(JournalError::DAMAGED)?;
+    let start = end.checked_sub(prior.bytes).ok_or(JournalError::DAMAGED)?;
+    let text = escaped_text(body.file, body.offset + span.rel_offset, span.len, end)?;
+    if start >= text.len() {
+        return Ok(());
+    }
+    let (prefix, files) = text.split_at_checked(start).ok_or(JournalError::DAMAGED)?;
+    let keep = span.rel_offset + escaped_len(prefix)?;
+    let skip = escaped_len(files)?;
+    if io::copy(&mut body.take(keep), out)? != keep {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
+    body.left = body.left.checked_sub(skip).ok_or(JournalError::DAMAGED)?;
+    body.offset += skip;
+    header.body_len -= skip;
+    span.len = span.len.checked_sub(skip).ok_or(JournalError::DAMAGED)?;
+    for later in header
+        .spans
+        .iter_mut()
+        .filter(|span| span.rel_offset > keep)
+    {
+        later.rel_offset = later
+            .rel_offset
+            .checked_sub(skip)
+            .ok_or(JournalError::DAMAGED)?;
+    }
+    header.summaries.fill(Slot::Queued);
+    Ok(())
+}
+
 impl Journal {
     pub(crate) fn adopt(
         &self,
@@ -986,7 +1053,11 @@ impl Journal {
                     offset: head.body_at,
                     left: header.body_len,
                 };
-                if io::copy(&mut body, &mut out)? != header.body_len {
+                if carried {
+                    omit_prior_files(&mut body, &mut header, &mut out)?;
+                }
+                let remaining = body.left;
+                if io::copy(&mut body, &mut out)? != remaining {
                     return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
                 }
                 serde_json::to_writer(&mut out, &HeaderLine { h: &header }).map_err(corrupt)?;

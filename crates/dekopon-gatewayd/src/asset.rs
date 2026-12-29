@@ -923,6 +923,7 @@ enum NoteLine {
 }
 
 pub(crate) struct InventoryNote {
+    pub prior: std::ops::Range<usize>,
     pub text: String,
     pub listed: usize,
     pub omitted: usize,
@@ -1053,11 +1054,17 @@ pub(crate) fn reference_note(
     } else {
         NOTE_HEADER.to_owned()
     };
+    // Arrivals get the newest IDs, so the older rows form one range before them.
+    let mut prior = 0;
     let mut full_shown = false;
     let mut complete = true;
     for asset in &inventory {
         let kind = NoteLine::for_asset(asset, native_inputs, reader);
-        let line = kind.render(asset, registered.arrived.contains(&asset.id));
+        let arrived = registered.arrived.contains(&asset.id);
+        let line = kind.render(asset, arrived);
+        if !arrived {
+            prior += line.len();
+        }
         full_shown |= kind.is_shown();
         if full.len() + line.len() + 1 + if full_shown { footer.len() } else { 0 } > budget {
             complete = false;
@@ -1073,6 +1080,11 @@ pub(crate) fn reference_note(
             full.push(']');
         }
         return InventoryNote {
+            prior: if registered.arrived.is_empty() {
+                0..full.len()
+            } else {
+                NOTE_HEADER.len()..NOTE_HEADER.len() + prior
+            },
             bytes: full.len(),
             text: full,
             listed: inventory.len(),
@@ -1087,6 +1099,7 @@ pub(crate) fn reference_note(
             String::new()
         };
         let first_line = text.len();
+        let mut prior = 0;
         let mut listed = 0;
         let mut shown = false;
         for asset in &inventory {
@@ -1107,6 +1120,9 @@ pub(crate) fn reference_note(
                 break;
             }
             text.insert_str(first_line, &line);
+            if !arrived {
+                prior += line.len();
+            }
             listed += 1;
             shown = next_shown;
         }
@@ -1135,6 +1151,11 @@ pub(crate) fn reference_note(
             omitted
         };
         InventoryNote {
+            prior: if text.is_empty() || registered.arrived.is_empty() {
+                0..text.len()
+            } else {
+                first_line..first_line + omitted_line.len() + prior
+            },
             bytes: text.len(),
             text,
             listed,
@@ -4486,6 +4507,7 @@ pub(crate) mod retention_tests {
                             author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
                             message_id: ts.to_owned(),
                             native_root: ts.to_owned(),
+                            prior_files: None,
                             others: Vec::new(),
                         }),
                         plan: None,

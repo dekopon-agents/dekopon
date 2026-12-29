@@ -657,6 +657,7 @@ fn fields_a_newer_release_added_anywhere_in_a_journal_are_ignored() {
         .unwrap(),
         message_id: "1".to_owned(),
         native_root: "1".to_owned(),
+        prior_files: None,
         others: Vec::new(),
     });
     record.assets.push(AssetRow {
@@ -1123,6 +1124,7 @@ fn an_adopted_record_is_renumbered_into_ts_order_with_its_running_slot_requeued(
             author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
             message_id: ts.to_owned(),
             native_root: ts.to_owned(),
+            prior_files: None,
             others: Vec::new(),
         });
         row.summaries = vec![
@@ -1208,9 +1210,46 @@ fn room_row(record: u64, ts: &str, at_ms: u64) -> TurnRecord {
         author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
         message_id: ts.to_owned(),
         native_root: ts.to_owned(),
+        prior_files: None,
         others: Vec::new(),
     });
     row
+}
+
+#[test]
+fn a_moved_post_loses_even_a_partly_captured_file_row_and_its_summary() {
+    let (from, into) = ("agent/room-from", "agent/room-into");
+    let prefix = "A quoted \"post\"\n";
+    let files = "hidden-🍊.png\n";
+    let suffix = "visible.png";
+    let text = format!("{prefix}{files}{suffix}");
+    for (cap, kept) in [
+        (prefix.len() + 8, prefix.to_owned()),
+        (text.len(), format!("{prefix}{suffix}")),
+    ] {
+        let (_dir, journal) = journal();
+        let mut row = room_row(1, "1700000000.000010", 1);
+        row.room_message.as_mut().unwrap().prior_files = Some(crate::memory::record::PriorFiles {
+            post: 1,
+            bytes: files.len(),
+            trailing: suffix.len(),
+        });
+        row.original.extend([
+            Item::Steer(Kept::new(&text, cap)),
+            Item::Assistant(Kept::new("answer", cap)),
+        ]);
+        row.summaries[0] = Slot::Generated(files.into());
+        journal.append_record(from, &row, Vec::new()).unwrap();
+        journal.adopt(from, into, |_| true, &mut |_| {}).unwrap();
+        let snapshot = journal.record_snapshot(into, true).unwrap().unwrap();
+        let head = &snapshot.records[0];
+        let copied = record_text(&snapshot.file, head, Some((0, 1024))).unwrap();
+        assert_eq!(
+            String::from_utf8(copied.selected).unwrap(),
+            format!("a\n🦀\\\"z\n{kept}\nanswer")
+        );
+        assert_eq!(head.header.summaries[0], Slot::Queued);
+    }
 }
 
 #[test]

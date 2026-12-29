@@ -3509,9 +3509,13 @@ async fn a_refused_room_request_keeps_its_speaker_and_defers_the_answer_warning_
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
     let api = refusing_draft();
     let driver = Arc::new(RecordingDriver::default());
+    let question = format!(
+        "refused question {}",
+        "x".repeat(crate::transport::MAX_INBOUND_TEXT_BYTES - 250)
+    );
     for (i, (user, text)) in [
         ("u2", "send"),
-        ("u2", "refused question"),
+        ("u2", question.as_str()),
         ("u1", "other"),
         ("u2", "next"),
         ("u2", "following"),
@@ -3519,7 +3523,12 @@ async fn a_refused_room_request_keeps_its_speaker_and_defers_the_answer_warning_
     .into_iter()
     .enumerate()
     {
-        let inbound = room_request(user, i, text);
+        let mut inbound = room_request(user, i, text);
+        if i == 0 {
+            inbound
+                .assets
+                .push(pending("earlier.pdf", "application/pdf", 8));
+        }
         let reply: Arc<dyn ChatDriver> = if i == 0 {
             slack(&api.base).driver()
         } else {
@@ -3529,10 +3538,20 @@ async fn a_refused_room_request_keeps_its_speaker_and_defers_the_answer_warning_
     }
     let other = models.prompt(2);
     assert!(prompt_notices(&other).is_empty());
-    assert!(other.iter().any(|(role, text)| role == "user"
-        && text == "[gateway: authenticated participant: bob]\nrefused question"));
     let prompt = models.prompt(3);
     let warning = "[gateway: Your previous answer was not delivered (Slack said msg_too_long). The person has not seen it.]";
+    let asked = super::slack_room_journal::sent_request(&models, 1);
+    assert!(asked.contains(warning) && asked.contains(&question));
+    assert!(!asked.contains("earlier.pdf"));
+    assert!(other.last().unwrap().1.contains("earlier.pdf"));
+    let expected = asked.replace(&format!("{warning}\n"), "");
+    assert!(expected.contains("authenticated participant: bob"));
+    assert!(
+        models.prompts.lock()[2]
+            .iter()
+            .map(message_text)
+            .any(|(role, text)| role == "user" && text == expected)
+    );
     assert_eq!(prompt_notices(&prompt), [warning]);
     assert_eq!(delivery_notices(&prompt.last().unwrap().1), [warning]);
     assert!(delivery_notices(&models.prompt(4).last().unwrap().1).is_empty());

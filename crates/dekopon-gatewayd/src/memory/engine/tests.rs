@@ -473,6 +473,7 @@ async fn a_record_renumbered_while_its_task_waits_in_a_full_queue_is_still_summa
             author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
             message_id: ts.to_owned(),
             native_root: ts.to_owned(),
+            prior_files: None,
             others: Vec::new(),
         });
         row.plan.as_mut().unwrap().parts.truncate(1);
@@ -567,6 +568,7 @@ fn room_row(
         author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
         message_id: ts.to_owned(),
         native_root: ts.to_owned(),
+        prior_files: None,
         others: Vec::new(),
     });
     row.plan.as_mut().unwrap().parts.truncate(summaries.len());

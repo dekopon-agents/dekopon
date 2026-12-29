@@ -1935,6 +1935,7 @@ async fn unanswered_room_messages_reset_the_pause_even_when_the_resumed_turn_is_
                     author: Subject::slack_user(TEAM, "u2").unwrap(),
                     message_id: id.into(),
                     native_root: id.into(),
+                    prior_files: None,
                     others: Vec::new(),
                 }),
             );
@@ -3888,6 +3889,8 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
     let mut preview = root.clone();
     preview.text = "[quoted Slack forward]\nPRIVATE-TITLE\n[/quoted Slack forward]".into();
     root.absorb(preview);
+    root.assets
+        .push(pending("orchard.pdf", "application/pdf", 8));
 
     let broker_directory = temporary();
     let journal = temporary();
@@ -3952,16 +3955,17 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
     )
     .await;
     assert_eq!(models.requests(), 3);
-    assert!(joined(&models.prompt(0)).contains("PRIVATE-TITLE"));
+    let first = sent_request(&models, 0);
+    let (opening, _) = first.split_once("\n\n[gateway: Memories open").unwrap();
+    assert!(opening.contains("PRIVATE-TITLE") && opening.contains("orchard.pdf"));
+    assert!(opening.contains("authenticated participant: alice"));
     let prompt = models.prompt(2);
-    assert!(joined(&prompt).contains("[gateway: Slack supplied a link preview]"));
-    assert!(!joined(&prompt).contains("PRIVATE-TITLE"));
-    assert!(
-        prompt
-            .iter()
-            .any(|(role, text)| role == "user" && text.contains("remember PINEAPPLE")),
-        "{prompt:?}"
-    );
+    let replay: Vec<_> = models.prompts.lock()[2]
+        .iter()
+        .map(message_text)
+        .filter(|(_, text)| text.contains("remember PINEAPPLE"))
+        .collect();
+    assert_eq!(replay, [("user".to_owned(), opening.to_owned())]);
     assert!(
         prompt.iter().any(|(role, text)| role == "user"
             && text.starts_with(
@@ -4382,7 +4386,7 @@ async fn a_third_speaker_in_a_newly_followed_private_thread_reads_each_post_once
             ("ALICE-WORDS", 1),
             ("BOB-WORDS", usize::from(bob_posts)),
             ("DAN-WORDS", usize::from(dan_untagged)),
-            ("QUOTED-TEXT", usize::from(dan_untagged)),
+            ("QUOTED-TEXT", 1 + usize::from(dan_untagged)),
             (notice_text.as_str(), usize::from(job_ends)),
             ("CAROL-WORDS", 1),
         ] {
@@ -4887,24 +4891,70 @@ async fn an_unconfirmed_move_copies_nothing_posts_nothing_and_keeps_the_destinat
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_partial_move_copies_only_the_records_the_destination_shows_and_no_pool() {
-    let responses = (0..6)
-        .map(|_| mapped("alice", "cli-probe.upper"))
-        .collect::<Vec<_>>();
+    let responses = vec![mapped("alice", "cli-probe.upper"); 5];
     let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
-    let (at, _) = seed_source(&mut room).await;
+    let mut hidden = said("u1", S1, S1, "hidden post");
+    hidden
+        .assets
+        .push(pending("payroll.pdf", "application/pdf", 54321));
+    let mut visible = said("u1", S3, S3, "visible post");
+    visible.assets.push(pending("shared.png", "image/png", 9));
+    let follow_up = said("u1", S4, S3, "visible follow-up");
+    for post in [hidden, visible.clone(), follow_up] {
+        room.turn(Arc::new(RoomDriver::default()), in_group(post, SOURCE))
+            .await;
+    }
+    let original = sent_request(&room.models, 1);
+    assert!(original.contains("payroll.pdf"));
+    assert!(sent_request(&room.models, 2).contains("payroll.pdf"));
+    let (at, _) = marker_now().await;
     let driver = LineageDriver::new(vec![moved(
         &at,
         crate::transport::MoveHistory::Partial,
-        Some((SOURCE, vec![S3], vec![S3])),
+        Some((SOURCE, vec![S3, S4], vec![S3])),
     )]);
     let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
-    room.turn(
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        in_group(room_message("u1", &next, &next, "after the move"), "groom"),
-    )
-    .await;
-
-    assert_eq!(room.ids("groom", None), [S3, next.as_str()]);
+    let later = slack_ts(SystemTime::now() + Duration::from_secs(120));
+    for id in [&next, &later] {
+        if id == &later {
+            room.runner = journaled_runner(
+                room.runner.broker.clone(),
+                Arc::new(Arc::clone(&room.models)),
+                room.journal.path(),
+            );
+        }
+        let prompt = room
+            .turn(
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+                said("u1", id, id, "after the move"),
+            )
+            .await;
+        let rows = room_rows(room.journal.path(), &room.route, &visible);
+        let copied = format!("{}{}", rows[0].1, rows[1].1);
+        for text in [prompt, copied] {
+            assert!(
+                text.contains("visible follow-up") && !text.contains("hidden post"),
+                "{text}"
+            );
+            assert!(
+                text.contains("visible post") && text.contains("shared.png"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("payroll.pdf")
+                    && !text.contains("application/pdf")
+                    && !text.contains("53 KB"),
+                "{text}"
+            );
+        }
+        let source = room_rows(
+            room.journal.path(),
+            &room.route,
+            &in_group(visible.clone(), SOURCE),
+        );
+        assert_eq!(after_room_notice(&source[1].1)[0]["user"]["text"], original);
+    }
+    assert_eq!(room.ids("groom", None), [S3, S4, &next, &later]);
     assert!(room.carries().is_empty(), "a partial move leaves the pool");
 }
 
@@ -6242,6 +6292,7 @@ fn legacy_room(
                         author: inbound.subject.name().clone(),
                         message_id: id.clone(),
                         native_root: id,
+                        prior_files: None,
                         others: Vec::new(),
                     }),
                     plan: None,
