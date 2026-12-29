@@ -58,7 +58,7 @@ Cedar requires `has` for optional [conversation attributes](../crates/dekopon-po
 
 | Transport | `container` | `id` | `thread` |
 |---|---|---|---|
-| [Slack](../crates/dekopon-gatewayd/src/transport/slack.rs) | team | channel | thread root timestamp (a top-level message is its own root); none in classic DMs |
+| [Slack](../crates/dekopon-gatewayd/src/transport/slack.rs) | team | channel | thread root timestamp (a top-level message is its own root) |
 | [Discord](../crates/dekopon-gatewayd/src/transport/discord.rs) | guild; none in a DM | channel or thread parent | the thread's channel id |
 | [Telegram](../crates/dekopon-gatewayd/src/transport/telegram.rs) | none | chat | topic |
 | [WhatsApp](../crates/dekopon-gatewayd/src/transport/whatsapp.rs) | `waba_id:phone_number_id` | sender | none |

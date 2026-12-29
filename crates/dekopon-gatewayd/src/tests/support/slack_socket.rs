@@ -117,24 +117,11 @@ pub(crate) fn app_mention(user: &str, ts: &str, thread_ts: Option<&str>, text: &
 }
 
 pub(crate) fn slack(endpoint: &str) -> crate::transport::slack::SlackTransport {
-    slack_with(
-        endpoint,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    )
-}
-
-pub(crate) fn slack_with(
-    endpoint: &str,
-    experience: SlackExperience,
-    _liveness: LivenessConfig,
-) -> crate::transport::slack::SlackTransport {
     crate::transport::slack::SlackTransport::new(
         "scientist-slack".to_owned(),
         endpoint.to_owned(),
         "xapp-test-app-token".to_owned(),
         "xoxb-test-bot-token".to_owned(),
-        experience,
     )
     .expect("slack transport builds")
 }

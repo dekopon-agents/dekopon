@@ -236,7 +236,6 @@ async fn replay(
         http.base,
         "xapp-fixture".to_owned(),
         "xoxb-fixture".to_owned(),
-        SlackExperience::Classic,
     )
     .unwrap()
     .with_generation(generation.clone());
@@ -309,7 +308,6 @@ async fn a_followed_slack_unfurl_keeps_its_sender_and_an_old_envelope_cannot_joi
         http.base,
         "app-fixture".into(),
         "bot-fixture".into(),
-        SlackExperience::Agent,
     )
     .unwrap()
     .with_generation(generation.clone());
@@ -521,7 +519,6 @@ async fn a_stop_blocks_only_follow_admitted_provider_calls_even_where_leaving_is
             slack_http.base,
             "app-fixture".into(),
             "bot-fixture".into(),
-            SlackExperience::Classic,
         )
         .unwrap()
         .with_generation(generation.clone());
@@ -707,7 +704,6 @@ async fn a_slow_slack_lookup_cannot_bind_a_message_or_reaction_to_a_new_invitati
             http.base,
             "app-fixture".into(),
             "bot-fixture".into(),
-            SlackExperience::Agent,
         )
         .unwrap()
         .with_generation(generation.clone());

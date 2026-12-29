@@ -8,8 +8,8 @@ use super::{
 };
 use crate::{
     progress::{
-        AnswerPlace, Footer, ProgressAdapter, ProgressInputs, ProgressPolicy, StopCause, Terminal,
-        Visibility, note_event,
+        Footer, ProgressAdapter, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility,
+        note_event,
     },
     session::SessionCancellation,
 };
@@ -36,24 +36,17 @@ impl Turn {
     }
 
     fn with(slack: &ScriptedSlack, progress: ProgressSurface, stream: bool) -> Self {
-        Self::on(
-            slack,
-            SlackExperience::Classic,
-            progress,
-            stream,
-            Some(ROOT),
-        )
+        Self::on(slack, progress, stream, Some(ROOT))
     }
 
     fn on(
         slack: &ScriptedSlack,
-        experience: SlackExperience,
         progress: ProgressSurface,
         stream: bool,
         thread: Option<&str>,
     ) -> Self {
         let cancellation = SessionCancellation::new();
-        let driver = slack_with(&slack.base, experience, LivenessConfig::default()).driver();
+        let driver = crate::tests::slack(&slack.base).driver();
         let (policy, sink) = ProgressPolicy::start(ProgressInputs {
             turn: std::sync::Arc::default(),
             driver,
@@ -65,17 +58,13 @@ impl Turn {
             transport: "scientist-slack".to_owned(),
             detail: ProgressDetail::Plain,
             settings: LivenessSettings {
-                mode: LivenessMode::Native,
                 progress,
                 stream,
                 ..Default::default()
             },
-            keep_alive: KeepAlive::default(),
-            liveness: Arc::default(),
             cancellation: cancellation.clone(),
             max_duration: None,
             visibility: Visibility::Normal,
-            answer: AnswerPlace::Progress,
             sign: None,
         });
         sink.emit(ProgressEvent::Started {
@@ -298,12 +287,7 @@ async fn an_answer_past_an_edits_text_limit_as_slack_counts_it_still_ends_in_pla
 #[tokio::test]
 async fn every_edit_that_fits_a_message_keeps_its_text_within_slacks_count() {
     let slack = taken();
-    let driver = slack_with(
-        &slack.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    )
-    .driver();
+    let driver = crate::tests::slack(&slack.base).driver();
     let thread = ReplyTarget::Slack {
         channel: CHANNEL.to_owned(),
         thread_ts: Some(ROOT.to_owned()),
@@ -320,13 +304,9 @@ async fn every_edit_that_fits_a_message_keeps_its_text_within_slacks_count() {
     let progress = driver.progress().expect("Slack edits its progress");
     let line = crate::progress::ProgressText::for_test(&text);
     progress
-        .edit(&posted, &line, false)
+        .edit(&posted, &line)
         .await
         .expect("the live line is taken");
-    progress
-        .finalize(&posted, &OutboundReply::text(&text))
-        .await
-        .expect("the answer is taken");
     driver
         .slack()
         .expect("a Slack driver")
@@ -340,7 +320,7 @@ async fn every_edit_that_fits_a_message_keeps_its_text_within_slacks_count() {
         .await
         .expect("the agent's own edit is taken");
     let edits = slack.of("chat.update");
-    assert_eq!(edits.len(), 3);
+    assert_eq!(edits.len(), 2);
     for edit in edits {
         assert_eq!(edit["blocks"][0]["text"], text);
     }
@@ -593,23 +573,16 @@ async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showi
         LastEditRefused,
         StreamClosed,
     }
-    // A file in the answer, and a progress message beside it, each change how it is posted.
     let off = ProgressSurface::Off;
-    let message = ProgressSurface::Message;
     for (held, left, files, progress) in [
         ("chat.delete", Left::TooLong, 0, off),
         ("chat.delete", Left::TooLong, 1, off),
-        ("chat.delete", Left::TooLong, 0, message),
-        ("chat.delete", Left::TooLong, 1, message),
         ("chat.postMessage", Left::TooLong, 0, off),
         ("chat.delete", Left::WideTable, 0, off),
-        ("chat.delete", Left::WideTable, 0, message),
         ("chat.delete", Left::LastEditRefused, 0, off),
         ("chat.delete", Left::LastEditRefused, 1, off),
         ("chat.postMessage", Left::LastEditRefused, 0, off),
         ("chat.delete", Left::StreamClosed, 0, off),
-        ("chat.delete", Left::StreamClosed, 0, message),
-        ("chat.delete", Left::StreamClosed, 1, message),
         ("chat.postMessage", Left::StreamClosed, 0, off),
     ] {
         let case = format!("{held}, {left:?}, {files} files, {progress:?}");
@@ -630,7 +603,7 @@ async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showi
             .await;
         let before = slack.thread();
         let beside = before.len() - 1;
-        assert_eq!(beside, usize::from(progress == message), "{case}");
+        assert_eq!(beside, 0, "{case}");
         let partial = before[beside]["text"].as_str().unwrap().to_owned();
         let mut reply = signed(&written);
         reply.images = generated_images(files);
@@ -678,10 +651,7 @@ async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showi
         let stopped = crate::session::STOPPED_REPLY;
         let whole = format!("{shown}\n\n{stopped}");
         assert_eq!(thread[0]["blocks"][0]["text"], whole, "{case}");
-        match progress == message {
-            true => assert_eq!(slack.of("chat.postMessage").len(), 1, "{case}: edited"),
-            false => assert_eq!(thread[0]["thread_ts"], ROOT, "{case}"),
-        }
+        assert_eq!(thread[0]["thread_ts"], ROOT, "{case}");
         assert!(
             slack.of("files.completeUploadExternal").is_empty(),
             "{case}"
@@ -901,34 +871,20 @@ async fn a_reader_stop_while_removing_a_preview_ends_the_turn_before_its_replace
 
 #[tokio::test]
 async fn a_stop_is_refused_once_the_whole_answer_is_on_its_way_into_the_chat() {
-    for (held, closed) in [
-        ("chat.stopStream", false),
-        ("chat.update", false),
-        ("chat.update", true),
-    ] {
-        let slack = ScriptedSlack::start(move |method, nth| match (method, nth) {
-            _ if method == held && nth == 1 => {
-                if closed {
-                    Reply::Never
-                } else {
-                    Reply::Throttled
-                }
+    for held in ["chat.stopStream", "chat.update"] {
+        let slack = ScriptedSlack::start(move |method, nth| {
+            if method == held && nth == 1 {
+                Reply::Throttled
+            } else {
+                Reply::Taken
             }
-            ("chat.stopStream", _) if closed => Reply::Refused(CLOSED),
-            _ => Reply::Taken,
         });
-        // With the stream closed, the edit that shows the answer is the progress message's.
-        let (progress, files) = if closed {
-            (ProgressSurface::Message, 0)
-        } else {
-            (ProgressSurface::Off, 1)
-        };
-        let mut turn = Turn::with(&slack, progress, true);
+        let mut turn = Turn::start(&slack);
         let answer = pieces(1, 300).remove(0);
         turn.write_all(&slack, 1, std::slice::from_ref(&answer))
             .await;
         let mut reply = signed(&answer);
-        reply.images = generated_images(files);
+        reply.images = generated_images(1);
         let cancellation = turn.cancellation.clone();
         assert!(cancellation.complete(), "only the answer is left");
         let answering =
@@ -938,7 +894,7 @@ async fn a_stop_is_refused_once_the_whole_answer_is_on_its_way_into_the_chat() {
         let stop = CancelSource::User {
             via: CancelVia::NativeStop,
         };
-        assert!(!cancellation.cancel(stop), "{held}, closed: {closed}");
+        assert!(!cancellation.cancel(stop), "{held}");
         pass(PAUSE).await;
         let delivery = answering.await.expect("the turn ends");
         assert!(
@@ -1031,12 +987,7 @@ async fn text_put_back_after_a_stop_shows_below_the_turns_own_post_and_the_next_
         ("chat.postMessage", 2) => Reply::Throttled,
         _ => Reply::Taken,
     });
-    let driver = slack_with(
-        &slack.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    )
-    .driver();
+    let driver = crate::tests::slack(&slack.base).driver();
     let inbound = asked_in_a_thread();
     let stop = crate::transport::CancelRequest::of(&inbound);
     let mut next = inbound.clone();
@@ -1111,12 +1062,7 @@ async fn assert_one_copy_of_each(removal: Reply, streams: usize) {
         ("chat.delete", 1) => removal.clone(),
         _ => Reply::Taken,
     });
-    let driver = slack_with(
-        &slack.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    )
-    .driver();
+    let driver = crate::tests::slack(&slack.base).driver();
     let mut route = streaming_route();
     route.steering = crate::config::Steering::Boundary;
     let inbound = asked_in_a_thread();
@@ -1149,7 +1095,6 @@ async fn a_streamed_message_slack_will_not_delete_becomes_the_start_of_the_reply
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Case {
         OneMessage,
-        BesideProgress,
         SeveralMessages,
         WithAFile,
         SameAnswer,
@@ -1157,7 +1102,6 @@ async fn a_streamed_message_slack_will_not_delete_becomes_the_start_of_the_reply
     }
     for case in [
         Case::OneMessage,
-        Case::BesideProgress,
         Case::SeveralMessages,
         Case::WithAFile,
         Case::SameAnswer,
@@ -1171,12 +1115,7 @@ async fn a_streamed_message_slack_will_not_delete_becomes_the_start_of_the_reply
             }
             _ => Reply::Taken,
         });
-        let progress = if case == Case::BesideProgress {
-            ProgressSurface::Message
-        } else {
-            ProgressSurface::Off
-        };
-        let turn = Turn::with(&slack, progress, true);
+        let turn = Turn::start(&slack);
         let report = if case == Case::SeveralMessages {
             pieces(5, 3_000)
         } else {
@@ -1296,19 +1235,16 @@ async fn a_line_before_each_command_never_shows_and_only_the_answer_streams() {
 
 #[tokio::test]
 async fn a_long_text_before_a_command_is_gone_as_soon_as_the_command_runs() {
-    for experience in [SlackExperience::Classic, SlackExperience::Agent] {
+    {
         let slack = taken();
-        let turn = Turn::on(&slack, experience, ProgressSurface::Off, true, Some(ROOT));
+        let turn = Turn::on(&slack, ProgressSurface::Off, true, Some(ROOT));
         turn.write_all(&slack, 1, &pieces(2, 300)).await;
         turn.command(1);
         slack.reached("chat.delete", 1).await;
         settle().await;
         assert!(slack.thread().is_empty());
         let stop = slack.of("chat.stopStream").remove(0);
-        match experience {
-            SlackExperience::Agent => assert_eq!(stop["session_status"], "processing"),
-            SlackExperience::Classic => assert!(stop.get("session_status").is_none()),
-        }
+        assert_eq!(stop["session_status"], "processing");
         turn.answer("Done.").await;
         assert_whole_and_once(&slack, "Done.").await;
     }
@@ -1445,7 +1381,6 @@ fn streaming(mut route: crate::routes::BoundRoute) -> crate::routes::BoundRoute 
     for liveness in route.indicators.values_mut() {
         *liveness = Arc::new(ResolvedLiveness {
             settings: LivenessSettings {
-                mode: LivenessMode::Native,
                 progress: ProgressSurface::Off,
                 stream: true,
                 ..LivenessSettings::default()
@@ -1479,12 +1414,7 @@ async fn a_long_answer_keeps_growing_and_a_stop_keeps_all_that_the_model_wrote()
         Arc::clone(&runner),
         streaming_route(),
         inbound,
-        slack_with(
-            &slack.base,
-            SlackExperience::Classic,
-            LivenessConfig::default(),
-        )
-        .driver(),
+        crate::tests::slack(&slack.base).driver(),
     ));
     let written = pieces[..3].concat();
     for index in 0..3 {
@@ -1650,11 +1580,7 @@ async fn check_last_write(signals: impl IntoIterator<Item = Signal>) {
             ("chat.stopStream", _) => Reply::Refused("stopped_by_user"),
             _ => Reply::Taken,
         });
-        let mut transport = slack_with(
-            &slack.base,
-            SlackExperience::Agent,
-            LivenessConfig::default(),
-        );
+        let mut transport = crate::tests::slack(&slack.base);
         transport.connect().await.unwrap();
         let preview = pieces(if pending { 2 } else { 1 }, 300);
         let tail = if signal == Signal::Removal {
@@ -1785,11 +1711,7 @@ async fn a_stop_inside_the_stream_ends_the_persons_other_work_as_the_stop_button
             "chat.stopStream" => Reply::Refused(CLOSED),
             _ => Reply::Taken,
         });
-        let mut transport = slack_with(
-            &slack.base,
-            SlackExperience::Agent,
-            LivenessConfig::default(),
-        );
+        let mut transport = crate::tests::slack(&slack.base);
         transport.connect().await.expect("Slack connects");
         let pieces = pieces(2, 300);
         let model = Arc::new(dekopon_test_support::ScriptedStreamModel::scripted(
@@ -1928,34 +1850,20 @@ async fn no_answer_opens_above_a_card_that_slack_is_holding_back() {
 
 #[tokio::test]
 async fn a_checklist_keeps_its_own_message_beside_a_streamed_answer() {
-    for progress in [ProgressSurface::Auto, ProgressSurface::Message] {
-        let slack = taken();
-        let turn = Turn::with(&slack, progress, true);
-        turn.sink
-            .emit(note_event("plan: Read | Compare", None).await);
-        slack.reached("chat.postMessage", 1).await;
-        settle().await;
-        let answer = words("w", 100);
-        turn.write_all(&slack, 1, std::slice::from_ref(&answer))
-            .await;
-        turn.answer(&answer).await;
-        let thread = slack.thread();
-        assert_eq!(thread.len(), 2, "{thread:?}");
-        assert_eq!(plan_rows(&thread[0]), 2, "{thread:?}");
-        assert_eq!(blocks(&thread[1]), blocks(&sent_whole(&answer).await));
-    }
-}
-
-#[tokio::test]
-async fn a_progress_message_goes_when_the_streamed_answer_is_done() {
     let slack = taken();
-    let turn = Turn::with(&slack, ProgressSurface::Message, true);
+    let turn = Turn::start(&slack);
+    turn.sink
+        .emit(note_event("plan: Read | Compare", None).await);
+    slack.reached("chat.postMessage", 1).await;
+    settle().await;
     let answer = words("w", 100);
     turn.write_all(&slack, 1, std::slice::from_ref(&answer))
         .await;
-    assert_eq!(slack.of("chat.postMessage").len(), 1);
     turn.answer(&answer).await;
-    assert_whole_and_once(&slack, &answer).await;
+    let thread = slack.thread();
+    assert_eq!(thread.len(), 2, "{thread:?}");
+    assert_eq!(plan_rows(&thread[0]), 2, "{thread:?}");
+    assert_eq!(blocks(&thread[1]), blocks(&sent_whole(&answer).await));
 }
 
 #[tokio::test]
@@ -2017,13 +1925,7 @@ async fn files_follow_the_streamed_answer_and_a_question_or_a_quiet_ending_remov
 #[tokio::test]
 async fn an_answer_outside_any_thread_goes_out_whole() {
     let slack = taken();
-    let turn = Turn::on(
-        &slack,
-        SlackExperience::Classic,
-        ProgressSurface::Off,
-        true,
-        None,
-    );
+    let turn = Turn::on(&slack, ProgressSurface::Off, true, None);
     let answer = words("w", 100);
     turn.write(1, &answer);
     settle().await;
@@ -2088,12 +1990,7 @@ async fn only_a_turn_somebody_addressed_streams() {
             runner_with(broker, Arc::new(Arc::clone(&model)), 4),
             route,
             inbound,
-            slack_with(
-                &slack.base,
-                SlackExperience::Classic,
-                LivenessConfig::default(),
-            )
-            .driver(),
+            crate::tests::slack(&slack.base).driver(),
         ));
         model.release_next();
         tokio::time::timeout(Duration::from_secs(5), model.wait_for_event())
@@ -2181,12 +2078,7 @@ async fn a_call_that_breaks_off_is_asked_again_only_below_the_length_slack_shows
         route.indicators = streaming_route().indicators;
         let directory = temporary();
         let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-        let driver = slack_with(
-            &slack.base,
-            SlackExperience::Classic,
-            LivenessConfig::default(),
-        )
-        .driver();
+        let driver = crate::tests::slack(&slack.base).driver();
         turn(
             &runner_with(
                 broker,

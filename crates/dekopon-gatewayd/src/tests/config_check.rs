@@ -91,7 +91,7 @@ async fn invalid_indicators_have_the_same_check_and_boot_refusal() {
     let path = directory.join("chat.yaml");
     let mut chat: Value =
         serde_json::from_slice(&fs::read(&path).expect("chat fragment")).expect("json fragment");
-    chat["routes"][0]["indicators"] = json!({"mode": "native", "statusText": true});
+    chat["routes"][0]["indicators"] = json!({"progress":"card"});
     fs::write(
         &path,
         serde_json::to_vec(&chat).expect("serialize fragment"),
@@ -110,7 +110,7 @@ async fn invalid_indicators_have_the_same_check_and_boot_refusal() {
         panic!("one check problem: {:?}", report.problems);
     };
     assert!(
-        matches!(problem, crate::GatewaydError::Config(ConfigError::Invalid { problems, .. }) if problems.iter().any(|p| matches!(p, ConfigProblem::UnsupportedRouteIndicator { route: 0, surface: "statusText", .. })))
+        matches!(problem, crate::GatewaydError::Config(ConfigError::Invalid { problems, .. }) if problems.iter().any(|p| matches!(p, ConfigProblem::UnsupportedRouteIndicator { route: 0, surface: "progress", .. })))
     );
     assert!(matches!(
         &boot,

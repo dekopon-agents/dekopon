@@ -164,11 +164,8 @@ gateway:
           kind: slackSocketMode
           appTokenEnv: DEKOPON_GATEWAYD_SLACK_APP_TOKEN
           botTokenEnv: DEKOPON_GATEWAYD_SLACK_BOT_TOKEN
-          experience: agent
           indicators:
-            mode: native
             reaction: { working: auto, seen: off }
-            progress: message
       models:
         - name: hosted-reasoning
           kind: openaiCompatible

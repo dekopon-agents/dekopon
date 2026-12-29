@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest() {
-    for experience in [SlackExperience::Classic, SlackExperience::Agent] {
+    {
         let fixture = SlackFollowFixture::new().await;
         fixture
             .table
@@ -33,8 +33,7 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
             ),
         ]);
         let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-        let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
-            .with_generation(fixture.generation.clone());
+        let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
         transport.connect().await.unwrap();
         if let Some(ownership) = transport.thread_ownership() {
             ownership.claim(ThreadClaim::Slack {
@@ -315,11 +314,7 @@ async fn a_slack_mention_names_the_files_of_the_post_it_takes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a_ticket() {
-    for (experience, ticket) in [
-        (SlackExperience::Agent, false),
-        (SlackExperience::Agent, true),
-        (SlackExperience::Classic, false),
-    ] {
+    for ticket in [false, true] {
         let fixture = SlackFollowFixture::new().await;
         if ticket {
             fixture
@@ -369,8 +364,7 @@ async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a
             ),
         ]);
         let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-        let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
-            .with_generation(fixture.generation.clone());
+        let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
         transport.connect().await.unwrap();
         if let Some(ownership) = transport.thread_ownership() {
             ownership.claim(owned_follow_claim());
@@ -391,12 +385,12 @@ async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a
                 "1700000000.000004",
                 "1700000000.000005",
             ],
-            "{experience:?}, ticket {ticket}: only what opens no thread is left out"
+            "ticket {ticket}: only what opens no thread is left out"
         );
         let sentinel = received.pop().unwrap();
         assert_eq!(sentinel.addressed, Some(true));
         let owned = received.pop().unwrap();
-        let inherited = experience == SlackExperience::Agent;
+        let inherited = true;
         assert_eq!(
             owned
                 .thread_continuation
@@ -413,14 +407,14 @@ async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a
         for unowned in received {
             gateway.dispatch(&mut sessions, unowned);
         }
-        assert_eq!(sessions.len(), usize::from(ticket), "{experience:?}");
+        assert_eq!(sessions.len(), usize::from(ticket));
         gateway.dispatch(&mut sessions, owned);
         while let Some(result) = sessions.join_next().await {
             result.expect("owned continuation session completes");
         }
         assert_eq!(models.requests(), usize::from(inherited));
         let edited: &[&str] = if inherited { &["Edited."] } else { &[] };
-        assert_eq!(driver.replies(), edited, "{experience:?}");
+        assert_eq!(driver.replies(), edited);
     }
 }
 
@@ -438,12 +432,7 @@ async fn a_slack_follow_dispatch_without_a_ticket_starts_only_an_inherited_conti
             ),
         )]);
         let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-        let mut transport = slack_with(
-            &http.base,
-            SlackExperience::Agent,
-            LivenessConfig::default(),
-        )
-        .with_generation(fixture.generation.clone());
+        let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
         transport.connect().await.unwrap();
         let mut message = next_message(&mut transport).await;
         message.addressed = Some(false);

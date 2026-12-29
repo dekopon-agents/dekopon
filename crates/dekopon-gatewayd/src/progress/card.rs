@@ -35,7 +35,6 @@ pub(super) struct Surface<'a> {
     pub slack: &'a SlackReplier,
     pub target: &'a LivenessTarget,
     pub reply: &'a ReplyTarget,
-    pub stop_button: bool,
 }
 
 pub(super) struct Cards {
@@ -74,6 +73,10 @@ impl Cards {
     pub(super) fn retrying(&mut self, until: Option<Instant>) {
         self.retrying = until;
         self.schedule();
+    }
+
+    pub(super) fn is_showing(&self) -> bool {
+        !self.posted.is_empty()
     }
 
     pub(super) fn owes_a_post(&self) -> bool {
@@ -153,11 +156,10 @@ impl Cards {
             return;
         };
         let card = self.steps.borrow().card(index, self.phase());
-        let stop_button = surface.stop_button && index + 1 == self.steps.borrow().cards();
         if index == self.posted.len() {
-            self.post(surface, card, stop_button).await;
+            self.post(surface, card).await;
         } else {
-            self.edit(surface, index, card, stop_button).await;
+            self.edit(surface, index, card).await;
         }
         self.schedule();
     }
@@ -171,7 +173,7 @@ impl Cards {
         }
     }
 
-    async fn post(&mut self, surface: Surface<'_>, card: Card, stop_button: bool) {
+    async fn post(&mut self, surface: Surface<'_>, card: Card) {
         let text = self.drawn(&card);
         self.working
             .get_or_insert_with(|| surface.slack.working_card());
@@ -179,7 +181,7 @@ impl Cards {
             CALL_DEADLINE,
             surface
                 .slack
-                .post_card(surface.target, surface.reply, &text, stop_button),
+                .post_card(surface.target, surface.reply, &text),
         )
         .await;
         let now = Instant::now();
@@ -225,16 +227,12 @@ impl Cards {
         };
     }
 
-    async fn edit(&mut self, surface: Surface<'_>, index: usize, card: Card, stop_button: bool) {
+    async fn edit(&mut self, surface: Surface<'_>, index: usize, card: Card) {
         let text = self.drawn(&card);
         let Some(posted) = self.posted.get_mut(index) else {
             return;
         };
-        let result = within(
-            CALL_DEADLINE,
-            surface.slack.edit(&posted.message, &text, stop_button),
-        )
-        .await;
+        let result = within(CALL_DEADLINE, surface.slack.edit(&posted.message, &text)).await;
         self.last = Instant::now();
         let category = match result {
             Ok(Ok(())) => {
@@ -263,10 +261,6 @@ impl Cards {
     }
 
     pub(super) async fn finish(mut self, surface: Surface<'_>, ending: Phase) -> u32 {
-        let surface = Surface {
-            stop_button: false,
-            ..surface
-        };
         let cards = self.steps.borrow_and_update().cards();
         let now = Instant::now();
         self.ended = Some(now);
@@ -312,7 +306,7 @@ impl Cards {
                 }
                 tokio::time::sleep_until(until).await;
             }
-            self.post(surface, card.clone(), false).await;
+            self.post(surface, card.clone()).await;
         }
     }
 }

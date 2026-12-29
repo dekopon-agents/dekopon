@@ -61,11 +61,10 @@ use tracing::Instrument as _;
 pub use config::{
     CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
     DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewayChanges, GatewaydConfig,
-    HARD_MAX_CONFIG_BYTES, IndicatorSurface, KeepAliveConfig, Listener, ListenerOwner,
-    LivenessConfig, LivenessMode, LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel,
-    MemoryPolicy, MemoryWindow, ProgressSurface, ReactionConfig, ResolvedConfig, ResolvedJournal,
-    ResolvedRoute, ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig,
-    TemplateOverrides, TransportConfig, WorkingReaction,
+    HARD_MAX_CONFIG_BYTES, Listener, ListenerOwner, LivenessConfig, LivenessSettings, MemoryConfig,
+    MemoryLevel, MemoryPolicy, MemoryWindow, ProgressSurface, ReactionConfig, ResolvedConfig,
+    ResolvedJournal, ResolvedRoute, ResolvedTelemetry, SeenReaction, TelemetryConfig,
+    TransportConfig, WorkingReaction,
 };
 pub use probe::{NotProbed, ProbeError, ProbeProblem, ProbeScope};
 pub use routes::{RouteError, RouteProblem};
@@ -1770,7 +1769,6 @@ fn build_transport(
             name,
             app_token_env,
             bot_token_env,
-            experience,
             endpoint,
             ..
         } => Box::new(
@@ -1781,7 +1779,6 @@ fn build_transport(
                     .unwrap_or_else(|| config::SLACK_ENDPOINT.to_owned()),
                 transport::read_credential(app_token_env)?,
                 transport::read_credential(bot_token_env)?,
-                *experience,
             )?
             .with_generation(generation.clone()),
         ),

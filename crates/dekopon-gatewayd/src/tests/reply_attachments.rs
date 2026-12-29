@@ -641,63 +641,6 @@ async fn a_long_slack_answer_with_files_posts_the_same_text_as_one_without() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slack_image_answer_edits_its_progress_post_and_threads_the_images_under_it() {
-    let (capture, _guard) = capture_spans();
-    let slack = SlackStandIn::start(None);
-    let mut inbound = slack_inbound();
-    inbound.reply = ReplyTarget::Slack {
-        channel: "d0123abc".into(),
-        thread_ts: None,
-    };
-    inbound.liveness = Some(LivenessTarget::Slack {
-        channel_id: "d0123abc".into(),
-        thread_ts: "1712345678.000100".into(),
-        message_ts: "1712345678.000100".into(),
-        initiator_user_id: "u9xyz".into(),
-        initiator_team_id: "T0123ABC".to_owned(),
-        conversation_id: inbound.conversation.key(),
-    });
-    run_five_images(&slack, five_image_models(Some("Five kittens.")), inbound).await;
-
-    let edits = slack.calls_to("/api/chat.update");
-    let [edit] = edits.as_slice() else {
-        panic!("one edit turns the post into the answer: {edits:?}")
-    };
-    let edit: Value = serde_json::from_str(edit).expect("Slack update body");
-    assert_eq!(
-        edit["ts"], "1712345678.000101",
-        "the progress post is edited"
-    );
-    assert_eq!(edit["text"], "Five kittens.");
-    assert_eq!(edit["blocks"][0]["text"], "Five kittens.");
-    assert_eq!(
-        edit["blocks"][1]["type"], "context",
-        "the footer stays on the text"
-    );
-    assert!(slack.calls_to("/api/chat.delete").is_empty());
-    assert_eq!(
-        slack.calls_to("/api/chat.postMessage").len(),
-        1,
-        "only the progress post is posted"
-    );
-    let completions = slack.completions();
-    let [share] = completions.as_slice() else {
-        panic!("one images-only share: {completions:?}")
-    };
-    assert_eq!(
-        share["files"].as_array().map(Vec::len),
-        Some(IMAGES as usize)
-    );
-    assert_eq!(
-        share["thread_ts"], "1712345678.000100",
-        "the images follow in the post's thread, not the unthreaded reply target"
-    );
-    assert!(share.get("initial_comment").is_none(), "{share}");
-    assert!(share.get("blocks").is_none(), "{share}");
-    assert_eq!(dispatched(&capture, "true"), ids(1..=IMAGES));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn an_abandoned_turn_records_no_successful_dispatch() {
     let (capture, _guard) = capture_spans();
     let slack = SlackStandIn::start(None);
@@ -1287,8 +1230,8 @@ pub(super) fn post_proposal(text: &str) -> ResponseEnvelope {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn four_slack_posts_precede_the_short_answer_even_with_a_progress_message() {
-    for progress in [false, true] {
+async fn four_slack_posts_precede_the_short_answer_with_or_without_native_status() {
+    for status in [false, true] {
         let directory = temporary();
         let mut responses = vec![post_listing()];
         let mut script = String::new();
@@ -1307,7 +1250,7 @@ async fn four_slack_posts_precede_the_short_answer_even_with_a_progress_message(
         let model = ModelScript::new([script_call(&script), answer("five"), answer("six")]);
         let runner = runner(broker, Arc::clone(&model), 4);
         let mut inbound = owned_slack_message("Count to five", false);
-        if progress {
+        if status {
             inbound.liveness = Some(LivenessTarget::Slack {
                 channel_id: inbound.conversation.id.clone(),
                 thread_ts: inbound.conversation.thread.clone().unwrap(),
@@ -1318,11 +1261,9 @@ async fn four_slack_posts_precede_the_short_answer_even_with_a_progress_message(
             });
         }
         let count = AtomicUsize::new(0);
-        let http = spawn_http_mock(move |path, body| {
-            if path == "/api/chat.postMessage"
-                && serde_json::from_str::<Value>(body).unwrap()["blocks"][1]["type"] == "actions"
-            {
-                return json!({"ok":true,"channel":"c0123abc","ts":"1700000001.100000"});
+        let http = spawn_http_mock(move |path, _| {
+            if path != "/api/chat.postMessage" {
+                return json!({"ok":true});
             }
             let n = count.fetch_add(1, Ordering::SeqCst);
             json!({"ok": true, "channel": "c0123abc", "ts":format!("1700000001.{n:06}")})
@@ -1342,10 +1283,9 @@ async fn four_slack_posts_precede_the_short_answer_even_with_a_progress_message(
             .filter(|(path, _)| path == "/api/chat.postMessage")
             .map(|(_, body)| serde_json::from_str::<Value>(body).unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(posts.len(), 5 + usize::from(progress), "{calls:?}");
+        assert_eq!(posts.len(), 5, "{calls:?}");
         let written = posts
             .iter()
-            .filter(|body| body["blocks"][1]["type"] != "actions")
             .map(|body| {
                 assert_eq!(body["channel"], "c0123abc");
                 assert_eq!(body["thread_ts"], "1700000000.000001");
@@ -1357,13 +1297,10 @@ async fn four_slack_posts_precede_the_short_answer_even_with_a_progress_message(
             ["one", "two", "three", "four", "five"],
             "{calls:?}"
         );
-        assert_eq!(
+        assert!(
             calls
                 .iter()
-                .filter(|(path, body)| path == "/api/chat.delete"
-                    && serde_json::from_str::<Value>(body).unwrap()["ts"] == "1700000001.100000")
-                .count(),
-            usize::from(progress)
+                .all(|(path, _)| path != "/api/chat.delete" && path != "/api/chat.update")
         );
         assert_eq!(
             tool_message(&model, 1)
@@ -1698,14 +1635,8 @@ fn slack_stopped_at(
 async fn a_stop_before_the_share_keeps_an_answers_files_out_of_slack_and_a_later_one_changes_nothing()
  {
     const ANSWER: &str = "Three kittens.";
-    for (stop_at, progress) in [
-        (StopAt::Upload(1), false),
-        (StopAt::Upload(3), false),
-        (StopAt::Share, false),
-        (StopAt::Upload(1), true),
-        (StopAt::Share, true),
-    ] {
-        let case = format!("{stop_at:?}, progress message: {progress}");
+    for stop_at in [StopAt::Upload(1), StopAt::Upload(3), StopAt::Share] {
+        let case = format!("{stop_at:?}");
         let (capture, _guard) = capture_spans();
         let (directory, journal) = (temporary(), temporary());
         let mut replies = three_image_broker_replies();
@@ -1720,21 +1651,7 @@ async fn a_stop_before_the_share_keeps_an_answers_files_out_of_slack_and_a_later
         let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
         let pressed = Arc::new(Mutex::new(Vec::new()));
         let mock = slack_stopped_at(stop_at, runner.gate.clone(), Arc::clone(&pressed));
-        let mut inbound = slack_inbound();
-        if progress {
-            inbound.reply = ReplyTarget::Slack {
-                channel: "d0123abc".into(),
-                thread_ts: None,
-            };
-            inbound.liveness = Some(LivenessTarget::Slack {
-                channel_id: "d0123abc".into(),
-                thread_ts: "1712345678.000100".into(),
-                message_ts: "1712345678.000100".into(),
-                initiator_user_id: "u9xyz".into(),
-                initiator_team_id: "T0123ABC".to_owned(),
-                conversation_id: inbound.conversation.key(),
-            });
-        }
+        let inbound = slack_inbound();
         let route = persistent_route(model_config(), window());
         run_session(
             Arc::clone(&runner),
@@ -1770,7 +1687,6 @@ async fn a_stop_before_the_share_keeps_an_answers_files_out_of_slack_and_a_later
         );
         let posts: Vec<Value> = sent("/api/chat.postMessage")
             .into_iter()
-            .skip(usize::from(progress))
             .map(|body| serde_json::from_str(body).unwrap())
             .collect();
         if stopped {
@@ -1799,18 +1715,14 @@ async fn a_stop_before_the_share_keeps_an_answers_files_out_of_slack_and_a_later
         let prompt = models.prompt(3);
         assert_eq!(
             prompt.iter().any(|(_, text)| text.contains(ANSWER)),
-            !stopped || progress,
+            !stopped,
             "{case}: {prompt:?}"
         );
         let opening = &prompt.last().unwrap().1;
-        let note = match (stopped, progress) {
-            (true, false) => {
-                "your previous answer was stopped before any of it was delivered: the person stopped it. The person has not seen it."
-            }
-            (true, true) => {
-                "your previous answer was stopped partway: the person stopped it. The person saw only the part kept above."
-            }
-            (false, _) => "",
+        let note = if stopped {
+            "your previous answer was stopped before any of it was delivered: the person stopped it. The person has not seen it."
+        } else {
+            ""
         };
         assert!(opening.contains(note), "{case}: {opening}");
         assert_eq!(
@@ -2317,62 +2229,53 @@ async fn only_the_gateways_own_messages_in_this_conversation_can_be_changed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn earlier_answers_and_progress_messages_can_be_changed_in_a_thread_or_a_classic_dm() {
-    for reply_thread in [Some(THREAD), None] {
-        let http = numbered_slack();
-        let driver = slack(&http.base).driver();
-        let mut inbound = threaded(THREAD);
-        inbound.conversation.thread = reply_thread.map(str::to_owned);
-        inbound.reply = ReplyTarget::Slack {
-            channel: "c0123abc".into(),
-            thread_ts: reply_thread.map(str::to_owned),
-        };
-        let target = LivenessTarget::Slack {
-            channel_id: "c0123abc".into(),
-            thread_ts: THREAD.into(),
-            message_ts: "1700000000.000002".into(),
-            initiator_user_id: "u9xyz".into(),
-            initiator_team_id: "T0123ABC".to_owned(),
-            conversation_id: inbound.conversation.key(),
-        };
-        let progress = driver
-            .progress()
-            .expect("Slack shows progress")
-            .post(
-                &target,
-                &crate::progress::ProgressText::for_test("Working"),
-                false,
-            )
-            .await
-            .expect("the progress message posts");
-        driver
-            .reply(&inbound.reply, OutboundReply::text("the answer"))
-            .await
-            .expect("the answer posts");
-        let answered = "1700000001.000001";
-        act(
-            &driver,
-            inbound,
-            &[
-                ("edit", json!({"ts": progress.id, "text": "Worked"})),
-                ("edit", json!({"ts": answered, "text": "a better answer"})),
-            ],
-            InvocationOutcome::Succeeded,
+async fn earlier_answers_and_progress_messages_can_be_changed_in_a_thread() {
+    let http = numbered_slack();
+    let driver = slack(&http.base).driver();
+    let inbound = threaded(THREAD);
+    let target = LivenessTarget::Slack {
+        channel_id: "c0123abc".into(),
+        thread_ts: THREAD.into(),
+        message_ts: "1700000000.000002".into(),
+        initiator_user_id: "u9xyz".into(),
+        initiator_team_id: "T0123ABC".to_owned(),
+        conversation_id: inbound.conversation.key(),
+    };
+    let progress = driver
+        .progress()
+        .expect("Slack shows progress")
+        .post(
+            &target,
+            &crate::progress::ProgressText::for_test("Checking"),
         )
-        .await;
-        let edited = changes(&http)
-            .into_iter()
-            .map(|(_, body)| (body["ts"].clone(), body["text"].clone()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            edited,
-            [
-                (json!("1700000001.000000"), json!("Worked")),
-                (json!(answered), json!("a better answer")),
-            ],
-            "{reply_thread:?}"
-        );
-    }
+        .await
+        .expect("the progress message posts");
+    driver
+        .reply(&inbound.reply, OutboundReply::text("the answer"))
+        .await
+        .expect("the answer posts");
+    let answered = "1700000001.000001";
+    act(
+        &driver,
+        inbound,
+        &[
+            ("edit", json!({"ts": progress.id, "text": "Worked"})),
+            ("edit", json!({"ts": answered, "text": "a better answer"})),
+        ],
+        InvocationOutcome::Succeeded,
+    )
+    .await;
+    let edited = changes(&http)
+        .into_iter()
+        .map(|(_, body)| (body["ts"].clone(), body["text"].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        edited,
+        [
+            (json!("1700000001.000000"), json!("Worked")),
+            (json!(answered), json!("a better answer")),
+        ],
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2727,8 +2630,7 @@ enum Lost {
     ShareWithTheWords,
     MixedShare,
     MixedPost,
-    ShareAfterLongText,
-    AnswerEdit,
+    AnswerPost,
     PostShare,
     PostTextAfterRefusedShare,
     DiscordFile,
@@ -2767,9 +2669,8 @@ fn chat_losing(lost: Lost, sends: Arc<AtomicUsize>) -> String {
             | Lost::MixedShare
             | Lost::MixedPost
             | Lost::ShareWithTheWords
-            | Lost::ShareAfterLongText
             | Lost::PostShare => path == "/api/files.completeUploadExternal",
-            Lost::AnswerEdit => path == "/api/chat.update",
+            Lost::AnswerPost => path == "/api/chat.postMessage",
             Lost::PostTextAfterRefusedShare => {
                 path == "/api/chat.postMessage" && body.contains("unsure")
             }
@@ -2849,13 +2750,11 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
             Between::RestartThenRefused,
             &[WORDS],
         ),
-        (Lost::ShareAfterLongText, Between::Nothing, &[MAY]),
-        (Lost::ShareAfterLongText, Between::Restart, &[MAY]),
-        (Lost::AnswerEdit, Between::Nothing, &[DID_NOT, WORDS]),
-        (Lost::AnswerEdit, Between::RefusedTurn, &[DID_NOT, WORDS]),
-        (Lost::AnswerEdit, Between::RefusedTwice, &[DID_NOT, WORDS]),
-        (Lost::AnswerEdit, Between::Restart, &[WORDS]),
-        (Lost::AnswerEdit, Between::RestartThenRefused, &[WORDS]),
+        (Lost::AnswerPost, Between::Nothing, &[DID_NOT, WORDS]),
+        (Lost::AnswerPost, Between::RefusedTurn, &[DID_NOT, WORDS]),
+        (Lost::AnswerPost, Between::RefusedTwice, &[DID_NOT, WORDS]),
+        (Lost::AnswerPost, Between::Restart, &[WORDS]),
+        (Lost::AnswerPost, Between::RestartThenRefused, &[WORDS]),
         (Lost::PostShare, Between::Nothing, &[MAY]),
         (Lost::PostShare, Between::Restart, &[MAY]),
         (
@@ -2943,13 +2842,10 @@ async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str])
             "probe upper --text send"
         })),
         Ok(match lost {
-            Lost::ShareAfterLongText => answer(&"word ".repeat(2_600)),
-            Lost::Share
-            | Lost::ShareRefused
-            | Lost::MixedShare
+            Lost::Share | Lost::ShareRefused | Lost::AnswerPost => answer(&"word ".repeat(2_600)),
+            Lost::MixedShare
             | Lost::MixedPost
             | Lost::ShareWithTheWords
-            | Lost::AnswerEdit
             | Lost::PostShare
             | Lost::PostTextAfterRefusedShare
             | Lost::DiscordFile => answer("Here is the report."),
@@ -2981,12 +2877,11 @@ async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str])
         | Lost::MixedShare
         | Lost::MixedPost
         | Lost::ShareWithTheWords
-        | Lost::ShareAfterLongText
-        | Lost::AnswerEdit
+        | Lost::AnswerPost
         | Lost::PostShare
         | Lost::PostTextAfterRefusedShare => (slack_inbound(), slack(&endpoint).driver()),
     };
-    if matches!(lost, Lost::Share | Lost::ShareRefused | Lost::AnswerEdit) {
+    if matches!(lost, Lost::Share | Lost::ShareRefused | Lost::AnswerPost) {
         inbound.liveness = Some(LivenessTarget::Slack {
             channel_id: "d0123abc".into(),
             thread_ts: "1712345678.000100".into(),
@@ -3028,7 +2923,7 @@ async fn check_delivery_notices(lost: Lost, between: Between, expected: &[&str])
     assert!(driver.image_bytes().iter().all(Vec::is_empty));
     assert_eq!(
         sends.load(Ordering::SeqCst),
-        usize::from(lost != Lost::AnswerEdit),
+        usize::from(lost != Lost::AnswerPost),
         "{lost:?}, {between:?}"
     );
     assert_eq!(models.requests(), next + 2, "{lost:?}, {between:?}");
@@ -3061,10 +2956,12 @@ async fn direct_messages<'a>(
             .into_iter()
             .enumerate()
             .map(|(i, text)| {
-                events_envelope(
-                    text,
-                    direct_message("u9xyz", &format!("170000000{i}.000001"), text),
-                )
+                events_envelope(text, {
+                    let mut message =
+                        direct_message("u9xyz", &format!("170000000{i}.000001"), text);
+                    message["thread_ts"] = json!("1700000000.000001");
+                    message
+                })
             })
             .collect(),
     );
@@ -3088,7 +2985,7 @@ async fn refused_direct_messages_leave_stopped_jobs_for_the_next_opening_only() 
         (None, &[][..]),
         (Some(Lost::ShareRefused), &[DID_NOT]),
         (Some(Lost::Share), &[MAY]),
-        (Some(Lost::AnswerEdit), &[WORDS]),
+        (Some(Lost::AnswerPost), &[WORDS]),
     ] {
         check_direct_refusals(BeforeRefusal::Answer, None, lost, expected).await;
     }
@@ -3166,6 +3063,9 @@ async fn check_direct_refusals(
                 Err(InferenceError::OverBudget(budget_refusal())),
                 Err(InferenceError::DeadlineExceeded),
             ]),
+            BeforeRefusal::Answer if matches!(lost, Some(Lost::Share | Lost::ShareRefused)) => {
+                turns.push(Ok(answer(&"word ".repeat(2_600))))
+            }
             BeforeRefusal::Answer => turns.push(Ok(answer("initial answer"))),
             BeforeRefusal::Partial => turns.push(Ok(answer(&"word ".repeat(2_600)))),
             BeforeRefusal::Timeout => {}

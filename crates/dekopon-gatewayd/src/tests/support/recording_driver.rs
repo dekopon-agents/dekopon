@@ -24,30 +24,13 @@ pub(crate) enum DriverCall {
     Seen {
         target: String,
     },
-    CancelAck {
-        subject: String,
-    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ProgressCall {
-    Post {
-        target: String,
-        text: String,
-        cancel: bool,
-    },
-    Edit {
-        message: String,
-        text: String,
-        cancel: bool,
-    },
-    Delete {
-        message: String,
-    },
-    Finalize {
-        message: String,
-        text: String,
-    },
+    Post { target: String, text: String },
+    Edit { message: String, text: String },
+    Delete { message: String },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -57,7 +40,6 @@ pub(crate) enum StreamCall {
         message: Option<String>,
         text: String,
         truncated: bool,
-        cancel: bool,
     },
     Finalize {
         message: String,
@@ -135,8 +117,6 @@ struct RecordingReaction(PartCalls);
 
 struct RecordingSteerAck(PartCalls);
 
-struct RecordingCancelButton(PartCalls);
-
 #[derive(Default)]
 pub(crate) struct RecordingDriver {
     replies: PartCalls,
@@ -146,7 +126,6 @@ pub(crate) struct RecordingDriver {
     stream: Option<RecordingStream>,
     reaction: Option<RecordingReaction>,
     steer_ack: Option<RecordingSteerAck>,
-    cancel_button: Option<RecordingCancelButton>,
 }
 
 impl RecordingDriver {
@@ -197,11 +176,6 @@ impl RecordingDriver {
 
     pub(crate) fn with_steer_ack(mut self) -> Self {
         self.steer_ack = Some(RecordingSteerAck(self.part()));
-        self
-    }
-
-    pub(crate) fn with_cancel_button(mut self) -> Self {
-        self.cancel_button = Some(RecordingCancelButton(self.part()));
         self
     }
 
@@ -264,37 +238,25 @@ fn render(call: DriverCall) -> String {
         DriverCall::Reply { text, images } => format!("reply:{text}+{}", images.len()),
         DriverCall::Typing { .. } => "typing".to_owned(),
         DriverCall::Status { status, .. } => format!("status:{status}"),
-        DriverCall::Progress(ProgressCall::Post { text, cancel, .. }) => {
-            format!("progress.post:{text}{}", affordance(cancel))
+        DriverCall::Progress(ProgressCall::Post { text, .. }) => {
+            format!("progress.post:{text}")
         }
-        DriverCall::Progress(ProgressCall::Edit { text, cancel, .. }) => {
-            format!("progress.edit:{text}{}", affordance(cancel))
+        DriverCall::Progress(ProgressCall::Edit { text, .. }) => {
+            format!("progress.edit:{text}")
         }
         DriverCall::Progress(ProgressCall::Delete { .. }) => "progress.delete".to_owned(),
-        DriverCall::Progress(ProgressCall::Finalize { text, .. }) => {
-            format!("progress.finalize:{text}")
-        }
         DriverCall::Stream(StreamCall::Show {
-            text,
-            truncated,
-            cancel,
-            ..
+            text, truncated, ..
         }) => format!(
-            "stream.show:{text}{}{}",
+            "stream.show:{text}{}",
             if truncated { "+truncated" } else { "" },
-            affordance(cancel)
         ),
         DriverCall::Stream(StreamCall::Finalize { text, .. }) => format!("stream.finalize:{text}"),
         DriverCall::Reaction { present, .. } => {
             format!("reaction:{}", if present { "set" } else { "cleared" })
         }
         DriverCall::Seen { .. } => "seen".to_owned(),
-        DriverCall::CancelAck { subject } => format!("cancel.ack:{subject}"),
     }
-}
-
-fn affordance(cancel: bool) -> &'static str {
-    if cancel { "+stop" } else { "" }
 }
 
 pub(crate) fn rendered_target(target: &LivenessTarget) -> String {
@@ -387,10 +349,6 @@ impl ChatDriver for RecordingDriver {
     fn steer_ack(&self) -> Option<&dyn SteerAck> {
         self.steer_ack.as_ref().map(|part| part as _)
     }
-
-    fn cancel_button(&self) -> Option<&dyn CancelButton> {
-        self.cancel_button.as_ref().map(|part| part as _)
-    }
 }
 
 #[async_trait]
@@ -429,13 +387,11 @@ impl ProgressMessage for RecordingProgress {
         &self,
         target: &LivenessTarget,
         text: &ProgressText,
-        cancel: bool,
     ) -> Result<MessageRef, TransportError> {
         self.calls
             .record_then_count(DriverCall::Progress(ProgressCall::Post {
                 target: rendered_target(target),
                 text: text.as_str().to_owned(),
-                cancel,
             }))?;
         Ok(MessageRef {
             target: target.clone(),
@@ -443,17 +399,11 @@ impl ProgressMessage for RecordingProgress {
         })
     }
 
-    async fn edit(
-        &self,
-        message: &MessageRef,
-        text: &ProgressText,
-        cancel: bool,
-    ) -> Result<(), TransportError> {
+    async fn edit(&self, message: &MessageRef, text: &ProgressText) -> Result<(), TransportError> {
         self.calls
             .record_then_count(DriverCall::Progress(ProgressCall::Edit {
                 message: rendered_message(message),
                 text: text.as_str().to_owned(),
-                cancel,
             }))
     }
 
@@ -461,18 +411,6 @@ impl ProgressMessage for RecordingProgress {
         self.calls
             .record_then_count(DriverCall::Progress(ProgressCall::Delete {
                 message: rendered_message(message),
-            }))
-    }
-
-    async fn finalize(
-        &self,
-        message: &MessageRef,
-        reply: &OutboundReply,
-    ) -> Result<(), TransportError> {
-        self.calls
-            .record_then_count(DriverCall::Progress(ProgressCall::Finalize {
-                message: rendered_message(message),
-                text: reply.text.clone(),
             }))
     }
 }
@@ -488,7 +426,6 @@ impl TextStream for RecordingStream {
         target: &LivenessTarget,
         message: Option<&MessageRef>,
         text: &StreamedText,
-        cancel: bool,
     ) -> Result<MessageRef, TransportError> {
         self.calls
             .record_then_count(DriverCall::Stream(StreamCall::Show {
@@ -496,7 +433,6 @@ impl TextStream for RecordingStream {
                 message: message.map(rendered_message),
                 text: text.text.as_str().to_owned(),
                 truncated: text.truncated,
-                cancel,
             }))?;
         Ok(message.cloned().unwrap_or_else(|| MessageRef {
             target: target.clone(),
@@ -535,15 +471,6 @@ impl SteerAck for RecordingSteerAck {
             target: rendered_target(target),
         });
         Ok(())
-    }
-}
-
-#[async_trait]
-impl CancelButton for RecordingCancelButton {
-    async fn ack(&self, press: &CancelPress) -> Result<(), TransportError> {
-        self.0.record_then_count(DriverCall::CancelAck {
-            subject: press.subject.clone(),
-        })
     }
 }
 

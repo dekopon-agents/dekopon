@@ -179,9 +179,13 @@ impl ProgressAdapter {
 impl ProgressSink for ProgressAdapter {
     fn unmoved_checklist(&self, note: &ProgressNote) -> Option<String> {
         match &self.counters.notes {
-            Notes::Hidden => Some("not shown: this turn shows no progress in the chat".to_owned()),
-            Notes::Line => None,
-            Notes::Plan(plan) => Plan::unmoved(plan.borrow().as_ref(), note),
+            Notes::Plan(plan) if note.checklist().is_some() => {
+                Plan::unmoved(plan.borrow().as_ref(), note)
+            }
+            Notes::Plan(_) | Notes::Line if self.calls.driver.status_text().is_some() => None,
+            Notes::Hidden | Notes::Plan(_) | Notes::Line => {
+                Some("not shown: this turn shows no progress in the chat".to_owned())
+            }
             Notes::Card(steps) => steps.borrow().unmoved(note),
         }
     }

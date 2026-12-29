@@ -43,7 +43,6 @@ impl SlackReplier {
         );
     }
 
-    // Only a classic DM replies without a thread, and there the whole DM is the conversation.
     fn posted_here(&self, channel: &str, thread_ts: Option<&str>, ts: &str) -> bool {
         self.posted
             .lock()

@@ -68,9 +68,9 @@ use crate::{
     message_status::{Tracking, TurnEnd},
     metering::{ChatProviderGovernor, Reports},
     progress::{
-        AnswerPlace, CallFailure, Delivery, ProgressDetail, ProgressInputs, ProgressPolicy,
-        ProgressShown, ShownSign, StopCause, Terminal, UNDELIVERED_REPLY, UndeliveredAnswer,
-        Visibility, WaitingSign, Words, stopped_partway,
+        CallFailure, Delivery, ProgressDetail, ProgressInputs, ProgressPolicy, ShownSign,
+        StopCause, Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, Words,
+        stopped_partway,
     },
     routes::{BoundRoute, RoutingTable},
     settings::{Overrides, Owner, PrivateThread, ThreadTurn},
@@ -1154,7 +1154,7 @@ impl FollowUp {
     }
 
     pub(crate) async fn stopped(self, driver: Arc<dyn ChatDriver>) {
-        let text = stopped_reply(Some(&self.route), &self.message);
+        let text = STOPPED_REPLY;
         let outcome = if answer(&driver, &self.message, text).await {
             reply_delivered(MessageOutcome::Cancelled);
             MessageOutcome::Cancelled
@@ -1167,15 +1167,6 @@ impl FollowUp {
         });
         self.receipts.finish(outcome);
     }
-}
-
-pub(crate) fn stopped_reply<'a>(
-    route: Option<&'a BoundRoute>,
-    message: &InboundMessage,
-) -> &'a str {
-    route
-        .and_then(|route| route.indicators.get(&message.conversation.kind))
-        .map_or(STOPPED_REPLY, |resolved| resolved.templates.stopped())
 }
 
 pub(crate) enum Admit {
@@ -3439,10 +3430,11 @@ async fn acknowledge_steer(
     route: &BoundRoute,
     kind: dekopon_broker_protocol::ConversationKind,
 ) {
-    if route.indicators.get(&kind).is_some_and(|resolved| {
-        resolved.settings.mode == crate::config::LivenessMode::Native
-            && resolved.settings.seen == SeenReaction::On
-    }) && let (Some(ack), Some(target)) = (driver.steer_ack(), target)
+    if route
+        .indicators
+        .get(&kind)
+        .is_some_and(|resolved| resolved.settings.seen == SeenReaction::On)
+        && let (Some(ack), Some(target)) = (driver.steer_ack(), target)
         && let Err(failure) = crate::progress::bounded(ack.seen(target)).await
     {
         match failure {
@@ -5073,7 +5065,7 @@ async fn session_turn(
         .get(&message.conversation.kind)
         .cloned()
         .unwrap_or_default();
-    let card_route = ProgressShown::of(&liveness.settings) == ProgressShown::Card;
+    let card_route = liveness.settings.progress == crate::config::ProgressSurface::Card;
     let trigger = message
         .trigger_instructions
         .as_ref()
@@ -5481,10 +5473,10 @@ async fn session_turn(
     let step_words = card_route
         && (message.conversation.kind != ConversationKind::DirectMessage
             || detail == ProgressDetail::Plain);
-    let (mut settings, keep_alive) = (liveness.settings, liveness.keep_alive.clone());
+    let mut settings = liveness.settings;
     let reply_optional = answer_is_optional(message);
     let mentions_only_others = message.mentions_only_others;
-    let session_status = crate::progress::session_status_renewal(driver.as_ref(), &settings);
+    let session_status = driver.session_status_renewal();
     let unaddressed = is_follow
         || match &message.trigger_instructions {
             Some(crate::transport::slack::SlackTrigger::Message(_)) => true,
@@ -5501,7 +5493,6 @@ async fn session_turn(
             message.liveness,
             Some(crate::transport::LivenessTarget::Slack { .. })
         )
-        && settings.mode == crate::config::LivenessMode::Native
         && leg.is_granted("gateway-actions.progress");
     let follow_card =
         slack_follow_note && settings.progress == crate::config::ProgressSurface::Card;
@@ -5518,7 +5509,7 @@ async fn session_turn(
         } else {
             Visibility::QuietFollowCard
         }
-    } else if (slack_follow_note && settings.progress == crate::config::ProgressSurface::Message)
+    } else if (slack_follow_note && settings.progress == crate::config::ProgressSurface::Off)
         || (reply_optional && session_status.is_some())
     {
         settings.stream = false;
@@ -5532,7 +5523,7 @@ async fn session_turn(
         settings.stream = false;
         Visibility::FollowActivity
     } else if is_follow || is_space_wake || repeating_check {
-        settings.mode = crate::config::LivenessMode::Off;
+        settings.stream = false;
         Visibility::Quiet
     } else {
         if subagent_asked {
@@ -5541,10 +5532,15 @@ async fn session_turn(
         }
         Visibility::Normal
     };
+    let target = if visibility == Visibility::Quiet {
+        None
+    } else {
+        message.liveness.clone()
+    };
     let options = options.with_live_text(crate::progress::live_text(
         driver.as_ref(),
         settings,
-        message.liveness.as_ref(),
+        target.as_ref(),
         &message.reply,
     ));
     let slack_turn = !is_digest
@@ -5567,28 +5563,14 @@ async fn session_turn(
     let _cancel_on_drop = CancellationOnDrop(cancellation.clone());
     let (mut progress, sink) = ProgressPolicy::start(ProgressInputs {
         driver: Arc::clone(driver),
-        target: message.liveness.clone(),
+        target,
         reply: message.reply.clone(),
         transport: message.transport.clone(),
         detail,
-        liveness: Arc::clone(&liveness),
         settings,
-        keep_alive,
         cancellation: cancellation.clone(),
         max_duration: route.max_duration,
         visibility,
-        answer: match message.reply {
-            ReplyTarget::Slack {
-                thread_ts: None, ..
-            } if message.message_id.is_from_job() => AnswerPlace::Reply,
-            ReplyTarget::Fauxlack { .. }
-            | ReplyTarget::Slack { .. }
-            | ReplyTarget::Discord { .. }
-            | ReplyTarget::Telegram { .. }
-            | ReplyTarget::WhatsApp { .. }
-            | ReplyTarget::GithubTrace
-            | ReplyTarget::Check => AnswerPlace::Progress,
-        },
         sign,
         turn: Arc::clone(&turn),
     });
@@ -7058,12 +7040,12 @@ async fn session_turn(
                     Terminal::Silent
                 }
                 SessionError::Model(InferenceError::OverBudget(_)) => {
-                    Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY)))
+                    Terminal::Failed(bound_outbound(FAILURE_REPLY))
                 }
                 SessionError::Model(error) | SessionError::Prompt(PromptError::Model(error)) => {
                     let cause = StopCause::model(error);
                     if room_follow {
-                        Terminal::Failed(follow_failure(&cause.line(&liveness.templates)))
+                        Terminal::Failed(follow_failure(&cause.line()))
                     } else if is_follow {
                         Terminal::Silent
                     } else {
@@ -7118,7 +7100,7 @@ async fn session_turn(
                     | PromptError::OutOfTokens(_)
                     | PromptError::OutOfTime { .. }
                     | PromptError::UnreportedCapabilityWork,
-                ) => Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY))),
+                ) => Terminal::Failed(bound_outbound(FAILURE_REPLY)),
             };
             (terminal, MessageOutcome::Failed, Some(error.category()))
         }

@@ -491,10 +491,7 @@ impl AssetFetcher for FencedFetcher {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_platform_refetch_uses_the_full_slack_uri_and_live_grant_once() {
-    use crate::{
-        config::SlackExperience,
-        transport::{ChatTransport, slack::SlackTransport},
-    };
+    use crate::transport::{ChatTransport, slack::SlackTransport};
     let peer = dekopon_test_support::LoopbackServer::once(
         b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\naaa",
     );
@@ -504,7 +501,6 @@ async fn a_platform_refetch_uses_the_full_slack_uri_and_live_grant_once() {
         format!("{}/prefix", peer.url()),
         "fixture-app".into(),
         "fixture-bot".into(),
-        SlackExperience::Classic,
     )
     .unwrap();
     let store = store(3);

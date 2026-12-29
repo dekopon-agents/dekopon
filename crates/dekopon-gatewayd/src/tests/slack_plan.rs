@@ -69,7 +69,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn start(experience: SlackExperience) -> Self {
+    fn start() -> Self {
         let (capture, subscriber) = capture_spans();
         let signal = Arc::new(Notify::new());
         let observed = Arc::clone(&signal);
@@ -83,23 +83,15 @@ impl Fixture {
         let cancellation = SessionCancellation::new();
         let (policy, sink) = ProgressPolicy::start(ProgressInputs {
             turn: std::sync::Arc::default(),
-            driver: slack_with(&http.base, experience, LivenessConfig::default()).driver(),
+            driver: slack(&http.base).driver(),
             target: message.liveness,
             reply: message.reply,
             transport: message.transport,
             detail: ProgressDetail::Plain,
-            settings: LivenessSettings {
-                mode: LivenessMode::Native,
-                cancel_button: experience == SlackExperience::Classic,
-                status_text: experience == SlackExperience::Agent,
-                ..Default::default()
-            },
-            keep_alive: KeepAlive::default(),
-            liveness: Arc::default(),
+            settings: LivenessSettings::default(),
             cancellation: cancellation.clone(),
             max_duration: None,
             visibility: Visibility::Normal,
-            answer: crate::progress::AnswerPlace::Progress,
             sign: None,
         });
         sink.emit(ProgressEvent::Started {
@@ -142,7 +134,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn one_slack_plan_tracks_each_step_then_the_whole_answer_follows() {
-    let fixture = Fixture::start(SlackExperience::Classic);
+    let fixture = Fixture::start();
     for (rendered, note) in [START, "plan: 2", "plan: 3"].into_iter().enumerate() {
         if rendered == 2 {
             fixture.sink.emit(ProgressEvent::Steered { turn: 1 });
@@ -181,7 +173,7 @@ async fn one_slack_plan_tracks_each_step_then_the_whole_answer_follows() {
     }
     for (_, body) in &calls[..3] {
         assert_eq!(body["blocks"][0]["title"], "Plan");
-        assert_eq!(body["blocks"][1]["elements"][0]["text"]["text"], "Stop");
+        assert_eq!(body["blocks"].as_array().unwrap().len(), 1);
     }
     assert_plan(&calls[0].1, ["in_progress", "pending", "pending"], &[]);
     assert_plan(&calls[1].1, ["complete", "in_progress", "pending"], &[0]);
@@ -220,7 +212,7 @@ async fn an_early_done_completes_the_slack_plan_once_the_turn_answers_or_asks() 
         private_follow: false,
     }));
     for ending in [Terminal::Answered(OutboundReply::text(ANSWER)), question] {
-        let fixture = Fixture::start(SlackExperience::Classic);
+        let fixture = Fixture::start();
         fixture.show_first_two_steps().await;
         let Fixture {
             http,
@@ -248,7 +240,7 @@ async fn an_answer_without_done_or_after_a_failure_stops_the_slack_plan() {
         class: FailureClass::StepBudget,
     };
     for last in [None, Some(failed)] {
-        let fixture = Fixture::start(SlackExperience::Classic);
+        let fixture = Fixture::start();
         fixture.show_first_two_steps().await;
         let Fixture {
             http,
@@ -288,7 +280,7 @@ async fn stopping_or_failing_a_slack_plan_keeps_only_finished_steps_checked() {
             signal,
             cancellation,
             ..
-        } = Fixture::start(SlackExperience::Agent);
+        } = Fixture::start();
         // Built first: building a note yields, and the steer and these steps must still be queued when the ending arrives.
         let queued = [
             note_event("plan: 2", None).await,
@@ -354,11 +346,7 @@ async fn a_refused_slack_plan_does_not_interrupt_the_script_or_answer() {
         }
         json!({"ok":true, "channel":"c0123abc", "ts":POST})
     });
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     let session = tokio::spawn(run_session(
         runner_with(broker, Arc::new(Arc::clone(&model)), 4),
         route(model_config()),
@@ -384,7 +372,7 @@ async fn a_refused_slack_plan_does_not_interrupt_the_script_or_answer() {
 
 #[tokio::test]
 async fn abandoning_a_slack_plan_stops_it_without_posting_an_answer() {
-    let fixture = Fixture::start(SlackExperience::Classic);
+    let fixture = Fixture::start();
     fixture.sink.emit(note_event(START, None).await);
     shown(&fixture.signal).await;
     drop(fixture.policy);
@@ -411,11 +399,7 @@ async fn a_short_slack_answer_skips_the_plan_and_the_system_prompt_is_the_operat
     let (broker, _requests) = stub_broker(directory.path(), vec![listing]).await;
     let model = ModelScript::new([answer("Yes.")]);
     let http = spawn_http_mock(|_, _| json!({"ok":true,"channel":"c0123abc","ts":POST}));
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     run_session(
         runner(broker, Arc::clone(&model), 4),
         route(model_config()),
@@ -457,11 +441,7 @@ async fn the_checklist_is_explained_once_on_its_commands_own_page() {
     .await;
     let model = ModelScript::new([script_call("chat-progress --help"), answer(ANSWER)]);
     let http = spawn_http_mock(|_, _| json!({"ok":true,"channel":"c0123abc","ts":POST}));
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     run_session(
         runner(broker, Arc::clone(&model), 4),
         route(model_config()),
@@ -520,6 +500,19 @@ async fn told_after_each_note(
     detail: ProgressDetail,
     notes: &[&str],
 ) -> (String, Vec<(String, Value)>) {
+    let http = spawn_http_mock(|_, _| json!({"ok":true, "channel":"c0123abc", "ts":POST}));
+    let transport = slack(&http.base);
+    let printed = note_script(message, transport.driver(), settings, detail, notes).await;
+    (printed, chat_calls(&http))
+}
+
+pub(super) async fn note_script(
+    message: InboundMessage,
+    driver: Arc<dyn ChatDriver>,
+    settings: LivenessSettings,
+    detail: ProgressDetail,
+    notes: &[&str],
+) -> String {
     let directory = temporary();
     let (broker, _requests) = host_action_responses(
         directory.path(),
@@ -532,12 +525,6 @@ async fn told_after_each_note(
         .map(|note| format!("chat-progress '{note}' >/dev/null; echo \"= $?\"\n"))
         .collect();
     let model = ModelScript::new([script_call(&script), answer(ANSWER)]);
-    let http = spawn_http_mock(|_, _| json!({"ok":true, "channel":"c0123abc", "ts":POST}));
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    );
     let mut route = route(model_config());
     route.limits.max_capability_calls = 32;
     route.progress_detail = detail;
@@ -551,14 +538,14 @@ async fn told_after_each_note(
         runner(broker, Arc::clone(&model), 4),
         route,
         message,
-        transport.driver(),
+        driver,
     )
     .await;
     let printed = tool_message(&model, 1);
     let (printed, _) = printed
         .split_once("\n[exit code: 0]")
         .unwrap_or_else(|| panic!("the script exits 0: {printed}"));
-    (printed.to_owned(), chat_calls(&http))
+    printed.to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -600,14 +587,8 @@ async fn a_checklist_note_that_moves_nothing_says_what_shows_and_what_moves_it()
         .iter()
         .flat_map(|(_, line)| line.iter().copied().chain(["= 0"]))
         .collect();
-    for progress in [
-        ProgressSurface::Card,
-        ProgressSurface::Message,
-        ProgressSurface::Auto,
-        ProgressSurface::Off,
-    ] {
+    for progress in [ProgressSurface::Card, ProgressSurface::Off] {
         let settings = LivenessSettings {
-            mode: LivenessMode::Native,
             progress,
             ..Default::default()
         };
@@ -630,9 +611,9 @@ async fn a_checklist_note_that_moves_nothing_says_what_shows_and_what_moves_it()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hidden_notes_explain_why_nothing_shows_and_still_exit_zero() {
-    use crate::{config::LivenessMode::Native, store::CheckState, wake::WakeOrigin};
+    use crate::{store::CheckState, wake::WakeOrigin};
     use ProgressDetail::{Off, Plain};
-    use ProgressSurface::{Auto, Card, Message};
+    use ProgressSurface::Card;
 
     let wake = |origin| InboundMessage {
         liveness: None,
@@ -648,17 +629,12 @@ async fn hidden_notes_explain_why_nothing_shows_and_still_exit_zero() {
         ..inbound()
     };
     let watch = WakeOrigin::Repeat(Some(CheckState::Ready));
-    for (message, mode, progress, detail) in [
-        (wake(WakeOrigin::Scheduled), Native, Message, Plain),
-        (wake(watch), Native, Card, Plain),
-        (inbound(), LivenessMode::Off, Auto, Plain),
-        (inbound(), Native, Card, Off),
-        (inbound(), Native, Message, Off),
-        (inbound(), Native, Auto, Off),
-        (inbound(), Native, ProgressSurface::Off, Off),
+    for (message, progress, detail) in [
+        (wake(WakeOrigin::Scheduled), ProgressSurface::Off, Plain),
+        (wake(watch), Card, Plain),
+        (inbound(), Card, Off),
     ] {
         let settings = LivenessSettings {
-            mode,
             progress,
             ..Default::default()
         };
@@ -667,11 +643,42 @@ async fn hidden_notes_explain_why_nothing_shows_and_still_exit_zero() {
         assert_eq!(
             printed,
             [NOT_SHOWN, "= 0"].repeat(3).join("\n"),
-            "{mode:?} {progress:?}"
+            "{progress:?}"
         );
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!(calls[0].1["text"], ANSWER);
     }
+}
+
+#[tokio::test]
+async fn a_missing_status_scope_hides_plain_notes_but_leaves_checklists_available() {
+    let http = spawn_http_mock(|path, _| {
+        if path.ends_with("assistant.threads.setStatus") {
+            json!({"ok":false, "error":"missing_scope"})
+        } else {
+            json!({"ok":true, "channel":"c0123abc", "ts":POST})
+        }
+    });
+    let driver = slack(&http.base).driver();
+    let message = inbound();
+    driver
+        .status_text()
+        .unwrap()
+        .show(
+            message.liveness.as_ref().unwrap(),
+            &ProgressText::for_test("Looking"),
+        )
+        .await
+        .unwrap_err();
+    let printed = note_script(
+        message,
+        driver,
+        LivenessSettings::default(),
+        ProgressDetail::Plain,
+        &["Looking", START],
+    )
+    .await;
+    assert_eq!(printed, format!("{NOT_SHOWN}\n= 0\n= 0"));
 }
 
 pub(super) const NOT_SHOWN: &str = "not shown: this turn shows no progress in the chat";

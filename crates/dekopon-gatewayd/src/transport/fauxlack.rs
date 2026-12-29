@@ -298,7 +298,6 @@ impl ProgressMessage for Driver {
         &self,
         target: &LivenessTarget,
         text: &ProgressText,
-        _cancel: bool,
     ) -> Result<MessageRef, TransportError> {
         let Place {
             container,
@@ -324,12 +323,7 @@ impl ProgressMessage for Driver {
             id: posted.id().into(),
         })
     }
-    async fn edit(
-        &self,
-        message: &MessageRef,
-        text: &ProgressText,
-        _cancel: bool,
-    ) -> Result<(), TransportError> {
+    async fn edit(&self, message: &MessageRef, text: &ProgressText) -> Result<(), TransportError> {
         self.target(&message.target)?;
         if self
             .server
@@ -343,30 +337,6 @@ impl ProgressMessage for Driver {
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
         self.target(&message.target)?;
         if self.server.progress(&message.id, "", Progress::Delete) {
-            Ok(())
-        } else {
-            Err(TransportError::Misaddressed)
-        }
-    }
-    async fn finalize(
-        &self,
-        message: &MessageRef,
-        reply: &OutboundReply,
-    ) -> Result<(), TransportError> {
-        self.target(&message.target)?;
-        if !reply.images.is_empty() {
-            return Err(TransportError::Service {
-                code: "answer-has-attachments".into(),
-            });
-        }
-        if self.server.progress(
-            &message.id,
-            &reply.text,
-            Progress::Finalize {
-                files: Vec::new(),
-                context: reply.footer.as_ref().map(|footer| footer.line().to_owned()),
-            },
-        ) {
             Ok(())
         } else {
             Err(TransportError::Misaddressed)
