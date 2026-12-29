@@ -856,6 +856,26 @@ async fn a_stop_already_being_shown_never_restarts_the_stream_on_an_uncertain_ed
     );
 }
 
+#[tokio::test]
+async fn a_refused_edit_after_a_reader_stop_still_posts_the_restart_instruction() {
+    let slack = ScriptedSlack::start(|method, _| match method {
+        "chat.stopStream" => Reply::Refused("stopped_by_user"),
+        "chat.update" => Reply::Refused("cant_update_message"),
+        _ => Reply::Taken,
+    });
+    let turn = Turn::start(&slack);
+    turn.write_all(&slack, 1, &pieces(1, 300)).await;
+    assert!(turn.cancellation.cancel(CancelSource::Restart));
+    let line = crate::session::PickUp::WhenTold;
+    let delivery = turn
+        .end(Terminal::Stopped(StopCause::Restarted(line)))
+        .await;
+    assert!(delivery.accepted());
+    let posts = slack.of("chat.postMessage");
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["text"], line.line());
+}
+
 fn assert_stopped_once(slack: &ScriptedSlack, expected: &str) {
     let writes: Vec<_> = ["chat.postMessage", "chat.update"]
         .into_iter()

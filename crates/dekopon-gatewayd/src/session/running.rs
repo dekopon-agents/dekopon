@@ -269,6 +269,24 @@ pub(super) enum Shown {
     Unknown,
 }
 
+impl Shown {
+    pub(super) fn answer(text: Option<String>, notice: Option<PickUp>) -> Self {
+        let Some(mut text) = text else {
+            return Self::Nothing;
+        };
+        let answer = notice
+            .and_then(|line| text.strip_suffix(line.line()))
+            .unwrap_or(&text)
+            .trim_end();
+        if answer.is_empty() {
+            Self::Nothing
+        } else {
+            text.truncate(answer.len());
+            Self::Part(text)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(super) enum Line {
@@ -633,6 +651,7 @@ struct Open {
     // `None` once a write failed: the turn goes on without its file.
     file: Option<File>,
     pick_up: PickUp,
+    pending_notice: Option<(PickUp, Shown)>,
     may_follow: MayFollow,
     history: bool,
     files: BTreeSet<u64>,
@@ -640,6 +659,17 @@ struct Open {
 }
 
 impl Open {
+    fn record_notice(&mut self) {
+        match self.pending_notice.take() {
+            Some((line, part @ Shown::Part(_))) => {
+                self.cut = true;
+                self.write(&[Line::Told(line), Line::Cut(part)]);
+            }
+            Some((line, Shown::Nothing | Shown::Unknown)) => self.write(&[Line::Told(line)]),
+            None => {}
+        }
+    }
+
     fn write(&mut self, lines: &[Line]) {
         let Some(file) = &mut self.file else { return };
         let mut bytes = Vec::new();
@@ -816,6 +846,7 @@ impl TurnFile {
             path,
             file: Some(file),
             pick_up: opening.pick_up(),
+            pending_notice: None,
             may_follow: opening.may_follow,
             history: opening.history.is_some(),
             files: BTreeSet::new(),
@@ -904,9 +935,24 @@ impl TurnFile {
         }
     }
 
-    pub(crate) async fn said_restart_line(self: &Arc<Self>, line: PickUp) {
+    pub(crate) async fn said_restart_line(self: &Arc<Self>, line: PickUp, text: Option<String>) {
+        match &mut *self.state.lock() {
+            State::Open(open) => {
+                open.pending_notice = Some((line, Shown::answer(text, Some(line))))
+            }
+            State::Waiting(_, early) => {
+                early.push(Line::Told(line));
+                return;
+            }
+            State::Unkept | State::Ended => return,
+        }
         let turn = Arc::clone(self);
-        in_file(move || turn.write(Line::Told(line))).await;
+        in_file(move || {
+            if let State::Open(open) = &mut *turn.state.lock() {
+                open.record_notice();
+            }
+        })
+        .await;
     }
 
     // From here on the chat's mark may have moved past the request.
@@ -933,14 +979,20 @@ impl TurnFile {
     }
 
     pub(super) fn cut(&self, shown: Shown) {
-        if let State::Open(open) = &mut *self.state.lock() {
+        if let State::Open(open) = &mut *self.state.lock()
+            && !open.cut
+        {
             open.cut = true;
             open.write(&[Line::Cut(shown)]);
         }
     }
 
     pub(super) fn leave(&self) {
-        *self.state.lock() = State::Ended;
+        let mut state = self.state.lock();
+        if let State::Open(open) = &mut *state {
+            open.record_notice();
+        }
+        *state = State::Ended;
     }
 
     pub(super) fn over(
@@ -1047,5 +1099,59 @@ impl Opening {
             | Origin::Job { .. } => PickUp::ByItself,
             Origin::Subscription { .. } | Origin::Subagent => PickUp::WhenTold,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaving_a_turn_records_a_confirmed_notice_ahead_of_its_queued_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let turn = Arc::new(TurnFile {
+            folder: Folder::new(Some(dir.path().to_owned())),
+            state: Mutex::new("running.file", State::Waiting(None, Vec::new())),
+            ..TurnFile::default()
+        });
+        let first = include_str!("../tests/cut-turn.jsonl")
+            .lines()
+            .next()
+            .unwrap();
+        let Line::Turn(opening) = serde_json::from_str(first).unwrap() else {
+            panic!("expected turn opening");
+        };
+        let model = opening.model.clone();
+        turn.opens_with(*opening);
+        turn.begin(&model, &[], &[]);
+        let path = fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let closing = Closing(Arc::clone(&turn));
+        turn.folder.leave_files();
+
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (release, held) = tokio::sync::oneshot::channel();
+                let blocker = offload(move || held.blocking_recv());
+                let mut writer = std::pin::pin!(turn.said_restart_line(PickUp::WhenTold, None));
+                assert!(futures_util::poll!(&mut writer).is_pending());
+                drop(closing);
+                let before = crate::tests::journal_lines(&path);
+                release.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+                writer.await;
+                assert_eq!(before, crate::tests::journal_lines(&path));
+                assert_eq!(
+                    &before[1..],
+                    &[serde_json::json!({"told": PickUp::WhenTold})]
+                );
+            });
     }
 }

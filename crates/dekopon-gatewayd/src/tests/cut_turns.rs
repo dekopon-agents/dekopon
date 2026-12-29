@@ -239,6 +239,58 @@ async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
 }
 
 #[tokio::test]
+async fn a_streamed_restart_notice_survives_a_stalled_formatting_edit() {
+    let mut world = World::new().await;
+    world.config["models"][0]["stream"] = json!(true);
+    world.config["transports"][0]["indicators"] = json!({
+        "mode": "native", "stream": true, "progress": "off", "status": "off"
+    });
+    let partial = "The release includes several changes. ".repeat(8);
+    world.see(|chats| {
+        chats.scripted.push_back(answer(&partial));
+        chats.parked.insert(("chat.update", ""));
+    });
+    let request = said(DIRECT, None, ASKER, "summarize the release");
+    let first = world.start().await;
+    world.say(&request);
+    world
+        .until("the answer appears in the thread", |world| {
+            world.see(|chats| !chats.replies(DIRECT, ts(&request)).is_empty())
+        })
+        .await;
+    first.stop().await;
+    assert_eq!(world.events("gateway_sessions_abandoned"), 1);
+    world.see(|chats| {
+        let messages = chats.replies(DIRECT, ts(&request));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["text"], format!("{partial}\n\n{GOES_ON}"));
+        assert!(
+            chats
+                .calls
+                .iter()
+                .any(|(method, _)| method == "chat.update")
+        );
+        chats.parked.clear();
+    });
+    let told = world.told();
+    world.observation_window().await;
+    world.config["models"][0]["stream"] = json!(false);
+    let second = world.start().await;
+    world.answers(1).await;
+    assert_eq!(world.posted(), ["answer 2"]);
+    assert_eq!(told, [PickUp::ByItself]);
+    in_order(
+        &world.shown(),
+        &[
+            partial.trim_end(),
+            NOTE,
+            "[gateway: finish the answer above.",
+        ],
+    );
+    second.stop().await;
+}
+
+#[tokio::test]
 async fn an_unconfirmed_restart_notice_is_still_owed() {
     let world = World::new().await;
     world.see(|chats| {
