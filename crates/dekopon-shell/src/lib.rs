@@ -294,11 +294,7 @@ pub fn render_run(call: RunCall, parsed: Option<CommandRun>, streams: Streams) -
 
 #[must_use]
 pub fn command_not_found(word: &str) -> String {
-    let hint = match word {
-        "nl" => "; `cat -n FILE` numbers lines",
-        _ => "",
-    };
-    format!("dekopon-shell: {word}: command not found{hint}")
+    format!("dekopon-shell: {word}: command not found")
 }
 
 /// Invoke an explicitly registered authorization capability before a host-owned action.

@@ -2148,28 +2148,29 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        async fn nl_unknown_to_the_broker_names_cat_n() {
+        async fn a_listed_word_can_still_be_missing_at_the_broker() {
             let directory = private_broker_directory();
-            let response = ResponseEnvelope {
-                api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
-                response: dekopon_broker_protocol::BrokerResponse::Ran {
-                    outcome: dekopon_broker_protocol::RunOutcome::NotFound,
-                },
-            };
-            let (leg, _observed) = stub_leg_observing(directory.path(), vec![response], None).await;
+            let (mut leg, mut observed) =
+                stub_leg_observing(directory.path(), vec![ran(RunOutcome::NotFound)], None).await;
+            leg.command_words.insert("probe".to_owned());
             let outcome = tokio::task::spawn_blocking(move || {
                 dekopon_shell::Interpreter::new(
                     Limits::default(),
                     dekopon_test_support::shell_threads(),
                 )
-                .run("nl notes.txt", &leg)
+                .run("command -v probe | nl; command probe", &leg)
             })
             .await
             .unwrap();
             assert_eq!(outcome.exit_code, ExitCode::NOT_FOUND);
+            assert_eq!(outcome.capability_calls, 0);
+            assert!(matches!(
+                observed.try_recv().unwrap().request,
+                BrokerRequest::Run { .. }
+            ));
             assert_eq!(
                 outcome.output,
-                "dekopon-shell: nl: command not found; `cat -n FILE` numbers lines"
+                "     1\tprobe\ndekopon-shell: probe: command not found"
             );
         }
 
