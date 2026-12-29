@@ -1593,31 +1593,35 @@ async fn a_waiting_job_notice_goes_once_a_wait_collects_the_job_or_its_person_st
     for stopped in [false, true] {
         let inbound = room.ends("make build");
         assert_eq!(room.owed_jobs(), 1);
+        let id = room.store.reserved_job_ids().expect("a pending job notice");
         if stopped {
             let (stopped, _) = room.runner.jobs.cancel_owner_work(
                 &crate::transport::CancelRequest::of(&inbound),
                 crate::transport::OwnerStop::All,
             );
             assert!(
-                matches!(stopped.as_slice(), [job] if !job.was_ending),
-                "a stop in the main box counts it"
+                matches!(stopped.as_slice(), [job] if job.id == id && !job.was_ending),
+                "a stop in the main box counts only job {id}"
             );
         } else {
             let owner = crate::jobs::JobOwner::of(&inbound);
-            let id = room.runner.jobs.list(&owner)[0].id;
             let jobs = Arc::clone(&room.runner.jobs);
-            let waited = tokio::task::spawn_blocking(move || jobs.wait(&owner, &[id], &|| true))
+            let waited = tokio::task::spawn_blocking(move || jobs.wait(&owner, &[id], &|| false))
                 .await
                 .unwrap();
-            assert_eq!(waited.len(), 1);
+            assert!(
+                matches!(waited.as_slice(), [Ok(dekopon_shell::JobWait::Exited(_))]),
+                "{waited:?}"
+            );
             assert_eq!(room.owed_jobs(), 0);
         }
     }
     let serving = room.serve().await;
-    room.until(|| room.owed_jobs() == 0).await;
+    room.until(|| room.store.reserved_job_ids().is_none()).await;
+    serving.stop().await;
+    assert_eq!(room.owed_jobs(), 0);
     assert!(room.store.next_at().is_none());
     assert!(room.chat.posted().is_empty());
-    serving.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

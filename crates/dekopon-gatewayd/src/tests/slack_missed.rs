@@ -12,6 +12,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
+use crate::transport::PendingDelivery;
 
 #[path = "cut_turns.rs"]
 mod cut_turns;
@@ -70,6 +71,7 @@ fn latest(messages: &[Value]) -> String {
 
 enum Push {
     Frame(Value),
+    Probe(oneshot::Sender<PendingDelivery>),
     Drop,
 }
 
@@ -361,6 +363,7 @@ impl FakeSlack {
             let hello = json!({"type": "hello", "num_connections": 1}).to_string();
             socket.send(Message::text(hello)).await.unwrap();
             let (line, mut pushes) = mpsc::unbounded_channel();
+            let mut probe: Option<oneshot::Sender<PendingDelivery>> = None;
             {
                 let mut chats = self.chats.lock();
                 chats.line = Some(line);
@@ -374,6 +377,10 @@ impl FakeSlack {
                                 break;
                             }
                         }
+                        Some(Push::Probe(reply)) => {
+                            probe = Some(reply);
+                            socket.send(Message::text(crate::transport::slack::DELIVERY_PROBE)).await.unwrap();
+                        }
                         Some(Push::Drop) | None => break,
                     },
                     frame = socket.next() => match frame {
@@ -381,6 +388,10 @@ impl FakeSlack {
                             let ack: Value = serde_json::from_str(&text).unwrap();
                             let id = ack["envelope_id"].as_str().unwrap().to_owned();
                             self.chats.lock().acks.push(id);
+                        }
+                        Some(Ok(Message::Binary(bytes))) => {
+                            let pending = serde_json::from_slice(&bytes).unwrap();
+                            probe.take().unwrap().send(pending).unwrap();
                         }
                         Some(Ok(_)) => {}
                         Some(Err(_)) | None => break,
@@ -712,7 +723,49 @@ impl World {
         self.settled().await;
     }
 
+    async fn dispatched_while_parked(&self, times: usize) {
+        self.wait_for_catchup_reports(times).await;
+        self.wait_for_delivery(|pending| pending.chats == 0).await;
+    }
+
     async fn settled(&self) {
+        self.wait_for_delivery(|pending| *pending == PendingDelivery::default())
+            .await;
+    }
+
+    async fn wait_for_delivery(&self, done: impl Fn(&PendingDelivery) -> bool) {
+        let mut last = None;
+        let wait = async {
+            loop {
+                // A probe follows earlier frames and released chats through the same dispatch queue.
+                let (reply, probe) = oneshot::channel();
+                self.see(|chats| {
+                    chats
+                        .line
+                        .as_ref()
+                        .unwrap()
+                        .send(Push::Probe(reply))
+                        .unwrap()
+                });
+                let pending = probe.await.expect("the gateway answers the probe");
+                if done(&pending) {
+                    return;
+                }
+                last = Some(pending);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        if let Err(error) = tokio::time::timeout(Duration::from_secs(20), wait).await {
+            panic!(
+                "delivery stalled ({error}): {last:?}, parked: {:?}, posts: {:#?}\n{}",
+                self.see(|chats| chats.parked.clone()),
+                self.see(|chats| chats.posts.clone()),
+                self.logs.events_text()
+            );
+        }
+    }
+
+    async fn observation_window(&self) {
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
 
@@ -769,15 +822,29 @@ impl World {
     }
 
     async fn answers(&self, count: usize) {
-        self.until("an answer is posted", |world| {
+        self.wait_for_posts(count).await;
+        self.settled().await;
+        self.assert_answers(count);
+    }
+
+    async fn answers_during_work(&self, count: usize) {
+        self.wait_for_posts(count).await;
+        self.observation_window().await;
+        self.assert_answers(count);
+    }
+
+    async fn wait_for_posts(&self, count: usize) {
+        self.until(&format!("{count} answers are posted"), |world| {
             world.see(|chats| chats.posts.len()) >= count
         })
         .await;
-        self.settled().await;
+    }
+
+    fn assert_answers(&self, count: usize) {
         assert_eq!(
             self.see(|chats| chats.posts.len()),
             count,
-            "{:#?}\n{:#?}",
+            "unexpected number of Slack posts: {:#?}\n{:#?}",
             self.asked(),
             self.see(|chats| chats.posts.clone())
         );
@@ -834,7 +901,7 @@ async fn a_reply_missed_in_a_followed_thread_is_answered_by_the_next_gateway() {
             "please redo it in blue",
         ));
         let second = world.start().await;
-        world.caught_up(2).await;
+        world.wait_for_catchup_reports(2).await;
         world.answers(2).await;
         let turns = world.turns_since(before);
         assert_eq!(turns.len(), 1, "{channel}: {turns:#?}");
@@ -994,6 +1061,7 @@ async fn a_reply_missed_in_a_thread_its_asker_owns_is_answered() {
     world.post(&said(CHANNEL, Some(&roots[1]), COLLEAGUE, "nice work"));
     let second = world.start().await;
     world.caught_up(2).await;
+    world.assert_answers(3);
     let turns = world.turns_since(before);
     assert_eq!(turns.len(), 1, "{turns:#?}");
     in_order(&turns[0], &["and in blue"]);
@@ -1323,7 +1391,7 @@ async fn a_paused_replies_method_leaves_history_free_to_finish_another_chat() {
     ));
     world.post(&said(DIRECT, None, ASKER, "read this meanwhile"));
     let second = world.start().await;
-    world.answers(3).await;
+    world.answers_during_work(3).await;
     assert!(world.turns_since(2)[0].contains("read this meanwhile"));
     world.see(|chats| chats.refused.clear());
     world.answers(4).await;
@@ -1391,7 +1459,7 @@ async fn a_waiting_slack_request_and_followed_line_survive_shutdown_and_sigkill(
             world.deliver(line);
             world.acknowledged(line).await;
         }
-        world.settled().await;
+        world.observation_window().await;
         first.end().await;
         world.see(|chat| chat.parked.clear());
         let second = world.start().await;
@@ -1653,7 +1721,7 @@ async fn queued_tags_in_an_old_thread(channel: &str, delivery: Delivery) {
         Delivery::Reversed => {
             queue(&later, 1).await;
             world.lose_connection(Loss::Refreshed, &[]).await;
-            world.caught_up(2).await;
+            world.dispatched_while_parked(2).await;
             queue(&earlier, 2).await;
         }
     }
@@ -1662,7 +1730,7 @@ async fn queued_tags_in_an_old_thread(channel: &str, delivery: Delivery) {
             "thread_ts": ts(&old), "user": COLLEAGUE, "ts": ago(0), "text": ""});
         world.deliver(&stop);
         world.acknowledged(&stop).await;
-        world.answers(3).await;
+        world.answers_during_work(3).await;
         assert_eq!(
             world.see(|chats| chats.posts[2]["text"].clone()),
             crate::session::STOPPED_REPLY
@@ -1759,7 +1827,7 @@ async fn the_first_tag_waiting_for_a_place_is_read_back_after_shutdown() {
     world.post(&first_tag);
     world.deliver(&first_tag);
     world.acknowledged(&first_tag).await;
-    world.settled().await;
+    world.observation_window().await;
     assert_eq!(world.asked().len(), 1);
     first.stop().await;
     assert!(!world.see(|chats| chats.posts.iter().any(|post| post["channel"] == PRIVATE)));
@@ -1847,7 +1915,7 @@ async fn reconnect_during_a_turn_puts_the_older_line_before_the_new_live_line() 
     world.deliver(&live);
     world.acknowledged(&live).await;
     world.see(|chats| chats.parked.remove(&("conversations.history", DIRECT)));
-    world.caught_up(2).await;
+    world.dispatched_while_parked(2).await;
     assert_eq!(world.asked().len(), 2);
     world.see(|chats| chats.parked.clear());
     world.answers(2).await;
@@ -1895,7 +1963,7 @@ async fn catchup_uses_current_admission_for_strangers_bots_and_unfollowed_thread
         world.post(&line);
     }
     let second = world.start().await;
-    world.caught_up(2).await;
+    world.wait_for_catchup_reports(2).await;
     world.answers(2).await;
     assert!(world.turns_since(1).is_empty(), "{:#?}", world.asked());
     assert!(world.see(|chats| {
@@ -1927,7 +1995,7 @@ async fn a_turn_ending_during_shutdown_cannot_start_the_waiting_request() {
     world.post(&waiting);
     world.deliver(&waiting);
     world.acknowledged(&waiting).await;
-    world.settled().await;
+    world.observation_window().await;
     first.stop.send(()).unwrap();
     world
         .until("gateway begins draining", |world| {
@@ -1937,7 +2005,7 @@ async fn a_turn_ending_during_shutdown_cannot_start_the_waiting_request() {
     world.see(|chats| chats.parked.clear());
     stopped(first.task).await;
     assert_eq!(world.asked().len(), 2, "{:#?}", world.asked());
-    world.answers(2).await;
+    world.assert_answers(2);
     let second = world.start().await;
     world.answers(3).await;
     in_order(
@@ -2019,11 +2087,11 @@ impl World {
             .await;
         let looks = world.events("gateway_slack_catchup");
         let stop_then_answer = async || {
-            world.settled().await;
+            world.observation_window().await;
             world.post(&said(ROOM, Some(&root), ASKER, "stop"));
-            world.settled().await;
+            world.observation_window().await;
             world.see(|chats| chats.parked.remove(&("model", "")));
-            world.answers(posts + 1).await;
+            world.answers_during_work(posts + 1).await;
             let operation = if renewed { "refreshed" } else { "invited" };
             assert!(
                 !world
@@ -2142,7 +2210,7 @@ async fn a_live_reply_held_in_an_old_direct_thread_survives_a_shutdown() {
     world.post(&held);
     world.deliver(&held);
     world.acknowledged(&held).await;
-    world.settled().await;
+    world.observation_window().await;
     second.stop().await;
     assert_eq!(world.asked().len(), 1);
     world.see(|chats| chats.parked.clear());
@@ -2204,7 +2272,7 @@ async fn a_deleted_post_costs_its_chat_nothing_and_is_asked_for_once() {
     world.post(&said(DIRECT, None, ASKER, "are you there"));
     for (catchups, start) in [(2, "the restart"), (3, "the next connect")] {
         let running = world.start().await;
-        world.caught_up(catchups).await;
+        world.wait_for_catchup_reports(catchups).await;
         world.answers(3).await;
         for (channel, root) in &deleted {
             let asked = world.see(|chats| {
@@ -2251,7 +2319,7 @@ async fn the_late_note_leaves_the_posts_and_a_jobs_notice_in_place_in_shared_his
             world.asked().len() == before + 2 && world.events("gateway_job_finished") == 1
         })
         .await;
-    world.settled().await;
+    world.observation_window().await;
     world.see(|chats| chats.parked.clear());
     world.answers(2).await;
     let recovered = world.turns_since(before);
@@ -2322,7 +2390,7 @@ async fn a_live_stop_leaves_the_notices_of_jobs_cut_by_a_restart(jobs: usize) {
         })
         .await;
     world.see(|chats| chats.parked.remove(&("apps.connections.open", "")));
-    world.caught_up(2).await;
+    world.dispatched_while_parked(2).await;
     world.see(|chats| chats.parked.clear());
     world.answers(posts + 2).await;
     let turns = world.turns_since(before);

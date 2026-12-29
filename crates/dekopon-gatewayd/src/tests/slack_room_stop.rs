@@ -1463,6 +1463,7 @@ async fn a_public_threads_redelivered_stop_cannot_end_a_newer_invitation() {
                 | TransportEvent::LateForward(_)
                 | TransportEvent::Delivery(..)
                 | TransportEvent::CancelRequested(_)
+                | TransportEvent::Probe(_)
                 | TransportEvent::Question(_) => panic!("{said:?}: neither a stop nor a reaction"),
             }
             assert_eq!(

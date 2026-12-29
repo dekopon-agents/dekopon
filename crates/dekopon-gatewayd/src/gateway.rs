@@ -956,6 +956,17 @@ impl Gateway {
                         break;
                     };
                     match event {
+                        #[cfg(test)]
+                        TransportEvent::Probe(reply) => {
+                            reply.send(transport::PendingDelivery {
+                                chats: self.drivers.values().filter_map(|driver| driver.catchup_marks())
+                                    .map(|marks| marks.pending_chats()).sum(),
+                                sessions: sessions.len(),
+                                controls: controls.len(),
+                                choices: choices.len(),
+                                untagged: self.runner.gate.holds_untagged(),
+                            }).expect("the transport is waiting for its probe");
+                        }
                         TransportEvent::Connected { name, identity } => {
                             // READY establishes which chats the session gate must hold for history.
                             if let Some(turns) = discord.remove(&name) {

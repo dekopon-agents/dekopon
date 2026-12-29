@@ -27,7 +27,7 @@ permissions:
 
 concurrency:
   group: wasmtime-optimization-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  queue: max
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -35,12 +35,13 @@ env:
 
 jobs:
   wasmtime_optimization:
-    name: Wasmtime optimization (${{ matrix.os }})
+    name: Wasmtime optimization (${{ matrix.os }}, ${{ matrix.package }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
+        package: ${{ fromJSON(github.event_name == 'pull_request' && '["dekopon-broker-host", "dekopon-broker", "dekopon-brokerd"]' || '["all"]') }}
         os: ${{ fromJSON(inputs.runners || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
     steps:
       - name: Check out source
@@ -66,7 +67,26 @@ jobs:
       - name: Fetch released provider fixtures and build the gateway's two
         run: ci/fetch-external-provider-components.sh examples/providers
       - name: Test optimized broker and component host
-        run: cargo --config .cargo/wasmtime-optimization.toml test --locked -p dekopon-broker-host -p dekopon-broker -p dekopon-brokerd --all-features
+        shell: bash
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          suite=(cargo --config .cargo/wasmtime-optimization.toml test --locked --all-features)
+          case "$PACKAGE" in
+            all) "${suite[@]}" -p dekopon-broker-host -p dekopon-broker -p dekopon-brokerd ;;
+            dekopon-brokerd)
+              suite+=(-p "$PACKAGE")
+              "${suite[@]}" --no-run
+              "${suite[@]}" --lib --bins &
+              units=$!
+              status=0
+              "${suite[@]}" --test '*' || status=$?
+              wait "$units" || status=$?
+              "${suite[@]}" --doc
+              exit "$status"
+              ;;
+            *) "${suite[@]}" -p "$PACKAGE" ;;
+          esac
       - name: Build optimized release CLIs
         if: github.event_name != 'pull_request'
         run: cargo --config .cargo/wasmtime-optimization.toml build --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console

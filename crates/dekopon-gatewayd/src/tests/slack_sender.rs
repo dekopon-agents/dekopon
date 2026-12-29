@@ -753,6 +753,7 @@ async fn a_slow_slack_lookup_cannot_bind_a_message_or_reaction_to_a_new_invitati
                 | TransportEvent::LateForward(_)
                 | TransportEvent::Delivery(..)
                 | TransportEvent::CancelRequested(_)
+                | TransportEvent::Probe(_)
                 | TransportEvent::Question(_) => panic!("neither a line nor a reaction"),
             }
             assert_eq!(gate.untagged_for_test(), waiting, "reaction: {reaction}");
