@@ -3493,10 +3493,8 @@ async fn run_admitted(
     );
     let arriving = std::mem::take(&mut message.assets);
     let timing = crate::progress::TurnTiming::start(admission.admitted_at, message.arrival);
-    let cut_wake = message
-        .message_id
-        .wake_id()
-        .and_then(|id| runner.offers()?.cut_wake(id));
+    start_news(runner, &mut message, &cancellation);
+    let cut_wake = runner.offers().and_then(|store| store.cut_wake(&message));
     let Ended {
         outcome,
         failure,
@@ -4202,26 +4200,11 @@ fn workspace_emptied_note(
     }))
 }
 
-async fn session(
+fn start_news(
     runner: &SessionRunner,
-    route: &BoundRoute,
     message: &mut InboundMessage,
-    driver: &Arc<dyn ChatDriver>,
-    start: TurnStart<'_>,
-) -> Ended {
-    if let MessageId::Github(batch) = &message.message_id {
-        message.text = match batch.note() {
-            Ok(text) => text,
-            Err(error) => {
-                dekopon_core::error_event!(
-                    event: "gateway_session_failed",
-                    class: "github-facts",
-                    error: &error
-                );
-                return Ended::failed("github-facts");
-            }
-        };
-    }
+    cancellation: &SessionCancellation,
+) {
     if let MessageId::Wake {
         id,
         notice,
@@ -4241,7 +4224,7 @@ async fn session(
                     message.transport_kind,
                     &message.conversation,
                 ))
-            && let Some(running) = mailbox.turn(&start.cancellation)
+            && let Some(running) = mailbox.turn(cancellation)
         {
             running.lead.person = words.batch.writer().map_or_else(
                 || message.subject.name().clone(),
@@ -4259,6 +4242,28 @@ async fn session(
             *room_text = crate::transport::SlackRoomText::Authored(words.text.clone());
         }
         message.text = words.text;
+    }
+}
+
+async fn session(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    message: &mut InboundMessage,
+    driver: &Arc<dyn ChatDriver>,
+    start: TurnStart<'_>,
+) -> Ended {
+    if let MessageId::Github(batch) = &message.message_id {
+        message.text = match batch.note() {
+            Ok(text) => text,
+            Err(error) => {
+                dekopon_core::error_event!(
+                    event: "gateway_session_failed",
+                    class: "github-facts",
+                    error: &error
+                );
+                return Ended::failed("github-facts");
+            }
+        };
     }
     if let Some(resumed) = message.message_id.resumed() {
         let told = resumed.tell(driver, &message.reply).await;

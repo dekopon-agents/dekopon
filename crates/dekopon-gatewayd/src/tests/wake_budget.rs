@@ -886,6 +886,44 @@ async fn a_wait_shorter_than_the_delay_after_a_failed_offer_ends_when_the_budget
 }
 
 #[tokio::test]
+async fn removing_a_run_ahead_of_a_comment_returns_the_paired_job_to_its_owner() {
+    let (room, models) = room_with([Ok(answer("Writer.")), Ok(answer("Subscriber."))]);
+    let now = SystemTime::now();
+    let mut watch = subscriptions::request(
+        subscriptions::subscription_target("acme/widget", 17),
+        "watch".into(),
+    );
+    watch.comments = true;
+    let run = "https://github.com/acme/widget/actions/runs/1"
+        .parse::<dekopon_core::github::GithubLink>()
+        .unwrap();
+    watch.links.push(run.clone());
+    room.store.subscribe(anchor(), watch, now, DAY).unwrap();
+    let mut report = subscriptions::finished(1, 1);
+    report.numbers.clear();
+    room.store.hear(&report, now).unwrap();
+    let waiting = due_watch(&room);
+    let id = waiting.0.message_id.wake_id().unwrap();
+    let (_, ticket) = end_jobs(&room, &["subscriber-build"]).await.remove(0);
+    room.store.pair_cut_wake(id, ticket).unwrap();
+    room.store
+        .hear(&subscriptions::comment(42, "alice"), now)
+        .unwrap();
+    room.store
+        .cancel_subscription(&anchor(), None, id, Some(&run))
+        .unwrap();
+
+    run_together(&room, vec![waiting]).await;
+    let writer = request(&models, 0);
+    assert!(
+        writer.contains("question-42") && !writer.contains("subscriber-build"),
+        "{writer}"
+    );
+    run_together(&room, due_jobs(&room.store)).await;
+    assert!(request(&models, 1).contains("subscriber-build"));
+}
+
+#[tokio::test]
 async fn a_route_timeout_covers_the_job_that_joined_the_request() {
     for watch in [false, true] {
         let (mut room, models) =

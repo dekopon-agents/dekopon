@@ -349,6 +349,7 @@ async fn a_cut_comment_leaves_the_subscribers_job_report_for_the_subscriber() {
             answer("Subscriber."),
         ]);
         let mut room = open(directory, Arc::new(Arc::clone(&models)));
+        assert!(room.store.paired_jobs().is_empty());
         let serving = room.serve().await;
         room.until(|| models.requests() > 0).await;
         let writer = text(&models.prompt(0));

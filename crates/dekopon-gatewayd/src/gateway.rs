@@ -864,7 +864,10 @@ impl Gateway {
                     && cut.wakes.contains(&id)
                     && let Some(store) = self.runner.offers().cloned()
                 {
-                    let jobs = matching(fired.anchor()).map(|notice| notice.ticket);
+                    let jobs = fired
+                        .job_anchor()
+                        .and_then(&mut matching)
+                        .map(|notice| notice.ticket);
                     record_wake(move || store.pair_cut_wake(id, jobs)).await;
                 }
                 self.start_wake(&mut sessions, delivery);

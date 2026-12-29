@@ -640,6 +640,16 @@ impl Wake {
         {
             wake.tell_news(SystemTime::now());
         }
+        if let WakeKind::Subscription(subscription) = &wake.kind
+            && let Some(ids) = wake
+                .pending
+                .as_mut()
+                .and_then(|pending| pending.delivery.cut.as_mut())
+            && !ids.is_empty()
+            && subscription.batch_for_turn().writer().is_some()
+        {
+            ids.clear();
+        }
         Some(wake)
     }
 }
@@ -835,6 +845,14 @@ impl Fired {
 
     pub(crate) const fn anchor(&self) -> &Anchor {
         &self.anchor
+    }
+
+    pub(crate) fn job_anchor(&self) -> Option<&Anchor> {
+        self.origin
+            .batch()
+            .and_then(Batch::writer)
+            .is_none()
+            .then_some(&self.anchor)
     }
 
     pub(crate) fn owe_post(&mut self) -> bool {
@@ -1349,14 +1367,23 @@ impl WakeStore {
             .collect()
     }
 
-    pub(crate) fn cut_wake(&self, id: WakeId) -> Option<CutWake> {
+    pub(crate) fn cut_wake(&self, message: &InboundMessage) -> Option<CutWake> {
+        let id = message.message_id.wake_id()?;
         let mut state = self.state.lock();
         let State { jobs, wakes, .. } = &mut *state;
-        let wake = wakes.iter().find(|wake| wake.id == id)?;
+        let wake = wakes.iter_mut().find(|wake| wake.id == id)?;
         let ids = wake.cut_jobs()?;
         let job = jobs
             .iter_mut()
             .find(|job| job.paired_with(&wake.anchor, ids));
+        // A waiting batch can switch to a writer after recovery paired the subscriber's jobs.
+        if message.message_id.writer().is_some() {
+            if let Some(job) = job {
+                job.offer = Offer::At(SystemTime::now());
+            }
+            wake.pending.as_mut()?.delivery.cut.as_mut()?.clear();
+            return Some(CutWake { jobs: None });
+        }
         let notice = job.map(|job| {
             if let JobReport::Finished(report) = &mut job.report {
                 report.next_report();

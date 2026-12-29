@@ -1,43 +1,39 @@
 # Authorization
 
-List what each person may do on each route, and every web call no login open to them is listed for:
+List route permissions and web calls without a listed login.
 
 ```console
 dekopon-console access gatewayd.yaml broker.yaml --store DIR
 ```
 
-`DIR` is the folder `dekopon-brokerd check --store` filled. Wildcards cover chats left after earlier
-routes and named rooms. Reminders and jobs may differ. A login's hosts, methods and paths aren't
-compared, and each request is [checked again](#each-outbound-request-is-checked-again).
+Use the `DIR` from `dekopon-brokerd check --store`. Wildcards exclude earlier routes and named
+rooms. Reminders and jobs may differ. The report ignores login host, method and path limits.
+[Each request is checked again](#each-outbound-request-is-checked-again).
 
 ## Cedar decides who; constraint sets decide how far
 
-[Cedar](../crates/dekopon-policy) decides whether a principal may act on a resource in context.
-It cannot add hosts, raise limits or bind credentials.
+[Cedar](../crates/dekopon-policy) cannot add hosts, raise limits or bind credentials.
+Missing constraint sets deny access before Cedar runs. Unattended checks, digests and their
+jobs can only read.
 
-A capability without a constraint set is denied before Cedar runs. Checks, digests and
-their jobs may only read because they run unattended. Storage needs a chat scope. Space storage
-requires a mapped channel. Agent and instance storage are unavailable in mapped channels and their
-wakes, except as a named memory. What a turn reads there stays in the room's history.
-
-The gateway owns the catalog. Misspelled agents match nothing.
+Storage requires chat scope. Only mapped channels use space storage. There and in their wakes,
+agent and instance storage require named memories. Reads enter room history.
 
 ## Subjects, attestation and principals
 
-The broker checks the gateway's Unix peer UID. Its attestation grant must cover every
-subject form. At least one must match the [subject map](../crates/dekopon-brokerd/src/config.rs)
-and all matches must agree.
+The gateway's Unix UID needs attestation rights for every subject form.
+At least one [mapping](../crates/dekopon-brokerd/src/config.rs) must match. Matches must agree.
 
-Pin `context.via` and `context.agent` so grants cannot cross gateways or agents.
-Direct peers lack the required `via` and fail Cedar's schema check.
+Pin `context.via` and `context.agent` to prevent grants crossing gateways or agents.
+Direct peers lack the required `via`.
 
-Mapped channels require Cedar permits for space and person (the writer for watched
-comments). Other wakes there run as the space.
+Mapped channels require permits for space and speaker (the writer for watched comments).
+Other wakes there run as the space.
 
 ## Tool lists
 
 Grant `agent.prompt` separately. Lists add Cedar permits. In `team` and its threads,
-`[read]` replaces Alice's list. Bob keeps his. `[]` grants nothing.
+only Alice's list changes. `[]` grants nothing.
 
 ```yaml
 toolSets:
@@ -52,8 +48,7 @@ rooms:
 
 ## Conversation attributes
 
-Guard optional [conversation attributes](../crates/dekopon-policy/src/lib.rs) with `has`
-or Cedar rejects the policy.
+Cedar requires `has` for optional [conversation attributes](../crates/dekopon-policy/src/lib.rs).
 
 | Transport | `container` | `id` | `thread` |
 |---|---|---|---|
@@ -77,11 +72,11 @@ unless { context has transportKind && context.transportKind == "slack"
       && context.conversation.thread == "1761900000.000100" };
 ```
 
-Timestamps are unique only within a channel. This rule leaves Slack replies unrestricted.
+Timestamps are channel-specific. Slack replies remain unrestricted.
 
 ## Limit GitHub watches
 
-Use lowercase names. Allowing an owner includes private repositories. Run links omit `number`.
+Use lowercase names. Owner grants include private repositories. Run links omit `number`.
 Reminders and script watches have no event.
 
 ```cedar
@@ -97,14 +92,13 @@ when { context has event
       && ["widget", "tools"].contains(context.event.repo)) };
 ```
 
-Delivery requires the watch owner's grant. Everyone in the watching chat or thread
-sees replies, even in someone else's DM. Notes and shared history can steer the
-writer's credentials. GitHub posts require separate permission.
+The watch owner's grant controls delivery. Everyone in the destination sees replies,
+including DM subscribers. Notes and history can steer the writer's credentials.
+GitHub posts require separate permission.
 
 Upgrade broker, [gateway actions](../examples/providers/gateway-actions/broker.yaml) and gateway
-together. Enable issue comments in the webhook and `receives`. Add `drn:github:user::*` and
-`drn:github:user-id::*` to gateway attestation. Map writers by ID. Reassignment
-never transfers jobs or private history.
+together. Enable issue comments in the webhook and `receives`. Attest `drn:github:user::*`
+and `drn:github:user-id::*`. Map writers by ID. Reassignment never transfers jobs or private history.
 
 ```yaml
 principals:
@@ -133,9 +127,9 @@ when { context.via == "gateway" && context.agent == "reviewer"
     && context.comment.repo == "widget" && context.comment.number == 17 };
 ```
 
-Renew with `--comments`. Older gateways cannot read queued comments or remembered
-IDs. Drain replies and jobs, cancel every watch that ever enabled comments,
-remove the new grants and declaration, then roll back all three together.
+Renew with `--comments`. Older gateways cannot read queued comments or remembered IDs.
+Before rollback, drain replies and jobs, cancel every watch that ever enabled comments
+and remove the new grants and declaration. Downgrade all three together.
 
 ## Limit reads to the current thread
 
