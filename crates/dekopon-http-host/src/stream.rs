@@ -545,8 +545,7 @@ impl BufferedHttpClient {
             index,
             super::ResponseMetadata::Ordinary,
         )?;
-        let overlap = self.sent_secrets().overlap();
-        let mut window = Vec::with_capacity(CHUNK_BYTES + overlap);
+        let mut window = Vec::with_capacity(CHUNK_BYTES + self.sent_secrets().overlap());
         while let Some(chunk) = body.next().await? {
             response_bytes = response_bytes
                 .checked_add(chunk.len() as u64)
@@ -561,11 +560,9 @@ impl BufferedHttpClient {
                 ));
             }
             for bytes in chunk.chunks(CHUNK_BYTES) {
-                let clean = self
-                    .sent_secrets()
-                    .scan_stream_chunk(&mut window, bytes, overlap)
-                    .ok_or_else(echoed)?;
-                window.drain(..clean);
+                if self.sent_secrets().scan_stream_chunk(&mut window, bytes) {
+                    return Err(echoed());
+                }
                 spool = spool
                     .write(bytes.to_vec())
                     .await
@@ -1203,14 +1200,8 @@ mod tests {
         };
         for split in 1..secret.len() {
             let mut window = Vec::new();
-            assert!(
-                sent.scan_stream_chunk(&mut window, &secret.as_bytes()[..split], secret.len() - 1)
-                    .is_some()
-            );
-            assert!(
-                sent.scan_stream_chunk(&mut window, &secret.as_bytes()[split..], secret.len() - 1)
-                    .is_none()
-            );
+            assert!(!sent.scan_stream_chunk(&mut window, &secret.as_bytes()[..split]));
+            assert!(sent.scan_stream_chunk(&mut window, &secret.as_bytes()[split..]));
         }
     }
 

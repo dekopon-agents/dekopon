@@ -466,6 +466,16 @@ async fn a_traced_url_carries_no_login() {
             "https://closed.example/a?b=1",
         ),
         (
+            "https://alice@closed.example/a?b=1",
+            Some("closed.example:443"),
+            "https://closed.example/a?b=1",
+        ),
+        (
+            "https://:hunter2@closed.example/a?b=1",
+            Some("closed.example:443"),
+            "https://closed.example/a?b=1",
+        ),
+        (
             "https://alice:hun/ter2@closed.example/a?b=1",
             None,
             "closed.example/a?b=1",

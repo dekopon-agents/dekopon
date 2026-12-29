@@ -798,11 +798,12 @@ impl BufferedHttpClient {
                 }
                 let clean = scan.location.len().saturating_sub(overlap);
                 scan.location.drain(..clean);
-                let sent = self.sent_secrets();
-                let clean = sent
-                    .scan_stream_chunk(&mut scan.credential, bytes, sent.overlap())
-                    .ok_or(DownloadError::Denied)?;
-                scan.credential.drain(..clean);
+                if self
+                    .sent_secrets()
+                    .scan_stream_chunk(&mut scan.credential, bytes)
+                {
+                    return Err(DownloadError::Denied);
+                }
                 spool = spool
                     .write(bytes.to_vec())
                     .await
@@ -1635,30 +1636,37 @@ mod tests {
 
     #[tokio::test]
     async fn native_signed_download_requires_its_separate_grant_before_api_egress() {
-        let mut constraints = grant("api.github.com");
-        constraints.signed_download = None;
-        let mut parent = BufferedHttpClient::authorized(
-            constraints,
-            HttpHostCeilings::default(),
-            Duration::from_secs(5),
-        )
-        .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let result = parent
-            .signed_download(
-                "https://api.github.com/repos/owner/repo/actions/jobs/1/logs".to_owned(),
-                Window::Tail(65536),
-                &AssetDirectory::new(root.path().to_owned(), 65536),
+        let directory = AssetDirectory::new(root.path().to_owned(), 65536);
+        for (grant, route) in [
+            (None, "jobs/1/logs"),
+            (Some(SignedDownload::GithubActionsLogsV1), "artifacts/1/zip"),
+        ] {
+            let (uri, ceilings, server) = tls_api(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
             )
             .await;
-        assert_eq!(result.err(), Some(DownloadError::Denied));
-        assert_eq!(parent.calls, 0);
-        assert!(parent.evidence.is_empty());
-        assert!(matches!(
-            parent.policy_violation(),
-            Some(crate::PolicyViolation::Denied(_))
-        ));
+            let mut parent = authenticated_api(&uri, ceilings);
+            parent.grant.as_mut().unwrap().signed_download = grant;
+            let result = parent
+                .signed_download(
+                    uri.replace("jobs/1/logs", route),
+                    Window::Tail(65536),
+                    &directory,
+                )
+                .await;
+            assert_eq!(result.err(), Some(DownloadError::Denied));
+            assert_eq!(parent.calls, 0);
+            assert!(parent.evidence.is_empty());
+            assert!(matches!(
+                parent.policy_violation(),
+                Some(crate::PolicyViolation::Denied(_))
+            ));
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+        }
     }
+
     fn authenticated_api(uri: &str, ceilings: HttpHostCeilings) -> BufferedHttpClient {
         let authority = Url::parse(uri).unwrap().authority().to_owned();
         let credential = BoundCredential::bearer(
