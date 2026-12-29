@@ -1622,6 +1622,28 @@ impl SessionGate {
     }
 
     #[cfg(test)]
+    pub(crate) fn waiting_reports(
+        &self,
+        message: &InboundMessage,
+    ) -> BTreeMap<dekopon_process::JobId, CancelSignal> {
+        let floor = self.in_flight.lock();
+        let mut reports = BTreeMap::new();
+        if let Some(Holder::Session(mailbox)) = floor.holders.get(&admission_key(message)) {
+            for entry in mailbox.requests() {
+                if same_conversation(&entry.message.conversation, &message.conversation)
+                    && let MessageId::Job { id, withdrawn, .. } = &entry.message.message_id
+                {
+                    assert!(
+                        reports.insert(*id, withdrawn.clone()).is_none(),
+                        "duplicate report for job {id}"
+                    );
+                }
+            }
+        }
+        reports
+    }
+
+    #[cfg(test)]
     pub(crate) fn untagged_for_test(&self) -> usize {
         self.in_flight.lock().followed().count()
     }

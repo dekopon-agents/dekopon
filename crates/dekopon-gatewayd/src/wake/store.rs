@@ -2477,6 +2477,13 @@ impl WakeStore {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_job_ids(&self) -> Vec<JobId> {
+        let mut ids: Vec<_> = self.state.lock().jobs.iter().map(EndedJob::id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub(crate) fn reserved_job_ids(&self) -> Option<JobId> {
         self.state
             .lock()

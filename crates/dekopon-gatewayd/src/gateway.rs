@@ -61,6 +61,8 @@ pub(crate) struct Gateway {
     recovering: BTreeMap<String, BTreeMap<String, DiscordRecovery>>,
     calls: Option<Arc<LiveCalls>>,
     quiet: Option<quiet::QuietWatch>,
+    #[cfg(test)]
+    pub(crate) after_input: std::collections::VecDeque<tokio::sync::oneshot::Receiver<()>>,
 }
 
 // Each in-flight ticket keeps its store row pending until this chat can admit the continuation first.
@@ -591,6 +593,8 @@ impl Gateway {
             recovering: BTreeMap::new(),
             calls: None,
             quiet: None,
+            #[cfg(test)]
+            after_input: Default::default(),
         }
     }
 
@@ -1027,6 +1031,10 @@ impl Gateway {
                         TransportEvent::CancelRequested(request) => {
                             self.stop_by_button(&mut controls, &request);
                         }
+                    }
+                    #[cfg(test)]
+                    if let Some(release) = self.after_input.pop_front() {
+                        release.await.expect("the test releases the dispatcher");
                     }
                 },
                 // Last, so whatever has already arrived starts its turn before the quiet can end.

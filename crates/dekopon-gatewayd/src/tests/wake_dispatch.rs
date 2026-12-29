@@ -61,19 +61,19 @@ impl Serving {
         input["routes"][0]["steering"] = json!("queue");
         let mut runner = Arc::into_inner(runner_with(broker, models, 4)).unwrap();
         runner.wakes = Some(store);
-        Self::serve(directory, &input, Arc::new(runner), driver, (replay, asked)).await
+        let gateway = Self::gateway(directory, &input, Arc::new(runner), driver, replay).await;
+        Self::serve(gateway, asked)
     }
 
-    async fn serve(
+    async fn gateway(
         directory: &Path,
         input: &Value,
         runner: Arc<SessionRunner>,
         driver: Arc<dyn ChatDriver>,
-        (replay, asked): (Replay, impl Future<Output = ()> + Send + 'static),
-    ) -> Self {
+        replay: Replay,
+    ) -> Gateway {
         let config = resolved(directory, input).await;
         let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
-        let gate = runner.gate.clone();
         let cut = crate::session::Start {
             histories: &crate::children::Histories::default(),
             folder: &runner.running,
@@ -84,7 +84,7 @@ impl Serving {
         }
         .recover(&BTreeMap::new())
         .unwrap();
-        let gateway = Gateway::new(
+        Gateway::new(
             runner,
             Arc::new(routes),
             Arc::default(),
@@ -92,7 +92,11 @@ impl Serving {
             Arc::default(),
         )
         .with_durable(None, None, Some(replay))
-        .with_cut_turns(cut);
+        .with_cut_turns(cut)
+    }
+
+    fn serve(gateway: Gateway, asked: impl Future<Output = ()> + Send + 'static) -> Self {
+        let gate = gateway.runner_for_test().gate.clone();
         let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
         let (shutdown, stopped) = oneshot::channel::<oneshot::Sender<()>>();
         let task = tokio::spawn(gateway.serve(
@@ -114,11 +118,15 @@ impl Serving {
     }
 
     async fn send(&self, inbound: InboundMessage) {
+        self.enqueue(inbound).await;
+        wait_until(|| self.sender.capacity() == 1).await;
+    }
+
+    async fn enqueue(&self, inbound: InboundMessage) {
         self.sender
             .send(TransportEvent::Message(Box::new(inbound)))
             .await
             .unwrap();
-        wait_until(|| self.sender.capacity() == 1).await;
     }
 
     // The loop reads the next due time again only after an event.
@@ -999,12 +1007,16 @@ impl Room {
     }
 
     async fn serve_with(&mut self, driver: Arc<dyn ChatDriver>) -> Serving {
-        Serving::serve(
+        Serving::serve(self.gateway(driver).await, std::future::pending())
+    }
+
+    async fn gateway(&mut self, driver: Arc<dyn ChatDriver>) -> Gateway {
+        Serving::gateway(
             self.directory.path(),
             &self.document,
             Arc::clone(&self.runner),
             driver,
-            (self.replay.take().unwrap(), std::future::pending()),
+            self.replay.take().unwrap(),
         )
         .await
     }
@@ -1782,8 +1794,20 @@ async fn a_stop_between_a_jobs_end_and_its_notice_withdraws_the_notice_and_is_to
     }
 }
 
+async fn release_after_pending(
+    release: oneshot::Sender<()>,
+    observation: impl Future<Output = ()>,
+) {
+    let mut observation = std::pin::pin!(observation);
+    assert!(futures_util::poll!(observation.as_mut()).is_pending());
+    release.send(()).unwrap();
+    observation.await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_turn_hears_once_of_the_reports_a_stop_dropped() {
+    use dekopon_process::{JobOutcome, JobState};
+
     let directory = temporary();
     let broker = broker_back(directory.path(), Vec::new());
     let models = ModelScript::new([
@@ -1792,26 +1816,110 @@ async fn the_next_turn_hears_once_of_the_reports_a_stop_dropped() {
         answer("still on it"),
     ]);
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
-    let serving = room.serve().await;
+    let mut gateway = room
+        .gateway(Arc::clone(&room.chat) as Arc<dyn ChatDriver>)
+        .await;
+    let (deliver, delivery) = oneshot::channel();
+    let (retire, retirement) = oneshot::channel();
+    gateway.after_input.extend([delivery, retirement]);
+    let serving = Serving::serve(gateway, std::future::pending());
     let inbound = wakes::slack_message("start");
-    serving.send(inbound.clone()).await;
     let owner = crate::jobs::JobOwner::of(&inbound);
-    room.until(|| {
-        let listed = room.runner.jobs.list(&owner);
-        listed.len() == 3
-            && ended(&listed, 1)
-            && ended(&listed, 2)
-            && serving.gate.has_waiting(&inbound)
+    let jobs = || room.runner.jobs.list(&owner);
+    let waiting = || serving.gate.waiting_reports(&inbound);
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    let until = async |by: Instant, stage: &str, ready: &dyn Fn() -> bool| {
+        while !ready() {
+            assert!(
+                Instant::now() < by,
+                "waiting for {stage}, jobs: {:?}, queued reports: {:?}, pending in store: {:?}, replies: {:?}",
+                jobs(),
+                waiting().keys(),
+                room.store.pending_job_ids(),
+                room.chat.posted(),
+            );
+            tokio::task::yield_now().await;
+        }
+    };
+
+    let start = deadline();
+    serving.enqueue(inbound.clone()).await;
+    until(start, "jobs 1, 2 and 3 to start", &|| jobs().len() == 3).await;
+    until(start, "jobs 1 and 2 to finish", &|| {
+        let listed = jobs();
+        ended(&listed, 1) && ended(&listed, 2)
     })
     .await;
+    let report_ids = [JobId::new(1), JobId::new(2)];
+    until(start, "reports 1 and 2 to enter the store", &|| {
+        room.store.pending_job_ids() == report_ids
+    })
+    .await;
+    assert!(waiting().is_empty());
+    release_after_pending(
+        deliver,
+        until(start, "reports 1 and 2 to reach the mailbox", &|| {
+            waiting().keys().copied().eq(report_ids)
+        }),
+    )
+    .await;
+
+    let reports = waiting();
+    assert!(reports.keys().copied().eq(report_ids), "{reports:?}");
+    let listed = jobs();
+    assert!(
+        matches!(listed.as_slice(), [_, _, third] if third.id == JobId::new(3)
+        && matches!(third.state, JobState::Running { .. })),
+        "{listed:?}"
+    );
+    assert!(reports.values().all(|signal| !signal.is_cancelled()));
+    let stop = deadline();
     serving.stop_work_of(&inbound).await;
-    room.until(|| room.owed_jobs() == 0).await;
-    room.posted_once_and_settled(&[HALTED]).await;
-    serving.send(wakes::slack_message("go on")).await;
-    room.posted_once_and_settled(&[HALTED, "on it"]).await;
-    serving.send(wakes::slack_message("and then")).await;
-    room.posted_once_and_settled(&[HALTED, "on it", "still on it"])
+    until(stop, "Stop to cancel job 3", &|| ended(&jobs(), 3)).await;
+    assert_eq!(jobs_e2e::finished(&jobs()[2]).0, JobOutcome::Cancelled);
+    for (id, signal) in reports {
+        until(stop, &format!("Stop to withdraw report {id}"), &|| {
+            signal.is_cancelled()
+        })
         .await;
+    }
+    assert_eq!(room.owed_jobs(), 0);
+    assert_eq!(room.store.pending_job_ids(), report_ids);
+    release_after_pending(
+        retire,
+        until(stop, "the store to retire the reports", &|| {
+            room.store.reserved_job_ids().is_none()
+        }),
+    )
+    .await;
+
+    let expected = [HALTED, "on it", "still on it"];
+    for (index, turn) in [None, Some("go on"), Some("and then")]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(text) = turn {
+            serving.enqueue(wakes::slack_message(text)).await;
+        }
+        let by = deadline();
+        until(by, &format!("delivery of {:?}", expected[index]), &|| {
+            room.chat.posted.lock().len() > index
+        })
+        .await;
+        until(by, "the replying session to finish", &|| {
+            !serving.gate.has_session(&inbound)
+        })
+        .await;
+        assert_eq!(room.chat.posted(), expected[..=index]);
+    }
+    serving.stop().await;
+    assert_eq!(room.chat.posted(), expected);
+    assert!(room.store.next_at().is_none());
+    assert_stop_prompts(&models);
+}
+
+fn assert_stop_prompts(models: &ModelScript) {
+    assert_eq!(models.requests(), 3);
     let heard = models.prompt(1).pop().unwrap().1;
     for sentence in [
         "[gateway: the person stopped job 3 (\"sleep 600\"). A stopped job doesn't report back, and what it already did was not undone.]",
@@ -1821,7 +1929,7 @@ async fn the_next_turn_hears_once_of_the_reports_a_stop_dropped() {
     }
     let heard = models.prompt(2).pop().unwrap().1;
     assert!(!heard.contains(DROPPED), "{heard}");
-    serving.stop().await;
+    assert!(!heard.contains("the person stopped job"), "{heard}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
