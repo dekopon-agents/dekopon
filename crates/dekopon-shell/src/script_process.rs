@@ -66,6 +66,10 @@ pub(crate) enum ProcessError {
     #[error("the script's process could not start: {0}")]
     Unstarted(String),
     #[error(
+        "the script nested too deeply and overflowed its stack. This usually means a jq function called itself too many times. Reduce the nesting or recursion. Running the script unchanged will fail again."
+    )]
+    StackOverflow,
+    #[error(
         "the script's process ended early ({0}). If this repeats, the gateway's machine may be short of memory: have the script do less at once."
     )]
     Ended(ExitStatus),
@@ -1170,14 +1174,16 @@ fn concluded(
         End::Stopped(limit) => return Err(FatalError::Limit(limit)),
         End::Unreadable(cause) => FatalError::Process(ProcessError::Unreadable(cause)),
         End::Gone => match &process {
-            // Rust says this and aborts when the system or the allocator refuses it memory.
-            Ok(Some((status, stderr)))
-                if status.signal() == Some(rustix::process::Signal::ABORT.as_raw())
-                    && stderr.contains("memory allocation of ") =>
-            {
-                FatalError::OutOfMemory
+            Ok(Some((status, stderr))) => {
+                let aborted = status.signal() == Some(rustix::process::Signal::ABORT.as_raw());
+                if aborted && stderr.contains("memory allocation of ") {
+                    FatalError::OutOfMemory
+                } else if aborted && stderr.contains("has overflowed its stack") {
+                    FatalError::Process(ProcessError::StackOverflow)
+                } else {
+                    FatalError::Process(ProcessError::Ended(*status))
+                }
             }
-            Ok(Some((status, _))) => FatalError::Process(ProcessError::Ended(*status)),
             Ok(None) => FatalError::Process(ProcessError::Unreadable("it was gone".to_owned())),
             Err(error) => FatalError::Process(ProcessError::Unreadable(error_chain(error))),
         },
@@ -1200,6 +1206,7 @@ mod tests {
     fn only_a_refused_allocation_is_reported_as_too_little_memory() {
         let killed = rustix::process::Signal::KILL.as_raw();
         let aborted = rustix::process::Signal::ABORT.as_raw();
+        let overflow = "\nthread 'sh-script' (123) has overflowed its stack\nfatal runtime error: stack overflow, aborting\n";
         let ended =
             |signal: i32| FatalError::Process(ProcessError::Ended(ExitStatus::from_raw(signal)));
         for (signal, stderr, expected) in [
@@ -1208,7 +1215,13 @@ mod tests {
                 "memory allocation of 268435456 bytes failed",
                 FatalError::OutOfMemory,
             ),
-            (aborted, "stack overflow", ended(aborted)),
+            (
+                aborted,
+                overflow,
+                FatalError::Process(ProcessError::StackOverflow),
+            ),
+            (aborted, "", ended(aborted)),
+            (killed, overflow, ended(killed)),
             (killed, "", ended(killed)),
         ] {
             let status = ExitStatus::from_raw(signal);
