@@ -436,9 +436,18 @@ fn broker_bindings_mirror_the_immutable_packages() {
         include_str!("../../dekopon-provider-sdk/wit/deps/http.wit")
     );
     assert!(HTTP_WIT.starts_with("package dekopon:http@1.1.0;"));
-    assert!(HTTP_WIT.contains("send: func("));
-    assert!(HTTP_WIT.contains("stream: func("));
-    assert!(!HTTP_WIT.contains("open: func("));
+    let interface = |name: &str| {
+        HTTP_WIT
+            .split_once(&format!("interface {name} {{"))
+            .and_then(|(_, body)| body.split_once("\n}"))
+            .unwrap_or_else(|| panic!("missing HTTP interface {name}"))
+            .0
+    };
+    let client = interface("client");
+    assert!(client.contains("send: func("));
+    assert!(client.contains("stream: func("));
+    assert!(!client.contains("open: func("));
+    assert!(interface("websocket").contains("open: func("));
     assert!(!HTTP_WIT.contains("splice: func("));
     assert_eq!(
         STORAGE_WIT,
