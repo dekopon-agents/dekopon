@@ -112,9 +112,14 @@ impl Service {
         assert!(!wire.contains(SECRET) && subjects.iter().all(|jwt| !wire.contains(jwt)));
         let (head, body) = wire.split_once("\r\n\r\n").unwrap();
         let mut lines = head.lines();
+        let path = if service == "s3" {
+            "/items/date%3D2026-12-01/a%2Bb%20c"
+        } else {
+            "/items/folder/a%20b"
+        };
         assert_eq!(
-            lines.next(),
-            Some("POST /items/folder/a%20b?z=last&a=first HTTP/1.1")
+            lines.next().unwrap(),
+            format!("POST {path}?z=last&a=first HTTP/1.1")
         );
         assert_eq!(body, "Action=List&Limit=1");
         let headers = lines
@@ -130,12 +135,12 @@ impl Service {
         let (key, names) = if service == "s3" {
             assert_eq!(headers["x-amz-content-sha256"], payload);
             (
-                "a%20b",
+                path,
                 "host;user-agent;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-target;x-amzn-trace-id",
             )
         } else {
             (
-                "a%2520b",
+                "/items/folder/a%2520b",
                 "host;user-agent;x-amz-date;x-amz-security-token;x-amz-target;x-amzn-trace-id",
             )
         };
@@ -143,8 +148,7 @@ impl Service {
             .split(';')
             .map(|name| format!("{name}:{}\n", headers[name]))
             .collect::<String>();
-        let request =
-            format!("POST\n/items/folder/{key}\na=first&z=last\n{canonical}\n{names}\n{payload}");
+        let request = format!("POST\n{key}\na=first&z=last\n{canonical}\n{names}\n{payload}");
         let time = headers["x-amz-date"];
         let date = &time[..8];
         let scope = format!("{date}/{region}/{service}/aws4_request");
@@ -205,12 +209,12 @@ async fn the_broker_signs_the_final_s3_request_and_renews_expired_credentials() 
             tokio::time::advance(Duration::from_secs(121)).await;
             tokio::time::resume();
         }
-        let (name, region) = if index == 1 {
-            ("execute-api", "eu-west-1")
+        let (name, region, path) = if index == 1 {
+            ("execute-api", "eu-west-1", "/items/folder/a%20b")
         } else {
-            ("s3", "us-east-1")
+            ("s3", "us-east-1", "/items/date=2026-12-01/a+b%20c")
         };
-        let input = json!({"method":"POST","uri":format!("https://{}/items/folder/a%20b?z=last&a=first", service.authority),
+        let input = json!({"method":"POST","uri":format!("https://{}{path}?z=last&a=first", service.authority),
             "headers":[{"name":"User-Agent","value":"probe"},{"name":"x-amzn-trace-id","value":"trace"},{"name":"X-Amz-Target","value":"example.List"}],
             "body":"Action=List&Limit=1"});
         let (result, printed) = run_proposal(
@@ -264,6 +268,9 @@ async fn the_login_and_every_request_boundary_are_checked_before_sts() {
         json!([service.authority, other.authority]);
     deployment.document["agents"]["other"] = json!({"credentials":{}});
     deployment.policies.push_str(r#"
+@id("blocked-key") forbid(principal, action == Dekopon::Action::"http-probe.fetch", resource)
+when { context has request }
+when { context.request.url.path == "/items/date=private/a+b" };
 @id("other-prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"other");
 @id("other-command") permit(principal, action == Dekopon::Action::"http-probe.fetch", resource) when { context.agent == "other" };
 "#);
@@ -273,6 +280,20 @@ async fn the_login_and_every_request_boundary_are_checked_before_sts() {
         .await
         .0;
     assert_eq!(unnamed.result.outcome, Denied);
+    assert_eq!(
+        unnamed.result.detail.unwrap().message,
+        format!("name a login with --secret: {LOGIN_A}")
+    );
+    let oversized = run_proposal(
+        &broker.active(),
+        FETCH,
+        json!({"uri":format!("{uri}/{}", "$".repeat(1500))}),
+        Some(proposal("s3", "us-east-1")),
+        chat_claim(),
+    )
+    .await
+    .0;
+    assert_eq!(oversized.result.error.as_deref(), Some("byte-limit"));
     let other_agent = Attestation {
         agent: "other".parse().unwrap(),
         ..chat_claim()
@@ -295,6 +316,12 @@ async fn the_login_and_every_request_boundary_are_checked_before_sts() {
         json!({"uri":format!("https://{}/items",other.authority)}),
         json!({"uri":format!("{uri}-outside")}),
         json!({"uri":format!("{uri}/%2e%2e/items")}),
+        json!({"uri":format!("{uri}=outside/a+b%20c")}),
+        json!({"uri":format!("{uri}/date=private/a+b")}),
+        json!({"uri":format!("{uri}/file%24")}),
+        json!({"uri":format!("{uri}/a%2Fb")}),
+        json!({"uri":format!("{uri}/../items")}),
+        json!({"uri":format!("{uri}//file")}),
         json!({"uri":uri,"method":"DELETE"}),
     ] {
         assert_eq!(call(input.clone(), chat_claim()).await, Denied, "{input}");

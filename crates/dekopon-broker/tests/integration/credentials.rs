@@ -1176,6 +1176,132 @@ fn held(page: &str) -> Option<&str> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn aws_defaults_and_picks_are_named_only_for_people_who_can_use_them() {
+    let authority = "127.0.0.1:9";
+    let aws = |id, secret| SecretUseBinding {
+        sink: SecretSinkKind::AwsSigV4,
+        ..secret_binding(id, secret, authority, "/reports")
+    };
+    for (selection, only, mixed) in [
+        (
+            "default",
+            json!([AUDIT]),
+            json!({"default":[AUDIT], "pick":[APP_A]}),
+        ),
+        (
+            "proposed",
+            json!({"pick":[AUDIT]}),
+            json!({"default":[APP_A], "pick":[AUDIT]}),
+        ),
+    ] {
+        let mut setup = Setup::new(
+            authority,
+            json!({"reader":{"http-probe":only}, "archivist":{"http-probe":mixed}}),
+        )
+        .with_bindings([aws("reports", AUDIT), aws("unlisted", SUPPORT)])
+        .with_policy(&format!(r#"{ANY_SECRET} {}
+            @id("selection") forbid(principal, action == Dekopon::Action::"secret.use",
+                resource == Dekopon::Secret::"{AUDIT}") unless {{ context.selection == "{selection}" }};"#,
+            forbid_login("bob", AUDIT)
+        ));
+        setup.people = vec!["alice", "bob"];
+        let broker = setup.build(authority).await.expect("broker");
+        for (person, page, told) in [
+            (
+                "alice",
+                Some(format!(
+                    "{YOU_HOLD}  {AUDIT}  {:<25}  GET {authority}/reports\n",
+                    "--secret to use it"
+                )),
+                format!("name a login with --secret: {AUDIT}"),
+            ),
+            ("bob", None, "name a login with --secret".to_owned()),
+        ] {
+            assert_eq!(
+                held(&help(&broker, person, "reader").await),
+                page.as_deref()
+            );
+            let (refused, _) = call_as(
+                &broker,
+                person,
+                "reader",
+                FETCH,
+                (authority, "/reports"),
+                None,
+            )
+            .await;
+            assert_unbound(&refused, &told);
+        }
+        for (person, path, hint) in [
+            ("alice", "/reports", format!("{AUDIT} covers it.")),
+            (
+                "alice",
+                "/reports-old",
+                "No login you hold for this command covers it.".to_owned(),
+            ),
+            (
+                "bob",
+                "/reports",
+                "No login you hold for this command covers it.".to_owned(),
+            ),
+        ] {
+            let (refused, _) = call_as(
+                &broker,
+                person,
+                "archivist",
+                FETCH,
+                (authority, path),
+                Some(bearer(APP_A)),
+            )
+            .await;
+            assert_eq!(refused.result.outcome, Denied);
+            assert_eq!(
+                message(refused),
+                Some(format!("GET {path} is outside {APP_A}. {hint}"))
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aws_pick_is_visible_beside_implicit_and_ambiguous_bearer_picks() {
+    let upstream = private_upstream(1, "{}");
+    let authority = upstream.authority();
+    let broker = Setup::new(
+        authority,
+        json!({
+            "reader": {"http-probe": {"pick":[AUDIT, APP_A]}},
+            "archivist": {"http-probe": {"pick":[AUDIT, APP_A, APP_B]}},
+        }),
+    )
+    .with_bindings([
+        SecretUseBinding {
+            sink: SecretSinkKind::AwsSigV4,
+            ..secret_binding("reports", AUDIT, authority, "/reports")
+        },
+        secret_binding("app-b", APP_B, authority, PATH),
+    ])
+    .with_policy(ANY_SECRET)
+    .build(authority)
+    .await
+    .expect("broker");
+    let page = help(&broker, "caller", "reader").await;
+    assert!(
+        page.lines()
+            .any(|line| line.contains(AUDIT) && line.contains("--secret to use it"))
+    );
+    let (sent, stdout) = call(&broker, "reader", FETCH, authority, None).await;
+    assert_eq!(sent.result.outcome, Succeeded);
+    assert_eq!(status(&stdout), 200);
+    let (refused, _) = call(&broker, "archivist", FETCH, authority, None).await;
+    assert_unbound(
+        &refused,
+        &format!("name a login with --secret: {APP_A}, {APP_B}, {AUDIT}"),
+    );
+    upstream.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn each_person_reads_their_own_logins_and_the_tool_page_is_the_same_for_all() {
     let authority = "127.0.0.1:9";
     let mut setup = Setup::new(

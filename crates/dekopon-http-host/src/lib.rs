@@ -2356,9 +2356,13 @@ impl RequestRules<'_> {
                 )
             })?;
 
+        let wire_url = self
+            .assertion
+            .and_then(|scope| scope.aws.as_ref())
+            .and_then(|scope| scope.wire_url(&url));
         let request_bytes = encoded_request_bytes(
             method.as_str(),
-            url.as_str(),
+            wire_url.as_ref().unwrap_or(&url).as_str(),
             header_bytes,
             bounded_body_bytes,
         )
@@ -2398,7 +2402,7 @@ impl RequestRules<'_> {
             }
         }
 
-        let prepared = PreparedRequest {
+        let mut prepared = PreparedRequest {
             method,
             url,
             headers,
@@ -2409,6 +2413,9 @@ impl RequestRules<'_> {
             request_bytes: streamed.map_or(request_bytes, |lengths| lengths.total),
         };
         login::check_scope(self.secret, self.assertion, &prepared, streamed.is_some())?;
+        if let Some(wire) = wire_url {
+            prepared.url = wire;
+        }
         Ok(prepared)
     }
 }

@@ -1,4 +1,4 @@
-use std::time::SystemTime;
+use std::{borrow::Cow, time::SystemTime};
 
 use aws_credential_types::Credentials;
 use aws_sigv4::{
@@ -9,7 +9,11 @@ use aws_sigv4::{
     sign::v4,
 };
 use dekopon_core::SecretBytes;
-use reqwest::header::{HeaderName, HeaderValue};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::{
+    Url,
+    header::{HeaderName, HeaderValue},
+};
 
 use super::{
     AssertionScope, ConfigurationError, ErrorCode, HttpError, PreparedRequest, http_error,
@@ -61,6 +65,27 @@ pub(super) fn signing_header(name: &HeaderName) -> bool {
 }
 
 impl Scope {
+    pub(super) fn wire_url(&self, url: &Url) -> Option<Url> {
+        // The raw path guard has already rejected ambiguous escapes.
+        const ENCODE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+            .remove(b'-')
+            .remove(b'.')
+            .remove(b'_')
+            .remove(b'~')
+            .remove(b'/')
+            .remove(b'%');
+        if self.service != "s3" {
+            return None;
+        }
+        let path: Cow<'_, str> = utf8_percent_encode(url.path(), ENCODE).into();
+        let Cow::Owned(path) = path else {
+            return None;
+        };
+        let mut wire = url.clone();
+        wire.set_path(&path);
+        Some(wire)
+    }
+
     pub(super) fn inject(
         &self,
         request: &mut PreparedRequest,
@@ -165,32 +190,52 @@ mod tests {
             None,
             "example",
         );
-        for (path, range, signature) in [
+        for (method, path, headers, body, signature) in [
             (
+                Method::GET,
                 "/test.txt",
-                Some("bytes=0-9"),
+                vec![(RANGE, "bytes=0-9")],
+                "",
                 "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
             ),
             (
+                Method::GET,
                 "/?lifecycle",
-                None,
+                vec![],
+                "",
                 "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543",
+            ),
+            (
+                Method::PUT,
+                "/test$file.text",
+                vec![
+                    (reqwest::header::DATE, "Fri, 24 May 2013 00:00:00 GMT"),
+                    (
+                        HeaderName::from_static("x-amz-storage-class"),
+                        "REDUCED_REDUNDANCY",
+                    ),
+                ],
+                "Welcome to Amazon S3.",
+                "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd",
             ),
         ] {
             let mut request = PreparedRequest {
-                method: Method::GET,
+                method,
                 url: format!("https://{host}{path}").parse().unwrap(),
                 headers: HeaderMap::new(),
-                body: vec![],
+                body: body.as_bytes().to_vec(),
                 host: host.into(),
                 authority: host.into(),
                 addresses: vec![],
                 request_bytes: 0,
             };
-            if let Some(range) = range {
+            for (name, value) in headers {
                 request
                     .headers
-                    .insert(RANGE, HeaderValue::from_static(range));
+                    .insert(name, HeaderValue::from_static(value));
+            }
+            if let Some(wire) = scope.wire_url(&request.url) {
+                request.url = wire;
             }
             scope
                 .inject(&mut request, example.clone(), &mut vec![], time)

@@ -737,6 +737,13 @@ impl CommandKind {
         }
     }
 
+    pub(crate) fn offers(self, binding: &SecretUseBinding) -> bool {
+        match self {
+            Self::Http => binding.serves_http() && !binding.sends_nothing(),
+            Self::Vm => self.sends(binding),
+        }
+    }
+
     pub(crate) const fn sends(self, binding: &SecretUseBinding) -> bool {
         match binding.sink {
             SecretSinkKind::HttpBearer => true,
