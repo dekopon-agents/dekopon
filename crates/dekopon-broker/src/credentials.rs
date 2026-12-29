@@ -756,11 +756,13 @@ impl Broker {
         capability: &CapabilityId,
         secret_use: &SecretUse,
     ) -> Option<SelectedSecret<'_>> {
-        let binding = self
-            .secrets
-            .bindings
-            .iter()
-            .find(|binding| binding.matches(capability, secret_use))?;
+        let entry = self.secrets.entry(&secret_use.secret)?;
+        let binding = self.secrets.bindings.iter().find(|binding| {
+            &binding.secret == entry
+                && binding.capabilities.contains(capability)
+                && binding.sink == secret_use.sink()
+                && binding.basic_username.as_deref() == secret_use.username()
+        })?;
         self.select_binding(actor, capability, binding)
     }
 

@@ -703,11 +703,25 @@ pub type AssertionIssuer = Arc<
     dyn Fn(&str, std::ops::Range<u64>, Option<[u8; 32]>) -> Option<Redacted<String>> + Send + Sync,
 >;
 
+pub type SiteIssuer = Arc<
+    dyn Fn(String) -> futures_util::future::BoxFuture<'static, Result<SecretBytes, UnusableLogin>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+enum BearerIssuer {
+    Control {
+        issue: AssertionIssuer,
+        exchange: Option<ExchangeLogin>,
+    },
+    Site(SiteIssuer),
+}
+
 #[derive(Clone)]
 struct HttpAssertion {
     scope: AssertionScope,
-    issue: AssertionIssuer,
-    exchange: Option<ExchangeLogin>,
+    issuer: BearerIssuer,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -822,14 +836,25 @@ impl BoundCredential {
         issue: AssertionIssuer,
         exchange: Option<ExchangeLogin>,
     ) -> Self {
+        Self::signed_bearer(grant, scope, BearerIssuer::Control { issue, exchange })
+    }
+
+    pub fn site_bearer(
+        grant: &SecretUseGrant,
+        issue: SiteIssuer,
+    ) -> Result<Self, ConfigurationError> {
+        Ok(Self::signed_bearer(
+            grant,
+            AssertionScope::try_from(grant)?,
+            BearerIssuer::Site(issue),
+        ))
+    }
+
+    fn signed_bearer(grant: &SecretUseGrant, scope: AssertionScope, issuer: BearerIssuer) -> Self {
         Self {
             header_name: AUTHORIZATION,
             header_value: Redacted::new(String::new()),
-            assertion: Some(HttpAssertion {
-                scope,
-                issue,
-                exchange,
-            }),
+            assertion: Some(HttpAssertion { scope, issuer }),
             companion_header: None,
             destinations: grant.allowed_hosts.clone(),
             secret_binding: Some(SecretBindingIdentity {
@@ -850,27 +875,52 @@ impl BoundCredential {
         let Some(assertion) = &mut self.assertion else {
             return Ok(());
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
-        let body_sha256 = (!request.body.is_empty()).then(|| Sha256::digest(&request.body).into());
-        let audience = assertion.exchange.as_ref().map_or_else(
-            || request.url.origin().ascii_serialization(),
-            ExchangeLogin::audience,
-        );
-        let token = (assertion.issue)(
-            &audience,
-            now.as_secs()..now.saturating_add(remaining).as_secs(),
-            body_sha256,
-        )
-        .ok_or_else(|| http_error(ErrorCode::Denied, "could not issue an attested bearer"))?;
-        let token = match &mut assertion.exchange {
-            Some(exchange) => exchange.token(&token, request, ceilings, remaining).await?,
-            None => token,
+        let token = match &mut assertion.issuer {
+            BearerIssuer::Site(issue) => {
+                let origin = request.url.origin().ascii_serialization();
+                timeout(
+                    remaining,
+                    dekopon_concurrency::wait("http.site_login", issue(origin)),
+                )
+                .await
+                .map_err(|_elapsed| http_error(ErrorCode::Timeout, "site login timed out"))?
+                .map_err(|failure| {
+                    login::refused(LoginRefusal::Failed(failure), AskedScope::new(request))
+                })?
+            }
+            BearerIssuer::Control { issue, exchange } => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_error| {
+                        http_error(ErrorCode::Internal, "assertion clock is unavailable")
+                    })?;
+                let body_sha256 =
+                    (!request.body.is_empty()).then(|| Sha256::digest(&request.body).into());
+                let audience = exchange.as_ref().map_or_else(
+                    || request.url.origin().ascii_serialization(),
+                    ExchangeLogin::audience,
+                );
+                let token = issue(
+                    &audience,
+                    now.as_secs()..now.saturating_add(remaining).as_secs(),
+                    body_sha256,
+                )
+                .ok_or_else(|| {
+                    http_error(ErrorCode::Denied, "could not issue an attested bearer")
+                })?;
+                let token = match exchange {
+                    Some(exchange) => exchange.token(&token, request, ceilings, remaining).await?,
+                    None => token,
+                };
+                SecretBytes::new(token.into_inner().into_bytes())
+            }
         };
-        self.header_value = Redacted::new(format!("Bearer {}", token.expose()));
-        self.echo_values
-            .push(SecretBytes::new(token.into_inner().into_bytes()));
+        let text = std::str::from_utf8(token.expose()).map_err(|error| {
+            tracing::debug!(%error, "invalid signed bearer");
+            http_error(ErrorCode::Internal, "could not render a signed bearer")
+        })?;
+        self.header_value = Redacted::new(format!("Bearer {text}"));
+        self.echo_values.push(token);
         Ok(())
     }
 
@@ -1009,9 +1059,13 @@ impl BoundCredential {
     }
 
     fn matches(&self, host: &str, port: u16, scheme: &str) -> bool {
+        let matches = match self.assertion.as_ref().map(|assertion| &assertion.issuer) {
+            Some(BearerIssuer::Site(_)) => authority_matches,
+            Some(BearerIssuer::Control { .. }) | None => exact_authority_matches,
+        };
         self.destinations
             .iter()
-            .any(|destination| exact_authority_matches(destination, host, port, scheme))
+            .any(|destination| matches(destination, host, port, scheme))
     }
 
     pub fn with_egress_push(
@@ -1628,30 +1682,29 @@ impl BufferedHttpClient {
                 "the authorized secret injection limit is exhausted",
             ));
         }
-        if let Some(credential) = self.credential.as_mut() {
-            credential
-                .sign_assertion(
-                    &prepared,
-                    self.deadline.saturating_duration_since(Instant::now()),
-                    &self.ceilings,
-                )
-                .await?;
-        }
-
-        let credential_header = self.credential.as_ref().map(|credential| {
+        let credential_header = if let Some(credential) = self.credential.as_mut() {
             let port = prepared
                 .url
                 .port_or_known_default()
                 .unwrap_or(DEFAULT_HTTPS_PORT);
             if credential.matches(&prepared.host, port, prepared.url.scheme()) {
-                credential.render()
+                credential
+                    .sign_assertion(
+                        &prepared,
+                        self.deadline.saturating_duration_since(Instant::now()),
+                        &self.ceilings,
+                    )
+                    .await?;
+                Some(credential.render())
             } else {
-                Err(http_error(
+                Some(Err(http_error(
                     ErrorCode::Denied,
                     "destination is outside this credential's binding",
-                ))
+                )))
             }
-        });
+        } else {
+            None
+        };
 
         // Evidence is pushed before the credential decision so a binding refusal still leaves an
         // accounted, status-less record rather than a silent gap.

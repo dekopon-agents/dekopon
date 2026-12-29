@@ -586,13 +586,6 @@ impl SecretUseBinding {
             | SecretSinkKind::VmEgressProfile => false,
         }
     }
-
-    fn matches(&self, capability: &CapabilityId, secret_use: &SecretUse) -> bool {
-        self.capabilities.contains(capability)
-            && self.secret == secret_use.secret
-            && self.sink == secret_use.sink()
-            && self.basic_username.as_deref() == secret_use.username()
-    }
 }
 
 #[derive(Clone)]
@@ -639,6 +632,15 @@ pub trait SecretResolver: Send + Sync + fmt::Debug {
 
     // A resolver whose `resolve` returns `SecretMaterial::signed` returns the same login here.
     fn signed_login(&self, _secret: &SecretDrn) -> Option<&SignedLogin> {
+        None
+    }
+
+    fn site_issuer(
+        &self,
+        _entry: &SecretDrn,
+        _secret: &SecretDrn,
+        _context: &AuthenticatedContext,
+    ) -> Option<dekopon_broker_host::SiteIssuer> {
         None
     }
 
@@ -699,6 +701,15 @@ pub enum LoginFailure {
     Refused,
     #[error("This login needs the operator. Trying again won't help.")]
     Permanent,
+}
+
+impl From<LoginFailure> for UnusableLogin {
+    fn from(failure: LoginFailure) -> Self {
+        Self {
+            code: "secret-resolution",
+            detail: Some(failure.detail()),
+        }
+    }
 }
 
 impl LoginFailure {
@@ -770,12 +781,12 @@ impl SecretCatalog {
                     binding: binding.binding_id.clone(),
                 });
             }
-            binding.grant().validate().map_err(|source| {
-                BrokerBuildError::InvalidSecretBinding {
+            binding
+                .validate()
+                .map_err(|source| BrokerBuildError::InvalidSecretBinding {
                     binding: binding.binding_id.clone(),
                     source,
-                }
-            })?;
+                })?;
             if !ids.insert(binding.binding_id.clone()) {
                 return Err(BrokerBuildError::DuplicateSecretBinding {
                     binding: binding.binding_id.clone(),
@@ -884,12 +895,17 @@ impl SecretCatalog {
         capability: &CapabilityId,
         requested: &SecretDrn,
     ) -> Option<&SecretUseBinding> {
-        let entry = if self.drns().any(|name| name == requested) {
-            requested
-        } else {
-            self.drns().find(|name| name.role(requested).is_some())?
-        };
-        self.binding_for_sink(capability, entry, SecretSinkKind::VmPrecondition)
+        self.binding_for_sink(
+            capability,
+            self.entry(requested)?,
+            SecretSinkKind::VmPrecondition,
+        )
+    }
+
+    fn entry(&self, requested: &SecretDrn) -> Option<&SecretDrn> {
+        self.drns()
+            .find(|name| *name == requested)
+            .or_else(|| self.drns().find(|name| name.role(requested).is_some()))
     }
 
     fn binding_for_sink(
@@ -1852,7 +1868,9 @@ impl Broker {
         decision.policy_ids.dedup();
         if let Some(selected) = selected.filter(|_| access == LoginAccess::Open && detail.is_none())
         {
-            decision.set.constraints.secret_use = Some(self.secrets.grant(selected.binding));
+            let mut grant = self.secrets.grant(selected.binding);
+            grant.secret = secret_use.secret.clone();
+            decision.set.constraints.secret_use = Some(grant);
             return Ok(());
         }
         Err(Refusal {
@@ -3342,6 +3360,16 @@ impl Broker {
                 .map(Some);
         }
         let secret = &secret_use.secret;
+        let unusable = |source| CredentialFailure::material(secret, source);
+        let entry = self
+            .secrets
+            .entry(secret)
+            .ok_or(CredentialFailure::Binding)?;
+        if let Some(issue) = self.secrets.resolver.site_issuer(entry, secret, context) {
+            return BoundCredential::site_bearer(grant, issue)
+                .map(Some)
+                .map_err(unusable);
+        }
         let SecretMaterial {
             bytes,
             chatgpt_account,
@@ -3352,7 +3380,6 @@ impl Broker {
             .resolve(secret)
             .await
             .map_err(|source| CredentialFailure::resolution(secret, source))?;
-        let unusable = |source| CredentialFailure::material(secret, source);
         if let Some((key, login)) = signing {
             let caller = self.attested_caller(context, invocation, capability, grant, &login)?;
             return Ok(Some(caller.credential(key, grant)));

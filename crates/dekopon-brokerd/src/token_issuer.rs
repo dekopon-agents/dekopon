@@ -136,7 +136,7 @@ impl JwtSource {
     ) -> Result<Issuer, Vec<SignedJwtConfigError>> {
         match self {
             Self::Persona(config) => SelfSignedIssuer::open(config, uid, digest)
-                .map(Box::new)
+                .map(Arc::new)
                 .map(Issuer::Persona),
             Self::Control(config) => HttpIssuer::open(config, uid, digest)
                 .map(Box::new)
@@ -146,7 +146,7 @@ impl JwtSource {
 }
 
 pub(crate) enum Issuer {
-    Persona(Box<SelfSignedIssuer>),
+    Persona(Arc<SelfSignedIssuer>),
     Http(Box<HttpIssuer>),
 }
 
@@ -221,6 +221,16 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl SignedJwtConfig {
+    pub(crate) fn outside_audience<'a>(
+        &self,
+        hosts: &'a [String],
+    ) -> impl Iterator<Item = &'a String> {
+        let audience = Audience::parse(&self.aud);
+        hosts
+            .iter()
+            .filter(move |host| audience.as_ref().is_ok_and(|aud| !aud.covers(host)))
+    }
+
     pub(crate) fn entry_problems(&self, drn: &SecretDrn) -> Vec<SignedJwtConfigError> {
         let mut problems = Vec::new();
         let family = drn.family_prefix().is_some();
@@ -243,6 +253,24 @@ enum Audience {
 }
 
 impl Audience {
+    fn covers(&self, host: &str) -> bool {
+        let host = host
+            .strip_suffix(":443")
+            .unwrap_or(host)
+            .to_ascii_lowercase();
+        let origin = format!("https://{host}");
+        match self {
+            Self::Exact(aud) => *aud == origin,
+            Self::Family { domain } => {
+                if let Some(suffix) = host.strip_prefix("*.") {
+                    suffix == domain || is_site_of(&format!("https://{suffix}"), domain)
+                } else {
+                    is_site_of(&origin, domain)
+                }
+            }
+        }
+    }
+
     fn parse(aud: &str) -> Result<Self, SignedJwtConfigError> {
         if let Some(domain) = aud.strip_prefix("https://*.") {
             if is_whole_labels(domain) && is_exact_https_origin(&format!("https://site.{domain}")) {
@@ -313,7 +341,7 @@ pub enum SignedJwtConfigError {
     KidRemoved,
     #[error("signedJwt jwksUri must be HTTPS, loopback HTTP or an absolute local file")]
     JwksUri,
-    #[error("signedJwt jwksUri for a VM login must be HTTPS or loopback HTTP")]
+    #[error("signedJwt jwksUri for a site login must be HTTPS or loopback HTTP")]
     VmJwksUri,
     #[error("signedJwt JWKS HTTP client could not be built")]
     JwksClient,
@@ -323,7 +351,7 @@ pub enum SignedJwtConfigError {
     RunnerRemoved,
     #[error("replace the vmExecStdin sink with vmPrecondition")]
     StdinRemoved,
-    #[error("only a signedJwt VM login can use a DRN ending in /*")]
+    #[error("only a signedJwt site login can use a DRN ending in /*")]
     RoleSource,
     #[error("signedJwt requires claims on an exact DRN and forbids claims on a DRN ending in /*")]
     RoleClaims,
@@ -339,7 +367,9 @@ pub enum SignedJwtConfigError {
     KeyRead(#[source] FileHygieneError),
     #[error("signedJwt privateKey could not be loaded: {reason}")]
     KeyFormat { reason: String },
-    #[error("signedJwt and vmPrecondition must be bound together for one POST without a query")]
+    #[error(
+        "bind a signedJwt site login to httpBearer or to vmPrecondition for one POST without a query"
+    )]
     SinkBinding,
 }
 

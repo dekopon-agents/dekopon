@@ -725,11 +725,14 @@ impl BufferedHttpClient {
         metadata: super::ResponseMetadata,
     ) -> Result<Head, HttpError> {
         if response.status() == StatusCode::UNAUTHORIZED
-            && let Some(exchange) = self
+            && let Some(super::BearerIssuer::Control {
+                exchange: Some(exchange),
+                ..
+            }) = self
                 .credential
                 .as_ref()
                 .and_then(|credential| credential.assertion.as_ref())
-                .and_then(|assertion| assertion.exchange.as_ref())
+                .map(|assertion| &assertion.issuer)
         {
             exchange.unauthorized();
         }

@@ -201,7 +201,9 @@ impl Deployment {
         let probe = &mut self.document["capabilities"]["http-probe"];
         probe["capabilities"] = json!({FETCH: {}});
         probe["constraints"]["http"]["maxRequests"] = json!(2);
-        self.policies = POLICIES.replace(r#", Dekopon::Action::"http-probe.purge""#, "");
+        self.policies = self
+            .policies
+            .replace(r#", Dekopon::Action::"http-probe.purge""#, "");
     }
 
     fn sign_first_login(&mut self, origin: &str) -> Verifier {
@@ -1228,4 +1230,5 @@ async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed()
 }
 
 mod exchange;
+mod sites;
 mod tool_lists;

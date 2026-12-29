@@ -441,6 +441,10 @@ pub struct SecretUseGrant {
 
 impl SecretUseGrant {
     pub fn validate(&self) -> Result<(), SecretUseGrantError> {
+        self.validate_with_bearer_scope(HostScope::WithSubdomains)
+    }
+
+    pub fn validate_with_bearer_scope(&self, bearer: HostScope) -> Result<(), SecretUseGrantError> {
         if self.allowed_hosts.is_empty()
             || self.allowed_methods.is_empty()
             || self.allowed_paths.is_empty()
@@ -477,10 +481,14 @@ impl SecretUseGrant {
         {
             return Err(SecretUseGrantError::InvalidScope);
         }
-        let scope = if self.sink == SecretSinkKind::Nothing {
-            HostScope::WithSubdomains
-        } else {
-            HostScope::Exact
+        let scope = match self.sink {
+            SecretSinkKind::Nothing => HostScope::WithSubdomains,
+            SecretSinkKind::HttpBearer => bearer,
+            SecretSinkKind::HttpBasic
+            | SecretSinkKind::HttpBot
+            | SecretSinkKind::HttpHeader
+            | SecretSinkKind::VmPrecondition
+            | SecretSinkKind::VmEgressProfile => HostScope::Exact,
         };
         let hosts = scope.invalid_hosts(&self.allowed_hosts);
         if !hosts.is_empty() {
@@ -554,7 +562,7 @@ pub enum SecretUseGrantError {
     #[error("secret use scopes are oversized or structurally invalid")]
     InvalidScope,
     #[error(
-        "invalid allowedHosts entries {hosts:?}: use exact authorities or, only for sink: none, a single entry per *.example.com pattern"
+        "invalid allowedHosts entries {hosts:?}: use exact authorities or, for sink: none or a site-signed bearer, a single entry per *.example.com pattern"
     )]
     InvalidHosts { hosts: Vec<String> },
     #[error("secret path {path:?} is not canonical")]
