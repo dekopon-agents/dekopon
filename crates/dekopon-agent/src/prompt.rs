@@ -3375,12 +3375,18 @@ Files appear then. Background jobs report later unless you wait. Costs: `jobs --
 - Files: an unquoted `chat-asset:N` word hands a command that file: \
 `asset cat chat-asset:3 | head`; quoted or inside a word it is plain text. \
 Name and type come from the list, contents only from a read that succeeded. \
-Text commands read workspace paths: `head -n 40 PATH`.
+Text commands read workspace paths: `head -n 40 PATH`. \
+`wc -l < NAME` and `x=$(< NAME)` read a script buffer or spend one `fs.read` call and hold the file in memory. \
+`cat NAME |& grep error` pipes both output streams.
 - Sandbox: no processes, host files, environment variables, network or `cd`; \
 variables hold text, lists or tables.
 - Quote literal glob parts (`*`, `?`, brackets) in `case`, `[[ == ]]`, `[[ != ]]`, `${x#y}`, `${x%y}`, `${x/y/z}`. Everything unsupported fails \
-loudly and by name: `eval`, backticks, subshells, and `<<<` are errors.
-- Check output. Never guess commands, arguments or results. Exit codes: 0 success; 1 ran and failed; 2 parse, usage, refused construct or exhausted \
+loudly and by name: `eval`, `trap`, `exec`, `export`, backticks, subshells, `<(…)`, `{a,b}`, `[[ =~ ]]`, `for ((…))`, and `<<<` are errors.
+- As in bash, a pipe returns its last command's status; `set -o pipefail` and `PIPESTATUS` work. \
+Unlike bash: a pipeline reports stderr after streamed output; a syntax error on any line stops the whole script before it starts; \
+`… | while read` keeps its variables; `xargs` makes one call for each word and none for empty input; \
+file names aren't expanded (`*.md`); `sort < f > f` keeps f's text; there is no `timeout`; long output is cut, and a notice says so.
+- Check output. Never guess commands, arguments or results. Exit codes: 0 success; 1 command or input redirection failed; 2 parse, usage, refused construct or exhausted \
 budget; 5 the outcome is uncertain, so running it again may do it twice; 75 a temporary shortage, read the message before running it again; \
 124 means a deadline, or that `xargs` stopped because a call exited 255; 126 refused or couldn't be run: the message says what. The same command gets the same answer. 127 not a command here or \
 not granted, do not guess more names.

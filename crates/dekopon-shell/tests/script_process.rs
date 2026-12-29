@@ -593,10 +593,12 @@ fn a_file_read_cut_off_while_running_is_traced_as_stopped_and_not_as_denied() {
     let whole = Limits::default().timeout;
     let read = |outcome: &str| (outcome.to_owned(), "126".to_owned());
 
-    assert_eq!(
-        traced_read("held.md", Duration::from_millis(700), &Provider::default()),
-        read("timed-out")
-    );
+    for operand in ["held.md", "< held.md"] {
+        assert_eq!(
+            traced_read(operand, Duration::from_millis(700), &Provider::default()),
+            read("timed-out")
+        );
+    }
     assert_eq!(
         traced_read("lost.md", whole, &Provider::default()),
         ("failed".to_owned(), "5".to_owned())
