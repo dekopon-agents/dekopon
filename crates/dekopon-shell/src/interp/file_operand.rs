@@ -5,7 +5,7 @@ use super::*;
 const WORD: &str = "fs";
 const READ: &str = "fs.read";
 const WRITE: &str = "fs.write";
-const READER_GONE: u8 = 141;
+pub(super) const READER_GONE: u8 = 141;
 const SEARCH_WORD: &str = "rg";
 const UNEXPANDED: &str = "file names aren't expanded here";
 const DIRECTORY_SEARCH: &str =

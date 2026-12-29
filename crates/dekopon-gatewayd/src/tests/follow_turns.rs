@@ -580,11 +580,16 @@ fn nested_responses() -> Vec<ResponseEnvelope> {
     ]
 }
 
-fn check_nested_output(output: &str, import: &str) {
+fn check_nested_output(output: &str, import: &str, notice: &str) {
     let expected = format!(
-        "{NESTED_FOLLOW}\n126\n{NESTED_FOLLOW}\n126\nnot shown: a note from a subagent or a background job doesn't reach the chat\n0\nchat.slack.asset.import: failed: {import}\n[exit code: 1]"
+        "{NESTED_FOLLOW}\n126\n{NESTED_FOLLOW}\n126\nnot shown: a note from a subagent or a background job doesn't reach the chat\n0\nchat.slack.asset.import: failed: {import}\n{notice}[exit code: 1]"
     );
     assert!(output.ends_with(&expected), "{output}");
+    assert_eq!(
+        output.matches("[failed, script continued:").count(),
+        usize::from(!notice.is_empty()),
+        "{output}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -615,6 +620,7 @@ async fn a_subagent_cannot_follow_or_show_notes_and_can_ask_its_parent_for_files
     check_nested_output(
         &tool_message(&model, 1),
         "a subagent can't import files from the chat; ask the agent that started you to share it",
+        "[failed, script continued: follow exit 126 ×2]\n",
     );
 }
 
@@ -638,6 +644,7 @@ async fn a_job_cannot_follow_or_show_notes_and_needs_slack_for_import() {
     check_nested_output(
         &tool_message(&model, 1),
         "attachment import requires a Slack conversation",
+        "",
     );
 }
 

@@ -731,6 +731,7 @@ struct ScriptReport {
     exchange: crate::memory::ExchangeIndex,
     runs: Vec<dekopon_process::SubagentSummary>,
     suffix: std::ops::Range<usize>,
+    notice_bytes: usize,
     receipt: Option<dekopon_core::spool::Receipt>,
     exit: RecordedOutcome,
     uncertain: bool,
@@ -753,7 +754,7 @@ impl ScriptReport {
             if content.get(self.suffix.clone()) == Some(&suffix) {
                 return;
             }
-            let end = self.suffix.start + suffix.len();
+            let end = self.suffix.start + suffix.len() + self.notice_bytes;
             content.replace_range(self.suffix, &suffix);
             record.revise_result(self.exchange, &content[..end], self.exit, self.receipt);
         }
@@ -2201,17 +2202,21 @@ where
                 let start = text.len();
                 text.push_str(&suffix);
                 let end = text.len();
-                if let Some(receipt) = &receipt {
-                    outcome.output = format!("{text}\n{receipt}");
-                    text = format_script_outcome(&outcome);
+                if receipt.is_some() {
+                    append_failures(&mut text, &outcome);
                 }
-                let exchange = record.exchange_with_receipt(call, &text[..end], exit, receipt.clone());
+                let captured = text.len();
+                let exchange = record.exchange_with_receipt(call, &text, exit, receipt.clone());
+                if let Some(receipt) = &receipt {
+                    text.push_str(&format!("\n{receipt}\n[exit code: {}]", outcome.exit_code));
+                }
                 if let Some(runs) = pending {
                     reports.push(ScriptReport {
                         message: messages.len(),
                         exchange,
                         runs,
                         suffix: start..end,
+                        notice_bytes: captured - end,
                         receipt,
                         exit,
                         uncertain,
@@ -2507,9 +2512,19 @@ impl<'a> TurnStream<'a> {
     }
 }
 
+fn append_failures(text: &mut String, outcome: &ScriptOutcome) {
+    if let Some(line) = outcome.failed_commands.line() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&line);
+    }
+}
+
 #[must_use]
 pub fn format_script_outcome(outcome: &ScriptOutcome) -> String {
     let mut text = outcome.output.clone();
+    append_failures(&mut text, outcome);
     if !text.is_empty() {
         text.push('\n');
     }
@@ -3339,7 +3354,7 @@ const SCRIPT_TOOL_DESCRIPTION: &str = "\
 Run one script in Dekopon's sandboxed shell. Pass JSON, for example \
 `{\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}`; provider command words are not \
 tools. Optional `as`: participant handle, ignored on unmapped routes; default: asker. Returns combined output, \
-then `[exit code: N]`.
+then `[exit code: N]`. `[failed, script continued: gh exit 3]` names provider commands that failed without the script testing them.
 
 - `a & b & wait` runs slow, independent commands concurrently and prints what each wrote. \
 Files appear then. Background jobs report later unless you wait. Costs: `jobs --help`. Free slots: `jobs`.

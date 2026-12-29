@@ -96,6 +96,7 @@ mod ast;
 mod builtins;
 pub use builtins::{BuiltinPage, builtin_pages};
 mod interp;
+pub use interp::failures::FailedCommands;
 mod job;
 pub use job::{
     FINISHED_JOBS, JobCompletion, JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobRoom,
@@ -506,8 +507,24 @@ pub struct SeedOutcome {
     pub output: limits::OutputBuffer,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct ScriptEnd {
+    exit: ExitCode,
+    failed_commands: FailedCommands,
+}
+
+impl From<ExitCode> for ScriptEnd {
+    fn from(exit: ExitCode) -> Self {
+        Self {
+            exit,
+            failed_commands: FailedCommands::default(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ScriptOutcome {
+    pub failed_commands: FailedCommands,
     pub output: String,
     pub exit_code: ExitCode,
     pub truncated: bool,
@@ -527,6 +544,7 @@ impl ScriptOutcome {
             capability_calls: 0,
             steps: 0,
             whole: None,
+            failed_commands: Default::default(),
         }
     }
 }
@@ -635,11 +653,11 @@ impl Interpreter {
                 .read_by(limits::Audience::Child),
         };
         let stdin = stdin.and_then(|ChildStdin(reader)| reader.into_socket());
-        let (output, exit_code) = match &tree.process {
+        let (output, end) = match &tree.process {
             Some(process) => child.joining(script, process, stdin),
             None => child.in_a_process(script, None, stdin),
         };
-        output.into_child(exit_code)
+        output.into_child(end.exit)
     }
 
     pub fn start_seed(&self, seed: JobSeed, tree: &TreeContext) -> Result<StartedSeed, JobRefusal> {
@@ -731,8 +749,8 @@ pub(crate) mod in_place {
         ) -> ChildOutcome {
             let budget = Budget::start_tree(self.0.limits, tree.clone()).read_by(Audience::Child);
             let stdin = stdin.map(|ChildStdin(reader)| reader);
-            let (output, exit_code) = interp::run_script(script, None, stdin, invoker, budget);
-            output.into_child(exit_code)
+            let (output, end) = interp::run_script(script, None, stdin, invoker, budget);
+            output.into_child(end.exit)
         }
 
         pub(crate) fn run_seed(

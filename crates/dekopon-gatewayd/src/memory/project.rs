@@ -264,6 +264,9 @@ fn marks_cuts(strategy: &Strategy) -> bool {
 }
 
 fn cut_result(strategy: &Strategy, original: &str, room: usize) -> String {
+    if room < RESULT_CUT.len() {
+        return String::new();
+    }
     let shown = dekopon_shell::context_slice(strategy, original, room);
     if original.len() <= room || (marks_cuts(strategy) && !original.contains(&shown)) {
         return shown;
@@ -339,10 +342,10 @@ impl Native {
             let room = cost.saturating_sub(excess).max(RESULT_CUT.len() as u64);
             let mut original = whole(file, offset, len)?;
             original.push_str(suffix);
-            let shown = cut_result(
-                strategy,
+            let shown = dekopon_shell::FailedCommands::shorten_result(
                 &original,
                 usize::try_from(room).unwrap_or(usize::MAX),
+                |body, room| cut_result(strategy, body, room),
             );
             let saved = cost.saturating_sub(shown.len() as u64);
             let replacement = Text::Owned(shown);

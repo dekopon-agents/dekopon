@@ -244,6 +244,7 @@ fn outcome(exit: u8, output: &str, truncated: bool) -> ScriptOutcome {
         capability_calls: 0,
         steps: 0,
         whole: None,
+        failed_commands: Default::default(),
     }
 }
 
