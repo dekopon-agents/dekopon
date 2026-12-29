@@ -659,7 +659,8 @@ async fn a_child_script_cannot_follow_or_leave() {
         for script in ["follow stay >/dev/null", "follow leave >/dev/null"] {
             let outcome = shell.run_child(script, None, &leg, &tree);
             assert_eq!(outcome.exit_code.get(), 126);
-            assert_eq!(outcome.output, format!("{NESTED_FOLLOW}\n").as_bytes());
+            assert!(outcome.output.is_empty());
+            assert_eq!(outcome.stderr, format!("{NESTED_FOLLOW}\n"));
         }
     })
     .await

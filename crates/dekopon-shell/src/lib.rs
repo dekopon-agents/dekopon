@@ -493,9 +493,8 @@ impl From<&CapabilityCallResult> for ExitCode {
             }
             CapabilityCallResult::Exited { status, .. } => Self::from(status.get()),
             CapabilityCallResult::Failed { .. } => Self::FAILURE,
-            CapabilityCallResult::Denied { .. } | CapabilityCallResult::Unanswered { .. } => {
-                Self::DENIED
-            }
+            CapabilityCallResult::Denied { .. } => Self::DENIED,
+            CapabilityCallResult::Unanswered { .. } => Self::UNCERTAIN,
             CapabilityCallResult::NotFound => Self::NOT_FOUND,
         }
     }
@@ -554,6 +553,7 @@ impl ScriptOutcome {
 pub struct ChildOutcome {
     pub exit_code: ExitCode,
     pub output: Vec<u8>,
+    pub stderr: String,
     pub dropped_bytes: u64,
 }
 
@@ -748,12 +748,9 @@ pub(crate) mod in_place {
             tree: &TreeContext,
         ) -> ChildOutcome {
             let budget = Budget::start_tree(self.0.limits, tree.clone()).read_by(Audience::Child);
-            interp::run_child(
-                script,
-                stdin.map(|ChildStdin(reader)| reader),
-                invoker,
-                budget,
-            )
+            let stdin = stdin.map(|ChildStdin(reader)| reader);
+            let (output, end) = interp::run_script(script, None, stdin, invoker, budget);
+            output.into_child(end.exit)
         }
 
         pub(crate) fn run_seed(
@@ -1382,7 +1379,7 @@ mod tests {
     }
 
     #[test]
-    fn child_diagnostics_keep_blank_lines_and_cut_at_the_exact_byte() {
+    fn child_stdout_cuts_at_the_exact_byte_and_stderr_keeps_whole_characters() {
         let limits = Limits::default();
         let interpreter = Interpreter::new(limits, crate::test_threads());
         let tree = TreeContext::new(limits, CallBudget::new(1), crate::test_threads());
@@ -1399,20 +1396,30 @@ mod tests {
                 &tree,
             )
         };
-        const LIMIT: usize = 8 * 1024 * 1024;
-        let whole = run("cat >&2", vec![b'\n'; LIMIT]);
+        let whole = run("cat >&2", vec![b'\n'; 64 * 1024]);
         assert_eq!(whole.exit_code, ExitCode::SUCCESS);
-        assert_eq!(whole.dropped_bytes, 0);
-        assert_eq!(whole.output.len(), LIMIT);
-        assert!(whole.output.iter().all(|&byte| byte == b'\n'));
+        assert!(whole.output.is_empty());
+        assert_eq!(whole.stderr, "\n".repeat(64 * 1024));
 
-        let mut bytes = vec![b'\n'; LIMIT - 1];
-        bytes.extend_from_slice("é".as_bytes());
+        let prefix = "\n".repeat(64 * 1024 - "…[truncated]".len() - 1);
+        let bytes = format!("{prefix}é{}", "x".repeat(64)).into_bytes();
         let cut = run("cat >&2 | cat; printf end", bytes);
         assert_eq!(cut.exit_code, ExitCode::SUCCESS);
+        assert_eq!(cut.dropped_bytes, 0);
+        assert_eq!(cut.output, b"end");
+        assert_eq!(cut.stderr, format!("{prefix}…[truncated]"));
+
+        let mut bytes = vec![b'\n'; 8 * 1024 * 1024 - 1];
+        bytes.extend_from_slice("é".as_bytes());
+        let cut = run("cat; printf end", bytes);
+        assert_eq!(cut.exit_code, ExitCode::SUCCESS);
         assert_eq!(cut.dropped_bytes, 4);
-        assert_eq!(cut.output.len(), LIMIT);
+        assert_eq!(cut.output.len(), 8 * 1024 * 1024);
         assert_eq!(cut.output.last(), Some(&0xc3));
+        assert_eq!(
+            cut.stderr,
+            "dekopon-shell: child output truncated, dropped 4 bytes"
+        );
     }
 
     #[test]
@@ -1695,6 +1702,8 @@ mod tests {
         assert_eq!(ExitCode::SUCCESS.get(), 0);
         assert_eq!(ExitCode::FAILURE.get(), 1);
         assert_eq!(ExitCode::SYNTAX.get(), 2);
+        assert_eq!(ExitCode::UNCERTAIN.get(), 5);
+        assert_eq!(ExitCode::TEMPORARY.get(), 75);
         assert_eq!(ExitCode::TIMEOUT.get(), 124);
         assert_eq!(ExitCode::DENIED.get(), 126);
         assert_eq!(ExitCode::NOT_FOUND.get(), 127);
@@ -1718,6 +1727,12 @@ mod tests {
                 reason: "policy".to_owned()
             }),
             ExitCode::DENIED
+        );
+        assert_eq!(
+            ExitCode::from(&CapabilityCallResult::Unanswered {
+                reason: "lost".to_owned()
+            }),
+            ExitCode::UNCERTAIN
         );
         assert_eq!(
             ExitCode::from(&CapabilityCallResult::NotFound),

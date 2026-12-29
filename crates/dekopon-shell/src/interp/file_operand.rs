@@ -297,13 +297,10 @@ fn read_failure(
             "" => format!("{path}: `{WORD} cat` exited with status {status}"),
             stderr => stderr.to_owned(),
         },
-        CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason } => {
-            denied(capability, reason)
-        }
-        CapabilityCallResult::Failed { error, detail } => {
-            call_failed(capability, error, detail.as_ref())
-        }
-        CapabilityCallResult::NotFound => call_not_found(capability),
+        CapabilityCallResult::Denied { .. }
+        | CapabilityCallResult::Unanswered { .. }
+        | CapabilityCallResult::Failed { .. }
+        | CapabilityCallResult::NotFound => ended_call(capability, result),
     };
     Some(CommandFailure::Status {
         message: pointed(format!("{command}: {message}"), pointer),

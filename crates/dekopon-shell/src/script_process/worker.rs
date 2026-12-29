@@ -14,7 +14,6 @@ use crate::{
         JobCopy, JobRan,
         telemetry::{relay::RelayLayer, stage_read},
     },
-    parser,
 };
 
 const SCRIPT_THREAD: ThreadName = ThreadName::new("sh-script");
@@ -676,15 +675,7 @@ impl Script {
             Ready::Script { text, prev, stdin } => {
                 let stdin =
                     stdin.map(|socket| PipeReader::from_timed_socket(socket, None, stage_read));
-                match parser::Script::parse(&text) {
-                    Ok(script) => {
-                        interp::execute(script, prev.as_deref(), stdin, &gateway, budget).1
-                    }
-                    Err(error) => {
-                        budget.output().push_fragment(&interp::syntax_error(error));
-                        ExitCode::SYNTAX.into()
-                    }
-                }
+                interp::run_script(&text, prev.as_deref(), stdin, &gateway, budget).1
             }
             Ready::Job(copy) => {
                 let progress = JobProgress::for_job(&tree, &budget.limits);
