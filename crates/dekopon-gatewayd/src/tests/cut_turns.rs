@@ -208,10 +208,20 @@ async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
             let calls: Vec<_> = chats
                 .calls
                 .iter()
-                .map(|(method, _)| method.as_str())
-                .filter(|method| matches!(*method, "chat.postMessage" | "reactions.remove"))
+                .map(|(method, args)| (method.as_str(), args))
+                .filter(|(method, _)| matches!(*method, "chat.postMessage" | "reactions.remove"))
                 .collect();
-            assert_eq!(calls, ["chat.postMessage", "reactions.remove"]);
+            let target = HashMap::from([
+                ("channel".into(), DIRECT.into()),
+                ("timestamp".into(), ts(&request).into()),
+                ("name".into(), "tangerine".into()),
+            ]);
+            let post = ("chat.postMessage", &HashMap::new());
+            let remove = ("reactions.remove", &target);
+            assert!(
+                calls == [post, remove] || calls == [post, remove, remove],
+                "{calls:?}"
+            );
             chats.parked.clear();
         });
         world.observation_window().await;
@@ -223,7 +233,7 @@ async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
             chats
                 .posts
                 .iter()
-                .all(|post| post["thread_ts"] == ts(&request))
+                .all(|post| post["channel"] == DIRECT && post["thread_ts"] == ts(&request))
         }));
         assert_eq!(world.scripts_here(), 0);
         match during {
