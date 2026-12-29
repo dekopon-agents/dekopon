@@ -12,7 +12,6 @@ fn cli_component() -> PathBuf {
 use std::{fmt, io::Write};
 
 use dekopon_provider_sdk::{
-    EffectKind, RiskLevel,
     clap::{Parser, Subcommand},
     provider::{
         Capability, Clock, Code, DurableFiles, Failure, Header, Http, Monotonic, Proposal,
@@ -102,8 +101,6 @@ impl Capability for Upper {
     type Provider = Cli;
     const NAME: &'static str = "upper";
     const DESCRIPTION: &'static str = "Upper-case text";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Text;
     type Needs = ();
     type Error = Gone;
@@ -116,8 +113,6 @@ impl Capability for Count {
     type Provider = Cli;
     const NAME: &'static str = "count";
     const DESCRIPTION: &'static str = "Count characters";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Text;
     type Needs = ();
     type Error = Gone;
@@ -130,8 +125,6 @@ impl Capability for Reverse {
     type Provider = Cli;
     const NAME: &'static str = "reverse";
     const DESCRIPTION: &'static str = "Reverse text";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Text;
     type Needs = ();
     type Error = Gone;
@@ -181,8 +174,6 @@ macro_rules! missing_capability {
             type Provider = MissingWord;
             const NAME: &'static str = $name;
             const DESCRIPTION: &'static str = "command mismatch fixture";
-            const EFFECT: EffectKind = EffectKind::ReadOnly;
-            const RISK: RiskLevel = RiskLevel::Low;
             type Input = Text;
             type Needs = ();
             type Error = Gone;
@@ -316,8 +307,6 @@ impl Capability for OtherUpper {
     type Provider = OtherCli;
     const NAME: &'static str = "upper";
     const DESCRIPTION: &'static str = "Upper-case text";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Text;
     type Needs = ();
     type Error = Gone;
@@ -347,8 +336,6 @@ impl Capability for StorageRun {
     type Provider = TypedStorage;
     const NAME: &'static str = "run";
     const DESCRIPTION: &'static str = "Durable files";
-    const EFFECT: EffectKind = EffectKind::LocalWrite;
-    const RISK: RiskLevel = RiskLevel::Medium;
     type Input = StorageInput;
     type Needs = Storage<DurableFiles>;
     type Error = Gone;
@@ -371,8 +358,6 @@ impl Capability for ReadNote {
     type Provider = TypedStorage;
     const NAME: &'static str = "read-note";
     const DESCRIPTION: &'static str = "Reads a note";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = NoInput;
     type Needs = Storage<DurableFiles>;
     type Error = Gone;
@@ -384,8 +369,6 @@ impl Capability for WriteNote {
     type Provider = TypedStorage;
     const NAME: &'static str = "write-note";
     const DESCRIPTION: &'static str = "Writes a note";
-    const EFFECT: EffectKind = EffectKind::LocalWrite;
-    const RISK: RiskLevel = RiskLevel::Medium;
     type Input = Note;
     type Needs = Storage<DurableFiles>;
     type Error = Gone;
@@ -440,8 +423,6 @@ impl Capability for ClockNow {
     type Provider = TypedClock;
     const NAME: &'static str = "now";
     const DESCRIPTION: &'static str = "Reads the broker wall clock";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = EmptyInput;
     type Needs = (Clock, Monotonic, Random);
     type Error = ClockNeedError;
@@ -533,8 +514,6 @@ impl Capability for Fetch {
     type Provider = RawHttp;
     const NAME: &'static str = "fetch";
     const DESCRIPTION: &'static str = "Read a scripted response";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = UrlInput;
     type Needs = Http;
     type Error = Gone;
@@ -553,8 +532,6 @@ macro_rules! http_route {
             type Provider = RawHttp;
             const NAME: &'static str = $name;
             const DESCRIPTION: &'static str = $name;
-            const EFFECT: EffectKind = EffectKind::ExternalWrite;
-            const RISK: RiskLevel = RiskLevel::High;
             type Input = UrlInput;
             type Needs = Http;
             type Error = Gone;
@@ -608,7 +585,7 @@ fn page_reader() -> tempfile::NamedTempFile {
         "apiVersion":"dekopon.dev/provider/v1alpha1", "id":"http-probe",
         "description":"Read three pages", "commandWords":["httpprobe"],
         "capabilities":[{"id":"http-probe.fetch","description":"Read pages",
-            "effect":"read-only","risk":"Low","inputSchema":{"type":"object"}}]
+            "inputSchema":{"type":"object"}}]
     })
     .to_string();
     let uri = "https://fixture.test/prefix/items?page=1";
@@ -939,8 +916,6 @@ impl Capability for Read {
     type Provider = Fake;
     const NAME: &'static str = "read";
     const DESCRIPTION: &'static str = "Read clock and HTTP";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = UrlInput;
     type Needs = (Clock, Http);
     type Error = Gone;
@@ -1008,8 +983,6 @@ impl Capability for Search {
     type Provider = Vendor;
     const NAME: &'static str = "search";
     const DESCRIPTION: &'static str = "Search the vendor";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Text;
     type Needs = (Settings<Endpoint>, Http);
     type Error = Gone;

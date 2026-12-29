@@ -558,7 +558,7 @@ async fn a_digest_skips_a_broker_that_is_down_and_a_failed_check_reports_once_it
     assert_eq!(
         wakes::triggers(&mut observed),
         [dekopon_broker_protocol::Trigger::Probe],
-        "the note has the digest's read-only authority"
+        "the note has the digest's probe authority"
     );
     let rows = wakes::stored_wakes(&digests);
     assert_eq!(rows[0]["kind"]["untilMs"], until);

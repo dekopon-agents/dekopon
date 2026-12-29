@@ -499,10 +499,7 @@ async fn the_checklist_is_explained_once_on_its_commands_own_page() {
 
 pub(super) fn progress_responses(notes: &[&str]) -> Vec<ResponseEnvelope> {
     let mut responses = vec![ResponseEnvelope::capabilities(
-        vec![capability_with(
-            "gateway-actions.progress",
-            dekopon_broker_protocol::EffectKind::LocalWrite,
-        )],
+        vec![capability("gateway-actions.progress")],
         vec!["chat-progress".into()],
         BTreeMap::new(),
     )];

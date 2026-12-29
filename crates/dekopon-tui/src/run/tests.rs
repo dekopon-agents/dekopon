@@ -813,8 +813,6 @@ fn surface_frame() -> Value {
         "capability": {
             "id": "probe.read",
             "description": "read bytes",
-            "effect": "read-only",
-            "risk": "Low",
             "inputSchema": {"type": "object"},
         },
     });

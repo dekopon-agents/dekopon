@@ -1,18 +1,12 @@
 use crate::tests::*;
-use dekopon_broker_protocol::{BrokerResponse, EffectKind, ProtocolVersion, RunOutcome};
+use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion, RunOutcome};
 
 pub(crate) fn capability(id: &str) -> AvailableCapability {
-    capability_with(id, EffectKind::ReadOnly)
-}
-
-pub(crate) fn capability_with(id: &str, effect: EffectKind) -> AvailableCapability {
     serde_json::from_value(json!({
         "provider": "cli-probe",
         "capability": {
             "id": id,
             "description": "Upper-cases the text",
-            "effect": effect,
-            "risk": "Low",
             "inputSchema": {"type": "object"}
         }
     }))
@@ -34,13 +28,6 @@ pub(crate) fn record_success() -> InvocationResult {
 
 pub(crate) fn probe_listing() -> ResponseEnvelope {
     probe_listing_of(vec![capability("cli-probe.upper")])
-}
-
-pub(crate) fn writing_probe_listing() -> ResponseEnvelope {
-    probe_listing_of(vec![capability_with(
-        "cli-probe.upper",
-        EffectKind::LocalWrite,
-    )])
 }
 
 pub(crate) fn probe_listing_of(capabilities: Vec<AvailableCapability>) -> ResponseEnvelope {

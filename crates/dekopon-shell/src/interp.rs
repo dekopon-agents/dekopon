@@ -5431,6 +5431,7 @@ pub(crate) fn check_host_action(
         },
         tree,
     );
+    result.record_completion(tree);
     tree.check_active()?;
     let status = ExitCode::from(&result);
     let message = match result {

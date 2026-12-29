@@ -414,8 +414,6 @@ pub(super) fn agent_config() -> AgentConfigView {
             id: "gh.pull-request.read".to_owned(),
             provider: "gh".to_owned(),
             description: "Reads one pull request".to_owned(),
-            effect: dekopon_broker_protocol::EffectKind::ReadOnly,
-            risk: "Low".to_owned(),
         }],
     )
 }

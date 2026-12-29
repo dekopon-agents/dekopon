@@ -12,10 +12,10 @@ use dekopon_broker::{
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::OpenMemory;
 use dekopon_capability::{
-    EffectKind, ExecutionConstraints, InvocationOutcome, StorageAccess, StorageConstraints,
-    StorageInterface, StorageRetention, StorageScope,
+    ExecutionConstraints, InvocationOutcome, StorageAccess, StorageConstraints, StorageInterface,
+    StorageRetention, StorageScope,
 };
-use dekopon_core::{Actor, AttestedSubject, CapabilityId, MemoryName, PrincipalId, RiskLevel};
+use dekopon_core::{Actor, AttestedSubject, CapabilityId, MemoryName, PrincipalId};
 use dekopon_storage_host::{StorageHost, StorageLimits};
 use dekopon_test_support::provider_fixture;
 use serde_json::{Value, json};
@@ -75,43 +75,30 @@ fn catalog(
     setup: &Setup,
     retention: StorageRetention,
 ) -> Result<ConstraintCatalog, BrokerBuildError> {
-    let set =
-        |(scope, namespace): (StorageScope, Option<&str>), effect, risk, access| ConstraintSet {
-            egress_profile: None,
-            provider: "storage-probe".parse().unwrap(),
-            effect,
-            risk,
-            constraints: ExecutionConstraints {
-                storage: Some(StorageConstraints {
-                    isolation: Default::default(),
-                    interface: StorageInterface::DurableFiles,
-                    access,
-                    scope,
-                    retention,
-                    namespace: namespace.map(|namespace| namespace.parse().unwrap()),
-                }),
-                ..Default::default()
-            },
-        };
+    let set = |(scope, namespace): (StorageScope, Option<&str>), access| ConstraintSet {
+        egress_profile: None,
+        provider: "storage-probe".parse().unwrap(),
+        constraints: ExecutionConstraints {
+            storage: Some(StorageConstraints {
+                isolation: Default::default(),
+                interface: StorageInterface::DurableFiles,
+                access,
+                scope,
+                retention,
+                namespace: namespace.map(|namespace| namespace.parse().unwrap()),
+            }),
+            ..Default::default()
+        },
+    };
     let memories: BTreeMap<MemoryName, _> = serde_json::from_value(setup.memories.clone()).unwrap();
     ConstraintCatalog::new([
         (
             READ.parse().unwrap(),
-            set(
-                setup.read,
-                EffectKind::ReadOnly,
-                RiskLevel::Low,
-                StorageAccess::ReadOnly,
-            ),
+            set(setup.read, StorageAccess::ReadOnly),
         ),
         (
             WRITE.parse().unwrap(),
-            set(
-                setup.write,
-                EffectKind::LocalWrite,
-                RiskLevel::Medium,
-                StorageAccess::ReadWrite,
-            ),
+            set(setup.write, StorageAccess::ReadWrite),
         ),
     ])
     .unwrap()

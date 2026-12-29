@@ -55,7 +55,7 @@ async fn returned_asset_crosses_shell_legs_only_within_one_agent_entry() {
             let response = if operation == "capabilities" {
                 assert!(descriptors.is_empty());
                 ResponseEnvelope::capabilities(vec![serde_json::from_value(json!({
-                    "provider":"probe", "capability": {"id":"probe.read", "description":"read bytes", "effect":"read-only", "risk":"Low", "inputSchema":{"type":"object"}}
+                    "provider":"probe", "capability": {"id":"probe.read", "description":"read bytes", "inputSchema":{"type":"object"}}
                 })).unwrap()], vec![], Default::default())
             } else if request["invocation"]["input"] == json!({"mode":"attach"}) {
                 assert_eq!(descriptors.len(), 1, "first leg has stdout only");
@@ -264,7 +264,7 @@ async fn console_forwards_attestation_secret_intent_and_descriptors_not_inline_s
                 "capabilities" => {
                     assert!(descriptors.is_empty());
                     ResponseEnvelope::capabilities(vec![serde_json::from_value(json!({
-                        "provider": "probe", "capability": { "id": "probe.upper", "description": "stream probe", "effect": "read-only", "risk": "Low", "inputSchema": {"type":"object"} }
+                        "provider": "probe", "capability": { "id": "probe.upper", "description": "stream probe", "inputSchema": {"type":"object"} }
                     })).unwrap()], vec!["probe".into()], [("probe".into(), "probe upper".into())].into())
                 }
                 "run" => {

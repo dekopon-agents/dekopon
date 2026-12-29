@@ -86,10 +86,10 @@ pub use dekopon_broker_protocol::{
     DeliveryIdentity, InvocationRequest, RouteKind, Trigger,
 };
 use dekopon_capability::{
-    AuthorizationError, ChatSlot, ChatSlotValues, ContinuityPolicy, EffectKind,
-    ExecutionConstraints, HttpConstraints, HttpConstraintsError, InvocationOutcome,
-    InvocationResult, ProposedInvocation, SecretUseGrant, StorageAccess, StorageConstraints,
-    StorageInterface, StorageIsolation, StorageRetention, StorageScope, broker::AuthorizationGate,
+    AuthorizationError, ChatSlot, ChatSlotValues, ContinuityPolicy, ExecutionConstraints,
+    HttpConstraints, HttpConstraintsError, InvocationOutcome, InvocationResult, ProposedInvocation,
+    SecretUseGrant, StorageConstraints, StorageInterface, StorageIsolation, StorageRetention,
+    StorageScope, broker::AuthorizationGate,
 };
 use dekopon_concurrency::{Mutex, offload};
 use dekopon_core::github::{
@@ -98,7 +98,7 @@ use dekopon_core::github::{
 };
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, MemoryName, PrincipalId,
-    PrincipalKind, ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn,
+    PrincipalKind, ProviderFailureDetail, ProviderId, Redacted, SecretBytes, SecretDrn,
     SecretSinkKind, SecretUse, SecretUseForm, Subject, SubjectKind, SubjectScope,
 };
 pub use dekopon_policy::{
@@ -273,8 +273,6 @@ pub struct ConstraintSet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_profile: Option<EgressProfile>,
     pub provider: ProviderId,
-    pub effect: EffectKind,
-    pub risk: RiskLevel,
     pub constraints: ExecutionConstraints,
 }
 
@@ -415,13 +413,19 @@ impl ConstraintCatalog {
             registry
                 .validate_constraints(&set.constraints)
                 .map_err(|source| BrokerBuildError::HostConstraint { source })?;
-            let (provider, capability) = registry
+            let (provider, _) = registry
                 .capabilities()
                 .find(|(_, capability)| &capability.id == capability_id)
                 .ok_or_else(|| BrokerBuildError::UnknownCapability {
                     capability: capability_id.clone(),
                 })?;
-            validate_trusted_metadata(capability_id, set, provider, capability)?;
+            if &set.provider != provider {
+                return Err(BrokerBuildError::ProviderMismatch {
+                    capability: capability_id.clone(),
+                    expected: set.provider.clone(),
+                    actual: provider.clone(),
+                });
+            }
         }
         Ok(retention)
     }
@@ -1064,14 +1068,10 @@ impl ConstraintSet {
             None => PolicyTarget::Capability {
                 capability: capability.clone(),
                 provider: self.provider.clone(),
-                effect: self.effect,
-                risk: self.risk,
             },
             Some(memory) => PolicyTarget::Memory {
                 memory: memory.clone(),
                 capability: capability.clone(),
-                effect: self.effect,
-                risk: self.risk,
             },
         }
     }
@@ -1080,7 +1080,6 @@ impl ConstraintSet {
         storage_scope_permits(context, self)
             && (self.constraints.storage.is_none() || context.chat_scope().is_some())
             && render_chat_slots(self.constraints.http.as_ref(), context.chat_scope()).is_ok()
-            && probe_permits(context, self.effect)
     }
 }
 
@@ -1250,66 +1249,9 @@ fn turn_started_by(context: &AuthenticatedContext) -> Option<TurnStartedBy> {
     })
 }
 
-fn probe_permits(context: &AuthenticatedContext, effect: EffectKind) -> bool {
-    context
-        .chat_scope()
-        .is_none_or(|scope| scope.trigger != Trigger::Probe)
-        || probe_admits(effect)
-}
-
-const fn probe_admits(effect: EffectKind) -> bool {
-    match effect {
-        EffectKind::ReadOnly => true,
-        EffectKind::LocalWrite | EffectKind::ExternalWrite => false,
-    }
-}
-
-fn validate_trusted_metadata(
-    capability_id: &CapabilityId,
-    set: &ConstraintSet,
-    provider: &ProviderId,
-    capability: &ProviderCapability,
-) -> Result<(), BrokerBuildError> {
-    if &set.provider != provider {
-        return Err(BrokerBuildError::ProviderMismatch {
-            capability: capability_id.clone(),
-            expected: set.provider.clone(),
-            actual: provider.clone(),
-        });
-    }
-    for (field, matches) in [
-        ("effect", set.effect == capability.effect),
-        ("risk", set.risk == capability.risk),
-    ] {
-        if !matches {
-            return Err(BrokerBuildError::CapabilityMetadataMismatch {
-                capability: capability_id.clone(),
-                field,
-            });
-        }
-    }
-    Ok(())
-}
-
 fn validate_set_constraints(set: &ConstraintSet) -> Result<(), BrokerBuildError> {
     let constraints = &set.constraints;
     if constraints.timeout_ms == 0 || constraints.secret_use.is_some() {
-        return Err(BrokerBuildError::InvalidPolicyConstraints);
-    }
-    if let Some(storage) = &constraints.storage {
-        let valid_effect = matches!(
-            (storage.access, set.effect),
-            (StorageAccess::ReadOnly, EffectKind::ReadOnly)
-                | (StorageAccess::ReadWrite, EffectKind::LocalWrite)
-        );
-        if !valid_effect || set.effect == EffectKind::ExternalWrite {
-            return Err(BrokerBuildError::InvalidPolicyConstraints);
-        }
-    }
-    if let Some(asset) = &constraints.asset
-        && ((asset.send && set.effect != EffectKind::ExternalWrite)
-            || ((asset.attach || asset.remove) && set.effect == EffectKind::ReadOnly))
-    {
         return Err(BrokerBuildError::InvalidPolicyConstraints);
     }
     let Some(http) = &constraints.http else {
@@ -1394,11 +1336,6 @@ pub enum BrokerBuildError {
         capability: CapabilityId,
         expected: ProviderId,
         actual: ProviderId,
-    },
-    #[error("constraint set metadata {field} does not match loaded capability {capability}")]
-    CapabilityMetadataMismatch {
-        capability: CapabilityId,
-        field: &'static str,
     },
     #[error("execution constraints are incomplete or overbroad")]
     InvalidPolicyConstraints,
@@ -1504,8 +1441,6 @@ pub(crate) enum AuditEvent {
         policy_ids: Vec<String>,
         policy_digest: Option<String>,
         provider_artifact_sha256: Option<String>,
-        effect: EffectKind,
-        risk: RiskLevel,
         outcome: InvocationOutcome,
         exit_status: Option<std::num::NonZeroU8>,
         duration_ms: u64,
@@ -1764,9 +1699,6 @@ impl Broker {
         let Some(mut set) = self.constraints.get(capability).cloned() else {
             return Err(unevaluated_refusal("unconstrained-capability"));
         };
-        if !probe_permits(context, set.effect) {
-            return Err(unevaluated_refusal("probe-write"));
-        }
         if set.constraints.storage.is_some() && context.chat_scope().is_none() {
             return Err(unevaluated_refusal("chat-scope-required"));
         }
@@ -2391,12 +2323,9 @@ impl Broker {
             .iter()
             .filter_map(|(capability_id, set)| {
                 let (_, manifest_capability) = self.registry.capability(capability_id)?;
-                let mut capability = manifest_capability.clone();
-                capability.effect = set.effect;
-                capability.risk = set.risk;
                 Some(AvailableCapability {
                     provider: set.provider.clone(),
-                    capability,
+                    capability: manifest_capability.clone(),
                 })
             })
             .collect::<Vec<_>>();
@@ -4589,8 +4518,6 @@ fn emit_audit_event_record(event: &AuditEvent) {
             policy_ids,
             policy_digest,
             provider_artifact_sha256,
-            effect,
-            risk,
             outcome,
             exit_status,
             duration_ms,
@@ -4625,8 +4552,6 @@ fn emit_audit_event_record(event: &AuditEvent) {
                     provider.artifact_sha256 = provider_artifact_sha256.as_deref(),
                     secret = secret.as_ref().map(ToString::to_string),
                     secret.sink = secret_sink.as_ref().map(ToString::to_string),
-                    effect = ?effect,
-                    risk = ?risk,
                     outcome = ?outcome,
                     process.exit.code = exit_status.map(std::num::NonZeroU8::get),
                     duration_ms = duration_ms,
@@ -4723,8 +4648,6 @@ fn execution_event(
         policy_ids: policy_ids.to_vec(),
         policy_digest: Some(policy_digest.to_owned()),
         provider_artifact_sha256: provider_artifact_sha256.map(str::to_owned),
-        effect: set.effect,
-        risk: set.risk,
         outcome,
         exit_status: provider_failure.and_then(provider_execution_exit_status),
         duration_ms,

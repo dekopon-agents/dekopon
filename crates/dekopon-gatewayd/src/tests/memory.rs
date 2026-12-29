@@ -2093,7 +2093,6 @@ fn follow_capability(action: &str) -> AvailableCapability {
         "capability": {
             "id": format!("dekopon-provider-follow.{action}"),
             "description": "Follow the conversation",
-            "effect": "local-write", "risk": "Low",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }
     }))

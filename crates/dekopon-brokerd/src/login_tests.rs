@@ -445,7 +445,7 @@ fn two_request_component(method: &str, first: &str, get: &str) -> Vec<u8> {
         "apiVersion":"dekopon.dev/provider/v1alpha1", "id":"http-probe",
         "description":"Download fixture", "commandWords":["httpprobe"],
         "capabilities":[{"id":FETCH,"description":"Create and download a file",
-            "effect":"external-write","risk":"High","inputSchema":{"type":"object"}}]
+            "inputSchema":{"type":"object"}}]
     })
     .to_string();
     wat::parse_str(format!(r#"(component
@@ -1237,9 +1237,9 @@ async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed()
         .expect("a table");
     let table = access.to_string();
     for row in [
-        format!("{FETCH}\thttpBearer on {}", hosts[0]),
-        format!("{FETCH}\thttpBearer on {}", hosts[1]),
-        format!("{FETCH}\tnone on {}", hosts[2]),
+        format!("{FETCH}\tGET, DELETE\thttpBearer on {}", hosts[0]),
+        format!("{FETCH}\tGET, DELETE\thttpBearer on {}", hosts[1]),
+        format!("{FETCH}\tGET, DELETE\tnone on {}", hosts[2]),
     ] {
         assert!(table.contains(&row), "{row}: {table}");
     }

@@ -13,8 +13,8 @@ rooms. Reminders and jobs may differ. The report ignores login host, method and 
 ## Cedar decides who; constraint sets decide how far
 
 [Cedar](../crates/dekopon-policy) cannot add hosts, raise limits or bind credentials.
-Missing constraint sets deny access before Cedar runs. Unattended checks, digests and their
-jobs can only read.
+Missing constraint sets deny access before Cedar runs. Use a [Cedar fence](security-model.md#prompt-injection)
+to limit unattended commands.
 
 Storage requires chat scope. Only mapped channels use space storage. There and in their wakes,
 agent and instance storage require named memories. Reads enter room history.

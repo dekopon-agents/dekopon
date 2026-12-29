@@ -84,8 +84,7 @@ fn only_wake_actions_consume_a_complete_pull_request_target() {
 #[tokio::test]
 async fn desired_pin_without_a_loaded_artifact_is_not_an_execution_digest() {
     use dekopon_broker_host::{BrokerProviderRegistry, LockedProviderSource};
-    use dekopon_capability::{EffectKind, InvocationOutcome};
-    use dekopon_core::RiskLevel;
+    use dekopon_capability::InvocationOutcome;
     use dekopon_test_support::{CaptureLayer, provider_fixture};
     use sha2::{Digest, Sha256};
     use tracing_subscriber::prelude::*;
@@ -135,8 +134,6 @@ async fn desired_pin_without_a_loaded_artifact_is_not_an_execution_digest() {
     let set = ConstraintSet {
         egress_profile: None,
         provider: pin.provider_id().clone(),
-        effect: EffectKind::ReadOnly,
-        risk: RiskLevel::Low,
         constraints: ExecutionConstraints::default(),
     };
     super::emit_audit_event(&super::execution_event(
@@ -316,8 +313,6 @@ fn policy_http_scope_values_are_bounded() {
         ConstraintSet {
             egress_profile: None,
             provider: "cli-probe".parse().expect("provider"),
-            effect: dekopon_capability::EffectKind::ReadOnly,
-            risk: dekopon_core::RiskLevel::Low,
             constraints: ExecutionConstraints {
                 http: Some(http),
                 ..ExecutionConstraints::default()
@@ -491,8 +486,6 @@ fn stdio_probe_manifest() -> String {
         "capabilities": [{
             "id": "stdio-probe.run",
             "description": "Runs the inline body",
-            "effect": dekopon_capability::EffectKind::ReadOnly,
-            "risk": dekopon_core::RiskLevel::Low,
             "inputSchema": {"type": "object"}
         }]
     }))
@@ -604,8 +597,6 @@ fn inline_provider_declaring(manifest: &str, invoke: &str) -> tempfile::NamedTem
 #[tokio::test]
 async fn a_provider_exit_status_is_recorded_on_the_execution_record() {
     use dekopon_broker_host::{BrokerProviderRegistry, Streams, asset::AssetInputs};
-    use dekopon_capability::EffectKind;
-    use dekopon_core::RiskLevel;
     use dekopon_test_support::CaptureLayer;
     use tracing_subscriber::prelude::*;
 
@@ -634,8 +625,6 @@ async fn a_provider_exit_status_is_recorded_on_the_execution_record() {
             ConstraintSet {
                 egress_profile: None,
                 provider: provider_id,
-                effect: EffectKind::ReadOnly,
-                risk: RiskLevel::Low,
                 constraints: ExecutionConstraints::default(),
             },
         )])
@@ -799,12 +788,10 @@ fn a_host_failure_no_provider_reported_carries_no_detail() {
 #[test]
 fn storage_retention_policy_rejects_conflicts_for_one_resource_family() {
     use super::{BrokerBuildError, ConstraintCatalog};
-    use dekopon_capability::{EffectKind, StorageRetention};
+    use dekopon_capability::StorageRetention;
     let make = |retention| ConstraintSet {
         egress_profile: None,
         provider: "storage-probe".parse().unwrap(),
-        effect: EffectKind::ReadOnly,
-        risk: dekopon_core::RiskLevel::Low,
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
                 isolation: Default::default(),
@@ -952,11 +939,6 @@ fn storage_set(
     ConstraintSet {
         egress_profile: None,
         provider: provider.parse().unwrap(),
-        effect: match access {
-            StorageAccess::ReadOnly => dekopon_capability::EffectKind::ReadOnly,
-            StorageAccess::ReadWrite => dekopon_capability::EffectKind::LocalWrite,
-        },
-        risk: dekopon_core::RiskLevel::Low,
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
                 isolation: Default::default(),
@@ -1185,8 +1167,7 @@ fn instance_capabilities_can_share_an_explicit_namespace() {
 
 #[test]
 fn a_host_redirect_refusal_records_no_provider_exit_code() {
-    use dekopon_capability::{EffectKind, InvocationOutcome};
-    use dekopon_core::RiskLevel;
+    use dekopon_capability::InvocationOutcome;
     use dekopon_test_support::CaptureLayer;
     use tracing_subscriber::prelude::*;
 
@@ -1208,8 +1189,6 @@ fn a_host_redirect_refusal_records_no_provider_exit_code() {
     let set = ConstraintSet {
         egress_profile: None,
         provider: "gh".parse().unwrap(),
-        effect: EffectKind::ReadOnly,
-        risk: RiskLevel::Low,
         constraints: ExecutionConstraints::default(),
     };
     let captured = CaptureLayer::workspace();
@@ -1600,8 +1579,6 @@ fn http_probe_set() -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
         provider: "http-probe".parse().expect("provider"),
-        effect: dekopon_capability::EffectKind::ReadOnly,
-        risk: dekopon_core::RiskLevel::Low,
         constraints: ExecutionConstraints {
             http: Some(HttpConstraints {
                 allowed_hosts: vec!["127.0.0.1:1".to_owned()],
@@ -1619,15 +1596,10 @@ fn http_probe_set() -> ConstraintSet {
     }
 }
 
-fn cli_probe_set(
-    effect: dekopon_capability::EffectKind,
-    risk: dekopon_core::RiskLevel,
-) -> ConstraintSet {
+fn cli_probe_set() -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
         provider: "cli-probe".parse().expect("provider"),
-        effect,
-        risk,
         constraints: ExecutionConstraints::default(),
     }
 }
@@ -1670,17 +1642,11 @@ impl<'a> SurfaceBroker<'a> {
             constraints: vec![
                 (
                     "cli-probe.upper".parse().expect("capability"),
-                    cli_probe_set(
-                        dekopon_capability::EffectKind::ReadOnly,
-                        dekopon_core::RiskLevel::Low,
-                    ),
+                    cli_probe_set(),
                 ),
                 (
                     "cli-probe.count".parse().expect("capability"),
-                    cli_probe_set(
-                        dekopon_capability::EffectKind::ReadOnly,
-                        dekopon_core::RiskLevel::Low,
-                    ),
+                    cli_probe_set(),
                 ),
                 (
                     "http-probe.fetch".parse().expect("capability"),
@@ -1690,7 +1656,6 @@ impl<'a> SurfaceBroker<'a> {
                     "storage-probe.run".parse().expect("capability"),
                     ConstraintSet {
                         egress_profile: None,
-                        risk: dekopon_core::RiskLevel::Medium,
                         ..storage_set(
                             "storage-probe",
                             StorageInterface::DurableFiles,
@@ -1898,10 +1863,7 @@ fn secret_catalog_refuses_each_binding_that_exceeds_its_capability_http_constrai
             ),
             (
                 "cli-probe.upper".parse().expect("capability"),
-                cli_probe_set(
-                    dekopon_capability::EffectKind::ReadOnly,
-                    dekopon_core::RiskLevel::Low,
-                ),
+                cli_probe_set(),
             ),
         ])
         .expect("constraints");
@@ -1962,14 +1924,13 @@ fn secret_catalog_refuses_each_binding_that_exceeds_its_capability_http_constrai
 #[test]
 fn validate_set_constraints_refuses_each_inconsistent_constraint_set() {
     use super::{BrokerBuildError, validate_set_constraints};
-    use dekopon_capability::{AssetConstraints, EffectKind, SecretUseGrant};
+    use dekopon_capability::{AssetConstraints, SecretUseGrant};
 
     let valid = |set: &ConstraintSet| validate_set_constraints(set);
-    let with = |constraints: ExecutionConstraints, effect| ConstraintSet {
+    let with = |constraints: ExecutionConstraints| ConstraintSet {
         egress_profile: None,
-        effect,
         constraints,
-        ..cli_probe_set(EffectKind::ReadOnly, dekopon_core::RiskLevel::Low)
+        ..cli_probe_set()
     };
     let storage = |access| StorageConstraints {
         isolation: Default::default(),
@@ -2002,91 +1963,32 @@ fn validate_set_constraints_refuses_each_inconsistent_constraint_set() {
         map_revision: None,
     };
 
-    valid(&with(
-        ExecutionConstraints {
-            storage: Some(storage(StorageAccess::ReadWrite)),
-            asset: asset(true, false, false),
-            ..ExecutionConstraints::default()
-        },
-        EffectKind::LocalWrite,
-    ))
+    valid(&with(ExecutionConstraints {
+        storage: Some(storage(StorageAccess::ReadWrite)),
+        asset: asset(true, false, false),
+        ..ExecutionConstraints::default()
+    }))
     .expect("a consistent set is valid");
 
     let storage_and_http = ExecutionConstraints {
         storage: Some(storage(StorageAccess::ReadOnly)),
         ..http_probe_set().constraints
     };
-    valid(&with(storage_and_http, EffectKind::ReadOnly)).expect("http beside storage is valid");
+    valid(&with(storage_and_http)).expect("http beside storage is valid");
     let rows: Vec<(&str, ConstraintSet)> = vec![
         (
             "a zero timeout",
-            with(
-                ExecutionConstraints {
-                    timeout_ms: 0,
-                    ..ExecutionConstraints::default()
-                },
-                EffectKind::ReadOnly,
-            ),
+            with(ExecutionConstraints {
+                timeout_ms: 0,
+                ..ExecutionConstraints::default()
+            }),
         ),
         (
             "a resolved secret use",
-            with(
-                ExecutionConstraints {
-                    secret_use: Some(secret_use),
-                    ..ExecutionConstraints::default()
-                },
-                EffectKind::ReadOnly,
-            ),
-        ),
-        (
-            "write access under a read-only effect",
-            with(
-                ExecutionConstraints {
-                    storage: Some(storage(StorageAccess::ReadWrite)),
-                    ..ExecutionConstraints::default()
-                },
-                EffectKind::ReadOnly,
-            ),
-        ),
-        (
-            "an external write over storage",
-            with(
-                ExecutionConstraints {
-                    storage: Some(storage(StorageAccess::ReadWrite)),
-                    ..ExecutionConstraints::default()
-                },
-                EffectKind::ExternalWrite,
-            ),
-        ),
-        (
-            "send without an external write",
-            with(
-                ExecutionConstraints {
-                    asset: asset(false, false, true),
-                    ..ExecutionConstraints::default()
-                },
-                EffectKind::LocalWrite,
-            ),
-        ),
-        (
-            "attach under a read-only effect",
-            with(
-                ExecutionConstraints {
-                    asset: asset(true, false, false),
-                    ..ExecutionConstraints::default()
-                },
-                EffectKind::ReadOnly,
-            ),
-        ),
-        (
-            "remove under a read-only effect",
-            with(
-                ExecutionConstraints {
-                    asset: asset(false, true, false),
-                    ..ExecutionConstraints::default()
-                },
-                EffectKind::ReadOnly,
-            ),
+            with(ExecutionConstraints {
+                secret_use: Some(secret_use),
+                ..ExecutionConstraints::default()
+            }),
         ),
     ];
     for (name, set) in rows {
@@ -2244,10 +2146,7 @@ async fn running_a_word_matches_the_full_vocabulary_for_each_principal_agent_and
     use dekopon_broker_host::CommandRunOutcome;
     use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
 
-    let plain = cli_probe_set(
-        dekopon_capability::EffectKind::ReadOnly,
-        dekopon_core::RiskLevel::Low,
-    );
+    let plain = cli_probe_set();
     let storage = storage_set(
         "cli-probe",
         StorageInterface::DurableFiles,
@@ -2338,10 +2237,7 @@ async fn running_a_word_matches_the_full_vocabulary_for_each_principal_agent_and
 async fn help_names_forbidden_and_unconfigured_capabilities_in_order() {
     use dekopon_broker_host::CommandRunOutcome;
 
-    let set = cli_probe_set(
-        dekopon_capability::EffectKind::ReadOnly,
-        dekopon_core::RiskLevel::Low,
-    );
+    let set = cli_probe_set();
     let broker = command_broker(
         &[("cli-probe.upper", set.clone()), ("cli-probe.reverse", set)],
         r#"@id("all") permit(principal, action, resource);
@@ -2394,10 +2290,7 @@ async fn running_a_granted_word_checks_only_the_first_grant_even_with_other_prov
             Trigger::Message,
         ),
     );
-    let plain = cli_probe_set(
-        dekopon_capability::EffectKind::ReadOnly,
-        dekopon_core::RiskLevel::Low,
-    );
+    let plain = cli_probe_set();
     let sets = [
         ("cli-probe.upper", plain.clone()),
         ("cli-probe.count", plain),
@@ -2440,8 +2333,6 @@ fn aliased_fs_provider() -> tempfile::NamedTempFile {
         serde_json::json!({
             "id": id,
             "description": "Alias fixture",
-            "effect": dekopon_capability::EffectKind::ReadOnly,
-            "risk": dekopon_core::RiskLevel::Low,
             "inputSchema": {"type": "object"}
         })
     };
@@ -2504,10 +2395,7 @@ async fn an_alias_is_offered_and_run_exactly_where_its_command_is_granted() {
     );
     let set = ConstraintSet {
         provider: "fs".parse().unwrap(),
-        ..cli_probe_set(
-            dekopon_capability::EffectKind::ReadOnly,
-            dekopon_core::RiskLevel::Low,
-        )
+        ..cli_probe_set()
     };
     for granted in [true, false] {
         let registry = BrokerProviderRegistry::load([provider.path()], BrokerHostLimits::default())
@@ -2708,7 +2596,7 @@ async fn comment_authority_requires_both_attestations_and_the_same_numeric_perso
 #[tokio::test]
 async fn comment_invocations_intersect_the_writer_and_room_without_the_setters_write() {
     use dekopon_broker_protocol::{CommentOrigin, ConversationKind, Trigger};
-    use dekopon_capability::{EffectKind, InvocationOutcome};
+    use dekopon_capability::InvocationOutcome;
     let root = tempfile::tempdir().unwrap();
     let mut claim = session_claim(ConversationKind::Thread, "reviewer");
     claim.scope.as_mut().unwrap().trigger = Trigger::Wake;
@@ -2758,11 +2646,7 @@ async fn comment_invocations_intersect_the_writer_and_room_without_the_setters_w
         }
         builder.constraints.push((
             "http-probe.conditional-write".parse().unwrap(),
-            ConstraintSet {
-                effect: EffectKind::ExternalWrite,
-                risk: dekopon_core::RiskLevel::High,
-                ..http_probe_set()
-            },
+            ConstraintSet { ..http_probe_set() },
         ));
         let broker = builder.build().await;
         for (capability, input, permitted) in [
@@ -3315,8 +3199,6 @@ async fn an_authorized_failure_before_the_provider_names_the_loaded_artifact() {
 
 async fn invoke_stdio_probe(invoke: &str, limits: BrokerHostLimits) -> super::InvocationResult {
     use dekopon_broker_host::BrokerProviderRegistry;
-    use dekopon_capability::EffectKind;
-    use dekopon_core::RiskLevel;
 
     let provider = inline_provider_declaring(&stdio_probe_manifest(), invoke);
     let registry = BrokerProviderRegistry::load([provider.path()], limits)
@@ -3343,8 +3225,6 @@ async fn invoke_stdio_probe(invoke: &str, limits: BrokerHostLimits) -> super::In
             ConstraintSet {
                 egress_profile: None,
                 provider: provider_id,
-                effect: EffectKind::ReadOnly,
-                risk: RiskLevel::Low,
                 constraints: ExecutionConstraints::default(),
             },
         )])
@@ -3616,15 +3496,11 @@ fn workspace_storage_takes_a_shared_conversation_scope_and_isolation_only_there(
     for (storage, valid) in cases {
         let set = ConstraintSet {
             egress_profile: None,
-            effect: dekopon_capability::EffectKind::LocalWrite,
             constraints: ExecutionConstraints {
                 storage: Some(storage.clone()),
                 ..ExecutionConstraints::default()
             },
-            ..cli_probe_set(
-                dekopon_capability::EffectKind::LocalWrite,
-                dekopon_core::RiskLevel::Low,
-            )
+            ..cli_probe_set()
         };
         let catalog = super::ConstraintCatalog::new(vec![(
             "cli-probe.upper".parse().expect("capability"),
@@ -3647,8 +3523,6 @@ fn workspace_retention_is_keyed_by_pool_isolation() {
     let make = |provider: &str, isolation, retention| ConstraintSet {
         egress_profile: None,
         provider: provider.parse().expect("provider"),
-        effect: dekopon_capability::EffectKind::ReadOnly,
-        risk: dekopon_core::RiskLevel::Low,
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
                 isolation,

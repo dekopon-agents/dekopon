@@ -40,8 +40,7 @@ The model proposes; a separate broker authorizes and executes provider effects.
 - Only the broker grants provider authority; capability declarations permit proposals.
   Read authority never grants writes. External writes require explicit narrow capabilities.
 - The owner manages Cedar policy. Explain how new inputs can influence actions and credentials
-  already granted to the authenticated sender. Leave grant changes to the owner. Effect and risk
-  labels do not add a separate authorization class or confirmation step.
+  already granted to the authenticated sender. Leave grant changes to the owner.
 - Keep one ordered history per Slack group DM thread (per group DM under `memory.level: channel`)
   and per invited private thread. Registered speakers share authored messages, delivered replies
   and captured tool calls and results across grants. Quote unregistered speakers' posts with their
@@ -83,7 +82,7 @@ a human decision.
 - **No call-site rules.** Anything that can run, runs from any depth: a model's script, a
   provider, a nested provider, a job. Bounds are memory, time, output and the turn's call budget,
   shared by the whole tree. Authority is not a call site: the broker authorizes every invocation
-  for the person and agent, and a probe stays read-only.
+  for the person and agent, including probes.
 - **Streams only.** A provider's output is its stdout. No contract offers a returned value beside
   a stream, a buffered call beside a streaming one, or a shim for the previous epoch.
 - **Serving beats recording.** Telemetry is best effort: a full queue drops and counts, and

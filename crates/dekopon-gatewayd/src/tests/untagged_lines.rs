@@ -143,7 +143,7 @@ impl Chat {
             "provider": "dekopon-provider-follow",
             "capability": {
                 "id": "dekopon-provider-follow.stay", "description": "Follow the conversation",
-                "effect": "local-write", "risk": "Low", "inputSchema": {"type": "object"}
+                "inputSchema": {"type": "object"}
             }
         }))
         .unwrap();
@@ -1393,7 +1393,7 @@ async fn leaving_from_a_buttons_answer_ends_what_made_it_the_askers_thread() {
             "provider": "dekopon-provider-follow",
             "capability": {
                 "id": "dekopon-provider-follow.leave", "description": "Leave the conversation",
-                "effect": "local-write", "risk": "Low", "inputSchema": {"type": "object"}
+                "inputSchema": {"type": "object"}
             }
         }))
         .unwrap();

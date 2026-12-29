@@ -775,8 +775,6 @@ async fn mounted_broker(
         ConstraintSet {
             egress_profile: None,
             provider,
-            effect: dekopon_capability::EffectKind::ReadOnly,
-            risk: dekopon_core::RiskLevel::Low,
             constraints: ExecutionConstraints {
                 timeout_ms: 5_000,
                 http: Some(HttpConstraints {

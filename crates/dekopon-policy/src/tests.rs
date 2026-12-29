@@ -1,5 +1,4 @@
-use dekopon_capability::EffectKind;
-use dekopon_core::{RiskLevel, SecretSinkKind};
+use dekopon_core::SecretSinkKind;
 use serde_json::json;
 
 use super::{
@@ -33,8 +32,6 @@ fn capability_request(principal: &str, capability: &str, context: PolicyContext)
         target: PolicyTarget::Capability {
             capability: capability.parse().expect("valid capability fixture"),
             provider: "cli-probe".parse().expect("valid provider fixture"),
-            effect: EffectKind::ReadOnly,
-            risk: RiskLevel::Low,
         },
         context,
     }
@@ -1247,16 +1244,19 @@ permit(
 
 #[test]
 fn a_retired_or_unguarded_context_attribute_fails_validation() {
-    PolicyEngine::new(
-        r#"@id("upper-checks-effect")
-           permit(principal == Dekopon::Principal::"cpetersen",
-                  action == Dekopon::Action::"cli-probe.upper",
-                  resource == Dekopon::Provider::"cli-probe")
-           when { context.effect == "read-only" };"#,
-        &world(),
-    )
-    .expect("a capability action always carries its classification");
     for (source, why) in [
+        (
+            r#"@id("upper-checks-effect")
+               permit(principal, action == Dekopon::Action::"cli-probe.upper", resource)
+               when { context.effect == "read-only" };"#,
+            "capabilities carry no effect",
+        ),
+        (
+            r#"@id("upper-checks-risk")
+               permit(principal, action == Dekopon::Action::"cli-probe.upper", resource)
+               when { context.risk == "Low" };"#,
+            "capabilities carry no risk",
+        ),
         (
             r#"@id("prompt-checks-effect")
                permit(principal == Dekopon::Principal::"cpetersen",
@@ -1379,9 +1379,6 @@ fn every_action_declares_exactly_these_context_attributes() {
         }
     });
     let mut capability_context = prompt_context.clone();
-    for name in ["effect", "risk"] {
-        capability_context["attributes"][name] = json!({ "type": "String" });
-    }
     capability_context["attributes"]["event"] = json!({
         "type": "Record", "required": false,
         "attributes": {
@@ -1681,8 +1678,6 @@ fn memory_request(principal: &str, memory: &str) -> PolicyRequest {
         target: PolicyTarget::Memory {
             memory: memory.parse().unwrap(),
             capability: "cli-probe.upper".parse().unwrap(),
-            effect: EffectKind::ReadOnly,
-            risk: RiskLevel::Low,
         },
         ..capability_request(principal, "cli-probe.upper", session())
     }
@@ -1809,7 +1804,13 @@ fn grouped_world() -> PolicyWorld {
                 "family".parse().expect("group"),
             ),
         ])
-        .with_read_only(["cli-probe.upper".parse().expect("capability")])
+        .with_action_groups(
+            [(
+                "cli-probe:reads".into(),
+                ["cli-probe.upper".parse().unwrap()].into(),
+            )]
+            .into(),
+        )
 }
 
 #[test]
@@ -1913,28 +1914,17 @@ fn configured_action_groups_limit_permits_and_forbid_exceptions() {
 }
 
 #[test]
-fn the_read_only_group_holds_reads_and_never_writes() {
-    let engine = PolicyEngine::new(
-        r#"@id("reads")
-        permit(principal == Dekopon::Principal::"cpetersen",
-               action in Dekopon::Action::"cli-probe:read-only",
-               resource);"#,
-        &grouped_world(),
-    )
-    .expect("read-only group loads");
-    let read = engine.authorize(capability_request(
-        "cpetersen",
-        "cli-probe.upper",
-        session(),
-    ));
-    let write = engine.authorize(capability_request(
-        "cpetersen",
-        "cli-probe.reverse",
-        session(),
-    ));
-    assert!(read.allowed);
-    assert!(!write.allowed);
-    assert_eq!(engine.referenced_capabilities().count(), 0);
+fn strict_policy_directs_retired_read_only_groups_to_action_groups() {
+    let source = r#"@id("reads")
+        permit(principal, action in Dekopon::Action::"cli-probe:read-only", resource);"#;
+    let error = PolicyEngine::new(source, &grouped_world()).unwrap_err();
+    assert!(
+        matches!(&error, PolicyBuildError::UnknownAction { action, .. } if action == "cli-probe:read-only")
+    );
+    assert_eq!(
+        error.to_string(),
+        "policy reads names undeclared action \"cli-probe:read-only\". Define command groups in actionGroups"
+    );
 }
 
 #[test]
@@ -2510,7 +2500,7 @@ fn only_a_permit_naming_a_capability_or_its_group_or_any_action_reaches_it() {
         named(
             r#"@id("reads")
             permit(principal == Dekopon::Principal::"cpetersen",
-                   action in Dekopon::Action::"cli-probe:read-only",
+                   action in Dekopon::Action::"cli-probe:reads",
                    resource);"#,
             &grouped_world(),
         ),

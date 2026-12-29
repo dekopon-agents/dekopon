@@ -34,8 +34,6 @@ impl Capability for Logs {
     const NAME: &'static str = "agent.logs";
     const DESCRIPTION: &'static str =
         "List subagents in this chat or read logs of runs you started, up to 64 KiB";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Input;
     type Needs = (Http, Settings<Endpoint>);
     type Error = ControlError;

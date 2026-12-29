@@ -22,8 +22,7 @@ use std::{
 };
 
 pub use dekopon_capability::{
-    ContinuityPolicy, ConversationLevel, EffectKind, InvocationOutcome, InvocationResult,
-    StorageAccess,
+    ContinuityPolicy, ConversationLevel, InvocationOutcome, InvocationResult, StorageAccess,
 };
 pub use dekopon_core::{CallUsage, ProviderFailureDetail};
 

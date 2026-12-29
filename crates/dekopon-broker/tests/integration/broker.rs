@@ -11,10 +11,10 @@ use dekopon_broker::{
     StartupWarning,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
-use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule};
+use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule};
 use dekopon_core::{
     Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderFailureDetail, ProviderId,
-    Redacted, RiskLevel, SecretDrn, SecretSinkKind, SecretUseProposal, Subject,
+    Redacted, SecretDrn, SecretSinkKind, SecretUseProposal, Subject,
 };
 use dekopon_test_support::{CaptureLayer, LoopbackServer, provider_fixture};
 use serde_json::json;
@@ -158,22 +158,11 @@ pub(super) fn request(id: &str, capability: &str, input: serde_json::Value) -> I
 }
 
 pub(super) fn set(provider: &str, constraints: ExecutionConstraints) -> ConstraintSet {
-    set_with_metadata(provider, EffectKind::ReadOnly, RiskLevel::Low, constraints)
-}
-
-pub(super) fn set_with_metadata(
-    provider: &str,
-    effect: EffectKind,
-    risk: RiskLevel,
-    constraints: ExecutionConstraints,
-) -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
         provider: provider
             .parse::<ProviderId>()
             .expect("valid provider fixture"),
-        effect,
-        risk,
         constraints,
     }
 }
@@ -622,38 +611,6 @@ async fn policy_metadata_and_host_ceilings_are_checked_at_startup() {
     .build()
     .expect_err("constraints cannot exceed the independent host timeout");
     assert!(matches!(error, BrokerBuildError::HostConstraint { .. }));
-
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("checked HTTP provider loads");
-    let error = TestBroker::new(
-        "broker-startup-ceilings",
-        registry,
-        engine(
-            "",
-            ["caller"],
-            [
-                ("http-probe.fetch", "http-probe"),
-                ("http-probe.conditional-write", "http-probe"),
-            ],
-        ),
-        catalog([(
-            "http-probe.conditional-write",
-            set("http-probe", ExecutionConstraints::default()),
-        )]),
-    )
-    .build()
-    .expect_err("external-write metadata cannot be downgraded to read-only");
-    assert!(matches!(
-        error,
-        BrokerBuildError::CapabilityMetadataMismatch {
-            field: "effect",
-            ..
-        }
-    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1454,15 +1411,7 @@ async fn conditional_write(
             ["caller"],
             [(capability, "http-probe")],
         ),
-        catalog([(
-            capability,
-            set_with_metadata(
-                "http-probe",
-                EffectKind::ExternalWrite,
-                RiskLevel::High,
-                constraints,
-            ),
-        )]),
+        catalog([(capability, set("http-probe", constraints))]),
     )
     .build()
     .expect("HTTP constraints match the provider and host ceilings");
@@ -1862,24 +1811,15 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
                     "http-probe.fetch",
                     set("http-probe", loopback_constraints(&authority)),
                 ),
-                (
-                    "http-probe.purge",
-                    set_with_metadata(
-                        "http-probe",
-                        EffectKind::ExternalWrite,
-                        RiskLevel::High,
-                        constraints,
-                    ),
-                ),
+                ("http-probe.purge", set("http-probe", constraints)),
             ]),
         )
         .build()
-        .expect("the external-write constraint set exactly matches trusted provider metadata");
+        .expect("purge constraints accepted");
         if expected == Succeeded {
             let available = broker.capabilities(&session("caller", "provider-test"));
             assert_eq!(available.len(), 1);
-            assert_eq!(available[0].capability.effect, EffectKind::ExternalWrite);
-            assert_eq!(available[0].capability.risk, RiskLevel::High);
+            assert_eq!(available[0].capability.id.as_str(), "http-probe.purge");
             let read = invoke_as(
                 &broker,
                 "caller",
@@ -1959,7 +1899,6 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
         }
         let serialized = format!("{records:?}");
         assert!(serialized.contains(&authority));
-        assert!(serialized.contains(&format!("{:?}", EffectKind::ExternalWrite)));
         assert!(serialized.contains("DELETE"));
         assert_private_uri_absent(&serialized);
     }

@@ -19,8 +19,6 @@ fn manifest(provider: &str) -> String {
         "capabilities": CAPABILITIES.map(|name| json!({
             "id": format!("{provider}.{name}"),
             "description": name,
-            "effect": "read-only",
-            "risk": "Low",
             "inputSchema": {"type": "object"}
         }))
     })

@@ -22,7 +22,6 @@ fn only_spawn_accepts_piped_text_and_proposes_a_write_without_a_secret() {
         .into_iter()
         .find(|item| item.id.as_str() == SPAWN)
         .unwrap();
-    assert_eq!(capability.effect, EffectKind::ExternalWrite);
     for piped in [false, true] {
         assert_eq!(
             propose(
@@ -403,7 +402,6 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
         .into_iter()
         .find(|item| item.id.as_str() == "gateway-control.agent.models")
         .unwrap();
-    assert_eq!(capability.effect, EffectKind::ReadOnly);
     assert_eq!(
         propose(&["agent", "models"], false),
         CommandRunOutcome::Proposed {
@@ -612,7 +610,6 @@ fn list_and_logs_propose_one_read_and_only_accept_a_step_boundary() {
         .into_iter()
         .find(|item| item.id.as_str() == "gateway-control.agent.logs")
         .unwrap();
-    assert_eq!(capability.effect, EffectKind::ReadOnly);
     assert!(capability.description.contains("runs you started"));
     for command in ["list", "logs"] {
         let CommandRunOutcome::Rendered {

@@ -4659,6 +4659,30 @@ fn serve_notes(root: &Path, document: &mut serde_json::Value) {
     }});
 }
 
+#[tokio::test]
+async fn check_accepts_read_only_storage_for_a_writer() {
+    let fixture = WorkflowFixture::new();
+    let root = fixture._root.path();
+    let mut document = attested_document(current_uid());
+    let mut storage = serde_json::to_value(dekopon_storage_host::StorageLimits::default()).unwrap();
+    storage["rootPath"] = json!("provider-storage");
+    document["storage"] = storage;
+    serve_notes(root, &mut document);
+    for id in ["storage-probe.read-note", "storage-probe.write-note"] {
+        let grant = &mut document["capabilities"]["storage-probe"]["capabilities"][id]["constraints"]
+            ["storage"];
+        grant["scope"] = json!("shared-conversation");
+        grant["access"] = json!("read-only");
+    }
+    write_config(&fixture.config, &document);
+    write_owner_only(
+        &root.join("policies.cedar"),
+        br#"@id("notes") permit(principal, action, resource);"#,
+    );
+    let report = super::check(&fixture.config, None, None).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+}
+
 fn note_claim() -> dekopon_broker_protocol::Attestation {
     use dekopon_broker_protocol::{
         Attestation, ChatScopeClaim, ChatTransportKind, Conversation, ConversationKind, Trigger,

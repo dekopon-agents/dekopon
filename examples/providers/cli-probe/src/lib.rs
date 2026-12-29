@@ -2,7 +2,6 @@ use dekopon_provider_sdk::clap::{self, Args, Parser, Subcommand};
 use dekopon_provider_sdk::provider::{
     Bounded, Capability, Code, Failure, Proposal, Provider, Stdout, Usage, stdin,
 };
-use dekopon_provider_sdk::{EffectKind, RiskLevel};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -82,8 +81,6 @@ macro_rules! capability {
             type Provider = CliProbe;
             const NAME: &'static str = $name;
             const DESCRIPTION: &'static str = $desc;
-            const EFFECT: EffectKind = EffectKind::ReadOnly;
-            const RISK: RiskLevel = RiskLevel::Low;
             type Input = TextInput;
             type Needs = ();
             type Error = Never;
