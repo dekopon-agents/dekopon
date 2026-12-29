@@ -476,6 +476,7 @@ mod tests {
                 capability_calls: 0,
                 steps: 1,
                 whole: None,
+                failed_commands: Default::default(),
             }
         }
 
@@ -661,6 +662,7 @@ mod tests {
                 capability_calls: 0,
                 steps: 1,
                 whole: None,
+                failed_commands: Default::default(),
             }
         }
 

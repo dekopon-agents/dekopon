@@ -113,6 +113,9 @@ impl CapabilityInvoker for Provider {
 
     fn command_words(&self) -> Vec<String> {
         [
+            "gh",
+            "git",
+            "rg",
             "upper",
             "hold",
             "late",
@@ -149,6 +152,34 @@ impl CapabilityInvoker for Provider {
             assert_eq!(started.output, "[1]");
         }
         let result = match call.word.as_str() {
+            "gh" | "git" | "rg" => match call.argv.first().map(ToString::to_string).as_deref() {
+                Some("denied") => CapabilityCallResult::Denied {
+                    reason: "policy".into(),
+                },
+                Some("failed") => CapabilityCallResult::Failed {
+                    error: "trap".into(),
+                    detail: None,
+                },
+                Some("pipe") => {
+                    return dekopon_shell::render_command(
+                        streams,
+                        "first\nsecond\n",
+                        "closed".into(),
+                        141,
+                    );
+                }
+                Some("nomatch") => {
+                    return dekopon_shell::render_command(streams, "", String::new(), 1);
+                }
+                Some("ok") => CapabilityCallResult::SucceededWithStderr("warning".into()),
+                arg => CapabilityCallResult::Exited {
+                    status: match arg {
+                        Some("X") | None => 3.try_into().unwrap(),
+                        Some(code) => code.parse().unwrap(),
+                    },
+                    stderr: "error\n".into(),
+                },
+            },
             "usage" => return dekopon_shell::render_command(streams, "", "usage error".into(), 2),
             "upper" => {
                 let mut text = call
@@ -1126,5 +1157,133 @@ fn a_script_that_ends_as_it_is_killed_says_so_once() {
             "probe.upper: completed\ndekopon-shell: script exceeded its 700ms deadline"
         );
         assert_eq!(outcome.exit_code, ExitCode::TIMEOUT);
+    }
+}
+
+#[test]
+fn only_noisy_provider_failures_neither_tested_nor_returned_are_named() {
+    let gh = Some("[failed, script continued: gh exit 3]");
+    for (script, exit, output, line) in [
+        ("gh X | jq .", 0, "error", gh),
+        ("gh X; echo done", 0, "error\ndone", gh),
+        ("gh X 2>/dev/null | head", 0, "", gh),
+        ("gh X 2>err; cat err", 0, "error", gh),
+        ("gh X; s=$?; echo $s", 0, "error\n3", gh),
+        (r#"x=$(gh X); echo "$x""#, 0, "error\n", gh),
+        (r#"echo "<$(gh X 2>&1)>""#, 0, "<error>", gh),
+        ("true && gh X; echo done", 0, "error\ndone", gh),
+        ("f() { gh X; echo; }; f || true", 0, "error\n", gh),
+        ("gh X | jq . || true", 0, "error", gh),
+        ("gh X || true", 0, "error", None),
+        ("gh X && echo ok", 3, "error", None),
+        ("gh X && echo ok; true", 0, "error", None),
+        ("if gh X; then :; fi", 0, "error", None),
+        ("while ! gh X; do break; done", 0, "error", None),
+        ("while gh X; do break; done", 0, "error", None),
+        ("until gh X; do break; done", 0, "error", None),
+        ("! gh X", 0, "error", None),
+        ("x=$(gh X) || echo none", 0, "error\nnone", None),
+        ("f() { gh X; }; f || true", 0, "error", None),
+        ("gh X", 3, "error", None),
+        ("gh X; exit", 3, "error", None),
+        ("gh X; exit 3", 3, "error", gh),
+        ("f() { gh X; return; }; f || true", 0, "error", None),
+        ("gh X; true && exit", 0, "error", gh),
+        ("i=0; while ((i++ < 1)); do gh X; done", 3, "error", None),
+        (
+            "set -e; gh X; echo",
+            3,
+            "error\ndekopon-shell: command failed with status 3 and `set -e` is on",
+            None,
+        ),
+        ("set -o pipefail; gh X | jq .", 3, "error", None),
+        ("rg nomatch notes.md; echo", 0, "", None),
+        ("gh pipe | head -n 1", 0, "first\nclosed", None),
+        ("gh ok; true", 0, "warning", None),
+        ("gone 2>/dev/null; grep 2>/dev/null; true", 0, "", None),
+        (
+            "gh denied; true",
+            0,
+            "probe.upper: denied: policy",
+            Some("[failed, script continued: gh exit 126]"),
+        ),
+        (
+            "gh failed; true",
+            0,
+            "probe.upper: failed: trap",
+            Some("[failed, script continued: gh exit 1]"),
+        ),
+        ("gh X; gh X", 3, "error\nerror", gh),
+        ("gh X; false", 1, "error", gh),
+        ("gh X | git X || true", 0, "error\nerror", gh),
+        (
+            "set -o pipefail; gh X | git X | true || true",
+            0,
+            "error\nerror",
+            gh,
+        ),
+        (
+            r#"gh X | cat; echo "$? ${PIPESTATUS[*]}""#,
+            0,
+            "error\n0 3 0",
+            gh,
+        ),
+        ("echo 'gh X; true' >file; bash file || true", 0, "error", gh),
+        ("echo 'gh X' >file; source file || true", 0, "error", None),
+        ("echo X | xargs gh || true", 0, "error", None),
+        ("echo X | xargs gh; true", 0, "error", gh),
+    ] {
+        let outcome = interpreter(Limits::default()).run(script, &Provider::default());
+        assert_eq!(
+            outcome.exit_code.get(),
+            exit,
+            "{script}: {}",
+            outcome.output
+        );
+        assert_eq!(outcome.output, output, "{script}");
+        assert_eq!(outcome.failed_commands.line().as_deref(), line, "{script}");
+    }
+}
+
+#[test]
+fn a_check_reads_only_the_previous_scripts_output() {
+    let first = check("gh X 2>/dev/null; echo ready");
+    assert_eq!(first.output, "ready");
+    assert_eq!(
+        first.failed_commands.line().as_deref(),
+        Some("[failed, script continued: gh exit 3]")
+    );
+    let next = interpreter(Limits::default()).run_probe(
+        "echo \"$PREV\"",
+        ProbeRun::Tick(&first.output),
+        &Provider::default(),
+    );
+    assert_eq!(next.output, "ready");
+    assert_eq!(next.exit_code, ExitCode::SUCCESS);
+}
+
+#[test]
+fn failures_count_repeats_and_list_eight_distinct_exits_in_completion_order() {
+    for (script, expected) in [
+        (
+            "gh X; gh X; gh X; gh X; git 1; true",
+            "gh exit 3 ×4, git exit 1",
+        ),
+        (
+            "for s in 1 2 3 4 5 6 7 8 9 10 1; do gh $s; done; true",
+            "gh exit 1 ×2, gh exit 2, gh exit 3, gh exit 4, gh exit 5, gh exit 6, gh exit 7, gh exit 8, and 2 more",
+        ),
+        (
+            "{ gh X; echo go; } | { read x; git 1; }; true",
+            "gh exit 3, git exit 1",
+        ),
+    ] {
+        let outcome = interpreter(Limits::default()).run(script, &Provider::default());
+        assert_eq!(
+            outcome.failed_commands.line(),
+            Some(format!("[failed, script continued: {expected}]")),
+            "{script}: {}",
+            outcome.output
+        );
     }
 }

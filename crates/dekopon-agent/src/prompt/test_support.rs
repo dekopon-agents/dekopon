@@ -192,6 +192,7 @@ impl ScriptRuntime for RecordingRuntime {
             capability_calls,
             steps: 1,
             whole: None,
+            failed_commands: Default::default(),
         }
     }
 

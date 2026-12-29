@@ -223,6 +223,21 @@ async fn recording_broker(
                 BrokerRequest::Capabilities { attestation, .. } => {
                     workspace.capabilities(attestation.as_ref())
                 }
+                BrokerRequest::Run { word, argv, .. }
+                    if word == "fs"
+                        && argv == [dekopon_broker_protocol::Arg::Text("fail".into())] =>
+                {
+                    ResponseEnvelope {
+                        api_version: request.api_version,
+                        response: BrokerResponse::Ran {
+                            outcome: dekopon_broker_protocol::RunOutcome::Rendered {
+                                stdout: String::new(),
+                                stderr: "missing file".into(),
+                                status: 3,
+                            },
+                        },
+                    }
+                }
                 BrokerRequest::Run {
                     word,
                     argv,
@@ -1467,5 +1482,52 @@ async fn only_a_session_with_workspace_tools_sees_the_workspace_lifetime_in_syst
             .filter(|line| *line == "Your workspace can persist between turns. When space runs low, the least recently used idle workspace may be emptied, including unpushed changes.")
             .count();
         assert_eq!(count, usize::from(expected), "{prompt:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_output_keeps_the_failure_before_the_receipt_under_every_strategy() {
+    let line = "[failed, script continued: fs exit 3]";
+    for (name, strategy) in dekopon_core::tool_output::builtins() {
+        let directory = temporary();
+        let (broker, mut received) = spool_broker(directory.path(), Workspace::Writes).await;
+        let script = format!("fs fail 2>/dev/null; {BIG}");
+        let models = ModelScript::new([script_call(&script), answer("done"), answer("again")]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), directory.path());
+        let mut history = window();
+        history.limits.max_bytes = 1024;
+        let mut route = persistent_route(model_config(), history);
+        route.memory_knobs.as_mut().unwrap().capture_max_item_bytes = 1536.try_into().unwrap();
+        route.tool_output = Arc::new(strategy);
+        for text in ["first", "again"] {
+            run_settled(
+                Arc::clone(&runner),
+                route.clone(),
+                message(text),
+                Arc::new(RecordingDriver::default()),
+            )
+            .await;
+        }
+        let spool = received.try_recv().expect("saved output");
+        assert_eq!(spool.bytes, big_output().as_bytes());
+        let first = tool_message(&models, 1);
+        let replay = tool_message(&models, 2);
+        assert!(first.len() > 1536 && replay.len() <= 1024, "{name}");
+        let (_, receipt) = first.split_once("\n[incomplete: ").unwrap();
+        assert!(receipt.contains(&format!("the whole output is in spool/{}", spool.name)));
+        assert!(receipt.ends_with("]\n[exit code: 0]"));
+        for result in [first.as_str(), &replay] {
+            assert_eq!(
+                result.matches(line).count(),
+                1,
+                "{name} {} bytes, tail {:?}",
+                result.len(),
+                result.lines().rev().take(6).collect::<Vec<_>>()
+            );
+            assert!(
+                result.ends_with(&format!("{line}\n[incomplete: {receipt}")),
+                "{name}"
+            );
+        }
     }
 }

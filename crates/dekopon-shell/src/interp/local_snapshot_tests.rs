@@ -70,9 +70,10 @@ fn local_assignment_and_restore_keep_snapshot_globals_shared() {
         stderr_capture: Vec::new(),
         counters: telemetry::ScriptCounters::default(),
         last_status: dekopon_process::ExitCode::SUCCESS,
-        last_substitution_status: dekopon_process::ExitCode::SUCCESS,
+        last_substitution_status: (dekopon_process::ExitCode::SUCCESS, None),
         jobs: crate::job::ScriptJobs::default(),
         stopped_calls: Vec::new(),
+        failures: Default::default(),
     };
     let (writer, _reader) = pipe::pipe(
         None,

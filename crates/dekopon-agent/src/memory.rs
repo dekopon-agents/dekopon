@@ -388,17 +388,18 @@ impl RecordBuilder {
         outcome: Outcome,
         receipt: Option<dekopon_core::spool::Receipt>,
     ) -> ToolResult {
+        let shorten = |text: &str| {
+            dekopon_shell::FailedCommands::shorten_result(text, self.cap, |body, room| {
+                dekopon_shell::context_slice(&self.tool_output, body, room)
+            })
+        };
         let (text, receipt) = match (receipt, outcome) {
             (Some(receipt), Outcome::Exit(code)) => {
                 let suffix = format!("\n{receipt}\n[exit code: {code}]");
                 if original.len() + suffix.len() <= self.cap {
                     (Kept::new(original, self.cap), Some(receipt))
                 } else {
-                    let mut shown = dekopon_shell::context_slice(
-                        &self.tool_output,
-                        &format!("{original}{suffix}"),
-                        self.cap,
-                    );
+                    let mut shown = shorten(&format!("{original}{suffix}"));
                     let marker = if shown.ends_with(&suffix) {
                         shown.truncate(shown.len() - suffix.len());
                         Some(receipt)
@@ -416,7 +417,7 @@ impl RecordBuilder {
             }
             (receipt, _) => (
                 Kept {
-                    text: dekopon_shell::context_slice(&self.tool_output, original, self.cap),
+                    text: shorten(original),
                     original_bytes: original.len() as u64,
                 },
                 receipt,

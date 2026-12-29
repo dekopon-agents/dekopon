@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 use crate::{
-    CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed, RunCall, RunResult,
+    CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed, RunCall, RunResult, ScriptEnd,
     ScriptOutcome, SeedOutcome, Streams,
     builtins::{BuiltinContext, CommandFailure, CommandResult, FatalError},
     interp::{
@@ -164,7 +164,7 @@ enum Message {
     },
     Ended {
         closing: Vec<Printed>,
-        exit: u8,
+        end: ScriptEnd,
     },
 }
 
@@ -399,6 +399,7 @@ enum Commanded {
 
 #[derive(Default)]
 struct Returned {
+    failed_commands: crate::FailedCommands,
     assets: Vec<u64>,
     files: Option<Stored>,
 }
@@ -533,11 +534,12 @@ impl<'env> Host<'env> {
                     self.invoker.note(&text, eta);
                     continue;
                 }
-                Message::Ended { closing, exit } => {
+                Message::Ended { closing, end } => {
                     for printed in closing {
                         self.print(printed, output);
                     }
-                    return End::Finished(ExitCode::from(exit));
+                    returned.failed_commands = end.failed_commands;
+                    return End::Finished(end.exit);
                 }
                 Message::Run { span, in_job, call } => {
                     let (Some(answer), Some(stdout)) = (descriptors.next(), descriptors.next())
@@ -907,12 +909,13 @@ impl Script<'_> {
     pub(crate) fn run(self, text: &str, prev: Option<&str>) -> ScriptOutcome {
         let tree = self.budget.tree().clone();
         let calls_before = tree.calls().used();
-        let (mut output, exit_code) = self.in_a_process(text, prev, None);
+        let (mut output, end) = self.in_a_process(text, prev, None);
         ScriptOutcome {
             output: output.render(),
             truncated: output.is_truncated(),
             whole: output.take_whole(),
-            exit_code,
+            exit_code: end.exit,
+            failed_commands: end.failed_commands,
             capability_calls: tree.calls().used().saturating_sub(calls_before),
             steps: tree.steps(),
         }
@@ -923,15 +926,21 @@ impl Script<'_> {
         text: &str,
         prev: Option<&str>,
         stdin: Option<UnixStream>,
-    ) -> (OutputBuffer, ExitCode) {
+    ) -> (OutputBuffer, ScriptEnd) {
         let mut output = self.budget.output();
-        let (exit_code, _) = self.supervised(&mut output, None, |script, tree| {
+        let (exit, returned) = self.supervised(&mut output, None, |script, tree| {
             let start = script.start(text, prev, tree);
             let connection = connect(&start, stdin.map(OwnedFd::from), tree)?;
             tree.process = Some(connection.link.clone());
             Ok(connection)
         });
-        (output, exit_code)
+        (
+            output,
+            ScriptEnd {
+                exit,
+                failed_commands: returned.failed_commands,
+            },
+        )
     }
 
     pub(crate) fn joining(
@@ -939,9 +948,9 @@ impl Script<'_> {
         text: &str,
         process: &ProcessLink,
         stdin: Option<UnixStream>,
-    ) -> (OutputBuffer, ExitCode) {
+    ) -> (OutputBuffer, ScriptEnd) {
         let mut output = self.budget.output();
-        let (exit_code, _) = self.supervised(&mut output, None, |script, tree| {
+        let (exit, returned) = self.supervised(&mut output, None, |script, tree| {
             let start = script.start(text, None, tree);
             let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
             let link = linked(&ours)?;
@@ -964,7 +973,13 @@ impl Script<'_> {
                 sent,
             })
         });
-        (output, exit_code)
+        (
+            output,
+            ScriptEnd {
+                exit,
+                failed_commands: returned.failed_commands,
+            },
+        )
     }
 
     fn supervised(
@@ -1128,7 +1143,7 @@ impl StartedSeed {
             invoker,
             budget: Budget::start_tree(limits, tree.clone()),
         };
-        let (exit_code, Returned { assets, files }) =
+        let (exit_code, Returned { assets, files, .. }) =
             script.supervised(&mut output, invoker.job_control(), |script, tree| {
                 // Never its starter's process, which it outlives.
                 tree.process = Some(connection.link.clone());

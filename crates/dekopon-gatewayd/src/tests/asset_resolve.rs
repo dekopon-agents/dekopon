@@ -841,6 +841,7 @@ impl dekopon_agent::prompt::ScriptRuntime for HistoryPressure {
             capability_calls: 0,
             steps: 1,
             whole: None,
+            failed_commands: Default::default(),
         }
     }
 }
