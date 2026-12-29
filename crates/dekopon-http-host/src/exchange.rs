@@ -1,9 +1,10 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
+use aws_credential_types::Credentials;
 use dekopon_capability::SecretUseGrant;
 use dekopon_concurrency::Mutex;
 use dekopon_core::{AgentId, PrincipalId, ProviderFailureDetail, Redacted, SecretDrn};
@@ -42,7 +43,15 @@ const REJECTIONS: &[&str] = &[
     "unknown_client",
 ];
 
+const ROLE_SECONDS: u64 = 900;
+
+enum Protocol {
+    Bearer,
+    WebIdentity,
+}
+
 pub struct TokenExchange {
+    protocol: Protocol,
     endpoint: Url,
     fields: BTreeMap<String, String>,
     client: OnceLock<Result<Client, HttpError>>,
@@ -57,8 +66,14 @@ struct Identity {
     binding: String,
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) enum Login {
+    Bearer(Redacted<String>),
+    Role(Redacted<Credentials>),
+}
+
 struct Token {
-    value: Redacted<String>,
+    value: Login,
     renew: Instant,
 }
 
@@ -90,6 +105,18 @@ enum Failure {
     Oversized,
     #[error("the token endpoint returned an invalid response")]
     Malformed(#[source] serde_json::Error, StatusCode),
+    #[error("STS returned invalid UTF-8")]
+    Encoding(#[from] std::str::Utf8Error),
+    #[error("STS returned invalid XML at {0}")]
+    Xml(roxmltree::TextPos),
+    #[error("STS returned no {0}")]
+    Absent(&'static str),
+    #[error("STS returned an invalid {0}")]
+    InvalidField(&'static str),
+    #[error("STS returned an invalid Expiration")]
+    Expiration(#[from] humantime::TimestampError),
+    #[error("STS returned expired credentials")]
+    Expired(#[from] std::time::SystemTimeError),
     #[error("the token endpoint returned no access token")]
     Missing,
     #[error("the token endpoint returned an unusable access token")]
@@ -139,8 +166,27 @@ impl TokenExchange {
         );
         fields.insert(CLIENT.into(), client_id);
         fields.insert(SCOPE.into(), scope);
+        Self::configured(endpoint, Protocol::Bearer, fields)
+    }
+
+    pub fn assume_role(endpoint: Url, role_arn: String) -> Self {
+        Self::configured(
+            endpoint,
+            Protocol::WebIdentity,
+            BTreeMap::from([
+                ("Action".into(), "AssumeRoleWithWebIdentity".into()),
+                ("Version".into(), "2011-06-15".into()),
+                ("DurationSeconds".into(), ROLE_SECONDS.to_string()),
+                ("RoleSessionName".into(), "dekopon".into()),
+                ("RoleArn".into(), role_arn),
+            ]),
+        )
+    }
+
+    fn configured(endpoint: Url, protocol: Protocol, fields: BTreeMap<String, String>) -> Self {
         Self {
             endpoint,
+            protocol,
             fields,
             client: OnceLock::new(),
             cache: Mutex::new("http.exchange", BTreeMap::new()),
@@ -196,7 +242,11 @@ impl TokenExchange {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        form.push((SUBJECT, subject.expose()));
+        let parameter = match self.protocol {
+            Protocol::Bearer => SUBJECT,
+            Protocol::WebIdentity => "WebIdentityToken",
+        };
+        form.push((parameter, subject.expose()));
         let start = Instant::now();
         let mut response = client
             .post(self.endpoint.clone())
@@ -205,7 +255,11 @@ impl TokenExchange {
             .await?;
         let status = response.status();
         tracing::Span::current().record("http.response.status_code", status.as_u16());
-        if status.is_redirection() {
+        let refused = match self.protocol {
+            Protocol::Bearer => status.is_redirection(),
+            Protocol::WebIdentity => !status.is_success(),
+        };
+        if refused {
             return Err(Failure::Status(status));
         }
         let mut body = Vec::new();
@@ -215,9 +269,14 @@ impl TokenExchange {
             }
             body.extend_from_slice(&chunk);
         }
-        let answer: Answer =
-            serde_json::from_slice(&body).map_err(|error| Failure::Malformed(error, status))?;
-        answer.token(status, subject, previous, start)
+        match self.protocol {
+            Protocol::Bearer => {
+                let answer: Answer = serde_json::from_slice(&body)
+                    .map_err(|error| Failure::Malformed(error, status))?;
+                answer.token(status, subject, previous, start)
+            }
+            Protocol::WebIdentity => Token::role(&body, subject, start),
+        }
     }
 }
 
@@ -237,7 +296,10 @@ impl Answer {
                 && !self
                     .access_token
                     .iter()
-                    .chain(previous.map(|token| &token.value))
+                    .chain(previous.and_then(|token| match &token.value {
+                        Login::Bearer(value) => Some(value),
+                        Login::Role(_) => None,
+                    }))
                     .any(|token| code.contains(token.expose()))
             {
                 return Err(Failure::Refused(code, status));
@@ -253,9 +315,60 @@ impl Answer {
             return Err(Failure::Reflected);
         }
         let lifetime = Duration::from_secs(self.expires_in.unwrap_or(0));
+        Ok(Token::new(Login::Bearer(value), start, lifetime))
+    }
+}
+
+impl Token {
+    fn role(body: &[u8], subject: &Redacted<String>, start: Instant) -> Result<Self, Failure> {
+        let doc = roxmltree::Document::parse(std::str::from_utf8(body)?)
+            .map_err(|error| Failure::Xml(error.pos()))?;
+        let mut node = doc.root();
+        for name in [
+            "AssumeRoleWithWebIdentityResponse",
+            "AssumeRoleWithWebIdentityResult",
+            "Credentials",
+        ] {
+            node = node
+                .children()
+                .find(|child| child.tag_name().name() == name)
+                .ok_or(Failure::Absent(name))?;
+        }
+        let field = |name| {
+            let text = node
+                .children()
+                .find(|child| child.tag_name().name() == name)
+                .and_then(|child| child.text())
+                .filter(|value| !value.is_empty())
+                .ok_or(Failure::Absent(name))?;
+            if !text.bytes().all(|byte| byte.is_ascii_graphic()) {
+                return Err(Failure::InvalidField(name));
+            }
+            if text.contains(subject.expose()) {
+                return Err(Failure::Reflected);
+            }
+            Ok(text)
+        };
+        let access = field("AccessKeyId")?;
+        let secret = field("SecretAccessKey")?;
+        let session = field("SessionToken")?;
+        let expiry = humantime::parse_rfc3339(field("Expiration")?)?;
+        let lifetime = expiry
+            .duration_since(SystemTime::now())?
+            .min(Duration::from_secs(ROLE_SECONDS));
+        let credentials =
+            Credentials::new(access, secret, Some(session.into()), Some(expiry), "STS");
+        Ok(Self::new(
+            Login::Role(Redacted::new(credentials)),
+            start,
+            lifetime,
+        ))
+    }
+
+    fn new(value: Login, start: Instant, lifetime: Duration) -> Self {
         let margin = (lifetime / 10).min(Duration::from_secs(30));
         let renew = start.checked_add(lifetime - margin).unwrap_or(start);
-        Ok(Token { value, renew })
+        Self { value, renew }
     }
 }
 
@@ -270,7 +383,7 @@ impl ExchangeLogin {
         request: &PreparedRequest,
         ceilings: &HttpHostCeilings,
         remaining: Duration,
-    ) -> Result<Redacted<String>, HttpError> {
+    ) -> Result<Login, HttpError> {
         let cached = self.source.cache.lock().get(&self.identity).cloned();
         let token = match cached {
             Some(current) if Instant::now() < current.renew => current,
@@ -341,6 +454,12 @@ impl ExchangeLogin {
             | Failure::Refused(..)
             | Failure::Oversized
             | Failure::Malformed(..)
+            | Failure::Encoding(_)
+            | Failure::Xml(_)
+            | Failure::InvalidField(_)
+            | Failure::Absent(_)
+            | Failure::Expiration(_)
+            | Failure::Expired(_)
             | Failure::Missing
             | Failure::Invalid(_)
             | Failure::Reflected => "Ask the operator to check this login.",
@@ -393,14 +512,15 @@ mod tests {
     #[test]
     fn a_known_error_code_that_echoes_a_bearer_is_withheld() {
         let subject = Redacted::new("fixture-signed-login".to_owned());
+        let value = Redacted::new("temporarily_unavailable".to_owned());
         let previous = Token {
-            value: Redacted::new("temporarily_unavailable".to_owned()),
+            value: Login::Bearer(value.clone()),
             renew: Instant::now(),
         };
         let answer = Answer {
             access_token: None,
             expires_in: None,
-            error: Some(previous.value.clone()),
+            error: Some(value),
         };
         assert!(matches!(
             answer.token(

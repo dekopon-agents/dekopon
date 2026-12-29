@@ -298,6 +298,15 @@ fn in_chat(kind: ChatTransportKind) -> Scope {
     scope
 }
 
+fn assert_standard_footer(line: &str) {
+    let seconds = line
+        .strip_prefix("portable · ")
+        .unwrap()
+        .strip_suffix(" s")
+        .unwrap();
+    assert!(seconds.parse::<u64>().is_ok(), "{line}");
+}
+
 const BRANCHES: &str = "{% if first_token > 0.25 %}slow{% else %}fast{% endif %} · {{ steps }}";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -307,6 +316,7 @@ async fn an_agent_reads_sets_and_clears_the_line_and_the_next_answer_shows_the_b
         let scope = in_chat(chat.kind);
         let models = Paced::new([
             step(300, answer("one")),
+            step(0, script_call("printf one; printf two")),
             step(0, answer("two")),
             step(0, answer("three")),
             step(0, answer("four")),
@@ -329,13 +339,14 @@ async fn an_agent_reads_sets_and_clears_the_line_and_the_next_answer_shows_the_b
             assert!(shown["variables"][name].is_string(), "{shown}");
         }
 
+        assert_eq!(shown["variables"]["steps"], "shell tool runs, zero if none");
         fixture.set(&scope, BRANCHES).await;
         let shown = fixture.show(&scope).await;
         assert_eq!(shown["footerTemplate"]["template"], BRANCHES);
         assert_eq!(shown["footerTemplate"]["sample"], "slow · 2");
         assert_eq!(
             chat.ask(&runner, "first").await,
-            ("one".into(), "slow · 1".into())
+            ("one".into(), "slow · 0".into())
         );
         assert_eq!(
             chat.ask(&runner, "first").await,
@@ -343,7 +354,7 @@ async fn an_agent_reads_sets_and_clears_the_line_and_the_next_answer_shows_the_b
         );
         let (text, line) = chat.ask(&runner, "second").await;
         assert_eq!(text, "three");
-        assert!(line.contains(" · 1 step · "), "{line}");
+        assert_standard_footer(&line);
 
         let (status, _) = fixture
             .patch(&scope, json!({"reset":["footerTemplate"]}))
@@ -351,10 +362,10 @@ async fn an_agent_reads_sets_and_clears_the_line_and_the_next_answer_shows_the_b
         assert_eq!(status, StatusCode::OK);
         let (text, line) = chat.ask(&runner, "first").await;
         assert_eq!(text, "four");
-        assert!(line.contains(" · 1 step · "), "{line}");
+        assert_standard_footer(&line);
         for prompt in models.prompts.lock().iter() {
             assert!(
-                !prompt.contains("slow · 1") && !prompt.contains("first_token"),
+                !prompt.contains("slow · 0") && !prompt.contains("first_token"),
                 "{prompt}"
             );
         }
@@ -478,7 +489,7 @@ async fn threads_of_one_group_direct_message_keep_their_own_templates() {
     assert_eq!(ask(&first).await, ("one".into(), "first thread".into()));
     let (text, line) = ask(&second).await;
     assert_eq!(text, "two");
-    assert!(line.contains(" · 1 step · "), "{line}");
+    assert_standard_footer(&line);
 }
 
 #[test]
@@ -577,7 +588,7 @@ async fn model_time_includes_the_model_that_listens_to_audio() {
     };
     assert!(tool_time >= 1.1, "{line}");
     assert!(model_time >= tool_time.min(1.1) + 0.2 - 0.002, "{line}");
-    assert!((steps - 2.0).abs() < f64::EPSILON, "{line}");
+    assert_eq!(steps, 0.0, "{line}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -735,11 +746,11 @@ async fn a_template_that_fails_or_runs_away_on_real_values_still_delivers_the_an
     let models = Paced::new([step(0, answer("one")), step(0, answer("two"))]);
     let runner = fixture.runner(&models, 2).await;
     for (text, broken) in [("one", "{{ model + 1 }}"), ("two", "{{ 'x' * 9999999 }}")] {
-        let template = format!("{{% if steps == 1 %}}{broken}{{% endif %}}");
+        let template = format!("{{% if steps == 0 %}}{broken}{{% endif %}}");
         fixture.set(&scope, &template).await;
         let (delivered, line) = chat.ask(&runner, "first").await;
         assert_eq!(delivered, text);
-        assert!(line.contains(" · 1 step · "), "{line}");
+        assert_standard_footer(&line);
     }
 }
 

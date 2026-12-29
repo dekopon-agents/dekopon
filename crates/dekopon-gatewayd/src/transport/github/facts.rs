@@ -83,6 +83,10 @@ pub(crate) struct VerifiedComment {
 }
 
 impl VerifiedComment {
+    pub(crate) fn target(&self) -> (CommentKind, &PullRequestRef) {
+        (self.key.kind, &self.target)
+    }
+
     pub(crate) fn report(self, principal: dekopon_core::PrincipalId) -> PullRequestReport {
         use crate::pr_subscription::{Comment, Writer};
         PullRequestReport {
@@ -106,10 +110,14 @@ pub(super) fn verified_comment(
     root: &Value,
     event: &github::GithubEvent,
 ) -> Option<Box<VerifiedComment>> {
-    let (E::IssueComment, "created", Target::IssueComment { comment, .. }) =
-        (event.event, event.action.as_ref()?.as_str(), &event.target)
-    else {
-        return None;
+    let (kind, comment) = match (event.event, event.action.as_ref()?.as_str(), &event.target) {
+        (E::IssueComment, "created", Target::IssueComment { comment, .. }) => {
+            (CommentKind::Issue, comment)
+        }
+        (E::DiscussionComment, "created", Target::DiscussionComment { comment, .. }) => {
+            (CommentKind::Discussion, comment)
+        }
+        _ => return None,
     };
     let user = root.pointer("/comment/user")?;
     let login = user.get("login")?.as_str()?;
@@ -148,6 +156,7 @@ pub(super) fn verified_comment(
             number: event.number?,
         },
         key: crate::pr_subscription::CommentKey {
+            kind,
             repository_id: event.repository.id,
             comment_id: comment.id,
         },
@@ -158,6 +167,12 @@ pub(super) fn verified_comment(
 pub(super) fn report(root: &Value, event: &github::GithubEvent) -> Option<PullRequestReport> {
     let mut local = None;
     let (numbers, news) = match (event.event, event.action.as_ref()?.as_str(), &event.target) {
+        (E::Discussion, "answered", Target::Discussion { .. }) => {
+            (vec![event.number?], News::DiscussionAnswered)
+        }
+        (E::Discussion, "closed", Target::Discussion { .. }) => {
+            (vec![event.number?], News::DiscussionClosed)
+        }
         (E::Issues, "closed", Target::Issue { .. }) => (vec![event.number?], News::IssueClosed),
         (E::PullRequest, "closed", Target::PullRequest { pull_request }) => (
             vec![event.number?],

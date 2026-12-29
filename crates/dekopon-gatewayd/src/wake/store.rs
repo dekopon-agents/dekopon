@@ -12,7 +12,7 @@ use dekopon_agent::wake::{
     WatchSummary,
 };
 use dekopon_broker_protocol::ConversationKind;
-use dekopon_core::github::{GithubLink, WakeEvent};
+use dekopon_core::github::{CommentKind, GithubLink, PullRequestRef, WakeEvent};
 use dekopon_core::{AttestedSubject, PrincipalKind};
 use dekopon_process::{CancelHandle, CancelSignal, JobId};
 use dekopon_shell::{CapabilityInvoker, Interpreter};
@@ -1673,7 +1673,7 @@ impl WakeStore {
 
     pub(crate) fn watches_comments(
         &self,
-        target: &dekopon_core::github::PullRequestRef,
+        target: (CommentKind, &PullRequestRef),
         now: SystemTime,
     ) -> bool {
         self.state.lock().wakes.iter().any(|wake| {

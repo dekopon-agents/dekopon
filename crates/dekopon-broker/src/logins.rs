@@ -278,7 +278,7 @@ pub(crate) fn credential_failure(
 }
 
 impl Broker {
-    pub(crate) fn login_open(
+    fn login_open(
         &self,
         context: &AuthenticatedContext,
         capability: &CapabilityId,
@@ -310,6 +310,41 @@ impl Broker {
             })
     }
 
+    pub(crate) fn open_selection(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+        binding: &SecretUseBinding,
+    ) -> Option<SecretSelection> {
+        let selected = self.select_binding(context.actor(), capability, binding)?;
+        self.login_open(context, capability, set, binding, selected.selection)
+            .then_some(selected.selection)
+    }
+
+    fn open_logins<'a>(
+        &'a self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+        kind: CommandKind,
+    ) -> impl Iterator<Item = &'a SecretUseBinding> {
+        self.constraints
+            .listed(context.actor(), &set.provider)
+            .into_iter()
+            .flat_map(|list| {
+                list.default
+                    .iter()
+                    .chain(list.pick.difference(&list.default))
+            })
+            .filter_map(|secret| self.secrets.http_binding(capability, secret))
+            .filter(move |binding| kind.offers(binding))
+            .filter(move |binding| {
+                self.open_selection(context, capability, set, binding)
+                    .is_some()
+            })
+    }
+
     pub(crate) fn unnamed_login(
         &self,
         context: &AuthenticatedContext,
@@ -328,35 +363,37 @@ impl Broker {
         let closed = |binding: &SecretUseBinding| {
             !self.login_open(context, capability, set, binding, SecretSelection::Default)
         };
-        let picks = self.secrets.sendable_picks(list, capability, kind);
-        let no_default_open = !picks.is_empty()
-            && match &listed {
-                CommandLogin::NeedsName { .. } => true,
-                CommandLogin::One { binding, .. } => closed(binding),
-                CommandLogin::ByHost { bindings, .. } => {
-                    bindings.iter().all(|binding| closed(binding))
-                }
-                CommandLogin::Named
-                | CommandLogin::Anonymous
-                | CommandLogin::LonePick(_)
-                | CommandLogin::Unbound(_)
-                | CommandLogin::NeedsRunner { .. } => false,
-            };
-        if !no_default_open {
-            return listed;
-        }
-        let open = picks
-            .into_iter()
-            .filter(|binding| {
-                self.login_open(context, capability, set, binding, SecretSelection::Proposed)
-            })
+        let required = match &listed {
+            CommandLogin::NeedsName { listed, .. } => Some(*listed),
+            CommandLogin::One { binding, .. } if !list.pick.is_empty() && closed(binding) => None,
+            CommandLogin::ByHost { bindings, .. }
+                if !list.pick.is_empty() && bindings.iter().all(|binding| closed(binding)) =>
+            {
+                None
+            }
+            CommandLogin::Named
+            | CommandLogin::Anonymous
+            | CommandLogin::One { .. }
+            | CommandLogin::ByHost { .. }
+            | CommandLogin::LonePick(_)
+            | CommandLogin::Unbound(_)
+            | CommandLogin::NeedsRunner { .. } => return listed,
+        };
+        let open = self
+            .open_logins(context, capability, set, kind)
             .collect::<Vec<_>>();
-        match open.as_slice() {
-            [] => listed,
-            [only] if only.secret.family_prefix().is_none() => CommandLogin::LonePick(only),
-            [_, ..] => CommandLogin::NeedsName {
-                listed: &list.pick,
-                open: open.iter().map(|binding| &binding.secret).collect(),
+        let mut picks = open.iter().copied().filter(|binding| kind.sends(binding));
+        match (picks.next(), picks.next()) {
+            (None, _) if required.is_none() => listed,
+            (Some(only), None)
+                if (required.is_none() || list.default.is_empty())
+                    && only.secret.family_prefix().is_none() =>
+            {
+                CommandLogin::LonePick(only)
+            }
+            _ => CommandLogin::NeedsName {
+                listed: required.unwrap_or(&list.pick),
+                open: open.into_iter().map(|binding| &binding.secret).collect(),
             },
         }
     }
@@ -516,28 +553,9 @@ impl Broker {
         let Some(asked) = denial.asked_of_a_login() else {
             return denial.detail("");
         };
-        let open = |binding: &&SecretUseBinding, selection| {
-            asked.covered_by(&binding.grant())
-                && self.login_open(context, capability, set, binding, selection)
-        };
         let covering = self
-            .constraints
-            .listed(context.actor(), &set.provider)
-            .into_iter()
-            .flat_map(|list| {
-                let defaults = self.secrets.default_bindings(list, capability);
-                defaults
-                    .into_iter()
-                    .filter(|binding| {
-                        kind.sends(binding) && open(binding, SecretSelection::Default)
-                    })
-                    .chain(
-                        self.secrets
-                            .sendable_picks(list, capability, kind)
-                            .into_iter()
-                            .filter(|binding| open(binding, SecretSelection::Proposed)),
-                    )
-            })
+            .open_logins(context, capability, set, kind)
+            .filter(|binding| asked.covered_by(&binding.grant()))
             .map(|binding| binding.secret.as_str())
             .collect::<Vec<_>>();
         let mut way_on = match (denial.outside_login(), login) {

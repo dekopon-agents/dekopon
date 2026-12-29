@@ -136,3 +136,48 @@ async fn streams_into_response_bound_and_never_follows_redirects() {
     assert_eq!(client.into_evidence().len(), 1);
     server.join();
 }
+
+#[test]
+fn s3_checks_the_literal_key_and_charges_the_escaped_url() {
+    use crate::{AssertionScope, RequestAuthorizer, RequestRules, encoded_request_bytes};
+    use dekopon_core::SecretSinkKind;
+
+    let host = "bucket.example.com";
+    let key = "/items/date=2026-12-01/a+b~._-$";
+    let secret = super::support::secret_grant(host, SecretSinkKind::AwsSigV4, None, key);
+    let grant = grant(host.into(), "GET");
+    let mut request = Request {
+        method: "GET".into(),
+        uri: format!("https://{host}{key}"),
+        headers: vec![],
+        body: vec![],
+    };
+    let authorize: RequestAuthorizer = std::sync::Arc::new(move |facts| {
+        assert_eq!(facts.path, key);
+        Ok(())
+    });
+    let wire = "https://bucket.example.com/items/date%3D2026-12-01/a%2Bb~._-%24";
+    let size = encoded_request_bytes("GET", wire, 0, 0).unwrap();
+    let rules = RequestRules {
+        grant: &grant,
+        secret: Some(&secret),
+        logins: &[],
+        assertion: Some(&AssertionScope::aws("s3", "us-east-1").unwrap()),
+        slots: &Default::default(),
+        ceilings: &HttpHostCeilings::default(),
+        authorizer: Some(&authorize),
+    };
+    let prepared = rules.prepare(&mut request, None, &mut None).unwrap();
+    assert_eq!(prepared.url.as_str(), wire);
+    assert_eq!(prepared.request_bytes, size);
+
+    let mut limited_grant = grant.clone();
+    limited_grant.max_request_bytes = encoded_request_bytes("GET", &request.uri, 0, 0).unwrap();
+    let limited = RequestRules {
+        grant: &limited_grant,
+        ..rules
+    };
+    let error = limited.check(request).unwrap_err();
+    assert_eq!(error.code, ErrorCode::RequestTooLarge);
+    assert_eq!(error.byte_limit.unwrap().observed, size);
+}

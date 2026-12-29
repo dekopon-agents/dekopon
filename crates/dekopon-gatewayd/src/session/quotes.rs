@@ -82,9 +82,13 @@ impl Offer {
         }
         let left =
             crate::transport::MAX_INBOUND_TEXT_BYTES.saturating_sub(self.bytes + REMINDER.len());
+        let fragment = match pending.key.kind {
+            dekopon_core::github::CommentKind::Issue => "issuecomment",
+            dekopon_core::github::CommentKind::Discussion => "discussioncomment",
+        };
         let by = Unregistered {
             source: format!(
-                "GitHub comment on {}#issuecomment-{}",
+                "GitHub comment on {}#{fragment}-{}",
                 pending.link, pending.key.comment_id
             ),
             speaker: pending.speaker.clone(),

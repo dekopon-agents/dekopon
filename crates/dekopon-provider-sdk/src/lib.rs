@@ -299,6 +299,29 @@ mod tests {
     }
 
     #[test]
+    fn aws_signing_requires_a_named_login_service_and_region() {
+        let login = SecretUseProposal::AwsSigV4 {
+            secret: DRN.parse().unwrap(),
+            service: "s3".into(),
+            region: "us-east-1".into(),
+        };
+        let wire = json!({"kind":"awsSigV4","secret":DRN,"service":"s3","region":"us-east-1"});
+        assert_eq!(serde_json::to_value(&login).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<SecretUseProposal>(wire.clone()).unwrap(),
+            login
+        );
+        for field in ["secret", "service", "region"] {
+            let mut incomplete = wire.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<SecretUseProposal>(incomplete).is_err());
+        }
+        let mut extra = wire;
+        extra["roleArn"] = json!("unexpected");
+        assert!(serde_json::from_value::<SecretUseProposal>(extra).is_err());
+    }
+
+    #[test]
     fn a_proposal_carries_its_secret_use_under_secret_use_and_omits_it_when_absent() {
         let with = CommandRunOutcome::Proposed {
             capability: upper(),

@@ -372,13 +372,24 @@ async fn run_as(
     secret: Option<&str>,
     claim: Attestation,
 ) -> (AssetInvocationResult, String) {
+    let proposal = secret.map(|secret| SecretUseProposal::HttpBearer {
+        secret: secret.parse().expect("DRN"),
+    });
+    run_proposal(candidate, capability, input, proposal, claim).await
+}
+
+async fn run_proposal(
+    candidate: &Candidate,
+    capability: &str,
+    input: Value,
+    proposal: Option<SecretUseProposal>,
+    claim: Attestation,
+) -> (AssetInvocationResult, String) {
     let peer = &candidate.ready.identities[&crate::current_uid()];
     let mut request = generation_invocation("login-call", false);
     request.capability = capability.parse().expect("capability");
     request.input = input;
-    request.secret_use = secret.map(|secret| SecretUseProposal::HttpBearer {
-        secret: secret.parse().expect("DRN"),
-    });
+    request.secret_use = proposal;
     let claim = claim.bound_to(request.id.clone());
     let (stdout, mut reader) = std::os::unix::net::UnixStream::pair().expect("stdout pair");
     let assets = AssetInputs {
@@ -1234,6 +1245,7 @@ async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed()
     }
 }
 
+mod aws;
 mod exchange;
 mod sites;
 mod tool_lists;

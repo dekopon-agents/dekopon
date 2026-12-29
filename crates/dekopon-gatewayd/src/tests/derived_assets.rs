@@ -199,7 +199,7 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
                     serde_json::from_slice(&requests[edit * 2 + 3].body).expect("image send");
                 let text = sent["image"]["caption"].as_str().unwrap();
                 let seconds = text
-                    .strip_prefix("Edited image.\n\n_portable · 4 steps · ")
+                    .strip_prefix("Edited image.\n\n_portable · 2 steps · ")
                     .unwrap()
                     .strip_suffix(" s_")
                     .unwrap()
@@ -207,7 +207,7 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
                     .unwrap();
                 assert_eq!(
                     sent["image"],
-                    json!({"id":"987","caption":format!("Edited image.\n\n_portable · 4 steps · {seconds} s_")})
+                    json!({"id":"987","caption":format!("Edited image.\n\n_portable · 2 steps · {seconds} s_")})
                 );
             }
         }

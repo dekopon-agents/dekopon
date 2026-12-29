@@ -1779,7 +1779,7 @@ impl Gateway {
             self.runner
                 .wakes
                 .as_ref()
-                .is_some_and(|store| store.watches_comments(&comment.target, SystemTime::now()))
+                .is_some_and(|store| store.watches_comments(comment.target(), SystemTime::now()))
         });
         let refused = ticket.refused().or_else(|| match &message.message_id {
             MessageId::Github(batch)
@@ -1817,7 +1817,7 @@ impl Gateway {
             let span = message.receive_span.clone();
             let runner = Arc::clone(&self.runner);
             // The turn has its own task, since the serve loop looks for the saved wake when the save's task ends.
-            let turn = (comment.is_none() && refused.is_none()).then(|| {
+            let turn = refused.is_none().then(|| {
                 let (go, ready) = tokio::sync::oneshot::channel();
                 let runner = Arc::clone(&self.runner);
                 let active = Arc::clone(&self.active);
@@ -1842,9 +1842,7 @@ impl Gateway {
                         Report(Box<crate::pr_subscription::PullRequestReport>),
                         Quote(Box<transport::github::VerifiedComment>),
                     }
-                    let save = if let Some(report) = report {
-                        Delivery::Report(report)
-                    } else if let Some(comment) = comment {
+                    let delivery = if let Some(comment) = comment {
                         let resolution = async {
                             runner.broker.leg_client()?.resolve_writer(
                                 comment.subject.clone(),
@@ -1852,13 +1850,9 @@ impl Gateway {
                             ).await
                         }.await;
                         match (resolution, &comment.author) {
-                            (Ok(WriterResolution::Mapped { principal }), Author::Person) => Delivery::Report(Box::new(comment.report(principal))),
-                            (Ok(WriterResolution::Unmapped), _) => Delivery::Quote(comment),
-                            (Ok(WriterResolution::Mapped { .. }), Author::Bot) | (Ok(WriterResolution::Refused), _) => {
-                                session::record_admission(&message, "ignored", 0, Some("writer-refused"));
-                                ticket.answer(transport::github::Acked::Ignored);
-                                return;
-                            }
+                            (Ok(WriterResolution::Mapped { principal }), Author::Person) => Some(Delivery::Report(Box::new(comment.report(principal)))),
+                            (Ok(WriterResolution::Unmapped), _) => Some(Delivery::Quote(comment)),
+                            (Ok(WriterResolution::Mapped { .. }), Author::Bot) | (Ok(WriterResolution::Refused), _) => None,
                             (Err(error), _) => {
                                 dekopon_core::error_event!(event: "gateway_writer_lookup_failed", class: "broker", error: &error);
                                 ticket.answer(transport::github::Acked::Busy);
@@ -1866,34 +1860,39 @@ impl Gateway {
                             }
                         }
                     } else {
-                        ticket.answer(transport::github::Acked::Ignored);
-                        return;
+                        report.map(Delivery::Report)
                     };
-                    let store_span = tracing::Span::current();
-                    // GitHub sends an event once, so it is saved before anything that can be busy.
-                    let heard = offload(move || {
-                        store_span.in_scope(|| match save {
-                            Delivery::Report(report) => store.hear(&report, SystemTime::now()),
-                            Delivery::Quote(comment) => store.quote(&comment, SystemTime::now()),
+                    if let Some(delivery) = delivery {
+                        let store_span = tracing::Span::current();
+                        // GitHub sends an event once, so it is saved before anything that can be busy.
+                        let heard = offload(move || {
+                            store_span.in_scope(|| match delivery {
+                                Delivery::Report(report) => store.hear(&report, SystemTime::now()),
+                                Delivery::Quote(comment) => store.quote(&comment, SystemTime::now()),
+                            })
                         })
-                    })
-                    .await;
-                    let failed = match heard {
-                        Ok(Ok(())) => None,
-                        Ok(Err(crate::store::StoreFailed)) => Some("store-failed"),
-                        Err(error) => Some(dekopon_core::TaskOutcome::from(error).category()),
-                    };
-                    match (failed, turn) {
-                        (Some(class), _) => {
+                        .await;
+                        let failed = match heard {
+                            Ok(Ok(())) => None,
+                            Ok(Err(crate::store::StoreFailed)) => Some("store-failed"),
+                            Err(error) => Some(dekopon_core::TaskOutcome::from(error).category()),
+                        };
+                        if let Some(class) = failed {
                             dekopon_core::error_event!(event: "gateway_wake_store_failed", class: class);
                             ticket.answer(transport::github::Acked::Busy);
+                            return;
                         }
+                    } else if turn.is_none() {
+                        session::record_admission(&message, "ignored", 0, Some("writer-refused"));
+                        ticket.answer(transport::github::Acked::Ignored);
+                        return;
+                    }
+                    if let Some(turn) = turn {
                         // A turn dropped with its task drops the ticket, which answers GitHub.
-                        (None, Some(turn)) => drop(turn.send((message, ticket))),
-                        (None, None) => {
-                            session::record_admission(&message, "followed", 0, None);
-                            ticket.answer(transport::github::Acked::Admitted);
-                        }
+                        drop(turn.send((message, ticket)));
+                    } else {
+                        session::record_admission(&message, "followed", 0, None);
+                        ticket.answer(transport::github::Acked::Admitted);
                     }
                 }
                 .instrument(span),

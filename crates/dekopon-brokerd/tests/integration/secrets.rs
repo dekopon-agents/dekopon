@@ -655,6 +655,243 @@ async fn a_deployment_whose_secrets_are_all_good_passes_the_check_and_boots_with
 }
 
 #[test]
+fn check_reports_each_unmounted_login_without_reading_the_files() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.bind(
+        GOOD,
+        host,
+        json!({"kind":"secureFile", "path":"/run/private/key"}),
+    );
+    for drn in [REFUSED, UNANSWERED] {
+        fixture.bind(
+            drn,
+            host,
+            json!({
+                "kind": "vaultKv1", "endpoint": "https://vault.example.test",
+                "tokenFile": "/run/bootstrap", "mount": "secret", "path": "app", "key": "value",
+            }),
+        );
+    }
+    let config = fixture.finish(host);
+    let list = fixture.path("mounts");
+    let check = |paths: &[u8]| {
+        write_owner_only(&list, paths);
+        fixture
+            .check_with(&config, &["--mounted-files", list.to_str().unwrap()])
+            .0
+    };
+    let ordinary = fixture.check_with(&config, &[]).0;
+    assert_eq!(ordinary["ok"], true, "{ordinary}");
+    let listed = check(b"/run/private/key\n/run/bootstrap\n/run/spare\n");
+    for key in ["ok", "problems", "warnings"] {
+        assert_eq!(listed[key], ordinary[key], "{listed}");
+    }
+    let missing = |drn, path| format!("{drn} reads {path}, which is not mounted");
+    let key = missing(GOOD, "/run/private/key");
+    let partial = check(b"/run/bootstrap");
+    assert_eq!(partial["ok"], false);
+    assert_eq!(partial["problems"], json!([key]));
+    assert_eq!(
+        check(b"")["problems"],
+        json!([
+            key,
+            missing(REFUSED, "/run/bootstrap"),
+            missing(UNANSWERED, "/run/bootstrap"),
+        ])
+    );
+}
+
+#[test]
+fn mounted_files_reports_the_same_missing_login_in_fresh_and_reused_stores() {
+    use super::registry_ca_bundle::{responses, test_tls};
+
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.bind(GOOD, host, json!({"kind":"secureFile", "path":"/run/key"}));
+    let config = fixture.finish(host);
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings.as_object_mut().unwrap().remove("providers");
+    settings["providerSet"] = json!({"lockPath": "providers.lock.yaml", "storePath": "store"});
+    write_owner_only(&config, settings.to_string().as_bytes());
+
+    let tls = test_tls::TestTls::new();
+    let (manifest, blob) = responses("http-probe-provider.wasm");
+    let registry = test_tls::TokenApi::serving(&tls, vec![manifest.clone(), blob, manifest]);
+    let authority = registry.endpoint.trim_start_matches("https://");
+    let set = fixture.path("providers.yaml");
+    let desired = format!(
+        "apiVersion: dekopon.dev/provider-set/v1alpha1\nproviders:\n  - source: {authority}/test/provider:1.0.0\n"
+    );
+    write_owner_only(&set, desired.as_bytes());
+    let bundle = fixture.path("ca.pem");
+    write_owner_only(&bundle, tls.ca_pem.as_bytes());
+    let list = fixture.path("mounts");
+    write_owner_only(&list, b"");
+    for hits in [0, 1] {
+        let output = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+            .arg("check")
+            .arg(&config)
+            .arg("--provider-set")
+            .arg(&set)
+            .arg("--store")
+            .arg(fixture.path("kept"))
+            .arg("--mounted-files")
+            .arg(&list)
+            .arg("--output=json")
+            .env("DEKOPON_REGISTRY_CA_BUNDLE", &bundle)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            report["problems"],
+            json!([format!("{GOOD} reads /run/key, which is not mounted")]),
+            "{report}"
+        );
+        assert_eq!(
+            report["timings"]["validateLoad"]["compiledCacheHits"], hits,
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn mounted_files_never_echoes_inline_values_in_table_or_json() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.bind(
+        GOOD,
+        host,
+        json!({"kind":"secureFile", "path": format!("/run/key\n{FIXTURE}")}),
+    );
+    fixture.bind(
+        REFUSED,
+        host,
+        json!({
+            "kind": "vaultKv1", "endpoint": "https://vault.example.test",
+            "tokenFile": FIXTURE, "mount": "secret", "path": "app", "key": "value",
+        }),
+    );
+    fixture.bind(
+        UNANSWERED,
+        host,
+        json!({
+            "kind": "githubApp", "appId": "{{ .app }}", "installationId": 2,
+            "privateKey": format!("/run/key\n{FIXTURE}"),
+        }),
+    );
+    let config = fixture.finish(host);
+    let list = fixture.path("mounts");
+    write_owner_only(&list, b"");
+    for app_id in [json!(2), json!("{{ .app }}")] {
+        fixture.entries[2]["source"]["appId"] = app_id;
+        fixture.write_map("test");
+        for format in ["table", "json"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+                .arg("check")
+                .arg(&config)
+                .arg("--mounted-files")
+                .arg(&list)
+                .arg("--output")
+                .arg(format)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                !text.contains(FIXTURE)
+                    && !String::from_utf8_lossy(&output.stderr).contains(FIXTURE),
+                "{format}"
+            );
+            for (drn, field) in [
+                (GOOD, "path"),
+                (REFUSED, "tokenFile"),
+                (UNANSWERED, "privateKey"),
+            ] {
+                assert!(
+                    text.contains(&format!(
+                        "{drn} {field} must be a single-line absolute path"
+                    )),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mounted_files_checks_both_local_control_files_once_per_login() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.bind(
+        GOOD,
+        host,
+        json!({
+            "kind": "signedJwt", "privateKey": "/run/key", "iss": "https://broker.example",
+            "jwksUri": "/run/keys.json",
+        }),
+    );
+    fixture.entries[0]["bindings"][0]["operation"] = json!("agent.read");
+    let config = fixture.finish(host);
+    let list = fixture.path("mounts");
+    let missing = format!("{GOOD} reads /run/keys.json, which is not mounted");
+    for (uri, paths, problems) in [
+        ("/run/keys.json", "/run/key", json!([missing])),
+        ("file:///run/keys%2Ejson", "/run/key", json!([missing])),
+        (
+            "/run/keys.json",
+            "",
+            json!([format!(
+                "{GOOD} reads /run/key and /run/keys.json, which are not mounted"
+            )]),
+        ),
+        (
+            "file:///run/keys.json",
+            "/run/key\n/run/keys.json",
+            json!([]),
+        ),
+        ("https://broker.example/keys", "/run/key", json!([])),
+        ("http://127.0.0.1/keys", "/run/key", json!([])),
+        ("{{ .keys }}", "/run/key", json!([])),
+        (
+            "/run/key",
+            "",
+            json!([format!("{GOOD} reads /run/key, which is not mounted")]),
+        ),
+        (
+            "file:///run/key%0Amarker",
+            "/run/key",
+            json!([format!(
+                "{GOOD} jwksUri must name a local file, HTTPS URL or loopback HTTP URL on one line"
+            )]),
+        ),
+    ] {
+        fixture.entries[0]["source"]["jwksUri"] = json!(uri);
+        fixture.write_map("test");
+        write_owner_only(&list, paths.as_bytes());
+        let (report, _) = fixture.check_with(&config, &["--mounted-files", list.to_str().unwrap()]);
+        assert_eq!(report["problems"], problems, "{uri}");
+    }
+}
+
+#[test]
+fn mounted_files_reports_an_unreadable_list_and_map_together() {
+    let fixture = Fixture::new();
+    let config = fixture.finish("api.example.test");
+    fs::remove_file(fixture.path("secret-map.yaml")).unwrap();
+    let absent = fixture.path("missing-list");
+    let (report, text) =
+        fixture.check_with(&config, &["--mounted-files", absent.to_str().unwrap()]);
+    assert_eq!(report["ok"], false);
+    assert!(
+        text.contains("invalid --mounted-files list")
+            && text.contains("could not read private secret map"),
+        "{text}"
+    );
+}
+
+#[test]
 fn both_checks_refuse_the_same_map_revisions_as_boot() {
     let mut fixture = Fixture::new();
     let host = "api.example.test";

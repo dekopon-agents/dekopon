@@ -464,6 +464,7 @@ pub enum SecretSinkKind {
     HttpBasic,
     HttpBot,
     HttpHeader,
+    AwsSigV4,
     VmPrecondition,
     VmEgressProfile,
     #[serde(rename = "none")]
@@ -477,6 +478,7 @@ impl fmt::Display for SecretSinkKind {
             Self::HttpBasic => "httpBasic",
             Self::HttpBot => "httpBot",
             Self::HttpHeader => "httpHeader",
+            Self::AwsSigV4 => "awsSigV4",
             Self::VmPrecondition => "vmPrecondition",
             Self::VmEgressProfile => "vmEgressProfile",
             Self::Nothing => "none",
@@ -499,6 +501,11 @@ pub enum SecretUseProposal {
     },
     HttpHeader {
         secret: SecretDrn,
+    },
+    AwsSigV4 {
+        secret: SecretDrn,
+        service: String,
+        region: String,
     },
     VmPreconditions {
         secret: SecretDrn,
@@ -528,6 +535,11 @@ enum SentSecretUse {
     HttpHeader {
         secret: SecretDrn,
     },
+    AwsSigV4 {
+        secret: SecretDrn,
+        service: String,
+        region: String,
+    },
     VmPreconditions {
         secret: Option<SecretDrn>,
         preconditions: Vec<VmPrecondition>,
@@ -541,6 +553,15 @@ impl From<SentSecretUse> for SecretUseProposal {
             SentSecretUse::HttpBasic { secret, username } => Self::HttpBasic { secret, username },
             SentSecretUse::HttpBot { secret } => Self::HttpBot { secret },
             SentSecretUse::HttpHeader { secret } => Self::HttpHeader { secret },
+            SentSecretUse::AwsSigV4 {
+                secret,
+                service,
+                region,
+            } => Self::AwsSigV4 {
+                secret,
+                service,
+                region,
+            },
             SentSecretUse::VmPreconditions {
                 secret: Some(secret),
                 preconditions,
@@ -573,6 +594,7 @@ impl SecretUseProposal {
             | Self::HttpBasic { secret, .. }
             | Self::HttpBot { secret }
             | Self::HttpHeader { secret }
+            | Self::AwsSigV4 { secret, .. }
             | Self::VmPreconditions { secret, .. } => Some(secret),
             Self::VmPreconditionsWithDefault { .. } => None,
         }
@@ -584,6 +606,11 @@ impl SecretUseProposal {
             Self::HttpBasic { secret, username } => (secret, SecretUseForm::HttpBasic { username }),
             Self::HttpBot { secret } => (secret, SecretUseForm::HttpBot),
             Self::HttpHeader { secret } => (secret, SecretUseForm::HttpHeader),
+            Self::AwsSigV4 {
+                secret,
+                service,
+                region,
+            } => (secret, SecretUseForm::AwsSigV4 { service, region }),
             Self::VmPreconditions {
                 secret,
                 preconditions,
@@ -608,6 +635,7 @@ pub enum SecretUseForm {
     HttpBasic { username: String },
     HttpBot,
     HttpHeader,
+    AwsSigV4 { service: String, region: String },
     VmPreconditions { preconditions: Vec<VmPrecondition> },
 }
 
@@ -621,6 +649,7 @@ impl SecretUse {
             SecretUseForm::HttpBasic { .. } => SecretSinkKind::HttpBasic,
             SecretUseForm::HttpBot => SecretSinkKind::HttpBot,
             SecretUseForm::HttpHeader => SecretSinkKind::HttpHeader,
+            SecretUseForm::AwsSigV4 { .. } => SecretSinkKind::AwsSigV4,
         }
     }
 
@@ -631,6 +660,7 @@ impl SecretUse {
             SecretUseForm::HttpBearer
             | SecretUseForm::HttpBot
             | SecretUseForm::HttpHeader
+            | SecretUseForm::AwsSigV4 { .. }
             | SecretUseForm::VmPreconditions { .. } => None,
         }
     }
@@ -836,6 +866,7 @@ mod tests {
             serde_json::json!({ "kind": "httpBasic", "username": "user-a" }),
             serde_json::json!({ "kind": "httpBot" }),
             serde_json::json!({ "kind": "httpHeader" }),
+            serde_json::json!({ "kind": "awsSigV4", "service":"s3", "region":"us-east-1" }),
             serde_json::json!({ "kind": "vmPreconditions" }),
         ] {
             assert!(

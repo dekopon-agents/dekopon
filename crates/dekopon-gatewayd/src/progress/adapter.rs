@@ -51,6 +51,7 @@ pub(crate) struct QueuedEvent {
 
 #[derive(Default)]
 struct Models {
+    steps: usize,
     meter: Option<Meter>,
     switched: Option<Switch>,
     children: Vec<String>,
@@ -109,10 +110,10 @@ impl ProgressAdapter {
         }
     }
 
-    fn update_card(&self, event: &ProgressEvent) {
+    fn update_card(&self, event: &ProgressEvent, count: usize) {
         match &self.counters.notes {
             Notes::Card(steps) => {
-                steps.send_if_modified(|steps| steps.observe(event));
+                steps.send_if_modified(|steps| steps.observe(event, count));
             }
             Notes::Plan(plan) => {
                 plan.send_if_modified(|plan| Plan::observe(plan, event));
@@ -244,9 +245,16 @@ impl ProgressSink for ProgressAdapter {
             } = &self.calls;
             driver.call_line(reply, &call, *trace);
         }
-        if let Some(meter) = &mut self.models.lock().meter {
-            meter.observe(&event);
-        }
+        let count = {
+            let mut models = self.models.lock();
+            if let ProgressEvent::StepStarted { .. } = event {
+                models.steps = models.steps.saturating_add(1);
+            }
+            if let Some(meter) = &mut models.meter {
+                meter.observe(&event);
+            }
+            models.steps
+        };
         if matches!(
             event,
             ProgressEvent::Answered { .. } | ProgressEvent::TextDelta { .. }
@@ -266,12 +274,12 @@ impl ProgressSink for ProgressAdapter {
         if let ProgressEvent::Finished {
             models,
             outcome,
-            turns,
             elapsed,
             ..
         } = &mut event
         {
             let Models {
+                steps,
                 switched,
                 children,
                 meter,
@@ -297,8 +305,8 @@ impl ProgressSink for ProgressAdapter {
                 SessionOutcome::Answered => {
                     let names = labels.as_deref().unwrap_or(models);
                     match meter {
-                        Some(meter) => meter.finish(names, *turns, *elapsed),
-                        None => Some(Footer::new(names, *turns, *elapsed)),
+                        Some(meter) => meter.finish(names, steps, *elapsed),
+                        None => Some(Footer::new(names, steps, *elapsed)),
                     }
                 }
                 SessionOutcome::Declined => None,
@@ -316,7 +324,7 @@ impl ProgressSink for ProgressAdapter {
             self.counters.notes_dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.update_card(&event);
+        self.update_card(&event, count);
         if let ProgressEvent::TextDelta { turn, text, .. } = &event {
             self.counters.deltas.fetch_add(1, Ordering::Relaxed);
             let restart = self.turn.swap(*turn, Ordering::Relaxed) != *turn;

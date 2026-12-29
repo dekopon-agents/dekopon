@@ -98,9 +98,9 @@ when { context has event
       && ["widget", "tools"].contains(context.event.repo)) };
 ```
 
-The watch owner's grants control delivery. Everyone there sees replies.
-Silent quotes from unregistered writers can steer the next speaker's grants and credentials.
-GitHub posting needs separate permission.
+The watch owner's grants control delivery. Everyone there sees replies, including DM subscribers.
+Unregistered comments wait silently as quotes. They can steer the next speaker's grants and credentials.
+Separate repository routes still run. GitHub posting needs separate permission.
 
 Upgrade broker, [gateway actions](../examples/providers/gateway-actions/broker.yaml) and gateway together.
 Enable issue comments in the webhook and `receives`. Attest `drn:github:user::*`
@@ -133,8 +133,8 @@ when { context.via == "gateway" && context.agent == "reviewer"
     && context.comment.repo == "widget" && context.comment.number == 17 };
 ```
 
-Renew with `--comments`. Before rollback, drain jobs and replies, cancel current and former comment watches,
-remove comment grants and declarations and back up histories. Downgrade together.
+Renew with `--comments`. Before rollback, drain jobs and replies, cancel watches that ever enabled comments,
+remove comment grants and declarations and back up histories. Downgrade all three together.
 Older gateways delete histories containing attributed quotes even after cancellation.
 
 ## Limit reads to the current thread
@@ -157,13 +157,12 @@ bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
 
 ## Give one agent a login
 
-The broker adds a key to [starter](../README.md#try-it)'s requests to `api.example.com`.
-Neither the agent nor other subdomains get the key. The exact login takes precedence over
-`*.example.com`, which covers HTTPS on port 443 at any depth below `example.com`, excluding
-the domain itself. Only grant it if every subdomain may receive requests.
+For [starter](../README.md#try-it), only `api.example.com` receives the key. Its exact login
+overrides `*.example.com`. Grant that wildcard only if every subdomain at every depth
+may receive HTTPS requests on port 443. It excludes `example.com`.
 
-1. Add both entries to `secret-map.yaml` beside `broker.yaml` (mode `0600`). Choose an absolute
-   key path in a directory writable by the broker.
+1. Add both entries to `secret-map.yaml` (mode `0600`) beside `broker.yaml`. Use an absolute
+   key path in a directory the broker can write to.
 
    ```yaml
    apiVersion: dekopon.dev/secret-map/v1alpha1
@@ -192,8 +191,8 @@ the domain itself. Only grant it if every subdomain may receive requests.
            allowQuery: true
    ```
 
-2. Copy `http-probe-provider.wasm` from `examples/providers` into `providers`, and merge this into
-   `broker.yaml`. List both DRNs (Dekopon resource names) under `default`.
+2. Copy `examples/providers/http-probe-provider.wasm` into `providers`. Merge the following
+   into `broker.yaml`.
 
    ```yaml
    secretMapPath: secret-map.yaml
@@ -218,13 +217,13 @@ the domain itself. Only grant it if every subdomain may receive requests.
            default: ["drn:secret:example/api-key", "drn:secret:example/download"]
    ```
 
-3. As the broker's account, in `broker.yaml`'s folder, run this and paste the key:
+3. As the broker user, run this command from `broker.yaml`'s directory and paste the key.
 
    ```sh
    dekopon-brokerd --config broker.yaml secret set drn:secret:example/api-key
    ```
 
-4. Add this to `policies.cedar`:
+4. Add the permit to `policies.cedar`.
 
    ```cedar
    @id("starter-fetches")
@@ -234,24 +233,23 @@ the domain itself. Only grant it if every subdomain may receive requests.
    when { context.via == "dekopon-gatewayd" && context.agent == "starter" };
    ```
 
-5. In `catalog.yaml`, let the agent's `instructions` use `httpprobe fetch --uri <url>`. The
-   starter's allow only `probe upper`.
+5. Allow `httpprobe fetch --uri <url>` in the starter's `catalog.yaml` instructions.
 
-6. Run `dekopon-brokerd check --materialized broker.yaml`. Restart the broker for the new provider,
-   then ask:
+6. Run `dekopon-brokerd check --materialized broker.yaml`, restart the broker and test.
 
    ```sh
    dekopon-gatewayd fauxlack post --from alice --in dalice 'run `httpprobe fetch --uri https://api.example.com/v1/me` and quote it'
    ```
 
-Rotate the key with step 3. To revoke access, remove the permit first so requests cannot go
-out unauthenticated. Remove both DRNs from the agent and map. If that empties the map,
-delete it and the `secretMapPath` line. Delete `api-key` and revoke the key.
+Repeat step 3 to rotate the key.
 
-For a private API, publish the broker's public key and configure the API to trust the issuer
-for audience `https://api.example.com`. Skip step 3. Keep the `/v1` binding for queries like
-`GET /v1/items?label=web`, add `operation: api.read` beside `sink: httpBearer` and replace its
-`source` as shown.
+To revoke access, remove the permit first to prevent unauthenticated requests.
+Remove both DRNs from the agent and map. Delete an empty map and its `secretMapPath`.
+Delete `api-key` and revoke the key.
+
+For a private API, skip step 3. Publish the broker's public key. Configure the API to trust
+the issuer for audience `https://api.example.com`. Add `operation: api.read` to the `/v1` binding
+and replace its source.
 
 ```yaml
 source:
@@ -261,8 +259,7 @@ source:
   jwksUri: https://issuer.example.com/jwks.json
 ```
 
-In `broker.yaml`, admit private addresses and trust the CA only for this HTTPS origin.
-Restart the broker after replacing the CA file.
+In `broker.yaml`, limit private access and CA trust to this origin. Restart after CA changes.
 
 ```yaml
 http:
@@ -270,10 +267,9 @@ http:
   hostCABundles: {api.example.com: /run/keys/api-ca.pem}
 ```
 
-If the API accepts only its own service's tokens, register a public client for RFC 8693
-exchange. Configure the token service to trust the broker's issuer for audience
-`https://sso.example.com` and map the principal (`sub`), agent (`act.sub`) and `operation`
-to service roles. Add this under `source`. Leave the token endpoint out of the agent's grants.
+For RFC 8693 exchange, register a public client. Have the service trust the issuer for
+audience `https://sso.example.com` and map `sub`, `act.sub` and `operation` to roles.
+Configure the exchange under `source`. Exclude the endpoint from agent grants.
 
 ```yaml
 exchange:
@@ -283,22 +279,50 @@ exchange:
   parameters: {connector_id: dekopon}
 ```
 
+For S3, publish OIDC discovery and JWKS. Register the issuer in IAM with the STS origin
+as audience (`https://sts.us-east-1.amazonaws.com`). Limit `ReadReports` trust for
+`sts:AssumeRoleWithWebIdentity` to that issuer, audience and subject `drn:principal:alice`.
+Grant only `s3:GetObject` on `arn:aws:s3:::example-bucket/reports/*`. Injected text can
+exercise the role's permissions.
+
+Add this entry under `secrets`. List its DRN for the agent's provider and match the
+capability and HTTPS host in broker grants. The provider must name the login, service
+(`s3`) and region (`us-east-1`), even for a default.
+
+```yaml
+- drn: drn:secret:example/reports
+  source:
+    kind: signedJwt
+    privateKey: /run/keys/api.pem
+    iss: https://issuer.example.com
+    jwksUri: https://issuer.example.com/jwks.json
+    exchange:
+      tokenEndpoint: https://sts.us-east-1.amazonaws.com
+      roleArn: arn:aws:iam::123456789012:role/ReadReports
+  destinations: [example-bucket.s3.us-east-1.amazonaws.com]
+  bindings:
+    - id: reports
+      capabilities: [aws.get]
+      sink: awsSigV4
+      operation: reports.read
+      allowedHosts: [example-bucket.s3.us-east-1.amazonaws.com]
+      allowedMethods: [GET]
+      allowedPaths: [{match: segmentPrefix, path: /reports}]
+```
+
 ## `secret.use` and public DRNs
 
-Defaults have a built-in permit. Once an agent lists a login, unbound hosts are refused.
-For a host that needs no login, use `sink: none` without a `source`.
-A plain list makes the first login the default and the rest picks. Write `{pick: [...]}` to
-remove the default without promoting a pick.
+Listing logins blocks unbound hosts. For anonymous access, use `sink: none` without `source`.
+Defaults have a built-in permit. A plain list makes the first login the default and the
+rest picks. Use `{pick: [...]}` for no default.
 
-As `reader`, append `--bearer drn:secret:slack/archive`. A pick requires an owner grant
-(`reader-may-select-archive`) and a binding. An open default always goes first. With none open,
-the only open pick goes unnamed unless it needs a [role](security-model.md#test-logins).
-Refusals conceal which unlisted names exist, but a public DRN can reveal its purpose. `--help` lists
-the speaker's own logins, and a shared chat keeps that list for everyone in it.
+Picks need a binding and explicit permit. As `reader`, append `--bearer drn:secret:slack/archive`.
+Check `--help` for logins requiring a name or [role](security-model.md#test-logins).
+Shared history exposes the speaker's list. Even a DRN can reveal its purpose.
 
-For two GitHub organizations, install the app in each and create one `githubApp` entry per
-installation. Both reach one host, so list one as the default and the other under `pick`, chosen with
-`--secret` ([GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)).
+Install the GitHub app per organization. Give each installation a `githubApp` entry.
+They share a host, so make one the default and [select](https://github.com/dekopon-agents/dekopon-provider-gh#readme)
+others with `--secret`.
 
 ## Message and mail agents
 
