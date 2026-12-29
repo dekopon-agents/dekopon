@@ -651,6 +651,7 @@ struct Fixture {
     model_requests: Arc<AtomicUsize>,
     model_prompts: Arc<Mutex<Vec<Value>>>,
     model_authorizations: Arc<Mutex<Vec<Option<String>>>>,
+    _webhook_port: Option<tokio::net::TcpSocket>,
 }
 
 impl Fixture {
@@ -1183,6 +1184,7 @@ async fn boot_with(
         model_requests,
         model_prompts,
         model_authorizations,
+        _webhook_port: None,
     }
 }
 
@@ -1317,6 +1319,7 @@ async fn an_unsent_gateway_job_leg_survives_a_broker_restart_and_a_fresh_connect
         model_requests,
         model_prompts,
         model_authorizations: _,
+        _webhook_port: _,
     } = fixture;
     let socket = directory.path().join(SOCKET);
     let asking = tokio::task::spawn_blocking({
