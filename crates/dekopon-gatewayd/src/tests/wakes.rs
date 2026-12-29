@@ -381,6 +381,29 @@ fn only_exit_zero_fires_only_exit_one_waits_and_oversized_output_is_a_failure() 
 }
 
 #[test]
+fn a_probe_reports_an_xargs_stop_as_a_failed_check() {
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    let probe = Probe::baseline(
+        Baseline::Watch,
+        &probe_tree(),
+        r#"f() { return 255; }; echo first; test -n "$PREV" && echo a | xargs f"#.into(),
+        &NoProviders,
+        &shell,
+    )
+    .unwrap();
+    assert_eq!(
+        probe.tick(&NoProviders, &shell),
+        Verdict::Failed {
+            exit: ExitCode::XargsStopped,
+            output: "first".into(),
+        }
+    );
+}
+
+#[test]
 fn watch_baselines_and_ticks_use_the_probe_limit_instead_of_the_route_window() {
     use dekopon_core::tool_output::{Keep, Strategy, Unit};
     let shell = dekopon_shell::Interpreter::new(

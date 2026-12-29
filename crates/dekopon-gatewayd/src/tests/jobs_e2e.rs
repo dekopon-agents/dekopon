@@ -1301,7 +1301,7 @@ async fn wait_releases_an_evicted_job_after_publishing_its_files() {
     let (broker, _) = host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([
         script_call(&format!(
-            "{{ echo first > x & for i in {}; do true & done; }} 2>/dev/null; wait; cat x; wait; echo status=$?",
+            "{{ echo first > x & for i in {}; do true & done; }} 2>/dev/null; wait; echo refused=$?; cat x; wait; echo status=$?",
             "a ".repeat(256)
         )),
         answer("done"),
@@ -1313,7 +1313,7 @@ async fn wait_releases_an_evicted_job_after_publishing_its_files() {
     let output = tool_output_of(&runner, &models, route, message("eviction")).await;
     assert_eq!(
         output,
-        "no job 1 of yours in this chat. `jobs` lists them.\nfirst\nstatus=0\n[exit code: 0]"
+        "no job 1 of yours in this chat. `jobs` lists them.\nrefused=1\nfirst\nstatus=0\n[exit code: 0]"
     );
     assert_eq!(
         runner.jobs.list(&JobOwner::of(&message("eviction"))).len(),
@@ -3720,7 +3720,7 @@ async fn three_jobs_print_the_same_output_with_one_slot_as_with_six() {
         );
         assert_eq!(
             output.replace(fallback, ""),
-            "[1]\n[2]\n[3]\na\nb\nc\nstatus=1\n1\n2\n3\n[failed, script continued: job 3 exit 1]\n[exit code: 0]"
+            "[1]\n[2]\n[3]\na\nb\nc\nstatus=0\n1\n2\n3\n[failed, script continued: job 3 exit 1]\n[exit code: 0]"
         );
         assert_eq!(
             job_triggers(&mut observed).len(),
@@ -3958,7 +3958,7 @@ async fn first_probe_jobs_share_the_turn_budget_but_ticks_start_fresh() {
     )
     .await;
     let models = ModelScript::new([
-        watch("probe upper --text first & wait; echo job=$?; exit 1"),
+        watch("probe upper --text first & wait $!; echo job=$?; exit 1"),
         answer("watching"),
     ]);
     let store = super::wakes::wake_store(directory.path());

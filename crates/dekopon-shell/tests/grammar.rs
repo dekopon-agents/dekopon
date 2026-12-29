@@ -1757,6 +1757,44 @@ fn a_binary_named_buffer_refuses_text_capture_and_provider_stdin() {
 }
 
 #[test]
+fn xargs_uses_gnu_exit_codes_and_stops_only_on_255_or_a_missing_command() {
+    for (script, exit, output) in [
+        ("echo 0 0 | xargs f", 0, "0\n0"),
+        ("echo 3 0 | xargs f", 123, "3\n0"),
+        ("echo 126 0 | xargs f", 123, "126\n0"),
+        ("echo 127 0 | xargs f", 123, "127\n0"),
+        ("echo 3 255 0 | xargs f", 124, "3\n255"),
+        (
+            "echo a b | xargs missing",
+            127,
+            "dekopon-shell: missing: command not found",
+        ),
+        ("printf '' | xargs f", 0, ""),
+        (
+            "printf '/w==' | base64 -d | xargs f",
+            1,
+            "xargs: standard input is not valid UTF-8 text",
+        ),
+        ("echo 7 0 | xargs quit; echo no", 7, "7"),
+    ] {
+        let outcome = run(&format!(
+            r#"f() {{ echo "$1"; return "$1"; }}; quit() {{ echo "$1"; exit "$1"; }}; {script}"#
+        ));
+        assert_eq!(outcome.exit_code.get(), exit, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, output, "{script}");
+    }
+}
+
+#[test]
+fn xargs_refuses_unsupported_flags_before_the_first_call() {
+    for flags in ["-n 2", "-P 2", "-r", "-0"] {
+        let outcome = run(&format!("echo a b | xargs {flags} probe upper --text"));
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{flags}: {outcome:?}");
+        assert_eq!(outcome.capability_calls, 0, "{flags}");
+    }
+}
+
+#[test]
 fn xargs_never_invokes_its_command_for_empty_input() {
     for script in [
         "printf '' | xargs probe upper --text",
@@ -2548,6 +2586,34 @@ fn errexit_ends_a_compound_or_function_pipeline_stage() {
     assert_eq!(
         output("set -e\n! { false; echo hi; } | cat\necho after"),
         "hi\nafter"
+    );
+}
+
+#[test]
+fn a_substitution_assertion_keeps_prior_output_and_uses_the_enclosing_stderr() {
+    let outcome =
+        run(r#"{ x=$(echo before; a=(x); a[-3]=y; echo no); } 2>err; echo "$? $x"; cat err"#);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(
+        outcome.output,
+        "1 before\ndekopon-shell: a[-3]: bad array subscript"
+    );
+}
+
+#[test]
+fn a_spent_call_budget_in_a_substitution_ends_the_script() {
+    let outcome = run_with(
+        "x=$(probe upper --text one; probe upper --text two); echo no",
+        Limits {
+            max_capability_calls: 1,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+    assert_eq!(outcome.capability_calls, 1);
+    assert_eq!(
+        outcome.output,
+        "dekopon-shell: the turn's capability-call budget of 1 is spent"
     );
 }
 
@@ -5042,6 +5108,7 @@ fn job_help_explains_collection_and_cost() {
     assert!(kill.contains("`kill 4` stops the whole job"));
     let wait = run("wait --help").output;
     assert!(wait.contains("print what each wrote"));
+    assert!(wait.contains("With numbers, the exit status is the last one's. With none it is 0, as in bash: `wait $!` gives one job's."));
     assert!(wait.contains("Files a job wrote with `> NAME` can be read after its wait."));
     let jobs = run("jobs --help").output;
     assert!(jobs.contains("`wait` prints what it wrote"));

@@ -185,7 +185,9 @@ pub(crate) fn wait(
                     job.collect_subagents(&result.subagents);
                 }
                 context.failures.waited(id, &result);
-                status = result.exit;
+                if !arguments.is_empty() {
+                    status = result.exit;
+                }
                 context.jobs.ready.push((id, Collection::Exited(result)));
             }
             Ok(JobWait::Interrupted) => context.jobs.cut_off.push(id),
@@ -199,7 +201,7 @@ pub(crate) fn wait(
             }
         }
     }
-    if refusal.is_some() || !context.jobs.cut_off.is_empty() {
+    if arguments.is_empty() || refusal.is_some() || !context.jobs.cut_off.is_empty() {
         context.failures.discard_status();
     }
     if !context.jobs.cut_off.is_empty() {
