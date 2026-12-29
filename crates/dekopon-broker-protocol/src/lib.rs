@@ -62,6 +62,8 @@ use tokio::net::UnixStream;
 pub const PROTOCOL_VERSION: &str = "dekopon.dev/broker/v1alpha2";
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 pub const HARD_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_STDERR_BYTES: usize = 64 * 1024;
+pub const STDERR_TRUNCATION_MARKER: &str = "\u{2026}[truncated]";
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ERROR_UNAUTHENTICATED: &str = "unauthenticated";
 const ERROR_UNMAPPED_SUBJECT: &str = "unmapped-subject";

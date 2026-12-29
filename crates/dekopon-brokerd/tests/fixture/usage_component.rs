@@ -127,7 +127,7 @@ pub fn component(provider: &str) -> tempfile::NamedTempFile {
             local.get 0 i32.load i32.load8_u local.set $first
             {choose}
             i32.const 64)
-        (func (export "invoke") (param i32 i32 i32 i32) (result i32) (local $first i32)
+        (func (export "invoke") (param i32 i32 i32 i32) (result i32) (local $first i32) (local $out i32)
             local.get 0 i32.load8_u offset={name_at} local.set $first
             {small} if i32.const 100 call $burn i32.const 16 return end
             {large} if
@@ -153,7 +153,8 @@ pub fn component(provider: &str) -> tempfile::NamedTempFile {
             i32.const 0 i32.const 0 i32.const 2560 call $run
             i32.const 2560 i32.load8_u if unreachable end
             i32.const 2568 i32.load i32.const 2576 call $wait
-            call $stdout i32.const 2576 i32.const {EXIT_BYTES} i32.const 2640 call $write
+            call $stdout local.tee $out i32.const 2576 i32.const {EXIT_BYTES} i32.const 2640 call $write
+            local.get $out i32.const 2580 i32.load i32.const 2584 i32.load i32.const 2640 call $write
             i32.const 16))
     (core instance $guest (instantiate $guest
         (with "memory" (instance $mem))
