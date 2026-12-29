@@ -137,7 +137,7 @@ fn the_turn_notice_precedes_the_optional_reply_instruction_on_wire_and_in_memory
         &RecordingRuntime::new(0),
         SessionInputs::new("msg", limits(1, 1))
             .with_system(Some("rules"))
-            .with_live_instruction(Some("this turn only".into()))
+            .with_stable_instruction_prefix(Some("this turn only".into()))
             .with_turn_notice(Some(notice))
             .with_optional_reply(),
         &[ModelMessage::user("earlier")],

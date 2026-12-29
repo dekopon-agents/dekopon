@@ -2190,6 +2190,76 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
     assert!(bash.description.contains("`wake`, `ask`"));
 }
 
+pub(super) async fn assert_room_card_instructions(
+    server: LoopbackServer,
+    models: Arc<dyn ModelFactory>,
+) {
+    use crate::transport::slack::SlackTrigger;
+    use serde_json::value::RawValue;
+
+    #[derive(serde::Deserialize)]
+    struct Request {
+        #[serde(alias = "system")]
+        instructions: Box<RawValue>,
+        #[serde(alias = "toolConfig")]
+        tools: Box<RawValue>,
+        #[serde(alias = "messages")]
+        input: Box<RawValue>,
+    }
+
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        principal_listings(&["alice", "alice", "bob", "alice"]),
+    )
+    .await;
+    let mut runner = journaled_runner(broker, models, journal.path());
+    let (mut route, mut follow) = followed_room(&mut runner, "Follow up");
+    route.indicators.insert(
+        ConversationKind::GroupDirectMessage,
+        super::slack_card::liveness_with(ProgressSurface::Card),
+    );
+    route.wake_on_thumbs_up = true;
+    let mut first = said("u1", ROOT, ROOT, "Opening question");
+    first.addressed = Some(true);
+    let MessageId::Follow(id, _) = &mut follow.message_id else {
+        panic!("expected a followed message");
+    };
+    *id = "1700000000.000002".into();
+    let mut revisit = said("u2", "1700000000.000003", ROOT, "Thumbs-up on Slack reply");
+    revisit.addressed = Some(true);
+    revisit.trigger_instructions = Some(SlackTrigger::ThumbsUp(route.agent.clone()));
+    let mut next = said("u1", "1700000000.000004", ROOT, "Next question");
+    next.addressed = Some(true);
+    let driver = Arc::new(RoomDriver::default());
+    for inbound in [first, follow, revisit, next] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    let requests = request_bodies::<Request>(server);
+    assert_eq!(requests.len(), 4);
+    let head = requests[0].instructions.get();
+    assert!(head.contains("Answer briefly."));
+    assert!(head.contains("Shared Slack history"));
+    for (index, request) in requests.iter().enumerate() {
+        assert_eq!(request.instructions.get(), head);
+        assert_eq!(request.tools.get(), requests[0].tools.get());
+        let input = request.input.get();
+        assert!(input.contains("This conversation is a Slack group DM."));
+        let (_, after_opening) = input.split_once("Opening question").unwrap();
+        for (turn, notice) in [(1, "This message carries no tag"), (2, "A thumbs-up asks")] {
+            assert_eq!(input.matches(notice).count(), usize::from(index == turn));
+            assert_eq!(after_opening.contains(notice), index == turn);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dm_and_its_repeating_check_share_the_prefix_but_only_the_check_can_decline() {
     for (detail, asks) in [("plain", true), ("detailed", false), ("off", false)] {
@@ -2330,6 +2400,10 @@ struct WireRequest {
 }
 
 fn wire_requests(server: LoopbackServer) -> Vec<WireRequest> {
+    request_bodies(server)
+}
+
+fn request_bodies<T: serde::de::DeserializeOwned>(server: LoopbackServer) -> Vec<T> {
     let requests = server
         .recorded()
         .iter()

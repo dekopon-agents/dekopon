@@ -6221,7 +6221,6 @@ async fn session_turn(
                 .with_receipt(receipt)
                 .with_earlier(&earlier)
                 .with_live_note(live_note.as_deref())
-                .with_live_instruction(live_instruction)
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
                 .with_turn_notice(turn_notice)
@@ -6236,6 +6235,9 @@ async fn session_turn(
                 .with_observer(Some(SessionSteers::observer(&session_steers, history)))
                 .with_script_notes(script_notes.as_deref())
                 .with_progress(Arc::clone(&progress_sink));
+            if card_route {
+                inputs = inputs.with_stable_instruction_prefix(live_instruction);
+            }
             if step_words {
                 inputs = inputs.with_step_words();
             }

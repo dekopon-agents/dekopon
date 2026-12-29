@@ -765,6 +765,11 @@ struct Checkpoint<'a> {
     observe: &'a dyn Fn(&[ModelMessage]),
 }
 
+enum InstructionLayout {
+    Standard,
+    StablePrefix { live: Option<String> },
+}
+
 pub struct SessionInputs<'a> {
     notes: Option<&'a dekopon_concurrency::Mutex<ScriptNotes>>,
     checkpoint: Checkpoint<'a>,
@@ -773,7 +778,7 @@ pub struct SessionInputs<'a> {
     receipt: Option<ReadReceipt>,
     earlier: &'a [String],
     live_note: Option<&'a str>,
-    live_instruction: Option<String>,
+    instruction_layout: InstructionLayout,
     recorded: Option<&'a str>,
     system: Option<&'a str>,
     limits: PromptLimits,
@@ -849,7 +854,7 @@ impl<'a> SessionInputs<'a> {
             receipt: None,
             earlier: &[],
             live_note: None,
-            live_instruction: None,
+            instruction_layout: InstructionLayout::Standard,
             recorded: None,
             system: None,
             limits,
@@ -925,8 +930,8 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub fn with_live_instruction(mut self, instruction: Option<String>) -> Self {
-        self.live_instruction = instruction;
+    pub fn with_stable_instruction_prefix(mut self, live: Option<String>) -> Self {
+        self.instruction_layout = InstructionLayout::StablePrefix { live };
         self
     }
 
@@ -1147,7 +1152,7 @@ where
         receipt,
         earlier,
         live_note,
-        live_instruction,
+        instruction_layout,
         recorded,
         system,
         limits,
@@ -1213,18 +1218,19 @@ where
         trailing.get_or_insert_default().push_str(&reply);
     }
     let stable_system = messages.len();
-    if let Some(notice) = memory_notice {
-        messages.push(ModelMessage::system(notice.text()));
-    }
+    messages.extend(memory_notice.map(|notice| ModelMessage::system(notice.text())));
+    let options = options.cloned().unwrap_or_default();
+    let (options, live_instruction) = match instruction_layout {
+        InstructionLayout::Standard if memory_notice.is_some() => (options, None),
+        InstructionLayout::Standard => (options.with_instruction_prefix(messages.len()), None),
+        InstructionLayout::StablePrefix { live } => {
+            (options.with_instruction_prefix(messages.len()), live)
+        }
+    };
     messages.extend_from_slice(prior);
-    let mut options = options
-        .cloned()
-        .unwrap_or_default()
-        .with_stable_prefix(messages.len())
-        .with_stable_system(stable_system);
-    if memory_notice.is_none() {
-        options = options.with_instruction_prefix(stable_system);
-    }
+    let options = options
+        .with_stable_system(stable_system)
+        .with_stable_prefix(messages.len());
     messages.extend(live_instruction.map(ModelMessage::system));
     let reply_notice = reply_mode.is_optional().then_some(ReplyNotice {
         at: messages.len(),
@@ -2675,10 +2681,10 @@ fn script_tool(
 }
 
 fn offer_step_words(script: &mut ModelTool) {
-    script.description.push_str("\n\nThe person watches a card that lists each call of this tool. Set `doing` on every call: a few plain words, in their language, for what the call is for, not the command. For example `{\"doing\":\"Reading the pull request\",\"command\":\"gh pr view 12 -R o/r\"}`.");
+    script.description.push_str("\n\nPlain progress cards can show `doing`. Set it on every call. Describe the purpose in a few words in the person's language. For example `{\"doing\":\"Reading the pull request\",\"command\":\"gh pr view 12 -R o/r\"}`.");
     script.parameters["properties"]["doing"] = json!({
         "type": "string",
-        "description": "What this call is for, in a few plain words the person sees while it runs and after. At most 80 characters."
+        "description": "What this call is for, in a few plain words. At most 80 characters."
     });
 }
 
