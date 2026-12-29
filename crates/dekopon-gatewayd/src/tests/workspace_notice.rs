@@ -233,7 +233,11 @@ async fn a_shared_room_tells_only_a_speaker_whose_grant_covers_the_emptied_works
     }
     let said = |user: &str, turn: usize| {
         let mut message = room_message(user, &format!("1700000000.{turn:06}"), ROOT, "Carry on");
-        message.assets.clear();
+        if turn == 5 {
+            message.assets = vec![pending("shared.txt", "text/plain", 8)];
+        } else {
+            message.assets.clear();
+        }
         message
     };
     let run = |runner: &Arc<SessionRunner>, message| {
@@ -271,6 +275,12 @@ async fn a_shared_room_tells_only_a_speaker_whose_grant_covers_the_emptied_works
         .map(|request| notices(&models, request).len())
         .collect();
     assert_eq!(told, [0, 0, 0, 1, 1, 0, 0]);
+    assert!(models.prompt(6).iter().any(|(role, text)| {
+        role == "user"
+            && text.contains("authenticated participant: alice")
+            && text.contains("shared.txt")
+            && text.contains("attached to this message")
+    }));
     live.stop().await;
 }
 

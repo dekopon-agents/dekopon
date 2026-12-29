@@ -3,10 +3,9 @@
 ## The journal and its summaries
 
 With storage configured, the gateway journals persistent turns after replying.
-Outside Slack rooms it keeps requests and opening notes as sent, delivered replies, reasoning
-and tool exchanges. File lists outlive expired files.
-Slack room records keep authored text, delivered replies, tool exchanges and room notices.
-They exclude unsent drafts and keep messages as sent only without forwarded text.
+It keeps requests and opening notes as sent, delivered replies, reasoning and tool exchanges.
+File lists outlive expired files. Slack rooms share the opening post's forwarded text and
+file list, but exclude speaker-only workspace notices and unsent drafts.
 Records and running turns are unencrypted files under the gateway's UID, removed whole by age, per-agent size or
 [forgetting](#reading-back-and-pinning).
 
@@ -50,7 +49,6 @@ use `explicitPrefix` by default), the next turn's first request can start with t
 byte for byte, including instructions and tool steps. This requires unchanged model, tools,
 system prompt, cache key and replayable history. Native media, repacks, cuts,
 [withholding](#reading-back-and-pinning) or retries without reasoning can break that guarantee.
-In shared Slack history, removing forwarded text or file lists drops the turn's reasoning.
 Unsent drafts break replay at their step.
 
 `explicitPrefix` moves cache markers as history grows, changing earlier bytes. Other backends

@@ -76,8 +76,8 @@ use crate::{
     settings::{Overrides, Owner, PrivateThread, ThreadTurn},
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
-        PostFate, ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
-        credential_from, same_conversation,
+        PostFate, ReplyTarget, SlackRoomText, ThreadOwnership, TransportError, bound_inbound,
+        bound_outbound, credential_from, same_conversation,
     },
     wake::{Anchor, Announced, DeliveryDisposition, Owed, SessionWakes, WaitLine},
 };
@@ -4239,7 +4239,7 @@ fn start_news(
         *batch = words.batch;
         *notice = words.notice;
         if let Some(room_text) = &mut message.slack_room_text {
-            *room_text = crate::transport::SlackRoomText::Authored(words.text.clone());
+            *room_text = SlackRoomText::Authored(words.text.clone());
         }
         message.text = words.text;
     }
@@ -4889,9 +4889,9 @@ async fn session_turn(
     let ran_again = message
         .message_id
         .wake_id()
-        .map(|id| format!("[gateway: wake {id} ran again]"));
+        .map(|id| SlackRoomText::Authored(format!("[gateway: wake {id} ran again]")));
     let mut room_message = slack_history::source(message)
-        .zip(message.slack_authored())
+        .zip(message.slack_room_text.as_ref())
         .filter(|_| shared_room && principal.is_some());
     let window = if shared_room && room_message.is_none() {
         None
@@ -4935,11 +4935,11 @@ async fn session_turn(
                 .await;
             let (recalled_assets, next_asset_id) = match recalled {
                 Some(recalled) => {
-                    if let Some((incoming, authored)) = &mut room_message
+                    if let Some((incoming, post)) = &mut room_message
                         && recalled.contains_message(incoming)
                     {
                         if let Some(ran_again) = &ran_again {
-                            *authored = ran_again;
+                            *post = ran_again;
                         } else if !matches!(message.message_id, MessageId::Job { .. }) {
                             tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
                             return MessageOutcome::Declined.into();
@@ -5235,11 +5235,11 @@ async fn session_turn(
         delivery_notice.as_deref(),
         stop_notice.as_deref(),
     );
-    let as_sent = (!shared_room || registered.inventory.is_empty())
-        && journaled
-        && room_message
-            .as_ref()
-            .is_none_or(|(_, authored)| message.text == *authored);
+    let as_sent = journaled
+        && room_message.as_ref().is_none_or(|(_, post)| match post {
+            SlackRoomText::WithPreview(_) => true,
+            SlackRoomText::Authored(authored) => message.text == *authored,
+        });
     let defer_on_refusal = |notice: &PendingNotice| !shared_room || notice.is_delivery();
     let mut refused_request = if as_sent
         && (delivery_notice.is_some()
@@ -5392,7 +5392,11 @@ async fn session_turn(
             overheard::Introduction::Registered(participant.clone()),
         );
     }
-    let mut opening_previews = slack_history::Previews::for_post(message, &text);
+    let mut opening_previews = if shared_room && as_sent {
+        slack_history::Previews::default()
+    } else {
+        slack_history::Previews::for_post(message, &text)
+    };
     let heard = listening.before_the_lead(message, receipts).await;
     let missed = message
         .tracking
@@ -5980,11 +5984,11 @@ async fn session_turn(
         .as_ref()
         .map(|sender| Arc::clone(&sender.counts));
     let preceding = earlier.len();
-    let room_record = room_message.map(|(source, authored)| {
+    let room_record = room_message.map(|(source, post)| {
         let text = if as_sent {
             text.clone()
         } else {
-            let shown = shown_notice.as_deref().unwrap_or(authored);
+            let shown = shown_notice.as_deref().unwrap_or_else(|| post.authored());
             attributed_prompt(participant.as_ref(), shown)
         };
         let line = |room: overheard::RoomText| (room.id, room.text);

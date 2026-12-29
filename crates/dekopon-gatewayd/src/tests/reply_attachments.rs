@@ -3571,7 +3571,7 @@ async fn recover_room_turn(room: (ConversationKind, crate::config::MemoryLevel),
     let directory = temporary();
     let journal = temporary();
     let running = temporary();
-    let (route, [send, question, other]) = super::slack_room_journal::shared_room(
+    let (route, [send, mut question, other]) = super::slack_room_journal::shared_room(
         room,
         [
             room_request("u2", 0, "send"),
@@ -3579,6 +3579,14 @@ async fn recover_room_turn(room: (ConversationKind, crate::config::MemoryLevel),
             room_request("u1", 2, "other"),
         ],
     );
+    question
+        .assets
+        .push(pending("orchard.pdf", "application/pdf", 8));
+    question.absorb(room_request(
+        "u2",
+        1,
+        "[quoted Slack forward]\nOrchard notes\n[/quoted Slack forward]",
+    ));
     let mut replies = vec![plain_response(principal_listing("bob"))];
     let mut turns = Vec::new();
     let sends = Arc::new(AtomicUsize::new(0));
@@ -3678,11 +3686,16 @@ async fn recover_room_turn(room: (ConversationKind, crate::config::MemoryLevel),
     assert_eq!(sends.load(Ordering::SeqCst), usize::from(with_file));
     assert_eq!(models.requests(), asked + 2);
     let other = models.prompt(asked + 1);
-    let expected = match case {
+    let mut expected = super::slack_room_journal::sent_request(&models, asked);
+    assert!(expected.contains("authenticated participant: bob"));
+    assert!(expected.contains("orchard.pdf") && expected.contains("Orchard notes"));
+    match case {
         RoomTurn::Refused | RoomTurn::RefusedWithFile => {
             let seen = prompt_notices(&other);
             assert!(seen.is_empty(), "{seen:?}");
-            "[gateway: authenticated participant: bob]\nsecond question"
+            for notice in notices {
+                expected = expected.replace(&format!("{notice}\n"), "");
+            }
         }
         RoomTurn::Answered => {
             assert_eq!(prompt_notices(&other), notices);
@@ -3693,15 +3706,15 @@ async fn recover_room_turn(room: (ConversationKind, crate::config::MemoryLevel),
                     .count(),
                 1
             );
-            &opening.last().unwrap().1
         }
-    };
-    let questions: Vec<_> = other
+    }
+    let prompts = models.prompts.lock();
+    let questions: Vec<_> = prompts[asked + 1]
         .iter()
+        .map(message_text)
         .filter(|(_, text)| text.contains("second question"))
-        .map(|(role, text)| (role.as_str(), text.as_str()))
         .collect();
-    assert_eq!(questions, [("user", expected)]);
+    assert_eq!(questions, [("user".to_owned(), expected)]);
 }
 
 async fn before_room_append(

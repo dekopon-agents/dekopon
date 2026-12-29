@@ -591,13 +591,28 @@ async fn a_cut_request_in_a_shared_chat_goes_on_in_the_same_history() {
             let world = World::new().await;
             let first = world.begin(how).await;
             let root = world.followed(channel).await;
-            let request = said(
+            let mut request = said(
                 channel,
                 Some(&root),
                 COLLEAGUE,
                 "<@U0BOTBOT> file the notes",
             );
+            add_preview(&mut request);
             world.asleep_in(&request).await;
+            let post = world.see(|chats| {
+                chats
+                    .asked
+                    .last()
+                    .unwrap()
+                    .iter()
+                    .find(|item| {
+                        item["content"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(TITLE))
+                    })
+                    .unwrap()
+                    .clone()
+            });
             first.end().await;
             world.append(&[json!({"helper": 7})]);
             let second = world.start().await;
@@ -612,6 +627,7 @@ async fn a_cut_request_in_a_shared_chat_goes_on_in_the_same_history() {
             world
                 .next_speaker_reads(channel, &root, "file the notes")
                 .await;
+            assert!(world.see(|chats| chats.asked.last().unwrap().contains(&post)));
             second.stop().await;
         }
     }

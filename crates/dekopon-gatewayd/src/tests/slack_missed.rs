@@ -2348,13 +2348,17 @@ async fn the_late_note_leaves_the_posts_and_a_jobs_notice_in_place_in_shared_his
     in_order(
         &replay,
         &[
-            "Slack supplied a link preview",
             "summarize this quote",
+            "[quoted Slack forward",
+            "PRIVATE-TITLE",
             "[gateway: job 1 finished",
             "what came of that",
         ],
     );
-    assert!(!replay.contains("PRIVATE-TITLE"), "{replay}");
+    assert!(
+        !replay.contains("Slack supplied a link preview"),
+        "{replay}"
+    );
     second.stop().await;
 }
 
