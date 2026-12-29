@@ -1057,10 +1057,6 @@ impl ChatDriver for TelegramDriver {
         receipt: &mut Receipt,
     ) -> Result<(), TransportError> {
         let mut reply = reply;
-        let media = super::hydration::classify_media(&reply.images, TelegramMedia::classify)?;
-        let mut images = super::hydration::ImageQueue::new(std::mem::take(&mut reply.images));
-        let text = &reply.text;
-        let footer = reply.footer.as_ref();
         let ReplyTarget::Telegram {
             chat_id,
             reply_to,
@@ -1075,7 +1071,9 @@ impl ChatDriver for TelegramDriver {
             reply_to: *reply_to,
             message_thread_id: *message_thread_id,
         };
-        if !images.is_empty() {
+        let mut footer = reply.footer.as_ref();
+        if !reply.images.is_empty() {
+            let text = &reply.text;
             let caption_fits = text.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS;
             let caption = footer.and_then(|footer| {
                 crate::progress::Footer::caption(
@@ -1085,27 +1083,38 @@ impl ChatDriver for TelegramDriver {
                     TextUnit::Utf16,
                 )
             });
-            let caption_footer = caption.as_ref().and(footer);
-            for kind in media {
-                let (index, image) = images.next().await.ok_or(TransportError::Response)??;
-                let caption = (index == 0 && caption_fits)
-                    .then_some((caption.as_deref().unwrap_or(text), caption_footer));
+            let mut files =
+                super::hydration::MediaQueue::prepare(reply.images, receipt, |asset, image| {
+                    TelegramMedia::classify(asset, image).map_err(Into::into)
+                })
+                .await?;
+            while let Some((index, media)) = files.next(receipt).await? {
+                let caption = (index == 0 && caption_fits).then_some((
+                    caption.as_deref().unwrap_or(text),
+                    caption.as_ref().and(footer),
+                ));
                 let mut sending = receipt.sending(Part::File {
                     index,
                     caption: caption.map(|_| text.len()),
                 });
                 let result = self
-                    .send_media(destination, caption, (kind, image), &mut sending)
+                    .send_media(destination, caption, media, &mut sending)
                     .await;
-                sending
-                    .finish(result)
-                    .map_err(|error| reply_failure(error, receipt))?;
+                if let Err(error) = sending.finish(result)
+                    && receipt
+                        .file_failed(index, error)
+                        .map_err(|error| reply_failure(error, receipt))?
+                        .is_break()
+                {
+                    break;
+                }
             }
-            if caption_fits && (footer.is_none() || caption.is_some()) {
+            if receipt.rest() == Attempt::Confirmed && caption.is_some() {
+                footer = None;
+            }
+            receipt.remaining_text(&mut reply.text)?;
+            if reply.text.is_empty() && footer.is_none() {
                 return Ok(());
-            }
-            if caption_fits {
-                reply.text.clear();
             }
         }
         let mut parts = text_parts(

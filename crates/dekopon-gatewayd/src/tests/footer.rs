@@ -708,7 +708,11 @@ async fn steering_a_pending_call_does_not_count_as_a_failed_model_attempt() {
     );
 }
 
-async fn serve_footer_turns(listener: tokio::net::TcpListener, kind: ChatTransportKind) {
+async fn serve_footer_turns(
+    listener: tokio::net::TcpListener,
+    kind: ChatTransportKind,
+    capture: &dekopon_test_support::CaptureLayer,
+) {
     use tokio::{io::AsyncWriteExt as _, time::advance};
     let mut requests = Vec::new();
     for (status, delay, text) in [
@@ -725,6 +729,7 @@ async fn serve_footer_turns(listener: tokio::net::TcpListener, kind: ChatTranspo
         let body = json!({"choices":[{"message":answer(text),"finish_reason":"stop"}],
                     "usage":{"prompt_tokens":40,"completion_tokens":5,"total_tokens":45,"prompt_tokens_details":{"cached_tokens":0}}});
         let body = if status == 503 {
+            capture.clear();
             "{}".to_owned()
         } else {
             body.to_string()
@@ -734,6 +739,18 @@ async fn serve_footer_turns(listener: tokio::net::TcpListener, kind: ChatTranspo
             body.len()
         );
         stream.write_all(response.as_bytes()).await.unwrap();
+        if status == 503 {
+            // The retry notification precedes the model thread taking its wait timestamp.
+            loop {
+                let waits = capture.events_where("dekopon_model", &[("event", "model_retry_wait")]);
+                if let Some(wait) = waits.first() {
+                    assert_eq!(wait.field("delay_ms"), Some("2000"));
+                    advance(Duration::from_millis(2001)).await;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
     }
     assert_eq!(requests[1], requests[2]);
     assert_eq!(
@@ -840,16 +857,18 @@ async fn slack_and_discord_show_admission_wait_work_and_the_retried_model_reques
                 .unwrap();
             run_session(runner, route, incoming("reset"), driver).await;
         };
-        let provider = serve_footer_turns(listener, kind);
+        let (capture, _guard) = capture_spans();
+        let provider = serve_footer_turns(listener, kind, &capture);
         let mut exchange = std::pin::pin!(async { tokio::join!(sessions, provider) });
-        let start = tokio::time::Instant::now();
+        let start = Instant::now();
         while futures_util::poll!(&mut exchange).is_pending() {
             assert!(
-                start.elapsed() < Duration::from_secs(205),
-                "{:?}",
+                start.elapsed() < Duration::from_secs(10),
+                "{kind:?} footer exchange stalled, retry waits {:?}, chat requests {:?}",
+                capture.events_where("dekopon_model", &[("event", "model_retry_wait")]),
                 http.calls()
             );
-            advance(Duration::from_micros(100)).await;
+            tokio::task::yield_now().await;
         }
         let posts = http
             .calls()

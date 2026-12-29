@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 
-use dekopon_agent::attachment::{AttachmentReference, GeneratedImage, MediaSendRefusal};
+use dekopon_agent::attachment::{AttachmentReference, GeneratedImage};
 use dekopon_concurrency::{OffloadTrace, offload};
 use dekopon_model::asset::BlobError;
 
-use super::TransportError;
+use super::{TransportError, receipt::Receipt};
 
 pub(super) struct HydratedImage {
     pub filename: String,
@@ -32,21 +32,11 @@ impl ImageQueue {
         }
     }
 
-    pub(super) async fn decoded_lengths(&mut self) -> Result<Vec<usize>, TransportError> {
-        let taken = std::mem::take(&mut self.images);
-        let trace = OffloadTrace::capture(Some(tracing::Span::current()));
-        let task = offload(move || {
-            trace.in_scope(move || {
-                let lengths = taken
-                    .iter()
-                    .map(GeneratedImage::decoded_len)
-                    .collect::<Result<Vec<_>, BlobError>>();
-                (taken, lengths)
-            })
-        });
-        let (taken, lengths) = join(task.await)?;
-        self.images = taken;
-        lengths.map_err(TransportError::from)
+    pub(super) fn single(index: usize, image: GeneratedImage) -> Self {
+        Self {
+            images: VecDeque::from([image]),
+            next: index,
+        }
     }
 
     pub(super) fn filenames(&self) -> Vec<String> {
@@ -69,11 +59,7 @@ impl ImageQueue {
         let image = self.images.pop_front()?;
         let index = self.next;
         self.next += 1;
-        Some(
-            hydrate_images_with(index, vec![image], GeneratedImage::into_bytes)
-                .await
-                .map(|mut read| (index, read.remove(0))),
-        )
+        Some(read_one(index, image).await.map(|image| (index, image)))
     }
 
     pub(super) async fn read_all(&mut self) -> Result<Vec<HydratedImage>, TransportError> {
@@ -148,17 +134,61 @@ fn hydrate_images_with(
     }
 }
 
-pub(super) fn classify_media<T>(
-    images: &[GeneratedImage],
-    classify: fn(AttachmentReference, &GeneratedImage) -> Result<T, MediaSendRefusal>,
-) -> Result<Vec<T>, TransportError> {
-    images
-        .iter()
-        .enumerate()
-        .map(|(index, image)| {
-            classify(image.attachment_reference(index), image).map_err(TransportError::from)
-        })
-        .collect()
+async fn read_one(index: usize, image: GeneratedImage) -> Result<HydratedImage, TransportError> {
+    hydrate_images_with(index, vec![image], GeneratedImage::into_bytes)
+        .await
+        .map(|mut read| read.remove(0))
+}
+
+type Classified<T> = Result<(T, GeneratedImage), TransportError>;
+
+pub(super) struct MediaQueue<T> {
+    files: std::iter::Enumerate<std::vec::IntoIter<Classified<T>>>,
+}
+
+impl<T: Send + 'static> MediaQueue<T> {
+    pub(super) async fn prepare(
+        images: Vec<GeneratedImage>,
+        receipt: &Receipt,
+        classify: fn(AttachmentReference, &GeneratedImage) -> Result<T, TransportError>,
+    ) -> Result<Self, TransportError> {
+        let independent = receipt.is_answer();
+        let trace = OffloadTrace::capture(Some(tracing::Span::current()));
+        let task = offload(move || {
+            trace.in_scope(move || {
+                let mut files = Vec::with_capacity(images.len());
+                for (index, image) in images.into_iter().enumerate() {
+                    let kind = classify(image.attachment_reference(index), &image);
+                    if !independent && let Err(error) = kind {
+                        return Err(error);
+                    }
+                    files.push(kind.map(|kind| (kind, image)));
+                }
+                Ok(Self {
+                    files: files.into_iter().enumerate(),
+                })
+            })
+        });
+        join(task.await)?
+    }
+
+    pub(super) async fn next(
+        &mut self,
+        receipt: &mut Receipt,
+    ) -> Result<Option<(usize, (T, HydratedImage))>, TransportError> {
+        for (index, file) in &mut self.files {
+            receipt.check_stop()?;
+            let result = match file {
+                Ok((kind, image)) => read_one(index, image).await.map(|image| (kind, image)),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(media) => return Ok(Some((index, media))),
+                Err(error) => receipt.refused(index, error)?,
+            }
+        }
+        Ok(None)
+    }
 }
 
 pub(super) fn validate_file_types(images: &[GeneratedImage]) -> Result<(), TransportError> {
@@ -311,7 +341,6 @@ mod tests {
             .with(capture.clone())
             .set_default();
         let mut queue = ImageQueue::new(images());
-        assert_eq!(queue.decoded_lengths().await.unwrap(), vec![PNG.len(); 2]);
         assert!(!queue.is_empty());
 
         let (index, first) = queue.next().await.unwrap().unwrap();

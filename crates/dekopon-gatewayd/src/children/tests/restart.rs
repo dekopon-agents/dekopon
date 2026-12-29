@@ -223,7 +223,7 @@ async fn an_ended_helper_reopens_on_the_previous_schema_until_forgotten_or_expir
     assert_eq!(model.prompt(2)[model.prompt(1).len()].1, "finished");
     fixture.live.histories.forget(&parent.origin.turn.memory);
     let restored = Histories::restore(Arc::clone(&store), SystemTime::now()).unwrap();
-    assert!(restored.lookup(id, &parent).is_none());
+    assert!(restored.lookup(id, &parent, None).is_none());
     let model = ModelScript::new([answer("another")]);
     fixture.install(Arc::clone(&store), &model);
     let turn = fixture.writer_call();
@@ -239,11 +239,11 @@ async fn an_ended_helper_reopens_on_the_previous_schema_until_forgotten_or_expir
         SystemTime::now() + Duration::from_secs(86400),
     )
     .unwrap();
-    assert!(expired.lookup(other, &parent).is_none());
+    assert!(expired.lookup(other, &parent, None).is_none());
     assert!(
         Histories::restore(store, SystemTime::now())
             .unwrap()
-            .lookup(other, &parent)
+            .lookup(other, &parent, None)
             .is_none()
     );
 }
@@ -267,10 +267,7 @@ async fn unread_mail_survives_a_cut_but_forgetting_wins_over_the_finishing_worke
     let tree = fixture
         .tree(Duration::from_secs(60))
         .with_cancel(vec![signal]);
-    let turn = fixture.register(
-        &claim("writer", ChatTransportKind::Local, direct("second"), None),
-        &tree,
-    );
+    let turn = fixture.register(&group_claim(SUBJECT), &tree);
     let parent = fixture.call(&turn);
     let (outcome, (id, nested)) = tokio::join!(
         fixture
@@ -309,26 +306,33 @@ async fn unread_mail_survives_a_cut_but_forgetting_wins_over_the_finishing_worke
     assert!(
         Histories::restore(store, SystemTime::now())
             .unwrap()
-            .lookup(id, &parent)
+            .lookup(id, &parent, None)
             .is_none()
     );
     let mut restarted = Fixture::new(false, Vec::new(), 1).await;
     restarted.install(DurableStore::acquire(&copy).unwrap().store, &model);
-    let turn = restarted.writer_call();
+    let tree = restarted.tree(Duration::from_secs(60));
+    let turn = restarted.register(&group_claim("drn:slack:user:t0123abc:u8xyz"), &tree);
     let parent = restarted.call(&turn);
-    assert!(restarted.live.histories.lookup(nested, &parent).is_none());
+    assert!(
+        restarted
+            .live
+            .histories
+            .lookup(nested, &parent, None)
+            .is_none()
+    );
     let owner = restarted.subagent_with_id(&turn.scope, id);
     assert!(matches!(
         restarted
             .live
             .histories
-            .lookup(nested, &restarted.call(&owner)),
+            .lookup(nested, &restarted.call(&owner), None),
         Some(Destination::Ended(_))
     ));
     let next = follow_up(&restarted, &parent, id);
     restarted
         .children
-        .run(parent, "local-qwen", next)
+        .run(Arc::clone(&parent), "local-qwen", next)
         .await
         .unwrap();
     let messages = model.prompt(2);
@@ -346,6 +350,23 @@ async fn unread_mail_survives_a_cut_but_forgetting_wins_over_the_finishing_worke
     );
     assert!(messages[index + 1].1.contains("continue"));
     assert!(restarted.broker.runs().is_empty());
+    let first = restarted.register(&group_claim(SUBJECT), &tree);
+    for reader in [&restarted.call(&first), &parent] {
+        let leg = BrokerLeg::connect(restarted.children.client().unwrap(), reader.claim.clone())
+            .await
+            .unwrap();
+        let log = restarted
+            .live
+            .histories
+            .logs(reader, &leg, id, None)
+            .unwrap();
+        assert_eq!(
+            log.contains("urgent direction"),
+            !Arc::ptr_eq(reader, &parent),
+            "{log}"
+        );
+        assert_eq!(log.contains("done"), Arc::ptr_eq(reader, &parent), "{log}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -366,7 +387,7 @@ async fn one_shot_helpers_never_enter_a_configured_store() {
         .await
         .unwrap();
     let id = first_id(&parent);
-    assert!(fixture.live.histories.lookup(id, &parent).is_some());
+    assert!(fixture.live.histories.lookup(id, &parent, None).is_some());
     let restored = Histories::restore(store, SystemTime::now()).unwrap();
     assert_eq!(restored.retained.load(Ordering::Relaxed), 0);
 }

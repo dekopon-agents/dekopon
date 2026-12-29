@@ -300,6 +300,7 @@ impl Unsent {
         match self {
             Self::Unavailable(_) => "unavailable",
             Self::Changed(..) => "model-changed",
+            Self::Undelivered(Undelivered::RunningForOther(_)) => "running-for-other",
             Self::Undelivered(Undelivered::AccessChanged) => "access-changed",
             Self::Undelivered(Undelivered::Mailbox(crate::children::Refused::Finished)) => {
                 "finishing"
@@ -329,6 +330,10 @@ impl IntoResponse for Unsent {
             Self::Changed(name, advice) => text(
                 StatusCode::CONFLICT,
                 format!("model {name} changed or is missing. {advice}"),
+            ),
+            Self::Undelivered(Undelivered::RunningForOther(id)) => text(
+                StatusCode::CONFLICT,
+                dekopon_shell::JobRefusal::RunningForOther(id).to_string(),
             ),
             Self::Undelivered(Undelivered::AccessChanged) => {
                 text(StatusCode::FORBIDDEN, ACCESS_CHANGED.to_owned())
@@ -470,7 +475,7 @@ pub(super) fn logs_openapi() -> serde_json::Value {
     serde_json::json!({
         "post": {
             "operationId": "readSubagentLogs",
-            "summary": "List your subagents here or read completed steps before an optional step number",
+            "summary": "List subagents here or read your runs' completed steps before an optional step number",
             "description": format!("Sign as {LOGS_OPERATION}. Each reply fits in 64 KiB."),
             "security": [{"brokerAssertion": []}],
             "requestBody": {
@@ -612,17 +617,24 @@ impl Sending {
             .calls
             .parent(&self.scope)
             .ok_or(Unsent::Unavailable(id))?;
+        let current = current_leg(state, &self.scope, &parent)
+            .await.map_err(|error| {
+                dekopon_core::warn_event!(event: "gateway_helper_lookup_failed", class: "broker", error: &error);
+                Unsent::Unavailable(id)
+            })?.ok_or(Unsent::Unavailable(id))?;
         let histories = &state.calls.histories;
         let spawn = match histories
-            .lookup(id, &parent)
+            .lookup(
+                id,
+                &parent,
+                crate::children::required_grant(&current).as_ref(),
+            )
             .ok_or(Unsent::Unavailable(id))?
         {
+            Destination::AccessChanged => {
+                return Err(Unsent::Undelivered(Undelivered::AccessChanged));
+            }
             Destination::Live(spawn) => {
-                let current = current_leg(state, &self.scope, &parent)
-                    .await.map_err(|error| {
-                        dekopon_core::warn_event!(event: "gateway_helper_lookup_failed", class: "broker", error: &error);
-                        Unsent::Unavailable(id)
-                    })?.ok_or(Unsent::Unavailable(id))?;
                 let arrival = crate::session::FromParent {
                     who: RunsAs {
                         person: self.scope.subject.clone(),
@@ -876,6 +888,10 @@ async fn run_child(
         Err(ChildRefusal::Unavailable) => (
             StatusCode::NOT_FOUND,
             "subagent unavailable. Find the ID under the answer or in jobs".to_owned(),
+        ),
+        Err(ChildRefusal::RunningForOther(id)) => (
+            StatusCode::CONFLICT,
+            dekopon_shell::JobRefusal::RunningForOther(id).to_string(),
         ),
         Err(ChildRefusal::Finishing) => (StatusCode::CONFLICT, FINISHING.to_owned()),
         Err(ChildRefusal::AccessChanged) => (StatusCode::FORBIDDEN, ACCESS_CHANGED.to_owned()),

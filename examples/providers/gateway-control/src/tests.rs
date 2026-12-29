@@ -477,6 +477,10 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         (&["agent", "spawn", "--help"], PICKUP),
         (
             &["agent", "spawn", "--help"],
+            "If a finished subagent here already looked into this, message its ID whoever started it. It keeps what it read.",
+        ),
+        (
+            &["agent", "spawn", "--help"],
             "\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  [if agent.message] Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n",
         ),
         (
@@ -609,6 +613,7 @@ fn list_and_logs_propose_one_read_and_only_accept_a_step_boundary() {
         .find(|item| item.id.as_str() == "gateway-control.agent.logs")
         .unwrap();
     assert_eq!(capability.effect, EffectKind::ReadOnly);
+    assert!(capability.description.contains("runs you started"));
     for command in ["list", "logs"] {
         let CommandRunOutcome::Rendered {
             stdout, status: 0, ..
@@ -616,8 +621,7 @@ fn list_and_logs_propose_one_read_and_only_accept_a_step_boundary() {
         else {
             panic!()
         };
-        println!("{stdout}");
-        assert!(stdout.contains(LOGS));
+        assert!(stdout.contains("shows only runs you started"), "{stdout}");
     }
     for (args, read) in [
         (&["agent", "list"][..], json!({"view":"list"})),

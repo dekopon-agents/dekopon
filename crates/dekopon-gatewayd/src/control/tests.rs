@@ -2689,6 +2689,45 @@ async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn paranoid_checks_shared_access_before_reporting_a_helpers_model_or_state() {
+    use crate::children::tests::{Fixture, group_claim};
+
+    let mut fixture = Fixture::new(false, Vec::new(), 2).await;
+    fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let first = fixture.register(&group_claim(SUBJECT), &tree);
+    let (_, line) = listener
+        .spawn(first.scope.clone(), "local-qwen", "[fail]")
+        .await;
+    let id = helper_failure(&line).0;
+    drop(first);
+    fixture.drain().await;
+    fixture.broker.workspace.store(true, Ordering::Release);
+    let other = group_claim("drn:slack:user:t0123abc:u8xyz");
+    let later = fixture.register(&other, &tree);
+    let steer = listener
+        .message(&later.scope, id, json!({"text":"Finish.", "steer":true}))
+        .await;
+    drop(later);
+    Arc::get_mut(&mut fixture.routes)
+        .unwrap()
+        .models
+        .remove("local-qwen");
+    let later = fixture.register(&other, &tree);
+    let resume = listener
+        .message(&later.scope, id, json!({"text":"Finish."}))
+        .await;
+    let denied = (
+        403,
+        "the subagent's access changed. Check its work before starting again".into(),
+    );
+    assert_eq!([resume, steer], [denied.clone(), denied]);
+    assert_eq!(fixture.script.calls(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn paranoid_refuses_changed_tool_access_and_one_shot_cannot_continue_next_turn() {
     let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 4).await;
     fixture.broker.messaging.store(true, Ordering::Release);
@@ -2786,7 +2825,9 @@ async fn signed_log_reads_require_the_current_grant_and_direct_parent() {
     let read = json!({"view":"logs","id":id});
     let missing = (
         404,
-        format!("no subagent {id} of yours in this chat. Run `dekopon agent list`"),
+        format!(
+            "no log for {id} under your current access. Choose a subagent you ran from `dekopon agent list`"
+        ),
     );
     for other in [&root, &sibling] {
         assert_eq!(
