@@ -28,8 +28,19 @@
 #
 # Locally, save broker.yaml, policies.cedar and secret-map.yaml from the rendered
 # dekopon-config Secret's stringData under /etc/dekopon. Put the PEM at
-# /etc/dekopon/private/app.pem. Use broker ownership, directories 0700 and files 0600.
-# Set the gateway UID and socket path for your host. Fetch the pinned component with
+# /etc/dekopon/private/app.pem. Use broker ownership, 0700 config directories and
+# 0600 files. Set the same socket path in both daemons.
+#
+# With one account (../../docs/deploy.md#one-account), keep only dekopon-gatewayd
+# in identities and set its uid to your UID. Put the socket in a 0700 directory.
+# The broker refuses other UIDs at startup because they cannot reach that socket.
+#
+# With two accounts (../../docs/deploy.md#two-accounts), map dekopon-gatewayd to
+# the gateway UID and dekopon-probe to the broker UID. Set the gateway's
+# broker.serverUid to the broker UID. Use a separate broker-owned 0710 socket
+# directory in the group both accounts share.
+#
+# Fetch the pinned component with
 #   ci/fetch-external-provider-components.sh examples/providers gh
 # Install examples/providers/gh-provider.wasm as the broker's file. In broker.yaml
 # replace the providerSet block with

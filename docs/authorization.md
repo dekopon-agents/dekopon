@@ -320,9 +320,10 @@ Picks need a binding and explicit permit. As `reader`, append `--bearer drn:secr
 Check `--help` for logins requiring a name or [role](security-model.md#test-logins).
 Shared history exposes the speaker's list. Even a DRN can reveal its purpose.
 
-[Read with two GitHub App installations](../examples/github-app/values.yaml).
-Use the [gh provider](https://github.com/dekopon-agents/dekopon-provider-gh#readme) for outbound reads.
-[Inbound webhooks](../examples/standalone-gateways/github.yaml) are separate.
+Use [gh](https://github.com/dekopon-agents/dekopon-provider-gh#readme) with
+[two GitHub App installations](../examples/github-app/values.yaml).
+Choose [one](deploy.md#one-account) or [two](deploy.md#two-accounts) local accounts.
+[Webhooks](../examples/standalone-gateways/github.yaml) are separate.
 
 ## Message and mail agents
 
