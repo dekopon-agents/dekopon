@@ -216,6 +216,12 @@ fn native_spawn_reports_gateway_refusals_on_stderr() {
             Some("gateway rejected the broker assertion"),
         ),
         (404, "unknown model", 1, None),
+        (
+            408,
+            "file selection interrupted. Try again next turn",
+            1,
+            None,
+        ),
         (409, "unbudgeted model reviewer", 1, None),
         (429, "busy", 1, None),
         (502, "token budget exhausted", 1, None),
@@ -586,6 +592,7 @@ fn native_message_preserves_the_refusal_or_reports_uncertain_delivery() {
         "job 3 has s41 \"Check the docs\" and s42 \"Check the tests\"; message one by its ID";
     for (job, status, expected) in [
         ("3", 400, reason),
+        ("s7", 408, "file selection interrupted. Try again next turn"),
         (
             "s7",
             0,

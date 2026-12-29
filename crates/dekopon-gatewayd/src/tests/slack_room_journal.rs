@@ -5932,7 +5932,7 @@ async fn a_followed_private_thread_keeps_a_posted_file_after_idle_and_restart() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_deleted_from_slack_is_refused_alike_in_a_room_and_a_private_chat() {
-    let mut refusals = Vec::new();
+    let reason = dekopon_agent::attachment::ChatAssetRefusal::Unavailable;
     for shared in [true, false] {
         let route = if shared {
             room_route()
@@ -5962,13 +5962,14 @@ async fn a_file_deleted_from_slack_is_refused_alike_in_a_room_and_a_private_chat
         chat.serve(Arc::new(Deleted));
         chat.turn(ask("1700000000.000002", Vec::new())).await;
         assert!(chat.inputs().is_empty());
-        refusals.push(tool_message(&chat.models, 2));
+        assert_eq!(
+            tool_message(&chat.models, 2),
+            format!(
+                "gpt-image: denied: the gateway refused this call before it reached the broker: \
+                 chat-asset:{id}: {reason}\n[exit code: 126]"
+            )
+        );
     }
-    assert!(
-        refusals[0].contains(&dekopon_agent::attachment::ChatAssetRefusal::Unavailable.note()),
-        "{refusals:?}"
-    );
-    assert_eq!(refusals[0], refusals[1]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
