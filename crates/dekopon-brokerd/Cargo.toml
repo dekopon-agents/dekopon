@@ -35,6 +35,7 @@ tracing-opentelemetry.workspace = true
 futures-util.workspace = true
 hmac.workspace = true
 http-auth.workspace = true
+hyper.workspace = true
 libc.workspace = true
 rayon.workspace = true
 reqwest.workspace = true

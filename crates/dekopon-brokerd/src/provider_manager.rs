@@ -1467,7 +1467,6 @@ impl RegistryClient {
                 &parsed.reference,
                 Method::HEAD,
                 url,
-                None,
                 RegistryOperation::Blob,
             )
             .await?;
@@ -1544,7 +1543,6 @@ impl RegistryClient {
                 &parsed.reference,
                 Method::GET,
                 url,
-                Some(OCI_MANIFEST_MEDIA_TYPE),
                 RegistryOperation::Manifest,
             )
             .await?;
@@ -1625,13 +1623,7 @@ impl RegistryClient {
         let parsed = ParsedSource::parse(source)?;
         let url = self.registry_url(&parsed.reference, &format!("blobs/{}", descriptor.digest))?;
         let response = self
-            .request_authorized(
-                &parsed.reference,
-                Method::GET,
-                url,
-                None,
-                RegistryOperation::Blob,
-            )
+            .request_authorized(&parsed.reference, Method::GET, url, RegistryOperation::Blob)
             .await?;
         if let Some(length) = response.content_length()
             && length != descriptor.size
@@ -1714,7 +1706,6 @@ impl RegistryClient {
         reference: &OciReference,
         method: Method,
         url: Url,
-        accept: Option<&str>,
         operation: RegistryOperation,
     ) -> Result<reqwest::Response, ProviderManagerError> {
         let key = format!("{}/{}", reference.registry(), reference.repository());
@@ -1724,15 +1715,34 @@ impl RegistryClient {
         } else {
             RegistryAuthentication::Anonymous
         };
-        let mut response = self
-            .send_request(
-                method.clone(),
-                url.clone(),
-                accept,
-                cached.as_ref(),
-                operation,
-            )
-            .await?;
+        let mut retry = match operation {
+            RegistryOperation::Manifest | RegistryOperation::Blob => {
+                (method == Method::GET).then_some(operation)
+            }
+            RegistryOperation::Token => None,
+        };
+        let mut send = async |token: Option<&RegistryToken>| {
+            let attempt =
+                |timeout| self.send_request(method.clone(), url.clone(), token, operation, timeout);
+            let deadline = tokio::time::Instant::now() + REGISTRY_OPERATION_TIMEOUT;
+            let result = attempt(REGISTRY_OPERATION_TIMEOUT).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Err(ProviderManagerError::RegistryTransport { source, .. }) = &result
+                && early_close(source)
+                && let Some(operation) = retry.take()
+                && !remaining.is_zero()
+            {
+                dekopon_core::warn_event!(
+                    target: "dekopon_brokerd::registry",
+                    event: "provider_registry_get_retry",
+                    class: "connection-closed-before-headers",
+                    operation = operation.label()
+                );
+                return attempt(remaining).await;
+            }
+            result
+        };
+        let mut response = send(cached.as_ref()).await?;
         if response.status() == StatusCode::UNAUTHORIZED {
             let challenge = Self::bearer_challenge(response.headers()).map_err(|error| {
                 ProviderManagerError::RegistryStatus {
@@ -1749,9 +1759,7 @@ impl RegistryClient {
             let token = self.fetch_token(reference, &challenge).await?;
             self.tokens.lock().insert(key, token.clone());
             authentication = RegistryAuthentication::Bearer;
-            response = self
-                .send_request(method, url, accept, Some(&token), operation)
-                .await?;
+            response = send(Some(&token)).await?;
         }
         Self::require_success(response, operation, authentication).await
     }
@@ -1798,16 +1806,16 @@ impl RegistryClient {
         &self,
         method: Method,
         url: Url,
-        accept: Option<&str>,
         token: Option<&RegistryToken>,
         operation: RegistryOperation,
+        timeout: Duration,
     ) -> Result<reqwest::Response, ProviderManagerError> {
-        let mut request = self
-            .client
-            .request(method, url)
-            .timeout(REGISTRY_OPERATION_TIMEOUT);
-        if let Some(accept) = accept {
-            request = request.header(ACCEPT, accept);
+        let mut request = self.client.request(method, url).timeout(timeout);
+        match operation {
+            RegistryOperation::Manifest => {
+                request = request.header(ACCEPT, OCI_MANIFEST_MEDIA_TYPE)
+            }
+            RegistryOperation::Blob | RegistryOperation::Token => {}
         }
         if let Some(token) = token {
             let value = HeaderValue::from_str(&format!("Bearer {}", token.0))
@@ -1862,7 +1870,13 @@ impl RegistryClient {
             );
         }
         let response = self
-            .send_request(Method::GET, realm, None, None, RegistryOperation::Token)
+            .send_request(
+                Method::GET,
+                realm,
+                None,
+                RegistryOperation::Token,
+                REGISTRY_OPERATION_TIMEOUT,
+            )
             .await?;
         let response = Self::require_success(
             response,
@@ -2714,6 +2728,14 @@ fn absolute(path: &Path) -> Result<PathBuf, ProviderManagerError> {
         .map_err(|source| {
             ProviderManagerError::io("could not determine the current directory", source)
         })
+}
+
+fn early_close(error: &reqwest::Error) -> bool {
+    std::iter::successors(std::error::Error::source(error), |cause| cause.source()).any(|cause| {
+        cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+    })
 }
 
 fn registry_redirect_policy(plaintext: BTreeSet<String>) -> reqwest::redirect::Policy {

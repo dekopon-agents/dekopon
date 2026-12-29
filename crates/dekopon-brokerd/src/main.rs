@@ -508,7 +508,9 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
                     timestamps: false,
                 },
                 writer: ConsoleWriter::Stderr,
-                filter: ConsoleFilter::Environment("error".to_owned()),
+                filter: ConsoleFilter::Environment(
+                    "error,dekopon_brokerd::registry=warn".to_owned(),
+                ),
             });
             observed(install, execute_check(check), None).await
         }
