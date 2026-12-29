@@ -57,13 +57,14 @@ WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:0
 The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm. A repeat keeps its time in UTC, so it moves an hour when the person's clocks change. Times missed while the gateway was down come once, late, and then it's back on time.
 
     wake on https://github.com/owner/repo/issues/42 --comments 'Answer questions here.' --asked
+    wake on https://github.com/owner/repo/discussions/42 'Tell me when an answer is chosen.'
     wake on https://github.com/owner/repo/tree/main 'Tell me here when the build on main breaks.'
     wake on https://github.com/owner/repo/pull/42 'Fix what failed.'
     wake on https://github.com/acme/widget/issues/42 https://github.com/acme/widget/issues/43 'Report which issue closed.' --asked
 
 /tree/main or /commits/main follows every workflow on exactly that branch, including any slashes in the name. /actions/workflows/ci.yml follows that file on the default branch. Use --where branch=release/1.2 to replace the workflow branch. Both links ignore forks and keep watching until cancellation or expiry.
 
-Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Discussions can't be followed yet. With --comments each new conversation comment on an issue or pull request can cost a separate turn as its registered writer. Everyone in the watching chat or thread can read the reply. Inline reviews stay quiet. Omit --comments on renewal to stop taking comments. To change only the note, give the same links and repeat any --comments, --where branch, --where conclusion and --script options you used. Omitted filters return to their defaults. Omit --script to remove it.
+Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. /discussions/42 wakes on a chosen answer and ends on close. With --comments, each registered writer's new comment on a discussion, issue or pull request can cost a separate turn as that writer. Everyone in the watching chat or thread can read the reply. Inline reviews stay quiet. Omit --comments on renewal to stop taking comments. To change only the note, give the same links and repeat any --comments, --where branch, --where conclusion and --script options you used. Omitted filters return to their defaults. Omit --script to remove it.
 
 With --script, each matching run (including passes unless --where conclusion narrows it) triggers a read-only check without a model. $PREV is empty. Exit 1 gets one more look a minute later, then the batch is forgotten. Runs arriving meanwhile share the next check. Each exit 0 costs a turn with the events and output, even for identical results from separate late runs. Closing and expiry wake you directly.
 
@@ -273,7 +274,7 @@ impl fmt::Display for SubscriptionSummary {
             if self.links.iter().any(GithubLink::accepts_comments) {
                 write!(
                     f,
-                    "\nClosing ends each issue or pull request link. {}",
+                    "\nClosing ends each issue, pull request or discussion link. {}",
                     details.comment_status()
                 )?;
             }
@@ -379,8 +380,6 @@ pub enum WakeRefusal {
         kind: &'static str,
         owner: String,
     },
-    #[error("{0}: discussions can't be followed yet. Use wake when.")]
-    Discussion(GithubLink),
     #[error(
         "{link} already belongs to subscription {id}. Use wake subscriptions to see its links and renew them together."
     )]
@@ -431,7 +430,6 @@ impl WakeRefusal {
             Self::SubscriptionsFull { .. } => "subscriptions-full",
             Self::NotSent { .. } => "not-sent",
             Self::Overlap { .. } => "overlap",
-            Self::Discussion(_) => "discussion",
             Self::RunsNotRouted(_) => "runs-not-routed",
             Self::MappedChannelRequired => "mapped-channel-required",
             Self::NoteTooLong { .. } => "note-too-long",
@@ -541,7 +539,7 @@ fn repeat_interval(value: &str) -> Result<NonZeroU32, InvalidWhen> {
     NonZeroU32::new(seconds).ok_or(InvalidWhen::Duration)
 }
 
-const FORMS: &str = "Use 1 to 16 links like https://github.com/owner/repo/pull/42, /issues/42, /actions/runs/981[/attempts/2], /actions/workflows/ci.yml, /tree/main or /commits/main and one quoted note. Leave off queries.";
+const FORMS: &str = "Use 1 to 16 links like https://github.com/owner/repo/pull/42, /issues/42, /discussions/42, /actions/runs/981[/attempts/2], /actions/workflows/ci.yml, /tree/main or /commits/main and one quoted note. Leave off queries.";
 
 #[derive(Parser)]
 #[command(
@@ -792,7 +790,7 @@ impl WatchDetails<'_> {
 
     fn comment_status(&self) -> &'static str {
         if self.comments {
-            "New issue and pull request conversation comments wake separately as their registered writers. Everyone in the watching chat or thread can read replies. Inline reviews stay quiet."
+            "New discussion, issue and pull request conversation comments wake separately as their registered writers. Everyone in the watching chat or thread can read replies. Inline reviews stay quiet."
         } else {
             "Comments stay quiet."
         }
@@ -863,7 +861,9 @@ impl WatchDetails<'_> {
                         "completion, even on success, {action} and ends this link. Check now: gh run view {id}{flag} -R {repository}"
                     )
                 }
-                GithubLink::Discussion(_) => continue,
+                GithubLink::Discussion(_) => {
+                    "a chosen answer wakes you. Closing wakes you and ends this link.".to_owned()
+                }
             };
             lines.push(format!("{link}: {detail}"));
         }
@@ -1086,7 +1086,7 @@ pub(crate) fn wake(
             let mut request = SubscriptionRequest::read(values, &filter, script, asked)?;
             if comments && !request.links.iter().any(GithubLink::accepts_comments) {
                 return Err(CommandFailure::usage(
-                    "--comments needs an issue or pull request. Add an /issues/42 or /pull/42 link or leave --comments off.",
+                    "--comments needs an issue, pull request or discussion. Add an /issues/42, /pull/42 or /discussions/42 link or leave --comments off.",
                 ));
             }
             request.comments = comments;
@@ -1116,9 +1116,6 @@ pub(crate) fn wake(
                 authorize(context, WATCH_CAPABILITY, serde_json::json!({}))?;
             }
             for link in &request.links {
-                if matches!(link, GithubLink::Discussion(_)) {
-                    continue;
-                }
                 let extra = (request.comments && link.accepts_comments())
                     .then_some(FOLLOW_COMMENTS_CAPABILITY);
                 for capability in std::iter::once(link.capability()).chain(extra) {
@@ -1259,6 +1256,7 @@ mod tests {
             ("pull/42/checks", "pull/42"),
             ("pull/42#discussion", "pull/42"),
             ("issues/42#comment", "issues/42"),
+            ("discussions/42#discussioncomment-123", "discussions/42"),
             ("actions/runs/981/job/7", "actions/runs/981"),
             ("actions/workflows/CI.yaml", "actions/workflows/CI.yaml"),
             ("tree/release/1.2", "tree/release/1.2"),

@@ -330,15 +330,25 @@ impl<'de> Deserialize<'de> for GithubLink {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommentKind {
+    #[default]
+    Issue,
+    Discussion,
+}
+
 impl GithubLink {
-    pub const fn accepts_comments(&self) -> bool {
+    pub const fn comment_target(&self) -> Option<(CommentKind, &PullRequestRef)> {
         match self {
-            Self::Issue(_) | Self::Pull(_) => true,
-            Self::Run { .. }
-            | Self::Branch { .. }
-            | Self::Workflow { .. }
-            | Self::Discussion(_) => false,
+            Self::Issue(target) | Self::Pull(target) => Some((CommentKind::Issue, target)),
+            Self::Discussion(target) => Some((CommentKind::Discussion, target)),
+            Self::Run { .. } | Self::Branch { .. } | Self::Workflow { .. } => None,
         }
+    }
+
+    pub const fn accepts_comments(&self) -> bool {
+        self.comment_target().is_some()
     }
 
     pub fn event(&self) -> WakeEvent {
@@ -453,7 +463,16 @@ impl FromStr for GithubLink {
                 Ok(Self::Pull(target(n)?))
             }
             ["issues", n] => Ok(Self::Issue(target(n)?)),
-            ["discussions", n] if fragment.is_none() => Ok(Self::Discussion(target(n)?)),
+            ["discussions", n] => {
+                if let Some(fragment) = fragment {
+                    number(
+                        fragment
+                            .strip_prefix("discussioncomment-")
+                            .ok_or(LinkError::Path)?,
+                    )?;
+                }
+                Ok(Self::Discussion(target(n)?))
+            }
             ["actions", "workflows", file] if fragment.is_none() => Ok(Self::Workflow {
                 repository,
                 file: WorkflowFile::new(&percent_decode_str(file).decode_utf8()?)

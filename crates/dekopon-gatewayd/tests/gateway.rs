@@ -898,6 +898,25 @@ when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" && ({
 "#).unwrap();
     }
     if let Some(settings) = &timing.subscriptions {
+        if settings.route_events.is_some() {
+            broker["identities"][0]["attestor"]["namespaces"]
+                .as_array_mut()
+                .unwrap()
+                .extend([
+                    json!("drn:github:repo:acme:*"),
+                    json!("drn:github:repo-id::*"),
+                ]);
+            broker["principals"]["widget"] =
+                json!({"subjects":["drn:github:repo:acme:widget"],"use":["triage"]});
+            broker["toolSets"]["triage"] =
+                json!({"agents":["triage"],"actions":["cli-probe.upper"]});
+            policies.push_str(r#"
+@id("widget-triage")
+permit(principal == Dekopon::Principal::"widget", action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"triage");
+@id("widget-read")
+permit(principal == Dekopon::Principal::"widget", action == Dekopon::Action::"cli-probe.upper", resource == Dekopon::Provider::"cli-probe") when { context.agent == "triage" };
+"#);
+        }
         broker["identities"][0]["attestor"]["namespaces"]
             .as_array_mut()
             .unwrap()
