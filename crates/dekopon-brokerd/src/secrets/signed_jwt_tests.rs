@@ -2088,6 +2088,7 @@ async fn check_and_load_report_wrong_sources_overlaps_and_claim_conflicts_togeth
     }
     doc["secrets"][2]["source"]["claims"] = claims;
     doc["secrets"][1]["source"]["ttl"] = json!("{{ .ttl }}");
+    doc["secrets"][1]["source"]["aud"] = json!("{{ .aud }}");
     let [check, _] = check_and_load(&path, &doc).await;
     check.unwrap();
     doc["secrets"][1]["source"]["claims"] = doc["secrets"][2]["source"]["claims"].clone();

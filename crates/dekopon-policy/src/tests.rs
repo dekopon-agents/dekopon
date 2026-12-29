@@ -469,7 +469,8 @@ fn a_body_condition_admits_the_pinned_value_denies_others_and_denies_an_opaque_b
             input,
         )
     };
-    for body in [DECIDE_BODY, CHAT_BODY] {
+    let long_chat = CHAT_BODY.replace("evidence", &"evidence".repeat(512));
+    for body in [DECIDE_BODY, CHAT_BODY, &long_chat] {
         let allowed = decide("/api/alpha/decisions", body.to_owned());
         assert!(allowed.allowed && !allowed.errors_present, "{allowed:?}");
         assert_eq!(allowed.opaque_body, None);

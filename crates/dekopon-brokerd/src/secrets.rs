@@ -1113,7 +1113,7 @@ impl MapResolver {
                 read_private_file(path, self.expected_uid, HARD_MAX_SOURCE_RESPONSE_BYTES).await
             }
             SecretSource::KubernetesProjection { root, key, .. } => {
-                read_kubernetes_projection(root, key).await
+                read_kubernetes_projection(root, key, MountedFile::mounted_read_only).await
             }
             SecretSource::OAuth2Refresh {
                 record_path,
@@ -1366,8 +1366,14 @@ impl MapResolver {
                 timeout_ms,
                 ..
             } => {
-                let token =
-                    parse_token(read_kubernetes_projection(bootstrap_root, token_key).await?)?;
+                let token = parse_token(
+                    read_kubernetes_projection(
+                        bootstrap_root,
+                        token_key,
+                        MountedFile::mounted_read_only,
+                    )
+                    .await?,
+                )?;
                 let mut url = endpoint_url(endpoint, false)?;
                 url.path_segments_mut()
                     .map_err(|source| classified(SourceError::Config, &source))?
@@ -2158,7 +2164,7 @@ async fn local_findings(entries: &[SecretEntry], uid: u32) -> LocalFindings {
             SecretSource::KubernetesProjection { root, key, .. } => (
                 "kubernetesProjection",
                 root.join(key),
-                read_kubernetes_projection(root, key)
+                read_kubernetes_projection(root, key, MountedFile::mounted_read_only)
                     .await
                     .map_err(MaterialError::from),
             ),
@@ -3306,7 +3312,7 @@ async fn kubernetes_client(
     ca_key: &str,
     timeout: Duration,
 ) -> Result<reqwest::Client, SourceError> {
-    let pem = read_kubernetes_projection(root, ca_key).await?;
+    let pem = read_kubernetes_projection(root, ca_key, MountedFile::mounted_read_only).await?;
     let certificates = reqwest::Certificate::from_pem_bundle(&pem)
         .map_err(|source| classified(SourceError::Config, &source))?;
     if certificates.is_empty() {
@@ -3477,7 +3483,11 @@ fn unread(error: &std::io::Error) -> SourceError {
     }
 }
 
-async fn read_kubernetes_projection(root: &Path, key: &str) -> Result<Vec<u8>, SourceError> {
+async fn read_kubernetes_projection(
+    root: &Path,
+    key: &str,
+    read_only: impl FnOnce(&Path) -> Result<bool, ProjectionError>,
+) -> Result<Vec<u8>, SourceError> {
     validate_absolute(root).map_err(|source| classified(SourceError::Config, &source))?;
     validate_one_component(key).map_err(|source| classified(SourceError::Config, &source))?;
     let root_metadata = tokio::fs::symlink_metadata(root)
@@ -3487,17 +3497,17 @@ async fn read_kubernetes_projection(root: &Path, key: &str) -> Result<Vec<u8>, S
     if !root_metadata.is_dir() {
         return Err(SourceError::Insecure);
     }
-    if root_metadata.permissions().mode() & 0o022 != 0 {
-        // Kubelet's AtomicWriter root is commonly mode 01777; that's safe only because the chart
-        // always mounts it read-only, otherwise another process could swap data mid-snapshot.
-        let filesystem =
-            rustix::fs::statvfs(root).map_err(|source| classified(SourceError::Io, &source))?;
-        if !filesystem
-            .f_flag
-            .contains(rustix::fs::StatVfsMountFlags::RDONLY)
-        {
-            return Err(SourceError::Insecure);
-        }
+    // Kubelet's AtomicWriter root is commonly mode 01777; that's safe only because the chart
+    // always mounts it read-only, otherwise another process could swap data mid-snapshot.
+    if root_metadata.permissions().mode() & 0o022 != 0
+        && !read_only(root).map_err(|error| match error {
+            ProjectionError::Io { source, .. } => classified(SourceError::Io, &source),
+            ProjectionError::Untrusted { .. } | ProjectionError::Switched { .. } => {
+                classified(SourceError::Insecure, &error)
+            }
+        })?
+    {
+        return Err(SourceError::Insecure);
     }
     let target = tokio::fs::read_link(root.join("..data"))
         .await

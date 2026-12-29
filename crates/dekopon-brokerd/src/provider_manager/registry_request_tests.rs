@@ -464,7 +464,7 @@ async fn sync_recovers_an_early_close_on_manifest_and_authenticated_blob_gets() 
     };
     let issuer = LoopbackServer::once(&crate::test_tls::response(
         "200 OK",
-        r#"{"token":"fixture"}"#,
+        r#"{"token":"fixture","access_token":"fixture"}"#,
     ));
     let registry = LoopbackServer::sequence([
         Vec::new(),

@@ -83,6 +83,7 @@ pub(super) fn chatgpt_auth_document() -> String {
 
     let payload = URL_SAFE_NO_PAD.encode(
         serde_json::to_vec(&serde_json::json!({
+            "scope": "read write ".repeat(135),
             "https://api.openai.com/auth": {"chatgpt_account_id": "acct-fixture"}
         }))
         .expect("serialize JWT fixture"),

@@ -176,8 +176,11 @@ fn resolver(path: &Path, endpoint: &str, suffixes: &[&str]) -> MapResolver {
 fn success() -> (&'static str, String) {
     (
         "200 OK",
-        json!({"access_token":NEW_ACCESS,"refresh_token":NEW_REFRESH,"expires_in":3600})
-            .to_string(),
+        json!({
+            "access_token": NEW_ACCESS, "refresh_token": NEW_REFRESH,
+            "expires_in": 3600, "id_token": "i".repeat(2048)
+        })
+        .to_string(),
     )
 }
 
