@@ -17,8 +17,8 @@ use thiserror::Error;
 
 use crate::{
     config::{
-        GithubEvent, GithubRunsWithoutPullRequest, MemoryKnobs, MemoryPolicy, ModelConfig,
-        ResolvedConfig, ResolvedLiveness, ResolvedRoute, Steering, render_problems,
+        GithubEvent, MemoryKnobs, MemoryPolicy, ModelConfig, ResolvedConfig, ResolvedLiveness,
+        ResolvedRoute, Steering, render_problems,
     },
     follow::FollowTable,
     progress::ProgressDetail,
@@ -33,7 +33,6 @@ pub(crate) struct BoundRoute {
     pub conversation: ConversationMatch,
     pub subjects: Option<Vec<Subject>>,
     pub github_events: Option<Vec<GithubEvent>>,
-    pub github_runs_without_pull_request: GithubRunsWithoutPullRequest,
     pub agent: AgentId,
     pub description: String,
     pub model_class: Option<String>,
@@ -348,7 +347,6 @@ impl RoutingTable {
                 conversation: route.conversation.clone(),
                 subjects: route.subjects.clone(),
                 github_events: route.github_events.clone(),
-                github_runs_without_pull_request: route.github_runs_without_pull_request,
                 agent: route.agent.clone(),
                 description: agent.spec.description.clone(),
                 model_class: agent.spec.model_class.clone(),

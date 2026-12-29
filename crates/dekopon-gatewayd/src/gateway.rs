@@ -379,12 +379,12 @@ impl CurrentGeneration {
         conversation: &Conversation,
         subject: &Subject,
         event: GithubEvent,
-    ) -> Option<config::GithubRunsWithoutPullRequest> {
+    ) -> bool {
         self.0
             .load()
             .routes
             .github_route(transport, conversation, subject, event)
-            .map(|route| route.github_runs_without_pull_request)
+            .is_some()
     }
 }
 

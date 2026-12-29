@@ -116,6 +116,15 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
         let error = load(directory.path(), &bad).await.unwrap_err();
         assert!(matches!(error, ConfigError::Decode { .. }), "{error:?}");
     }
+    for setting in ["all", "failed"] {
+        let mut bad = doc.clone();
+        bad["routes"][0]["githubEvents"] = json!(["workflow_run"]);
+        bad["routes"][0]["githubRunsWithoutPullRequest"] = json!(setting);
+        assert!(matches!(
+            load(directory.path(), &bad).await,
+            Err(ConfigError::Decode { .. })
+        ));
+    }
     for events in [
         json!(null),
         json!([]),
@@ -179,37 +188,6 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
         &load(directory.path(), &bad).await.unwrap_err(),
         |p| matches!(p, ConfigProblem::InvalidRouteConversation { .. })
     ));
-}
-
-#[tokio::test]
-async fn a_runs_setting_is_refused_on_a_route_that_does_not_list_workflow_run() {
-    let directory = catalog_root();
-    let mut doc = document(directory.path());
-    doc["transports"][0] = json!({"kind": "githubWebhook", "name": "github", "bind": "127.0.0.1:9080", "secretEnv": "PATH"});
-    doc["routes"][0]["transport"] = json!("github");
-    doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
-    doc["routes"][0]["conversation"] =
-        json!({"kind": ["channel"], "container": "owner", "ids": ["owner.repo"]});
-    doc["routes"][0]["githubEvents"] = json!(["workflow_run"]);
-    let mut second = doc["routes"][0].clone();
-    second["conversation"]["ids"] = json!(["owner.other"]);
-    doc["routes"].as_array_mut().unwrap().push(second);
-    for setting in ["all", "failed"] {
-        doc["routes"][1]["githubRunsWithoutPullRequest"] = json!(setting);
-        doc["routes"][1]["githubEvents"] = json!(["workflow_run"]);
-        load(directory.path(), &doc).await.unwrap();
-        doc["routes"][1]["githubEvents"] = json!(["pull_request", "workflow_job"]);
-        assert!(
-            reports(
-                &load(directory.path(), &doc).await.unwrap_err(),
-                |problem| matches!(
-                    problem,
-                    ConfigProblem::GithubRunsWithoutWorkflowRun { route: 1 }
-                )
-            ),
-            "{setting}"
-        );
-    }
 }
 
 async fn signed_github_request(
