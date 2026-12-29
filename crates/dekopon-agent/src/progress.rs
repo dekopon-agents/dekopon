@@ -416,8 +416,8 @@ pub enum CancelSource {
 pub trait ProgressSink: Send + Sync {
     fn emit(&self, event: ProgressEvent);
 
-    // Called before the note is emitted, which is what moves the checklist.
-    fn unmoved_checklist(&self, _note: &ProgressNote) -> Option<String> {
+    fn note(&self, text: ProgressNote, eta: Option<Duration>) -> Option<String> {
+        self.emit(ProgressEvent::Note { text, eta });
         None
     }
 

@@ -723,9 +723,7 @@ mod tests {
         };
         let file = admitted.run.file.clone().unwrap();
         jobs.seal();
-        admitted
-            .run
-            .finish_with_trace(done, None, tracing::Span::none());
+        admitted.run.finish(done);
         let job = Recovered::read(
             file.path.clone(),
             JobId::new(1),

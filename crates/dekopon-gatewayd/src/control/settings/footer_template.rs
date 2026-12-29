@@ -624,6 +624,18 @@ async fn a_refused_template_says_why_and_leaves_the_old_one() {
     let fixture = Fixture::new().await;
     let slack = in_chat(ChatTransportKind::Slack);
     fixture.set(&slack, "kept").await;
+    assert_eq!(
+        fixture
+            .patch(
+                &slack,
+                json!({"set":{"footerTemplate":"new","progressDetail":"plain"}})
+            )
+            .await,
+        (
+            StatusCode::CONFLICT,
+            "this gateway saves no settings, so nothing changed".into()
+        )
+    );
     for (patch, reason) in [
         (
             json!({"set":{"footerTemplate":"{{ frist_token }}"}}),

@@ -58,7 +58,7 @@ use crate::{
         Change, Collection, Definition, Files, FinishedFile, FinishedFiles, JobPart, JobRouting,
         LocalJobs, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Stored, Writer, WrittenFiles,
     },
-    limits::{Budget, OutputBuffer, OutputStream},
+    limits::{Audience, Budget, OutputBuffer, OutputStream},
     parser::{ParseError, Refusal, Script, arithmetic_integer, parse_subscript},
     value::display,
 };
@@ -851,6 +851,10 @@ fn execute(
 ) -> (OutputBuffer, ExitCode) {
     let limits = budget.limits;
     let script = Arc::new(script);
+    let routing = match budget.audience {
+        Audience::Child => JobRouting::Separate,
+        Audience::Model | Audience::Internal => JobRouting::Combined,
+    };
     let mut evaluator = Evaluator {
         script: Arc::clone(&script),
         invoker,
@@ -880,7 +884,10 @@ fn execute(
         counters: telemetry::ScriptCounters::default(),
         last_status: ExitCode::SUCCESS,
         last_substitution_status: ExitCode::SUCCESS,
-        jobs: ScriptJobs::default(),
+        jobs: ScriptJobs {
+            routing,
+            ..Default::default()
+        },
         stopped_calls: Vec::new(),
     };
     let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {

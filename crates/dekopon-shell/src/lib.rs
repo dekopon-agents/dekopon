@@ -632,9 +632,11 @@ impl Interpreter {
         invoker: &dyn CapabilityInvoker,
         tree: &TreeContext,
     ) -> ChildOutcome {
+        let mut child_tree = tree.clone();
+        child_tree.origin = dekopon_process::ScriptOrigin::Child;
         let child = script_process::Script {
             invoker,
-            budget: limits::Budget::start_tree(self.limits, tree.clone())
+            budget: limits::Budget::start_tree(self.limits, child_tree)
                 .read_by(limits::Audience::Child),
         };
         let stdin = stdin.and_then(|ChildStdin(reader)| reader.into_socket());
