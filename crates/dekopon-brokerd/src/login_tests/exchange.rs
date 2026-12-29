@@ -100,6 +100,7 @@ async fn the_exchange_is_bound_to_the_caller_and_only_the_service_token_reaches_
         assert!(endpoint.requests.try_recv().is_err());
         let get = String::from_utf8(service.api.requests.try_recv().unwrap()).unwrap();
         assert!(get.starts_with("GET /items HTTP/1.1\r\n"));
+        assert!(subjects.iter().all(|subject| !get.contains(subject)));
         assert_eq!(Heard::new(get.into_bytes()).authorization, bearer(expected));
         assert!(service.api.requests.try_recv().is_err());
     }
@@ -109,8 +110,67 @@ async fn the_exchange_is_bound_to_the_caller_and_only_the_service_token_reaches_
     assert!(subjects.iter().all(|subject| !trace.contains(subject)));
 }
 
+#[tokio::test]
+async fn early_renewal_never_repeats_a_bearer_in_the_error_field() {
+    use tracing::instrument::WithSubscriber as _;
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 2);
+    let endpoint = TokenApi::serving(
+        &tls,
+        vec![
+            granted(TOKEN_A),
+            response("400 Bad Request", &json!({"error":TOKEN_A}).to_string()),
+        ],
+    );
+    let (deployment, _) = deployment(&tls, &service, &endpoint.endpoint);
+    let broker = deployment.serving().await;
+    assert_eq!(
+        visit(&broker, FETCH, &service.authority).await,
+        (Succeeded, None)
+    );
+    assert_eq!(service.authorizations(), [bearer(TOKEN_A)]);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(110)).await;
+    tokio::time::resume();
+    let capture = CaptureLayer::workspace();
+    let (result, printed) = run(
+        &broker.active(),
+        FETCH,
+        json!({"uri":format!("https://{}/items", service.authority),"catchError":true}),
+        Some(LOGIN_A),
+    )
+    .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+    .await;
+    assert_eq!(result.result.outcome, Failed);
+    let detail = result.result.detail.unwrap().message;
+    let trace = capture.text();
+    assert_eq!(
+        [
+            detail.contains(TOKEN_A),
+            trace.contains(TOKEN_A),
+            printed.contains(TOKEN_A)
+        ],
+        [false; 3]
+    );
+    assert_eq!(
+        detail,
+        format!(
+            "{LOGIN_A}: the token endpoint returned HTTP 400 Bad Request. Ask the operator to check this login."
+        )
+    );
+    assert!(trace.contains(&detail));
+    assert_eq!(endpoint.requests.try_iter().count(), 2);
+    assert!(service.api.requests.try_recv().is_err());
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_late_unauthorized_response_leaves_the_replacement_cached() {
+async fn a_late_unauthorized_response_evicts_only_the_rejected_bearer() {
+    for (replacement, exchanges) in [(TOKEN_B, 2), (TOKEN_A, 3)] {
+        late_unauthorized(replacement, exchanges).await;
+    }
+}
+
+async fn late_unauthorized(replacement: &str, exchanges: usize) {
     let tls = TestTls::new();
     let (started, waiting) = tokio::sync::oneshot::channel();
     let (release, resume) = std::sync::mpsc::sync_channel(1);
@@ -131,7 +191,10 @@ async fn a_late_unauthorized_response_leaves_the_replacement_cached() {
             response("200 OK", "{}"),
         ],
     );
-    let endpoint = TokenApi::serving(&tls, vec![granted(TOKEN_A), granted(TOKEN_B)]);
+    let endpoint = TokenApi::serving(
+        &tls,
+        vec![granted(TOKEN_A), granted(replacement), granted(TOKEN_B)],
+    );
     let (mut deployment, _) = deployment(&tls, &service, &endpoint.endpoint);
     let both = json!([service.authority, slow_host]);
     deployment.document["capabilities"]["http-probe"]["constraints"]["http"]["allowedHosts"] =
@@ -164,9 +227,9 @@ async fn a_late_unauthorized_response_leaves_the_replacement_cached() {
     );
     assert_eq!(
         service.authorizations(),
-        [bearer(TOKEN_A), bearer(TOKEN_B), bearer(TOKEN_B)]
+        [bearer(TOKEN_A), bearer(replacement), bearer(TOKEN_B)]
     );
-    assert_eq!(endpoint.requests.try_iter().count(), 2);
+    assert_eq!(endpoint.requests.try_iter().count(), exchanges);
 }
 
 #[tokio::test]
@@ -276,24 +339,35 @@ async fn separate_people_agents_logins_and_bindings_never_reuse_an_exchange() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_exchange_names_the_login_without_sending_the_request() {
+    use tracing::instrument::WithSubscriber as _;
     let tls = TestTls::new();
     let service = Service::ok(&tls, 1);
     let endpoint = TokenApi::serving(&tls, vec![
         response("400 Bad Request", r#"{"error":"invalid_grant","error_description":"private details"}"#),
+        response("400 Bad Request", r#"{"error":"invalid_target"}"#),
         response("400 Bad Request", &json!({"error":TOKEN_A,"access_token":TOKEN_A}).to_string()),
+        response("400 Bad Request", r#"{"error":"private_error"}"#),
         response("200 OK", r#"{"access_token":"invalid"}"#),
         response("200 OK", "private details"),
+        response("200 OK", r#"{"expires_in":"private details"}"#),
         response("200 OK", "{}"),
+        response("200 OK", &" ".repeat(64 * 1024 + 1)),
         format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {}/redirect\r\nContent-Length: 0\r\n\r\n",service.api.endpoint).into_bytes(),
     ]);
     let (deployment, _) = deployment(&tls, &service, &endpoint.endpoint);
     let broker = deployment.serving().await;
+    let capture = CaptureLayer::workspace();
+    let subscriber = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
     for cause in [
         "refused the exchange (invalid_grant)",
+        "refused the exchange (invalid_target)",
+        "returned HTTP 400 Bad Request",
         "returned HTTP 400 Bad Request",
         "returned an unusable access token",
         "returned an invalid response",
+        "returned an invalid response",
         "returned no access token",
+        "response was too large",
         "returned HTTP 307 Temporary Redirect",
     ] {
         let (result, printed) = run(
@@ -302,6 +376,7 @@ async fn a_failed_exchange_names_the_login_without_sending_the_request() {
             json!({"uri":format!("https://{}/items", service.authority),"catchError":true}),
             Some(LOGIN_A),
         )
+        .with_subscriber(subscriber.clone())
         .await;
         assert_eq!(result.result.outcome, Failed);
         assert_eq!(result.result.error.as_deref(), Some("secret-resolution"));
@@ -310,6 +385,48 @@ async fn a_failed_exchange_names_the_login_without_sending_the_request() {
             format!("{LOGIN_A}: the token endpoint {cause}. Ask the operator to check this login.")
         );
         assert!(!printed.contains("private details"));
+        assert_eq!(endpoint.requests.try_iter().count(), 1);
+        assert!(service.api.requests.try_recv().is_err());
+    }
+    let trace = capture.text();
+    assert!(!trace.contains("private details") && !trace.contains(TOKEN_A));
+    assert!(trace.contains("json.line") && trace.contains("json.column"));
+    assert!(trace.contains("token secret is shorter than the 16-byte minimum"));
+    assert!(capture.records().iter().any(|record| matches!(
+        record,
+        dekopon_test_support::Record::Span { name: "broker.credential.exchange", .. }
+            if record.field("otel.status_code") == Some("error")
+    )));
+}
+
+#[tokio::test]
+async fn temporary_exchange_failures_advise_retry_without_replaying() {
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 1);
+    let endpoint = TokenApi::serving(
+        &tls,
+        vec![
+            response("408 Request Timeout", "{}"),
+            response("400 Bad Request", r#"{"error":"temporarily_unavailable"}"#),
+            response("400 Bad Request", r#"{"error":"rate_limited"}"#),
+        ],
+    );
+    let (deployment, _) = deployment(&tls, &service, &endpoint.endpoint);
+    let broker = deployment.serving().await;
+    for cause in [
+        "returned HTTP 408 Request Timeout",
+        "refused the exchange (temporarily_unavailable)",
+        "refused the exchange (rate_limited)",
+    ] {
+        assert_eq!(
+            visit(&broker, FETCH, &service.authority).await,
+            (
+                Failed,
+                Some(format!(
+                    "{LOGIN_A}: the token endpoint {cause}. Try again in a few minutes."
+                ))
+            )
+        );
         assert_eq!(endpoint.requests.try_iter().count(), 1);
         assert!(service.api.requests.try_recv().is_err());
     }
