@@ -1697,44 +1697,31 @@ fn classify_policies(
                     if reserved_action(&value) || action_groups.contains_key(&value) {
                         continue;
                     }
-                    if provider_group(&value, PROVIDER_GROUP_SUFFIX)
-                        || provider_group(&value, READ_ONLY_GROUP_SUFFIX)
-                    {
-                        if handling == Handling::Refuse {
+                    let kind = match value.parse::<CapabilityId>() {
+                        Ok(capability) if world.capabilities.contains_key(&capability) => {
+                            referenced_capabilities.insert(capability);
+                            continue;
+                        }
+                        Ok(_) if handling == Handling::Tolerate => UnresolvedKind::Capability,
+                        Err(_)
+                            if handling == Handling::Tolerate
+                                && (provider_group(&value, PROVIDER_GROUP_SUFFIX)
+                                    || provider_group(&value, READ_ONLY_GROUP_SUFFIX)) =>
+                        {
+                            UnresolvedKind::ActionGroup
+                        }
+                        Ok(_) | Err(_) => {
                             return Err(PolicyBuildError::UnknownAction {
                                 policy: id.clone(),
                                 action: value,
                             });
                         }
-                        unresolved.push(UnresolvedName {
-                            policy: id.clone(),
-                            name: value,
-                            kind: UnresolvedKind::ActionGroup,
-                        });
-                        continue;
-                    }
-                    let parsed = value.parse::<CapabilityId>().ok();
-                    match parsed
-                        .clone()
-                        .filter(|capability| world.capabilities.contains_key(capability))
-                    {
-                        Some(capability) => {
-                            referenced_capabilities.insert(capability);
-                        }
-                        None => {
-                            if parsed.is_none() || handling == Handling::Refuse {
-                                return Err(PolicyBuildError::UnknownAction {
-                                    policy: id.clone(),
-                                    action: value,
-                                });
-                            }
-                            unresolved.push(UnresolvedName {
-                                policy: id.clone(),
-                                name: value,
-                                kind: UnresolvedKind::Capability,
-                            });
-                        }
-                    }
+                    };
+                    unresolved.push(UnresolvedName {
+                        policy: id.clone(),
+                        name: value,
+                        kind,
+                    });
                 }
                 AGENT_TYPE => {}
                 other => {

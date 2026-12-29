@@ -1610,25 +1610,35 @@ async fn followed_card_activity(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_first_followed_note_opens_one_card_with_prior_steps_and_requires_an_answer() {
-    for (kind, experience, detail, notes) in [
+async fn a_followed_note_shows_prior_steps_and_the_card_disappears_on_decline() {
+    for (kind, experience, detail, notes, reply) in [
         (
             ConversationKind::Thread,
             SlackExperience::Classic,
             ProgressDetail::Plain,
             &["plan: A | B", "plan: 2"][..],
+            Some(ANSWER),
         ),
         (
             ConversationKind::GroupDirectMessage,
             SlackExperience::Agent,
             ProgressDetail::Plain,
             &["Comparing"][..],
+            Some(ANSWER),
+        ),
+        (
+            ConversationKind::GroupDirectMessage,
+            SlackExperience::Agent,
+            ProgressDetail::Plain,
+            &["Comparing"][..],
+            None,
         ),
         (
             ConversationKind::GroupDirectMessage,
             SlackExperience::Agent,
             ProgressDetail::Off,
             &["plan: A | B"][..],
+            None,
         ),
     ] {
         let directory = temporary();
@@ -1645,7 +1655,7 @@ async fn the_first_followed_note_opens_one_card_with_prior_steps_and_requires_an
                     .iter()
                     .map(|note| script_call(&format!("chat-progress '{note}'"))),
             )
-            .chain([decline_reply(), answer(ANSWER)]);
+            .chain([reply.map_or_else(decline_reply, answer)]);
         let model = InterruptibleModel::at_request(turns, 3);
         let mut runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
         let mut route = route(model_config());
@@ -1673,9 +1683,8 @@ async fn the_first_followed_note_opens_one_card_with_prior_steps_and_requires_an
             assert!(result.contains(NOT_SHOWN), "{prompt:?}");
             model.release();
             session.await.unwrap();
-            let posts = slack.of("chat.postMessage");
-            assert_eq!(posts.len(), 1);
-            assert_eq!(posts[0]["text"], ANSWER);
+            assert_eq!(model.requests(), 3);
+            assert!(slack.of("chat.postMessage").is_empty());
             continue;
         }
         assert!(!result.contains(NOT_SHOWN), "{prompt:?}");
@@ -1683,11 +1692,17 @@ async fn the_first_followed_note_opens_one_card_with_prior_steps_and_requires_an
         let live = last(&slack, "chat.postMessage");
         model.release();
         session.await.unwrap();
+        let Some(reply) = reply else {
+            assert_eq!(model.requests(), 3);
+            assert_eq!(slack.of("chat.delete").len(), 1);
+            assert!(slack.thread().is_empty());
+            continue;
+        };
         assert_eq!(slack.of("chat.postMessage").len(), 2);
         assert!(!slack.of("chat.update").is_empty());
         let shown = slack.thread();
         assert_eq!(shown.len(), 2);
-        assert_eq!(shown[1]["text"], ANSWER);
+        assert_eq!(shown[1]["text"], reply);
         if notes.len() == 2 {
             assert_eq!(rows(&live), [row("A", "in_progress"), row("B", "pending")]);
             assert!(listed(&live, 0).contains("✓ Reading"));
