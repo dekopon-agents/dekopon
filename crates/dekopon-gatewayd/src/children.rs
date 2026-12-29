@@ -200,14 +200,25 @@ impl Children {
             budget,
             durable,
         );
+        let child = self.child(&parent, config, task, ticket, &running);
+        tokio::pin!(child);
         let outcome = tokio::select! {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
             () = tokio::time::sleep_until(cutoff) => {
                 running.child.cancel(subagent::CancelledBy::Deadline);
+                if running.child.started.get().is_some() {
+                    // The shell returns completed failures on cancellation, so leave half the margin for the reply.
+                    let drain = tokio::time::timeout_at(cutoff + CUTOFF_MARGIN / 2, child);
+                    match dekopon_concurrency::wait("subagent.cutoff", drain).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(reason)) => tracing::debug!(?reason, "subagent stopped at cutoff"),
+                        Err(error) => tracing::debug!(%error, "subagent still stopping at cutoff"),
+                    }
+                }
                 Err(ChildRefusal::Deadline(budget))
             },
-            answer = self.child(&parent, config, task, ticket, &running) => answer,
+            answer = &mut child => answer,
         };
         if let Some(run) = running.child.started.get() {
             run.report(&running.child, &outcome, start.elapsed());
@@ -1890,6 +1901,46 @@ pub(crate) mod tests {
                 tool_message(&model, 2).contains("[failed, script continued: job 1: gh exit 3]")
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_cut_off_mid_script_reports_the_search_that_already_failed() {
+        use crate::tests::{rendered, script_call, stub_broker};
+        let directory = crate::tests::temporary();
+        let listing = ResponseEnvelope::capabilities(
+            vec![crate::tests::capability(MESSAGE_CAPABILITY)],
+            vec!["gh".into()],
+            BTreeMap::new(),
+        );
+        let (broker, _requests) =
+            stub_broker(directory.path(), vec![listing, rendered("", "refused", 3)]).await;
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        let model = crate::tests::ModelScript::new([script_call("gh search | jq .; sleep 60")]);
+        let children = Arc::get_mut(&mut fixture.children).unwrap();
+        children.broker = broker;
+        children.models = Arc::new(ModelCache::new(Arc::new(model)));
+        let tree = fixture.tree(CUTOFF_MARGIN + Duration::from_secs(3));
+        let registered = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&registered);
+        let result = fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("review"))
+            .await;
+        assert!(
+            matches!(result, Err(ChildRefusal::Deadline(_))),
+            "{result:?}"
+        );
+        let runs = parent.origin.notes.lock().runs.snapshot();
+        fixture.drain().await;
+        let report = runs[0].to_string();
+        assert!(report.contains(" timed out after "), "{report}");
+        assert!(
+            report.contains(" · failed in its scripts: gh exit 3 · "),
+            "{report}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

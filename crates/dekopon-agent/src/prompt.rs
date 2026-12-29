@@ -2208,7 +2208,12 @@ where
                     append_failures(&mut text, &outcome);
                 }
                 let captured = text.len();
-                let exchange = record.exchange_with_receipt(call, &text, exit, receipt.clone());
+                let output = if receipt.is_some() {
+                    &text[..start]
+                } else {
+                    &outcome.output
+                };
+                let exchange = record.exchange_with_receipt(call, &text, exit, receipt.clone(), Some(output));
                 if let Some(receipt) = &receipt {
                     text.push_str(&format!("\n{receipt}\n[exit code: {}]", outcome.exit_code));
                 }

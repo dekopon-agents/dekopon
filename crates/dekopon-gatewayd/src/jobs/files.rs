@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use dekopon_agent::memory::{Item, Tool, TurnLine, TurnObserver};
+use dekopon_agent::memory::{Item, TurnLine, TurnObserver};
 use dekopon_shell::limits::{JobPrint, JobTranscript};
 use serde::{Deserialize, Serialize};
 
@@ -459,13 +459,19 @@ impl Jobs {
         let file = self.file_for(caller.subagent()?.job())?;
         Some(Arc::new(move |line| {
             let text = match line {
-                TurnLine::Item(Item::Assistant(words)) => format!("{}\n", words.text()),
-                TurnLine::Item(Item::Exchange(step)) if step.call.tool == Tool::Bash => {
-                    let result = dekopon_core::bounded_display(&step.result.text.text());
+                TurnLine::Item {
+                    item: Item::Assistant(words),
+                    ..
+                } => format!("{}\n", words.text()),
+                TurnLine::Item {
+                    item: Item::Exchange(step),
+                    script_output: Some(output),
+                } => {
+                    let result = dekopon_core::bounded_display(&output);
                     format!("{}\n{}\n", step.call.arguments.text(), result.text())
                 }
                 TurnLine::Began { .. }
-                | TurnLine::Item(_)
+                | TurnLine::Item { .. }
                 | TurnLine::Instruction(_)
                 | TurnLine::Script(_)
                 | TurnLine::Interrupted

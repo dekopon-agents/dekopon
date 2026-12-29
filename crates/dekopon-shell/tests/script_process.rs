@@ -778,6 +778,24 @@ fn a_later_call_refusal_preserves_filtered_answers() {
 }
 
 #[test]
+fn a_pipeline_stage_collecting_a_finished_job_at_its_limit_keeps_the_failure() {
+    let limits = Limits {
+        max_capability_calls: 1,
+        ..Limits::default()
+    };
+    let outcome = interpreter(limits).run(
+        "{ { gh X 2>/dev/null | jq .; echo done; } & upper more; } | cat",
+        &Provider::default(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{outcome:?}");
+    assert_eq!(
+        outcome.failed_commands.line().as_deref(),
+        Some("[failed, script continued: job 1: gh exit 3]"),
+        "{outcome:?}"
+    );
+}
+
+#[test]
 fn a_refused_file_read_preserves_finished_job_output_through_the_pipeline() {
     let limits = Limits {
         max_capability_calls: 1,

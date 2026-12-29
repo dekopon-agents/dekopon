@@ -3871,6 +3871,96 @@ async fn job_room(root: &Path, writer: &Arc<Steps>, reviewer: &Arc<Steps>) -> As
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovered_helper_steps_keep_reports_out_of_wait_and_result_output() {
+    for interrupted in [false, true] {
+        let directory = temporary();
+        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+        writer
+            .then(|_| script_call(&format!("{SPAWN} &")))
+            .then(|_| answer("Started."));
+        reviewer
+            .then(|_| {
+                script_call(&format!(
+                    "dekopon agent spawn --model second-model test | cat & wait; {SPAWN}; echo step-$((3+4))"
+                ))
+            })
+            .then(|_| answer("Nested."))
+            .then(move |_| {
+                if interrupted {
+                    script_call("sleep 60")
+                } else {
+                    answer("Checked.")
+                }
+            });
+        {
+            let room = job_room(directory.path(), &writer, &reviewer).await;
+            room.turn(&route(&room.routes, "writer"), room.inbound.clone())
+                .await;
+            if interrupted {
+                yield_until("second step", || reviewer.asked() == 3).await;
+                room.runner.jobs.seal();
+            }
+            room.runner.thread_owner.drain().await;
+            room.serving
+                .finish(&[("POST", "/v1/subagents/local-qwen"); 2])
+                .await;
+            let step = reviewer.last(2);
+            assert!(step.contains(" completed · "), "{step}");
+            assert!(
+                step.contains("[failed, script continued: job 1: dekopon exit 126]"),
+                "{step}"
+            );
+        }
+        let room = job_room(directory.path(), &writer, &reviewer).await;
+        let notices = room
+            .runner
+            .jobs
+            .recover(
+                room.calls.histories.clone(),
+                Arc::clone(&room.routes),
+                BTreeMap::new(),
+            )
+            .await;
+        assert_eq!(notices.len(), 1);
+        let jobs = room
+            .runner
+            .jobs
+            .list(&crate::jobs::JobOwner::of(&room.inbound));
+        let (outcome, _) = super::jobs_e2e::finished(&jobs[0]);
+        if interrupted {
+            assert_eq!(outcome, dekopon_process::JobOutcome::Interrupted);
+        } else {
+            assert_eq!(outcome, dekopon_process::JobOutcome::Succeeded);
+            let report = jobs[0].subagents[0].to_string();
+            assert!(
+                report.contains(" · failed in its scripts: dekopon exit 126"),
+                "{report}"
+            );
+        }
+        let anchor =
+            crate::wake::Anchor::for_job(&room.inbound, &route(&room.routes, "writer")).unwrap();
+        let limits = dekopon_process::Limits::default();
+        let invoker = super::jobs_e2e::ProbeInvoker(crate::jobs::JobContext::for_turn(
+            Arc::clone(&room.runner.jobs),
+            &room.inbound,
+            anchor,
+            room.broker.clone(),
+            limits,
+        ));
+        let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
+        let run = |script| tokio::task::block_in_place(|| shell.run(script, &invoker));
+        let result = run("jobs --result 1 | jq -r .output").output;
+        let waited = run("wait 1").output;
+        room.serving.finish(&[]).await;
+        assert_eq!(result, waited);
+        assert!(result.contains("step-7"), "{result}");
+        assert!(!result.contains("[failed, script continued:"), "{result}");
+        assert!(!result.contains("failed in its scripts:"), "{result}");
+        assert!(!result.contains(" completed · "), "{result}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_jobs_restart_notice_resumes_its_subagent_without_repeating_the_tool() {
     const RESULT: &str = "local-qwen  qwen3 [you]\n[exit code: 0]";
     let directory = temporary();

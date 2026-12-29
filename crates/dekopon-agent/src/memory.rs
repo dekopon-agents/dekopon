@@ -197,7 +197,10 @@ pub enum TurnLine<'a> {
         model: &'a ModelKey,
         opening: &'a [Item],
     },
-    Item(&'a Item),
+    Item {
+        item: &'a Item,
+        script_output: Option<&'a str>,
+    },
     // `replace_instruction` changes the first item after it was handed on.
     Instruction(Option<&'a Kept>),
     Script(&'a Call),
@@ -256,7 +259,14 @@ impl RecordBuilder {
     }
 
     fn push(&mut self, item: Item) {
-        self.tell(TurnLine::Item(&item));
+        self.push_with_output(item, None);
+    }
+
+    fn push_with_output(&mut self, item: Item, script_output: Option<&str>) {
+        self.tell(TurnLine::Item {
+            item: &item,
+            script_output,
+        });
         self.original.push(item);
     }
 
@@ -345,7 +355,7 @@ impl RecordBuilder {
     }
 
     pub(crate) fn exchange(&mut self, call: &ModelToolCall, text: &str, outcome: Outcome) {
-        self.exchange_with_receipt(call, text, outcome, None);
+        self.exchange_with_receipt(call, text, outcome, None, None);
     }
 
     pub(crate) fn exchange_with_receipt(
@@ -354,18 +364,22 @@ impl RecordBuilder {
         text: &str,
         outcome: Outcome,
         receipt: Option<dekopon_core::spool::Receipt>,
+        script_output: Option<&str>,
     ) -> ExchangeIndex {
         let tool = Tool::named(&call.function.name, self.cap);
         let result = self.capture_result(tool.kept_result(text), outcome, receipt);
         let index = ExchangeIndex(self.original.len());
-        self.push(Item::Exchange(Exchange {
-            call: Call {
-                id: call.id.clone(),
-                tool,
-                arguments: Kept::new(&call.function.arguments, usize::MAX),
-            },
-            result,
-        }));
+        self.push_with_output(
+            Item::Exchange(Exchange {
+                call: Call {
+                    id: call.id.clone(),
+                    tool,
+                    arguments: Kept::new(&call.function.arguments, usize::MAX),
+                },
+                result,
+            }),
+            script_output,
+        );
         index
     }
 

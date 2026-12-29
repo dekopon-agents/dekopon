@@ -2584,9 +2584,11 @@ impl<'a> Evaluator<'a> {
         for (id, job) in targets {
             if let Some(output) = job.output
                 && let Some(result) = job.completion.finished()
-                && let Err(error) = self.collect_local(id, job.files, output, Some(result))
             {
-                tracing::debug!(job.id = %id, ?error, "shell.job.collection_failed");
+                self.failures.read(id, &result);
+                if let Err(error) = self.collect_local(id, job.files, output, Some(result)) {
+                    tracing::debug!(job.id = %id, ?error, "shell.job.collection_failed");
+                }
             }
         }
     }
