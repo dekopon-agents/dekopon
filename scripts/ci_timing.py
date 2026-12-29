@@ -139,6 +139,10 @@ def load_groups(directory, expected, optional=()):
     return groups
 
 
+def target_prefix(key):
+    return key + ":" if key in AUX else "doc:" if key == "docs" else ""
+
+
 def measurements(groups, run, revision, attempts):
     cases = {}
     for key, row in groups.items():
@@ -169,7 +173,7 @@ def measurements(groups, run, revision, attempts):
             fields = ("venue", "lock") if key == "docs" else ("venue", "lock", "selection")
             if any(row[field] != reference[field] for field in fields):
                 raise ValueError(f"inconsistent workspace inputs for {key}")
-        prefix = key + ":" if key in AUX else "doc:" if key == "docs" else ""
+        prefix = target_prefix(key)
         roster = []
         active = 0
         if not isinstance(row["cases"], dict):
@@ -209,13 +213,22 @@ def comparison(jobs, times, cases, previous, groups):
     for k in sorted(cases):
         value, job = cases[k]
         estimate[job] -= changes.get(k, value) / workers[job]
-    targets = {key.split("::", 1)[0]: job for key, (_, job) in sorted(cases.items())}
+    targets = {}
+    for key, row in groups.items():
+        for target in row["cases"]:
+            targets.setdefault(target_prefix(key) + target, set()).add(AUX.get(key, key))
     for k in sorted(removed):
         value, job = previous[k]
         target = k.split("::", 1)[0]
-        job = targets.get(target, "gateway" if job == "builder" else job)
+        candidates = targets.get(target, {"gateway" if job == "builder" else job})
+        if len(candidates) > 1:
+            wall = "unavailable because a removed test's target is split across jobs"
+            break
+        job, = candidates
         estimate[job] += value / workers[job]
-    wall = longest(jobs, times)[0] - longest(jobs, estimate)[0]
+    else:
+        delta = longest(jobs, times)[0] - longest(jobs, estimate)[0]
+        wall = f"{delta:+.2f}s from tests alone (case deltas divided by job workers, build times held fixed)"
     deltas = {key: cases[key][0] for key in added}
     deltas.update({key: -previous[key][0] for key in removed})
     deltas.update(changes)
@@ -224,8 +237,7 @@ def comparison(jobs, times, cases, previous, groups):
                      f"{display_name(key)}" for key in largest)
     return (f"Added {len(added)} (+{plus:.2f}s), removed {len(removed)} (-{minus:.2f}s), "
             f"changed time across {len(shared)} shared tests ({sum(changes.values()):+.2f}s). "
-            f"Estimated wall change {wall:+.2f}s from tests alone (case deltas divided by job workers, "
-            f"build times held fixed).\n{detail}")
+            f"Estimated wall change {wall}.\n{detail}")
 
 
 def jobs_for(run, snapshot):
