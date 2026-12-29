@@ -680,13 +680,10 @@ impl Script {
             Ready::Job(copy) => {
                 let progress = JobProgress::for_job(&tree, &budget.limits);
                 let JobRan {
-                    assets,
-                    files,
-                    exit_code,
-                    ..
+                    assets, files, end, ..
                 } = copy.run(progress, &gateway, &budget);
                 control.hand_back(assets, files.as_ref());
-                exit_code.into()
+                end
             }
         });
         control.tell(&Message::ReturnSteps(tree.take_unused_steps()));

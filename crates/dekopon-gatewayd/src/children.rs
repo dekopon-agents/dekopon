@@ -200,14 +200,25 @@ impl Children {
             budget,
             durable,
         );
+        let child = self.child(&parent, config, task, ticket, &running);
+        tokio::pin!(child);
         let outcome = tokio::select! {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
             () = tokio::time::sleep_until(cutoff) => {
                 running.child.cancel(subagent::CancelledBy::Deadline);
+                if running.child.started.get().is_some() {
+                    // The shell returns completed failures on cancellation, so leave half the margin for the reply.
+                    let drain = tokio::time::timeout_at(cutoff + CUTOFF_MARGIN / 2, child);
+                    match dekopon_concurrency::wait("subagent.cutoff", drain).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(reason)) => tracing::debug!(?reason, "subagent stopped at cutoff"),
+                        Err(error) => tracing::debug!(%error, "subagent still stopping at cutoff"),
+                    }
+                }
                 Err(ChildRefusal::Deadline(budget))
             },
-            answer = self.child(&parent, config, task, ticket, &running) => answer,
+            answer = &mut child => answer,
         };
         if let Some(run) = running.child.started.get() {
             run.report(&running.child, &outcome, start.elapsed());
@@ -271,10 +282,6 @@ impl Children {
     ) -> Result<PromptOutcome, ChildRefusal> {
         let helper = parent.origin.tally.helper();
         let caller = parent.origin.caller.child(running.child.id);
-        let notes = Arc::new(dekopon_concurrency::Mutex::new(
-            "child.notes",
-            Default::default(),
-        ));
         let assets = parent
             .origin
             .assets
@@ -284,7 +291,7 @@ impl Children {
             assets: assets.clone(),
             caller,
             parent: Some(running.child.id),
-            notes: Arc::clone(&notes),
+            notes: Arc::clone(&running.child.notes),
             tally: Arc::clone(&helper.tally),
             ..(*parent.origin).clone()
         };
@@ -369,7 +376,7 @@ impl Children {
                             .with_observer(jobs.steps(caller))
                             .with_cancellation(child.as_ref())
                             .with_options(&options)
-                            .with_script_notes(Some(&notes))
+                            .with_script_notes(Some(&child.notes))
                             .with_checkpoint(&mut attempt.checkpoint)
                             .with_step_writer(&save)
                             .with_receipt(attempt.receipt.take());
@@ -1823,6 +1830,117 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(model.requests(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_reports_refused_searches_once_across_scripts_and_local_jobs() {
+        use crate::tests::{answer, rendered, script_call, stub_broker, tool_message};
+        for ending in [
+            Ok(answer("No findings.")),
+            Err(InferenceError::DeadlineExceeded),
+        ] {
+            let directory = crate::tests::temporary();
+            let listing = ResponseEnvelope::capabilities(
+                vec![crate::tests::capability(MESSAGE_CAPABILITY)],
+                vec!["gh".into()],
+                BTreeMap::new(),
+            );
+            let mut replies = vec![listing];
+            replies.extend((0..8).map(|_| rendered("", "refused", 3)));
+            let (broker, _requests) = stub_broker(directory.path(), replies).await;
+            let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+            let model = crate::tests::ModelScript::results([
+                Ok(script_call(
+                    "for i in 1 2 3 4 5 6; do gh search; done; true",
+                )),
+                Ok(script_call(
+                    "gh search | jq . & wait; jobs --result 1 | cat; gh search | jq . &",
+                )),
+                ending,
+            ]);
+            let children = Arc::get_mut(&mut fixture.children).unwrap();
+            children.broker = broker;
+            children.models = Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+            let tree = fixture.tree(Duration::from_secs(60));
+            let registered = fixture.register(
+                &claim("writer", ChatTransportKind::Local, direct("second"), None),
+                &tree,
+            );
+            let parent = fixture.call(&registered);
+            let result = fixture
+                .children
+                .run(Arc::clone(&parent), "local-qwen", task("review"))
+                .await;
+            let runs = parent.origin.notes.lock().runs.snapshot();
+            let [run] = runs.as_slice() else {
+                panic!("{result:?} {runs:?}")
+            };
+            let report = run.to_string();
+            assert!(
+                report.contains(" · failed in its scripts: gh exit 3 ×8"),
+                "{report}"
+            );
+            match result {
+                Ok(answer) => {
+                    assert_eq!(answer, "No findings.");
+                    assert!(
+                        report.contains(" completed · ") && report.ends_with("×8]"),
+                        "{report}"
+                    );
+                }
+                Err(error) => {
+                    assert!(matches!(error, ChildRefusal::Model { .. }));
+                    assert!(
+                        report.contains(" failed: ") && report.contains("goes on from here"),
+                        "{report}"
+                    );
+                }
+            }
+            assert!(tool_message(&model, 1).contains("[failed, script continued: gh exit 3 ×6]"));
+            assert!(
+                tool_message(&model, 2).contains("[failed, script continued: job 1: gh exit 3]")
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_cut_off_mid_script_reports_the_search_that_already_failed() {
+        use crate::tests::{rendered, script_call, stub_broker};
+        let directory = crate::tests::temporary();
+        let listing = ResponseEnvelope::capabilities(
+            vec![crate::tests::capability(MESSAGE_CAPABILITY)],
+            vec!["gh".into()],
+            BTreeMap::new(),
+        );
+        let (broker, _requests) =
+            stub_broker(directory.path(), vec![listing, rendered("", "refused", 3)]).await;
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        let model = crate::tests::ModelScript::new([script_call("gh search | jq .; sleep 60")]);
+        let children = Arc::get_mut(&mut fixture.children).unwrap();
+        children.broker = broker;
+        children.models = Arc::new(ModelCache::new(Arc::new(model)));
+        let tree = fixture.tree(CUTOFF_MARGIN + Duration::from_secs(3));
+        let registered = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&registered);
+        let result = fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("review"))
+            .await;
+        assert!(
+            matches!(result, Err(ChildRefusal::Deadline(_))),
+            "{result:?}"
+        );
+        let runs = parent.origin.notes.lock().runs.snapshot();
+        fixture.drain().await;
+        let report = runs[0].to_string();
+        assert!(report.contains(" timed out after "), "{report}");
+        assert!(
+            report.contains(" · failed in its scripts: gh exit 3 · "),
+            "{report}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -47,6 +47,7 @@ pub(crate) enum Refused {
 }
 
 pub(crate) struct Subagent {
+    pub(super) notes: Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>,
     pub(super) started: std::sync::OnceLock<super::report::Started>,
     pub(crate) id: HelperId,
     pub(crate) task: Arc<str>,
@@ -95,6 +96,7 @@ impl Subagent {
             child: Arc::new(Self {
                 id,
                 started: Default::default(),
+                notes: Arc::new(Mutex::new("child.notes", Default::default())),
                 task: crate::gateway::stop::task_head(task),
                 durable,
                 log: Mutex::new("subagent.log", Default::default()),

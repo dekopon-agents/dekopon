@@ -96,7 +96,7 @@ mod ast;
 mod builtins;
 pub use builtins::{BuiltinPage, builtin_pages};
 mod interp;
-pub use interp::failures::FailedCommands;
+pub use interp::failures::{CommandCounts, FailedCommands, ScriptFailures};
 mod job;
 pub use job::{
     FINISHED_JOBS, JobCompletion, JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobRoom,
@@ -502,6 +502,7 @@ impl From<&CapabilityCallResult> for ExitCode {
 
 #[derive(Debug)]
 pub struct SeedOutcome {
+    pub failed_commands: FailedCommands,
     pub assets: Vec<u64>,
     pub exit_code: ExitCode,
     pub output: limits::OutputBuffer,
@@ -510,21 +511,21 @@ pub struct SeedOutcome {
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct ScriptEnd {
     exit: ExitCode,
-    failed_commands: FailedCommands,
+    failed_commands: ScriptFailures,
 }
 
 impl From<ExitCode> for ScriptEnd {
     fn from(exit: ExitCode) -> Self {
         Self {
             exit,
-            failed_commands: FailedCommands::default(),
+            failed_commands: ScriptFailures::default(),
         }
     }
 }
 
 #[derive(Debug)]
 pub struct ScriptOutcome {
-    pub failed_commands: FailedCommands,
+    pub failed_commands: ScriptFailures,
     pub output: String,
     pub exit_code: ExitCode,
     pub truncated: bool,
@@ -769,7 +770,8 @@ pub(crate) mod in_place {
             }
             SeedOutcome {
                 assets: ran.assets,
-                exit_code: ran.exit_code,
+                failed_commands: ran.end.failed_commands.continued,
+                exit_code: ran.end.exit,
                 output: ran.output,
             }
         }

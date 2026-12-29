@@ -72,6 +72,7 @@ pub(crate) fn jobs(
             let (outcome, finished) = match &result {
                 JobRead::Running(_) => ("running", None),
                 JobRead::Finished(job) | JobRead::Recovered { result: job, .. } => {
+                    context.failures.read(id, job);
                     (job.outcome.as_str(), Some(job))
                 }
             };
@@ -183,6 +184,7 @@ pub(crate) fn wait(
                 if let Some(job) = &context.budget.tree().job_artifacts {
                     job.collect_subagents(&result.subagents);
                 }
+                context.failures.waited(id, &result);
                 status = result.exit;
                 context.jobs.ready.push((id, Collection::Exited(result)));
             }
@@ -196,6 +198,9 @@ pub(crate) fn wait(
                 refusal = Some(error);
             }
         }
+    }
+    if refusal.is_some() || !context.jobs.cut_off.is_empty() {
+        context.failures.discard_status();
     }
     if !context.jobs.cut_off.is_empty() {
         context.budget.charge_step()?;

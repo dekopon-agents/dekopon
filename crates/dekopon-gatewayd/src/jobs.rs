@@ -826,6 +826,7 @@ impl Jobs {
             subagents.collect(&row.subagents(now, |entry| entry.id.is_some()));
             subagents.collect(&ended.subagents);
             let result = Arc::new(JobResult {
+                failed_commands: ended.failed_commands,
                 subagents: subagents.snapshot(),
                 outcome,
                 exit: ended.exit,
@@ -1834,20 +1835,29 @@ pub(crate) fn fit_notice_for(
         reports.push('\n');
         reports.push_str(&line);
     }
-    let mut window = match result
-        .output
-        .fit(|text| body.len() + text.len() + reports.len() <= MAX_INBOUND_TEXT_BYTES)
-    {
+    let mut window = String::new();
+    if let Some(line) = result.failed_commands.line() {
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        window = line;
+        window.push('\n');
+    }
+    let header = body.lines().next().map_or(0, str::len);
+    let room = MAX_INBOUND_TEXT_BYTES.saturating_sub(header + 1 + window.len());
+    let output = match result.output.fit(|text| {
+        body.len() + window.len() + text.len() + reports.len() <= MAX_INBOUND_TEXT_BYTES
+    }) {
         Ok((text, _)) => text,
-        Err(error) if error.minimum.len() < MAX_INBOUND_TEXT_BYTES => error.minimum,
+        Err(error) if error.minimum.len() <= room => error.minimum,
         Err(error) => {
             dekopon_core::warn_event!(event: "gateway_job_notice_too_large", class: "size", error: &error, job.notice.bytes = error.minimum.len());
             "[gateway: job result cannot fit in this notice. Use jobs --result to read it.]"
                 .to_owned()
         }
     };
-    let header = body.lines().next().map_or(0, str::len);
-    let room = MAX_INBOUND_TEXT_BYTES.saturating_sub(header + 1 + window.len());
+    window.push_str(&output);
+    let room = room.saturating_sub(output.len());
     if omitted || reports.len() > room {
         const HINT: &str =
             "\n[gateway: more subagent results omitted. Use wait with this job ID to read them.]";
@@ -1936,6 +1946,7 @@ enum Ending {
 }
 
 struct Ended {
+    failed_commands: dekopon_shell::FailedCommands,
     subagents: Vec<dekopon_process::SubagentSummary>,
     exit: ExitCode,
     output: JobOutput,
@@ -1946,6 +1957,7 @@ struct Ended {
 impl Ended {
     fn abandoned(message: &str) -> Self {
         Self {
+            failed_commands: Default::default(),
             subagents: Vec::new(),
             exit: ExitCode::FAILURE,
             output: JobOutput::inline(
@@ -2320,6 +2332,7 @@ impl JobContext {
         let outcome = seed.run(&leg, &tree);
         let expired = tree.expired();
         Ended {
+            failed_commands: outcome.failed_commands,
             subagents: self
                 .calls
                 .as_ref()
@@ -2560,7 +2573,13 @@ impl JobControl for JobContext {
     }
 
     fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
-        self.jobs.result(&self.owner, id, self.assets.as_deref())
+        let read = self.jobs.result(&self.owner, id, self.assets.as_deref())?;
+        if let JobRead::Recovered { result, .. } = &read
+            && let Some((calls, _)) = &self.calls
+        {
+            calls.notes.lock().runs.collect(&result.subagents);
+        }
+        Ok(read)
     }
 
     fn kill_subagent(&self, id: HelperId) -> Result<(), JobRefusal> {
@@ -2598,10 +2617,16 @@ pub(crate) mod tests {
 
     const WAIT: Duration = Duration::from_secs(10);
 
-    #[test]
-    fn a_crowded_notice_keeps_whole_reports_and_points_to_wait_for_the_rest() {
-        let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
-        let result = JobResult {
+    pub(super) fn failed_search() -> dekopon_shell::FailedCommands {
+        serde_json::from_value(serde_json::json!({
+            "entries": [{"word":"gh","status":3,"count":1}], "more":0
+        }))
+        .unwrap()
+    }
+
+    fn crowded_result() -> JobResult {
+        JobResult {
+            failed_commands: Default::default(),
             output: JobOutput::inline(
                 "result".repeat(4000),
                 Receipt {
@@ -2634,7 +2659,39 @@ pub(crate) mod tests {
                     )),
                 })
                 .collect(),
-        };
+        }
+    }
+
+    #[test]
+    fn fitting_a_full_notice_twice_keeps_the_failure_line_once_even_with_reports() {
+        let mut result = crowded_result();
+        result.failed_commands = failed_search();
+        for reports in [500, 0] {
+            result.subagents.truncate(reports);
+            let header = notice_header(JobId::new(3), ExitCode::SUCCESS, 12);
+            let (mut body, metadata) = notice_body(header, "gh search | jq .", &result);
+            let first = body.clone();
+            body.truncate(metadata);
+            fit_notice_for(&mut body, &result, Some(Default::default()), None);
+            for text in [first, body] {
+                assert!(text.len() <= MAX_INBOUND_TEXT_BYTES);
+                assert!(text.starts_with("[gateway: job 3 finished, exit 0, after 12s]\n"));
+                assert_eq!(
+                    text.lines()
+                        .filter(|line| *line == "[failed, script continued: gh exit 3]")
+                        .count(),
+                    1
+                );
+                assert!(text.contains(&result.output.receipt.to_string()));
+                assert_eq!(text.contains("Use wait with this job ID"), reports > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_crowded_notice_keeps_whole_reports_and_points_to_wait_for_the_rest() {
+        let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
+        let result = crowded_result();
         fit_notice(&mut body, &result);
         assert!(body.len() <= MAX_INBOUND_TEXT_BYTES);
         assert!(body.starts_with("[gateway: job 1 finished, exit 0, after 1s]\n"));
@@ -2667,6 +2724,7 @@ pub(crate) mod tests {
             let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
             body.push_str(&"🌱".repeat(5000));
             let result = JobResult {
+                failed_commands: Default::default(),
                 subagents: Vec::new(),
                 output,
                 outcome: JobOutcome::Succeeded,

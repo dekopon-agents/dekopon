@@ -234,6 +234,8 @@ impl JobOutput {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JobResult {
+    #[serde(default, skip_serializing_if = "crate::FailedCommands::is_empty")]
+    pub failed_commands: crate::FailedCommands,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<dekopon_process::SubagentSummary>,
     pub outcome: JobOutcome,

@@ -752,6 +752,7 @@ fn formats_an_empty_script_outcome_without_a_leading_blank_line() {
 #[test]
 fn revising_a_steps_helper_report_keeps_each_scripts_own_failures() {
     use dekopon_process::{SubagentDetails, SubagentReport, SubagentSummary};
+    use std::sync::Arc;
 
     struct Batch {
         calls: std::cell::Cell<u32>,
@@ -801,7 +802,19 @@ fn revising_a_steps_helper_report_keeps_each_scripts_own_failures() {
         .tool_calls
         .extend(script_call("second", "probe broken 2>/dev/null; true").tool_calls);
     let model = ScriptedModel::new([batch, answer("done")]);
-    let inputs = SessionInputs::new("try", limits(3, 2)).with_script_notes(Some(&runtime.notes));
+    let outputs = Arc::new(dekopon_concurrency::Mutex::new("test.outputs", Vec::new()));
+    let transcript = Arc::clone(&outputs);
+    let inputs = SessionInputs::new("try", limits(3, 2))
+        .with_script_notes(Some(&runtime.notes))
+        .with_observer(Some(Arc::new(move |line| {
+            if let crate::memory::TurnLine::Item {
+                script_output: Some(output),
+                ..
+            } = line
+            {
+                transcript.lock().push(output.to_owned());
+            }
+        })));
     let (result, captured) = run_prompt_session(&model, &runtime, inputs, &[]);
     result.unwrap();
     let captured = captured.unwrap();
@@ -810,7 +823,9 @@ fn revising_a_steps_helper_report_keeps_each_scripts_own_failures() {
     let first = &exchanges[0].result;
     let receipt = first.receipt.as_ref().unwrap();
     let body = first.text.text();
-    assert!(body.ends_with("[helper done · cannot continue: your capability calls ran out]\n[failed, script continued: probe exit 126]"));
+    let preview = body.strip_suffix("\n[helper done · cannot continue: your capability calls ran out]\n[failed, script continued: probe exit 126]").unwrap();
+    assert!(!preview.is_empty());
+    assert_eq!(*outputs.lock(), [preview, ""]);
     assert_eq!(body.matches("[failed, script continued:").count(), 1);
     assert_eq!(messages[0], format!("{body}\n{receipt}\n[exit code: 0]"));
     assert_eq!(

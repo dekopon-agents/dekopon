@@ -807,7 +807,7 @@ impl TurnFile {
     pub(super) fn observe(&self, line: TurnLine<'_>, inventory: &[asset::AssetRef]) {
         let line = match line {
             TurnLine::Began { model, opening } => return self.begin(model, opening, inventory),
-            TurnLine::Item(item) => Line::Item(item.clone()),
+            TurnLine::Item { item, .. } => Line::Item(item.clone()),
             TurnLine::Instruction(text) => Line::Instruction(text.cloned()),
             TurnLine::Script(call) => Line::Script(call.clone()),
             TurnLine::Interrupted => Line::Interrupted,

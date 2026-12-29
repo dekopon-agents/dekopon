@@ -166,6 +166,7 @@ pub(crate) struct BuiltinContext<'a> {
     pub invoker: &'a dyn CapabilityInvoker,
     pub budget: &'a mut Budget,
     pub jobs: &'a mut crate::job::ScriptJobs,
+    pub failures: &'a mut crate::interp::failures::Failures,
 }
 
 impl BuiltinContext<'_> {
@@ -621,6 +622,7 @@ pub(crate) mod test_support {
             invoker,
             budget: &mut budget,
             jobs: &mut Default::default(),
+            failures: &mut Default::default(),
         };
         let arguments = arguments
             .iter()
@@ -641,6 +643,7 @@ pub(crate) mod test_support {
             invoker: &invoker,
             budget: &mut budget,
             jobs: &mut Default::default(),
+            failures: &mut Default::default(),
         };
         let arguments = arguments
             .iter()

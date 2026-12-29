@@ -1135,7 +1135,7 @@ async fn wait_returns_the_last_jobs_exit_and_bare_wait_covers_all_started_jobs()
         .1;
     assert_eq!(
         output,
-        "[1]\n[2]\nfirst\nsecond\nstatus=0\nfirst=1\n[exit code: 0]"
+        "[1]\n[2]\nfirst\nsecond\nstatus=0\nfirst=1\n[failed, script continued: job 1 exit 1]\n[exit code: 0]"
     );
     assert_eq!(runner.jobs.free_permits(), 2);
 }
@@ -1550,6 +1550,62 @@ impl CapabilityInvoker for ProbeInvoker {
     ) -> CapabilityCallResult {
         CapabilityCallResult::Succeeded
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_failure_reaches_the_notice_and_later_scripts_outside_the_output() {
+    let directory = temporary();
+    let listing = ResponseEnvelope::capabilities(Vec::new(), vec!["gh".into()], BTreeMap::new());
+    let (broker, _observed) =
+        host_stub_broker(directory.path(), vec![listing, rendered("", "refused", 3)]).await;
+    let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(16)));
+    let mut notices = jobs.take_notices();
+    let inbound = message("run");
+    let anchor = crate::wake::Anchor::for_job(&inbound, &route(model_config())).unwrap();
+    let limits = dekopon_process::Limits::default();
+    let invoker = ProbeInvoker(JobContext::for_turn(
+        Arc::clone(&jobs),
+        &inbound,
+        anchor,
+        broker,
+        limits,
+    ));
+    let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
+    let run = |script| tokio::task::block_in_place(|| shell.run(script, &invoker));
+    assert_eq!(run("gh search | jq . &").output, "[1]");
+    let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        notice
+            .text
+            .starts_with("[gateway: job 1 finished, exit 0, after "),
+        "{}",
+        notice.text
+    );
+    assert!(
+        notice
+            .text
+            .ends_with("\n[failed, script continued: gh exit 3]\nrefused"),
+        "{}",
+        notice.text
+    );
+    for script in ["wait 1", "jobs --result 1 | cat"] {
+        let outcome = run(script);
+        assert_eq!(
+            outcome.failed_commands.line().as_deref(),
+            Some("[failed, script continued: job 1: gh exit 3]")
+        );
+        assert!(!outcome.output.contains("failed"), "{outcome:?}");
+        if script == "wait 1" {
+            assert_eq!(outcome.output, "refused");
+        } else {
+            let result: Value = serde_json::from_str(&outcome.output).unwrap();
+            assert_eq!(result["output"], "refused");
+        }
+    }
+    jobs.thread_owner.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3664,7 +3720,7 @@ async fn three_jobs_print_the_same_output_with_one_slot_as_with_six() {
         );
         assert_eq!(
             output.replace(fallback, ""),
-            "[1]\n[2]\n[3]\na\nb\nc\nstatus=1\n1\n2\n3\n[exit code: 0]"
+            "[1]\n[2]\n[3]\na\nb\nc\nstatus=1\n1\n2\n3\n[failed, script continued: job 3 exit 1]\n[exit code: 0]"
         );
         assert_eq!(
             job_triggers(&mut observed).len(),
@@ -3751,9 +3807,14 @@ async fn a_busy_thread_runs_the_job_here_and_sends_no_notice() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_command_deadline_collects_only_finished_jobs_without_waiting() {
     let directory = temporary();
-    let (broker, _) = host_stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let listing = || ResponseEnvelope::capabilities(Vec::new(), vec!["gh".into()], BTreeMap::new());
+    let (broker, _) = host_stub_broker(
+        directory.path(),
+        vec![listing(), listing(), rendered("", "refused", 3)],
+    )
+    .await;
     let models = ModelScript::new([
-        script_call("sleep 30 & echo ready & sleep 5; wait"),
+        script_call("sleep 30 & { gh search 2>/dev/null | jq .; echo ready; } & sleep 5; wait"),
         answer("done"),
     ]);
     let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 1);
@@ -3762,15 +3823,16 @@ async fn a_plain_command_deadline_collects_only_finished_jobs_without_waiting() 
     let output = tool_output_of(
         &runner,
         &models,
-        job_route(Duration::from_secs(1), Duration::from_secs(60)),
+        job_route(Duration::from_secs(3), Duration::from_secs(60)),
         inbound,
     )
     .await;
     assert!(running(&runner.jobs.list(&owner)));
     runner.jobs.seal();
+    runner.thread_owner.drain().await;
     assert_eq!(
         output,
-        "[1]\nthe only background slot is busy, so this job runs in the foreground\n[2]\nready\ndekopon-shell: script exceeded its 1000ms deadline\n[exit code: 124]"
+        "[1]\nthe only background slot is busy, so this job runs in the foreground\n[2]\nready\ndekopon-shell: script exceeded its 3000ms deadline\n[failed, script continued: job 2: gh exit 3]\n[exit code: 124]"
     );
 }
 

@@ -669,6 +669,7 @@ impl HelperRequest {
 
 #[derive(Default)]
 pub struct ScriptNotes {
+    pub failures: dekopon_shell::CommandCounts,
     pub turn: dekopon_process::SubagentTurn,
     pub runs: dekopon_process::SubagentNotes,
     history: String,
@@ -2170,6 +2171,7 @@ where
                 if let Some(notes) = notes {
                     let limit = limits.subagent_limit(cancellation, runtime.capability_calls_used());
                     let mut notes = notes.lock();
+                    notes.failures.collect(&mut outcome.failed_commands);
                     let runs = std::mem::take(&mut notes.runs).snapshot();
                     if turn.tool_calls.len() > 1 && !runs.is_empty() {
                         // The restart log needs this script now, but later tools can spend the last call.
@@ -2206,7 +2208,12 @@ where
                     append_failures(&mut text, &outcome);
                 }
                 let captured = text.len();
-                let exchange = record.exchange_with_receipt(call, &text, exit, receipt.clone());
+                let output = if receipt.is_some() {
+                    &text[..start]
+                } else {
+                    &outcome.output
+                };
+                let exchange = record.exchange_with_receipt(call, &text, exit, receipt.clone(), Some(output));
                 if let Some(receipt) = &receipt {
                     text.push_str(&format!("\n{receipt}\n[exit code: {}]", outcome.exit_code));
                 }
