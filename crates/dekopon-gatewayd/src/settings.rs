@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::{
     config::ModelConfig,
-    progress::{FooterFields, FooterTemplate, ProgressDetail, ProgressShown, TemplateView},
+    progress::{FooterFields, FooterTemplate, ProgressDetail, TemplateView},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,7 +106,7 @@ const FOOTER_TEMPLATE: &str = "footerTemplate";
 const PROGRESS_DETAIL: &str = "progressDetail";
 const PROMPT_INSTRUCTIONS: &str = "promptInstructions";
 const MAX_PROMPT_CHARS: usize = 2_000;
-const PROGRESS_DETAIL_DESCRIPTION: &str = "Progress cards show steps (plain), commands (detailed) or nothing (off). On a progress line, detailed adds turn and call counts.";
+const PROGRESS_DETAIL_DESCRIPTION: &str = "Progress cards show steps (plain), commands (detailed) or nothing (off). Without a card, nothing changes here.";
 
 #[derive(Clone, Debug, Default, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -331,20 +331,16 @@ impl Patch {
             .collect()
     }
 
-    pub(crate) fn note(&self, shown: ProgressShown) -> Option<String> {
+    pub(crate) fn note(&self, shown: crate::config::ProgressSurface) -> Option<String> {
         let set = self.set.progress_detail;
         if set.is_none() && !self.reset.contains(&Property::ProgressDetail) {
             return None;
         }
-        let line = match (shown, set) {
-            (ProgressShown::Nothing, _) => {
+        let line = match shown {
+            crate::config::ProgressSurface::Off => {
                 "This chat shows no progress card, so nothing changes here."
             }
-            (ProgressShown::Line, Some(ProgressDetail::Detailed)) => {
-                "This chat shows no progress card, so commands don't show here. When it shows a progress line, detailed adds turn and call counts to it."
-            }
-            (ProgressShown::Line, Some(ProgressDetail::Off | ProgressDetail::Plain) | None)
-            | (ProgressShown::Card, _) => return None,
+            crate::config::ProgressSurface::Card => return None,
         };
         Some(if self.preview {
             line.to_owned()
@@ -700,22 +696,12 @@ mod tests {
 
     #[test]
     fn a_saved_progress_detail_says_when_the_chat_draws_no_card() {
-        use crate::config::{LivenessMode, LivenessSettings, ProgressSurface};
+        use crate::config::ProgressSurface;
         let nothing = "This chat shows no progress card, so nothing changes here.";
-        let line = "This chat shows no progress card, so commands don't show here. When it shows a progress line, detailed adds turn and call counts to it.";
-        let (off, native) = (LivenessMode::Off, LivenessMode::Native);
-        for (mode, progress, detailed, plain) in [
-            (off, ProgressSurface::Card, Some(nothing), Some(nothing)),
-            (native, ProgressSurface::Card, None, None),
-            (native, ProgressSurface::Auto, Some(line), None),
-            (native, ProgressSurface::Message, Some(line), None),
-            (native, ProgressSurface::Off, Some(line), None),
+        for (shown, detailed, plain) in [
+            (ProgressSurface::Card, None, None),
+            (ProgressSurface::Off, Some(nothing), Some(nothing)),
         ] {
-            let shown = ProgressShown::of(&LivenessSettings {
-                mode,
-                progress,
-                ..Default::default()
-            });
             for (change, expected) in [
                 (json!({"set": {"progressDetail": "detailed"}}), detailed),
                 (json!({"set": {"progressDetail": "off"}}), plain),

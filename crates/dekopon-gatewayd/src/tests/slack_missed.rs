@@ -1031,8 +1031,7 @@ async fn a_first_start_reads_nothing() {
 
 #[tokio::test]
 async fn a_missed_stop_withdraws_what_its_sender_had_missed_before_it() {
-    let mut world = World::new().await;
-    world.config["transports"][0]["experience"] = json!("classic");
+    let world = World::new().await;
     let first = world.start().await;
     world.seed_direct().await;
     first.stop().await;
@@ -1186,8 +1185,7 @@ async fn an_old_direct_thread_is_read_behind_newer_posts() {
 
 #[tokio::test]
 async fn a_live_stop_withdraws_the_senders_request_still_in_the_read() {
-    let mut world = World::new().await;
-    world.config["transports"][0]["experience"] = json!("classic");
+    let world = World::new().await;
     let first = world.start().await;
     world.seed_direct().await;
     first.stop().await;
@@ -1372,13 +1370,15 @@ async fn refused_slack_reads_are_retried_per_chat_and_do_not_block_live_messages
 
 #[tokio::test]
 async fn a_paused_replies_method_leaves_history_free_to_finish_another_chat() {
-    let mut world = World::new().await;
-    world.config["transports"][0]["experience"] = json!("classic");
+    let world = World::new().await;
     let first = world.start().await;
-    world.seed_direct().await;
+    let direct = world.seed_direct().await;
     let root = world.followed(CHANNEL).await;
     first.stop().await;
     world.see(|chats| {
+        chats
+            .messages
+            .retain(|message| message["thread_ts"] != direct);
         chats.refused.insert(
             ("conversations.replies", CHANNEL),
             Refusal::RateLimited { seconds: 2 },

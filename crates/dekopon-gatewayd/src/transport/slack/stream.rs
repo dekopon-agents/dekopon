@@ -67,7 +67,6 @@ impl StreamFailure {
 }
 
 impl SlackReplier {
-    // Slack streams only into a thread, and a classic direct message is answered outside any.
     pub(crate) fn streams_to(target: &LivenessTarget, reply: &ReplyTarget) -> bool {
         matches!(target, LivenessTarget::Slack { .. })
             && matches!(

@@ -1367,7 +1367,7 @@ impl Gateway {
             } else if main_box {
                 if let Some((summary, quiet)) = stopped.by_thread() {
                     let mut lines = vec![(message, OutsideReply::Literal(summary))];
-                    lines.extend(quiet.into_iter().map(|m| stop::line(&generation.routes, m)));
+                    lines.extend(quiet.into_iter().map(stop::line));
                     self.say(sessions, &request.transport, lines, edits);
                     return;
                 }
@@ -1572,9 +1572,8 @@ impl Gateway {
         message: InboundMessage,
         edits: Vec<serde_json::Value>,
     ) {
-        let generation = self.active.load();
         let transport = message.transport.clone();
-        let line = stop::line(&generation.routes, message);
+        let line = stop::line(message);
         self.say(tasks, &transport, vec![line], edits);
     }
 

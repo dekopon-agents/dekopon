@@ -70,6 +70,7 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
             .insert(inbound.conversation.kind, Arc::default());
         for edit in 0..3 {
             let mut message = inbound.clone();
+            message.liveness = None;
             if edit > 0 {
                 message.assets.clear();
                 message.text = "Edit the most recent generated result".to_owned();

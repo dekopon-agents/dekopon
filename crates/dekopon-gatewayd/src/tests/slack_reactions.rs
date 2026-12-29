@@ -205,30 +205,23 @@ async fn only_finalized_answers_take_fire_and_thumbs_up_defaults_off() {
     transport.connect().await.unwrap();
     let inbound = next_message(&mut transport).await;
     let driver = transport.driver();
-    let progress = driver.progress().unwrap();
     let trace = dekopon_core::TraceId::new([1; 16]).unwrap();
-    for text in ["failed", "final answer"] {
-        let posted = progress
-            .post(
-                inbound.liveness.as_ref().unwrap(),
-                &ProgressText::for_test("working"),
-                false,
-            )
-            .await
-            .unwrap();
-        let mut reply = OutboundReply::text(text);
-        reply.slack_turn = Some(Arc::new(AnswerTurn::new(
-            &inbound,
-            &fixture.routes.routes()[0].agent,
-            trace,
-        )));
-        let result = progress.finalize(&posted, &reply).await;
-        if text == "failed" {
-            assert!(matches!(result, Err(TransportError::Service { .. })));
-        } else {
-            result.unwrap();
-        }
-    }
+    driver
+        .progress()
+        .unwrap()
+        .post(
+            inbound.liveness.as_ref().unwrap(),
+            &ProgressText::for_test("Checking"),
+        )
+        .await
+        .unwrap();
+    let mut reply = OutboundReply::text("final answer");
+    reply.slack_turn = Some(Arc::new(AnswerTurn::new(
+        &inbound,
+        &fixture.routes.routes()[0].agent,
+        trace,
+    )));
+    driver.reply(&inbound.reply, reply).await.unwrap();
     let (capture, _guard) = capture_spans();
     assert_eq!(next_message(&mut transport).await.text, "done");
     let ratings = capture.events_where(
@@ -443,12 +436,7 @@ async fn both_thumbs_up_names_accept_only_slack_skin_tones() {
         frames.push(end());
         let socket = spawn_socket_mock(frames);
         let http = slack_api(&socket);
-        let mut transport = slack_with(
-            &http.base,
-            SlackExperience::Agent,
-            LivenessConfig::default(),
-        )
-        .with_generation(generation.clone());
+        let mut transport = slack(&http.base).with_generation(generation.clone());
         transport.connect().await.unwrap();
         let root = next_message(&mut transport).await;
         let mut reply = OutboundReply::text("answer");

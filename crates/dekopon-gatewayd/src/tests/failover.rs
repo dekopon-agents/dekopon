@@ -482,7 +482,6 @@ async fn failover_replays_a_partial_answer_only_where_no_person_could_see_it() {
             ConversationKind::DirectMessage,
             Arc::new(ResolvedLiveness {
                 settings: LivenessSettings {
-                    mode: LivenessMode::Native,
                     stream,
                     ..LivenessSettings::default()
                 },
@@ -791,11 +790,7 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
     };
     let socket = spawn_socket_mock(private_thread_events());
     let http = spawn_http_mock(slack_handler(vec![socket.url]));
-    let mut slack = slack_with(
-        &http.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
+    let mut slack = slack(&http.base);
     slack.connect().await.unwrap();
     let mut principals = ["alice"; 16];
     principals[6] = "bob";

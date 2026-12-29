@@ -442,11 +442,7 @@ fn assert_outage_reports(capture: &dekopon_test_support::CaptureLayer) {
 
 #[test]
 fn recovery_forwards_slack_agent_capabilities_without_rebuilding_them() {
-    let inner = slack_with(
-        "http://127.0.0.1:9",
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
+    let inner = slack("http://127.0.0.1:9");
     let driver = inner.driver();
     let fetcher = inner.asset_fetcher().expect("Slack assets");
     let ownership = inner.thread_ownership().expect("Agent ownership");

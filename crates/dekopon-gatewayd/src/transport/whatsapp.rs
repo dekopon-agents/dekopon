@@ -1699,7 +1699,7 @@ mod tests {
         indicators: &str,
     ) -> crate::progress::ProgressInputs {
         use crate::{
-            config::{LivenessConfig, ResolvedLiveness},
+            config::LivenessConfig,
             progress::{ProgressDetail, ProgressInputs, Visibility},
             session::SessionCancellation,
         };
@@ -1713,10 +1713,7 @@ mod tests {
         let settings = serde_yaml::from_str::<LivenessConfig>(indicators)
             .expect("indicators")
             .settings();
-        let liveness = Arc::new(ResolvedLiveness {
-            settings,
-            ..ResolvedLiveness::default()
-        });
+
         ProgressInputs {
             turn: std::sync::Arc::default(),
             driver: Arc::new(driver(endpoint)),
@@ -1725,12 +1722,9 @@ mod tests {
             transport: message.transport,
             detail: ProgressDetail::Plain,
             settings,
-            keep_alive: liveness.keep_alive.clone(),
-            liveness,
             cancellation: SessionCancellation::new(),
             max_duration: None,
             visibility: Visibility::Normal,
-            answer: crate::progress::AnswerPlace::Progress,
             sign: None,
         }
     }
@@ -1749,18 +1743,13 @@ mod tests {
         let answer = || Terminal::Answered(OutboundReply::text("done"));
         let stop = Terminal::Stopped(StopCause::Cancelled(CancelSource::Operator));
         let failed = Terminal::Failed("failed".to_owned());
-        let working = ("mode: native\nreaction: { working: on }", true, true);
-        let only_reactions = (
-            "mode: native\ntyping: off\nreaction: { working: on }",
-            true,
-            false,
-        );
-        let defaults = ("mode: native", false, true);
+        let working = ("reaction: { working: on }", true, true);
+        let defaults = ("{}", false, true);
         for (id, (config, marking, typing), terminal, expected, refuse) in [
             ("wamid.answer", working, answer(), "done", false),
             ("wamid.stop", working, stop, STOPPED_REPLY, false),
             ("wamid.failed", working, failed, "failed", false),
-            ("wamid.refused", only_reactions, answer(), "done", true),
+            ("wamid.refused", working, answer(), "done", true),
             ("wamid.default", defaults, answer(), "done", false),
         ] {
             let capture = CaptureLayer::workspace();

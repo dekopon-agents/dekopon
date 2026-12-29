@@ -10,7 +10,7 @@ use crate::session::{
     EMPTY_ANSWER_REPLY, FAILURE_REPLY, MAX_STEPS_REPLY, MODEL_AUTHENTICATION_REPLY,
     MODEL_CONTEXT_TOO_LONG_REPLY, MODEL_DEADLINE_REPLY, MODEL_DECLINED_REPLY,
     MODEL_OUT_OF_CREDIT_REPLY, MODEL_PROVIDER_REPLY, MODEL_RATE_LIMITED_REPLY, PickUp,
-    SESSION_TASK_REPLY, WALL_CLOCK_REPLY,
+    SESSION_TASK_REPLY, STOPPED_REPLY, WALL_CLOCK_REPLY,
 };
 
 mod adapter;
@@ -36,13 +36,13 @@ pub(crate) use delivery::{Delivery, Words};
 pub(crate) use footer::Footer;
 pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
 pub(crate) use policy::{
-    AnswerPlace, CallFailure, ProgressInputs, ProgressPolicy, ProgressShown, Shown as ShownSign,
-    SignInputs, Terminal, Visibility, WaitingSign, bounded, live_text, session_status_renewal,
+    CallFailure, ProgressInputs, ProgressPolicy, Shown as ShownSign, SignInputs, Terminal,
+    Visibility, WaitingSign, bounded, live_text,
 };
 pub(crate) use template::{
     FooterTemplate, FooterTemplates, TemplateSlot, TemplateView, takes_template,
 };
-pub(crate) use text::{ProgressDetail, ProgressText, Templates, retry_line};
+pub(crate) use text::{ProgressDetail, ProgressText, retry_line};
 
 pub(crate) fn step_count(steps: usize) -> Option<String> {
     match steps {
@@ -56,30 +56,7 @@ pub(crate) fn switch(to: &str, from: &str) -> String {
     format!("{to} (switched from {from})")
 }
 
-pub(crate) const DEFAULT_KEEP_ALIVE_AT: [u64; 2] = [15, 45];
-pub(crate) const DEFAULT_KEEP_ALIVE_EVERY: u64 = 60;
-pub(crate) const DEFAULT_KEEP_ALIVE_MAX: u32 = 10;
 pub(crate) const UNDELIVERED_REPLY: &str = "I couldn't deliver my answer.";
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct KeepAlive {
-    pub at: Vec<Duration>,
-    pub every: Duration,
-    pub max: u32,
-}
-
-impl Default for KeepAlive {
-    fn default() -> Self {
-        Self {
-            at: DEFAULT_KEEP_ALIVE_AT
-                .iter()
-                .map(|seconds| Duration::from_secs(*seconds))
-                .collect(),
-            every: Duration::from_secs(DEFAULT_KEEP_ALIVE_EVERY),
-            max: DEFAULT_KEEP_ALIVE_MAX,
-        }
-    }
-}
 
 pub(crate) const fn cancel_label(source: CancelSource) -> &'static str {
     match source {
@@ -178,7 +155,6 @@ impl UndeliveredAnswer {
 pub(crate) enum ModelReply {
     Wait(Duration),
     Fixed(&'static str),
-    Failed(&'static str),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -214,13 +190,13 @@ impl StopCause {
             InferenceError::Provider(context)
                 if matches!(context.status, Some(400..=499)) && !context.blames_upstream() =>
             {
-                ModelReply::Failed(FAILURE_REPLY)
+                ModelReply::Fixed(FAILURE_REPLY)
             }
             InferenceError::Provider(_)
             | InferenceError::Transport(
                 TransportFailure::Http { .. }
                 | TransportFailure::Credential(ChatGptError::Request(_)),
-            ) => ModelReply::Failed(MODEL_PROVIDER_REPLY),
+            ) => ModelReply::Fixed(MODEL_PROVIDER_REPLY),
             InferenceError::InvalidRequest(_)
             | InferenceError::Transport(
                 TransportFailure::Body(_)
@@ -232,16 +208,16 @@ impl StopCause {
             | InferenceError::Attachment(_)
             | InferenceError::Cancelled
             | InferenceError::OverBudget(_)
-            | InferenceError::Unsaved(_) => ModelReply::Failed(FAILURE_REPLY),
+            | InferenceError::Unsaved(_) => ModelReply::Fixed(FAILURE_REPLY),
         };
         Self::Model(kind, reply)
     }
 
-    pub(crate) fn line(self, templates: &Templates) -> String {
+    pub(crate) fn line(self) -> String {
         crate::transport::bound_outbound(match self {
             Self::Cancelled(
                 CancelSource::User { .. } | CancelSource::Operator | CancelSource::Restart,
-            ) => templates.stopped(),
+            ) => STOPPED_REPLY,
             Self::Restarted(pick_up) => pick_up.line(),
             Self::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
@@ -253,7 +229,6 @@ impl StopCause {
                 );
             }
             Self::Model(_, ModelReply::Fixed(reply)) => reply,
-            Self::Model(_, ModelReply::Failed(default)) => templates.failed_or(default),
             Self::EmptyAnswer => EMPTY_ANSWER_REPLY,
             Self::MaxSteps => MAX_STEPS_REPLY,
             Self::SessionTask => SESSION_TASK_REPLY,

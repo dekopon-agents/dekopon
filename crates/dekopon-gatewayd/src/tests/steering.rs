@@ -177,12 +177,11 @@ fn a_followup_gets_fresh_cancellation_and_is_stopped_as_its_own_subject() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() {
-    for (seen, master_off, subject, post) in [
-        (true, false, SUBJECT, Some(2)),
-        (true, false, "drn:tel:number::999", Some(3)),
-        (true, false, SUBJECT, None),
-        (false, false, SUBJECT, Some(2)),
-        (true, true, SUBJECT, Some(2)),
+    for (seen, subject, post) in [
+        (true, SUBJECT, Some(2)),
+        (true, "drn:tel:number::999", Some(3)),
+        (true, SUBJECT, None),
+        (false, SUBJECT, Some(2)),
     ] {
         let directory = temporary();
         let listings = if subject == SUBJECT { 1 } else { 2 };
@@ -201,18 +200,16 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
         .await;
         let model = BlockedModel::new("finished");
         let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
-        let driver = Arc::new(if seen && !master_off {
+        let driver = Arc::new(if seen {
             RecordingDriver::default().with_steer_ack()
         } else {
             RecordingDriver::default().with_steer_ack().with_reaction()
         });
-        let mut route = route(model_config());
-        route.steering = Steering::Boundary;
-        if !master_off {
+        let mut route;
+        {
             let mut config = document(directory.path());
             if seen {
-                config["routes"][0]["indicators"] =
-                    json!({"mode": "native", "reaction": {"seen": "on"}});
+                config["routes"][0]["indicators"] = json!({"reaction": {"seen": "on"}});
             }
             let config = load(directory.path(), &config)
                 .await
@@ -226,22 +223,9 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
             route.steering = Steering::Boundary;
             let defaults = &route.indicators[&ConversationKind::DirectMessage].settings;
             if !seen {
-                assert_eq!(defaults.mode, LivenessMode::Off);
                 assert_eq!(defaults.working, WorkingReaction::Off);
                 assert_eq!(defaults.seen, SeenReaction::Off);
             }
-        }
-        if master_off {
-            let indicators = route
-                .indicators
-                .get_mut(&ConversationKind::DirectMessage)
-                .expect("native fixture");
-            let mut settings = indicators.settings;
-            settings.mode = LivenessMode::Off;
-            *indicators = Arc::new(ResolvedLiveness {
-                settings,
-                ..ResolvedLiveness::default()
-            });
         }
         let mut first = message("first");
         first.liveness = Some(pretend_target(1));
@@ -262,7 +246,7 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
         )
         .await;
         let expected = post
-            .filter(|_| seen && !master_off)
+            .filter(|_| seen)
             .map(|post| DriverCall::Seen {
                 target: format!("fauxlack:acme:dev:None:m{post}"),
             })

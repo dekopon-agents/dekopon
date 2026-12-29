@@ -3,18 +3,10 @@ use crate::tests::*;
 pub(crate) fn fixture_liveness() -> BTreeMap<ConversationKind, Arc<ResolvedLiveness>> {
     let liveness = Arc::new(ResolvedLiveness {
         settings: LivenessSettings {
-            mode: LivenessMode::Native,
             working: WorkingReaction::Auto,
             seen: SeenReaction::On,
-            progress: ProgressSurface::Message,
+            progress: ProgressSurface::Off,
             stream: true,
-            cancel_button: true,
-            ..LivenessSettings::default()
-        },
-        keep_alive: KeepAlive {
-            at: vec![Duration::from_secs(3_600)],
-            every: Duration::from_secs(3_600),
-            max: 10,
         },
         ..ResolvedLiveness::default()
     });

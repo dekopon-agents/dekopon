@@ -19,12 +19,9 @@ use tokio::{
 };
 
 use crate::{
-    config::{
-        IndicatorSurface, LivenessMode, LivenessSettings, ProgressSurface, ResolvedLiveness,
-        WorkingReaction,
-    },
+    config::{LivenessSettings, ProgressSurface, WorkingReaction},
     progress::{
-        Delivery, KeepAlive, StopCause, UndeliveredAnswer, Words,
+        Delivery, StopCause, UndeliveredAnswer, Words,
         adapter::{
             CallLines, EVENT_QUEUE, Notes, ProgressAdapter, ProgressCounters, QueuedEvent, record,
         },
@@ -33,12 +30,12 @@ use crate::{
         live_answer::{
             self, Drawn, Finished, LiveAnswer, OPENS_AT_CHARS, Replacement, StoppedStream,
         },
-        text::{LiveNote, ProgressDetail, ProgressText, RenderState, Templates},
+        text::{LiveNote, ProgressDetail, ProgressText},
     },
     session::{PickUp, SessionCancellation, TurnFile},
     transport::{
-        ChatDriver, LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageRef, NativeStatus,
-        OutboundReply, PostFate, ReplyTarget, Status, StreamedText, TextStream, TransportError,
+        ChatDriver, LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageRef, OutboundReply, PostFate,
+        ReplyTarget, Status, StreamedText, TextStream, TransportError,
         deadline::within,
         receipt::{Attempt, Receipt},
         slack::{
@@ -179,7 +176,7 @@ pub(crate) enum Terminal {
 }
 
 impl Terminal {
-    fn failure(&self, templates: &Templates) -> Option<String> {
+    fn failure(&self) -> Option<String> {
         match self {
             Self::Failed(line) => Some(line.clone()),
             Self::Stopped(
@@ -188,7 +185,7 @@ impl Terminal {
             | Self::Answered(_)
             | Self::Question(_)
             | Self::Silent => None,
-            Self::Stopped(cause) => Some(cause.line(templates)),
+            Self::Stopped(cause) => Some(cause.line()),
         }
     }
 }
@@ -202,13 +199,6 @@ pub(crate) enum Visibility {
     QuietFollowWork,
     FollowCard,
     QuietFollowCard,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AnswerPlace {
-    Progress,
-    // The progress post hangs under an older message, in a thread the answer doesn't belong to.
-    Reply,
 }
 
 impl Visibility {
@@ -428,13 +418,10 @@ pub(crate) struct ProgressInputs {
     pub reply: ReplyTarget,
     pub transport: String,
     pub detail: ProgressDetail,
-    pub liveness: Arc<ResolvedLiveness>,
     pub settings: LivenessSettings,
-    pub keep_alive: KeepAlive,
     pub cancellation: SessionCancellation,
     pub max_duration: Option<Duration>,
     pub visibility: Visibility,
-    pub answer: AnswerPlace,
     pub sign: Option<WaitingSign>,
     pub turn: Arc<TurnFile>,
 }
@@ -444,7 +431,7 @@ fn active_stream<'a>(
     settings: LivenessSettings,
     target: Option<&LivenessTarget>,
 ) -> Option<&'a dyn TextStream> {
-    if settings.mode == LivenessMode::Native && settings.stream && target.is_some() {
+    if settings.stream && target.is_some() {
         driver.stream()
     } else {
         None
@@ -458,8 +445,7 @@ fn writes_live_answer(
     target: Option<&LivenessTarget>,
     reply: &ReplyTarget,
 ) -> bool {
-    settings.mode == LivenessMode::Native
-        && settings.stream
+    settings.stream
         && driver.slack().is_some()
         && target.is_some_and(|target| SlackReplier::streams_to(target, reply))
 }
@@ -479,27 +465,6 @@ pub(crate) fn live_text(
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ProgressShown {
-    Card,
-    Line,
-    Nothing,
-}
-
-impl ProgressShown {
-    pub(crate) fn of(settings: &LivenessSettings) -> Self {
-        match (settings.mode, settings.progress) {
-            (LivenessMode::Off, _) => Self::Nothing,
-            (LivenessMode::Native, ProgressSurface::Card) => Self::Card,
-            // With progress off, the agent's own progress notes still show as a line.
-            (
-                LivenessMode::Native,
-                ProgressSurface::Auto | ProgressSurface::Message | ProgressSurface::Off,
-            ) => Self::Line,
-        }
-    }
-}
-
 pub(crate) struct ProgressPolicy {
     coordination: Arc<Coordination>,
     counters: Arc<ProgressCounters>,
@@ -512,25 +477,27 @@ impl ProgressPolicy {
     pub(crate) fn start(inputs: ProgressInputs) -> (Self, Arc<ProgressAdapter>) {
         let turn = Arc::clone(&inputs.turn);
         let coordination = Arc::new(Coordination::default());
-        let shown = inputs.target.as_ref().map_or(ProgressShown::Nothing, |_| {
-            ProgressShown::of(&inputs.settings)
-        });
         let mut cards = None;
         let mut shown_plan = None;
-        let notes = match (shown, inputs.driver.slack()) {
-            (_, Some(_)) if inputs.detail == ProgressDetail::Off => Notes::Hidden,
-            (ProgressShown::Card, Some(_)) if let Some(start) = inputs.visibility.card_start() => {
+        let notes = match inputs.settings.progress {
+            _ if inputs.target.is_none() => Notes::Hidden,
+            ProgressSurface::Card
+                if inputs.detail != ProgressDetail::Off
+                    && inputs.driver.slack().is_some()
+                    && let Some(start) = inputs.visibility.card_start() =>
+            {
                 let (steps, taken) = watch::channel(Steps::new(inputs.detail, start));
                 cards = Some(Cards::new(taken));
                 Notes::Card(steps)
             }
-            (ProgressShown::Line, Some(_)) => {
+            ProgressSurface::Card => Notes::Hidden,
+            ProgressSurface::Off if inputs.driver.slack().is_some() => {
                 let (plan, receiver) = watch::channel(None);
                 shown_plan = Some(receiver);
                 Notes::Plan(plan)
             }
-            (ProgressShown::Line, None) => Notes::Line,
-            (ProgressShown::Card | ProgressShown::Nothing, _) => Notes::Hidden,
+            ProgressSurface::Off if inputs.driver.status_text().is_some() => Notes::Line,
+            ProgressSurface::Off => Notes::Hidden,
         };
         let live_answer = writes_live_answer(
             inputs.driver.as_ref(),
@@ -541,7 +508,7 @@ impl ProgressPolicy {
         let counters = Arc::new(ProgressCounters {
             notes,
             live_answer,
-            session_renewal: session_status_renewal(inputs.driver.as_ref(), &inputs.settings),
+            session_renewal: inputs.driver.session_status_renewal(),
             ..ProgressCounters::default()
         });
         let (events_tx, events_rx) =
@@ -947,7 +914,6 @@ struct Breakers {
 enum Line {
     Plan,
     Status,
-    KeepAlive,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -987,52 +953,43 @@ impl Deadline {
     }
 }
 
-struct Schedule<T> {
+struct Schedule {
     next: Instant,
-    every: Duration,
-    pending: Option<T>,
+    pending: bool,
 }
 
-impl<T> Schedule<T> {
+impl Schedule {
     fn new(now: Instant) -> Self {
         Self {
             next: now,
-            every: Duration::ZERO,
-            pending: None,
+            pending: false,
         }
     }
 
-    fn arm(&mut self, from: Instant, every: Duration, value: T) {
-        self.every = every;
-        self.next = from + self.every;
-        self.pending = Some(value);
+    fn arm(&mut self, from: Instant, every: Duration) {
+        self.next = from + every;
+        self.pending = true;
     }
 
     fn cooldown(&mut self, every: Duration) {
-        self.every = every;
-        self.next = Instant::now() + self.every;
+        self.next = Instant::now() + every;
         self.clear();
     }
 
-    fn ready(&mut self, value: T) -> Option<T> {
-        if Instant::now() < self.next {
-            self.pending = Some(value);
-            None
-        } else {
-            self.clear();
-            Some(value)
-        }
+    fn ready(&mut self) -> bool {
+        self.pending = Instant::now() < self.next;
+        !self.pending
     }
 
     fn clear(&mut self) {
-        self.pending = None;
+        self.pending = false;
     }
 
     async fn due(&self) {
-        match &self.pending {
-            Some(_) if Instant::now() >= self.next => {}
-            Some(_) => tokio::time::sleep_until(self.next).await,
-            None => std::future::pending().await,
+        if self.pending {
+            tokio::time::sleep_until(self.next).await;
+        } else {
+            std::future::pending().await
         }
     }
 }
@@ -1092,13 +1049,10 @@ struct Live {
     target: Option<LivenessTarget>,
     reply: ReplyTarget,
     transport: String,
-    detail: ProgressDetail,
-    liveness: Arc<ResolvedLiveness>,
     settings: LivenessSettings,
-    keep_alive: KeepAlive,
     coordination: Arc<Coordination>,
     counters: Arc<ProgressCounters>,
-    state: RenderState,
+    note: Option<LiveNote>,
     started: Instant,
     deadline: Option<Instant>,
     retry_until: Option<Instant>,
@@ -1110,17 +1064,16 @@ struct Live {
     position_at_post: Position,
     streaming: bool,
     visibility: Visibility,
-    answer: AnswerPlace,
     activity: Activity,
     text: watch::Receiver<StreamedText>,
-    posted_on_text: bool,
-    typing: Schedule<()>,
-    keep_alive_schedule: Schedule<()>,
+    typing: Schedule,
+    keep_alive_schedule: Schedule,
     keep_alives: u32,
     edits: u32,
     budget_reported: bool,
-    edit: Schedule<Line>,
-    stream: Schedule<()>,
+    plan_edit: Schedule,
+    status_edit: Schedule,
+    stream: Schedule,
     breakers: Breakers,
     indicator_active: bool,
     status_renewal: Deadline,
@@ -1152,12 +1105,9 @@ impl Live {
             target: inputs.target,
             reply: inputs.reply,
             transport: inputs.transport,
-            detail: inputs.detail,
-            liveness: inputs.liveness,
             settings: inputs.settings,
-            keep_alive: inputs.keep_alive,
             coordination,
-            state: RenderState::default(),
+            note: None,
             started: now,
             deadline: inputs.max_duration.map(|duration| now + duration),
             retry_until: None,
@@ -1169,7 +1119,6 @@ impl Live {
             position_at_post: Position::default(),
             streaming: false,
             visibility: inputs.visibility,
-            answer: inputs.answer,
             activity: match (inputs.visibility, inputs.driver.session_status_renewal()) {
                 (Visibility::Normal | Visibility::Quiet, _) => Activity::Open,
                 (Visibility::FollowActivity, _) | (Visibility::FollowCard, None) => {
@@ -1192,13 +1141,13 @@ impl Live {
             driver: inputs.driver,
             counters,
             text,
-            posted_on_text: false,
             typing: Schedule::new(now),
             keep_alive_schedule: Schedule::new(now),
             keep_alives: 0,
             edits: 0,
             budget_reported: false,
-            edit: Schedule::new(now),
+            plan_edit: Schedule::new(now),
+            status_edit: Schedule::new(now),
             stream: Schedule::new(now),
             breakers: Breakers::default(),
             indicator_active: false,
@@ -1221,7 +1170,7 @@ impl Live {
     }
 
     fn native(&self) -> bool {
-        self.settings.mode == LivenessMode::Native && self.target.is_some()
+        self.target.is_some()
     }
 
     fn plan_started(&self) -> bool {
@@ -1234,39 +1183,11 @@ impl Live {
         active_stream(self.driver.as_ref(), self.settings, self.target.as_ref()).is_some()
     }
 
-    fn writes_progress(&self) -> bool {
-        self.native()
-            && !self.draws_card()
-            && !self.streams()
-            && (self.plan_started()
-                || (self.state.note.is_some()
-                    && (!self.settings.status_text || self.detail == ProgressDetail::Off))
-                || (self.detail != ProgressDetail::Off
-                    && match self.settings.progress {
-                        ProgressSurface::Off | ProgressSurface::Card => false,
-                        ProgressSurface::Message => true,
-                        ProgressSurface::Auto => {
-                            !self.indicator_active
-                                || (self.retry_until.is_some() && !self.settings.status_text)
-                                || self.message.is_some()
-                                || self.cancel_control()
-                        }
-                    }))
-    }
-
-    fn draws_card(&self) -> bool {
-        self.settings.progress == ProgressSurface::Card
-    }
-
-    fn cancel_control(&self) -> bool {
-        self.settings.cancel_button && self.driver.cancel_button().is_some()
-    }
-
     fn clear_obsolete_note(&mut self) -> bool {
-        if self.state.note.as_ref().is_some_and(|note| {
+        if self.note.as_ref().is_some_and(|note| {
             note.generation != self.counters.note_generation.load(Ordering::Acquire)
         }) {
-            self.state.note = None;
+            self.note = None;
             true
         } else {
             false
@@ -1287,40 +1208,21 @@ impl Live {
             note_generation,
         } = queued;
         match event {
-            ProgressEvent::Started { max_steps, .. } => {
-                self.state.of = max_steps;
-            }
+            ProgressEvent::Started { .. } => {}
             ProgressEvent::Retrying { deadline } => {
                 self.retry_until = Some(self.deadline.map_or(deadline, |turn| turn.min(deadline)));
                 if let Some(cards) = &mut self.cards {
                     cards.retrying(self.retry_until);
                 }
-                self.render(Line::Status, true).await;
+                self.render(Line::Status).await;
             }
-            ProgressEvent::RetryAnswered => {
+            ProgressEvent::RetryAnswered
+            | ProgressEvent::ModelTurn { .. }
+            | ProgressEvent::Answered { .. } => {
                 self.clear_retry();
-                self.render(Line::Status, false).await;
+                self.render(Line::Status).await;
             }
-            ProgressEvent::ModelTurn { turn, of } => {
-                self.clear_retry();
-                self.state.turn = turn;
-                self.state.of = of;
-                self.render(Line::Status, false).await;
-            }
-            ProgressEvent::Answered { tool_calls, .. } => {
-                self.clear_retry();
-                self.state.word = None;
-                self.render(Line::Status, tool_calls > 0).await;
-            }
-            ProgressEvent::ToolStarted {
-                word,
-                calls_used,
-                calls_max,
-                ..
-            } => {
-                self.state.set_word(word.as_str());
-                self.state.calls = calls_used;
-                self.state.calls_max = calls_max;
+            ProgressEvent::ToolStarted { .. } => {
                 match self.activity {
                     Activity::AfterToolOr(_) => {
                         self.activity = Activity::Open;
@@ -1328,45 +1230,47 @@ impl Live {
                     }
                     Activity::Open | Activity::OnAcceptance | Activity::NoteOnly => {}
                 }
-                self.render(Line::Status, true).await;
+                self.render(Line::Status).await;
             }
             ProgressEvent::StepStarted { .. } | ProgressEvent::StepFinished { .. } => {}
             ProgressEvent::ToolFinished { .. } => {
-                self.state.word = None;
-                self.render(Line::Status, false).await;
+                self.render(Line::Status).await;
             }
-            ProgressEvent::Attachment { .. } => self.render(Line::Status, false).await,
+            ProgressEvent::Attachment { .. } => self.render(Line::Status).await,
             ProgressEvent::Note { text, eta } => {
                 match self.counters.notes {
                     Notes::Hidden | Notes::Card(_) => return,
                     Notes::Line | Notes::Plan(_) => {}
                 }
-                if self.plan_started() {
-                    self.state.note = None;
+                if text.checklist().is_some() && self.plan_started() {
+                    if self.note.take().is_some() && self.retry_until.is_none() {
+                        self.status_edit.clear();
+                        self.clear_status_text().await;
+                    }
                     if self
                         .plan
                         .as_ref()
                         .is_some_and(|plan| plan.has_changed().is_ok_and(|changed| changed))
                     {
-                        self.render(Line::Plan, true).await;
+                        self.render(Line::Plan).await;
                     }
                     return;
                 }
                 if note_generation != self.counters.note_generation.load(Ordering::Acquire) {
                     return;
                 }
-                self.state.note = Some(LiveNote {
+                self.note = Some(LiveNote {
                     text,
                     eta,
                     arrived: Instant::now(),
                     generation: note_generation,
                 });
-                self.render(Line::Status, true).await;
+                self.render(Line::Status).await;
             }
             ProgressEvent::Steered { .. } => {
                 self.clear_retry();
-                self.state.note = None;
-                self.render(Line::Status, false).await;
+                self.note = None;
+                self.render(Line::Status).await;
             }
             ProgressEvent::Failed { .. }
             | ProgressEvent::TextDelta { .. }
@@ -1398,14 +1302,8 @@ impl Live {
     }
 
     async fn open_status_and_typing(&mut self) {
-        let auto = self.settings.progress == ProgressSurface::Auto;
-        if !auto && self.settings.typing == IndicatorSurface::Auto {
-            self.renew_typing().await;
-        }
         self.show_working().await;
-        if auto && self.settings.typing == IndicatorSurface::Auto && !self.status_active {
-            self.renew_typing().await;
-        }
+        self.renew_typing().await;
     }
 
     async fn fallback_reaction(&mut self) {
@@ -1467,13 +1365,6 @@ impl Live {
         }
         if self.streams() {
             self.flush_stream().await;
-            return;
-        }
-        if !self.posted_on_text {
-            self.posted_on_text = true;
-            if self.message.is_none() && self.status_text == StatusTextState::Waiting {
-                self.render(Line::Status, true).await;
-            }
         }
     }
 
@@ -1486,18 +1377,18 @@ impl Live {
             elapsed,
             count: self.keep_alives,
         });
-        if self.state.note.as_ref().is_some_and(|note| {
+        if self.note.as_ref().is_some_and(|note| {
             now.saturating_duration_since(note.arrived)
                 > note
                     .eta
                     .map_or(Duration::from_secs(120), |eta| eta.saturating_mul(2))
         }) {
-            self.state.note = None;
+            self.note = None;
         }
         if self.text.borrow().card.is_some() && !self.visibility.defers_activity() {
             self.flush_stream().await;
         } else {
-            self.render(Line::KeepAlive, true).await;
+            self.render(Line::Status).await;
         }
     }
 
@@ -1523,83 +1414,51 @@ impl Live {
             self.fallback_reaction().await;
         }
         if self.breakers.typing.allows() {
-            self.typing.arm(Instant::now(), typing.renew_every(), ());
+            self.typing.arm(Instant::now(), typing.renew_every());
         } else {
             self.typing.clear();
         }
     }
 
     fn schedule_keep_alive(&mut self, from: Instant) {
-        let keep_alive = &self.keep_alive;
-        if self.keep_alives >= keep_alive.max {
-            self.keep_alive_schedule.clear();
-            return;
-        }
-        let fired = self.keep_alives as usize;
-        let gap = match keep_alive.at.get(fired) {
-            Some(offset) => {
-                let previous = fired
-                    .checked_sub(1)
-                    .and_then(|index| keep_alive.at.get(index))
-                    .copied()
-                    .unwrap_or_default();
-                offset.saturating_sub(previous)
+        let gap = match self.keep_alives {
+            0 => 15,
+            1 => 30,
+            2..=9 => 60,
+            _ => {
+                self.keep_alive_schedule.clear();
+                return;
             }
-            None => keep_alive.every,
         };
-        self.keep_alive_schedule.arm(from, gap, ());
+        self.keep_alive_schedule.arm(from, Duration::from_secs(gap));
     }
 
-    async fn render(&mut self, line: Line, allow_post: bool) {
+    async fn render(&mut self, line: Line) {
         self.clear_obsolete_note();
-        if self.draws_card() {
-            return;
-        }
-        if !self.coordination.running() || (self.plan_started() && line != Line::Plan) {
+        if !self.coordination.running() || self.cards.as_ref().is_some_and(Cards::is_showing) {
             return;
         }
         match self.activity {
             Activity::AfterToolOr(_) | Activity::OnAcceptance => return,
-            Activity::NoteOnly
-                if !self.plan_started() && self.state.note.is_none() && self.message.is_none() =>
-            {
-                return;
-            }
             Activity::Open | Activity::NoteOnly => {}
-        }
-        if self.counters.session_renewal.is_some()
-            && !self.plan_started()
-            && self.state.note.is_none()
-            && self.retry_until.is_none()
-        {
-            self.edit.clear();
-            self.clear_status_text().await;
-            if !self.streaming {
-                self.discard().await;
-            }
-            return;
-        }
-        let driver = Arc::clone(&self.driver);
-        let status_text = if self.native()
-            && self.detail != ProgressDetail::Off
-            && self.settings.status_text
-            && !self.writes_progress()
-            && (self.state.note.is_some()
-                || self.retry_until.is_some()
-                || self.status_text != StatusTextState::Waiting)
-        {
-            driver.status_text()
-        } else {
-            None
-        };
-        if self.status_text != StatusTextState::Waiting && status_text.is_none() {
-            self.clear_status_text().await;
-        }
-        if !self.writes_progress() && status_text.is_none() {
-            return;
         }
         let Some(target) = self.target.clone() else {
             return;
+        };
+        let driver = Arc::clone(&self.driver);
+        let status_text = match line {
+            Line::Plan => None,
+            Line::Status => {
+                if self.retry_until.is_none() && self.note.is_none() {
+                    self.status_edit.clear();
+                    self.clear_status_text().await;
+                    return;
+                }
+                let Some(status) = driver.status_text() else {
+                    return;
+                };
+                Some(status)
+            }
         };
         let progress = driver.progress();
         let min_interval = if let Some(status_text) = status_text {
@@ -1611,20 +1470,19 @@ impl Live {
             if !self.breakers.progress.allows() {
                 return;
             }
-            let Some(progress) = progress else { return };
-            if self.message.is_none() && !allow_post {
+            let Some(progress) = progress else {
                 return;
-            }
+            };
             progress.limits().min_edit_interval
         };
-        let now = Instant::now();
-        if (self.message.is_some() || self.status_text != StatusTextState::Waiting)
-            && self.edit.ready(line).is_none()
-        {
+        let edit = match line {
+            Line::Plan => &mut self.plan_edit,
+            Line::Status => &mut self.status_edit,
+        };
+        if !edit.ready() {
             return;
         }
         if self.retry_until.is_some() && self.edits == MAX_EDITS - 1 {
-            self.edit.clear();
             return;
         }
         if self.edits >= MAX_EDITS {
@@ -1637,16 +1495,30 @@ impl Live {
                     "gateway.progress.budget.exhausted"
                 );
             }
-            self.edit.clear();
             return;
         }
-        self.edit.clear();
-        self.state.elapsed = now.saturating_duration_since(self.started);
-        let text = self.line(line);
+        let text = match line {
+            Line::Plan => {
+                let Some(plan) = self
+                    .plan
+                    .as_mut()
+                    .and_then(|plan| plan.borrow_and_update().clone())
+                else {
+                    return;
+                };
+                ProgressText::from(plan)
+            }
+            Line::Status => {
+                if let Some(deadline) = self.retry_until {
+                    ProgressText::retrying(deadline.saturating_duration_since(Instant::now()))
+                } else if let Some(note) = &self.note {
+                    note.show()
+                } else {
+                    return;
+                }
+            }
+        };
         let creating = status_text.is_none() && self.message.is_none();
-        if creating {
-            self.position_at_post = self.position();
-        }
         let outcome = if let Some(status_text) = status_text {
             self.status_text = StatusTextState::Showing;
             self.counters
@@ -1655,22 +1527,24 @@ impl Live {
                 .map(|()| None)
         } else {
             let Some(progress) = progress else { return };
-            let cancel = self.cancel_control();
+
             match self.message.clone() {
                 Some(message) => self
                     .counters
-                    .bounded(progress.edit(&message, &text, cancel))
+                    .bounded(progress.edit(&message, &text))
                     .await
                     .map(|()| None),
                 None => self
                     .counters
-                    .bounded(progress.post(&target, &text, cancel))
+                    .bounded(progress.post(&target, &text))
                     .await
                     .map(Some),
             }
         };
-        self.edit.cooldown(min_interval);
-        if let Some(deadline) = self.retry_until {
+        edit.cooldown(min_interval);
+        if line == Line::Status
+            && let Some(deadline) = self.retry_until
+        {
             let next = Instant::now() + RETRY_REFRESH.max(min_interval);
             self.retry_refresh.0 = (next < deadline).then_some(next);
         }
@@ -1703,9 +1577,7 @@ impl Live {
 
     async fn show_working(&mut self) {
         let driver = Arc::clone(&self.driver);
-        if let (Some(target), Some(status)) =
-            (&self.target, native_status(&*driver, &self.settings))
-        {
+        if let (Some(target), Some(status)) = (&self.target, driver.status()) {
             self.status_attempted = true;
             let outcome = self
                 .counters
@@ -1726,34 +1598,11 @@ impl Live {
             return;
         }
         self.status_text = StatusTextState::Waiting;
+        self.status_edit = Schedule::new(Instant::now());
         let driver = Arc::clone(&self.driver);
         if let (Some(target), Some(status_text)) = (&self.target, driver.status_text()) {
             let outcome = self.counters.bounded(status_text.clear(target)).await;
             self.observe(outcome, "status_text");
-        }
-    }
-
-    fn line(&mut self, line: Line) -> ProgressText {
-        if let Some(plan) = &mut self.plan
-            && let Some(plan) = plan.borrow_and_update().clone()
-        {
-            return ProgressText::from(plan);
-        }
-        if let Some(deadline) = self.retry_until {
-            return ProgressText::retrying(deadline.saturating_duration_since(Instant::now()));
-        }
-        let templates = &self.liveness.templates;
-        if let Some(note) = &self.state.note {
-            return if note.eta.is_some() {
-                templates.note_eta(self.detail, &self.state)
-            } else {
-                templates.note(self.detail, &self.state)
-            };
-        }
-        match line {
-            Line::KeepAlive => templates.keep_alive(self.detail, &self.state),
-            Line::Status if self.state.word.is_some() => templates.tool(self.detail, &self.state),
-            Line::Status | Line::Plan => templates.working(self.detail, &self.state),
         }
     }
 
@@ -1762,7 +1611,7 @@ impl Live {
             self.stream.clear();
             return;
         }
-        if self.stream.ready(()).is_none() {
+        if !self.stream.ready() {
             return;
         }
         let Some(target) = self.target.clone() else {
@@ -1784,14 +1633,14 @@ impl Live {
             return;
         };
         let chars = text.text.as_str().chars().count();
-        let cancel = self.cancel_control();
+
         let creating = self.message.is_none();
         if creating {
             self.position_at_post = self.position();
         }
         let outcome = self
             .counters
-            .bounded(stream.show(&target, self.message.as_ref(), &text, cancel))
+            .bounded(stream.show(&target, self.message.as_ref(), &text))
             .await;
         self.stream.clear();
         self.stream.cooldown(limits.min_interval);
@@ -1831,7 +1680,7 @@ impl Live {
         } else {
             terminal
         };
-        let failure = terminal.failure(&self.liveness.templates);
+        let failure = terminal.failure();
         let reminder = failure.and_then(|reason| self.coordination.take_failure_line(&reason));
         let terminal = match terminal {
             Terminal::Failed(_) | Terminal::Stopped(_) if let Some(text) = &reminder => {
@@ -1952,7 +1801,7 @@ impl Live {
     }
 
     async fn deliver_terminal(&mut self, mut terminal: Terminal) -> Delivery {
-        self.state.note = None;
+        self.note = None;
         if let Terminal::Answered(reply) = &mut terminal
             && let Some(card) = &self.text.borrow().card
         {
@@ -1977,7 +1826,7 @@ impl Live {
                         self.keep_alives,
                     );
                     if let Terminal::Stopped(cause) = terminal {
-                        let line = cause.line(&self.liveness.templates);
+                        let line = cause.line();
                         let text = streamed.as_ref().map_or("", ModelText::as_str);
                         let reply = OutboundReply::text(ended(text, &line));
                         let delivery = self.edit_stopped_stream(&stop.message, reply, line).await;
@@ -2021,24 +1870,11 @@ impl Live {
         }
         if let Terminal::Answered(reply) = &mut terminal
             && driver.slack().is_some()
-            && (in_place
-                || self.message.is_none()
-                || reply.replaces.is_some()
-                || driver
-                    .text_posts(reply)
-                    .is_some_and(|parts| !parts.fits_update()))
         {
             if !in_place {
                 self.cancellation.start_delivery();
             }
             self.prepare_answer().await;
-            if !in_place
-                && driver
-                    .text_posts(reply)
-                    .is_some_and(|parts| parts.needs_split())
-            {
-                self.ensure_stop_button().await;
-            }
             let reply = std::mem::replace(reply, OutboundReply::text(""));
             let delivery = self
                 .deliver_with_status(async |live| {
@@ -2091,7 +1927,7 @@ impl Live {
             (&delivery.words, &notice)
             && let Some(preview) = self.preview.take()
         {
-            let line = cause.line(&self.liveness.templates);
+            let line = cause.line();
             let partial = match preview {
                 Preview::Removed(partial) => {
                     let reply = OutboundReply::text(ended(&partial, &line));
@@ -2197,7 +2033,7 @@ impl Live {
     fn notice_line(&self, notice: Option<Terminal>) -> Option<String> {
         match notice? {
             Terminal::Stopped(cause) if self.posts_answer_for(cause) => None,
-            Terminal::Stopped(cause) => Some(cause.line(&self.liveness.templates)),
+            Terminal::Stopped(cause) => Some(cause.line()),
             Terminal::Failed(line) => Some(line),
             Terminal::Silent | Terminal::Answered(_) | Terminal::Question(_) => None,
         }
@@ -2242,7 +2078,7 @@ impl Live {
                 Delivery::words(Words::Unsaid)
             }
             Terminal::Stopped(cause) => {
-                let stopped = cause.line(&self.liveness.templates);
+                let stopped = cause.line();
                 match (cause, streamed) {
                     (StopCause::Cancelled(_) | StopCause::Restarted(_), Some(partial)) => {
                         self.finalize(
@@ -2303,33 +2139,6 @@ impl Live {
         }
     }
 
-    async fn ensure_stop_button(&mut self) {
-        if self.message.is_none()
-            && self.native()
-            && self.cancel_control()
-            && match self.settings.progress {
-                ProgressSurface::Auto | ProgressSurface::Message => true,
-                ProgressSurface::Off | ProgressSurface::Card => false,
-            }
-            && self.breakers.progress.allows()
-            && let Some(target) = &self.target
-            && let Some(progress) = self.driver.progress()
-        {
-            let text = self.liveness.templates.working(self.detail, &self.state);
-            match self
-                .counters
-                .bounded(progress.post(target, &text, true))
-                .await
-            {
-                Ok(message) => self.message = Some(message),
-                Err(failure) => self
-                    .breakers
-                    .progress
-                    .failed(&self.transport, "post", failure),
-            }
-        }
-    }
-
     fn streamed_text(&self, terminal: &Terminal) -> Option<ModelText> {
         // Slack may have held back the message, or refused it, while the model wrote.
         let written = match terminal {
@@ -2354,15 +2163,6 @@ impl Live {
                 Terminal::Failed(_) | Terminal::Stopped(_) => true,
                 Terminal::Question(_) | Terminal::Silent => false,
             }
-    }
-
-    fn writes_live_answer(&self) -> bool {
-        writes_live_answer(
-            &*self.driver,
-            self.settings,
-            self.target.as_ref(),
-            &self.reply,
-        )
     }
 
     // A stream that opened before the first card would show the answer above it.
@@ -2413,7 +2213,7 @@ impl Live {
                 Delivery::words(Words::Stopped { confirmed: 0 })
             }
             Finalizing::Line => {
-                let line = self.liveness.templates.stopped().to_owned();
+                let line = crate::session::STOPPED_REPLY.to_owned();
                 self.edit_stopped_stream(&stop.message, reply, line).await
             }
         }
@@ -2527,16 +2327,11 @@ impl Live {
         if self.message.is_none() {
             return self.deliver_as(reply, finalizing).await;
         }
-        let moved = match self.answer {
-            AnswerPlace::Reply => true,
-            AnswerPlace::Progress => {
-                self.counters.steers.load(Ordering::Relaxed) > self.position_at_post.steers
-                    || self
-                        .coordination
-                        .posted_since(self.position_at_post.posts)
-                        .await
-            }
-        };
+        let moved = self.counters.steers.load(Ordering::Relaxed) > self.position_at_post.steers
+            || self
+                .coordination
+                .posted_since(self.position_at_post.posts)
+                .await;
         if moved || reply.replaces.is_some() {
             self.discard().await;
             return self.deliver_as(reply, finalizing).await;
@@ -2546,41 +2341,18 @@ impl Live {
 
     async fn finalize_in_place(
         &mut self,
-        mut reply: OutboundReply,
+        reply: OutboundReply,
         generation: u64,
         finalizing: Finalizing,
     ) -> Delivery {
         if let Some(message) = self.message.clone() {
-            // The edit shows the whole answer at once, so a Stop counts before it or not at all.
-            if finalizing == Finalizing::Answer && self.writes_live_answer() {
-                self.cancellation.finish_delivery();
-                if self.cancellation.source().is_some() {
-                    return Delivery::words(Words::Stopped { confirmed: 0 });
-                }
-            }
             let driver = Arc::clone(&self.driver);
-            let mut below = Self::images_thread(&message, &reply)
-                .map(|thread| (thread, std::mem::take(&mut reply.images)));
-            let finalized = if self.streaming {
-                match driver.stream() {
-                    Some(stream) => Some(EditFailure::of(
-                        within(CALL_DEADLINE, stream.finalize(&message, &reply, generation)).await,
-                    )),
-                    None => None,
-                }
-            } else {
-                match driver.progress() {
-                    Some(progress) => Some(EditFailure::of(
-                        within(CALL_DEADLINE, progress.finalize(&message, &reply)).await,
-                    )),
-                    None => None,
-                }
+            let finalized = match driver.stream() {
+                Some(stream) => Some(EditFailure::of(
+                    within(CALL_DEADLINE, stream.finalize(&message, &reply, generation)).await,
+                )),
+                None => None,
             };
-            if !matches!(finalized, Some(Ok(())))
-                && let Some((_, images)) = below.take()
-            {
-                reply.images = images;
-            }
             match finalized {
                 Some(Ok(())) => {
                     self.message = None;
@@ -2592,10 +2364,7 @@ impl Live {
                         outcome = "ok",
                         "gateway.progress.rendered"
                     );
-                    return match below {
-                        Some((thread, images)) => self.deliver_images(&thread, images).await,
-                        None => Delivery::words(Words::Arrived),
-                    };
+                    return Delivery::words(Words::Arrived);
                 }
                 Some(Err(failure)) => {
                     match &failure {
@@ -2636,7 +2405,6 @@ impl Live {
         self.deliver_as(reply, finalizing).await
     }
 
-    // The images follow in the progress post's own thread, since a classic DM's reply target has none.
     fn images_thread(message: &MessageRef, reply: &OutboundReply) -> Option<ReplyTarget> {
         if reply.images.is_empty() {
             return None;
@@ -2720,7 +2488,7 @@ impl Live {
             Phase::Finished => plan.answered(),
             Phase::Working | Phase::Retrying(_) | Phase::Stopped => {}
         }
-        self.edit.clear();
+        self.plan_edit.clear();
         let (Some(message), Some(progress)) = (self.message.as_ref(), self.driver.progress())
         else {
             return;
@@ -2734,10 +2502,7 @@ impl Live {
         }
         plan.stop();
         let text = ProgressText::from(plan);
-        let outcome = self
-            .counters
-            .bounded(progress.edit(message, &text, false))
-            .await;
+        let outcome = self.counters.bounded(progress.edit(message, &text)).await;
         self.observe(outcome, "plan-finish");
         if outcome.is_ok() {
             self.message = None;
@@ -2753,7 +2518,7 @@ impl Live {
             }
             return;
         }
-        let stop_button = self.cancel_control();
+
         if let (Some(cards), Some(slack), Some(target)) =
             (&mut self.cards, self.driver.slack(), &self.target)
         {
@@ -2762,9 +2527,11 @@ impl Live {
                     slack,
                     target,
                     reply: &self.reply,
-                    stop_button,
                 })
                 .await;
+            if cards.is_showing() {
+                self.clear_status_text().await;
+            }
         }
     }
 
@@ -2776,7 +2543,6 @@ impl Live {
                 slack,
                 target,
                 reply: &self.reply,
-                stop_button: false,
             };
             self.edits = self
                 .edits
@@ -2794,7 +2560,7 @@ impl Live {
         self.withdraw_live_answer().await;
         self.finish_cards(Phase::Stopped).await;
         self.finish_plan(Phase::Stopped).await;
-        self.state.note = None;
+        self.note = None;
         self.clear_status_text().await;
         if !self.streaming {
             self.discard().await;
@@ -2810,7 +2576,7 @@ impl Live {
         };
         let driver = Arc::clone(&self.driver);
         if self.status_attempted
-            && let Some(status) = native_status(&*driver, &self.settings)
+            && let Some(status) = driver.status()
         {
             let outcome = self
                 .counters
@@ -2861,27 +2627,6 @@ impl Live {
 
 fn next_status(every: Duration, outcome: Result<(), CallFailure>) -> Instant {
     Instant::now() + if outcome.is_ok() { every } else { STATUS_RETRY }
-}
-
-pub(crate) fn session_status_renewal(
-    driver: &dyn ChatDriver,
-    settings: &LivenessSettings,
-) -> Option<Duration> {
-    if settings.mode == LivenessMode::Native && settings.status == IndicatorSurface::Auto {
-        driver.session_status_renewal()
-    } else {
-        None
-    }
-}
-
-fn native_status<'a>(
-    driver: &'a dyn ChatDriver,
-    settings: &LivenessSettings,
-) -> Option<&'a dyn NativeStatus> {
-    match settings.status {
-        IndicatorSurface::Auto => driver.status(),
-        IndicatorSurface::Off => None,
-    }
 }
 
 async fn send_answer(
@@ -3103,7 +2848,7 @@ async fn run_live(
                 }
                 surface.activity = Activity::Open;
                 surface.open_indicators().await;
-                surface.render(Line::Status, true).await;
+                surface.render(Line::Status).await;
             }
             event = events.recv(), if events_open => match event {
                 Some(event) => surface.on_event(event).await,
@@ -3115,11 +2860,14 @@ async fn run_live(
             },
             () = surface.typing.due() => surface.renew_typing().await,
             () = surface.keep_alive_schedule.due() => surface.keep_alive_due().await,
-            () = surface.retry_refresh.fired() => surface.render(Line::Status, false).await,
-            () = surface.edit.due() => {
-                if let Some(line) = surface.edit.pending.take() {
-                    surface.render(line, false).await;
-                }
+            () = surface.retry_refresh.fired() => surface.render(Line::Status).await,
+            () = surface.plan_edit.due() => {
+                surface.plan_edit.clear();
+                surface.render(Line::Plan).await;
+            }
+            () = surface.status_edit.due() => {
+                surface.status_edit.clear();
+                surface.render(Line::Status).await;
             }
             () = surface.stream.due() => surface.flush_stream().await,
             () = answer_due(&mut surface.live_answer), if surface.may_write_answer() => {
@@ -3128,7 +2876,7 @@ async fn run_live(
             () = card_due(&mut surface.cards) => surface.draw_card().await,
         }
         if surface.clear_obsolete_note() {
-            surface.render(Line::Status, false).await;
+            surface.render(Line::Status).await;
         }
     }
     surface.cleanup().await;

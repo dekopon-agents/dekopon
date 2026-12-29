@@ -593,7 +593,6 @@ async fn retried_stop(
         http.base,
         "xapp-fixture".to_owned(),
         "xoxb-fixture".to_owned(),
-        SlackExperience::Classic,
     )
     .unwrap()
     .with_generation(generation);
@@ -1415,7 +1414,6 @@ async fn a_public_threads_redelivered_stop_cannot_end_a_newer_invitation() {
             http.base,
             "xapp-fixture".to_owned(),
             "xoxb-fixture".to_owned(),
-            SlackExperience::Classic,
         )
         .unwrap()
         .with_generation(generation.clone());
@@ -1504,7 +1502,6 @@ async fn slack_events(
         http.base,
         "xapp-fixture".to_owned(),
         "xoxb-fixture".to_owned(),
-        SlackExperience::Classic,
     )
     .unwrap()
     .with_generation(generation);

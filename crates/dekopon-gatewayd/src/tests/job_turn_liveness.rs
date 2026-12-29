@@ -138,21 +138,8 @@ struct SlackChat {
     first_turn: usize,
 }
 
-fn indicators(experience: SlackExperience) -> Value {
-    match experience {
-        SlackExperience::Agent => json!({"mode": "native"}),
-        SlackExperience::Classic => {
-            json!({"mode": "native", "progress": "message", "cancelButton": true})
-        }
-    }
-}
-
 impl SlackChat {
-    async fn in_second_turn(
-        experience: SlackExperience,
-        starter: Starter,
-        then: AssistantTurn,
-    ) -> Self {
+    async fn in_second_turn(starter: Starter, then: AssistantTurn) -> Self {
         let (socket, frames) = spawn_fed_socket_mock();
         let handler = slack_handler(vec![socket.url]);
         let posted = AtomicUsize::new(100);
@@ -167,14 +154,10 @@ impl SlackChat {
             }
             _ => handler(path, body),
         });
-        let mut transport = slack_with(&http.base, experience, LivenessConfig::default());
+        let mut transport = slack(&http.base);
         transport.connect().await.unwrap();
         let config = json!({"name": "scientist-slack", "kind": "slackSocketMode",
-            "appTokenEnv": "APP", "botTokenEnv": "BOT", "experience": match experience {
-                SlackExperience::Agent => "agent",
-                SlackExperience::Classic => "classic",
-            },
-            "indicators": indicators(experience)});
+ "appTokenEnv":"APP", "botTokenEnv":"BOT"});
         let served = Served::new(config, starter, then, transport.driver()).await;
         let events = served.events.clone();
         tokio::spawn(async move {
@@ -199,10 +182,7 @@ impl SlackChat {
         until("the first turn ends", || {
             let calls = chat.http.calls();
             calls.iter().any(|(_, body)| body.contains("Counting."))
-                && match experience {
-                    SlackExperience::Agent => calls.iter().any(|(_, body)| body.contains("active")),
-                    SlackExperience::Classic => true,
-                }
+                && calls.iter().any(|(_, body)| body.contains("active"))
         })
         .await;
         chat.first_turn = chat.http.calls().len();
@@ -232,28 +212,16 @@ impl SlackChat {
         (index, body)
     }
 
-    async fn working(&self, experience: SlackExperience) -> (usize, Value) {
-        self.call(
-            "the turn shows it is working",
-            |method, body| match experience {
-                SlackExperience::Agent => {
-                    method == "agents.sessions.setStatus" && body["status"] == "processing"
-                }
-                SlackExperience::Classic => {
-                    method == "chat.postMessage"
-                        && body["blocks"][1]["elements"][0]["value"].is_string()
-                }
-            },
-        )
+    async fn working(&self) -> (usize, Value) {
+        self.call("the turn shows it is working", |method, body| {
+            method == "agents.sessions.setStatus" && body["status"] == "processing"
+        })
         .await
     }
 
-    async fn cleared(&self, experience: SlackExperience) -> (usize, Value) {
-        self.call("the sign is cleared", |method, body| match experience {
-            SlackExperience::Agent => {
-                method == "agents.sessions.setStatus" && body["status"] == "active"
-            }
-            SlackExperience::Classic => method == "chat.delete",
+    async fn cleared(&self) -> (usize, Value) {
+        self.call("the sign is cleared", |method, body| {
+            method == "agents.sessions.setStatus" && body["status"] == "active"
         })
         .await
     }
@@ -285,32 +253,23 @@ impl SlackChat {
             .unwrap();
     }
 
-    fn press_stop(&self, experience: SlackExperience, sign: &Value) {
-        match experience {
-            SlackExperience::Agent => self
-                .frames
-                .send(events_envelope(
-                    "stop",
-                    json!({"type": "agent_session_stopped", "channel": "d0123abc",
+    fn press_stop(&self) {
+        self.frames
+            .send(events_envelope(
+                "stop",
+                json!({"type": "agent_session_stopped", "channel": "d0123abc",
                         "thread_ts": ROOT, "message_ts": ROOT, "user": ASKER}),
-                ))
-                .unwrap(),
-            SlackExperience::Classic => self.press(sign, &sign["blocks"][1]["elements"][0]),
-        }
+            ))
+            .unwrap();
     }
 }
 
-const EXPERIENCES: [SlackExperience; 2] = [SlackExperience::Agent, SlackExperience::Classic];
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jobs_turn_shows_it_is_working_until_its_answer() {
-    for (starter, experience) in STARTERS
-        .into_iter()
-        .flat_map(|starter| EXPERIENCES.map(|experience| (starter, experience)))
-    {
-        let case = format!("{starter:?} {experience:?}");
-        let chat = SlackChat::in_second_turn(experience, starter, answer("Done counting.")).await;
-        let (shown, sign) = chat.working(experience).await;
+    for starter in STARTERS {
+        let case = format!("{starter:?}");
+        let chat = SlackChat::in_second_turn(starter, answer("Done counting.")).await;
+        let (shown, sign) = chat.working().await;
         assert_eq!(sign["thread_ts"], ROOT, "{case}");
         chat.served.models.release();
         let (answered, reply) = chat
@@ -318,32 +277,21 @@ async fn a_jobs_turn_shows_it_is_working_until_its_answer() {
                 method == "chat.postMessage" && body.to_string().contains("Done counting.")
             })
             .await;
-        let (cleared, _) = chat.cleared(experience).await;
-        match experience {
-            SlackExperience::Agent => {
-                assert!(shown < answered && answered < cleared, "{case}");
-                assert_eq!(reply["thread_ts"], ROOT, "{case}");
-            }
-            SlackExperience::Classic => {
-                assert!(shown < cleared, "{case}");
-                assert!(reply["thread_ts"].is_null(), "{case}: {reply}");
-            }
-        }
+        let (cleared, _) = chat.cleared().await;
+        assert!(shown < answered && answered < cleared, "{case}");
+        assert_eq!(reply["thread_ts"], ROOT, "{case}");
         chat.served.finish().await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_ends_a_jobs_turn_once() {
-    for (starter, experience) in STARTERS
-        .into_iter()
-        .flat_map(|starter| EXPERIENCES.map(|experience| (starter, experience)))
-    {
-        let case = format!("{starter:?} {experience:?}");
-        let chat = SlackChat::in_second_turn(experience, starter, answer("Unsent.")).await;
-        let (_, sign) = chat.working(experience).await;
+    for starter in STARTERS {
+        let case = format!("{starter:?}");
+        let chat = SlackChat::in_second_turn(starter, answer("Unsent.")).await;
+        chat.working().await;
         for _ in 0..2 {
-            chat.press_stop(experience, &sign);
+            chat.press_stop();
         }
         let stopped = |body: &Value| body.to_string().contains(crate::session::STOPPED_REPLY);
         chat.call("the turn says it stopped", |_, body| stopped(body))
@@ -363,13 +311,10 @@ async fn stop_ends_a_jobs_turn_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jobs_turn_asks_with_buttons_and_a_press_answers_it() {
-    for (starter, experience) in STARTERS
-        .into_iter()
-        .flat_map(|starter| EXPERIENCES.map(|experience| (starter, experience)))
-    {
-        let case = format!("{starter:?} {experience:?}");
+    for starter in STARTERS {
+        let case = format!("{starter:?}");
         let ask = script_call("ask 'Go on?' Yes No");
-        let chat = SlackChat::in_second_turn(experience, starter, ask).await;
+        let chat = SlackChat::in_second_turn(starter, ask).await;
         chat.served.models.release();
         let (_, question) = chat
             .call("the turn asks with buttons", |_, body| {
@@ -377,7 +322,7 @@ async fn a_jobs_turn_asks_with_buttons_and_a_press_answers_it() {
             })
             .await;
         // A press that beats Slack's reply to the question is ignored; the turn ends after that reply.
-        chat.cleared(experience).await;
+        chat.cleared().await;
         let buttons = question["blocks"].as_array().unwrap().last().unwrap();
         chat.press(&question, &buttons["elements"][0]);
         chat.call("the press is answered", |_, body| {
@@ -395,8 +340,7 @@ async fn a_jobs_turn_asks_with_buttons_and_a_press_answers_it() {
 async fn a_jobs_turn_shows_typing_in_discord() {
     let http = spawn_http_mock(discord_handler(String::new()));
     let driver = discord(&http.base).driver();
-    let config = json!({"name": "dev", "kind": "discordGateway", "botTokenEnv": "BOT",
-        "indicators": {"mode": "native"}});
+    let config = json!({"name": "dev", "kind": "discordGateway", "botTokenEnv": "BOT"});
     let mut served = Served::new(config, Starter::JobEnd, answer("Done counting."), driver).await;
     let mut started = message("Count.");
     started.transport_kind = dekopon_broker_protocol::ChatTransportKind::Discord;
@@ -440,14 +384,13 @@ async fn a_jobs_turn_shows_typing_in_discord() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_digest_and_a_watchs_check_draw_nothing_while_they_work() {
     use crate::wake::WakeOrigin;
-    for (origin, experience) in [
+    for origin in [
         WakeOrigin::Digest(crate::store::CheckState::Ready),
         WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
     ]
     .into_iter()
-    .flat_map(|origin| EXPERIENCES.map(|experience| (origin.clone(), experience)))
     {
-        let case = format!("{origin:?} {experience:?}");
+        let case = format!("{origin:?}");
         let directory = temporary();
         let (broker, _) = scripted_broker(
             directory.path(),
@@ -459,15 +402,14 @@ async fn a_digest_and_a_watchs_check_draw_nothing_while_they_work() {
         let models =
             InterruptibleModel::at_request([script_call("true"), answer("Checked it.")], 2);
         let http = spawn_http_mock(slack_handler(Vec::new()));
-        let transport = slack_with(&http.base, experience, LivenessConfig::default());
+        let transport = slack(&http.base);
         let mut bound = route(model_config());
         bound.transport = "scientist-slack".into();
         bound.indicators.insert(
             ConversationKind::Thread,
             Arc::new(ResolvedLiveness {
                 settings: LivenessSettings {
-                    mode: LivenessMode::Native,
-                    progress: ProgressSurface::Message,
+                    progress: ProgressSurface::Off,
                     ..LivenessSettings::default()
                 },
                 ..ResolvedLiveness::default()
@@ -540,22 +482,19 @@ fn only_a_persons_turn_lends_its_jobs_a_sign() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quiet_ending_to_a_questions_turn_clears_the_sign_and_posts_nothing() {
-    for experience in EXPERIENCES {
+    {
         let quiet = decline_reply();
-        let chat = SlackChat::in_second_turn(experience, Starter::SubagentQuestion, quiet).await;
-        chat.working(experience).await;
+        let chat = SlackChat::in_second_turn(Starter::SubagentQuestion, quiet).await;
+        chat.working().await;
         chat.served.models.release();
-        chat.cleared(experience).await;
+        chat.cleared().await;
         let posts = chat
             .second_turn()
             .iter()
             .filter(|(method, _)| method == "chat.postMessage")
             .count();
-        let signs = match experience {
-            SlackExperience::Agent => 0,
-            SlackExperience::Classic => 1,
-        };
-        assert_eq!(posts, signs, "{experience:?}: {:?}", chat.second_turn());
+        let signs = 0;
+        assert_eq!(posts, signs, "{:?}", chat.second_turn());
         chat.served.finish().await;
     }
 }
@@ -589,7 +528,6 @@ async fn text_written_before_a_questions_turn_ends_quietly_never_reaches_the_cha
         person.conversation.kind,
         Arc::new(ResolvedLiveness {
             settings: LivenessSettings {
-                mode: LivenessMode::Native,
                 stream: true,
                 ..LivenessSettings::default()
             },

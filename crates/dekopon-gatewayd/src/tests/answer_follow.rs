@@ -263,14 +263,12 @@ impl Room {
         responses: Vec<ResponseEnvelope>,
         models: impl ModelFactory + 'static,
     ) -> Self {
-        let agent = SlackExperience::Agent;
         let responses = responses.into_iter().map(plain_response).collect();
-        Self::open_as(directory, agent, frames, responses, models, None).await
+        Self::open_as(directory, frames, responses, models, None).await
     }
 
     async fn open_as(
         directory: &Path,
-        experience: SlackExperience,
         frames: Vec<Value>,
         responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
         models: impl ModelFactory + 'static,
@@ -282,7 +280,7 @@ impl Room {
         doc["routes"][0]["conversation"] = json!({"kind": "any"});
         doc["routes"][0]["memory"] = json!({"mode": "persistent"});
         doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
-            "appTokenEnv": "APP", "botTokenEnv": "BOT", "indicators": {"mode": "native"}});
+            "appTokenEnv": "APP", "botTokenEnv": "BOT"});
         doc["sessions"] = json!({"memory": {"path": directory.join("journal")},
             "assets": {"path": directory.join("assets")},
             "durable": {"path": directory.join("state").join("state.sqlite")}});
@@ -307,8 +305,7 @@ impl Room {
             uploads,
         ));
         base.set(http.base.clone()).unwrap();
-        let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
-            .with_generation(generation.clone());
+        let mut transport = slack(&http.base).with_generation(generation.clone());
         let identity = transport.connect().await.unwrap();
         let broker_directory = temporary();
         let (broker, asked) =
@@ -498,15 +495,12 @@ fn said_once(prompt: &[(String, String)], text: &str, case: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_answer_to_a_tag_lets_a_second_persons_untagged_reply_start_a_turn() {
-    for (place, experience) in PLACES.into_iter().flat_map(|place| {
-        [SlackExperience::Agent, SlackExperience::Classic].map(|kind| (place, kind))
-    }) {
-        let case = format!("{place:?} {experience:?}");
+    for place in PLACES {
+        let case = format!("{place:?}");
         let directory = temporary();
         let models = ModelScript::new([answer("409."), answer("When a precondition failed.")]);
         let mut room = Room::open_as(
             directory.path(),
-            experience,
             vec![
                 place.tag(ALICE, ASKED),
                 place.reply(BOB, SECOND, "and when would you pick 412 instead?"),
@@ -693,7 +687,6 @@ async fn a_reply_posted_while_slack_is_asked_where_an_answers_file_landed_starts
         ]);
         let mut room = Room::open_as(
             directory.path(),
-            SlackExperience::Agent,
             vec![
                 place.tag(ALICE, ASKED),
                 place.reply(BOB, SECOND, "and 412?"),
@@ -1032,7 +1025,6 @@ async fn a_question_with_buttons_is_an_answer_that_starts_a_follow() {
     let (_release, held) = std::sync::mpsc::channel();
     let mut room = Room::open_as(
         directory.path(),
-        SlackExperience::Agent,
         vec![place.tag(ALICE, ASKED)],
         stays(1).into_iter().map(plain_response).collect(),
         ModelScript::new([script_call("ask 'Which one?' 409 412")]),

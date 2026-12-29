@@ -13,13 +13,12 @@ async fn check_reload(
     let mut config = document(root.path());
     config["broker"]["serverUid"] = json!(crate::current_uid());
     spec["name"] = json!("dev");
-    spec["indicators"] = json!({"mode":"off", "typing":"auto", "progress":"off"});
     config["transports"] = json!([spec]);
     let mut route = config["routes"][0].clone();
     route["conversation"]["ids"] = json!([active]);
     let mut other = route.clone();
     other["conversation"]["ids"] = json!([quiet]);
-    other["indicators"] = json!({"mode":"off"});
+    other["indicators"] = json!({"reaction":{"working":"off"}});
     config["routes"] = json!([route, other]);
     let path = write_config(root.path(), &config);
     let (candidate, mut prepared) = crate::boot_candidate(&path).await.unwrap();
@@ -36,13 +35,13 @@ async fn check_reload(
     let mut gateway = reloading_gateway(runner, path, candidate, BTreeMap::new());
     let mut typing = None;
     for (id, chat, change, expected) in [
-        (1, active, None, 0),
-        (2, active, Some("native"), 1),
-        (3, quiet, None, 0),
-        (4, active, Some("off"), 0),
+        (1, active, None, 1),
+        (2, active, Some("on"), 3),
+        (3, quiet, None, 1),
+        (4, active, Some("off"), 1),
     ] {
         if let Some(mode) = change {
-            config["transports"][0]["indicators"]["mode"] = json!(mode);
+            config["transports"][0]["indicators"] = json!({"reaction":{"working":mode}});
             write_config(root.path(), &config);
             let before = gateway.digest_for_test();
             reconcile_to_observe(&mut gateway, &mut broker).await;
@@ -60,15 +59,15 @@ async fn check_reload(
         let calls = http.calls.lock();
         let effects = &calls[before..];
         assert_eq!(effects.len(), expected, "message {id}: {effects:?}");
-        if let [call] = effects {
-            typing = Some(call.clone());
+        if id == 1 {
+            typing = Some(effects[0].clone());
         }
     }
     typing.expect("typing on the enabled route")
 }
 
 #[tokio::test]
-async fn discord_typing_follows_indicator_reloads() {
+async fn discord_typing_continues_across_reaction_reloads() {
     let socket = spawn_discord_socket_mock(Vec::new(), None);
     let http = spawn_http_mock(discord_handler(socket.url.clone()));
     let (path, _) = check_reload(
@@ -88,7 +87,7 @@ async fn discord_typing_follows_indicator_reloads() {
 }
 
 #[tokio::test]
-async fn telegram_typing_follows_indicator_reloads() {
+async fn telegram_typing_continues_across_reaction_reloads() {
     let update = Arc::new(Mutex::new(Value::Null));
     let pending = Arc::clone(&update);
     let http = spawn_http_mock(move |path, _| {
@@ -122,7 +121,7 @@ async fn telegram_typing_follows_indicator_reloads() {
 }
 
 #[tokio::test]
-async fn whatsapp_typing_follows_indicator_reloads() {
+async fn whatsapp_typing_continues_across_reaction_reloads() {
     use crate::transport::whatsapp::tests_media::message_webhook;
 
     let http = spawn_http_mock(|_, _| json!({"success":true}));
@@ -158,6 +157,6 @@ async fn whatsapp_typing_follows_indicator_reloads() {
     .await;
     assert_eq!(path, "/v25.0/456/messages");
     let payload: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(payload["message_id"], "wamid.2");
+    assert_eq!(payload["message_id"], "wamid.1");
     assert_eq!(payload["typing_indicator"]["type"], "text");
 }

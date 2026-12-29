@@ -4,16 +4,12 @@ use dekopon_broker_protocol::{ChatTransportKind, ConversationKind};
 
 use crate::{
     children::Subagent,
-    routes::RoutingTable,
     session::{self, OutsideReply},
     transport::InboundMessage,
 };
 
-pub(super) fn line(
-    routes: &RoutingTable,
-    message: InboundMessage,
-) -> (InboundMessage, OutsideReply) {
-    let reply = session::stopped_reply(routes.route(&message), &message);
+pub(super) fn line(message: InboundMessage) -> (InboundMessage, OutsideReply) {
+    let reply = session::STOPPED_REPLY;
     (message, OutsideReply::text(reply))
 }
 
